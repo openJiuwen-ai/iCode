@@ -204,6 +204,27 @@ def test_provider_usage_keeps_the_breakdowns_the_buckets_cannot_rebuild() -> Non
     assert reported.omitted == ("handle",)
 
 
+def test_provider_usage_preserves_json_null_values_and_nested_breakdowns() -> None:
+    """JSON null fields in provider usage payloads must not cause breakdowns to be omitted."""
+    reported = provider_reported_usage(
+        {
+            "input_token_count": 100,
+            "audio_tokens": None,
+            "prompt_tokens_details": {"cached_tokens": 80, "audio_tokens": None},
+            "tiers": [1, None, 2],
+        }
+    )
+
+    assert reported is not None
+    assert reported.values == {
+        "input_token_count": 100,
+        "audio_tokens": None,
+        "prompt_tokens_details": {"cached_tokens": 80, "audio_tokens": None},
+        "tiers": [1, None, 2],
+    }
+    assert reported.omitted == ()
+
+
 def test_a_non_finite_usage_value_is_named_not_raised() -> None:
     """The mirror is built on the caller's thread: a value it cannot encode must not raise there."""
     reported = provider_reported_usage(

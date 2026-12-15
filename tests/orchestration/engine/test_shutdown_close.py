@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -160,6 +161,9 @@ class _BareExecutor:
     @property
     def approval(self):
         return self
+
+    def prepare_workspace_activation(self) -> Callable[[], None]:
+        return lambda: None
 
     def set_approval_mode(self, _mode: object) -> None:
         pass

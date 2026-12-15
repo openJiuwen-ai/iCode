@@ -91,7 +91,7 @@ async def test_loader_build_install_release_handoff_preserves_live_until_install
     assert calls[1].bindings.closed is False
 
 
-@pytest.mark.parametrize("failure", ["membership", "stale-model", "install"])
+@pytest.mark.parametrize("failure", ["workspace-preparation", "membership", "stale-model", "install"])
 async def test_candidate_cleanup_preserves_the_install_failure_contract(
     monkeypatch, tmp_path, agent_engine, failure
 ) -> None:
@@ -105,12 +105,22 @@ async def test_candidate_cleanup_preserves_the_install_failure_contract(
     completed = await build_workspace_candidate(engine, profile)
     error = StaleModelFileChange(RELOAD_SESSION_CHANGED.bind()) if failure == "stale-model" else RuntimeError(failure)
     installs = []
+    publications = []
+    writes = []
+
+    def prepare_workspace():
+        if failure == "workspace-preparation":
+            raise error
+        return lambda: publications.append(completed)
+
+    monkeypatch.setattr(completed.loaded.bindings.approval, "prepare_workspace_activation", prepare_workspace)
 
     def install(candidate):
         installs.append(candidate)
         raise error
 
     def write_membership(_cid, _wid, **_kwargs):
+        writes.append(_wid)
         if failure == "membership":
             raise error
 
@@ -126,7 +136,9 @@ async def test_candidate_cleanup_preserves_the_install_failure_contract(
                 commit_workspace=MembershipWrite(registry, Workspace.from_cwd()),
             )
         assert caught.value is error
-        assert installs == ([] if failure == "membership" else [completed])
+        assert not publications
+        assert not writes if failure == "workspace-preparation" else writes
+        assert installs == ([] if failure in {"workspace-preparation", "membership"} else [completed])
         assert completed.loaded.bindings.closed
         assert engine.current.loaded is None
     finally:

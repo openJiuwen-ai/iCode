@@ -128,6 +128,53 @@ async def test_cancelling_one_shot_closes_its_stream_without_finalizing(in_trans
         await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.parametrize("cancel_during_close", [False, True])
+async def test_update_failure_is_preserved_when_cleanup_also_fails(cancel_during_close: bool) -> None:
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    cleanup_finished = asyncio.Event()
+    observer_error = RuntimeError("observer failed")
+
+    async def updates():
+        yield ChatResponseUpdate(contents=[Content.from_text("partial note")], role="assistant")
+
+    async def observe(_update: ChatResponseUpdate) -> None:
+        raise observer_error
+
+    async def cleanup() -> None:
+        closing.set()
+        await release.wait()
+        cleanup_finished.set()
+        raise OSError("cleanup failed")
+
+    response_stream = ResponseStream(updates(), finalizer=ChatResponse.from_updates).with_cleanup_hook(cleanup)
+
+    class Client:
+        async def get_response(self, messages, *, stream: bool, options=None):
+            return response_stream
+
+    task = asyncio.create_task(get_final_response(Client(), [], stream=True, on_update=observe))
+    try:
+        await wait_for(lambda: closing.is_set() or task.done(), description="failed stream is closing")
+        if task.done():
+            await task
+        if cancel_during_close:
+            task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError if cancel_during_close else RuntimeError) as raised:
+            await task
+        if not cancel_during_close:
+            assert raised.value is observer_error
+        assert cleanup_finished.is_set()
+        assert response_stream._closed
+        assert not response_stream._finalized
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @pytest.mark.asyncio
 async def test_streamed_final_response_reports_each_chunk_to_the_enclosing_wire_watchdog() -> None:
     """A compaction side call drained here keeps the waiting pull's stall

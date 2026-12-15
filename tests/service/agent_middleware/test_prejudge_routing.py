@@ -829,6 +829,7 @@ async def test_review_p2_heredoc_boundary_approval(monkeypatch, caplog, mode, ma
             "clear",
             id="literal-carrier-text",
         ),
+        pytest.param("cat <<'FIXTURE'\nprintenv\nFIXTURE", "clear", id="literal-printenv-text"),
         pytest.param(
             "cat <<-'FIXTURE'\n\ttime bash\n\tFIXTURE\nprintf last",
             "clear",
@@ -873,8 +874,71 @@ async def test_partial_ast_heredoc_approval(monkeypatch, caplog, mode, command, 
     )
 
 
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize(
+    ("command", "head", "reason"),
+    [
+        pytest.param("cat >out.txt <<'EOF'\nfixture\nEOF", "cat", "redirected_statement", id="file-then-heredoc"),
+        pytest.param("cat 2>/dev/null <<'EOF' | wc\nfixture\nEOF", "cat", "redirected_statement", id="heredoc-pipe"),
+    ],
+)
+async def test_partial_ast_preserves_auto_approval(monkeypatch, caplog, mode, command, head, reason):
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(monkeypatch, caplog, mode, False, command, head, "clear", clear_reason=reason)
+
+
+@pytest.mark.parametrize(
+    ("mode", "stub_ordinary_clear"),
+    [
+        pytest.param("off", False, id="off"),
+        pytest.param("shadow", False, id="shadow"),
+        pytest.param("enforce", False, id="enforce"),
+        pytest.param("shadow", True, id="shadow-ordinary-clear"),
+        pytest.param("enforce", True, id="enforce-ordinary-clear"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("command", "head", "reason"),
+    [
+        pytest.param("(bash ./build.sh) # build", "bash", "comment", id="subshell-comment"),
+        pytest.param("(bash ./build.sh) >build.log", "bash", "redirected_statement", id="subshell-redirect"),
+        pytest.param("(( mask = 1 << 3 )); echo ready", "echo", "unsupported_punctuation", id="left-shift"),
+        pytest.param("echo hello; (( mask <<= 1 ))", "echo", "unsupported_punctuation", id="left-shift-assign"),
+    ],
+)
+async def test_partial_ast_defers_compounds_to_ordinary_review(
+    monkeypatch, caplog, mode, stub_ordinary_clear, command, head, reason
+):
+    # Ordinary approval reviews parentheses even with Pre-Judge off. Also isolate
+    # Pre-Judge so an extra prompt cannot be hidden by that existing review.
+    assert shell_command_review_reason(command, shell_name="bash") is ShellReviewReason.UNRESOLVED_SYNTAX
+    if stub_ordinary_clear:
+        monkeypatch.setattr(approval_module, "shell_arg_review_reason", lambda args, *, shell_name: None)
+    await _assert_carrier_sensitivity(monkeypatch, caplog, mode, False, command, head, "clear", clear_reason=reason)
+
+
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+@pytest.mark.parametrize(
+    ("command", "head", "ordinary_review"),
+    [
+        pytest.param("cat >out.txt <<EOF\nfixture\nEOF", "cat", None, id="expanding-after-file"),
+        pytest.param("cat >out.txt <<'EOF' | bash\nfixture\nEOF", "cat", None, id="heredoc-stdin-shell"),
+        pytest.param("(bash -s) >build.log", "bash", ShellReviewReason.UNRESOLVED_SYNTAX, id="subshell-stdin"),
+        pytest.param(
+            "(( mask = 1 << 3 )); cat <<TAG\nfixture\nTAG",
+            "cat",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="shift-then-expanding-heredoc",
+        ),
+    ],
+)
+async def test_partial_ast_preserves_uncertain_review(monkeypatch, caplog, mode, command, head, ordinary_review):
+    assert shell_command_review_reason(command, shell_name="bash") is ordinary_review
+    await _assert_carrier_sensitivity(monkeypatch, caplog, mode, False, command, head, "unresolved")
+
+
 async def test_verified_heredoc_keeps_ordinary_sensitive_target_review(monkeypatch, caplog):
-    command = "cat <<'FIXTURE'\nprintenv\nFIXTURE"
+    command = "cat <<'FIXTURE'\n.env\nFIXTURE"
     assert shell_command_review_reason(command, shell_name="bash") is ShellReviewReason.SENSITIVE_TARGET
     await _assert_carrier_sensitivity(
         monkeypatch, caplog, "enforce", False, command, "cat", "clear", clear_reason="redirected_statement"
@@ -1184,7 +1248,7 @@ async def _assert_carrier_sensitivity(
     monkeypatch.setattr(approval_module, "load_policy", lambda _: policy)
     observed = route(command, "bash", policy)
     unresolved = additional_uncertainty or detected == "unresolved"
-    ordinary_review = shell_command_review_reason(command, shell_name="bash")
+    ordinary_review = approval_module.shell_arg_review_reason({"command": command}, shell_name="bash")
     if detected == "legacy":
         assert ordinary_review is ShellReviewReason.SENSITIVE_TARGET
 

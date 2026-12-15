@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -88,6 +89,9 @@ class _FakeExecutor:
     @property
     def approval(self):
         return self
+
+    def prepare_workspace_activation(self) -> Callable[[], None]:
+        return lambda: None
 
     @property
     def tool_events(self):

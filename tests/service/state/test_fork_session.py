@@ -389,6 +389,8 @@ async def test_fork_excludes_root_raw_http_log_and_keeps_parents_copy(
     raw_log = store.session_dir("parent") / RAW_HTTP_LOG_FILE_NAME
     raw_log.write_text('{"event":"request"}\n', encoding="utf-8")
 
+    audit = store.session_dir("parent") / "sandbox_events.jsonl"
+    audit.write_text('{"scope":"parent"}\n', encoding="utf-8")
     copied_names: list[str] = []
     real_copy2 = shutil.copy2
     real_copytree = shutil.copytree
@@ -408,6 +410,9 @@ async def test_fork_excludes_root_raw_http_log_and_keeps_parents_copy(
     assert not (store.session_dir(fork_id) / RAW_HTTP_LOG_FILE_NAME).exists()
     assert "session.json" in copied_names
     assert RAW_HTTP_LOG_FILE_NAME not in copied_names
+    assert audit.name not in copied_names
+    assert not (store.session_dir(fork_id) / audit.name).exists()
+    assert audit.read_text(encoding="utf-8") == '{"scope":"parent"}\n'
     assert raw_log.read_text(encoding="utf-8") == '{"event":"request"}\n'
 
 

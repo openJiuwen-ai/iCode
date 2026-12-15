@@ -12,12 +12,16 @@ import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.process import managed_subprocess
+
+if TYPE_CHECKING:
+    from chrys.foundation.sandbox.selection import SandboxSelection
 
 _SSH_ENV_VARS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
 _HOSTED_WORKSPACE_ENV_VARS = ("GITPOD_WORKSPACE_ID", "REPL_ID")
@@ -101,20 +105,33 @@ def can_open_new_chrys_window(env: Mapping[str, str] | None = None) -> bool:
     return can_access_local_desktop(env)
 
 
-def build_chrys_tui_argv(session_id: str) -> list[str]:
-    """Return argv that opens Chrys TUI and restores *session_id*."""
-    return [*_entrypoint_argv(), _TUI_SUBPROCESS_COMMAND, "--session", session_id]
+def build_chrys_tui_argv(session_id: str, *, sandbox_selection: SandboxSelection | None = None) -> list[str]:
+    """Return argv that opens Chrys TUI and restores *session_id*.
+
+    A sandboxed window opens a sandboxed window: the new process decides for
+    itself at start, and a ``--sandbox`` given on this one's command line would
+    otherwise be lost.
+    """
+    from chrys.foundation import guard
+
+    sandbox = guard.fork_flags(sandbox_selection) if sandbox_selection is not None else guard.fork_flags()
+    return [*_entrypoint_argv(), _TUI_SUBPROCESS_COMMAND, "--session", session_id, *sandbox]
 
 
-def build_macos_fork_argv(session_id: str) -> list[str]:
+def build_macos_fork_argv(session_id: str, *, sandbox_selection: SandboxSelection | None = None) -> list[str]:
     # The terminal host creates the child independently of this process.
     from chrys.foundation.config.settings import SESSION_ROOT_DIR_ENV_VAR, resolve_session_root_dir
 
+    tui_argv = (
+        build_chrys_tui_argv(session_id, sandbox_selection=sandbox_selection)
+        if sandbox_selection is not None
+        else build_chrys_tui_argv(session_id)
+    )
     return [
         "/usr/bin/env",
         f"HOME={Path.home()}",
         f"{SESSION_ROOT_DIR_ENV_VAR}={resolve_session_root_dir(create=False)}",
-        *build_chrys_tui_argv(session_id),
+        *tui_argv,
     ]
 
 
@@ -150,17 +167,27 @@ async def run_macos_terminal_script(script: str, *args: str) -> subprocess.Compl
         )
 
 
-async def launch_new_chrys_window(session_id: str, *, cwd: str | None = None) -> None:
+async def launch_new_chrys_window(
+    session_id: str, *, cwd: str | None = None, sandbox_selection: SandboxSelection | None = None
+) -> None:
     """Open a new local terminal window running Chrys for *session_id*."""
     if not await asyncio.to_thread(can_open_new_chrys_window):
         display_message = _TERMINAL_LAUNCH_UNAVAILABLE.bind(app=APP_DISPLAY_NAME)
         raise TerminalLaunchError(format_message(display_message), display_message=display_message)
     platform = get_platform()
     if platform.is_macos:
-        argv = await asyncio.to_thread(build_macos_fork_argv, session_id)
+        argv = (
+            await asyncio.to_thread(build_macos_fork_argv, session_id, sandbox_selection=sandbox_selection)
+            if sandbox_selection is not None
+            else await asyncio.to_thread(build_macos_fork_argv, session_id)
+        )
         await _launch_macos(argv, cwd=cwd)
         return
-    argv = build_chrys_tui_argv(session_id)
+    argv = (
+        build_chrys_tui_argv(session_id, sandbox_selection=sandbox_selection)
+        if sandbox_selection is not None
+        else build_chrys_tui_argv(session_id)
+    )
     launch = _launch_windows if platform.is_windows else _launch_linux
     await asyncio.to_thread(launch, argv, cwd=cwd)
 

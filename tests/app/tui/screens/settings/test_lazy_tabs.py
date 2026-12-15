@@ -106,7 +106,7 @@ def _tab_keys(tab_id: str) -> set[str]:
     tab = tab_by_id(tab_id)
     if tab is None:
         raise AssertionError(f"unknown tab {tab_id}")
-    return {row.key for section in tab.sections for row in section.rows}
+    return {row.key for section in tab.visible_sections for row in section.rows}
 
 
 def _projected_keys(dialog: SettingsDialog) -> set[str]:

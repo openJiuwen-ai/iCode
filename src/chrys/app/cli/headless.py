@@ -138,6 +138,18 @@ def configure_logging() -> None:
     logging.basicConfig(handlers=[logging.NullHandler()])
 
 
+def report_sandbox(*, as_json: bool = False) -> None:
+    """One stderr line saying whether reads are sandboxed (only when it was asked for)."""
+    from chrys.foundation.guard import status_line, status_report
+
+    if (line := status_line()) is not None:
+        if as_json:
+            sys.stderr.write(json.dumps({"sandbox": status_report(), "message": line}, ensure_ascii=False) + "\n")
+        else:
+            sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+
+
 def write_error(
     message: str, *, as_json: bool, code: str = "error", session_id: str | None = None, detail: str | None = None
 ) -> None:

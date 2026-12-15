@@ -79,6 +79,7 @@ from chrys.foundation.events.types import (
     AskUserTimedOut,
     BackgroundTasksChanged,
     CompactionFinished,
+    CompactionProgress,
     CompactionStarted,
     ContextCompressed,
     Error,
@@ -93,6 +94,7 @@ from chrys.foundation.events.types import (
     InvocationCascadeAborted,
     InvocationCompactionCommitted,
     InvocationCompactionFinished,
+    InvocationCompactionProgress,
     InvocationCompactionStarted,
     InvocationContentAbandoned,
     InvocationContentDelta,
@@ -1949,6 +1951,16 @@ class BackendEventHandler:
         await self._ui().add_compaction_start(event.compaction_id)
         self._ui().show_status(STATUS_COMPACTING.bind())
         s.debug("CompactionStarted", event.phase)
+
+    async def on_compaction_progress(self, event: CompactionProgress | InvocationCompactionProgress) -> None:
+        if not self.agent_running or (event.session_id or "") != self._ui().chat_session_id():
+            return
+        invocation_id = None
+        if isinstance(event, InvocationCompactionProgress):
+            if not _chat_sub_agent(event.origin):
+                return
+            invocation_id = event.origin.invocation_id
+        self._ui().update_compaction(event.compaction_id, event.sample, invocation_id)
 
     async def on_compaction_finished(self, event: CompactionFinished) -> None:
         """Finalize the live compaction card (summary note, failure, or cancel).

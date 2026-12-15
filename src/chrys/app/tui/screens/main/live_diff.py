@@ -99,7 +99,9 @@ def merge_live_mutation(
         # is treated as a content/state change at the destination path.
         net_op = "modify"
 
-    if original.before_hash is not None or latest.after_hash is not None:
+    if existed_at_start != exists_at_end:
+        net_bytes_changed = True
+    elif original.before_hash is not None or latest.after_hash is not None:
         net_bytes_changed = original.before_hash != latest.after_hash
     elif original.before_text != latest.after_text:
         net_bytes_changed = True

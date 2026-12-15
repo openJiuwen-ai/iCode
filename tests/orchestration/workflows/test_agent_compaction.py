@@ -14,9 +14,11 @@ import chrys.orchestration.workflows.agent_node_build as agent_node_module
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
+    CompactionSample,
     Event,
     InvocationCompactionCommitted,
     InvocationCompactionFinished,
+    InvocationCompactionProgress,
     InvocationCompactionStarted,
     InvocationContextPressure,
     InvocationProgress,
@@ -71,6 +73,7 @@ async def test_parallel_node_compactions_archive_reduce_context_and_publish_node
 
     for event_type in (
         InvocationCompactionStarted,
+        InvocationCompactionProgress,
         InvocationCompactionFinished,
         InvocationCompactionCommitted,
         InvocationContextPressure,
@@ -97,6 +100,7 @@ async def test_parallel_node_compactions_archive_reduce_context_and_publish_node
         # real compaction strategy, spill writer, catalog and quota machinery.
         assert self._log_dir is not None and self._log_dir.name == "debug"
         await self._publish_status_cancellable(CompactionStatus(compaction_id="compact", stage="started"))
+        await self._publish_status_cancellable(CompactionStatus("compact", "progress", sample=CompactionSample(700, 1)))
         await self._publish_retry_attempt("transient", 1, 2, 0)
         await self._publish_status_cancellable(
             CompactionStatus(compaction_id="compact", stage="finished", outcome="ok", duration_ms=12)
@@ -206,11 +210,14 @@ async def test_parallel_node_compactions_archive_reduce_context_and_publish_node
             assert [type(event) for event in node_events] == [
                 InvocationContextPressure,
                 InvocationCompactionStarted,
+                InvocationCompactionProgress,
                 InvocationRetryAttempt,
                 InvocationCompactionFinished,
                 InvocationCompactionCommitted,
             ]
-            pressure, _started, retry, finished, _committed = node_events
+            pressure, _started, progress, retry, finished, _committed = node_events
+            assert progress.origin.session_id == progress.session_id == session.session_id
+            assert progress.sample == CompactionSample(700, 1)
             assert pressure.source == "workflow_node" and pressure.side_call_token_budget == 123
             assert retry.scope == "compaction" and retry.message == "LAST_WORDS compaction: transient"
             assert finished.outcome == "ok" and finished.duration_ms == 12

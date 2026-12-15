@@ -21,12 +21,18 @@ from chrys.foundation.models.workspace import (
     WorkspaceConfirmation,
     WorkspaceDeparture,
     path_identity,
-    same_directory,
 )
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.engine.transitions import transition_committed
-from chrys.service.workspaces.paths import MissingWorkspacePrimary, resolve_workspace_directory
+from chrys.service.workspaces.paths import (
+    MissingWorkspacePrimary,
+    keeps_workspace_primary,
+    resolve_workspace_directory,
+)
+from chrys.service.workspaces.paths import (
+    resolve_reference_dirs as _resolve_reference_dirs,
+)
 from chrys.service.workspaces.registry import WORKSPACE_CHANGED as WORKSPACE_CHANGED
 from chrys.service.workspaces.registry import (
     RegistrySnapshot,
@@ -52,19 +58,6 @@ def validate_workspace_primary(path: str, *, workspace_name: str | None = None) 
     if (resolved := resolve_workspace_directory(path)) is None:
         raise MissingWorkspacePrimary(path, workspace_name=workspace_name)
     return resolved
-
-
-def _resolve_reference_dirs(workspace: Workspace) -> tuple[Workspace, tuple[str, ...]]:
-    working_dirs = []
-    missing = []
-    primary = resolve_workspace_directory(workspace.primary_cwd) if workspace.working_dirs else None
-    for directory in workspace.working_dirs:
-        if (resolved := resolve_workspace_directory(directory.path)) is None:
-            missing.append(directory.path)
-        elif primary is None or not same_directory(resolved, primary):
-            # The same physical folder as the primary, under any spelling, is not an extra root.
-            working_dirs.append(replace(directory, path=resolved))
-    return replace(workspace, working_dirs=working_dirs), tuple(missing)
 
 
 _INHERITED_WORKSPACE_MISSING = msg(
@@ -593,13 +586,10 @@ class SessionWorkspaces:
                 leaving = True
         elif session_workspace is not None:
             target = replace(session_workspace, primary_cwd=opened_cwd) if opened_cwd else session_workspace
-            if target_cwd and not (
-                target_cwd == baseline.primary_cwd
-                or (
-                    (live_plan is not None or registered_cwd is not None)
-                    and (resolved_target := resolve_workspace_directory(target_cwd)) is not None
-                    and same_directory(baseline_cwd, resolved_target)
-                )
+            if target_cwd and not keeps_workspace_primary(
+                baseline.primary_cwd,
+                target_cwd,
+                resolved_primary=baseline_cwd if live_plan is not None or registered_cwd is not None else None,
             ):
                 if require_leave_confirmation and confirmation is None:
                     raise LeaveConfirmationRequired()

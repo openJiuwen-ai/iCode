@@ -98,6 +98,7 @@ from chrys.service.agent_middleware.events.tool_error_text import tool_card_erro
 from chrys.service.mutations.pipeline import (
     abort_mutation_tracking,
     finalize_mutation_tracking,
+    observe_file_writes,
     prepare_mutation_tracking,
     settle_cancelled_tool,
 )
@@ -598,6 +599,7 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                 is_shell,
                 workspace_cwd=self._workspace_cwd,
                 coordinator=self._mutation_coordinator,
+                session_id=self._session_id,
                 tool_operation_id=tool_operation_id(_meta),
             )
             if mut_ctx.shell_capture is not None:
@@ -699,7 +701,8 @@ class SubAgentEventMiddleware(FunctionMiddleware):
             # hooks finish, the kernel must not treat the raw output as final.
             if isinstance(context.metadata, dict) and result_hooks_installed(self._hook_manager, self._extension_hooks):
                 context.metadata[HOOK_RESULT_PENDING_KEY] = True
-            await call_next()
+            with observe_file_writes(mut_ctx, self._mutation_tracker, tool_name, call_id):
+                await call_next()
         except MiddlewareTermination as stop:
             terminated = True
             stop.expose_tool_result(context)

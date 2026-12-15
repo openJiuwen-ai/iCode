@@ -319,6 +319,7 @@ def workspace_folder_path(cwd: str, path: str) -> str:
 def workspace_folder_spelling(cwd: str, path: str) -> str:
     """Make the entered path absolute while keeping symlinks."""
     try:
+        cwd = _tidy_path(cwd)
         entered = _tidy_path(os.path.expanduser(path))
         # Leading parents resolve against the open cwd. Keep parents after a named component
         # so a path such as link/../folder follows the same rules when reopened.

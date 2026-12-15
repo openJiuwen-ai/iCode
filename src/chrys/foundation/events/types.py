@@ -808,6 +808,22 @@ class InvocationProgress(InvocationEvent):
     """ACP attempts whose terminal response did not report spend."""
 
 
+@dataclass(frozen=True)
+class CompactionSample:
+    """Cumulative output in token units. A missing arrival time ends the request's rate window."""
+
+    units: int
+    arrived_at: float | None
+
+
+@dataclass(kw_only=True)
+class InvocationCompactionProgress(InvocationEvent):
+    """Numeric progress only, scoped to one nested compaction."""
+
+    compaction_id: str
+    sample: CompactionSample
+
+
 @dataclass
 class InvocationCompactionStarted(InvocationEvent):
     """Phase-4 LAST_WORDS compaction began inside a sub-agent invocation.
@@ -1025,6 +1041,21 @@ class ApprovalRequest(Event):
     """Resolved target read through a file symlink during an external write."""
 
 
+@dataclass(kw_only=True)
+class SandboxAccessDenied(Event):
+    """The file-access sandbox refused a read iCode itself attempted for a tool.
+
+    A command's own refused ``open`` is not reported: the kernel answers the
+    command directly and iCode never sees it.
+    """
+
+    path: str
+    tool: str = ""
+    outcome: str = "refused"
+    access: str = "read"
+    tool_call_id: str = ""
+
+
 @dataclass
 class ApprovalReviewed(Event):
     """Automated reviewer has finished evaluating a pending ``ApprovalRequest``.
@@ -1099,6 +1130,14 @@ class ToolCompacted(Event):
 
     last_words_generated: bool = False
     """Phase 4 only: True when a LAST_WORDS progress note was produced/updated."""
+
+
+@dataclass(kw_only=True)
+class CompactionProgress(Event):
+    """Numeric progress for the main agent's active compaction."""
+
+    compaction_id: str
+    sample: CompactionSample
 
 
 @dataclass

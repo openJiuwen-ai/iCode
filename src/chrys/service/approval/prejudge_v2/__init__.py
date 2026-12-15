@@ -393,6 +393,25 @@ def _parse_command(node: Any, data: bytes, heredoc_arguments: list[Any] | None =
     )
 
 
+def _subshell_suffix(node: Any, data: bytes) -> tuple[int, int] | None:
+    """Locate the suffix from a single command's end through its enclosing file redirects."""
+    if [child.type for child in node.children] != ["(", "command", ")"] or not covered(node, data, _HORIZONTAL):
+        return None
+    command_end = node.children[1].end_byte
+    statement = node.parent
+    if statement is None or statement.type != "redirected_statement":
+        return command_end, node.end_byte
+    if statement.children[0].id != node.id or not covered(statement, data, _HORIZONTAL):
+        return None
+    for redirect in statement.children[1:]:
+        if redirect.type != "file_redirect":
+            return None
+        destinations = redirect.children_by_field_name("destination")
+        if len(destinations) != 1 or not _bash_word_shape(destinations[0], data):
+            return None
+    return command_end, statement.end_byte
+
+
 def _literal_heredoc(node: Any, data: bytes) -> LiteralHeredoc | None:
     """Require the AST and the physical lines to agree on the quoted body."""
     children = node.children
@@ -472,6 +491,8 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
     nodes: list[CommandNode] = []
     unsupported: list[str] = []
     literal_heredocs: list[LiteralHeredoc] = []
+    subshell_suffixes: list[tuple[int, int]] = []
+    arithmetic_shift_spans: list[tuple[int, int]] = []
     heredoc_arguments: dict[int, list[Any]] = {}
     if (data[: root.start_byte] + data[root.end_byte :]).strip(_LAYOUT):
         unsupported.append("unaccounted_source")
@@ -496,16 +517,20 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
         elif not covered(node, data, _LAYOUT):
             unsupported.append("unaccounted_source")
         if node.type == "redirected_statement":
-            redirect = node.child_by_field_name("redirect")
             body = node.child_by_field_name("body")
-            if (
-                redirect is not None
-                and redirect.type == "heredoc_redirect"
-                and (literal := _literal_heredoc(redirect, data)) is not None
-            ):
+            for redirect in node.children_by_field_name("redirect"):
+                if redirect.type != "heredoc_redirect" or (literal := _literal_heredoc(redirect, data)) is None:
+                    continue
                 literal_heredocs.append(literal)
                 if body is not None and body.type == "command" and len(node.children) == 2:
                     heredoc_arguments[body.id] = _heredoc_arguments(redirect, literal, data)
+        elif node.type == "subshell":
+            if (suffix := _subshell_suffix(node, data)) is not None:
+                subshell_suffixes.append(suffix)
+        elif node.type == "binary_expression":
+            operator = node.child_by_field_name("operator")
+            if operator is not None and operator.type in {"<<", "<<="}:
+                arithmetic_shift_spans.append((operator.start_byte, operator.end_byte))
         allowed = _CONTAINER_PUNCTUATION.get(node.type, ())
         for child in reversed(node.children):
             if child.is_named:
@@ -520,7 +545,14 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
     coverage = SourceCoverage.PARTIAL if unsupported else SourceCoverage.COMPLETE
     if any(_opaque(n.prefix) for n in nodes):
         unsupported.append("opaque_carrier")
-    return Analysis(coverage, tuple(nodes), tuple(dict.fromkeys(unsupported)), tuple(literal_heredocs))
+    return Analysis(
+        coverage,
+        tuple(nodes),
+        tuple(dict.fromkeys(unsupported)),
+        literal_heredocs=tuple(literal_heredocs),
+        subshell_suffixes=tuple(subshell_suffixes),
+        arithmetic_shift_spans=tuple(arithmetic_shift_spans),
+    )
 
 
 def _ensure_bash_parser() -> None:

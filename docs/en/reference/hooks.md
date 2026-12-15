@@ -4,7 +4,7 @@ Hooks let iCode automatically run local scripts or commands when specific events
 
 > **Security notice**
 >
-> Hooks run with your current user's permissions, without tool approval or sandbox isolation. Inspect any working-directory hook configuration and its scripts before enabling it.
+> Hooks run as your user without a tool approval prompt. When the process sandbox is active, its file restrictions also apply to hook commands. Inspect any working-directory hook configuration and its scripts before enabling it.
 >
 > Hooks may receive conversation content, tool arguments, and tool results. Check for sensitive data before sending payloads to external services.
 
@@ -346,7 +346,11 @@ execution:
 | `best_effort` (default) | No retries. |
 | `durable` | Persists pending tasks and retries unfinished ones on later startup per [Global settings](#global-settings) (valid only for `async` and `fire_and_forget`; already-failed or timed-out tasks are not retried). Scripts must be idempotent. |
 
-`detach` and `delivery: durable` can be combined:
+With the process sandbox active, iCode manages the hook's input files and delivery records. The hook command runs in the calling workspace, including when you edit arguments during approval or a sub-agent triggers the hook.
+
+A detached worker in the process sandbox records the command's exit status. If iCode has already exited, it processes this receipt during the next outbox recovery before retrying unfinished tasks. A pending job with a saved working directory waits until you reopen that directory as the primary workspace. Opening another workspace does not use up retries.
+
+You can combine `detach` and `delivery: durable` as follows
 
 ```yaml
 execution:
@@ -431,7 +435,7 @@ Example (`before_tool_call` base fields):
 | `error` | `true` if the tool raised an exception; `false` on normal failure results or rejection. |
 | `failed` | `true` on exception, failure result (e.g. nonzero exit code), or rejection. |
 | `approval_rejected` | `true` when a call is rejected before execution, including when the approval request ends without a decision. |
-| `rejection_source` | Present only for rejected calls. Values are `user`, `hook`, `approval_invalidated` (the arguments changed after approval), or `approval_unanswered` (timeout, cancellation or request failure). |
+| `rejection_source` | Present only for rejected calls. Values are `user`, `hook`, `sandbox`, `approval_invalidated` (the arguments changed after approval), or `approval_unanswered` (timeout, cancellation or request failure). |
 | `hook_denied` | Present only when rejected: `true` only for hook rejection, `false` for all other rejection sources. |
 | `hook_confirmation` | Present only when a hook [asked you to confirm](#asking-you-to-confirm) and the call did not proceed: `declined`, `timed_out`, or `unavailable` (`rejection_source` is `hook`). |
 | `outcome` | Final state: `rejected`, `errored`, `failed`, or `ok`. Deduplicate per-call counts on `tool.call_id` or listen only to `after_tool_call`. |

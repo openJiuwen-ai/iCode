@@ -505,6 +505,32 @@ def _read_own_registry(tmp_path, root, session_id="sess-a"):
 
 
 class TestAbortReleasesTrace:
+    async def test_cancel_during_trace_reservation_discards_the_file(self, tmp_path, monkeypatch):
+        """Cancel before the executor can hand its reserved path to the caller."""
+        import asyncio
+
+        import chrys.service.agent_middleware  # noqa: F401  — break the pipeline<->middleware import cycle
+        from chrys.service.mutations import pipeline
+
+        tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+        tracker.start_turn(1)
+        reserved = tmp_path / "reserved.log"
+        loop = asyncio.get_running_loop()
+
+        def reserve(_directory):
+            reserved.touch()
+            # Queue cancellation before the executor posts its result.
+            loop.call_soon_threadsafe(task.cancel)
+            return ["/fake/fsatrace", trace_mod.TRACE_OPS, str(reserved), "--"], str(reserved)
+
+        monkeypatch.setattr(pipeline, "allocate_trace_file", reserve)
+        task = asyncio.create_task(
+            pipeline.prepare_mutation_tracking(tracker, "shell", {"command": "true"}, "c1", is_shell=True)
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await wait_for(lambda: not reserved.exists(), timeout=5, description="abandoned trace removed")
+
     async def test_abort_releases_wrapper_and_removes_trace(self, tmp_path, monkeypatch):
         import chrys.service.agent_middleware  # noqa: F401  — break the pipeline<->middleware import cycle
         from chrys.service.mutations.pipeline import abort_mutation_tracking, prepare_mutation_tracking

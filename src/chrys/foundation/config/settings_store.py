@@ -82,7 +82,8 @@ from chrys.foundation.config.yaml_store import (
 )
 from chrys.foundation.i18n import DisplayPath, DisplaySequence, MessageRef
 from chrys.foundation.models.workspace import path_identity
-from chrys.foundation.platform.runtime_paths import same_path
+from chrys.foundation.platform.runtime_paths import is_same_entry
+from chrys.foundation.sandbox.selection import SANDBOX_KEYS, SandboxBackend, SandboxSelection, select_backend
 
 logger = logging.getLogger(__name__)
 
@@ -209,6 +210,42 @@ class LoadedSettings:
     have overtaken: see :meth:`SettingsHandle.confirmed_overrides`.
     """
 
+    inherited_sandbox_selection: SandboxSelection | None = None
+    """The parent window's startup choice, only on loads where it masks the selector."""
+
+    requested_sandbox_selection: SandboxSelection | None = None
+    """The effective request before a fork snapshot masks it, or None if no selector was specified."""
+
+    sandbox_next_start: Mapping[str, tuple[Any, SettingOrigin]] = field(default_factory=dict)
+    """Selector values and sources before restart routing holds the running backend."""
+
+    sandbox_next_invalid: bool = False
+    """The saved selectors are invalid even if restart routing kept a usable running selection."""
+
+    sandbox_write_revision: int | None = None
+    """Writes confirmed before this reload read the files. Unset on snapshots outside the reload path."""
+
+    @property
+    def sandbox_needs_repair(self) -> bool:
+        """Whether the settings panel needs a repair even if Off is already in force."""
+        if self.sandbox_next_start:
+            if self.sandbox_next_invalid:
+                return True
+        elif not self.sealed_keys.isdisjoint(SANDBOX_KEYS):
+            return True
+        # The legacy switch falls through on invalid input instead of sealing.
+        # Don't hide a valid selection that won at another layer.
+        return any(
+            warning.key == "sandbox.files.enabled" and warning.origin.layer is Source.USER and warning.rejected
+            for warning in self.warnings
+        ) and all(self.next_source_for(key).layer is Source.DEFAULT for key in SANDBOX_KEYS)
+
+    def next_source_for(self, key: str) -> SettingOrigin:
+        """Source of a saved choice in the settings panel, including a deferred switch."""
+        if key in self.sandbox_next_start:
+            return self.sandbox_next_start[key][1]
+        return self.controlling_source_for(key)
+
     def overlay(self, layer: Source, **values: Any) -> LoadedSettings:
         """Return a copy carrying *values*, credited to *layer*.
 
@@ -318,6 +355,7 @@ class SettingsHandle:
         "_runtime",
         "_runtime_revision",
         "_runtime_versions",
+        "_sandbox_write_revision",
         "_session",
     )
 
@@ -329,6 +367,7 @@ class SettingsHandle:
         self._session: dict[str, Any] = {}
         self._runtime: dict[str, Any] = {}
         self._runtime_revision = 0
+        self._sandbox_write_revision = loaded.sandbox_write_revision or 0
         self._runtime_versions: dict[str, int] = {}
         self._confirmed: dict[str, int] = {}
         self._effective = loaded
@@ -486,14 +525,21 @@ class SettingsHandle:
             self._confirmed.pop(name, None)
         self._reapply()
 
-    def confirm_written(self, written: Mapping[str, Any]) -> None:
-        """Note which live choices reached the file: *written* maps dotted keys to the values stored.
+    @property
+    def sandbox_write_revision(self) -> int:
+        """The backend and both enable flags form one saved choice."""
+        return self._sandbox_write_revision
 
-        Checked key by key against the choice in force, so a write that a newer
-        choice has overtaken confirms nothing, and a batch can confirm part of
-        what it carried. Only the LIVE tier counts: other overrides describe a
-        launch default rather than the screen, and no reload lets go of them.
+    def confirm_written(self, written: Mapping[str, Any]) -> None:
+        """Note which sandbox and live choices reached the file: *written* maps dotted keys to the values stored.
+
+        Track the sandbox selector as one batch so a reload can retire it
+        only after reading the saved choice. Check LIVE overrides individually
+        against the choice in force. A newer edit can overtake part of a batch
+        and only matching values confirm their runtime overrides.
         """
+        if not written.keys().isdisjoint(SANDBOX_KEYS):
+            self._sandbox_write_revision += 1
         for key, value in written.items():
             name = _LIVE_FIELDS.get(key)
             if name in self._runtime and self._runtime[name] == value:
@@ -570,12 +616,44 @@ class SettingsHandle:
             self._on_change(previous.settings, loaded.settings)
 
 
+def _apply_legacy_process_file_flag(
+    values: dict[str, Any], provenance: dict[str, SettingOrigin], sealed: set[str], pins: Mapping[str, Any]
+) -> None:
+    # Normalize explicit process overrides with the same precedence as startup.
+    backend = values.get("sandbox_backend", "")
+    file_origin = provenance.get("sandbox.files.enabled")
+    if (
+        not backend
+        or file_origin is None
+        or file_origin.layer not in {Source.CLI, Source.ENV}
+        or "sandbox_enabled" in pins
+        or "sandbox.enabled" in sealed
+    ):
+        return
+    selection = select_backend(
+        backend=backend,
+        enabled=values.get("sandbox_enabled", False),
+        files_enabled=values["sandbox_files_enabled"],
+        legacy_process_flag=values["sandbox_files_enabled"],
+    )
+    if selection.problem or selection.backend != SandboxBackend.PROCESS:
+        return
+    if selection.backend != backend:
+        if "sandbox_backend" in pins or "sandbox.backend" in sealed:
+            return
+        values["sandbox_backend"] = selection.backend
+        provenance["sandbox.backend"] = file_origin
+    values["sandbox_enabled"] = selection.enabled
+    provenance["sandbox.enabled"] = file_origin
+
+
 def load_settings(
     *,
     workdir: Path | None = None,
     eval_context: EvalContext = DEFAULT_EVAL_CONTEXT,
     env: Mapping[str, str] | None = None,
     manual_reload: bool = False,
+    reload_sandbox: bool = False,
     session_scoped_model: bool = False,
     session_default_model: SessionDefaultModel | None = None,
     **pins: Any,
@@ -594,7 +672,10 @@ def load_settings(
             it afterwards would arrive after the verdicts it informs.
         env: Environment to read instead of ``os.environ``. Tests inject here;
             production passes nothing.
-        manual_reload: Read the files strictly and judge an external model edit.
+        manual_reload: Read the files strictly, judge an external model edit and
+            read the sandbox selection without the inherited fork overlay.
+        reload_sandbox: Read a saved sandbox edit without the inherited fork
+            selection, leaving model and profile reload behavior unchanged.
         session_scoped_model: With ``manual_reload``, decide the default model
             for this session from the launch and the file, without reading or
             racing the process pointer.
@@ -648,12 +729,23 @@ def load_settings(
         _workdir_layers(specs, file_layers, eval_context) if file_layers is not None else _NO_WORKDIR_LAYERS
     )
 
+    # A trusted common selector owns the backend, even when explicitly off.
+    # The project may request legacy process protection only without one.
+    common_sandbox_selection = any(
+        name == "sandbox_enabled" or not coerced.usable or bool(coerced.value)
+        for name in ("sandbox_backend", "sandbox_enabled")
+        for coerced, origin in _layers(name, specs[name], pins, source, real_process, file_layers, directory_layer)
+        if origin.layer is not Source.WORKDIR
+    )
+
     warnings: list[SettingsWarning] = list(directory_layer.warnings)
     sealed: set[str] = set()
 
     for name, entry in specs.items():
         checked_user = False
         for coerced, origin in _layers(name, entry, pins, source, real_process, file_layers, directory_layer):
+            if name == "sandbox_files_enabled" and common_sandbox_selection and origin.layer is Source.WORKDIR:
+                continue
             checked_user |= origin.layer is Source.USER
             if coerced.status is CoerceStatus.INVALID:
                 # Working directory verdicts were already reported whole in phase one
@@ -695,6 +787,53 @@ def load_settings(
                         )
                     )
 
+    fork_selection = None
+    requested_sandbox_selection = None
+    if real_process:
+        from chrys.foundation import guard
+
+        if "sandbox_files_enabled" not in pins:
+            flag = guard.startup_file_flag()
+            if flag is not None:
+                values["sandbox_files_enabled"] = flag
+                provenance["sandbox.files.enabled"] = SettingOrigin(layer=Source.CLI)
+        if not (manual_reload or reload_sandbox):
+            fork_selection = guard.startup_fork_selection()
+        if fork_selection is not None:
+            # Restart routing needs the request before the inherited selector masks it.
+            _apply_legacy_process_file_flag(values, provenance, sealed, pins)
+            backend = values.get("sandbox_backend", "")
+            files_enabled = values.get("sandbox_files_enabled", False)
+            if not sealed.isdisjoint(SANDBOX_KEYS):
+                # No backend can be selected. Preserve the rejected request
+                # separately from the inherited choice and its cleared seals.
+                requested_sandbox_selection = SandboxSelection("", False)
+            elif backend or "sandbox.enabled" in provenance or "sandbox.files.enabled" in provenance:
+                # The selector's default is not a backend change in a forked window.
+                requested_sandbox_selection = select_backend(
+                    backend=backend,
+                    enabled=values.get("sandbox_enabled", False),
+                    files_enabled=files_enabled,
+                )
+            # Apply the forked window's inherited startup snapshot across
+            # startup and ordinary workspace switches without exporting
+            # CHRYS_SANDBOX_* env vars, while letting explicit reloads read YAML.
+            if "sandbox_backend" not in pins:
+                values["sandbox_backend"] = fork_selection.backend
+                provenance["sandbox.backend"] = SettingOrigin(layer=Source.CLI)
+                sealed.discard("sandbox.backend")
+            if "sandbox_enabled" not in pins:
+                values["sandbox_enabled"] = fork_selection.enabled
+                provenance["sandbox.enabled"] = SettingOrigin(layer=Source.CLI)
+                sealed.discard("sandbox.enabled")
+            if "sandbox_files_enabled" not in pins:
+                values["sandbox_files_enabled"] = (
+                    fork_selection.backend == SandboxBackend.PROCESS and fork_selection.enabled
+                )
+                provenance["sandbox.files.enabled"] = SettingOrigin(layer=Source.CLI)
+
+    _apply_legacy_process_file_flag(values, provenance, sealed, pins)
+
     # The frontend's retry policy is a property of how Chrys was launched, not
     # a configured value, so it never appears in any file and is never saved.
     values[_FRONTEND_DEFAULT_FIELD] = eval_context.frontend_default_max_transient_retries
@@ -730,7 +869,7 @@ def load_settings(
         for name, entry in specs.items():
             if not entry.persist:
                 continue
-            if name in directory_layer.values:
+            if name in directory_layer.values and not (name == "sandbox_files_enabled" and common_sandbox_selection):
                 file_values[name] = directory_layer.values[name]
             elif entry.key in file_layers.user_yaml:
                 verdict = _user_doc_verdict(entry, file_layers.user_yaml[entry.key])
@@ -742,6 +881,8 @@ def load_settings(
     return LoadedSettings(
         settings=settings,
         workdir_identity=workdir_identity,
+        inherited_sandbox_selection=fork_selection,
+        requested_sandbox_selection=requested_sandbox_selection,
         file_values=file_values,
         file_model=file_model,
         model_edit=edit,
@@ -781,14 +922,6 @@ def _holds_skill(directory: Path, depth: int = 0) -> bool:
     return any(_holds_skill(child, depth + 1) for child in children)
 
 
-def _is_same_entry(left: Path, right: Path) -> bool:
-    """Whether two spellings name one file or folder; on a caseless disk they may differ in case."""
-    try:
-        return left.samefile(right)
-    except OSError:
-        return same_path(left, right)
-
-
 def _dormant_workdir_sources(settings: Settings, workdir: Path) -> tuple[DormantWorkdirSource, ...]:
     """The working directory hooks and skills *workdir* holds that their setting keeps unloaded.
 
@@ -799,7 +932,7 @@ def _dormant_workdir_sources(settings: Settings, workdir: Path) -> tuple[Dormant
     try:
         if not settings.workdir_hooks_enabled:
             hooks_dir = workdir / ".chrys" / "hooks"
-            if not _is_same_entry(hooks_dir, user_settings_path().parent / "hooks"):
+            if not is_same_entry(hooks_dir, user_settings_path().parent / "hooks"):
                 hooks_file = next(
                     (hooks_dir / name for name in _WORKDIR_HOOKS_FILE_NAMES if (hooks_dir / name).is_file()), None
                 )
@@ -807,8 +940,14 @@ def _dormant_workdir_sources(settings: Settings, workdir: Path) -> tuple[Dormant
                     found.append(DormantWorkdirSource(key="workdir.hooks_enabled", path=hooks_file))
         if not settings.workdir_skills_enabled:
             skills_dir = workdir / ".agents" / "skills"
-            if not _is_same_entry(skills_dir, Path.home() / ".agents" / "skills") and _holds_skill(skills_dir):
-                found.append(DormantWorkdirSource(key="workdir.skills_enabled", path=skills_dir))
+            if skills_dir.is_dir() and not is_same_entry(skills_dir, Path.home() / ".agents" / "skills"):
+                from chrys.foundation import guard
+
+                # The new workspace may still be a preview. Scope the reader
+                # to this scan without installing the candidate workspace.
+                with guard.current().workspace_reads((str(workdir),)):
+                    if _holds_skill(skills_dir):
+                        found.append(DormantWorkdirSource(key="workdir.skills_enabled", path=skills_dir))
     except OSError:
         # A notice, never a reason to fail a settings load.
         logger.debug("Could not check %s for working directory hooks or skills", workdir, exc_info=True)
@@ -891,13 +1030,18 @@ def _read_file_layers(
         # It remains the trusted USER layer; reading it a second time as an
         # untrusted WORKDIR layer would reject preferences and, with the gate
         # off, report the user's own settings as dormant working directory configuration.
-        if not _is_same_entry(candidate, yaml_path):
+        if not is_same_entry(candidate, yaml_path):
             workdir_yaml_path = workdir / ".chrys" / "settings.yaml"
             # Same empty-on-unparseable rule as the user document, read without
             # lock, backup or repair — the file lives in someone's working tree.
             gate = specs["workdir_config_enabled"]
             trusted = _user_doc_verdict(gate, values.get(gate.key)).value is True
-            workdir_doc = read_yaml_doc_readonly(candidate, strict=strict and trusted, shown_as=workdir_yaml_path) or {}
+            from chrys.foundation import guard
+
+            with guard.current().workdir_config_reads(candidate):
+                workdir_doc = (
+                    read_yaml_doc_readonly(candidate, strict=strict and trusted, shown_as=workdir_yaml_path) or {}
+                )
             settings_edit(workdir_doc)
             workdir_yaml, workdir_yaml_unknown = flatten_user_doc(workdir_doc, known_keys)
 

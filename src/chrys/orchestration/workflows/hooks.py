@@ -16,6 +16,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation import guard
 from chrys.foundation.trajectory.context import trajectory_scope
 from chrys.foundation.trajectory.event_types import RuntimeFinishReason
 from chrys.foundation.util.once_close import finish_close
@@ -39,6 +40,7 @@ class _Attachment:
     recorder: SessionTrajectory
     guard: ActiveSessionGuard
     write_lock_path: Path | None
+    roots: tuple[str, ...]
     recovery: asyncio.Task[int] | None = None
 
     def new_recorder(self) -> SessionTrajectory:
@@ -92,7 +94,12 @@ class WorkflowSessionHooks:
         # Transfer ownership before the first suspension, so cancellation during
         # attachment still leaves a valid owner for run-end and session-end.
         attachment = _Attachment(
-            manager, payload, recorder, session.guard, session.session_write_lock_path(session.session_id)
+            manager,
+            payload,
+            recorder,
+            session.guard,
+            session.session_write_lock_path(session.session_id),
+            session.workspace.roots,
         )
         self._sessions[session.session_id] = attachment
         resources.hooks_transferred = True
@@ -136,7 +143,8 @@ class WorkflowSessionHooks:
         attachment = self._sessions.pop(session_id, None)
         if attachment is None or attachment.manager is None:
             return
-        await finish_close(asyncio.create_task(self._end_session(attachment)))
+        with guard.workspace_context(attachment.roots):
+            await finish_close(asyncio.create_task(self._end_session(attachment)))
 
     async def _end_session(self, attachment: _Attachment) -> None:
         """Idle end hooks borrow the same session guard before opening a fresh writer."""

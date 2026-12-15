@@ -125,3 +125,27 @@ def test_run_summary_accounts_for_both_move_endpoints(tmp_path: Path, created_in
     assert summary[str(new)].before is None
     assert (summary[str(new)].after is not None) == (not move_back)
     assert tracker.get_session_file_summary() == {path: diff for path, diff in summary.items() if not diff.is_net_zero}
+
+
+def test_revert_workflow_runs_by_either_recorded_spelling(tmp_path: Path) -> None:
+    file = tmp_path / "note.txt"
+    file.write_text("before")
+    other = file.with_name("NOTE.txt")
+    if not other.exists() or not other.samefile(file):
+        pytest.skip("requires a case-insensitive directory")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_workflow_run("first")
+    _write(tracker, file, "middle")
+    tracker.start_workflow_run("last")
+    _write(tracker, other, "after")
+    before = tracker.serialize()
+    latest = tracker.get_rollback_plan_for_periods({WorkflowRunScope("last")})
+    assert latest.paths == {str(other)}
+    plan = tracker.get_rollback_plan_for_periods({WorkflowRunScope("last"), WorkflowRunScope("first")})
+    assert plan.paths == {str(file)}
+    selected = {str(other)}
+    assert tracker.prepare_rollback(plan, selected) == {SnapshotStore.content_hash(b"before"): b"before"}
+    results = tracker.restore_files(plan, only_paths=selected)
+    assert len(results) == 1 and results[0].ok
+    assert file.read_text() == "before"
+    assert tracker.serialize() == before

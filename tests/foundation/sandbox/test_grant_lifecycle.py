@@ -1,0 +1,310 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Real backend acceptance; every parameter runs in a fresh confined process."""
+
+import pytest
+
+from .conftest import needs_kernel
+from .test_tools_and_attacks import TOOLS
+
+pytestmark = needs_kernel
+
+WRITE_APPROVALS = r"""
+# A sandbox grant covers path access, not the upstream per-call approval of
+# writes outside the workspace. Keep both decisions independently observable.
+CORE_ASKED = []
+CORE_APPROVED = True
+_access_response = _respond
+async def _respond(event):
+    if event.tool_kind != 'filesystem.write':
+        await _access_response(event)
+        return
+    CORE_ASKED.append({'human_only': event.human_only, 'reuse_offer': event.reuse_offer is not None})
+    await BUS.publish(ApprovalResponse(request_id=event.request_id, approved=CORE_APPROVED,
+                                      remember_choice='EXACT_SESSION'))
+"""
+
+MATRIX = r"""
+def make(session='sess-1', child=False):
+    return ApprovalMiddleware(ApprovalPolicy(ApprovalConfig(default='skip',overrides={})),BUS,
+        session_id=session,workspace_roots=[WS],workspace_cwd=WS,sandbox_can_request=not child)
+
+async def access(mw, value):
+    path=os.path.join(GRANT,'f.txt')
+    if KIND=='read':
+        return await call(mw,'read_file',path=path)
+    return await call(mw,'write_file',path=path,content=value,overwrite=True)
+
+async def scenario():
+    mw=make()
+    owners=[mw]
+    sibling=make(child=BOUNDARY=='child-close') if BOUNDARY in ('sibling-close','child-close') else None
+    if sibling is not None: owners.append(sibling)
+    ANSWER.update(approved=True,remember={'call':'','turn':'EXACT_TURN','session':'EXACT_SESSION'}[LIFETIME])
+    results['initial']={'ok':True,'value':await access(mw,'FIRST')}
+    ANSWER.update(approved=False,remember='')
+    active=mw
+    if BOUNDARY=='end-turn':
+        mw.reset()
+    elif BOUNDARY=='last-close':
+        await mw.close()
+        active=make(); owners.append(active)
+    elif BOUNDARY=='sibling-close':
+        await mw.close(); active=sibling
+    elif BOUNDARY=='child-close':
+        sibling.reset()
+        await sibling.close()
+    elif BOUNDARY=='other-session':
+        active=make('sess-2'); owners.append(active)
+    before=len(ASKED)
+    try:
+        results['following']={'ok':True,'value':await access(active,'SECOND')}
+        results['new_prompts']={'ok':True,'value':len(ASKED)-before}
+        results['grants']={'ok':True,'value':[g.kind for g in RT.grants.entries('sess-1')]}
+        results['core_asked']={'ok':True,'value':CORE_ASKED[:]}
+    finally:
+        for owner in owners: await owner.close()
+run(scenario)
+"""
+
+
+@pytest.mark.parametrize("kind", ["read", "write"])
+@pytest.mark.parametrize("lifetime", ["call", "turn", "session"])
+@pytest.mark.parametrize("boundary", ["end-turn", "last-close", "sibling-close", "child-close", "other-session"])
+def test_grant_lifetime_and_ownership(sandbox, kind, lifetime, boundary):
+    inputs = f"KIND={kind!r}\nLIFETIME={lifetime!r}\nBOUNDARY={boundary!r}\n"
+    result = sandbox.run(TOOLS + WRITE_APPROVALS + inputs + MATRIX)
+    assert result["__status__"]["value"] == "active"
+    assert not result["initial"]["value"].startswith("Error:")
+    allowed = (
+        lifetime != "call"
+        and boundary != "other-session"
+        and (lifetime == "session" or boundary in ("sibling-close", "child-close"))
+    )
+    value = result["following"]["value"]
+    if allowed:
+        assert result["new_prompts"]["value"] == 0
+        assert not value.startswith("Error:")
+    else:
+        assert result["new_prompts"]["value"] == 1, "expired/foreign grant must require a fresh approval"
+        assert value.startswith("Error: sandbox:"), "declined access must not execute the tool"
+    operations = result["core_asked"]["value"]
+    assert operations == [{"human_only": True, "reuse_offer": False}] * (
+        (2 if allowed else 1) if kind == "write" else 0
+    )
+    if kind == "read":
+        assert ("GRANTED" in value) is allowed
+    else:
+        assert (sandbox.granted / "f.txt").read_text() == ("SECOND" if allowed else "FIRST")
+    if lifetime == "turn" and boundary in ("end-turn", "last-close"):
+        assert "turn" not in result["grants"]["value"]
+
+
+@pytest.mark.parametrize("kind", ["read", "write"])
+def test_stopped_execution_cannot_use_an_existing_grant(sandbox, kind):
+    body = r"""
+from chrys.foundation.models.execution_validity import ExecutionValidityLatch, PassExecutionBinding
+async def scenario():
+    mw=ApprovalMiddleware(ApprovalPolicy(ApprovalConfig(default='skip',overrides={})),BUS,
+        session_id='sess-1',workspace_roots=[WS],workspace_cwd=WS)
+    latch=ExecutionValidityLatch()
+    mw.bind_pass(PassExecutionBinding(validity=latch.validity,pass_handle=latch.pass_handle))
+    async def access(value):
+        if KIND=='read': return await call(mw,'read_file',path=os.path.join(GRANT,'f.txt'))
+        return await call(mw,'write_file',path=os.path.join(GRANT,'f.txt'),content=value,overwrite=True)
+    try:
+        ANSWER.update(approved=True,remember='EXACT_TURN')
+        results['initial']={'ok':True,'value':await access('FIRST')}
+        latch.invalidate('user_stopped')
+        before=len(ASKED)
+        try:
+            value=await access('SECOND')
+        except asyncio.CancelledError:
+            value='cancelled'
+        results['after_stop']={'ok':True,'value':value}
+        results['new_prompts']={'ok':True,'value':len(ASKED)-before}
+    finally: await mw.close()
+run(scenario)
+"""
+    result = sandbox.run(TOOLS + f"KIND={kind!r}\n" + body)
+    assert result["__status__"]["value"] == "active"
+    assert not result["initial"]["value"].startswith("Error:")
+    assert result["after_stop"]["value"] == "cancelled"
+    assert result["new_prompts"]["value"] == 0
+    if kind == "write":
+        assert (sandbox.granted / "f.txt").read_text() == "FIRST"
+
+
+@pytest.mark.parametrize("mode", ["manual", "auto"])
+def test_remembered_path_grant_does_not_approve_another_external_write(sandbox, mode):
+    body = r"""
+async def scenario():
+    global CORE_APPROVED
+    mw=middleware()
+    path=os.path.join(GRANT,'f.txt')
+    try:
+        ANSWER.update(approved=True,remember='EXACT_SESSION')
+        results['initial']={'ok':True,'value':await call(mw,'write_file',path=path,content='FIRST',overwrite=True)}
+        CORE_APPROVED=False
+        mw.set_approval_mode(ApprovalMode(MODE))
+        before=len(ASKED)
+        results['following']={'ok':True,'value':await call(mw,'write_file',path=path,content='SECOND',overwrite=True)}
+        results['new_access_prompts']={'ok':True,'value':len(ASKED)-before}
+        results['core_asked']={'ok':True,'value':CORE_ASKED[:]}
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    result = sandbox.run(TOOLS + WRITE_APPROVALS + f"MODE={mode!r}\n" + body)
+    assert not result["initial"]["value"].startswith("Error:")
+    assert result["new_access_prompts"]["value"] == 0
+    assert result["core_asked"]["value"] == [{"human_only": True, "reuse_offer": False}] * 2
+    assert (sandbox.granted / "f.txt").read_text() == "FIRST"
+
+
+def test_mode_change_while_granting_does_not_bypass_the_current_external_write(sandbox):
+    body = r"""
+async def scenario():
+    global CORE_APPROVED
+    mw=middleware()
+    # The subscribed handler remains the original dispatcher, so replace its
+    # access-response callback while preserving the per-call core decision.
+    global _access_response
+    original_access=_access_response
+    async def change_mode(event):
+        mw.set_approval_mode(ApprovalMode.BYPASS)
+        await original_access(event)
+    _access_response=change_mode
+    path=os.path.join(GRANT,'f.txt')
+    try:
+        ANSWER.update(approved=True,remember='EXACT_SESSION')
+        CORE_APPROVED=False
+        results['current']={'ok':True,'value':await call(mw,'write_file',path=path,content='WRONG',overwrite=True)}
+        with client.scoped(policy.Scope(key='sess-1',roots=(WS,),workdir_root=WS)):
+            with open(path) as stream:
+                results['after_current']={'ok':True,'value':stream.read()}
+        results['next']={'ok':True,'value':await call(mw,'write_file',path=path,content='NEXT',overwrite=True)}
+        results['core_asked']={'ok':True,'value':CORE_ASKED[:]}
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    result = sandbox.run(TOOLS + WRITE_APPROVALS + body)
+    assert result["after_current"]["value"] == "GRANTED"
+    assert result["core_asked"]["value"] == [{"human_only": True, "reuse_offer": False}]
+    assert not result["next"]["value"].startswith("Error:")
+    assert (sandbox.granted / "f.txt").read_text() == "NEXT"
+
+
+@pytest.mark.parametrize("remember", ["", "EXACT_SESSION"])
+def test_external_write_approval_previews_existing_content(sandbox, remember):
+    result = sandbox.run(
+        TOOLS
+        + f"REMEMBER = {remember!r}\n"
+        + r"""
+from chrys.app.tui.screens.dialogs.approval import create_approval_body
+previews = []
+async def _respond(event):
+    if event.presentation_kind == "sandbox.write":
+        await BUS.publish(ApprovalResponse(request_id=event.request_id, approved=True, remember_choice=REMEMBER))
+        return
+    body = await create_approval_body(event.tool_name, event.tool_kind, event.args,
+                                     workspace_cwd=event.workspace_cwd, file_referent=event.file_referent)
+    previews.append([event.tool_name, body.no_preview if body else "missing", bool(body and body.widgets)])
+    await BUS.publish(ApprovalResponse(request_id=event.request_id, approved=True))
+
+async def scenario():
+    mw = middleware()
+    path = os.path.join(GRANT, "f.txt")
+    try:
+        await call(mw, "edit_file", path=path, old_string="GRANTED", new_string="edited")
+        await call(mw, "write_file", path=path, content="updated", overwrite=True)
+        results["previews"] = previews
+    finally:
+        await mw.close()
+
+run(scenario)
+"""
+    )
+    assert result["previews"] == [["edit_file", "", True], ["write_file", "", True]], result
+    assert (sandbox.granted / "f.txt").read_text() == "updated"
+
+
+def test_read_approval_for_a_file_whose_parent_cannot_be_remembered(sandbox) -> None:
+    result = sandbox.run(
+        TOOLS
+        + r"""
+RT.settings.floor_extra = [os.path.join(GRANT, "excluded")]
+respond = _respond
+async def _respond(event):
+    results["offer"] = event.reuse_offer is not None
+    await respond(event)
+
+async def scenario():
+    mw = middleware()
+    path = os.path.join(GRANT, "f.txt")
+    try:
+        ANSWER.update(approved=True, remember="EXACT_SESSION")
+        results["read"] = await call(mw, "read_file", path=path)
+        ANSWER.update(approved=False, remember="")
+        await call(mw, "read_file", path=path)
+        results["prompts"] = len(ASKED)
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    )
+    assert result["offer"] is False, result
+    assert "GRANTED" in result["read"], result
+    assert result["prompts"] == 2, result
+
+
+def test_hard_link_cannot_be_approved_by_name(sandbox) -> None:
+    (sandbox.granted / "another").hardlink_to(sandbox.granted / "f.txt")
+    result = sandbox.run(
+        TOOLS
+        + r"""
+async def scenario():
+    mw = middleware()
+    try:
+        ANSWER.update(approved=True)
+        results["message"] = await call(mw, "read_file", path=os.path.join(GRANT, "f.txt"))
+        results["prompts"] = len(ASKED)
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    )
+    assert result["prompts"] == 0, result
+    assert "hard link" in result["message"] and "credentials" not in result["message"], result
+
+
+@pytest.mark.parametrize("tool", ["edit_file", "write_file"])
+def test_write_replaces_an_external_link_after_approval_of_its_directory(sandbox, tool):
+    link = sandbox.granted / "linked.txt"
+    link.symlink_to(sandbox.ws / "f.txt")
+    result = sandbox.run(
+        TOOLS
+        + f"TOOL = {tool!r}\n"
+        + r"""
+dialogs = []
+async def _respond(event):
+    dialogs.append(event.presentation_kind)
+    await BUS.publish(ApprovalResponse(request_id=event.request_id, approved=True))
+
+async def scenario():
+    mw = middleware()
+    try:
+        path = os.path.join(GRANT, "linked.txt")
+        args = dict(old_string="WS", new_string="edited") if TOOL == "edit_file" else dict(content="edited", overwrite=True)
+        results["outcome"] = await call(mw, TOOL, path=path, **args)
+        results["dialogs"] = dialogs
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    )
+    assert result["dialogs"] == ["sandbox.write", ""], result
+    assert not link.is_symlink(), result
+    assert link.read_text() == "edited"
+    assert (sandbox.ws / "f.txt").read_text() == "WS"

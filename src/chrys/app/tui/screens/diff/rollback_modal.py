@@ -40,7 +40,6 @@ from chrys.service.mutations.types import (
     MutationOp,
     MutationProvenance,
     RollbackExclusionReason,
-    SnapshotSkipReason,
     exclusion_reason_label,
 )
 
@@ -214,6 +213,8 @@ def _build_cumulative_entries(
     tracker: MutationTracker,
     from_turn_id: int,
     cwd: str,
+    *,
+    plan: RollbackPlan | None = None,
 ) -> list[DiffFileEntry]:
     """Aggregate per-file diffs for all turns with ``turn_id >= from_turn_id``.
 
@@ -238,63 +239,39 @@ def _build_cumulative_entries(
     if not turns:
         return []
 
+    if plan is None:
+        plan = tracker.get_rollback_plan_for_turns({t.turn_id for t in turns})
+    plan_snaps = dict(plan.entries)
     result: dict[str, FileHashDiff] = {}
-    old_paths: dict[str, str | None] = {}
+    old_paths: dict[str, str] = {}
     sources: dict[str, str] = {}
     inferred_paths: set[str] = set()
 
-    def _set_before_if_first(path: str, turn_id: int) -> tuple[str | None, SnapshotSkipReason | None]:
-        if path not in result:
-            snap = tracker.get_snapshot(path, turn_id)
-            before = snap.content_hash if snap else None
-            before_skip = snap.skip_reason if snap else None
-            result[path] = FileHashDiff(before=before, after=None, before_skip=before_skip)
-            return before, before_skip
-        return result[path].before, result[path].before_skip
-
     for turn in sorted(turns, key=lambda t: t.turn_id):
         for m in turn.mutations:
-            # Foreign rows never fold into "our" endpoints; their paths
-            # are excluded from the plan anyway (intersection below).
             if m.provenance is MutationProvenance.FOREIGN:
                 continue
-            if m.provenance is MutationProvenance.ASSUMED:
-                inferred_paths.add(m.path)
-                if m.old_path:
-                    inferred_paths.add(m.old_path)
-            before, before_skip = _set_before_if_first(m.path, turn.turn_id)
-            result[m.path] = FileHashDiff(
-                before=before, after=m.after_hash, before_skip=before_skip, after_skip=m.after_skip
-            )
-            sources[m.path] = _merge_source(sources.get(m.path, ""), m.source.value)
-            if m.old_path:
-                old_before, old_before_skip = _set_before_if_first(m.old_path, turn.turn_id)
-                result[m.old_path] = FileHashDiff(before=old_before, after=None, before_skip=old_before_skip)
-                old_paths[m.path] = m.old_path
-                sources[m.old_path] = _merge_source(sources.get(m.old_path, ""), m.source.value)
+            path = plan.path_for(m.path)
+            old = plan.path_for(m.old_path) if m.old_path else None
+            if old and old != path:
+                old_paths[path] = old
+            # The plan owns the earliest pre-image and eligibility. Fold only
+            # the latest endpoint and attribution across its verified aliases.
+            for entry in (path, old) if old and old != path else (path,):
+                snap = plan_snaps.get(entry)
+                if snap is None:
+                    continue
+                if m.provenance is MutationProvenance.ASSUMED:
+                    inferred_paths.add(entry)
+                sources[entry] = _merge_source(sources.get(entry, ""), m.source.value)
+                result[entry] = FileHashDiff(
+                    before=snap.content_hash if snap.existed else None,
+                    before_skip=snap.skip_reason,
+                    after=m.after_hash if entry == path else None,
+                    after_skip=m.after_skip if entry == path else None,
+                )
 
-    # Offer exactly what the rollback plan will act on — intersecting
-    # with the plan inherits its safety filters (non-restorable
-    # snapshots, move atomicity, foreign/contested provenance) without
-    # duplicating them.  On top of that, drop net-zero churn from the
-    # display (``is_net_zero`` is skip-aware: a skipped create is
-    # absent → exists, not net-zero).
-    plan = tracker.get_rollback_plan_for_turns({t.turn_id for t in turns})
-    plan_snaps = dict(plan.entries)
-    filtered: dict[str, FileHashDiff] = {}
-    for path, diff in result.items():
-        snap = plan_snaps.get(path)
-        if snap is None:
-            continue
-        diff = FileHashDiff(
-            before=snap.content_hash if snap.existed else None,
-            after=diff.after,
-            before_skip=snap.skip_reason,
-            after_skip=diff.after_skip,
-        )
-        if diff.is_net_zero:
-            continue
-        filtered[path] = diff
+    filtered = {path: diff for path, diff in result.items() if not diff.is_net_zero}
     if not filtered:
         return []
 
@@ -475,6 +452,8 @@ def _entries_for_target(
     tracker: MutationTracker,
     target_turn: int,
     cwd: str,
+    *,
+    plan: RollbackPlan | None = None,
 ) -> list[DiffFileEntry]:
     """Build the diff entries shown when the user previews keeping ``target_turn`` turns.
 
@@ -501,18 +480,8 @@ def _entries_for_target(
     if target_turn < 0 or not all_turns:
         return []
 
-    if target_turn == 0:
-        # "Session start" — aggregate every turn the tracker knows
-        # about.  Use the min turn_id so ``_build_cumulative_entries``
-        # doesn't skip pre-history turns that might arrive with
-        # turn_id > 1 from a restored session.
-        first_turn_id = min(t.turn_id for t in all_turns)
-        forward = _build_cumulative_entries(tracker, first_turn_id, cwd)
-    else:
-        # Keep turns 1..target_turn, discard turns with id > target_turn.
-        # Direct turn_id match — gap-safe and not tied to list ordering.
-        forward = _build_cumulative_entries(tracker, target_turn + 1, cwd)
-
+    first_turn_id = min(t.turn_id for t in all_turns) if target_turn == 0 else target_turn + 1
+    forward = _build_cumulative_entries(tracker, first_turn_id, cwd, plan=plan)
     return [_invert_entry(e) for e in forward]
 
 
@@ -522,8 +491,11 @@ def _build_preview_state(
     cwd: str,
 ) -> tuple[list[DiffFileEntry], RollbackPlan | None]:
     """Build the expensive rollback entry and plan projection off-loop."""
-    entries = filter_and_dedupe_entries(_entries_for_target(tracker, target_turn, cwd))
-    return entries, plan_for_target(tracker, target_turn)
+    plan = plan_for_target(tracker, target_turn)
+    if plan is None:
+        return [], None
+    entries = _entries_for_target(tracker, target_turn, cwd, plan=plan)
+    return filter_and_dedupe_entries(entries), plan
 
 
 class _HangingIndentVisual(Visual):

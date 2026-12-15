@@ -748,3 +748,90 @@ async def test_cleanup_receipt_before_close_remains_available_for_confirmation(
     assert receipts == [receipt]
     assert h.rejected == [] and h.failures == []
     assert settings.read_bytes() == original
+
+
+@pytest.mark.parametrize("initial", ["", "process", "jiuwenbox"])
+async def test_sandbox_changes_project_the_saved_choice_until_restart(monkeypatch, initial):
+    h = _Harness(monkeypatch, Settings(sandbox_backend=initial))
+    h.coordinator.on_written(_written(**{"sandbox.backend": "process", "sandbox.enabled": True}))
+    assert h.coordinator.restart_pending_keys() == {"sandbox.backend"}
+    assert not h.coordinator.reload_dirty()
+    h.coordinator.on_reloaded()
+    assert h.coordinator.projected_value("sandbox.enabled") is True
+    assert h.coordinator.projected_value("sandbox.backend") == "process"
+    assert not h.handle.loaded.settings.sandbox_enabled
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("workdir", [False, True])
+async def test_sandbox_panel_follows_reloaded_selection_and_origin_as_a_unit(monkeypatch, reverse, workdir):
+    from chrys.app.tui.screens.settings.provenance import provenance_view
+    from chrys.foundation.config.process_settings import install_process_settings, route_restart_settings
+
+    user = SettingOrigin(layer=Source.USER, path=Path("user/settings.yaml"))
+    project = SettingOrigin(layer=Source.WORKDIR, path=Path("project/.chrys/settings.yaml"))
+    old = LoadedSettings(
+        settings=Settings(sandbox_files_enabled=True),
+        provenance={"sandbox.files.enabled": project if workdir else user},
+    )
+    new = LoadedSettings(
+        settings=Settings(sandbox_backend="process", sandbox_enabled=not workdir),
+        provenance={"sandbox.backend": user, "sandbox.enabled": user},
+    )
+    current, candidate = (new, old) if reverse else (old, new)
+    h = _Harness(monkeypatch, current.settings, provenance=current.provenance)
+    install_process_settings(current)
+    routed, _ = route_restart_settings(candidate, current)
+    h.handle.install(routed)
+    h.coordinator.on_reloaded()
+    h.coordinator.attach_dialog(h.dialog)
+    assert h.handle.settings.sandbox_selection() == current.settings.sandbox_selection()
+    for key, expected in (
+        ("sandbox.backend", candidate.settings.sandbox_backend),
+        ("sandbox.enabled", candidate.settings.sandbox_enabled),
+        ("sandbox.files.enabled", candidate.settings.sandbox_files_enabled),
+    ):
+        assert h.coordinator.projected_value(key) == expected
+    assert bool(h.coordinator.restart_pending_keys()) is workdir
+    assert provenance_view(routed, "sandbox.files.enabled").editable is not (workdir and reverse)
+
+
+async def test_same_shell_backend_toggle_still_reloads(monkeypatch):
+    h = _Harness(monkeypatch, Settings(sandbox_backend="jiuwenbox"))
+    h.coordinator.on_written(_written(**{"sandbox.backend": "jiuwenbox", "sandbox.enabled": True}))
+    assert not h.coordinator.restart_pending_keys()
+    assert h.coordinator.reload_dirty()
+
+
+async def test_undo_sandbox_reload_preserves_other_pending_edits(monkeypatch):
+    h = _Harness(monkeypatch, Settings(sandbox_backend="jiuwenbox"))
+    for other_edit in (False, True):
+        if other_edit:
+            h.coordinator.on_written(_written(**{_RELOAD_KEY: False}))
+        for enabled in (True, False):
+            h.coordinator.on_written(_written(**{"sandbox.backend": "jiuwenbox", "sandbox.enabled": enabled}))
+            assert h.coordinator.reload_dirty() is (enabled or other_edit)
+        assert not h.coordinator.restart_pending_keys()
+
+
+@pytest.mark.parametrize("running,other", [("jiuwenbox", "process"), ("process", "jiuwenbox")])
+async def test_reopening_after_undo_keeps_off_over_a_previous_reload(monkeypatch, running, other):
+    from chrys.foundation.config.process_settings import install_process_settings, route_restart_settings
+
+    h = _Harness(monkeypatch, Settings(sandbox_backend=running))
+    initial = h.handle.loaded
+    install_process_settings(initial)
+    pending = LoadedSettings(settings=Settings(sandbox_backend=other, sandbox_enabled=True), provenance={})
+    routed, _ = route_restart_settings(pending, initial)
+    h.handle.install(routed)
+    h.coordinator.on_reloaded()
+    assert h.coordinator.restart_pending_keys()
+    h.coordinator.on_written(
+        _written(**{"sandbox.backend": running, "sandbox.enabled": False, "sandbox.files.enabled": False})
+    )
+    await h.close_and_settle()
+    h.coordinator.attach_dialog(h.dialog)
+    assert h.coordinator.projected_value("sandbox.backend") == running
+    assert h.coordinator.projected_value("sandbox.enabled") is False
+    assert not h.coordinator.restart_pending_keys()
+    assert not h.coordinator.reload_dirty()

@@ -50,6 +50,7 @@ from chrys.foundation.trajectory_timing import TRAJECTORY_TIMING_KEY
 from chrys.kernel import (
     TELEMETRY_GATE,
     ChatClientException,
+    ChatResponseUpdate,
     LastWordsCompletion,
     Message,
     ResponseStream,
@@ -59,6 +60,7 @@ from chrys.kernel import (
 )
 from chrys.kernel.client import _ClientLastWordsCompleter
 from chrys.service.llm.clients import create_client
+from chrys.service.llm.one_shot import get_final_response
 from chrys.service.llm.openai_exceptions import OpenAIContentFilterException
 from chrys.service.profiles.models.options import effective_chat_options
 from chrys.service.profiles.models.schema import API_STYLE_RESPONSES, ModelProfile
@@ -538,6 +540,48 @@ def _marked_replies(protocol: str, marker: str, *, stream: bool) -> tuple[Reply,
         response = resp_response(response_id=f"resp_{marker}", output=[resp_message(f"msg_{marker}", text)])
         return resp_replies([response], stream=stream)
     return anth_replies([anth_text(text, message_id=f"msg_{marker}")], stream=stream)
+
+
+@pytest.mark.parametrize("combo", COMBOS)
+@pytest.mark.parametrize("consumer", ["completer", "one_shot"])
+@pytest.mark.parametrize("error_type", [RuntimeError, StopAsyncIteration])
+async def test_update_callback_failure_releases_the_response(
+    combo: str, consumer: str, error_type: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case(combo, stream=True)
+    reply = _marked_replies(PROTOCOLS[combo], "note", stream=True)[0]
+    body = _StalledBody(reply.body)
+    response = httpx.Response(reply.status, headers=list(reply.headers), stream=body)
+    failure = error_type("progress callback failed")
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        response.request = request
+        return response
+
+    async def observe(update: ChatResponseUpdate) -> None:
+        if any(content.text for content in update.contents):
+            assert not body.closed
+            raise failure
+
+    async with _stack(case, httpx.MockTransport(handle), monkeypatch) as stack:
+        options = _options(case)
+        try:
+            with pytest.raises(error_type) as raised:
+                if consumer == "completer":
+                    completer = _ClientLastWordsCompleter(
+                        stack.inner.inner, stream=True, options=options, client_kwargs={}
+                    )
+                    await completer.complete_last_words_with_updates(
+                        case.messages(), "Write the note", max_output_tokens=512, on_update=observe
+                    )
+                else:
+                    await get_final_response(stack, case.messages(), stream=True, options=options, on_update=observe)
+            assert raised.value is failure
+            assert body.closed
+            assert response.is_closed
+        finally:
+            await response.aclose()
 
 
 _RESPONSE_IDS = {

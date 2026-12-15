@@ -128,6 +128,53 @@ def _is_macos() -> bool:
     return get_platform().is_macos
 
 
+def directory_normalizes_unicode(path: str) -> bool:
+    """Recognize local Mac volumes with normalization-insensitive lookup."""
+    if not _is_macos():
+        return False
+
+    import psutil
+
+    try:
+        device = os.stat(path).st_dev
+        mounts = psutil.disk_partitions(all=True)
+    except OSError, psutil.Error:
+        return False
+    # Mount paths may themselves have alternate spellings. Verify the
+    # device instead of inferring the volume from a path prefix.
+    for mount in mounts:
+        if mount.fstype in {"apfs", "hfs"}:
+            try:
+                if os.stat(mount.mountpoint).st_dev == device:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def directory_ignores_case(path: str) -> bool:
+    """Check the filesystem when an entry no longer exists to compare by identity."""
+    if _is_macos():
+        # Darwin's _PC_CASE_SENSITIVE is missing from os.pathconf_names.
+        return cast(Any, os).pathconf(path, 11) == 0
+    if not _is_windows():
+        return False
+
+    # Windows can enable case sensitivity per directory. Query the parent
+    # with FILE_READ_ATTRIBUTES and FILE_FLAG_BACKUP_SEMANTICS.
+    kernel = _windows_file_api().kernel32
+    handle = kernel.CreateFileW(path, 0x80, WINDOWS_SECURE_OPEN_SHARE_MODE, None, 3, 0x02000000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        return False
+    try:
+        flags = wintypes.DWORD()
+        # FileCaseSensitiveInfo (23), FILE_CS_FLAG_CASE_SENSITIVE_DIR (1).
+        ok = kernel.GetFileInformationByHandleEx(handle, 23, ctypes.byref(flags), ctypes.sizeof(flags))
+        return bool(ok) and not flags.value & 1
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def fsync_directory(path: Path) -> None:
     """Best-effort fsync of a directory after an atomic rename."""
     if os.name == "nt":
@@ -535,16 +582,74 @@ def _open_posix_parent(path: Path) -> tuple[int, str]:
         raise SecureFileError("Secure file path has no filename.")
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0)
-    directory_fd = os.open(absolute.anchor, flags)
     try:
-        for component in absolute.parts[1:-1]:
+        return _walk_posix_parent(absolute, Path(absolute.anchor), flags), absolute.name
+    except PermissionError:
+        # Under the file-access sandbox the walk can't open the private roots
+        # themselves (the home directory), and on Linux not even ``/``: restart
+        # at the deepest directory this process may open, or else at the
+        # shallowest ancestor it can (a confined child has no sandbox runtime
+        # to ask). Components above the start are opened by the kernel's own
+        # path walk, as any ``open`` does; only symlinks below it are refused.
+        # Unconfined, a refusal is a refusal: the walk from ``/`` stands.
+        from chrys.foundation import guard
+
+        if not guard.confined():
+            raise
+        start = guard.current().walk_start(str(absolute.parent))
+        if start is None:
+            start = _shallowest_openable(absolute, flags)
+        if start is None:
+            raise
+        return _walk_posix_parent(absolute, Path(start), flags), absolute.name
+
+
+def _shallowest_openable(absolute: Path, flags: int) -> str | None:
+    # A readable prefix (e.g. /Users) may be followed by an unreadable
+    # directory. Start the descriptor walk at the first readable directory
+    # after the last such gap, still rejecting links at every probe.
+    start = None
+    parents = absolute.parts[:-1]
+    for depth in range(2, len(parents) + 1):
+        candidate = str(Path(*parents[:depth]))
+        try:
+            fd = os.open(candidate, flags)
+        except PermissionError:
+            start = None
+            continue
+        except OSError:
+            # Let the descriptor walk report the actual component error
+            # (e.g. a missing directory), not the earlier permission failure.
+            return start
+        os.close(fd)
+        if start is None:
+            start = candidate
+    return start
+
+
+def _walk_posix_parent(absolute: Path, start: Path, flags: int) -> int:
+    # The guard returns a physical directory. An alias for that directory
+    # can have a different depth. Keep the original components below it so
+    # they still go through the no-follow walk.
+    prefix = start
+    if not absolute.parent.is_relative_to(start):
+        for ancestor in reversed(absolute.parents):
+            if ancestor.resolve() == start:
+                prefix = ancestor
+                break
+        else:
+            raise SecureFileError("Secure file parent does not match the sandbox directory.")
+    components = absolute.parent.relative_to(prefix).parts
+    directory_fd = os.open(str(start), flags)
+    try:
+        for component in components:
             next_fd = os.open(component, flags, dir_fd=directory_fd)
             os.close(directory_fd)
             directory_fd = next_fd
     except BaseException:
         os.close(directory_fd)
         raise
-    return directory_fd, absolute.name
+    return directory_fd
 
 
 @cache

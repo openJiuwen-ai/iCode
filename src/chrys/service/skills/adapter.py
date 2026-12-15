@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from chrys.foundation import guard
 from chrys.foundation.models.workspace import path_identity
 from chrys.foundation.platform.paths import is_absolute_path, resolve_cross_platform_path
 from chrys.foundation.util.abandonable import run_abandonable
@@ -354,17 +355,18 @@ async def create_skills_provider(
             merged.append(skill)
         return merged
 
+    workspace_roots = (runtime.cwd, *runtime.workspace_folders) if runtime and runtime.cwd else ()
+
+    def _scan_skills() -> tuple[list[Skill], list[SkillLoadFailure]]:
+        with guard.current().workspace_reads(workspace_roots):
+            return discover_file_skills(paths, script_extensions=script_ext)
+
     async def _load_all_skills() -> list[Skill]:
         # Runtime refreshes deliberately never capture the initial discovery scope.
         file_skills: list[Skill] = []
         failures: list[SkillLoadFailure] = []
         if paths:
-            file_skills, failures = await run_abandonable(
-                "icode-skills",
-                discover_file_skills,
-                paths,
-                script_extensions=script_ext,
-            )
+            file_skills, failures = await run_abandonable("icode-skills", _scan_skills)
         return _merge_skills(file_skills, failures)
 
     try:
@@ -386,7 +388,9 @@ async def create_skills_provider(
         if discovery_scope is None:
             await provider.initialize()
         else:
-            file_skills, failures = await discovery_scope.discover(paths, script_extensions=script_ext)
+            file_skills, failures = await discovery_scope.discover(
+                paths, script_extensions=script_ext, workspace_roots=workspace_roots
+            )
             await provider.initialize(initial_skills=_merge_skills(file_skills, failures))
     except Exception as exc:
         msg = f"Failed to discover skills: {exc}"

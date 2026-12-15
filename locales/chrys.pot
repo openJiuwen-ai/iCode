@@ -378,6 +378,13 @@ msgstr ""
 msgid "controls.reload_unknown_theme"
 msgstr ""
 
+#. English: Sandbox settings conflict. Check sandbox.backend, sandbox.enabled
+#. and sandbox.files.enabled before restarting.
+#. chrys-meta={"fingerprint":"cd2b0bfc774e42950330479a59d17255a277453b9f6c0b042d6661b00b00258a","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/state/controls.py
+msgid "controls.sandbox_conflict"
+msgstr ""
+
 #. English: Restart to apply these settings: {keys}.
 #. chrys-meta={"fingerprint":"58a78efc37d84e54f532e99c0df0973b9fbbff5223608eb47574448dbc8fc04a","multiline":false,"placeholders":["keys"]}
 #: src/chrys/orchestration/engine/state/controls.py
@@ -1829,10 +1836,58 @@ msgstr ""
 msgid "settings.rollback.snapshots_keep.label"
 msgstr ""
 
-#. English: Run shell in a sandbox
-#. chrys-meta={"fingerprint":"657cf33cf0779cc7ba4bdd5ac818e4bdcb3c9eb68e84f1656073ef2f4b2b6daa","multiline":false,"placeholders":[]}
+#. English: Sandbox backend (next start)
+#. chrys-meta={"fingerprint":"e99f13124e196648bead230fb7ce9164d5a25754365ad97fc5a66c4ac3277ad1","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.backend.label"
+msgstr ""
+
+#. English: Enable selected sandbox
+#. chrys-meta={"fingerprint":"e0fbc77f43ac67bef2e9913047eb4c9049527b8d8b5788bed988b5d0124cbc51","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
 msgid "settings.sandbox.enabled.label"
+msgstr ""
+
+#. English: Sandbox: hide paths in its logs and trajectories
+#. chrys-meta={"fingerprint":"2c81e34ab9996dcf75031847296e9a944d5cbe01669cca86ed4cec0ff788a217","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.files.audit.redact_paths.label"
+msgstr ""
+
+#. English: Sandbox: extra paths commands may read
+#. chrys-meta={"fingerprint":"4c4db386668eb2bc246f1b370f5f0cd5b9980caa5d9c2184f38bf0c040903786","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.files.commands.allow_paths.label"
+msgstr ""
+
+#. English: Sandbox: extra paths commands may change
+#. chrys-meta={"fingerprint":"f294c4709ed579553d2b1a05cfc5024b8f2b21dd25b9c5b59aebaf35f3f603e4","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.files.commands.write_paths.label"
+msgstr ""
+
+#. English: File-access sandbox (next start)
+#. chrys-meta={"fingerprint":"16ee330a654ba8e3335f8414c77b647998ed9d3df4fced2c47c739ac6d0fbda1","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.files.enabled.label"
+msgstr ""
+
+#. English: Sandbox: extra never-granted paths
+#. chrys-meta={"fingerprint":"70cf357cd596bb41e5af11ec2f6135bb8963e5d6c170103d85cc036dca06af0d","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.files.floor.extra.label"
+msgstr ""
+
+#. English: Sandbox: extra paths iCode may read
+#. chrys-meta={"fingerprint":"cf6ebf2331e4f075328302e5e4e56ff35f754d51baad88c42c786ab4a8845a8f","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.files.main.allow_paths.label"
+msgstr ""
+
+#. English: If the sandbox is unavailable
+#. chrys-meta={"fingerprint":"e4b77d384997b2eea6b74bb6413481fa24b44630086d978121da1dbddcbdabdf","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.sandbox.files.on_unavailable.label"
 msgstr ""
 
 #. English: Sandbox network
@@ -4675,6 +4730,12 @@ msgstr ""
 msgid "tui.approval.presentation.read_files"
 msgstr ""
 
+#. English: Read outside the workspace
+#. chrys-meta={"fingerprint":"fbb0a50d4871933609be0548fd38284ff33f34e076f1aeabbeb716e3dbab4334","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
+msgid "tui.approval.presentation.read_outside"
+msgstr ""
+
 #. English: Remote tool
 #. chrys-meta={"fingerprint":"f33aa17733f8d6df641b05bdfbc32e58e822baa6b6a538452f0a9703965794e0","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/dialog.py
@@ -4691,6 +4752,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"6458e49baa5ac97f6713c2e42e74f32053c25a16bfdad82ac448689f18257cd8","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/dialog.py
 msgid "tui.approval.presentation.search"
+msgstr ""
+
+#. English: Write outside the workspace
+#. chrys-meta={"fingerprint":"a4a6498465b8dca76f443511822cc3efdf776af1c4f1a8a831d35109e1891463","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
+msgid "tui.approval.presentation.write_outside"
 msgstr ""
 
 #. English: Reason (optional, sent to agent on Decline)
@@ -4735,11 +4802,24 @@ msgstr ""
 msgid "tui.approval.reuse.files"
 msgstr ""
 
+#. English: Approve alone allows only this one request; tick the box to allow
+#. the whole folder for longer.
+#. chrys-meta={"fingerprint":"ddaa2127124ef3f1d5be8ea7e4abf0d15ffc89bb969b009f073f9432f2f4b724","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
+msgid "tui.approval.reuse.once_hint"
+msgstr ""
+
 #. English: Dangerous extra flags (such as --force) will also run without
 #. asking.
 #. chrys-meta={"fingerprint":"2ad4ebd0721e33da1220e6dfcdb2401222780695c16b4145a020abc891b5ebaf","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/dialog.py
 msgid "tui.approval.reuse.prefix_warning"
+msgstr ""
+
+#. English: Don't ask again to read in this folder
+#. chrys-meta={"fingerprint":"2b7c937315d65b3a76755c0b9de9fc989fb24ed05e8a491afec4abb405343692","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
+msgid "tui.approval.reuse.read_folder"
 msgstr ""
 
 #. English: This session
@@ -4758,6 +4838,18 @@ msgstr ""
 #. chrys-meta={"fingerprint":"6e37e71d02e38f81ecec007c76eb522161280b8332d539d606163234756f1eae","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/dialog.py
 msgid "tui.approval.reuse.title"
+msgstr ""
+
+#. English: This turn
+#. chrys-meta={"fingerprint":"823faa63bd722780fe8c6c7105372225e699fa2c9d9d4f65f235eb6aa429d519","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
+msgid "tui.approval.reuse.turn"
+msgstr ""
+
+#. English: Until the agent finishes answering this message.
+#. chrys-meta={"fingerprint":"db5db7e020669474610c9fcf839218a9b4433a68516e03f8096b9871022314d1","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
+msgid "tui.approval.reuse.turn_hint"
 msgstr ""
 
 #. English: This working directory
@@ -4782,6 +4874,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"4070bea18d5c3d431186a8fd9d5f3bb84d2a19dad8d8ddf461c7911afdf7c655","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/approval/dialog.py
 msgid "tui.approval.reuse.workspace_hint"
+msgstr ""
+
+#. English: Don't ask again to write in this folder
+#. chrys-meta={"fingerprint":"47a7c2731609f8b38e6c2b93669b8da9b4c5a13561bbec41916d0cbac99f0100","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/approval/dialog.py
+msgid "tui.approval.reuse.write_folder"
 msgstr ""
 
 #. English: The risk definitions could not be loaded.
@@ -7563,6 +7661,20 @@ msgstr ""
 #. chrys-meta={"fingerprint":"3ada9701fd20d30fb4d63bd5f722d2761e57e9526cc1374fc65de6d99308c794","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/fork_session.py
 msgid "tui.fork_session.creating"
+msgstr ""
+
+#. English: The command uses settings from the new terminal. If {backend} is
+#. enabled there, omit --sandbox.
+#. chrys-meta={"fingerprint":"84022a175d3d9232cfbd62542c232e162ba450175c727aa3305004aee26f257e","multiline":false,"placeholders":["backend"]}
+#: src/chrys/app/tui/screens/dialogs/fork_session.py
+msgid "tui.fork_session.resume_hint"
+msgstr ""
+
+#. English: The process sandbox cannot open a separate terminal. Switch here or
+#. copy the command to another terminal.
+#. chrys-meta={"fingerprint":"996cb1d518bdd53ce6e45ebbd3bd479bd55fe6b402dbf92adcf20d6c787da423","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/fork_session.py
+msgid "tui.fork_session.sandbox"
 msgstr ""
 
 #. English: macOS denied permission to control the terminal.
@@ -11754,6 +11866,30 @@ msgstr ""
 msgid "tui.runtime_details.tools"
 msgstr ""
 
+#. English: 🛡
+#. chrys-meta={"fingerprint":"f67703b76f26ff71091ef8c2039b03d76dee08d23db5b2ba51a1b95712864e62","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chrome/sandbox_indicator.py
+msgid "tui.sandbox.indicator.active"
+msgstr ""
+
+#. English: 🛡 Sandbox: degraded
+#. chrys-meta={"fingerprint":"75a7cd42cf875eee126d4f52ab4ab042bec0004b7d2b1d5a25200017d5eeb869","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chrome/sandbox_indicator.py
+msgid "tui.sandbox.indicator.degraded"
+msgstr ""
+
+#. English: ⚠ Sandbox NOT active
+#. chrys-meta={"fingerprint":"a905410d53795fcb82bc49f6fee2a8bd94e8002bb7c01453cbd90cd0c92dc62c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chrome/sandbox_indicator.py
+msgid "tui.sandbox.indicator.off"
+msgstr ""
+
+#. English: File-access sandbox: {state} ({mechanism})
+#. chrys-meta={"fingerprint":"8fcacb3759952ceef1d168bc46e891f214e7f41731b887d2d7ab1e86ca6dcaba","multiline":false,"placeholders":["mechanism","state"]}
+#: src/chrys/app/tui/widgets/chrome/sandbox_indicator.py
+msgid "tui.sandbox.indicator.tooltip_state"
+msgstr ""
+
 #. English: Created fork {fork_id}
 #. chrys-meta={"fingerprint":"d8f9a61a3ba03c96e42495b958673a985513d72ee1829bf00f08ddc3d60bc9a8","multiline":false,"placeholders":["fork_id"]}
 #: src/chrys/app/tui/screens/main/session_handlers.py
@@ -12566,6 +12702,12 @@ msgstr ""
 msgid "tui.settings.hint.rollback.snapshots_keep"
 msgstr ""
 
+#. English: Restart after switching backends or changing process protection.
+#. chrys-meta={"fingerprint":"15216ce613dc0cb2885d8e0faadb32659c380a84e1ef58bf68611204fea98e87","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.hint.sandbox"
+msgstr ""
+
 #. English: Update the session title after each successful turn.
 #. chrys-meta={"fingerprint":"407e817daab632ba1d7c8a6e5aa8088608abb29e921b5fe8787b73433fe4ab19","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
@@ -12871,6 +13013,55 @@ msgstr ""
 msgid "tui.settings.reload_workflow_busy"
 msgstr ""
 
+#. English: Change sandbox protection to {mode}? This affects all workspaces.
+#. chrys-meta={"fingerprint":"ac5ba3c1f69cf44c6d1ffd3f8aa948fbeb5b204352f8419aa5d4e5336bc3004c","multiline":false,"placeholders":["mode"]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.confirm"
+msgstr ""
+
+#. English: Inherited from the parent window. Use /reload to read settings.
+#. Restart to switch backends or change process protection.
+#. chrys-meta={"fingerprint":"3cbb87444c7b9e9eebb7b9b4cd1c60b4ce9e86bbb063a07a9d379626a35a9d74","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.inherited"
+msgstr ""
+
+#. English: Invalid configuration
+#. chrys-meta={"fingerprint":"6faec77e3070f3ac08eec6e1ce53f2e681d250b6703526a49f1a3149690db90b","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.invalid"
+msgstr ""
+
+#. English: Protection
+#. chrys-meta={"fingerprint":"4f1ab633b569cfc6c52c3361c98997bc765aeccc84d1b1a0d61b3fdaed47901e","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.label"
+msgstr ""
+
+#. English: Off
+#. chrys-meta={"fingerprint":"47b5cc9919b18a330b1f5973edf0ae7bdb82c4f73839fddff4a2f8fe768ca25e","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.off"
+msgstr ""
+
+#. English: The launch options control the sandbox for this session.
+#. chrys-meta={"fingerprint":"6c00e060e2de0a3aaf8dfde6f26a4e25b56cc6ae6d5a7d6c41096d27bd455ce8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.pinned"
+msgstr ""
+
+#. English: {backend} · files and commands
+#. chrys-meta={"fingerprint":"f98286dbc740582799b893589a4b7d048fd7e24f057877ce78f8e1a2eeff79b7","multiline":false,"placeholders":["backend"]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.process"
+msgstr ""
+
+#. English: {backend} · Shell only
+#. chrys-meta={"fingerprint":"9161b169f4ef7b55f24def80cad462272f62497c61da204ae0e26a5683ee2787","multiline":false,"placeholders":["backend"]}
+#: src/chrys/app/tui/screens/settings/panes/sandbox.py
+msgid "tui.settings.sandbox.shell"
+msgstr ""
+
 #. English: Could not save settings; the store rejected: {keys}.
 #. chrys-meta={"fingerprint":"16a74971b57de5711328da353dbee3a64d24fe1089f8b419d04f51f960848eac","multiline":false,"placeholders":["keys"]}
 #: src/chrys/app/tui/screens/main/screen.py
@@ -12971,6 +13162,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"a6f676dbe1a7754d87fa0370c0d6c07595a08e6b1721f72fed7bfff7ac125348","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.section.rollback"
+msgstr ""
+
+#. English: Sandbox
+#. chrys-meta={"fingerprint":"2d57328c39be50e23df01174d7439ad822b0913f10edadfb271b429952ecf62f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.section.sandbox"
 msgstr ""
 
 #. English: Titles

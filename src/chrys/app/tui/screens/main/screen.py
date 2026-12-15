@@ -137,6 +137,7 @@ from chrys.app.tui.widgets.chrome.input_bar import (
 )
 from chrys.app.tui.widgets.chrome.prompt_card import PromptCard
 from chrys.app.tui.widgets.chrome.prompt_draft import ExpandedDraft, expand_draft
+from chrys.app.tui.widgets.chrome.sandbox_indicator import SandboxIndicator
 from chrys.app.tui.widgets.chrome.status_bar import STATUS_RESUMING, StatusBar
 from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionList
 from chrys.app.tui.widgets.editor import MESSAGE_EDITOR_MAX_CHARACTERS, EditorBufferSnapshot, EditorMode
@@ -153,6 +154,7 @@ from chrys.app.tui.widgets.trajectory import TrajectoryDashboard
 from chrys.app.tui.widgets.workflow import text as workflow_text
 from chrys.app.tui.widgets.workflow.graph import WorkflowGraph
 from chrys.app.tui.widgets.workflow.panel import WorkflowPanel
+from chrys.foundation import guard
 from chrys.foundation.config.errors import RELOAD_SESSION_CHANGED, config_error_display
 from chrys.foundation.config.settings import (
     DEFAULT_LOCALE,
@@ -335,6 +337,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         localized_binding("f9", "pick_theme", _THEMES_BINDING, priority=True),
         localized_binding("f10", "settings", _SETTINGS_BINDING, priority=True),
         localized_binding("f12", "toggle_trajectory_dashboard", _TRAJECTORY_BINDING, show=True, priority=True),
+        # Hidden from the footer keys: the sandbox indicator in the same row shows the state.
         localized_binding("ctrl+g", "toggle_sidebar", _SIDEBAR_BINDING, priority=True),
         localized_binding("pageup", "chat_page_up", _CHAT_PAGE_UP_BINDING, show=False, priority=True),
         localized_binding("pagedown", "chat_page_down", _CHAT_PAGE_DOWN_BINDING, show=False, priority=True),
@@ -1439,6 +1442,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         # while a hook it shows runs.
         with Horizontal(id="footer-row"):
             yield footer
+            if guard.status().requested:
+                yield SandboxIndicator()
             yield HookIndicator(locale_controller=self._locale_controller)
 
     async def _load_sub_agent_transcript(self, log_file: str) -> PersistedSubAgentTranscript | None:

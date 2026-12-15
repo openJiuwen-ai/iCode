@@ -29,6 +29,7 @@ from html import escape as xml_escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from chrys.foundation import guard
 from chrys.foundation.events.types import RuntimeSkillDetails
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.platform.paths import resolve_cross_platform_path
@@ -43,7 +44,7 @@ from chrys.service.skills.constants import (
     DEFAULT_SCRIPT_RESULT_MAX_TOKENS,
     RUN_SKILL_SCRIPT_TOOL_NAME,
 )
-from chrys.service.skills.loader import is_contained_skill_path
+from chrys.service.skills.loader import checked_skill_resource_path
 from chrys.service.skills.model import Skill, SkillResource, SkillScript
 from chrys.service.tools.result_metadata import tool_error
 
@@ -541,19 +542,19 @@ class ChrysSkillsProvider(ContextProvider):
                 details={"skill_name": skill_name, "resource_name": resource_name},
             )
 
-        if (
-            resource.full_path
-            and skill.path
-            and not await asyncio.to_thread(is_contained_skill_path, resource.full_path, skill.path)
-        ):
-            return tool_error(
-                "resource_path_outside_skill",
-                f"Resource '{resource_name}' resolves outside skill '{skill_name}'.",
-                details={"skill_name": skill_name, "resource_name": resource_name},
-            )
+        checked = None
+        if resource.full_path and skill.path:
+            checked = await asyncio.to_thread(checked_skill_resource_path, resource.full_path, skill.path)
+            if checked is None:
+                return tool_error(
+                    "resource_path_outside_skill",
+                    f"Resource '{resource_name}' resolves outside skill '{skill_name}'.",
+                    details={"skill_name": skill_name, "resource_name": resource_name},
+                )
 
         try:
-            text = await resource.read()
+            with guard.current().skill_resource_read(checked):
+                text = await resource.read()
         except Exception:
             logger.exception("Failed to read resource '%s' from skill '%s'", resource_name, skill_name)
             return tool_error(

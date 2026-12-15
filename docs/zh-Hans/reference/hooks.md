@@ -4,7 +4,7 @@
 
 > **安全提示**
 >
-> 钩子直接以当前用户权限运行，不经过工具审批，也不受沙箱限制。启用工作目录自带的钩子前，请先审查其配置与脚本内容。
+> 钩子以当前用户权限运行，不经过工具审批。开启进程沙箱后，钩子命令也受其文件访问限制。启用工作目录自带的钩子前，请先审查其配置与脚本内容。
 >
 > 钩子可能接收对话内容、工具参数与结果；若向外发送数据，请注意脱敏。
 
@@ -346,7 +346,11 @@ execution:
 | `best_effort`（默认） | 不重试。 |
 | `durable` | 持久化待执行任务，在后续启动时按[全局设置](#全局设置)重试未完成任务（仅支持 `async` / `fire_and_forget`；已明确失败或超时的任务不重试）。脚本须支持幂等重跑。 |
 
-`detach` 与 `delivery: durable` 可同时启用：
+开启进程沙箱时，iCode 负责管理钩子的输入文件和投递记录。即使你在审批时修改参数，或由子代理触发钩子，钩子命令也沿用调用方的工作区。
+
+进程沙箱中的后台工作进程会记录钩子命令的退出状态。如果 iCode 已经退出，下次恢复投递队列时会先处理这份记录，再重试未完成的任务。记录了工作目录的待投递任务会等到你重新将该目录作为主工作目录打开时再执行。打开其他工作区不会消耗重试次数。
+
+下面的配置同时启用了 `detach` 和 `delivery: durable`。
 
 ```yaml
 execution:
@@ -431,7 +435,7 @@ stdout 和 stderr 不作为操作决定解析，iCode 各保留首尾最多 256 
 | `error` | 工具抛出异常时为 `true`；正常返回失败结果或被拒绝时为 `false`。 |
 | `failed` | 发生异常、返回失败结果（如非零退出码）或调用被拒绝时为 `true`。 |
 | `approval_rejected` | 工具调用在执行前被拒绝时为 `true`，包括未获得审批答复的情况。 |
-| `rejection_source` | 仅在拒绝调用时出现。可选值为 `user`（用户拒绝）、`hook`（钩子拒绝）、`approval_invalidated`（审批后参数改写使授权失效）或 `approval_unanswered`（超时、取消或请求失败）。 |
+| `rejection_source` | 仅在拒绝调用时出现。可选值为 `user`（用户拒绝）、`hook`（钩子拒绝）、`sandbox`（沙箱拒绝）、`approval_invalidated`（审批后参数改写使授权失效）或 `approval_unanswered`（超时、取消或请求失败）。 |
 | `hook_denied` | 仅被拒绝时出现：仅钩子拒绝为 `true`，其他拒绝来源均为 `false`。 |
 | `hook_confirmation` | 仅经钩子[请你确认](#请你确认)且未继续时出现：`declined`、`timed_out` 或 `unavailable`（此时 `rejection_source` 为 `hook`）。 |
 | `outcome` | 调用结果状态：`rejected`（未执行）、`errored`（抛异常）、`failed`（返回失败）或 `ok`（成功）。按调用计数请以 `tool.call_id` 去重或仅监听 `after_tool_call`。 |

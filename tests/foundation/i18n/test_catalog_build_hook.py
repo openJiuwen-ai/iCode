@@ -83,7 +83,7 @@ def test_editable_build_writes_the_copy_the_editable_install_reads(tmp_path: Pat
     assert (root / i18n_mo.SOURCE_MO_PATH).read_bytes() == compiled
     [(source, target)] = build_data["force_include"].items()
     assert target == hook_module._ENGINE_PATH_NAME
-    assert Path(source).read_text(encoding="utf-8") == f"{root / 'third_party' / 'jiuwenbox' / 'src'}\n"
+    assert Path(source).read_text(encoding="utf-8") == (f"{root / 'third_party' / 'jiuwenbox' / 'src'}\n")
     hook.finalize("editable", build_data, str(tmp_path / "artifact.whl"))
     assert not Path(source).parent.exists()
     assert app.warnings == []
@@ -125,6 +125,7 @@ def test_wheel_build_force_includes_a_scratch_copy_and_removes_it(tmp_path: Path
     assert not (root / i18n_mo.SOURCE_MO_PATH).exists()
     engine = [path for path, target in included.items() if target == hook_module._ENGINE_DISTRIBUTION_PATH]
     assert engine == [str(root / "third_party" / "jiuwenbox" / "src" / "jiuwenbox")]
+
     hook.finalize("standard", build_data, str(tmp_path / "artifact.whl"))
     assert not Path(source).parent.exists()
     assert (root / "third_party" / "jiuwenbox" / "src" / "jiuwenbox" / "__init__.py").is_file()

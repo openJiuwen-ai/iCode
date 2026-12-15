@@ -153,7 +153,6 @@ class RetryCoordinator:
         self._content = content
         self._skills = skills
         self._retry_and_save = retry_and_save
-        self._preparation_handed_off = False
 
     def _open_pre_turn_preparation(self) -> PreparationTrace | None:
         """Open a session-root preparation scope before retry admission awaits."""
@@ -206,12 +205,24 @@ class RetryCoordinator:
             await self._handle_user_retry(event, preparation_tracker=preparation_tracker)
         except asyncio.CancelledError:
             preparation = preparation_tracker.preparation
-            if preparation is not None:
+            pending_owns_preparation = self._turn_state.lease.pending_retry.preparation_trace is preparation
+            if (
+                preparation is not None
+                and not preparation_tracker.preparation_handed_off
+                and not pending_owns_preparation
+                and not preparation.finished_state
+            ):
                 preparation.finished_soon(outcome=PreparationOutcome.CANCELLED)
             raise
         except BaseException:
             preparation = preparation_tracker.preparation
-            if preparation is not None:
+            pending_owns_preparation = self._turn_state.lease.pending_retry.preparation_trace is preparation
+            if (
+                preparation is not None
+                and not preparation_tracker.preparation_handed_off
+                and not pending_owns_preparation
+                and not preparation.finished_state
+            ):
                 preparation.finished_soon(outcome=PreparationOutcome.PREPARATION_FAILED)
             raise
         finally:
@@ -220,7 +231,7 @@ class RetryCoordinator:
             pending_owns_preparation = self._turn_state.lease.pending_retry.preparation_trace is preparation
             if (
                 preparation is not None
-                and not self._preparation_handed_off
+                and not preparation_tracker.preparation_handed_off
                 and not pending_owns_preparation
                 and not preparation.finished_state
             ):
@@ -332,7 +343,7 @@ class RetryCoordinator:
                 if not self._admission_owner_is_current(admission):
                     return
                 self._turn_state.lease.upsert_pending_retry_from_admission(admission, RetryInput.of(event))
-                self._preparation_handed_off = True
+                preparation_tracker.preparation_handed_off = True
                 self._turn_state.lease.release_prompt_admission(admission)
                 admission_released = True
                 transition = self._fsm.try_transition(Trigger.RETRY_REQUESTED)
@@ -403,7 +414,7 @@ class RetryCoordinator:
             if self._current.loaded is not None and self._current.loaded.bindings.state.running:
                 if self._admission_owner_is_current(admission) and self._pending_retry_request_still_accepted():
                     self._turn_state.lease.upsert_pending_retry_from_admission(admission, RetryInput.of(event))
-                    self._preparation_handed_off = True
+                    preparation_tracker.preparation_handed_off = True
                     self._turn_state.lease.release_prompt_admission(admission)
                     admission_released = True
                     self._fsm.try_transition(Trigger.RETRY_REQUESTED)
@@ -447,7 +458,7 @@ class RetryCoordinator:
                 self._turn_state.lease.run_task = asyncio.create_task(
                     self._retry_and_save(RetryInput.of(event), admission_preparation=preparation)
                 )
-                self._preparation_handed_off = True
+                preparation_tracker.preparation_handed_off = True
                 return
 
             self._history.remove_trailing_markers()
@@ -465,7 +476,7 @@ class RetryCoordinator:
             )
             if promotion.outcome == "task":
                 admission_released = True
-                self._preparation_handed_off = True
+                preparation_tracker.preparation_handed_off = True
                 if deferred_retry_note is not None:
                     scope = self._turn_state.lease.current_run_scope
                     if scope is None or scope.owner_admission_id != admission.admission_id:

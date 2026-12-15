@@ -12,6 +12,7 @@ from pathlib import Path
 from time import time
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation import guard
 from chrys.foundation.events.types import WorkflowRollbackRequest, WorkflowRollbackResult
 from chrys.foundation.models.mutation_scope import WorkflowRunScope
 from chrys.foundation.util.once_close import finish_close
@@ -49,11 +50,17 @@ async def rollback_files(
         registry_root=directory.parent / ATTRIBUTION_DIR_NAME, session_id=request.session_id
     )
 
+    roots = workspace.roots
+
     def apply() -> tuple[WorkflowRollbackResult, dict[str, Any] | None]:
+        with guard.workspace_context(roots), guard.current().workspace_reads(roots):
+            return apply_in_workspace()
+
+    def apply_in_workspace() -> tuple[WorkflowRollbackResult, dict[str, Any] | None]:
         snapshots = SnapshotStore(directory, policy=SnapshotPolicy.from_settings(settings))
         tracker = MutationTracker.deserialize(mutations, snapshots)
         cwd = workspace.primary_cwd
-        scope_paths = [cwd, *(directory.path for directory in workspace.working_dirs)]
+        scope_paths = list(roots)
         reclassified = coordinator.reclassify(tracker, force=True, fallback_root=cwd)
         periods = tracker.get_all_periods()
         target = tracker.get_period(WorkflowRunScope(request.run_id))
@@ -98,12 +105,14 @@ async def rollback_files(
             window = coordinator.open_window(scope_paths, fallback_root=cwd)
             try:
                 started = time()
-                before = {path: snapshots.probe(path) for path, _ in plan.entries}
-                if any(_file_revision(path) != revision for path, revision in revisions.items()):
-                    raise ValueError(
-                        "Files changed while preparing rollback. Review the updated plan before confirming."
-                    )
-                restored = tracker.restore_files(plan, blob_contents=blob_contents)
+                # Capture the pre-image and restore in the same workflow workspace.
+                with guard.current().session_scope(request.session_id, scope_paths, cwd):
+                    before = {path: snapshots.probe(path) for path, _ in plan.entries}
+                    if any(_file_revision(path) != revision for path, revision in revisions.items()):
+                        raise ValueError(
+                            "Files changed while preparing rollback. Review the updated plan before confirming."
+                        )
+                    restored = tracker.restore_files(plan, blob_contents=blob_contents)
                 finished = time()
                 restored_paths = {item.path for item in restored if item.changed}
                 coordinator.publish_claims(

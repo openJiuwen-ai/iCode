@@ -279,7 +279,17 @@ def _resolve(check: _Check, argument: str, workspace: Path, config_dir: Path) ->
         hint = f"validate the folder: {folder}"
         raise _StageFailed(_error("path_not_workflow", "resolve", message, file=str(target), hint=hint))
     root = target.parent
-    entry = _listed(root, target.name)
+    try:
+        entry = _listed(root, target.name)
+    except OSError as exc:
+        # Prefer the listed spelling even for cwd (notably Windows aliases).
+        # A confined validator may read its workspace but not list its parent.
+        if isinstance(exc, PermissionError) and _is_folder(info) and _same(target, workspace):
+            target = Path(os.path.realpath(target))
+            root, entry = target.parent, target
+        else:
+            message = f"cannot list workflow directory {root}: {exc}"
+            raise _StageFailed(_error("source_unreadable", "resolve", message, file=str(root))) from exc
     if entry is None:
         message = f"{target.name} is not spelled as its folder lists it; pass the name exactly as listed"
         raise _StageFailed(_error("path_not_workflow", "resolve", message, file=str(target)))
@@ -365,11 +375,8 @@ def _kind_of(root: Path, config_dir: Path) -> str:
 
 def _listed(root: Path, name: str) -> os.DirEntry[str] | None:
     """The entry of *root* spelled *name*, else the one entry that matches it ignoring case."""
-    try:
-        with os.scandir(root) as listing:
-            entries = list(listing)
-    except OSError:
-        return None
+    with os.scandir(root) as listing:
+        entries = list(listing)
     exact = [entry for entry in entries if entry.name == name]
     if exact:
         return exact[0]

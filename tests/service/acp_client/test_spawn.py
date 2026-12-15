@@ -208,3 +208,26 @@ async def test_stderr_stop_drains_buffered_bytes_before_cancelling(tmp_path: Pat
 
     assert "last words" in capture.tail
     assert (tmp_path / "stderr.log").read_bytes() == b"last words\n"
+
+
+async def test_cancelled_exec_confirmation_reaps_the_owned_process(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock
+
+    from chrys.foundation import guard
+    from chrys.service.acp_client import spawn
+
+    async def cancelled():
+        raise asyncio.CancelledError
+
+    process = Mock(spec=ManagedStdioProcess)
+    process.wait = AsyncMock(return_value=0)
+    monkeypatch.setattr(spawn, "spawn_managed_stdio_process", AsyncMock(return_value=process))
+    owner = Mock(spec=guard.Guard)
+    owner.launching_configured.return_value = nullcontext(cancelled)
+    monkeypatch.setattr(guard, "current", lambda: owner)
+    with pytest.raises(asyncio.CancelledError):
+        await spawn.spawn_acp_process(make_spec(tmp_path))
+    process.kill_tree.assert_called_once_with()
+    process.wait.assert_awaited_once_with()
+    process.close_transports.assert_called_once_with()

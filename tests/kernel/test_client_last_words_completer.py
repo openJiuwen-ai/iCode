@@ -28,6 +28,7 @@ threading and the ``_ClientLastWordsCompleter`` contract:
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, cast
 
@@ -943,6 +944,41 @@ async def test_completer_store_overrides() -> None:
     await completer.complete_last_words([Message("user", ["q"])], "I", max_output_tokens=10)
     assert plain_client.inner_calls[-1]["options"]["store"] is False
     assert live_options["store"] is True
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_completer_cancellation_during_progress_closes_the_stream(deferred: bool) -> None:
+    closed = asyncio.Event()
+
+    async def updates():
+        try:
+            yield ChatResponseUpdate(contents=[Content.from_text("note")], role="assistant")
+        finally:
+            closed.set()
+
+    response = ResponseStream(updates(), finalizer=ChatResponse.from_updates)
+
+    async def resolve():
+        return response
+
+    class Client:
+        STORES_BY_DEFAULT = False
+
+        def _inner_get_response(self, *, messages, options, stream, _chrys_request_role):
+            return resolve() if deferred else response
+
+    async def cancel(update: ChatResponseUpdate) -> None:
+        assert update.contents[0].text == "note"
+        raise asyncio.CancelledError
+
+    completer = _ClientLastWordsCompleter(Client(), stream=True, options={}, client_kwargs={})
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await completer.complete_last_words_with_updates([], "I", max_output_tokens=20, on_update=cancel)
+        assert closed.is_set()
+        assert not response._finalized
+    finally:
+        await response.aclose()
 
 
 @pytest.mark.asyncio

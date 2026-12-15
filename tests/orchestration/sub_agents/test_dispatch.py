@@ -30,8 +30,10 @@ from chrys.foundation.errors import ErrorKind
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     ApprovalAutoFulfillBlocked,
+    CompactionSample,
     InvocationCompactionCommitted,
     InvocationCompactionFinished,
+    InvocationCompactionProgress,
     InvocationCompactionStarted,
     InvocationRetryAttempt,
     InvocationStarted,
@@ -819,6 +821,12 @@ async def test_sub_agent_compaction_status_callback_publishes_current_invocation
     bus = EventBus()
     starts: list[InvocationStarted] = []
     compaction_started: list[InvocationCompactionStarted] = []
+    progress: list[InvocationCompactionProgress] = []
+
+    async def capture(event: InvocationCompactionProgress) -> None:
+        progress.append(event)
+
+    await bus.subscribe(InvocationCompactionProgress, capture)
     compaction_finished: list[InvocationCompactionFinished] = []
     compaction_committed: list[InvocationCompactionCommitted] = []
     captured_publish_status = None
@@ -878,6 +886,7 @@ async def test_sub_agent_compaction_status_callback_publishes_current_invocation
         async def execute(self) -> str:
             assert captured_publish_status is not None
             await captured_publish_status(CompactionStatus(compaction_id="c-1", stage="started"))
+            await captured_publish_status(CompactionStatus("c-1", "progress", sample=CompactionSample(125, 1)))
             await captured_publish_status(
                 CompactionStatus(
                     compaction_id="c-1",
@@ -930,7 +939,14 @@ async def test_sub_agent_compaction_status_callback_publishes_current_invocation
     assert compaction_started[0].agent_name == "Explore Agent"
     assert compaction_started[0].origin.invocation_id == starts[0].origin.invocation_id
     assert compaction_started[0].compaction_id == "c-1"
-    assert compaction_started[0].session_id == "s-1"
+    assert starts[0].origin.session_id == "s-1"
+    assert all(
+        event.session_id == starts[0].origin.session_id
+        for event in [*compaction_started, *progress, *compaction_finished, *compaction_committed]
+    )
+    assert [(event.origin, event.compaction_id, event.sample) for event in progress] == [
+        (starts[0].origin, "c-1", CompactionSample(125, 1))
+    ]
     assert len(compaction_finished) == 1
     assert compaction_finished[0].origin.invocation_id == starts[0].origin.invocation_id
     assert compaction_finished[0].compaction_id == "c-1"
