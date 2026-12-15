@@ -340,6 +340,7 @@ def test_stream_source_carrier_source(command, expected, dialect):
 
 def test_shell_sensitive_analysis_caps_pathological_unclosed_substitutions() -> None:
     """Large malformed substitution input is conservatively judged instead of rescanned quadratically."""
+    assert shell_command_review_reason("$(" * 2000, shell_name="zsh") is ShellReviewReason.UNRESOLVED_SYNTAX
     command = "$(" * 5000
     assert shell_command_review_reason(command, shell_name="zsh") is ShellReviewReason.UNRESOLVED_SYNTAX
     assert prejudge_source_may_access_sensitive_data(command, shell_name="bash") is True
@@ -368,15 +369,15 @@ def test_shell_sensitive_analysis_caps_pathological_unclosed_substitutions() -> 
         ("command exec bash -c printenv", True, False),
         ("coproc bash -c printenv", None, False),
         ('echo "$( (bash -c printenv) )"', None, False),
-        ('echo "$({ printenv; })"', None, False),
-        ('echo "$(if true; then bash -c printenv; fi)"', None, False),
+        ('echo "$({ printenv; })"', None, True),
+        ('echo "$(if true; then bash -c printenv; fi)"', None, True),
         ('echo "$(for i in 1; do xargs -0 bash -c printenv; done)"', None, False),
-        ('echo "$(! printenv)"', None, False),
+        ('echo "$(! printenv)"', None, True),
         ('echo "$(time printenv)"', True, False),
         ('echo "$(time -p x=1 printenv)"', True, False),
-        ('echo "$(x=1 printenv)"', True, False),
+        ('echo "$(x=1 printenv)"', True, True),
         ('echo "$( (cat .env) )"', None, True),
-        ('echo "$(x=1 env)"', True, False),
+        ('echo "$(x=1 env)"', True, True),
         ('echo "$(coproc fixture { printf fixture; })"', None, False),
         ('echo "$(f () { printf fixture; }; f)"', None, False),
         ('echo "$(f() { printf fixture; }; f)"', None, False),
@@ -458,6 +459,7 @@ def test_review_p2_dec07_decoded_prefix_is_checked_before_uncertainty():
     ("command", "expected"),
     [
         ("<fixture.txt time printf café", None),
+        (">| /dev/null time printf café", None),
         ('<"$FIXTURE_PATH" time printf café', None),
         ("FIXTURE_MODE=1 <fixture.txt time printf café", None),
         ("<fixture.txt FIXTURE_MODE=1 >fixture-output.txt time printf café", None),
@@ -476,6 +478,7 @@ def test_review_p2_dec07_decoded_prefix_is_checked_before_uncertainty():
         ("<<-'time' printf café time\n\tfixture time\n\ttime\n", False),
         ("<<'FIXTURE' printf café\n<<'literal' time bash\nFIXTURE\n", False),
         ("printf café <<-'FIXTURE'\n\t<<'literal' time bash\n\tFIXTURE\n", False),
+        ("printf café <<\\FIXTURE\n<<'literal' time bash\nFIXTURE\n", False),
         ("<<'FIXTURE' printf café\n<<'literal' time bash\nFIXTURE\n<fixture.txt time printf café", None),
         ("FIXTURE_MODE=time&>time printf café time", False),
         ("FIXTURE_MODE=time &>time printf café time", False),
@@ -771,3 +774,297 @@ def test_nested_indirection_beyond_recursion_limit_fails_closed():
     three_deep_benign = """bash -c 'bash -c "bash -c echo"'"""
     assert shell_command_review_reason(three_deep_benign, shell_name="bash") is None
     assert shell_command_may_access_sensitive_data(three_deep_benign, shell_name="bash") is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "'printenv'",
+        "'env'",
+        'pr""intenv',
+        r"pr\intenv",
+        "pr\\\nintenv",
+        "/usr/bin/env",
+        "/usr/bin/printenv",
+        "PRINTENV",
+        "/usr/bin/PRINTENV",
+        "ENV",
+        "PrInTeNv.EXE",
+        "LANG=C printenv",
+        "LANG=C env",
+        "FOO=1 printenv",
+        'FOO="a\nb" printenv',
+        "env -u BAR FOO=1 printenv",
+        "env -iu BAR printenv",
+        "env --unset=BAR FOO=1 printenv",
+        "env -i",
+        "env -u BAR",
+        "env FOO=1",
+        "env >/dev/null",
+        "env 2>/dev/null",
+        "ls >| /dev/null | printenv",
+        "ls >| /dev/null |& printenv",
+        "ls >|| printenv",
+        r"echo \>| printenv",
+        "ls >>| printenv",
+        "ls &>| printenv",
+        "ls <>| printenv",
+        ">| /dev/null printenv",
+        "env 2\\\n>/dev/null",
+        "env&>out",
+        "echo a\r#; printenv",
+        "env -C a\r# printenv echo",
+        "sudo -u 0 >/dev/null printenv echo",
+        "env -C 1 >/dev/null printenv echo",
+        "env -C '1'>/dev/null printenv echo",
+        "env -C 1&>out printenv echo",
+        "command printenv",
+        "command -p printenv",
+        "sudo env",
+        "sudo -u root printenv",
+        "sudo -nuroot printenv",
+        "sudo --askpass printenv",
+        "for i in 1 2; do env LANG=C; done",
+        "for i in 1 2; do sh -c 'printenv'; done",
+        "if sudo printenv; then echo ok; fi",
+        "diff <(ls a) <(printenv)",
+        "tee >(printenv) </dev/null",
+        "echo hi > >(printenv)",
+        "env FOO=<(ls) printenv",
+        "diff <(ls) <(ls) # input\nprintenv",
+        "tee >(cat); printenv",
+        "cat <<\\EOF\nhello (world)\nEOF\nprintenv",
+        r"cat <<'EOF' | echo \<<" + "\nhello (world)\nEOF\nprintenv",
+        "cat <<'END-OF-FILE'\nhello (world)\nEND-OF-FILE\nprintenv",
+        "cat <<'END.OF.FILE'\nENDXOFXFILE\nEND.OF.FILE\nprintenv",
+        "cat <<'END.OF.FILE'\nENDXOFXFILE\nprintenv",
+    ],
+)
+def test_decoded_environment_dump_requires_review(command):
+    assert shell_command_review_reason(command, shell_name="bash") is ShellReviewReason.SENSITIVE_TARGET
+    assert shell_command_may_access_sensitive_data(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env FOO=1 -u BAR printenv",
+        "env -S 'printenv'",
+        "env >\\\n>/dev/null",
+        "env > >out",
+        "env >",
+        "env > (",
+        "env > )",
+        "ls >|",
+        "ls >| | wc -l",
+        "sudo --unknown printenv",
+        "xargs --help printenv",
+        "xargs --version printenv",
+        "xargs -0 --help",
+        "xargs -n 1 --version",
+        "xargs -",
+        "xargs --eof sh",
+        "xargs --replace sh",
+        "xargs --max-lines sh",
+        "xargs -Z wc -l",
+        "xargs -n",
+        "xargs -n '' wc -l",
+        "xargs -I '' wc -l",
+        "xargs -E",
+        "xargs -E -- wc -l",
+        "xargs -E '' printenv",
+        "xargs --eof= printenv",
+        "xargs -n1 printenv",
+        "xargs -I{} env",
+        "xargs -P4 bash -c 'echo hi'",
+        "xargs -0rn1 sudo printenv",
+        "for i in 1 2; do xargs -n 1 printenv; done",
+        "diff <(ls a",
+        "diff <(ls a) <(ls b",
+        "cat <<(ls)",
+        "cat >>(ls)",
+        r"echo \<<",
+        r"cat <<'EOF' | echo \<<" + "\nhello (world)\nEOF",
+        "cat <<EOF\nhello (world)\nEOF",
+        "cat <<'EOF' | cat <<'EOF2'\nhello\nEOF\n(printenv)\nEOF2",
+        "cat <<'END.OF.FILE'\nENDXOFXFILE\nhello (world)",
+        "if command -Z git; then echo ok; fi",
+    ],
+)
+def test_uncertain_command_positions_require_review(command):
+    assert shell_command_review_reason(command, shell_name="bash") is ShellReviewReason.UNRESOLVED_SYNTAX
+
+
+@pytest.mark.parametrize("operator", ["&>", "&>>"])
+@pytest.mark.parametrize("shell", ["dash", "sh", "", "bash", "zsh", "git_bash"])
+def test_combined_output_redirect_depends_on_shell(shell, operator):
+    command = f": {operator}/dev/null printenv"
+    expected = None if shell in {"bash", "zsh", "git_bash"} else ShellReviewReason.UNRESOLVED_SYNTAX
+    assert shell_command_review_reason(command, shell_name=shell) is expected
+    assert shell_command_review_reason(f"env{operator}out", shell_name=shell) is not None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env BUILD.ID=sample",
+        "for x in 1; do 'printenv'; done",
+        "env su -c printenv",
+        "env busybox env",
+        "env eval printenv",
+        "env coproc printenv",
+        "env nice -n 10 printenv",
+        "env nice bash -c printenv",
+    ],
+)
+def test_environment_dump_or_opaque_wrapper_cannot_skip_review(command):
+    assert shell_command_may_access_sensitive_data(command, shell_name="zsh")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'echo "|" printenv',
+        "echo 'left; printenv right'",
+        "echo '>'",
+        "echo 2 >/dev/null",
+        "ls >/dev/null",
+        "ls >| /dev/null",
+        "ls 1>| /dev/null",
+        "ls >|/dev/null",
+        "ls >| /dev/null | wc -l",
+        r"echo \>| /dev/null",
+        r"echo \\>| /dev/null",
+        "xargs --help",
+        "xargs --version",
+        "xargs -E '' wc -l",
+        'xargs -E "" wc -l',
+        "xargs --eof= wc -l",
+        "xargs --eof='' wc -l",
+        "xargs -0E '' wc -l",
+        "env 2&>out",
+        "env 2&>>out",
+        "echo > '>'",
+        "echo foo\\ ",
+        "command -v printenv",
+        "command -V env",
+        "command -pv printenv",
+        "if command -v git >/dev/null; then echo ok; fi",
+        "if command -p -v git >/dev/null; then echo ok; fi",
+        "if ! command -v git >/dev/null; then echo missing; fi",
+        "while command -V git >/dev/null; do echo ok; done",
+        "if command -pv git; then echo ok; fi",
+        "env -u BAR ls",
+        "for x in 1; do echo hi; done",
+        "for i in 1 2; do xargs -n 1 wc -l; done",
+        "for i in 1 2; do LANG=C xargs -n 1 wc -l; done",
+        "if env FOO=1 true; then echo ok; fi",
+        "for i in 1 2; do env LANG=C ls; done",
+        "if sudo -n true; then echo ok; fi",
+        "if command ls; then echo ok; fi",
+        "! command ls",
+        "diff <(ls a) <(ls b)",
+        "tee >(cat) </dev/null",
+        "echo hi > >(cat)",
+        'echo "<(printenv)"',
+    ],
+)
+def test_literal_data_and_non_dump_commands_do_not_require_review(command):
+    assert shell_command_review_reason(command, shell_name="bash") is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat <<'END-OF-FILE'\nhello (world)\nEND-OF-FILE",
+        'cat <<"END-OF-FILE"\nhello (world)\nEND-OF-FILE',
+        "cat <<-'END-OF-FILE'\n\thello (world)\n\tEND-OF-FILE",
+        "cat <<'END-OF-FILE' | grep hello\nhello (world)\nEND-OF-FILE",
+        "cat <<'END.OF.FILE'\nENDXOFXFILE\nhello (world)\nEND.OF.FILE",
+        "cat <<'EOF' | grep hello\nhello (world)\nEOF",
+        "cat <<'EOF' | grep hello # literal input\nhello (world)\nEOF",
+        "cat <<'EOF' | grep '<<'\nstd::cout << f(x);\nEOF",
+        "cat <<'EOF' | grep \"<<\"\nstd::cout << f(x);\nEOF",
+        "cat <<'EOF' <<< foo\nhello (world)\nEOF",
+        "cat <<'EOF' # see << docs\nhello (world)\nEOF",
+        r"cat <<'EOF' | echo \<\<" + "\nhello (world)\nEOF",
+        "cat <<\\EOF\nhello (world)\nEOF",
+        "cat <<-\\END-OF-FILE\n\thello (world)\n\tEND-OF-FILE",
+        "cat <<'EOF'\r\nhello (world)\r\nEOF",
+        "cat <<'EOF' | grep \\\n'<<'\nhello (world)\nEOF",
+        "cat <<'EOF'\r\nhello (world)\r\nEOF\r\nls",
+        "cat <<'EOF' > notes.txt\nhello (world)\nEOF",
+        "cat <<'EOF' >| /dev/null\nhello (world)\nEOF",
+        "cd dir && cat <<'EOF'\nhello (world)\nEOF",
+        'true || cat <<"EOF" 2>/dev/null\nhello (world)\nEOF',
+        "true; cat <<-'EOF' | grep hello\n\thello (world)\n\tEOF",
+        'cat <<-"EOF" > notes.txt\n\thello (world)\n\tEOF',
+    ],
+)
+def test_literal_heredoc_skips_body(command):
+    assert shell_command_review_reason(command, shell_name="bash") is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat <<'EOF' | printenv\nhello\nEOF",
+        "cd dir && cat <<'EOF' | 'printenv'\nhello\nEOF",
+        "printenv && cat <<'EOF'\nhello\nEOF",
+        "cat <<'EOF' > .env\nhello\nEOF",
+        "ls >| .env",
+        "cat <<'EOF' | xargs --eof sh\nhello\nEOF",
+        "cat <<'EOF' | grep hello\nhello (world)\nEOF\n(printenv)",
+        "cat <<'END-OF-FILE'\nhello (world)\nEND-OF-FILE\n(printenv)",
+        "cd dir && cat <<'EOF'\nhello (world)\nEOF\nprintenv",
+        "if command printenv; then echo ok; fi",
+        "if command -p env; then echo ok; fi",
+        "if env; then echo ok; fi",
+        "for x in 1; do 'printenv'; done",
+    ],
+)
+def test_compound_commands_still_require_review(command):
+    assert shell_command_review_reason(command, shell_name="bash") is not None
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        "-n1",
+        "-P4",
+        "-I{}",
+        "-L1",
+        "-EEOF",
+        r"-d\n",
+        "-s1024",
+        "-0rn1",
+        "-0rI{}",
+        "-0P4",
+        "-n 1",
+        "-P 4",
+        "-I {}",
+        "-L 1",
+        "-E EOF",
+        "--replace={}",
+        "--max-lines=1",
+        "--eof=EOF",
+        "--max-args=1",
+        "--max-procs=4",
+        r"--delimiter=\n",
+        "--max-chars=1024",
+    ],
+)
+def test_xargs_explicit_options_preserve_benign_target(options):
+    command = f"find . -name '*.py' | xargs {options} wc -l {{}}"
+    assert shell_command_review_reason(command, shell_name="bash") is None
+
+
+def test_prejudge_retains_environment_dump_detection_for_sh():
+    assert prejudge_source_may_access_sensitive_data("printenv", shell_name="sh") is True
+
+
+def test_literal_heredoc_parentheses_do_not_hide_a_following_subshell():
+    literal = "cat <<'EOF'\nhello (world)\nEOF\n"
+    assert shell_command_review_reason(literal, shell_name="bash") is None
+    for command in ("(printenv)", literal + "(printenv)"):
+        assert shell_command_review_reason(command, shell_name="bash") is ShellReviewReason.UNRESOLVED_SYNTAX

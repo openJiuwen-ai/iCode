@@ -181,9 +181,11 @@ approval:
 - 符合可选的[结构化 Shell Pre-Judge](./prejudge.md) 用户级策略的 Bash 命令（跨智能体配置和工作区生效，在已记住审批或自动审批裁判之前放行；敏感目标检查与独立的 Shell 命令过滤器仍照常生效；返回 `DEFER` 后仍可由原有审批流程批准）。
 - 会话工作目录的 Git 仓库内、不涉及敏感目标的文件写入（可在 **设置 → 安全管控 → 审批** 关闭“允许直接修改 Git 仓库内的文件”）。
 
+设置 `approval.default: auto` 且显式设置 `approval.overrides: {}` 时，`if command -v git; then echo ok; fi` 和 `xargs -n1 wc -l` 等 Bash 命令可以免审批执行（省略 `approval.overrides` 仍会保留默认的 `shell: require` 覆盖规则）。在 `shell: require` 下，`xargs -n1 wc -l` 不符合只读免审批条件，可改用 `xargs -n 1 wc -l`。
+
 以下操作默认受安全保护，在手动和自动模式下均需审批（绕过模式会跳过保护）：
 
-- **敏感目标**：访问 `.env`、凭据、私钥等敏感文件的读写或 Shell 命令，即使位于 Git 仓库内也不自动放行。
+- **敏感目标**：访问 `.env`、凭据、私钥等敏感文件的读写或 Shell 命令，即使位于 Git 仓库内也不自动放行。输出环境变量的命令（如 `printenv` 或未指定程序的 `env`）也需要审批，即使命令名带引号或通过 `sudo` 等包装命令执行。
 - **Skill 脚本**：在本机运行，默认需要审批。启用[进程沙箱](file-sandbox.md)后，脚本的文件访问受沙箱规则限制。使用第三方 Skill 前请先审阅其脚本。
 - **网络工具**：`web_search` 和 `web_fetch` 默认需要审批（显式 `approval.overrides` 优先；服务端自带搜索不受此约束），详见[审批网络工具调用](./web-tools.md#审批网络工具调用)。
 
