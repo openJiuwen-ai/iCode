@@ -58,17 +58,23 @@ def _same_missing_entry(left: str, right: str) -> bool:
         return False
     a = left[len(parent) :].lstrip(os.sep)
     b = right[len(other_parent) :].lstrip(os.sep)
-    if not (a.isascii() and b.isascii()) and directory_normalizes_unicode(parent):
+    normalizes = not (a.isascii() and b.isascii()) and directory_normalizes_unicode(parent)
+    if normalizes:
         a, b = unicodedata.normalize("NFD", a), unicodedata.normalize("NFD", b)
     if a == b:
         return True
-    # Equal total length after folding is insufficient (e.g. ßs and sß).
-    # Require one-to-one case mappings for each differing character.
-    return (
-        len(a) == len(b)
-        and directory_ignores_case(parent)
-        and all(x == y or (len(x.casefold()) == 1 and x.casefold() == y.casefold()) for x, y in zip(a, b, strict=True))
-    )
+    if len(a) != len(b) or not directory_ignores_case(parent):
+        return False
+
+    def simple_fold(char: str) -> str:
+        folded = char.casefold()
+        # On Mac volumes, ẞ and ß share a one-character lowercase form
+        # even though both fold to "ss". Never compare expanded strings.
+        if len(folded) != 1 and normalizes:
+            folded = char.lower()
+        return folded if len(folded) == 1 else char
+
+    return all(x == y or simple_fold(x) == simple_fold(y) for x, y in zip(a, b, strict=True))
 
 
 def same_directory_entry(left: str, right: str) -> bool:

@@ -162,6 +162,7 @@ def test_saved_legacy_alias_keys_are_not_reinterpreted_after_retarget(tmp_path: 
         "delete_unicode",
         "delete_sigma",
         "delete_dotted",
+        "delete_sharp_s",
         "hardlink_unicode",
     ],
 )
@@ -174,6 +175,8 @@ def test_rollback_across_entry_spellings_after_resume(tmp_path: Path, ending: st
         target, alias = tmp_path / "Café", tmp_path / "Cafe\u0301"
     if ending == "delete_sigma":
         target, alias = tmp_path / "Σ.txt", tmp_path / "ς.txt"
+    if ending == "delete_sharp_s":
+        target, alias = tmp_path / "ẞ.txt", tmp_path / "ß.txt"
     if ending == "delete_dotted":
         target, alias = tmp_path / "İ.txt", tmp_path / "i\u0307.txt"
     target.write_bytes(b"original")
@@ -257,11 +260,14 @@ def test_rollback_after_case_variant_directory_is_removed(tmp_path: Path) -> Non
     assert first.read_bytes() == b"original"
 
 
+@pytest.mark.parametrize("normalizes", [False, True])
 def test_missing_names_do_not_assume_multicharacter_case_expansion(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, normalizes: bool
 ) -> None:
     from chrys.service.mutations import path_identity
 
     monkeypatch.setattr(path_identity, "directory_ignores_case", lambda _: True)
-    monkeypatch.setattr(path_identity, "directory_normalizes_unicode", lambda _: False)
+    monkeypatch.setattr(path_identity, "directory_normalizes_unicode", lambda _: normalizes)
     assert not path_identity.same_directory_entry(str(tmp_path / "ßs"), str(tmp_path / "sß"))
+    assert not path_identity.same_directory_entry(str(tmp_path / "ß"), str(tmp_path / "ss"))
+    assert path_identity.same_directory_entry(str(tmp_path / "ẞΣ"), str(tmp_path / "ßς")) is normalizes
