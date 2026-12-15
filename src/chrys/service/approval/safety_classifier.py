@@ -11,6 +11,7 @@ import re
 import shlex
 from collections.abc import Iterable, Mapping, Sequence
 from enum import StrEnum
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal
 
 from chrys.service.tools.builtins.shell_filter import approval_shell_words
@@ -384,8 +385,7 @@ def _posix_source_parts(
         head = node.source_span[0]
         if left == head and not _is_potential_carrier(normalize_executable_name(node.argv[0])):
             return
-        # Only a complete AST command occupying the rest of the segment can
-        # establish where the compound prefix leads.
+        # The segment ends at the command or its verified subshell suffix.
         known_position = left <= head and _COMPOUND_PREFIX_RE.fullmatch(command, left, head) is not None
         segments.append((segment, known_position))
 
@@ -1175,10 +1175,14 @@ def prejudge_source_may_access_sensitive_data(
     if analysis.coverage_complete:
         return False
 
-    # An AST-proven redirect is not an argv token. Keep other header text
-    # available for the fallback, including arguments after the redirect.
-    fallback = _blank_source_spans(source, (heredoc.redirect_span for heredoc in analysis.literal_heredocs))
+    # Hide only verified heredoc openers and arithmetic shift operators.
+    # Keep trailing arguments, operands and substitutions visible to the fallback.
+    openers = (heredoc.redirect_span for heredoc in analysis.literal_heredocs)
+    fallback = _blank_source_spans(source, chain(openers, analysis.arithmetic_shift_spans))
     known_commands = {node.source_span[1]: node for node in analysis.executable_nodes if node.argv}
+    for command_end, enclosing_end in analysis.subshell_suffixes:
+        if command_end in known_commands:
+            known_commands[enclosing_end] = known_commands[command_end]
     return _posix_command_indirection_may_access_sensitive_data(
         fallback,
         shell_name=shell_name,

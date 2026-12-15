@@ -873,6 +873,38 @@ async def test_partial_ast_heredoc_approval(monkeypatch, caplog, mode, command, 
     )
 
 
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize(
+    ("command", "head", "reason"),
+    [
+        pytest.param("cat >out.txt <<'EOF'\nfixture\nEOF", "cat", "redirected_statement", id="file-then-heredoc"),
+        pytest.param("cat 2>/dev/null <<'EOF' | wc\nfixture\nEOF", "cat", "redirected_statement", id="heredoc-pipe"),
+        pytest.param("(bash ./build.sh) # build", "bash", "comment", id="subshell-comment"),
+        pytest.param("(bash ./build.sh) >build.log", "bash", "redirected_statement", id="subshell-redirect"),
+        pytest.param("(( mask = 1 << 3 )); echo ready", "echo", "unsupported_punctuation", id="left-shift"),
+        pytest.param("echo hello; (( mask <<= 1 ))", "echo", "unsupported_punctuation", id="left-shift-assign"),
+    ],
+)
+async def test_partial_ast_preserves_auto_approval(monkeypatch, caplog, mode, command, head, reason):
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(monkeypatch, caplog, mode, False, command, head, "clear", clear_reason=reason)
+
+
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+@pytest.mark.parametrize(
+    ("command", "head"),
+    [
+        pytest.param("cat >out.txt <<EOF\nfixture\nEOF", "cat", id="expanding-after-file"),
+        pytest.param("cat >out.txt <<'EOF' | bash\nfixture\nEOF", "cat", id="heredoc-stdin-shell"),
+        pytest.param("(bash -s) >build.log", "bash", id="subshell-stdin"),
+        pytest.param("(( mask = 1 << 3 )); cat <<TAG\nfixture\nTAG", "cat", id="shift-then-expanding-heredoc"),
+    ],
+)
+async def test_partial_ast_preserves_uncertain_review(monkeypatch, caplog, mode, command, head):
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(monkeypatch, caplog, mode, False, command, head, "unresolved")
+
+
 async def test_verified_heredoc_keeps_ordinary_sensitive_target_review(monkeypatch, caplog):
     command = "cat <<'FIXTURE'\nprintenv\nFIXTURE"
     assert shell_command_review_reason(command, shell_name="bash") is ShellReviewReason.SENSITIVE_TARGET
