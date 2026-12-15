@@ -574,14 +574,14 @@ _WINDOWS_COMPUTE_PATH_UPDATE_PS = (
     '$inQuote = $false; $buf = ""; $entries = @(); '
     "for ($i = 0; $i -lt $p.Length; $i++) { "
     "$ch = $p[$i]; "
-    'if ($ch -eq \'"\') { $inQuote = -not $inQuote; $buf += $ch } '
+    "if ($ch -eq '\"') { $inQuote = -not $inQuote; $buf += $ch } "
     'elseif ($ch -eq ";" -and -not $inQuote) { $entries += $buf; $buf = "" } '
     "else { $buf += $ch } "
     "} "
     "$entries += $buf; "
     "foreach ($entry in $entries) { "
     "$e = $entry.Trim(); "
-    'if ($e.Length -ge 2 -and $e.StartsWith(\'"\') -and $e.EndsWith(\'"\')) { '
+    "if ($e.Length -ge 2 -and $e.StartsWith('\"') -and $e.EndsWith('\"')) { "
     "$e = $e.Substring(1, $e.Length - 2) "
     "} "
     'if ($e -and $e.TrimEnd("\\") -eq $dir) { $found = $true; break } '

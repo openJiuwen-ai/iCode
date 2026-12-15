@@ -1062,7 +1062,7 @@ def test_windows_path_update_powershell_logic(
         '$ErrorActionPreference = "Stop"; '
         '$p = [Environment]::GetEnvironmentVariable("ICODE_TEST_PATH", "Process"); '
         + installer._WINDOWS_COMPUTE_PATH_UPDATE_PS
-        + '$wrote = $false; '
+        + "$wrote = $false; "
         + 'if (-not $found) { [Environment]::SetEnvironmentVariable("ICODE_TEST_PATH", $updated, "Process"); $wrote = $true }; '
         + '$final = [Environment]::GetEnvironmentVariable("ICODE_TEST_PATH", "Process"); '
         + '@{ found = $found; wrote = $wrote; updated = if ($null -eq $final) { "" } else { $final } } | ConvertTo-Json -Compress'
