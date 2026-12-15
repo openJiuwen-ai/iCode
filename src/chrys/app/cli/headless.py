@@ -150,6 +150,22 @@ def report_sandbox(*, as_json: bool = False) -> None:
         sys.stderr.flush()
 
 
+def _json_text(payload: dict[str, str]) -> str:
+    """Serialize *payload*, spelling any character UTF-8 cannot carry.
+
+    A POSIX path may hold surrogateescape code points. ``ensure_ascii=False`` writes
+    them raw, and stderr is reconfigured with ``errors="replace"``, which turns each
+    into ``?`` -- the record still parses but no longer names the file. Falling back
+    to ASCII escapes keeps the bytes pure ASCII and round-trips through ``json.loads``.
+    """
+    text = json.dumps(payload, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(payload, ensure_ascii=True)
+    return text
+
+
 def write_error(
     message: str, *, as_json: bool, code: str = "error", session_id: str | None = None, detail: str | None = None
 ) -> None:
@@ -161,7 +177,7 @@ def write_error(
             # batch runner locate and export the trajectory from JSON output
             # alone.
             payload["session_id"] = session_id
-        sys.stderr.write(json.dumps(payload, ensure_ascii=False))
+        sys.stderr.write(_json_text(payload))
         sys.stderr.write("\n")
         return
     sys.stderr.write(f"Error: {sanitize_legacy_scalar(message)}\n")
@@ -171,7 +187,7 @@ def write_error(
 
 def write_warning(message: str, *, as_json: bool, code: str = "warning") -> None:
     if as_json:
-        sys.stderr.write(json.dumps({"warning": message, "code": code}, ensure_ascii=False))
+        sys.stderr.write(_json_text({"warning": message, "code": code}))
         sys.stderr.write("\n")
         return
     sys.stderr.write(f"Warning: {sanitize_legacy_scalar(message)}\n")
