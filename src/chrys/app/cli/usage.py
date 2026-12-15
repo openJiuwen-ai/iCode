@@ -18,6 +18,7 @@ from chrys.app.parsing import SanitizingArgumentParser
 from chrys.app.tui.util.formatting import format_compact_count
 from chrys.foundation.branding import APP_COMMAND, APP_DISPLAY_NAME
 from chrys.foundation.config.settings import resolve_sessions_dir
+from chrys.foundation.config.warnings import settings_warning_events
 from chrys.foundation.platform import get_platform
 from chrys.foundation.trajectory.envelope import ActorRole
 from chrys.orchestration.startup import bootstrap_runtime
@@ -114,10 +115,13 @@ def _resolve_date_bounds(
     until: date | None,
 ) -> tuple[date, date]:
     today = report.today
-    if since is not None or until is not None:
-        start = since or report.first_day or today
-        end = until or today
-        return start, end
+    if since is not None and until is not None:
+        return since, until
+    if since is not None:
+        return since, max(since, today)
+    if until is not None:
+        start = min(report.first_day, until) if report.first_day is not None else until
+        return start, until
 
     preset = range_preset or _DEFAULT_RANGE
     if preset == "today":
@@ -239,7 +243,9 @@ def _format_speed(speed: float | None) -> str:
 
 
 def _load_report() -> UsageReport:
-    bootstrap_runtime(configure_stdio=True, setup_telemetry=False)
+    bootstrap = bootstrap_runtime(configure_stdio=True, setup_telemetry=False)
+    for warning in (*bootstrap.warnings, *settings_warning_events(bootstrap.loaded)):
+        sys.stderr.write(f"Warning: {warning.message}\n")
     model_registry = ModelProfileRegistry()
     model_registry.load_all()
     profile_names = {profile.id: profile.name for profile in model_registry.list_profiles()}
@@ -318,8 +324,6 @@ def main(argv: list[str] | None = None) -> int:
         since=since,
         until=until,
     )
-    if start > end:
-        start = end
     summary = report.summarize(start, end)
     group: GroupBy = args.group
 

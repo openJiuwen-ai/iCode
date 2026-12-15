@@ -126,6 +126,8 @@ def test_usage_json_default_30d_splits_model_by_profile_and_warns_unreadable(mon
         (["--range", "month", "--json"], ("2026-04-01", "2026-04-15"), 3),
         (["--range", "all", "--json"], ("2026-03-01", "2026-04-15"), 4),
         (["--since", "2026-04-01", "--until", "2026-04-14", "--json"], ("2026-04-01", "2026-04-14"), 2),
+        (["--since", "2026-05-01", "--json"], ("2026-05-01", "2026-05-01"), 0),
+        (["--until", "2026-01-01", "--json"], ("2026-01-01", "2026-01-01"), 0),
     ],
 )
 def test_usage_date_ranges_and_custom_bounds(
@@ -202,10 +204,15 @@ def test_usage_sanitizes_control_chars_and_surrogates(monkeypatch, capsys) -> No
     monkeypatch.setattr(cli_usage, "_load_report", lambda: dirty)
 
     assert cli_usage.main(["--group", "workdir", "--json"]) == 0
-    raw = capsys.readouterr().out
-    assert "\x1b" not in raw
-    parsed = json.loads(raw)
+    parsed = json.loads(capsys.readouterr().out)
+    assert "\x1b" not in parsed["rows"][0]["label"]
     assert "\n" not in parsed["rows"][0]["label"]
+    assert "\x1b" not in parsed["rows"][0]["workdir"]
+
+    assert cli_usage.main(["--group", "model", "--json"]) == 0
+    model_parsed = json.loads(capsys.readouterr().out)
+    assert "\x1b" not in model_parsed["rows"][0]["model"]
+    assert "\n" not in model_parsed["rows"][0]["model"]
 
 
 @pytest.mark.parametrize(
