@@ -904,6 +904,7 @@ def test_target_blocker_reports_a_data_reparse_store_without_proposing_removal(g
         st_mode = 0o100600
         st_file_attributes = 0x0400 | 0x80
         st_reparse_tag = 0x9000001A
+        st_uid = os.geteuid() if hasattr(os, "geteuid") else 0
 
     real_lstat = Path.lstat
 
@@ -913,7 +914,13 @@ def test_target_blocker_reports_a_data_reparse_store_without_proposing_removal(g
     monkeypatch.setattr(Path, "lstat", cloud_lstat)
     monkeypatch.setattr(grant_store, "verify_owner_identity_path", pytest.fail)
 
-    blocker = store.target_blocker()
+    # The read-only attribute is real on disk, so `replace_blocker_target` would report
+    # "File is read-only" first; only the target's own classification may replace it.
+    store.path.chmod(0o444)
+    try:
+        blocker = store.target_blocker()
+    finally:
+        store.path.chmod(0o600)
 
     assert blocker is not None
     assert blocker.entry == store.path
