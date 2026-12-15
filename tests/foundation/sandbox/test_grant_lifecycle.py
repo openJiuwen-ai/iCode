@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Real backend acceptance; every parameter runs in a fresh confined process."""
+"""Real backend acceptance in confined subprocesses with isolated grant owners."""
 
 import pytest
 
@@ -25,79 +25,105 @@ async def _respond(event):
 """
 
 MATRIX = r"""
-def make(session='sess-1', child=False):
-    return ApprovalMiddleware(ApprovalPolicy(ApprovalConfig(default='skip',overrides={})),BUS,
-        session_id=session,workspace_roots=[WS],workspace_cwd=WS,sandbox_can_request=not child)
+async def exercise(boundary):
+    session = "sess-" + boundary
+    path = os.path.join(GRANT, boundary + ".txt")
+    tools = FilesystemTools(replace(env, session_id=session))
+    TOOLSET.update({tool.name: tool for tool in tools.tools()})
 
-async def access(mw, value):
-    path=os.path.join(GRANT,'f.txt')
-    if KIND=='read':
-        return await call(mw,'read_file',path=path)
-    return await call(mw,'write_file',path=path,content=value,overwrite=True)
+    def make(owner=session, child=False):
+        return ApprovalMiddleware(ApprovalPolicy(ApprovalConfig(default='skip',overrides={})),BUS,
+            session_id=owner,workspace_roots=[WS],workspace_cwd=WS,sandbox_can_request=not child)
 
-async def scenario():
+    async def access(mw, value):
+        if KIND=='read':
+            return await call(mw,'read_file',path=path)
+        return await call(mw,'write_file',path=path,content=value,overwrite=True)
+
     mw=make()
     owners=[mw]
-    sibling=make(child=BOUNDARY=='child-close') if BOUNDARY in ('sibling-close','child-close') else None
-    if sibling is not None: owners.append(sibling)
-    ANSWER.update(approved=True,remember={'call':'','turn':'EXACT_TURN','session':'EXACT_SESSION'}[LIFETIME])
-    results['initial']={'ok':True,'value':await access(mw,'FIRST')}
-    ANSWER.update(approved=False,remember='')
-    active=mw
-    if BOUNDARY=='end-turn':
-        mw.reset()
-    elif BOUNDARY=='last-close':
-        await mw.close()
-        active=make(); owners.append(active)
-    elif BOUNDARY=='sibling-close':
-        await mw.close(); active=sibling
-    elif BOUNDARY=='child-close':
-        sibling.reset()
-        await sibling.close()
-    elif BOUNDARY=='other-session':
-        active=make('sess-2'); owners.append(active)
-    before=len(ASKED)
+    CORE_ASKED.clear()
+    ASKED.clear()
     try:
-        results['following']={'ok':True,'value':await access(active,'SECOND')}
-        results['new_prompts']={'ok':True,'value':len(ASKED)-before}
-        results['grants']={'ok':True,'value':[g.kind for g in RT.grants.entries('sess-1')]}
-        results['core_asked']={'ok':True,'value':CORE_ASKED[:]}
+        sibling=make(child=boundary=='child-close') if boundary in ('sibling-close','child-close') else None
+        if sibling is not None: owners.append(sibling)
+        ANSWER.update(approved=True,remember={'call':'','turn':'EXACT_TURN','session':'EXACT_SESSION'}[LIFETIME])
+        initial=await access(mw,'FIRST')
+        initial_prompts=len(ASKED)
+        ANSWER.update(approved=False,remember='')
+        active=mw
+        if boundary=='end-turn':
+            mw.reset()
+        elif boundary=='last-close':
+            await mw.close()
+            active=make(); owners.append(active)
+        elif boundary=='sibling-close':
+            await mw.close(); active=sibling
+        elif boundary=='child-close':
+            sibling.reset()
+            await sibling.close()
+        elif boundary=='other-session':
+            active=make('other'); owners.append(active)
+        following=await access(active,'SECOND')
+        return dict(initial=initial, initial_prompts=initial_prompts, following=following,
+                    new_prompts=len(ASKED)-initial_prompts, grants=[g.kind for g in RT.grants.entries(session)],
+                    core_asked=CORE_ASKED[:])
     finally:
         for owner in owners: await owner.close()
+        RT.grants.unload_session(session)
+
+async def scenario():
+    for boundary in BOUNDARIES:
+        try:
+            results[boundary]=await exercise(boundary)
+        except Exception as exc:
+            exc.add_note(f"grant boundary: {boundary}")
+            raise
 run(scenario)
 """
 
 
 @pytest.mark.parametrize("kind", ["read", "write"])
 @pytest.mark.parametrize("lifetime", ["call", "turn", "session"])
-@pytest.mark.parametrize("boundary", ["end-turn", "last-close", "sibling-close", "child-close", "other-session"])
-def test_grant_lifetime_and_ownership(sandbox, kind, lifetime, boundary):
-    inputs = f"KIND={kind!r}\nLIFETIME={lifetime!r}\nBOUNDARY={boundary!r}\n"
+def test_grant_lifetime_and_ownership(sandbox, kind, lifetime, subtests):
+    # Amortize interpreter startup. Each boundary gets a new session, owners,
+    # file and tools. The first access must prompt even after an earlier grant.
+    boundaries = ("end-turn", "last-close", "sibling-close", "child-close", "other-session")
+    for boundary in boundaries:
+        (sandbox.granted / f"{boundary}.txt").write_text(f"GRANTED-{boundary}", encoding="utf-8")
+    inputs = f"KIND={kind!r}\nLIFETIME={lifetime!r}\nBOUNDARIES={boundaries!r}\n"
     result = sandbox.run(TOOLS + WRITE_APPROVALS + inputs + MATRIX)
     assert result["__status__"]["value"] == "active"
-    assert not result["initial"]["value"].startswith("Error:")
+    for boundary in boundaries:
+        with subtests.test(boundary=boundary):
+            _check_grant(sandbox, kind, lifetime, boundary, result[boundary])
+
+
+def _check_grant(sandbox, kind, lifetime, boundary, result):
+    assert result["initial_prompts"] == 1
+    assert not result["initial"].startswith("Error:")
     allowed = (
         lifetime != "call"
         and boundary != "other-session"
         and (lifetime == "session" or boundary in ("sibling-close", "child-close"))
     )
-    value = result["following"]["value"]
+    value = result["following"]
     if allowed:
-        assert result["new_prompts"]["value"] == 0
+        assert result["new_prompts"] == 0
         assert not value.startswith("Error:")
     else:
-        assert result["new_prompts"]["value"] == 1, "expired/foreign grant must require a fresh approval"
+        assert result["new_prompts"] == 1, "expired/foreign grant must require a fresh approval"
         assert value.startswith("Error: sandbox:"), "declined access must not execute the tool"
-    operations = result["core_asked"]["value"]
+    operations = result["core_asked"]
     assert operations == [{"human_only": True, "reuse_offer": False}] * (
         (2 if allowed else 1) if kind == "write" else 0
     )
     if kind == "read":
-        assert ("GRANTED" in value) is allowed
+        assert (f"GRANTED-{boundary}" in value) is allowed
     else:
-        assert (sandbox.granted / "f.txt").read_text() == ("SECOND" if allowed else "FIRST")
+        assert (sandbox.granted / f"{boundary}.txt").read_text() == ("SECOND" if allowed else "FIRST")
     if lifetime == "turn" and boundary in ("end-turn", "last-close"):
-        assert "turn" not in result["grants"]["value"]
+        assert "turn" not in result["grants"]
 
 
 @pytest.mark.parametrize("kind", ["read", "write"])
