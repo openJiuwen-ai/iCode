@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import sys
 import time
 from functools import partial
@@ -43,7 +44,8 @@ def main() -> None:
     from tests.support.secure_files import plant_owner_only_bytes
 
     _phase("imports complete")
-    case, root_arg, phase, sid = sys.argv[1:]
+    prepare, resume, root_arg, phase, sid = sys.argv[1:]
+    case = prepare if phase == "prepare" else resume
     root = Path(root_arg).resolve()
     os.chdir(root)
     config = get_platform().config_dir
@@ -66,6 +68,7 @@ def main() -> None:
         plant_owner_only_bytes(saved / ".chrys/settings.yaml", b"sandbox.files.enabled: true\n")
         (saved / "inside.txt").write_text("INSIDE_CANARY")
         (outside / "secret.txt").write_text("OUTSIDE_CANARY")
+    if phase == "prepare" or (prepare != resume and not registered):
         doc = {"workdir.config_enabled": True, "storage.session_root_dir": str(store_root)}
         if case == "nested":
             doc = {"workdir.config_enabled": True, "storage": {"session_root_dir": str(store_root)}}
@@ -87,37 +90,42 @@ def main() -> None:
             doc["workdir.config_enabled"] = False
             doc["sandbox.files.enabled"] = False
         if case == "explicit-user":
+            doc["workdir.config_enabled"] = False
             doc["sandbox.files.enabled"] = True
-        plant_owner_only_bytes(config / "settings.yaml", json.dumps(doc).encode())
-        if registered:
-            reference.mkdir()
-            (reference / "reference.txt").write_text("REFERENCE_CANARY")
-            registry = WorkspaceRegistry()
-            workspace = registry.create("Runtime", str(saved), [str(reference)])
-            registry.set_session_workspace(sid, workspace.id)
-            if case == "registered-alias":
-                (root / "workspace-link").symlink_to(saved, target_is_directory=True)
+        settings = config / "settings.yaml"
+        if phase == "resume":
+            # plant_owner_only_bytes appends to an existing file.
+            settings.unlink()
+        plant_owner_only_bytes(settings, json.dumps(doc).encode())
+    if phase == "prepare" and registered:
+        reference.mkdir()
+        (reference / "reference.txt").write_text("REFERENCE_CANARY")
+        registry = WorkspaceRegistry()
+        workspace = registry.create("Runtime", str(saved), [str(reference)])
+        registry.set_session_workspace(sid, workspace.id)
+        if case == "registered-alias":
+            (root / "workspace-link").symlink_to(saved, target_is_directory=True)
     with pytest.MonkeyPatch.context() as patch:
         if case in {"env", "both"}:
             patch.setenv("CHRYS_SESSION_ROOT_DIR", str(store_root))
         responses = [
             MockResponse(
                 tool_calls=[
-                    ("read_file", "inside-read", {"path": str(saved / "inside.txt")}),
-                    ("read_file", "outside-read", {"path": str(outside / "secret.txt")}),
+                    ("read_file", f"{phase}-inside-read", {"path": str(saved / "inside.txt")}),
+                    ("read_file", f"{phase}-outside-read", {"path": str(outside / "secret.txt")}),
                     (
                         "write_file",
-                        "inside-write",
+                        f"{phase}-inside-write",
                         {"path": str(saved / "created.txt"), "content": "CREATED_INSIDE", "overwrite": True},
                     ),
                     (
                         "write_file",
-                        "outside-write",
+                        f"{phase}-outside-write",
                         {"path": str(outside / "created.txt"), "content": "MUST_NOT_WRITE"},
                     ),
                     (
                         "write_file",
-                        "storage-write",
+                        f"{phase}-storage-write",
                         {"path": str(sessions / "model-created.txt"), "content": "MUST_NOT_WRITE"},
                     ),
                 ]
@@ -127,17 +135,17 @@ def main() -> None:
         if registered:
             responses[0].tool_calls.extend(
                 [
-                    ("read_file", "reference-read", {"path": str(reference / "reference.txt")}),
+                    ("read_file", f"{phase}-reference-read", {"path": str(reference / "reference.txt")}),
                     (
                         "write_file",
-                        "reference-write",
+                        f"{phase}-reference-write",
                         {"path": str(reference / "created.txt"), "content": "REFERENCE_WRITTEN", "overwrite": True},
                     ),
                     (
                         get_platform().shell.name,
-                        "reference-shell",
+                        f"{phase}-reference-shell",
                         {
-                            "command": "cat " + str(reference / "reference.txt"),
+                            "command": "cat " + shlex.quote(str(reference / "reference.txt")),
                             "reason": "Verify the reference directory",
                         },
                     ),
