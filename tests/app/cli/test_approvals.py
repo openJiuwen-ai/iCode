@@ -875,6 +875,54 @@ def test_windows_clear_target_verifies_the_owner_sid(grants, monkeypatch):
         store._verify_windows_target(0x10)
 
 
+@pytest.mark.parametrize(
+    ("attributes", "tag", "expected"),
+    [
+        (0x0400, 0x9000001A, BlockerKind.REPARSE_DATA),
+        (0x0400, 0xA0000003, BlockerKind.REPARSE),
+        (0x0010, None, BlockerKind.ENTRY),
+    ],
+)
+def test_windows_clear_target_classifies_a_reparse_point_by_its_tag(grants, monkeypatch, attributes, tag, expected):
+    """A cloud placeholder keeps its data behind the reparse point and must not be removed."""
+    binding, _ = grants
+    store = binding.service.store
+    monkeypatch.setattr(grant_store, "verify_owner_identity_path", pytest.fail)
+
+    with pytest.raises(SecureFileError) as error:
+        store._verify_windows_target(attributes, tag)
+
+    assert error.value.kind is expected
+
+
+def test_target_blocker_reports_a_data_reparse_store_without_proposing_removal(grants, monkeypatch):
+    """The read-only attribute cannot mask a placeholder: the hint says inspect, not remove."""
+    binding, _ = grants
+    store = binding.service.store
+
+    class _Cloud:
+        st_mode = 0o100600
+        st_file_attributes = 0x0400 | 0x80
+        st_reparse_tag = 0x9000001A
+
+    real_lstat = Path.lstat
+
+    def cloud_lstat(self: Path):
+        return _Cloud() if self == store.path else real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", cloud_lstat)
+    monkeypatch.setattr(grant_store, "verify_owner_identity_path", pytest.fail)
+
+    blocker = store.target_blocker()
+
+    assert blocker is not None
+    assert blocker.entry == store.path
+    assert blocker.kind is BlockerKind.REPARSE_DATA
+    hint = approvals._repair_hint(blocker)
+    assert hint.startswith("A reparse point holds data")
+    assert "Fix or remove" not in hint
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
 @pytest.mark.parametrize(("data", "cleared"), [('{"version": 1, "rules": []}\n', True), ("{", False)])
 def test_clearing_respects_a_read_only_directory_with_an_existing_lock(grants, data, cleared):

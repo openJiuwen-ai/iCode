@@ -765,7 +765,7 @@ def test_windows_atomic_write_cleanup_deletes_only_through_verified_handles(
     fd = os.open(tmp_file, os.O_WRONLY)
 
     monkeypatch.setattr(files, "_is_windows", lambda: True)
-    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path: None)
+    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path, **_kwargs: None)
     monkeypatch.setattr(files, "_create_windows_owner_only_temp", lambda _path: (fd, tmp_file))
     replaced: list[tuple[object, object]] = []
     monkeypatch.setattr(files.os, "replace", lambda src, dst: replaced.append((src, dst)))
@@ -801,7 +801,7 @@ def _windows_unlink_harness(monkeypatch: pytest.MonkeyPatch, opened_path: object
     import ctypes.wintypes
 
     monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(get_osfhandle=lambda fd: fd))
-    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path: None)
+    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path, **_kwargs: None)
     monkeypatch.setattr(
         files,
         "_windows_secure_open",
@@ -1170,7 +1170,7 @@ def test_windows_secure_open_owner_only_append_branch_maps_errors(tmp_path, monk
         return sentinel_fd
 
     monkeypatch.setattr(files, "_is_windows", lambda: True)
-    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path: None)
+    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path, **_kwargs: None)
     monkeypatch.setattr(files, "_windows_secure_open", fake_windows_secure_open)
 
     handle = files.secure_open_owner_only_append(tmp_path / "events.jsonl")
@@ -1200,7 +1200,7 @@ def test_windows_secure_open_owner_only_append_retries_vanishing_file(
         return outcome
 
     monkeypatch.setattr(files, "_is_windows", lambda: True)
-    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path: None)
+    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path, **_kwargs: None)
     monkeypatch.setattr(files, "_windows_secure_open", fake_windows_secure_open)
 
     handle = files.secure_open_owner_only_append(tmp_path / "events.jsonl")
@@ -1215,7 +1215,7 @@ def test_windows_secure_open_owner_only_append_propagates_other_errors(
         raise files.SecureFileError(5, "access denied")
 
     monkeypatch.setattr(files, "_is_windows", lambda: True)
-    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path: None)
+    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path, **_kwargs: None)
     monkeypatch.setattr(files, "_windows_secure_open", fake_windows_secure_open)
     with pytest.raises(files.SecureFileError):
         files.secure_open_owner_only_append(tmp_path / "events.jsonl")
@@ -1268,7 +1268,7 @@ def test_windows_secure_open_owner_only_append_forwards_tighten_legacy_permissio
         return 5151
 
     monkeypatch.setattr(files, "_is_windows", lambda: True)
-    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path: None)
+    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path, **_kwargs: None)
     monkeypatch.setattr(files, "_windows_secure_open", fake_windows_secure_open)
 
     handle = files.secure_open_owner_only_append(tmp_path / "events.jsonl", tighten_legacy_permissions=True)
@@ -1554,6 +1554,22 @@ def test_replace_blocker_classifies_a_reparse_point_by_its_tag(tmp_path, monkeyp
     assert "reparse point" in blocker.reason
 
 
+@pytest.mark.parametrize(
+    ("attributes", "tag", "expected"),
+    [
+        (0x400 | 0x80, 0xA0000003, "REPARSE"),
+        (0x400, 0xA000000C, "REPARSE"),
+        (0x400, 0x9000001A, "REPARSE_DATA"),
+        (0x400, None, "REPARSE_DATA"),
+        (0x80, 0x9000001A, None),
+    ],
+)
+def test_windows_reparse_kind_reads_only_a_link_tag_as_a_link(attributes, tag, expected) -> None:
+    """The shared classification: without the reparse attribute nothing is a link."""
+    kind = files.windows_reparse_kind(attributes, tag)
+    assert kind is (None if expected is None else getattr(files.BlockerKind, expected))
+
+
 def test_replace_blocker_names_the_component_it_could_not_open(tmp_path, monkeypatch) -> None:
     """The failing layer is named, not the leaf's parent.
 
@@ -1572,7 +1588,7 @@ def test_replace_blocker_names_the_component_it_could_not_open(tmp_path, monkeyp
         return 100
 
     monkeypatch.setattr(files, "_is_windows", lambda: False)
-    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path: None)
+    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path, **_kwargs: None)
     monkeypatch.setattr(os, "open", fake_open)
     monkeypatch.setattr(os, "close", lambda _fd: None)
 
@@ -1606,8 +1622,13 @@ def test_a_parent_that_is_a_file_keeps_its_errno(tmp_path, monkeypatch) -> None:
 
     monkeypatch.setattr(Path, "lstat", not_a_directory)
 
-    with pytest.raises(files._LinkedParentError) as error:
+    with pytest.raises(NotADirectoryError) as plain:
         files._validate_link_free_parent(target)
+    assert type(plain.value) is NotADirectoryError
+    assert plain.value.errno == errno.ENOTDIR
+
+    with pytest.raises(files._LinkedParentError) as error:
+        files._validate_link_free_parent(target, diagnose=True)
 
     assert error.value.errno == errno.ENOTDIR
     # ``config`` is the component that is not a directory; the store below it inherits
@@ -1615,6 +1636,44 @@ def test_a_parent_that_is_a_file_keeps_its_errno(tmp_path, monkeypatch) -> None:
     # path that is not in the way.
     assert error.value.entry == config
     assert error.value.kind is files.BlockerKind.UNKNOWN
+
+
+def test_an_unsearchable_ancestor_keeps_its_error_for_ordinary_callers(tmp_path, monkeypatch) -> None:
+    """Only the preflight wraps ``lstat``'s refusal; everyone else keeps the ``OSError``.
+
+    The trajectory activation recognises a permission failure by ``PermissionError``
+    and warns on the wrapped error type on Windows, where the kept errno is then read
+    as a Win32 code.
+    """
+    config = tmp_path / "config"
+    sessions = config / "sessions"
+    sessions.mkdir(parents=True)
+    target = sessions / "approval-grants.json"
+    real_lstat = Path.lstat
+
+    def unsearchable(self: Path):
+        if self == sessions:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", unsearchable)
+
+    with pytest.raises(PermissionError) as plain:
+        files._validate_link_free_parent(target)
+    assert type(plain.value) is PermissionError
+    assert plain.value.errno == errno.EACCES
+
+    with pytest.raises(files._LinkedParentError) as diagnosed:
+        files._validate_link_free_parent(target, diagnose=True)
+    assert diagnosed.value.errno == errno.EACCES
+    assert diagnosed.value.entry == config
+    assert diagnosed.value.kind is files.BlockerKind.UNKNOWN
+
+    blocker = files.replace_blocker_target(target)
+    assert blocker is not None
+    assert blocker.entry == config
+    assert blocker.kind is files.BlockerKind.UNKNOWN
+    assert "cannot be inspected" in blocker.reason
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
@@ -1659,7 +1718,7 @@ def test_replace_blocker_posix_branch_ignores_the_leaf_mode(tmp_path, monkeypatc
     # Any handle will do: the branch under test only closes it.
     directory_fd = os.open(os.devnull, os.O_RDONLY)
     monkeypatch.setattr(files, "_is_windows", lambda: False)
-    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path: None)
+    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path, **_kwargs: None)
     monkeypatch.setattr(files, "_open_posix_parent", lambda _path, **_kwargs: (directory_fd, target.name))
     # ``os.access(..., dir_fd=..., effective_ids=...)`` is POSIX-only; the parent is
     # writable by premise, so only the leaf decision is left under test.
@@ -1683,7 +1742,7 @@ def test_replace_blocker_names_the_parent_when_windows_refuses_a_new_entry(tmp_p
     target = tmp_path / "store.json"
     target.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(files, "_is_windows", lambda: True)
-    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path: None)
+    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path, **_kwargs: None)
     monkeypatch.setattr(files, "_windows_parent_accepts_new_entry", lambda _path: False)
 
     blocker = files.replace_blocker_target(target)
@@ -1700,7 +1759,7 @@ def test_replace_blocker_names_the_leaf_when_windows_calls_it_read_only(tmp_path
     target = tmp_path / "store.json"
     target.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(files, "_is_windows", lambda: True)
-    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path: None)
+    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path, **_kwargs: None)
     monkeypatch.setattr(files, "_windows_parent_accepts_new_entry", lambda _path: True)
     monkeypatch.setattr(os, "access", lambda *_args, **_kwargs: False)
 

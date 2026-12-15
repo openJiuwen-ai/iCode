@@ -23,6 +23,7 @@ from chrys.foundation.platform.files import (
     require_writable_file,
     secure_open_owner_only_binary,
     verify_owner_identity_path,
+    windows_reparse_kind,
 )
 from chrys.foundation.util.lock import FileLock
 from chrys.foundation.util.session_ids import session_short_id
@@ -36,7 +37,14 @@ MAX_GRANTS = 1000
 MAX_BYTES = 4 * 1024 * 1024
 
 _WINDOWS_FILE_ATTRIBUTE_DIRECTORY = 0x00000010
-_WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+
+
+class _UnrepairableTarget(SecureFileError):
+    """A leaf that clearing must not replace, carrying the blocker kind seen for it."""
+
+    def __init__(self, message: str, kind: BlockerKind) -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 def _grants_edit(original: object, *, validate: bool = False) -> dict[str, Any] | None:
@@ -192,17 +200,29 @@ class ApprovalGrantStore:
         if os.name == "nt":
             # st_file_attributes exists only on the Windows stat_result; reading it
             # through getattr keeps this module type-checkable on Linux and macOS.
-            self._verify_windows_target(getattr(info, "st_file_attributes", 0))
+            self._verify_windows_target(getattr(info, "st_file_attributes", 0), getattr(info, "st_reparse_tag", None))
             return
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
             raise SecureFileError(f"Approval store is not a regular file: {self.path}")
         if info.st_uid != os.geteuid():
             raise SecureFileError(f"Approval store is not owned by the current user: {self.path}")
 
-    def _verify_windows_target(self, attributes: int) -> None:
-        """Reject a Windows leaf that clearing must not replace, owner SID included."""
-        if attributes & (_WINDOWS_FILE_ATTRIBUTE_DIRECTORY | _WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT):
-            raise SecureFileError(f"Approval store is not a regular file: {self.path}")
+    def _verify_windows_target(self, attributes: int, reparse_tag: int | None = None) -> None:
+        """Reject a Windows leaf that clearing must not replace, owner SID included.
+
+        A reparse point is classified by its tag before anything else: a cloud
+        placeholder or a WOF-compressed file keeps its data behind the reparse point,
+        so its repair hint may only say "inspect by hand", never "remove".
+        """
+        if attributes & _WINDOWS_FILE_ATTRIBUTE_DIRECTORY:
+            raise _UnrepairableTarget(f"Approval store is not a regular file: {self.path}", BlockerKind.ENTRY)
+        kind = windows_reparse_kind(attributes, reparse_tag)
+        if kind is BlockerKind.REPARSE_DATA:
+            raise _UnrepairableTarget(
+                f"Approval store is a reparse point that holds data: {self.path}", BlockerKind.REPARSE_DATA
+            )
+        if kind is not None:
+            raise _UnrepairableTarget(f"Approval store is not a regular file: {self.path}", BlockerKind.REPARSE)
         # The read path verifies the owner SID; replacing the file must too, or a
         # writable directory lets `clear` overwrite another user's grants. The
         # identity-only open asks for no data access, so a DACL that denies reading
@@ -210,7 +230,9 @@ class ApprovalGrantStore:
         try:
             verify_owner_identity_path(self.path)
         except OSError as error:
-            raise SecureFileError(f"Approval store owner could not be verified: {self.path} ({error})") from error
+            raise _UnrepairableTarget(
+                f"Approval store owner could not be verified: {self.path} ({error})", BlockerKind.ENTRY
+            ) from error
 
     def target_blocker(self) -> Blocker | None:
         """Why ``clear`` cannot replace a leaf, the entry that blocks it, and its kind.
@@ -223,6 +245,11 @@ class ApprovalGrantStore:
         the store and its lock are entries even when a leftover directory sits where
         one of them belongs.
         """
+        reparse = self._windows_data_reparse_target()
+        if reparse is not None:
+            # Classified before `replace_blocker_target`: its read-only verdict would
+            # otherwise call a cloud placeholder merely read-only and propose removal.
+            return reparse
         blocker = replace_blocker_target(self.path)
         if blocker is not None:
             # Parent chain first: a linked or unwritable parent is repaired at the
@@ -230,6 +257,8 @@ class ApprovalGrantStore:
             return blocker
         try:
             self._verify_target_repairable()
+        except _UnrepairableTarget as error:
+            return Blocker(str(error) or error.__class__.__name__, self.path, error.kind)
         except SecureFileError as error:
             return Blocker(str(error) or error.__class__.__name__, self.path, BlockerKind.ENTRY)
         except (OSError, ValueError) as error:
@@ -267,6 +296,24 @@ class ApprovalGrantStore:
                 # fails the clear at `os.open` exactly like a read-only one.
                 return Blocker(f"Approval lock is write-only: {lock}", lock, BlockerKind.ENTRY)
         return None
+
+    def _windows_data_reparse_target(self) -> Blocker | None:
+        """A data-holding reparse point at the store, classified before any read-only verdict.
+
+        ``replace_blocker_target`` reports the Windows read-only attribute first; a cloud
+        placeholder that also carries it would be called merely read-only, and the hint would
+        propose removing the user's data.
+        """
+        try:
+            info = self.path.lstat()
+        except OSError:
+            return None
+        kind = windows_reparse_kind(getattr(info, "st_file_attributes", 0), getattr(info, "st_reparse_tag", None))
+        if kind is not BlockerKind.REPARSE_DATA:
+            return None
+        return Blocker(
+            f"Approval store is a reparse point that holds data: {self.path}", self.path, BlockerKind.REPARSE_DATA
+        )
 
     def target_problem(self) -> str | None:
         """Return why ``clear`` cannot replace this store's leaf, or None when it may.

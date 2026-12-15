@@ -98,6 +98,20 @@ _LINK_PHRASES = {
 """How each linked component is named in the reason text."""
 
 
+def windows_reparse_kind(attributes: int, reparse_tag: int | None) -> BlockerKind | None:
+    """Which kind of link a Windows entry is, or ``None`` when it carries no reparse point.
+
+    Only a tag that names another path is a link; a cloud placeholder, a deduplicated
+    or WOF-compressed entry keeps its data behind the reparse point, and an unreadable
+    tag must not be read as a link either: removing one of those throws the data away.
+    """
+    if not attributes & _WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT:
+        return None
+    if reparse_tag in (_WINDOWS_REPARSE_TAG_MOUNT_POINT, _WINDOWS_REPARSE_TAG_SYMLINK):
+        return BlockerKind.REPARSE
+    return BlockerKind.REPARSE_DATA
+
+
 @dataclass(frozen=True)
 class _DarwinAclAPI:
     """Typed handle for the lazily loaded Darwin ACL library."""
@@ -489,13 +503,15 @@ def digest_bytes(raw: bytes | None) -> str | None:
     return None if raw is None else hashlib.sha256(raw).hexdigest()
 
 
-def _linked_parent(path: Path) -> tuple[Path, BlockerKind] | None:
+def _linked_parent(path: Path, *, diagnose: bool = False) -> tuple[Path, BlockerKind] | None:
     """The first ancestor of *path* that is a link, and which kind of link it is.
 
     Raises :class:`_LinkedParentError` when an existing ancestor cannot be inspected
-    at all, naming that ancestor and carrying the ``OSError``'s errno: a caller that
-    only learned "something failed" could not tell the user which component to look
-    at, and one that lost the errno would stop recognising a parent that is a file.
+    at all, naming that ancestor and carrying the ``OSError``'s errno, but only when
+    *diagnose* asks for a reason string (:func:`replace_blocker_target`).  Every other
+    caller gets the ``OSError`` ``lstat`` raised, unchanged: the trajectory activation
+    recognises a parent it may not search by ``PermissionError``, and on Windows it
+    would read the wrapped errno as a Win32 code.
 
     A reparse point is only a link when its tag says it names another path.  Windows
     uses the same attribute for cloud placeholders, deduplicated and WOF-compressed
@@ -512,6 +528,8 @@ def _linked_parent(path: Path) -> tuple[Path, BlockerKind] | None:
         except FileNotFoundError:
             continue
         except OSError as error:
+            if not diagnose:
+                raise
             # A directory above the store that cannot be searched raises a plain
             # PermissionError here. Letting it out would replace the diagnostic with a
             # traceback from a function that promises a reason string, and the user
@@ -537,16 +555,20 @@ def _linked_parent(path: Path) -> tuple[Path, BlockerKind] | None:
         last_reachable = current
         if stat.S_ISLNK(info.st_mode):
             return current, BlockerKind.LINK
-        if _is_windows() and _windows_stat_file_attributes(info) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            if _windows_stat_reparse_tag(info) in (_WINDOWS_REPARSE_TAG_MOUNT_POINT, _WINDOWS_REPARSE_TAG_SYMLINK):
-                return current, BlockerKind.REPARSE
-            return current, BlockerKind.REPARSE_DATA
+        if _is_windows():
+            kind = windows_reparse_kind(_windows_stat_file_attributes(info), _windows_stat_reparse_tag(info))
+            if kind is not None:
+                return current, kind
     return None
 
 
-def _validate_link_free_parent(path: Path) -> None:
-    """Reject symlink/reparse-point components in the existing parent chain."""
-    linked = _linked_parent(path)
+def _validate_link_free_parent(path: Path, *, diagnose: bool = False) -> None:
+    """Reject symlink/reparse-point components in the existing parent chain.
+
+    A link is always a :class:`_LinkedParentError`; a component that cannot be
+    inspected is wrapped only when *diagnose* is set, for the preflight.
+    """
+    linked = _linked_parent(path, diagnose=diagnose)
     if linked is None:
         return
     current, kind = linked
@@ -1933,7 +1955,7 @@ def replace_blocker_target(path: Path) -> Blocker | None:
     change can make writable.
     """
     try:
-        _validate_link_free_parent(path)
+        _validate_link_free_parent(path, diagnose=True)
     except _ParentChainError as error:
         # The entry the message names, from the same walk: a second walk could see a
         # different chain and hand the hint a path the reason never mentions.
