@@ -986,3 +986,15 @@ def test_safe_readonly_rejects_less_log_file_options() -> None:
     assert not is_safe_readonly_command("less --log-f=/tmp/out.log README.md")
     assert not is_safe_readonly_command("less $OPTS README.md")
     assert not is_safe_readonly_command('less "$OPTS" README.md')
+
+
+def test_safe_readonly_rejects_printf_variable_assignment() -> None:
+    assert is_safe_readonly_command("printf '%s\\n' hello")
+    assert is_safe_readonly_command("printf '%s\\n' \"$value\"")
+    assert is_safe_readonly_command("printf '%s\\n' -v")
+    assert is_safe_readonly_command("printf -- -v")
+    assert is_safe_readonly_command('printf -- "$value"')
+    assert not is_safe_readonly_command("printf -v PATH /tmp/evil && ls")
+    assert not is_safe_readonly_command("printf -vPATH /tmp/evil && ls")
+    assert not is_safe_readonly_command("printf $FMT PATH /tmp/evil")
+    assert not is_safe_readonly_command('printf "$FMT" PATH /tmp/evil')

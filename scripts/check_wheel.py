@@ -41,6 +41,7 @@ BUNDLED_DOCS_PREFIX = "chrys/app/tui/screens/guides/_docs/"
 ZH_HANS_CATALOG = "chrys/foundation/i18n/_catalogs/zh-Hans/LC_MESSAGES/chrys.mo"
 # hatch_build.py force-includes third_party/jiuwenbox/src/jiuwenbox at this prefix.
 VENDORED_ENGINE_SOURCE = "third_party/jiuwenbox/src/"
+PROCESS_BACKEND = "chrys/foundation/sandbox/process/"
 VENDORED_ENGINE_POLICY = "jiuwenbox/configs/code-agent-policy.yaml"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 # The one command the wheel installs.
@@ -53,6 +54,7 @@ HELP_COMMANDS = (
     ("agents",),
     ("model",),
     ("approval",),
+    ("sandbox",),
     ("hook",),
     ("acp",),
     ("serve",),
@@ -90,10 +92,17 @@ import PIL.Image, psutil, textual_serve.server, watchdog.observers
 import fastapi, uvicorn
 import jiuwenbox
 import jiuwenbox.server.launcher
+from chrys.foundation import guard
 from importlib.resources import as_file, files
 
 package = Path(chrys.__file__).resolve().parent
 problems = []
+try:
+    process_backend = Path(guard._load_process_guard().__file__).resolve()
+    if not process_backend.is_relative_to(package):
+        problems.append(f"the process backend is outside the installed wheel: {process_backend}")
+except Exception as exc:
+    problems.append(f"the bundled process sandbox cannot load: {exc}")
 engine = Path(jiuwenbox.__file__).resolve().parent
 launcher = Path(jiuwenbox.server.launcher.__file__).resolve()
 if not launcher.is_relative_to(engine):
@@ -207,6 +216,16 @@ def check_archive(wheel: Path, version: str) -> None:
         problems.append(f"the wheel is missing vendored engine files: {engine_missing}")
     if VENDORED_ENGINE_POLICY not in engine_bundled:
         problems.append(f"the wheel is missing {VENDORED_ENGINE_POLICY}")
+    process_tracked = _git_paths(f"src/{PROCESS_BACKEND}".rstrip("/"))
+    process_bundled = {name.removeprefix(PROCESS_BACKEND) for name in names if name.startswith(PROCESS_BACKEND)}
+    if missing_process := sorted(process_tracked - process_bundled):
+        problems.append(f"the wheel is missing process sandbox files: {missing_process}")
+    if not process_tracked or "runtime/stub.py" not in process_bundled:
+        problems.append("the wheel does not contain the complete process sandbox")
+    if entry_points.has_section("chrys.runtime_guards") or any(name.startswith("icode_sandbox/") for name in names):
+        problems.append("the wheel contains the obsolete process sandbox plugin")
+    if any(_requirement_name(item) == "icode-sandbox" for item in metadata.get_all("Requires-Dist") or []):
+        problems.append("process sandbox must ship in the main wheel, not depend on a second distribution")
     if problems:
         sys.exit("\n".join(problems))
     print(

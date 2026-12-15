@@ -87,6 +87,7 @@ from chrys.foundation.events.types import (
     ProfileSwitched,
     QuestionToUser,
     RollbackResult,
+    SandboxAccessDenied,
     SessionReady,
     SessionRestored,
     SessionSaved,
@@ -99,8 +100,10 @@ from chrys.foundation.events.types import (
     Warning,
     WorkspaceUpdated,
 )
+from chrys.foundation.guard import status_report as sandbox_status_report
 from chrys.foundation.i18n import DisplayPath, MessageRef
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
+from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.ask_user import AskUserQuestion, validate_request_input_response
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.text.encoding import EncodingDetector, decode_bytes
@@ -113,6 +116,9 @@ if TYPE_CHECKING:
 
 _ALLOW_OPTION_ID = "allow"
 _REJECT_OPTION_ID = "reject"
+_ALLOW_SESSION_OPTION_ID = "allow_session"
+"""Only on a sandbox grant request: keep the folder available for the rest of the session."""
+_SANDBOX_GRANT_KINDS = frozenset({"sandbox.read", "sandbox.write"})
 
 # Approval modes surfaced as standard ACP session modes (id, name, description).
 _APPROVAL_MODES: tuple[tuple[str, str, str], ...] = (
@@ -162,6 +168,7 @@ ACP_EXTENSION_METHODS: tuple[str, ...] = (
 
 ACP_EXTENSION_NOTIFICATIONS: tuple[str, ...] = (
     "chrys/approval_reviewed",
+    "chrys/sandbox_denied",
     "chrys/agent_load_started",
     "chrys/agent_load_progress",
     "chrys/agent_load_finished",
@@ -440,6 +447,10 @@ class ChrysAcpServer:
                         "apiVersion": ACP_EXTENSION_API_VERSION,
                         "methods": list(ACP_EXTENSION_METHODS),
                         "notifications": list(ACP_EXTENSION_NOTIFICATIONS),
+                        # File-access sandbox of this server process; refusals reach
+                        # the client as the refused calls' results and as
+                        # ``chrys/sandbox_denied``.
+                        "sandbox": sandbox_status_report(),
                     },
                 ),
             ),
@@ -1320,6 +1331,19 @@ class ChrysAcpServer:
                     pending_approvals[event.request_id] = event
             else:
                 await self._request_permission(session_id, event)
+            return
+        if isinstance(event, SandboxAccessDenied):
+            await self._client_or_error().ext_notification(
+                "chrys/sandbox_denied",
+                {
+                    "sessionId": session_id,
+                    "path": event.path,
+                    "tool": event.tool,
+                    "outcome": event.outcome,
+                    "access": event.access,
+                    **({"toolCallId": event.tool_call_id} if event.tool_call_id else {}),
+                },
+            )
             return
         if isinstance(event, ApprovalReviewed):
             cancel_key = (session_id, event.request_id)
@@ -2214,6 +2238,7 @@ class ChrysAcpServer:
 
     async def _request_permission(self, session_id: str, event: ApprovalRequest, *, reason: str = "") -> None:
         client = self._client_or_error()
+        remember: ReuseChoice = ""
         event_bus = self._manager.get(session_id).host.event_bus
         if event.human_only and self._legacy_chrys_permission_client:
             await event_bus.publish(
@@ -2227,6 +2252,10 @@ class ChrysAcpServer:
             )
             return
         display_args = event.args
+        folder = ""
+        if event.presentation_kind in _SANDBOX_GRANT_KINDS and event.reuse_offer and event.reuse_offer.targets:
+            folder = surrogate_safe_text(event.reuse_offer.targets[0])
+            display_args = {**display_args, "grant_folder": folder}
         if event.file_referent is not None:
             display_args = {**display_args, "symlink_referent": event.file_referent}
         tool_call = acp_schema.ToolCallUpdate(
@@ -2242,7 +2271,7 @@ class ChrysAcpServer:
                 None,
                 {
                     "toolName": event.tool_name,
-                    "toolKind": event.tool_kind,
+                    "toolKind": event.tool_kind or event.presentation_kind,
                     **({"humanOnly": True} if event.human_only else {}),
                 },
             ),
@@ -2279,6 +2308,17 @@ class ChrysAcpServer:
                         name="Allow once",
                         kind="allow_once",
                     ),
+                    *(
+                        [
+                            acp_schema.PermissionOption(
+                                optionId=_ALLOW_SESSION_OPTION_ID,
+                                name=f"Allow this folder for the session ({sanitize_legacy_scalar(folder)})",
+                                kind="allow_always",
+                            )
+                        ]
+                        if folder
+                        else []
+                    ),
                     acp_schema.PermissionOption(
                         optionId=_REJECT_OPTION_ID,
                         name="Reject once",
@@ -2312,6 +2352,15 @@ class ChrysAcpServer:
                     if isinstance(choice, acp_schema.DeniedOutcome):
                         outcome = "cancelled"
                         reason_text = "ACP permission request was cancelled."
+                    elif (
+                        folder
+                        and isinstance(choice, acp_schema.AllowedOutcome)
+                        and choice.option_id == _ALLOW_SESSION_OPTION_ID
+                    ):
+                        outcome = "user"
+                        approved = True
+                        remember = "EXACT_SESSION"
+                        reason_text = ""
                     elif isinstance(choice, acp_schema.AllowedOutcome) and choice.option_id in {
                         _ALLOW_OPTION_ID,
                         _REJECT_OPTION_ID,
@@ -2344,6 +2393,7 @@ class ChrysAcpServer:
                 outcome=outcome,
                 reason=reason_text,
                 session_id=event.session_id or session_id,
+                remember_choice=remember,
             )
         )
 

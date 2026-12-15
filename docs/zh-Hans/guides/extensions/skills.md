@@ -42,7 +42,7 @@ iCode 会在已配置的 Skill 目录及其最多两层子目录中查找 `SKILL
 
 如需直接在智能体 YAML 中定义不带文件的内嵌 Skill，参阅[智能体配置文件](../../reference/agent-profile.md#skillsinline)。
 
-> **注意**：Skill 脚本会作为本地进程运行，不受安全沙箱隔离。安装第三方 Skill 前，请检查其 `SKILL.md`、脚本及相关文件，仅使用可信来源。iCode 通过 `run_skill_script` 工具执行脚本，是否需要审批取决于智能体审批规则和[当前审批模式](../configuration/approval.md)。
+> **注意**：Skill 脚本在本机运行。启用[进程沙箱](../configuration/file-sandbox.md)后，脚本的文件访问受沙箱规则限制。安装第三方 Skill 前，请检查其 `SKILL.md`、脚本及相关文件，仅使用可信来源。iCode 通过 `run_skill_script` 工具执行脚本，是否需要审批取决于智能体审批规则和[当前审批模式](../configuration/approval.md)。
 
 ## 确认 Skill 已加载
 

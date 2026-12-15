@@ -25,9 +25,9 @@ from textual.geometry import Size
 from textual.widgets import Static
 
 from chrys.app.tui.screens.main.screen import MainScreen
-from chrys.app.tui.widgets.chat import compaction_card as compaction_card_module
+from chrys.app.tui.widgets.chat import messages as messages_module
 from chrys.app.tui.widgets.chat import tool_call as tool_call_module
-from chrys.app.tui.widgets.chat.compaction_card import CompactionCard
+from chrys.app.tui.widgets.chat.compaction_card import CompactionCard, CompactionCardTitle
 from chrys.app.tui.widgets.chat.live_process_row import LiveProcessRow
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chat.renderers import execute as execute_module
@@ -35,9 +35,20 @@ from chrys.app.tui.widgets.chat.renderers import sub_agent as sub_agent_module
 from chrys.app.tui.widgets.chat.renderers.execute import ExecuteToolCall
 from chrys.app.tui.widgets.chat.renderers.sub_agent import SubAgentToolCall
 from chrys.app.tui.widgets.chat.tool_call import ToolGroup
+from chrys.foundation.events.types import (
+    CompactionProgress,
+    CompactionSample,
+    CompactionStarted,
+    InvocationCompactionFinished,
+    InvocationCompactionProgress,
+    InvocationCompactionStarted,
+    InvocationStarted,
+)
+from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_READ, KIND_SHELL, KIND_SUB_AGENT
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.tui_app_harness import make_chrys_app
+from tests.support.tui_helpers import mount_sub_agent_detail
 from tests.support.waiting import wait_for
 
 pytestmark = pytest.mark.asyncio
@@ -56,7 +67,7 @@ class _Clock:
 
 def _freeze_card_clocks(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     clock = _Clock()
-    for module in (execute_module, sub_agent_module, compaction_card_module, tool_call_module):
+    for module in (execute_module, sub_agent_module, messages_module, tool_call_module):
         shadow = ModuleType("time")
         shadow.__dict__.update(vars(time))
         shadow.monotonic = clock.monotonic
@@ -272,7 +283,7 @@ async def test_running_cards_ticked_while_collapsed_show_current_text_when_expan
         )
 
 
-async def test_compaction_elapsed_label_that_widens_still_gets_its_layout(
+async def test_compaction_output_appears_and_widens_without_relayout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock = _freeze_card_clocks(monkeypatch)
@@ -282,19 +293,122 @@ async def test_compaction_elapsed_label_that_widens_still_gets_its_layout(
         assert isinstance(main, MainScreen)
         panel = main.query_one(ChatPanel)
         await _populate(panel)
-        await panel.add_compaction_start("compaction")
+        main._state.run.agent_running = True
+        bus = main._services.bus
+        await bus.publish(
+            CompactionStarted(compaction_id="compaction", session_id=panel.session_id), raise_handler_errors=True
+        )
         label = panel.query_one(CompactionCard).query_one("#compaction-label", Static)
-        clock.now += 9.0
-        await wait_for(lambda: _plain(label).endswith("(9s)"), description="label shows 9s")
         await _settle(app, main)
+        assert "Compacting conversation..." in _frame_text(app)
         width = label.outer_size.width
         layout = create_autospec(main._refresh_layout, side_effect=main._refresh_layout)
         monkeypatch.setattr(main, "_refresh_layout", layout)
-
-        clock.now += 1.0
-        await wait_for(lambda: _plain(label).endswith("(10s)"), description="label shows 10s")
+        await bus.publish(
+            CompactionProgress(
+                compaction_id="compaction", session_id=panel.session_id, sample=CompactionSample(10000, clock.now)
+            ),
+            raise_handler_errors=True,
+        )
+        await bus.publish(
+            CompactionProgress(
+                compaction_id="compaction", session_id="unrelated", sample=CompactionSample(500000, clock.now)
+            ),
+            raise_handler_errors=True,
+        )
+        await wait_for(lambda: "(100 tokens)" in _frame_text(app), description="first streamed count")
+        clock.now += 2
+        await bus.publish(
+            CompactionProgress(
+                compaction_id="compaction", session_id=panel.session_id, sample=CompactionSample(120000, clock.now)
+            ),
+            raise_handler_errors=True,
+        )
+        await wait_for(
+            lambda: "Compacting conversation... (1.2k tokens · 550 tok/s)" in _frame_text(app),
+            description="recent speed fits on the card",
+        )
+        clock.now += 3.1
+        await wait_for(lambda: "(1.2k tokens)" in _frame_text(app), description="idle speed disappears")
         await _settle(app, main)
+        assert layout.call_count == 0
+        assert label.outer_size.width == width
 
-        assert layout.call_count >= 1
-        assert label.outer_size.width == width + 1
-        assert "Compacting conversation... (10s)" in _frame_text(app)
+
+async def test_turn_end_closes_only_compactions_missing_their_outcome(tmp_path: Path) -> None:
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=_SIZE):
+        panel = app.screen.query_one(ChatPanel)
+        panel.agent_running = True
+        await panel.add_compaction_start("first")
+        await panel.prepare_retry()
+        panel.complete_compaction("first", outcome="ok", duration_ms=2100, last_words="note")
+        await panel.add_compaction_start("second")
+        await panel.end_steered_pass()
+        first, second = panel.query(CompactionCard)
+        assert first.status == "ok"
+        assert second.status == "running"
+
+        panel.agent_running = False
+        assert first.status == "ok"
+        assert second.status == "canceled"
+        assert second.progress is None
+
+
+async def test_sub_agent_compaction_progress_reaches_its_detail_through_the_bus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _freeze_card_clocks(monkeypatch)
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=_SIZE) as pilot:
+        main = app.screen
+        assert isinstance(main, MainScreen)
+        main._state.run.agent_running = True
+        main._view_adapter.set_chat_session_id("session")
+        panel = main.query_one(ChatPanel)
+        await panel.add_user_message("Read the investigation.")
+        await panel.add_tool_start("tool-call", "explore_agent", KIND_SUB_AGENT, args={"prompt": "Map the modules."})
+        agent = panel.query_one(SubAgentToolCall)
+        origin = InvocationOrigin(
+            "sub_agent", panel.session_id, "child-invocation", InvocationOrigin("turn", panel.session_id, "turn", None)
+        )
+        bus = main._services.bus
+        await bus.publish(
+            InvocationStarted(
+                origin=origin,
+                session_id=origin.session_id,
+                parent_call_id="tool-call",
+                agent_name="Explore Agent",
+                tool_name="explore_agent",
+            ),
+            raise_handler_errors=True,
+        )
+        await bus.publish(
+            InvocationCompactionStarted(
+                origin=origin, session_id=origin.session_id, compaction_id="summary", agent_name="Explore Agent"
+            ),
+            raise_handler_errors=True,
+        )
+        progress = InvocationCompactionProgress(
+            origin=origin,
+            session_id=origin.session_id,
+            compaction_id="summary",
+            sample=CompactionSample(12500, clock.now),
+        )
+        await bus.publish(progress, raise_handler_errors=True)
+        detail = await mount_sub_agent_detail(agent, pilot)
+        await wait_for(lambda: bool(detail.query(CompactionCard)))
+        card = detail.query_one(CompactionCard)
+        title = card.query_one(CompactionCardTitle)
+        await wait_for(lambda: "(125 tokens)" in title.render().plain, description="sub-agent compaction count")
+
+        await bus.publish(
+            InvocationCompactionFinished(
+                origin=origin, session_id=origin.session_id, compaction_id="summary", outcome="ok"
+            ),
+            raise_handler_errors=True,
+        )
+        await wait_for(lambda: card.status == "ok", description="sub-agent compaction finished")
+        await bus.publish(progress, raise_handler_errors=True)
+        assert card.progress is None
+        assert "Conversation summarized" in title.render().plain

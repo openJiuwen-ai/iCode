@@ -314,7 +314,8 @@ def _parse_mcp_servers(raw: object) -> list[MCPServerConfig]:
             else _string_list_field(entry.get("allowed_tools"), "tools.mcp.allowed_tools")
         )
         use_progressive_disclosure = coerce_bool(entry.get("use_progressive_disclosure"), default=False)
-        tool_name_prefix = entry.get("tool_name_prefix", "")
+        raw_tool_name_prefix = entry.get("tool_name_prefix")
+        tool_name_prefix = "" if raw_tool_name_prefix is None else raw_tool_name_prefix
         prefix_error = validate_mcp_tool_name_prefix(
             tool_name_prefix,
             generated_suffixes=MCP_PROGRESSIVE_CONTROL_TOOL_NAMES if use_progressive_disclosure else (),
@@ -351,6 +352,12 @@ def _parse_mcp_servers(raw: object) -> list[MCPServerConfig]:
                 env=_mcp_string_mapping(entry.get("env"), "tools.mcp.env") if transport == "stdio" else {},
                 encoding=entry.get("encoding"),
                 cwd=_mcp_cwd(entry.get("cwd")) if transport == "stdio" else "",
+                read_paths=_string_list_field(entry.get("read_paths"), "tools.mcp.read_paths")
+                if transport == "stdio"
+                else [],
+                write_paths=_string_list_field(entry.get("write_paths"), "tools.mcp.write_paths")
+                if transport == "stdio"
+                else [],
                 # http
                 url=entry.get("url", ""),
                 headers=_mcp_string_mapping(entry.get("headers"), "tools.mcp.headers") if transport == "http" else {},

@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from chrys.foundation import guard
 from chrys.foundation.events.types import Warning
 from chrys.foundation.i18n import DisplayBlock, DisplayPath, msg
 from chrys.foundation.platform import conventional_config_dir, get_platform
@@ -102,7 +103,8 @@ def read_hooks_strict(*, workdir: str, workdir_hooks_enabled: bool) -> StrictHoo
         failed_sources.add(("global", problems[0].path))
     workdir_hooks: HooksFile | None = None
     if workdir_hooks_enabled:
-        workdir_hooks, workdir_problems = _read_hooks_folder(workdir_hooks_dir(Path(workdir)))
+        with guard.current().workspace_reads((workdir,)):
+            workdir_hooks, workdir_problems = _read_hooks_folder(workdir_hooks_dir(Path(workdir)))
         if workdir_hooks is None and workdir_problems:
             failed_sources.add(("workdir", workdir_problems[0].path))
         problems = (*workdir_problems, *problems)
@@ -174,10 +176,11 @@ class SessionHookFactory:
         workdir_candidate = ""
         try:
             if workdir_hooks_enabled:
-                candidates = hooks_file_candidates(workdir_hooks_dir(root))
-                if candidates:
-                    workdir_candidate = str(candidates[0])
-                workdir_hooks = load_workdir_hooks(root)
+                with guard.current().workspace_reads((str(root),)):
+                    candidates = hooks_file_candidates(workdir_hooks_dir(root))
+                    if candidates:
+                        workdir_candidate = str(candidates[0])
+                    workdir_hooks = load_workdir_hooks(root)
         except (HooksConfigError, OSError) as exc:
             failed_sources.add(("workdir", workdir_candidate))
             detail = hooks_config_problem(exc) if isinstance(exc, HooksConfigError) else str(exc)

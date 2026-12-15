@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal
 
+from chrys.foundation import guard
 from chrys.foundation.models.workdir_migration import SOURCE_KIND_WORKDIR as SOURCE_KIND_WORKDIR
 from chrys.foundation.models.workflow_session import WorkflowIdentity
 from chrys.foundation.platform.files import secure_open_owner_verified_binary
@@ -216,6 +217,13 @@ def workflow_entry_path(root: Path, workflow_id: str, layout: SourceLayout) -> P
 
 def discover_workflows(*, config_dir: Path, workdir: Path | None) -> Discovery:
     """Every runnable workflow by id (the first readable candidate in ``PRECEDENCE`` wins), sorted by id."""
+    # The workflow workspace can differ from the chat's, including at run admission.
+    roots = (str(workdir),) if workdir is not None else ()
+    with guard.current().workspace_reads(roots):
+        return _discover_workflows(config_dir, workdir)
+
+
+def _discover_workflows(config_dir: Path, workdir: Path | None) -> Discovery:
     layers: list[tuple[str, Path]] = [
         (SOURCE_KIND_BUILTIN, BUILTIN_DIR),
         (SOURCE_KIND_GLOBAL, global_workflows_dir(config_dir)),
@@ -251,7 +259,7 @@ def discover_workflows(*, config_dir: Path, workdir: Path | None) -> Discovery:
 
 
 def recognize_candidate(
-    root: Path, entry: os.DirEntry[str], kind: str, *, reserves_sdk: bool
+    root: Path, entry: os.DirEntry[str] | Path, kind: str, *, reserves_sdk: bool
 ) -> WorkflowCandidate | None:
     """Whether one entry of a workflow directory names a workflow, judged from directory listings alone.
 
@@ -530,7 +538,7 @@ def _package_too_large(directory: Path, problem: str) -> WorkflowSourceError:
     )
 
 
-def _is_link_entry(entry: os.DirEntry[str]) -> bool:
+def _is_link_entry(entry: os.DirEntry[str] | Path) -> bool:
     return entry.is_symlink() or entry.is_junction()
 
 

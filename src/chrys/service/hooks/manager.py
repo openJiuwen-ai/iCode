@@ -22,6 +22,7 @@ import contextlib
 import copy
 import itertools
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
@@ -29,6 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation import guard
 from chrys.foundation.models.hook_executions import HookExecutionView, HookWaitPoint
 from chrys.foundation.models.hook_runs import HookRunApplied, HookRunEffect
 from chrys.foundation.tool_execution_stamp import encode_json_like
@@ -42,7 +44,7 @@ from chrys.service.hooks.operation import args_key
 from chrys.service.hooks.outbox import Outbox, OutboxJob
 from chrys.service.hooks.retired_shell_args import renamed_override, with_new_names, with_retired_names
 from chrys.service.hooks.run_log import indented_json
-from chrys.service.hooks.runner import HookResult, HookRunner
+from chrys.service.hooks.runner import DetachedAttemptClaimed, HookResult, HookRunner
 from chrys.service.hooks.schema import HookConfig, HookDecision, HooksFile, MergedHooksFile
 from chrys.service.trajectory.hooks import HookOperationTrace, HookOutcome, TrajectoryContextProvider
 
@@ -1012,6 +1014,16 @@ class HookManager:
         for job in stale:
             if self._outbox.skip_pending(job.job_id):
                 continue
+            # A global outbox spans workspaces. Leave foreign jobs untouched,
+            # including their retry budget, until their owning workspace opens.
+            if guard.current().active and isinstance(job.payload, dict) and "cwd" in job.payload:
+                cwd = job.payload["cwd"]
+                if not isinstance(cwd, str) or not os.path.isabs(cwd) or "\x00" in cwd:
+                    with contextlib.suppress(OSError):
+                        self._outbox.force_fail(job, reason="invalid hook working directory")
+                    continue
+                if not guard.matches_workspace(cwd):
+                    continue
             if self._is_deferred_recovery_job(job):
                 logger.debug(
                     "Deferring outbox job %s (hook=%s, source=%s) while its hooks config failed to load",
@@ -1251,6 +1263,10 @@ class HookManager:
                         trace.finished_soon(outcome=HookOutcome.ABANDONED)
                     return
                 log_path = await self._runner.spawn_detached(hook, payload, job=job, payload_text=run.payload_text)
+            except DetachedAttemptClaimed:
+                if trace is not None:
+                    trace.finished_soon(outcome=HookOutcome.ABANDONED)
+                return
             except asyncio.CancelledError:
                 if trace is not None:
                     trace.finished_soon(outcome=HookOutcome.CANCELLED)

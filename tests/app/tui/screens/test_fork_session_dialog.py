@@ -7,6 +7,38 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 
+def test_copy_command_carries_the_process_switch_and_only_public_options(monkeypatch):
+    from chrys.app.tui.screens.dialogs.fork_session import ForkSessionDialog
+    from chrys.foundation import guard
+    from chrys.foundation.sandbox.selection import SandboxSelection
+
+    monkeypatch.setattr(guard, "startup_file_flag", lambda: None)
+    enabled = ForkSessionDialog("fork-id", sandbox_selection=SandboxSelection("process", True))
+    assert enabled._resume_command == "icode -s fork-id --sandbox"
+    shell = ForkSessionDialog("fork-id", sandbox_selection=SandboxSelection("jiuwenbox", True))
+    assert shell._resume_command == "icode -s fork-id"
+    monkeypatch.setattr(guard, "startup_file_flag", lambda: False)
+    disabled = ForkSessionDialog("fork-id", sandbox_selection=SandboxSelection("process", False))
+    assert disabled._resume_command == "icode -s fork-id --no-sandbox"
+
+
+def test_copy_command_explains_how_to_resume_with_jiuwenbox(tmp_path):
+    import pytest
+
+    from chrys.app.tui.screens.dialogs.fork_session import ForkSessionDialog
+    from chrys.foundation.sandbox.selection import SandboxSelection
+    from chrys.foundation.sandbox.startup import decide
+
+    dialog = ForkSessionDialog("fork-id", sandbox_selection=SandboxSelection("process", True))
+    args = dialog._resume_command.split()[1:]
+    env = {"CHRYS_SANDBOX_BACKEND": "jiuwenbox", "CHRYS_SANDBOX_ENABLED": "1"}
+    with pytest.raises(ValueError, match="Omit --sandbox"):
+        decide(args, tmp_path, env=env)
+    rest, decision = decide(args[:-1], tmp_path, env=env)
+    assert rest == ["-s", "fork-id"]
+    assert decision.backend == "jiuwenbox" and decision.selected_enabled
+
+
 def test_fork_session_dialog_only_allows_dismiss_after_result() -> None:
     from chrys.app.tui.screens.dialogs.fork_session import ForkSessionDialog
 
@@ -164,3 +196,21 @@ async def test_open_action_dismisses_only_after_host_success(monkeypatch) -> Non
             await wait_for(results.__len__, pilot=pilot)
             assert results == [result]
         assert calls == [(target, "fork-id", "/workspace"), (None, "fork-id", "/workspace")]
+
+
+async def test_confined_fork_offers_switch_and_copy_instead_of_terminal_launch(monkeypatch) -> None:
+    from textual.app import App
+
+    from chrys.app.tui.screens.dialogs.fork_session import ForkSessionDialog
+    from chrys.app.tui.terminal.fork_tab import ForkTabTarget
+    from chrys.foundation import guard
+
+    monkeypatch.setattr(guard, "confined", lambda: True)
+    app = App()
+    dialog = ForkSessionDialog("fork-1234", tab_target=ForkTabTarget("Ghostty", "/dev/ttys001"))
+    async with app.run_test():
+        await app.push_screen(dialog)
+        assert not list(dialog.query("#fork-session-open"))
+        assert dialog.query_one("#fork-session-switch").display
+        assert dialog.query_one("#fork-session-copy").display
+        assert dialog.query_one("#fork-session-tab-reason").display

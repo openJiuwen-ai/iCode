@@ -97,6 +97,7 @@ if TYPE_CHECKING:
     from chrys.app.tui.screens.main.state import MainScreenState
     from chrys.app.tui.util.diff_entries import DiffFileEntry, DiffFocus, DiffLoadResult
     from chrys.app.tui.widgets.chrome.commands import ManPageSpec
+    from chrys.foundation.events.types import CompactionSample
     from chrys.foundation.i18n import MessageRef
     from chrys.foundation.models.background_tasks import BackgroundTaskView
     from chrys.foundation.models.hook_executions import HookExecutionView
@@ -1123,6 +1124,9 @@ class MainScreenViewAdapter:
 
     async def add_compaction_start(self, compaction_id: str) -> None:
         await self._screen.query_one(ChatPanel).add_compaction_start(compaction_id)
+
+    def update_compaction(self, compaction_id: str, sample: CompactionSample, invocation_id: str | None) -> None:
+        self._screen.query_one(ChatPanel).update_compaction(compaction_id, sample, invocation_id)
 
     def complete_compaction(
         self,

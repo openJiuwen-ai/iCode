@@ -134,7 +134,8 @@ echo "==> Base distribution: CPython $PY_VERSION"
 # --locked fails the build on a stale lock instead of silently bundling a
 # resolution nobody reviewed.
 REQUIREMENTS="$WORK_DIR/requirements.txt"
-EXPORT_ARGS=(--locked --no-dev --no-emit-project --format requirements-txt)
+# The application wheel below includes the built-in sandbox backends.
+EXPORT_ARGS=(--locked --no-dev --no-emit-project --no-emit-workspace --format requirements-txt)
 
 echo "==> Exporting locked dependencies..."
 uv export "${EXPORT_ARGS[@]}" -o "$(native_path "$REQUIREMENTS")" --quiet

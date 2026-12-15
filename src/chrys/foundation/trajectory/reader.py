@@ -196,7 +196,7 @@ def verify_accounted_prefix(records: Iterable[TrajectoryEvent | UnsupportedLine]
         if isinstance(record, TrajectoryEvent) and record.event_type == EventType.GAP:
             first = record.payload.get("first_sequence")
             last = record.payload.get("last_sequence")
-            if isinstance(first, int) and isinstance(last, int) and first <= last:
+            if type(first) is int and type(last) is int and first <= last:
                 covered.add(first, last)
         if sequence <= previous:
             violations.append(f"sequence {sequence} does not increase after {previous}")

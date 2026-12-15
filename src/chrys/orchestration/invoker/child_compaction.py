@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, cast
 from chrys.foundation.events.types import (
     InvocationCompactionCommitted,
     InvocationCompactionFinished,
+    InvocationCompactionProgress,
     InvocationCompactionStarted,
     InvocationContextPressure,
     InvocationRetryAttempt,
@@ -99,6 +100,16 @@ class ChildCompactionEvents:
 
     async def status(self, status: CompactionStatus) -> None:
         emitter = self.emitter()
+        if status.sample is not None:
+            await emitter.publish(
+                InvocationCompactionProgress(
+                    origin=emitter.origin,
+                    session_id=emitter.origin.session_id,
+                    compaction_id=status.compaction_id,
+                    sample=status.sample,
+                )
+            )
+            return
         if status.stage == "started":
             await emitter.publish(
                 InvocationCompactionStarted(
@@ -117,7 +128,7 @@ class ChildCompactionEvents:
                     session_id=emitter.origin.session_id,
                 )
             )
-        else:
+        elif status.stage == "finished":
             await emitter.publish(
                 InvocationCompactionFinished(
                     origin=emitter.origin,

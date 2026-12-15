@@ -877,6 +877,25 @@ def test_load_mcp_rejects_provider_invalid_tool_name_prefix(
         load_profile_from_yaml(p)
 
 
+def test_load_mcp_null_tool_name_prefix_normalizes_to_empty_string(tmp_path: Path) -> None:
+    p = tmp_path / "mcp_null_prefix.yaml"
+    p.write_text(
+        """\
+name: mcp-null-prefix
+tools:
+  mcp:
+    - name: local-server
+      transport: stdio
+      command: python
+      tool_name_prefix: null
+""",
+        encoding="utf-8",
+    )
+
+    profile = load_profile_from_yaml(p)
+    assert profile.tools.mcp[0].tool_name_prefix == ""
+
+
 def test_load_mcp_allowed_tools_empty_list_is_explicit(tmp_path: Path) -> None:
     p = tmp_path / "mcp_empty_allowed_tools.yaml"
     p.write_text(

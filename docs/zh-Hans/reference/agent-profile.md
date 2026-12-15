@@ -397,7 +397,7 @@ iCode 用户 Skill 目录始终加载；其余自动加载目录可通过对应 
 
 同名 Skill 优先级从高到低：`paths`（靠前优先）> iCode 用户目录 > 用户级共享 Agent Skills 目录 > 当前工作目录 > 工作区参考文件夹（按工作区顺序）> `inline`（靠前优先）。同一搜索根目录下请勿放置多个同名 Skill。
 
-> **注意**：Skill 脚本作为本地进程运行，不受沙箱隔离。启用前请审查 `SKILL.md` 和脚本内容，只加载可信 Skill。
+> **注意**：Skill 脚本在本机运行。启用[进程沙箱](../guides/configuration/file-sandbox.md)后，脚本的文件访问受沙箱规则限制。启用前请审查 `SKILL.md` 和脚本内容，只加载可信 Skill。
 
 ### skills.inline
 

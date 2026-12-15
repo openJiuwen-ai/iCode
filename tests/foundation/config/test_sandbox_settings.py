@@ -334,3 +334,56 @@ def test_a_workdir_cannot_set_sandbox_network(config_dir: Path, workdir: Path) -
     assert warning.origin.layer is Source.WORKDIR
     assert warning.origin.path == path
     assert warning.outcome.reason is CoerceReason.NOT_ALLOWED_IN_WORKDIR
+
+
+@pytest.mark.parametrize("shell_enabled", [False, True])
+@pytest.mark.parametrize("files_enabled", [False, True])
+def test_legacy_user_settings_keep_their_meaning_and_reject_stacking(
+    config_dir: Path, shell_enabled: bool, files_enabled: bool
+) -> None:
+    from chrys.foundation import guard
+
+    freeze_process_env()
+    _write_user_yaml(
+        config_dir,
+        f"sandbox:\n  enabled: {str(shell_enabled).lower()}\n  files:\n    enabled: {str(files_enabled).lower()}\n",
+    )
+    loaded = load_settings()
+    assert loaded.settings.sandbox_enabled is shell_enabled
+    assert loaded.settings.sandbox_files_enabled is files_enabled
+    if shell_enabled and files_enabled:
+        with pytest.raises(ValueError, match="Both legacy"):
+            guard.decide(["run"], config_dir, env={})
+        assert loaded.settings.sandbox_selection().problem
+        return
+    rest, decision = guard.decide(["run"], config_dir, env={})
+    assert rest == ["run"]
+    assert decision.enabled is files_enabled
+    specs = specs_by_field(Settings)
+    assert specs["sandbox_enabled"].key == "sandbox.enabled"
+    assert specs["sandbox_files_enabled"].key == "sandbox.files.enabled"
+    assert specs["sandbox_enabled"].label.key == "settings.sandbox.enabled.label"
+    assert specs["sandbox_files_enabled"].label.key == "settings.sandbox.files.enabled.label"
+    assert specs["sandbox_enabled"].apply is Apply.RELOAD
+    assert specs["sandbox_files_enabled"].apply is Apply.RESTART
+
+
+@pytest.mark.parametrize("shell_enabled", [False, True])
+@pytest.mark.parametrize("files_enabled", [False, True])
+def test_legacy_environment_switches_keep_their_meaning_and_reject_stacking(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, shell_enabled: bool, files_enabled: bool
+) -> None:
+    from chrys.foundation import guard
+
+    monkeypatch.setenv("CHRYS_SANDBOX_ENABLED", str(shell_enabled).lower())
+    monkeypatch.setenv("CHRYS_FILE_SANDBOX", str(files_enabled).lower())
+    freeze_process_env()
+    loaded = load_settings()
+    assert loaded.settings.sandbox_enabled is shell_enabled
+    if shell_enabled and files_enabled:
+        with pytest.raises(ValueError, match="Both legacy"):
+            guard.decide(["run"], config_dir)
+        return
+    rest, decision = guard.decide(["run"], config_dir)
+    assert rest == ["run"]
+    assert decision.enabled is files_enabled

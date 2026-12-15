@@ -15,6 +15,7 @@ from chrys.service.tools.builtins.search import (
     GrepParseResult,
     LongLine,
     SearchTools,
+    _codec_to_whatwg,
     _GrepStream,
     _to_posix,
     glob,
@@ -349,3 +350,9 @@ def test_parse_grep_jsonl_context_line_truncated() -> None:
     assert parsed.long_lines[0] == LongLine("file.py", 1, 3000)
     # Match line untouched
     assert parsed.entries[1].text == "short match"
+
+
+def test_codec_to_whatwg_maps_iso8859_1_and_latin_1_to_windows_1252() -> None:
+    """Normalized Python codec names for Latin-1 must map to windows-1252 for rg -E."""
+    for codec_name in ("iso8859-1", "iso8859_1", "ISO8859-1", "latin-1", "latin_1", "latin1"):
+        assert _codec_to_whatwg(codec_name) == "windows-1252"

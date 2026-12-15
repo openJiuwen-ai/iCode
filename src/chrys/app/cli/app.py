@@ -132,6 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  agent       List available agent profiles\n"
             "  model       List available model profiles\n"
             "  approval    List, revoke or clear remembered approvals\n"
+            "  sandbox     Inspect sandbox status, manage grants or run a probe\n"
             "  hook        List hooks and check hook configuration files\n"
             "  workflow    List, validate and run workflows headlessly\n"
             "  workspace   List, create, edit or delete workspaces\n"
@@ -170,6 +171,18 @@ def build_parser() -> argparse.ArgumentParser:
     workspace_flags = tui_options.add_mutually_exclusive_group()
     workspace_flags.add_argument("--workspace", metavar="WORKSPACE", help="Open a workspace by name or ID prefix")
     workspace_flags.add_argument(*WORKDIR_OPTIONS, metavar="DIR", help="Start the TUI in the given working directory")
+    tui_options.add_argument(
+        "--sandbox",
+        action="store_true",
+        help="Confine file reads to the workspace and granted folders for this run (also: CHRYS_FILE_SANDBOX=1)",
+    )
+    tui_options.add_argument("--no-sandbox", action="store_true", help="Run without the file-access sandbox this time")
+
+    tui_options.add_argument(
+        "--sandbox-on-unavailable",
+        choices=("refuse", "warn"),
+        help="When a requested sandbox is unavailable: refuse startup (default), or warn and continue",
+    )
 
     commands = parser.add_argument_group("commands")
     commands.add_argument(
@@ -181,9 +194,138 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_SANDBOXED_COMMANDS: Final = frozenset({"run", "acp", "workflow", "workflows", _TUI_SUBPROCESS_COMMAND})
+_UNSANDBOXED_COMMANDS: Final = frozenset(
+    {"agent", "agents", "model", "models", "approval", "approvals", "hook", "hooks", "install", "uninstall"}
+    | {"serve", "trajectory", "trajectories", "sandbox", "workspace", "workspaces"}
+)
+
+
+def _sandbox_launch_roots(argv: list[str]) -> list[str]:
+    """Resolve launch roots without entering a folder or starting the runtime.
+
+    Invalid selectors remain the command parser's to report. An empty result
+    gives the guard no launch-folder access while that command reports them.
+    """
+    import os
+    from pathlib import Path
+
+    from chrys.foundation.sandbox.startup import launch_dirs, strip_flags
+
+    argv, _wanted = strip_flags(argv)
+    # Match the command parsers' accepted long-option abbreviations.
+    parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    selectors = parser.add_mutually_exclusive_group()
+    selectors.add_argument(*WORKDIR_OPTIONS, dest="workdir")
+    selectors.add_argument("--workspace")
+    add_startup_session_option(parser)
+    # argparse can group the headless quiet flag with a selector (-qC, -qs).
+    # Unknown short flags otherwise hide the rest of the group from this pass.
+    if argv and argv[0] in {"run", "workflow", "workflows"}:
+        parser.add_argument("-q", action="store_true")
+    try:
+        selected, _unknown = parser.parse_known_args(argv)
+    except argparse.ArgumentError:
+        return []
+    if selected.workspace is not None:
+        from chrys.app.cli.launch_cwd import resolve_workspace_selector
+        from chrys.service.workspaces.registry import WorkspaceRegistryError
+
+        try:
+            workspace, _snapshot = resolve_workspace_selector(selected.workspace)
+        except WorkspaceRegistryError:
+            return []
+        from chrys.service.workspaces.paths import resolve_reference_dirs, resolve_workspace_directory
+
+        workspace, _missing = resolve_reference_dirs(workspace)
+        primary = resolve_workspace_directory(workspace.primary_cwd) or workspace.primary_cwd
+        return [primary, *(directory.path for directory in workspace.working_dirs)]
+    # A headless -C keeps reference roots when it names the original primary.
+    # TUI restoration follows the saved session regardless of its launch cwd.
+    if selected.session:
+        from chrys.app.cli.launch_cwd import restored_launch_roots
+
+        return restored_launch_roots(
+            selected.session,
+            workdir=selected.workdir if argv and argv[0] == "run" else None,
+        )
+    if selected.workdir is not None:
+        try:
+            return [str(Path(os.path.expanduser(selected.workdir)).absolute())]
+        except OSError:
+            # A relative selector cannot resolve against a deleted cwd. Let the
+            # command report its usual launch-directory error after parsing.
+            return []
+    return launch_dirs([])
+
+
+def _sandbox_information_only(argv: list[str]) -> bool:
+    """Recognize parser exits and workflow listing before guard activation.
+
+    A help-looking positional payload after -- is not a help request. Workflow
+    validation executes user code and must go through the guard, like run.
+    """
+    options = argv[: argv.index("--")] if "--" in argv else argv
+    # Only quiet can precede help in a short-option group. Other switches
+    # consume the remaining characters as their value (for example -qahelp).
+    if any(arg == "--help" or (arg.startswith("-") and arg[1:].lstrip("q").startswith("h")) for arg in options):
+        return True
+    if argv in (["--version"], ["-v"]):
+        return True
+    if argv and argv[0] in {"workflow", "workflows"}:
+        from chrys.app.parsing import default_to_list
+
+        return default_to_list(argv[1:])[0] == "list"
+    return False
+
+
+def _enable_sandbox(argv: list[str]) -> list[str]:
+    """Enable the file-access sandbox for commands that run an agent; strip its flags.
+
+    Runs before anything else in the process — the sandbox confines only
+    threads started after it — and decides once: see ``foundation/guard.py``.
+    """
+    from chrys.foundation.sandbox.startup import parse_flags, startup_flags
+
+    if argv and argv[0] == _TUI_SUBPROCESS_COMMAND:
+        from chrys.foundation.guard import restore_fork_selection
+
+        argv = restore_fork_selection(argv)
+    rest, wanted, policy = parse_flags(argv)
+    command = rest[0] if rest else ""
+    if command == "serve":
+        # The HTTP server stays unconfined; every browser session decides at startup.
+        return ["serve", *startup_flags(wanted, policy), *rest[1:]]
+    # The workflow subparser starts a fresh option list after the command
+    # name, even in "workflow -- run". Keep any separator inside that list.
+    if (
+        command in {"workflow", "workflows"}
+        and len(rest) > 2
+        and rest[1] == "--"
+        and rest[2] in {"run", "validate", "list"}
+    ):
+        argv = argv.copy()
+        argv.remove("--")
+        rest, _, _ = parse_flags(argv)
+    if command in _UNSANDBOXED_COMMANDS or _sandbox_information_only(rest):
+        return rest
+    # _SANDBOXED_COMMANDS and anything else (passed to the TUI) are confined.
+    from chrys.foundation.guard import install_at_startup
+
+    rest, _status = install_at_startup(argv, resolve_launch_roots=_sandbox_launch_roots)
+    return rest
+
+
 def main() -> int:
     """Dispatch ``chrys`` entrypoint modes."""
-    argv = sys.argv[1:]
+    argv = _enable_sandbox(sys.argv[1:])
+    if argv and argv[0] == "sandbox":
+        try:
+            from chrys.app.cli import sandbox
+        except ImportError as exc:
+            sys.stderr.write(f"{APP_DISPLAY_NAME}: the file-access sandbox is not available: {exc}\n")
+            return 2
+        return sandbox.main(argv[1:])
     if argv and argv[0] == _TUI_SUBPROCESS_COMMAND:
         return _run_tui(argv[1:])
     if argv in (["--version"], ["-v"]):

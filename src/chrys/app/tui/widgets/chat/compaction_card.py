@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, ClassVar
 
@@ -18,7 +17,9 @@ from textual.widgets import Static
 from chrys.app.tui.clipboard import OSC52_COPY_MAX_BYTES, copy_text_to_clipboards, notify_after_copy
 from chrys.app.tui.copy_messages import COPIED_TITLE
 from chrys.app.tui.i18n import render_str, widget_localizer
+from chrys.app.tui.util.stream_tokens import StreamTokens
 from chrys.app.tui.widgets.chat.fold_rows import FOLDED_ARROW, OPEN_ARROW
+from chrys.app.tui.widgets.chat.messages import stream_progress_details
 from chrys.app.tui.widgets.chat.tool_call import (
     TOOL_COPY_EXCLUDED_CLASS,
     ToolCopyButton,
@@ -33,7 +34,6 @@ from chrys.foundation.i18n import DisplayBlock, msg
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult, RenderResult
-    from textual.timer import Timer
 
 
 _COMPACTION_SUMMARY_COPIED = msg(
@@ -87,32 +87,27 @@ class CompactionCardTitle(ToolCopyExcludedMixin, RunningTitle, ClickAffordance):
     CLICK_MESSAGE = Clicked
     SHIMMER_COMPONENT = "compactioncardtitle--shimmer"
 
-    _running_text = Text()
-    _label_length = 0
-
-    def show_running(self, label: str, elapsed: str) -> None:
-        """Show *label* in bold, and *elapsed* dim after it, after the running dot; the band crosses the label.
-
-        The title is as wide as the dot and the text, so it lays the transcript out only when that width changes.
-        """
-        started = self.set_running(True)
-        text = Text(label, style="bold")
-        if elapsed:
-            text.append(f" ({elapsed})", style="dim")
-        resized = started or text.cell_len != self._running_text.cell_len
-        self._running_text = text
-        self._label_length = len(label)
-        self.update(text, layout=resized)
-
-    def show_final(self, content: Content) -> None:
-        """Show *content*, the finished pass's label, without the running dot."""
-        self.set_running(False)
-        self.update(content)
+    def __init__(self, progress: StreamTokens) -> None:
+        super().__init__(id="compaction-label")
+        self.progress: StreamTokens | None = progress
+        self.set_running(True)
 
     def render(self) -> RenderResult:
-        if self._work_running:
-            return self.running_title(self._running_text.copy(), self._label_length)
-        return super().render()
+        if not self._work_running:
+            return super().render()
+        localizer = widget_localizer(self)
+        label = render_str(localizer, _COMPACTION_LABEL_RUNNING.bind())
+        text = Text(label, style="bold")
+        width = self.content_size.width
+        for detail in stream_progress_details(self.progress):
+            suffix = Text(render_str(localizer, detail), style="dim")
+            if text.cell_len + suffix.cell_len + 2 <= width:
+                text.append_text(suffix)
+                break
+        line = self.running_title(text, len(label))
+        if width:
+            line.truncate(width, overflow="ellipsis")
+        return line
 
 
 class CompactionCard(Vertical):
@@ -120,7 +115,7 @@ class CompactionCard(Vertical):
 
     Mounted inline in the transcript's tool flow when the backend publishes
     ``CompactionStarted``: a blinking dot plus a "Compacting
-    conversation..." label with a live elapsed timer.  On
+    conversation..." label with live output estimates.  On
     ``CompactionFinished`` the header flips to "Conversation summarized"
     (or a failed/interrupted variant) and, when the LAST_WORDS note text is
     available, a bordered unlimited-height markdown panel with the note is
@@ -140,11 +135,12 @@ class CompactionCard(Vertical):
         height: 1;
     }
     CompactionCard > #compaction-header > #compaction-label {
-        width: auto;
+        width: 1fr;
         height: 1;
         color: $accent;
     }
     CompactionCard.-finished > #compaction-header > #compaction-label {
+        width: auto;
         color: $text-muted;
     }
     CompactionCard > #compaction-header > ToolCopyButton {
@@ -196,17 +192,20 @@ class CompactionCard(Vertical):
     # a self-healing compaction never alarms the user.
     QUIET_RETRY_NOTICES = 3
 
-    def __init__(self, compaction_id: str) -> None:
+    def __init__(self, compaction_id: str, *, progress: StreamTokens | None = None) -> None:
         super().__init__()
         self.compaction_id = compaction_id
         self.status = "running"
-        self._start_time = time.monotonic()
+        self._title = CompactionCardTitle(progress if progress is not None else StreamTokens())
         self._duration_ms = 0
         self._has_note = False
         self._last_words = ""
         self._failure_reason = ""
         self._retry_notice_count = 0
-        self._timer: Timer | None = None
+
+    @property
+    def progress(self) -> StreamTokens | None:
+        return self._title.progress
 
     def compose(self) -> ComposeResult:
         # The whole header row is chrome (spinner glyphs, title, copy
@@ -215,42 +214,12 @@ class CompactionCard(Vertical):
         header = Horizontal(id="compaction-header")
         header.add_class(TOOL_COPY_EXCLUDED_CLASS)
         with header:
-            title = CompactionCardTitle(id="compaction-label")
-            title.show_running(*self._running_label_parts())
-            yield title
+            yield self._title
             yield ToolCopyButton(tooltip_message=_COMPACTION_COPY_SUMMARY_TOOLTIP.bind())
         yield Static("", id="compaction-retry-notice")
         with Vertical(id="compaction-note-panel") as panel:
             panel.border_title = render_str(widget_localizer(self), _COMPACTION_SUMMARY_TITLE.bind())
             yield VirtualizedMarkdown("", id="compaction-note")
-
-    def on_mount(self) -> None:
-        self._timer = self.set_interval(1.0, self._tick)
-
-    def on_unmount(self) -> None:
-        self._stop_timer()
-
-    def _stop_timer(self) -> None:
-        if self._timer is not None:
-            self._timer.stop()
-            self._timer = None
-
-    def _tick(self) -> None:
-        if self.status != "running":
-            return
-        with suppress(Exception):
-            self.query_one("#compaction-label", CompactionCardTitle).show_running(*self._running_label_parts())
-
-    def _running_label_parts(self) -> tuple[str, str]:
-        """The running label and, from the first second, the elapsed time.
-
-        The title shows them in its accent colour, the elapsed time dim, matching the terminal labels below and the
-        StatusBar trail's visual tone. ``$text-muted`` ("auto 60%") resolves against the card surface and renders
-        visibly brighter than the StatusBar's CSS-colored trail.
-        """
-        label = render_str(widget_localizer(self), _COMPACTION_LABEL_RUNNING.bind())
-        elapsed_ms = int((time.monotonic() - self._start_time) * 1000)
-        return label, fmt_duration(elapsed_ms) if elapsed_ms >= 1000 else ""
 
     def _final_label_text(self) -> Content:
         # Terminal tones come from the theme ($warning/$error), not literal
@@ -279,7 +248,7 @@ class CompactionCard(Vertical):
 
     def _refresh_final_label(self) -> None:
         with suppress(Exception):
-            self.query_one("#compaction-label", CompactionCardTitle).show_final(self._final_label_text())
+            self._title.update(self._final_label_text())
 
     def watch_collapsed(self, collapsed: bool) -> None:
         if collapsed:
@@ -370,7 +339,8 @@ class CompactionCard(Vertical):
         self.status = outcome or "failed"
         self._duration_ms = duration_ms
         self._failure_reason = failure_reason if self.status == "failed" else ""
-        self._stop_timer()
+        self._title.progress = None
+        self._title.set_running(False)
         # Drop the live accent styling: finished cards return to the muted
         # transcript tone (ok) or their inline yellow/red terminal styles.
         self.add_class("-finished")

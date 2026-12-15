@@ -1320,7 +1320,13 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         except Exception:
             logger.warning("Could not check for background commands left running", exc_info=True)
 
-    async def _flush_deferred_settings_warnings(self) -> None:
+    async def _flush_deferred_settings_warnings(self, *, fallback: bool = False) -> None:
+        if fallback:
+            from chrys.foundation.config.warnings import settings_warning_events
+
+            # Reset installed the launch directory's settings. The deferred
+            # warnings belong to the session we could not open.
+            self._deferred_settings_warnings = settings_warning_events(self._loaded_settings)
         for w in self._deferred_settings_warnings:
             await self._bus.publish(w)
         self._deferred_settings_warnings.clear()
@@ -1347,7 +1353,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                 screen.set_startup_workspace_pending(True)
                 if start_new:
                     self._startup_session_id = ""
-                    await self._flush_deferred_settings_warnings()
+                    await self._flush_deferred_settings_warnings(fallback=True)
             if self._startup_workspace_id is None:
                 await self._engine.start(profile)
             else:
@@ -1720,7 +1726,12 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
 
         install_log_handler()
 
-        bootstrap = bootstrap_runtime(workdir=Path(workspace_cwd or os.getcwd()))
+        # A restored session can have a different workdir policy than the
+        # terminal. Reuse the guard's lookup before freezing restart settings.
+        from chrys.foundation.guard import startup_session_workdir
+
+        root = startup_session_workdir() if args.session and not workspace_cwd else Path(workspace_cwd or os.getcwd())
+        bootstrap = bootstrap_runtime(workdir=root)
 
         bus = EventBus()
         registry = AgentProfileRegistry()

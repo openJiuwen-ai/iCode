@@ -347,7 +347,7 @@ def _withheld_host_dirs(policy: SecurityPolicy) -> list[str]:
 
 
 def _host_unix_sockets() -> list[tuple[str, str]]:
-    """``(socket inode, path)`` of each pathname socket bound in this network namespace.
+    """``(socket inode, path)`` of each connectable pathname endpoint in this network namespace.
 
     A sandbox with its own network namespace cannot reach abstract sockets
     (``@name``), only the socket files its mounts show. A relative path
@@ -367,8 +367,15 @@ def _host_unix_sockets() -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     for line in lines:
         fields = line.split(None, 7)
-        if len(fields) == 8 and fields[7].startswith("/"):
-            found.append((fields[6], fields[7]))
+        if len(fields) != 8 or not fields[7].startswith("/"):
+            continue
+        # /proc/net/unix also lists accepted connections under the listener's
+        # pathname. They have fresh inodes but do not replace its socket file.
+        # Stream/seqpacket endpoints accept new connections only with the
+        # kernel's SO_ACCEPTCON flag; bound datagrams need no listen flag.
+        if fields[4] in {"0001", "0005"} and fields[3] != "00010000":
+            continue
+        found.append((fields[6], fields[7]))
     return found
 
 
@@ -392,8 +399,9 @@ def _present_host_sockets() -> list[str]:
 def _socket_identity(path: str) -> tuple[int, int, int] | None:
     """Device, inode and change time of the socket file at ``path``, or None when there is none.
 
-    A freed inode number can be given to the next file, so the change time
-    tells a socket bound again at the same path from the one covered.
+    A freed inode number can be given to the next file. The change time
+    usually distinguishes a replacement, but can also repeat within a
+    filesystem clock tick; the guard additionally checks socket inodes.
     """
     try:
         result = os.lstat(path)
@@ -416,11 +424,18 @@ class _SocketGuard:
 
     view: MountView
     covered: dict[str, tuple[int, int, int] | None]
+    covered_inodes: dict[str, frozenset[str]]
     unreachable: set[tuple[str, str]] = field(default_factory=set)
 
     @classmethod
     def covering(cls, view: MountView) -> _SocketGuard:
-        return cls(view, {path: _socket_identity(path) for path in view.covered_sockets})
+        covered = {path: _socket_identity(path) for path in view.covered_sockets}
+        inodes: dict[str, set[str]] = {path: set() for path in covered}
+        for inode, path in _host_unix_sockets():
+            real = os.path.realpath(path)
+            if real in inodes:
+                inodes[real].add(inode)
+        return cls(view, covered, {path: frozenset(values) for path, values in inodes.items()})
 
     def exposed(self, sockets: list[tuple[str, str]]) -> str | None:
         for entry in sockets:
@@ -429,7 +444,12 @@ class _SocketGuard:
             path = os.path.realpath(entry[1])
             if path in self.covered:
                 identity = _socket_identity(path)
-                if identity is None or identity == self.covered[path]:
+                if identity is None:
+                    continue
+                # A file inode and its coarse-grained change time may both
+                # be reused. The listening socket must still be one whose
+                # identity was captured when this cover was prepared.
+                if identity == self.covered[path] and entry[0] in self.covered_inodes[path]:
                     continue
                 return path
             if not self.view.exposed_at(path):

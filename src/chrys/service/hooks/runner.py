@@ -37,15 +37,19 @@ import contextlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Final
 
+from chrys.foundation import guard
 from chrys.foundation.models.hook_runs import HookResultFileStatus
+from chrys.foundation.platform.files import secure_open_regular_binary
 from chrys.foundation.platform.output_capture import BoundedCapture, drain_process_pipes
 from chrys.foundation.platform.process import (
     SubprocessStoppedError,
@@ -59,6 +63,8 @@ from chrys.foundation.platform.runtime_paths import (
 )
 from chrys.foundation.platform.script_commands import build_script_command
 from chrys.foundation.tool_execution_stamp import encode_json_like
+from chrys.foundation.util.once_close import finish_close
+from chrys.service.hooks.outbox import Outbox
 from chrys.service.hooks.retired_shell_args import with_retired_names
 
 if TYPE_CHECKING:
@@ -129,15 +135,20 @@ class HookInvocation:
 TEMPLATE_VARIABLES: Final = ("workspace_cwd", "chrys_home", "session_id", "profile")
 """The ``${name}`` placeholders :func:`_expand_template` fills in; any other ``${...}`` is passed on as written."""
 
+_TEMPLATE_RE: Final = re.compile(r"\$\{(" + "|".join(TEMPLATE_VARIABLES) + r")\}")
+
 
 def _expand_template(value: str, *, workspace_cwd: str, chrys_home: Path, session_id: str, profile: str) -> str:
     """Substitute the ``${var}`` placeholders documented on :class:`HookRun`."""
     if not value:
         return value
-    filled = zip(TEMPLATE_VARIABLES, (workspace_cwd, str(chrys_home), session_id, profile), strict=True)
-    for name, text in filled:
-        value = value.replace(f"${{{name}}}", text)
-    return value
+    replacements = {
+        "workspace_cwd": workspace_cwd,
+        "chrys_home": str(chrys_home),
+        "session_id": session_id,
+        "profile": profile,
+    }
+    return _TEMPLATE_RE.sub(lambda match: replacements[match.group(1)], value)
 
 
 def _resolve_script_path(rel_or_abs: str, hooks_dir: Path) -> Path:
@@ -150,6 +161,10 @@ def _resolve_script_path(rel_or_abs: str, hooks_dir: Path) -> Path:
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
+
+
+class DetachedAttemptClaimed(Exception):
+    """Another recovering host owns or has already completed this attempt."""
 
 
 class HookRunner:
@@ -237,13 +252,15 @@ class HookRunner:
             result.stderr = str(exc)
         finally:
             if invocation is not None:
-                result.decision, result.result_file = _read_result_file(invocation.result_path)
-                _cleanup_invocation_files(invocation)
+                with guard.host_storage():
+                    result.decision, result.result_file = _read_result_file(invocation.result_path)
+                    _cleanup_invocation_files(invocation)
             result.duration_ms = int((datetime.now(UTC) - start).total_seconds() * 1000)
         return result
 
     # ── internal ─────────────────────────────────────────────────────
 
+    @guard.host_storage()
     def _build_invocation(
         self,
         hook: HookConfig,
@@ -292,10 +309,14 @@ class HookRunner:
         try:
             # Payload file: hooks read event data here.  Avoid putting large
             # tool args/results in the environment.
+            detached = guard.current().active and hook.execution.detach
+            if detached and not os.path.isabs(cwd):
+                # The worker and its child both use this directory.
+                cwd = os.path.join(os.getcwd(), cwd)
             payload_fd, payload_path = tempfile.mkstemp(
                 prefix=f"{_safe_temp_prefix(hook.id)}-payload-",
                 suffix=".json",
-                dir=tmp_dir,
+                dir=None if detached else tmp_dir,
             )
             payload_path_obj = Path(payload_path)
             _set_owner_only(payload_fd)
@@ -313,7 +334,8 @@ class HookRunner:
             result_fd, result_path = tempfile.mkstemp(
                 prefix=f"{_safe_temp_prefix(hook.id)}-result-",
                 suffix=".json",
-                dir=tmp_dir,
+                # The process sandbox keeps configuration read-only for children.
+                dir=None if guard.current().active else tmp_dir,
             )
             result_path_obj = Path(result_path)
             _set_owner_only(result_fd)
@@ -375,21 +397,31 @@ class HookRunner:
     ) -> Path:
         """Spawn a detached worker, redirecting stdio to a log file; return that log's path.
 
-        The worker runs the real hook command, updates durable outbox state,
-        and cleans temp files.  On POSIX the worker starts a new session; on
+        The worker runs the hook, cleans its files and records completion.
+        Confined workers report the exit status for the host to collect.  On POSIX the worker starts a new session; on
         Windows it starts in a detached process group.  Either way it outlives
         the parent Chrys process. The log is named by the second the run
         started, so runs of one hook in the same second share it.
         """
+        # Ownership of files and descriptors changes at Popen. Let the handoff
+        # finish even if the coroutine is cancelled while starting the worker.
+        return await finish_close(
+            asyncio.create_task(asyncio.to_thread(self._spawn_detached, hook, payload, job, payload_text))
+        )
+
+    def _spawn_detached(
+        self, hook: HookConfig, payload: dict[str, Any], job: OutboxJob | None, payload_text: str | None
+    ) -> Path:
         invocation = self._build_invocation(hook, payload, payload_text=payload_text)
         invocation_path: Path | None = None
         log_file: Any | None = None
         log_path = self._log_path_for(hook, payload)
 
         try:
-            invocation_path = self._write_detached_invocation(invocation, hook_id=hook.id, job=job)
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            log_file = _open_owner_only_append(log_path)
+            with guard.host_storage():
+                invocation_path = self._write_detached_invocation(invocation, hook_id=hook.id, job=job)
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_file = _open_owner_only_append(log_path)
             worker_env = os.environ.copy()
             strip_python_runtime_overrides(worker_env)
             if is_frozen_runtime(worker_env):
@@ -412,12 +444,46 @@ class HookRunner:
             else:
                 kwargs["start_new_session"] = True
 
-            await asyncio.to_thread(subprocess.Popen, worker_cmd, **kwargs)
+            if guard.current().active:
+                # The worker owns scratch files, while the host owns the outbox.
+                # Send the invocation over an unlinked file so the environment
+                # never needs to be stored in a shared temporary directory.
+                worker_cmd[1:1] = ["-P"]
+                worker_cmd[-1] = "-"
+                kwargs["cwd"] = invocation.cwd
+                with contextlib.ExitStack() as stack:
+                    with guard.host_storage():
+                        kwargs["stdin"] = stack.enter_context(secure_open_regular_binary(invocation_path))
+                        invocation_path.unlink()
+                        box = Outbox(self._hooks_dir / "outbox") if job is not None else None
+                        if box is not None and job is not None:
+                            receipt = box.receipt_path(job)
+                            try:
+                                fd = os.open(receipt, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                            except FileExistsError as exc:
+                                raise DetachedAttemptClaimed from exc
+                            stack.callback(os.close, fd)
+                            # A peer can finish and remove the receipt between
+                            # mark_started and the exclusive open.
+                            if box.skip_pending(job.job_id):
+                                with contextlib.suppress(OSError):
+                                    receipt.unlink()
+                                raise DetachedAttemptClaimed
+                            kwargs["pass_fds"] = (fd,)
+                            worker_cmd.append(str(fd))
+                    proc = subprocess.Popen(worker_cmd, **kwargs)  # noqa: S603 - iCode worker argv
+                try:
+                    threading.Thread(target=_collect_detached, args=(proc, box, job), daemon=True).start()
+                except RuntimeError:
+                    logger.warning("Detached hook completion deferred to outbox recovery", exc_info=True)
+            else:
+                subprocess.Popen(worker_cmd, **kwargs)  # noqa: S603 - iCode worker argv
         except BaseException:
-            _cleanup_invocation_files(invocation)
-            if invocation_path is not None:
-                with contextlib.suppress(OSError):
-                    invocation_path.unlink(missing_ok=True)
+            with guard.host_storage():
+                _cleanup_invocation_files(invocation)
+                if invocation_path is not None:
+                    with contextlib.suppress(OSError):
+                        invocation_path.unlink(missing_ok=True)
             raise
         finally:
             # The worker has dup'd the FD; closing here doesn't affect it.
@@ -476,10 +542,19 @@ class HookRunner:
 # ---------------------------------------------------------------------------
 
 
+def _collect_detached(proc: subprocess.Popen[bytes], box: Outbox | None, job: OutboxJob | None) -> None:
+    proc.wait()
+    if box is not None and job is not None:
+        try:
+            box.collect_receipt(job)
+        except OSError:
+            logger.warning("Could not settle detached hook %s", job.job_id, exc_info=True)
+
+
 def _read_result_file(path: Path) -> tuple[dict[str, Any], HookResultFileStatus]:
     """Parse ``CHRYS_HOOK_RESULT`` (``{}`` when absent, empty or invalid), and say which it was."""
     try:
-        with path.open("rb") as result_file:
+        with secure_open_regular_binary(path) as result_file:
             raw = result_file.read(HOOK_RESULT_FILE_MAX_BYTES + 1)
     except OSError:
         return {}, "missing"

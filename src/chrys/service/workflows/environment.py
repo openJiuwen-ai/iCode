@@ -241,6 +241,28 @@ class WorkflowEnvironmentManager:
         return PreparedEnvironment(environment_fingerprint=fingerprint, **facts)
 
 
+def venv_read_paths(interpreter: str) -> tuple[str, ...]:
+    """Read the selected venv's metadata and packages without opening its parent directory."""
+    executable = Path(_anchored(interpreter))
+    folder = executable.parent
+    if folder.name != "bin":
+        return ()
+    root = folder.parent
+    config = root / "pyvenv.cfg"
+    if not config.is_file():
+        return ()
+    paths = [str(executable), str(config)]
+    lib = root / "lib"
+    if lib.is_dir():
+        paths.append(str(lib))
+    # Some distributions install native extensions separately. The usual
+    # lib64 -> lib symlink needs no additional entry.
+    lib64 = root / "lib64"
+    if not lib64.is_symlink() and lib64.is_dir():
+        paths.append(str(lib64))
+    return tuple(paths)
+
+
 def _anchored(candidate: str) -> str:
     """The absolute path of *candidate* as the filesystem reads it, keeping the executable's own symlink.
 

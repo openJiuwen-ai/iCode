@@ -218,6 +218,13 @@ After the diagram.
         assert next(iter(streamed._table_layouts.values())) is table_layout
 
         await reference.update(second)
+        # Parsing can finish before the newly mounted reference's first arrange.
+        # Compare real layouts, not its unarranged width and empty line table.
+        await wait_for(
+            lambda: all(_laid_out_at_current_width(widget) for widget in (streamed, reference)),
+            pilot=pilot,
+            description="streamed and reference documents laid out at their real widths",
+        )
 
         def assert_matches_full_render() -> None:
             assert streamed.virtual_size == reference.virtual_size

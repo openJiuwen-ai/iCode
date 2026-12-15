@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PlainValidator, TypeAdapter
 
+from chrys.foundation import guard
 from chrys.foundation.models.approval_reuse import ApprovalReuseOffer, ReuseChoice
 from chrys.service.approval.command_identity import normalize_simple_command
 from chrys.service.approval.grant_store import ApprovalGrantStore
@@ -156,7 +157,9 @@ class ApprovalReuseService:
     def rules(self) -> list[ApprovalGrant]:
         result = []
         for store, scopes in ((self.store, {"WORKSPACE", "WORKDIR"}), (self.session_store, {"SESSION"})):
-            for payload in store.load():
+            with guard.host_storage():
+                payloads = store.load()
+            for payload in payloads:
                 try:
                     rule = _GRANT.validate_python(payload)
                     if rule.scope in scopes and (not rule.prefix or isinstance(rule.key, CommandKey)):
@@ -232,4 +235,5 @@ class ApprovalReuseService:
             ).model_dump(mode="json", exclude_none=True)
             for key in keys
         ]
-        return (self.session_store if session else self.store).add_many(payloads)
+        with guard.host_storage():
+            return (self.session_store if session else self.store).add_many(payloads)

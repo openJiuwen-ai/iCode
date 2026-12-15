@@ -62,7 +62,7 @@ class _RealPreview:
             await on_environment_ready(environment)
         manifest = {"title": "T", "nodes": [{"id": "a"}]}
         load = LoadResult("entry", "manifest", manifest, CapturedOutput("", truncated=False))
-        return WorkflowPreview(source, environment, load, manifest, "spec")
+        return WorkflowPreview(source, environment, load, manifest, "spec", workspace)
 
 
 @pytest.fixture

@@ -393,7 +393,7 @@ class TestGitDiffCalibration:
         self, tmp_path: Path, cwd_arg_name: str, git_repo_factory: Callable[[Path], Path]
     ) -> None:
         """Calibration should include the resolved command cwd as well as the primary workspace."""
-        from chrys.service.mutations.pipeline import _track_git_capture_before
+        from chrys.service.mutations.pipeline import MutationContext, _track_git_capture_before
 
         repo = tmp_path / "repo"
         repo.mkdir()
@@ -422,7 +422,7 @@ class TestGitDiffCalibration:
             _track_git_capture_before(
                 tracker,
                 {cwd_arg_name: str(pkg_b)},
-                workspace_cwd=str(pkg_a),
+                MutationContext(workspace_cwd=str(pkg_a)),
             )
         )
         assert cal is not None

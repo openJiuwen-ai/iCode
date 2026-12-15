@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final
 
+from chrys.foundation import guard
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.config.errors import ConfigError
 from chrys.foundation.errors import clean_error_message
@@ -442,7 +443,9 @@ class AgentLoader:
         # Background-recover the outbox only after the session guard is held.
         # That prevents a failed/conflicting startup from spawning work, and
         # shutdown explicitly observes/cancels this task before draining hooks.
-        self._session.outbox_recovery_task = asyncio.create_task(self._session.hook_manager.recover_outbox())
+        workspace = self._session.workspace
+        with guard.workspace_context(workspace.roots if workspace else ()):
+            self._session.outbox_recovery_task = asyncio.create_task(self._session.hook_manager.recover_outbox())
 
     async def cancel_outbox_recovery(self) -> None:
         """Observe or cancel the active outbox recovery task before replacing managers."""
@@ -1076,6 +1079,7 @@ class AgentLoader:
         try:
             if profiles is not None and restore_profiles is None:
                 await self.normalize_candidate_profiles(profiles)
+            activate_workspace = completed.loaded.bindings.approval.prepare_workspace_activation()
             if commit_workspace is not None and not commit_workspace.saved:
                 await commit_workspace.save_async(validate_candidate)
             else:
@@ -1085,6 +1089,8 @@ class AgentLoader:
                 self._install_candidate_profiles(profiles, launch_agent)
             completed.loaded.set_approval_mode(self._session.approval_mode)
             replaced = self.install(completed)
+            # Publish only after a successful handoff, before notifying readers.
+            activate_workspace()
             transition_workspace_update(workspace_updated_event(self._session, session_id=self._session.session_id))
         except BaseException as exc:
             if restore_profiles is None and self._current.loaded is not completed.loaded:

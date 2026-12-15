@@ -40,8 +40,10 @@ from chrys.foundation.models.history_markers import EXECUTION_INTERRUPTED_MESSAG
 if TYPE_CHECKING:
     from textual.widget import Widget
 
+    from chrys.app.tui.util.stream_tokens import StreamTokens
     from chrys.app.tui.widgets.chat.process_controller import ProcessController
     from chrys.app.tui.widgets.chat.tool_call import ToolGroup
+    from chrys.foundation.events.types import CompactionSample
     from chrys.foundation.i18n import MessageRef
     from chrys.foundation.models.invocations import ContentChannel
 
@@ -646,7 +648,7 @@ class LiveTranscriptRenderer:
         elif self._process is not None and previous is not None:
             self._process.begin_segment(previous)
 
-    async def add_compaction_start(self, compaction_id: str) -> None:
+    async def add_compaction_start(self, compaction_id: str, *, progress: StreamTokens | None = None) -> None:
         """Mount a live Phase-4 compaction card, closing the open tool group.
 
         Compaction runs between model calls, so every tool in the current
@@ -659,10 +661,14 @@ class LiveTranscriptRenderer:
         if self._tools.current_tool_group is not None:
             self._tools.current_tool_group.collapsed = True
         self._tools.end_group()
-        card = CompactionCard(compaction_id)
+        card = CompactionCard(compaction_id, progress=progress)
         self._compaction_cards[compaction_id] = card
         await self._mount_segment_start(card)
         self._ui.schedule_anchor_sync()
+
+    def update_compaction(self, compaction_id: str, sample: CompactionSample) -> None:
+        if (card := self._compaction_cards.get(compaction_id)) is not None and card.progress is not None:
+            card.progress.observe(sample.units, sample.arrived_at)
 
     def complete_compaction(
         self,
@@ -705,7 +711,7 @@ class LiveTranscriptRenderer:
                 card.show_retry_notice(message, attempt, max_attempts, delay_seconds)
                 return
 
-    def _finalize_dangling_compactions(self) -> None:
+    def finalize_dangling_compactions(self) -> None:
         """Mark still-running compaction cards interrupted (run ended first)."""
         for card in self._compaction_cards.values():
             card.set_complete(outcome="canceled")
@@ -832,6 +838,8 @@ class LiveTranscriptRenderer:
 
     async def prepare_retry(self, *, stopped_at: float | None = None, steered: bool = False) -> None:
         """Finalize pending widgets before a main-agent stream retry."""
+        # A pass boundary carries no compaction outcome. Its matching finish
+        # can still deliver a note before the turn ends.
         self._tools.cancel_running_and_end_group(stopped_at=stopped_at)
         if steered:
             self._pause_answer_at_boundary()
@@ -841,4 +849,4 @@ class LiveTranscriptRenderer:
     async def cancel_running_tools(self, *, stopped_at: float | None = None) -> None:
         """Cancel all in-progress tool calls, stopped at *stopped_at* (``time.monotonic()``), now if not given."""
         self._tools.cancel_running_and_end_group(stopped_at=stopped_at)
-        self._finalize_dangling_compactions()
+        self.finalize_dangling_compactions()

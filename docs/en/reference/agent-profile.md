@@ -397,7 +397,7 @@ The iCode user skills directory always loads; the other auto-loaded directories 
 
 Precedence for duplicate skill names (highest to lowest): `paths` (in order) > iCode user directory > shared user Agent Skills directory > working directory > workspace reference folders (in order) > `inline` (in order). Avoid duplicate names within a single search root.
 
-> **Note**: Skill scripts run locally without sandbox isolation. Inspect `SKILL.md` and scripts before enabling any skill source.
+> **Note**: Skill scripts run locally. When enabled, the [process sandbox](../guides/configuration/file-sandbox.md) limits their file access. Inspect `SKILL.md` and scripts before enabling any skill source.
 
 ### skills.inline
 

@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from chrys.app.tui.i18n import LocaleController
     from chrys.app.tui.widgets import PromptDraft
     from chrys.app.update_check import UpdateNotice
+    from chrys.foundation.events.types import CompactionSample
     from chrys.foundation.i18n import MessageRef
     from chrys.foundation.models.ask_user import AskUserQuestion
     from chrys.foundation.models.invocations import ContentChannel
@@ -314,6 +315,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
 
     def watch_agent_running(self, old_running: bool, running: bool) -> None:
         if old_running and not running:
+            self._live_renderer.finalize_dangling_compactions()
             self._process_controller.release_live_rows()
             self.run_worker(self._remove_released_process_rows, group="live-process-removal", exit_on_error=False)
         self._scroll_controller.set_agent_running(running)
@@ -3072,6 +3074,12 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
     async def add_compaction_start(self, compaction_id: str) -> None:
         """Mount a live Phase-4 compaction card for the main agent."""
         await self._live_renderer.add_compaction_start(compaction_id)
+
+    def update_compaction(self, compaction_id: str, sample: CompactionSample, invocation_id: str | None) -> None:
+        if invocation_id is None:
+            self._live_renderer.update_compaction(compaction_id, sample)
+        else:
+            self._tool_registry.update_compaction(compaction_id, sample, invocation_id)
 
     def complete_compaction(
         self,

@@ -57,7 +57,9 @@ keys, so anything near this bound is not a settings document.
 # Windows, where the ``lstat`` screen below is the only line of defense —
 # creating symlinks there requires elevated rights, so the residual
 # check-to-open race is accepted.
-_UNTRUSTED_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+_UNTRUSTED_OPEN_FLAGS = (
+    os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+)
 
 # ``openat``-style resolution (``dir_fd``) is what makes the parent check and
 # the file open one atomic act; POSIX has it, Windows does not.
@@ -413,9 +415,24 @@ def _has_dangling_symlink(path: Path) -> bool:
         current = parent
 
 
-def _primary(path: Path, *, remember: bool = True) -> tuple[dict[str, Any] | None, bytes | None]:
+def _read_primary_bytes(path: Path, document: Path) -> bytes:
+    # Migrations read the resolved target. Only the original user settings
+    # link identifies a file the person selected outside the config directory.
+    if document.name == "settings.yaml" and document.is_symlink():
+        from chrys.foundation import guard
+        from chrys.foundation.config.user_settings import user_settings_path
+
+        if document == user_settings_path():
+            with guard.current().user_reads():
+                return path.read_bytes()
+    return path.read_bytes()
+
+
+def _primary(
+    path: Path, *, remember: bool = True, document: Path | None = None
+) -> tuple[dict[str, Any] | None, bytes | None]:
     try:
-        raw = path.read_bytes()
+        raw = _read_primary_bytes(path, document or path)
     except FileNotFoundError as exc:
         if _has_dangling_symlink(path):
             raise ConfigDocumentError(
@@ -659,7 +676,7 @@ def migrate_yaml_doc(
         except FileNotFoundError:
             return {}
         with _read_guard(path, LOCK_TIMEOUT_SECONDS):
-            current, _ = _primary(path.resolve(), remember=False)
+            current, _ = _primary(path.resolve(), remember=False, document=path)
         if current is None or not needs_edit(current):
             return current if current is not None else {}
     return _update_yaml_doc(
@@ -689,7 +706,7 @@ def _update_yaml_doc(
         if _has_dangling_symlink(path):
             raise ConfigDocumentError(_UNREADABLE.bind(path=DisplayPath(path), detail="dangling symlink"))
         target = resolve_target(path) if resolve_target is not None else path
-        current, raw = _primary(target)
+        current, raw = _primary(target, document=path)
         updated = mutator(deepcopy(current) if current is not None else {})
         if updated is None:
             return current if current is not None else {}

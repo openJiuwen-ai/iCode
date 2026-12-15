@@ -4,7 +4,7 @@
 
 Covers the three layers added for live compaction visibility:
 
-* :class:`CompactionCard` — the main-agent transcript card (running timer,
+* :class:`CompactionCard` — the main-agent transcript card (streaming progress,
   summarized/failed/interrupted terminal states, LAST_WORDS markdown panel)
 * :class:`LiveTranscriptRenderer` — card mounting closes the open tool
   group, completion routing by ``compaction_id``, dangling-card finalization
@@ -20,7 +20,7 @@ from textual.app import App, ComposeResult
 from textual.widget import Widget
 from textual.widgets import Static
 
-import chrys.app.tui.widgets.chat.compaction_card as compaction_card_module
+import chrys.app.tui.widgets.chat.messages as messages_module
 from chrys.app.tui.i18n import LocaleController
 from chrys.app.tui.widgets.chat.agent_transcript_surface import (
     TranscriptCompactionFinishedOp,
@@ -34,6 +34,7 @@ from chrys.app.tui.widgets.chat.tool_call import ToolCopyButton, ToolGroup, is_t
 from chrys.app.tui.widgets.chat.tool_registry import ToolGroupRegistry
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
 from chrys.foundation.config.settings import Settings
+from chrys.foundation.events.types import CompactionSample
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_READ
 from tests.support.frozen_clock import freeze_monotonic
 from tests.support.pilot_barrier import screen_is_settled
@@ -157,28 +158,55 @@ async def test_compaction_summary_chrome_uses_mount_locale(
 
 
 @pytest.mark.asyncio
-async def test_compaction_card_running_label_elapsed_trail_survives_rendering(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The elapsed suffix must survive actual segment rendering — the label
-    goes through Content markup (terminal labels use theme variables like
-    ``$warning`` that Rich inline styles cannot parse), and a rich-style
-    implementation once silently dropped the trail.
-
-    The card's clock is frozen: its once-a-second tick would otherwise move the
-    trail past the asserted second whenever the runner stalls (a long GC pause)."""
-    clock = freeze_monotonic(monkeypatch, compaction_card_module)
-
-    async with _CardApp().run_test() as pilot:
+@pytest.mark.parametrize(("width", "suffix"), [(80, " (200 tokens · 100 tok/s)"), (45, " (200 tokens)"), (34, "")])
+async def test_compaction_card_fits_progress_without_elapsed_time(
+    monkeypatch: pytest.MonkeyPatch, width: int, suffix: str
+) -> None:
+    clock = freeze_monotonic(monkeypatch, messages_module)
+    async with _CardApp().run_test(size=(width, 15)) as pilot:
         await pilot.pause()
         card = pilot.app.query_one(CompactionCard)
+        label = card.query_one(CompactionCardTitle)
         clock.now += 65
-        card._tick()
-        await pilot.pause()
+        assert label.render().plain[2:] == "Compacting conversation..."
+        assert card.progress is not None
+        card.progress.observe(10000, clock.now)
+        clock.now += 1
+        card.progress.observe(20000, clock.now)
+        assert label.render().plain[2:] == "Compacting conversation..." + suffix
+        card.progress.observe(20000, None)
+        assert "tok/s" not in label.render().plain
+        card.set_complete(outcome="ok", duration_ms=66000, last_words="summary")
+        assert card.progress is None
+        assert "token" not in label.render().plain
+        assert "1m 6s" in label.render().plain
 
-        label_widget = card.query_one("#compaction-label", Static)
-        assert "(1m 5s)" in label_widget.render().plain
-        rendered = "".join(segment.text for segment in label_widget.render_line(0))
-        assert "Compacting conversation..." in rendered
-        assert "(1m 5s)" in rendered
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_speed", [False, True])
+async def test_narrow_compaction_title_formats_the_count_once(
+    monkeypatch: pytest.MonkeyPatch, with_speed: bool
+) -> None:
+    clock = freeze_monotonic(monkeypatch, messages_module)
+    async with _CardApp().run_test(size=(34, 15)) as pilot:
+        await pilot.pause()
+        card = pilot.app.query_one(CompactionCard)
+        title = card.query_one(CompactionCardTitle)
+        assert card.progress is not None
+        if with_speed:
+            card.progress.observe(5000, clock.now)
+            clock.now += 1
+        card.progress.observe(10000, clock.now)
+        formatted: list[int] = []
+        format_count = messages_module.format_token_count
+
+        def record(count: int) -> str:
+            formatted.append(count)
+            return format_count(count)
+
+        monkeypatch.setattr(messages_module, "format_token_count", record)
+        assert title.render().plain[2:] == "Compacting conversation..."
+        assert formatted == [100]
 
 
 @pytest.mark.asyncio
@@ -547,17 +575,38 @@ async def test_show_compaction_retry_routes_to_running_card_only() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("steered", [False, True], ids=["retry", "steer"])
+async def test_pass_boundary_preserves_the_matching_compaction_outcome(steered: bool) -> None:
+    async with ChatPanelApp().run_test() as pilot:
+        panel = pilot.app.query_one(ChatPanel)
+        await panel.add_compaction_start("c-1")
+        card = panel.query_one(CompactionCard)
+        panel.update_compaction("c-1", CompactionSample(200, 1), None)
+
+        if steered:
+            await panel.end_steered_pass()
+        else:
+            await panel.prepare_retry()
+        panel.complete_compaction("c-1", outcome="ok", duration_ms=1100, last_words="note")
+        panel.update_compaction("c-1", CompactionSample(400, 2), None)
+
+        assert card.status == "ok"
+        assert card.progress is None
+        assert card.query_one("#compaction-note", VirtualizedMarkdown).source == "note"
+
+
+@pytest.mark.asyncio
 async def test_cancel_running_tools_finalizes_dangling_compaction_card() -> None:
-    """Interrupt/error teardown must not leave a compaction card spinning."""
-    calls: list[str] = []
-    renderer, _registry, mount = _make_renderer(calls)
+    renderer, _registry, mount = _make_renderer([])
     await renderer.add_compaction_start("c-1")
     card = mount.widgets[0]
     assert isinstance(card, CompactionCard)
-
+    renderer.update_compaction("c-1", CompactionSample(200, 1))
+    assert card.progress is not None and card.progress.tokens == 2
     await renderer.cancel_running_tools()
-
+    renderer.update_compaction("c-1", CompactionSample(400, 2))
     assert card.status == "canceled"
+    assert card.progress is None
 
 
 @pytest.mark.asyncio
@@ -589,9 +638,12 @@ async def test_sub_agent_compaction_line_renders_running_then_completed() -> Non
     async with _SubAgentApp().run_test() as pilot:
         await pilot.pause()
         tool = pilot.app.query_one(SubAgentToolCall)
-        surface = await mount_sub_agent_detail(tool, pilot)
-
         tool.add_compaction_start("c-1")
+        retained = tool._transcript_journal.operations
+        for index in range(1, 1001):
+            tool.update_compaction("c-1", CompactionSample(100 * index, index / 100))
+        assert tool._transcript_journal.operations == retained
+        surface = await mount_sub_agent_detail(tool, pilot)
         await wait_for(
             lambda: len(surface.query(CompactionCard)) == 1,
             pilot=pilot,
@@ -603,6 +655,13 @@ async def test_sub_agent_compaction_line_renders_running_then_completed() -> Non
         card = surface.query_one(CompactionCard)
         assert card.status == "running"
 
+        await wait_for(
+            lambda: "1.0k tokens" in card.query_one(CompactionCardTitle).render().plain,
+            pilot=pilot,
+            description="late-opened card shows current output",
+        )
+        tool.update_compaction("c-1", CompactionSample(120000, 11))
+        assert "1.2k tokens" in card.query_one(CompactionCardTitle).render().plain
         tool.complete_compaction("c-1", outcome="ok", duration_ms=185_000)
         await pilot.pause()
 
@@ -768,6 +827,12 @@ def test_registry_routes_interleaved_parallel_sub_agent_compactions() -> None:
 
     registry.add_sub_agent_compaction_start("Explore", "inv-a", "c-a")
     registry.add_sub_agent_compaction_start("Explore", "inv-b", "c-b")
+    registry.update_compaction("c-a", CompactionSample(10000, 1), "inv-b")
+    registry.update_compaction("c-a", CompactionSample(200, 2), "inv-a")
+    a = widget_a._transcript_journal.compaction_progress("c-a")
+    b = widget_b._transcript_journal.compaction_progress("c-b")
+    assert a is not None and a.tokens == 2
+    assert b is not None and b.tokens == 0
     # B finishes first even though A started first.
     registry.complete_sub_agent_compaction("inv-b", "c-b", outcome="ok", duration_ms=2_000)
 

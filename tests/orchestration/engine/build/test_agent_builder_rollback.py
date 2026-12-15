@@ -32,6 +32,8 @@ from chrys.foundation.events.types import (
     AGENT_LOAD_STATUS_SKIPPED,
     ApprovalAutoFulfillBlocked,
     CompactionFinished,
+    CompactionProgress,
+    CompactionSample,
     CompactionStarted,
     InvocationRetryAttempt,
     RuntimeExtensionDetails,
@@ -988,6 +990,12 @@ async def test_build_agent_wires_compaction_status_to_bus_events() -> None:
     profile = AgentProfile(name="test")
     bus = EventBus()
     started_events: list[CompactionStarted] = []
+    progress: list[CompactionProgress] = []
+
+    async def capture(event: CompactionProgress) -> None:
+        progress.append(event)
+
+    await bus.subscribe(CompactionProgress, capture)
     finished_events: list[CompactionFinished] = []
 
     async def _capture_started(event: CompactionStarted) -> None:
@@ -1017,6 +1025,11 @@ async def test_build_agent_wires_compaction_status_to_bus_events() -> None:
     assert callable(publish_status)
 
     await publish_status(CompactionStatus(compaction_id="c-1", stage="started"))
+    await publish_status(CompactionStatus("c-1", "progress", sample=CompactionSample(700, 1)))
+    assert [(event.session_id, event.compaction_id, event.sample) for event in progress] == [
+        ("sess-phase4", "c-1", CompactionSample(700, 1))
+    ]
+    assert not finished_events
     await publish_status(
         CompactionStatus(
             compaction_id="c-1",

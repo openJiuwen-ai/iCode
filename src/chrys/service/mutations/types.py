@@ -471,6 +471,18 @@ class RollbackPlan:
     warnings: list[RollbackWarning] = field(default_factory=list)
     blocked_by_missing_backup: bool = False
     required_blobs: tuple[str, ...] = ()
+    aliases: dict[str, str] = field(default_factory=dict)
+
+    def path_for(self, path: str) -> str:
+        """The spelling shared by preview, peer checks and restoration in this window."""
+        return self.aliases.get(path, path)
+
+    def selected_entries(self, only_paths: set[str] | None) -> list[tuple[str, FileSnapshot]]:
+        """A selection may use any recorded spelling for a planned entry."""
+        if only_paths is None:
+            return self.entries
+        selected = {self.path_for(path) for path in only_paths}
+        return [(path, snap) for path, snap in self.entries if path in selected]
 
     @property
     def paths(self) -> set[str]:

@@ -731,6 +731,67 @@ class TestRollbackAugmentation:
         assert plan.entries == []
         assert plan.exclusions == [(str(target), RollbackExclusionReason.PEER_MODIFIED_SINCE)]
 
+    @pytest.mark.parametrize("when", [25.0, 45.0])
+    def test_peer_claim_on_other_spelling_uses_latest_write(self, tmp_path, when):
+        root = make_tree(tmp_path)
+        first, second = root / "Café", root / "Cafe\u0301"
+        write_peer_file(
+            tmp_path / ATTRIBUTION_DIR_NAME,
+            root,
+            "sess-peer",
+            claims=[peer_claim(second, t0=when, t1=when + 1)],
+        )
+        tracker = make_tracker(
+            tmp_path,
+            [make_mutation(first, t_end=20.0), make_mutation(second, t_end=40.0)],
+        )
+        original = self._plan_for(first)
+        original.aliases[str(second)] = str(first)
+        plan = make_coordinator(tmp_path).augment_rollback_plan(tracker, original)
+        assert plan.path_for(str(second)) == str(first)
+        if when > 40:
+            assert plan.exclusions == [(str(first), RollbackExclusionReason.PEER_MODIFIED_SINCE)]
+        else:
+            assert plan.paths == {str(first)}
+
+    @pytest.mark.parametrize("names", [("straße", "strasse"), ("Café", "Cafe\u0301")])
+    def test_distinct_entries_with_colliding_spellings_do_not_claim_each_other(self, tmp_path, names):
+        root = make_tree(tmp_path)
+        target, other = (root / name for name in names)
+        target.write_bytes(b"mine")
+        if other.exists():
+            pytest.skip("requires distinct directory entries")
+        other.write_bytes(b"peer")
+        write_peer_file(
+            tmp_path / ATTRIBUTION_DIR_NAME,
+            root,
+            "sess-peer",
+            claims=[peer_claim(other, t0=t, t1=t + 1) for t in (15.0, 25.0)],
+        )
+        tracker = make_tracker(tmp_path, [make_mutation(target, t_start=10.0, t_end=20.0)])
+        coordinator = make_coordinator(tmp_path)
+        assert not coordinator.reclassify(tracker, force=True)
+        assert coordinator.augment_rollback_plan(tracker, self._plan_for(target)).paths == {str(target)}
+
+    def test_peer_claim_from_legacy_decomposed_registry(self, tmp_path):
+        import hashlib
+
+        root = make_tree(tmp_path, name="Café")
+        alternate = root.with_name("Cafe\u0301")
+        if not alternate.exists() or not root.samefile(alternate):
+            pytest.skip("requires equivalent directory spellings")
+        registry = tmp_path / ATTRIBUTION_DIR_NAME
+        old_key = hashlib.sha256(canonical_key(str(alternate)).encode()).hexdigest()[:16]
+        claim = peer_claim(alternate / "file", t0=30.0, t1=40.0)
+        record = write_peer_file(registry, root, "sess-peer", claims=[claim])
+        legacy_dir = registry / old_key
+        legacy_dir.mkdir(exist_ok=True)
+        record.rename(legacy_dir / record.name)
+        target = root / "file"
+        tracker = make_tracker(tmp_path, [make_mutation(target, t_start=10.0, t_end=20.0)])
+        plan = make_coordinator(tmp_path).augment_rollback_plan(tracker, self._plan_for(target))
+        assert plan.exclusions == [(str(target), RollbackExclusionReason.PEER_MODIFIED_SINCE)]
+
     def test_peer_claim_older_than_our_last_write_keeps_entry(self, tmp_path):
         root = make_tree(tmp_path)
         target = root / "f.py"
@@ -746,13 +807,23 @@ class TestRollbackAugmentation:
         assert len(plan.entries) == 1
         assert plan.exclusions == []
 
-    def test_active_peer_open_window_warns(self, tmp_path):
-        root = make_tree(tmp_path)
-        target = root / "f.py"
-        window = ObservationWindow(id="w1", scope=[str(root)], start=1.0, end=None)
+    @pytest.mark.parametrize("spelling", ["same", "decomposed", "symlink", "missing_under_decomposed"])
+    def test_active_peer_open_window_warns(self, tmp_path, spelling):
+        root = make_tree(tmp_path, name="Café")
+        alternate = root if spelling == "same" else root.with_name("Cafe\u0301")
+        if not alternate.exists() or not alternate.samefile(root):
+            pytest.skip("requires equivalent directory spellings")
+        if spelling == "symlink":
+            from tests.support.symlinks import symlink_or_skip
+
+            link = tmp_path / "link"
+            symlink_or_skip(link, alternate, target_is_directory=True)
+            alternate = link
+        target = (alternate if spelling == "missing_under_decomposed" else root) / "f.py"
+        window = ObservationWindow(id="w1", scope=[str(alternate)], start=1.0, end=None)
         write_peer_file(
             tmp_path / ATTRIBUTION_DIR_NAME,
-            root,
+            alternate,
             "sess-peer",
             windows=[window],
             pid=os.getpid(),  # provably alive
@@ -1172,3 +1243,171 @@ class TestNonGitKeying:
         )
         coord = make_coordinator(tmp_path)
         assert coord.publish_claims([proven], fallback_root=None) == 0
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "cancel",
+        "cancel_binary",
+        "same_bytes",
+        "same_path",
+        "real_edit",
+        "overlap",
+        "third_spelling",
+        "different_root_spelling",
+        "interrupted",
+        "interrupted_overlap",
+        "failed_same_turn",
+        "unchanged_same_turn",
+    ],
+)
+async def test_rollback_respects_peer_writes_across_spellings(tmp_path, case):
+    from chrys.service.mutations.pipeline import (
+        abort_mutation_tracking,
+        finalize_mutation_tracking,
+        prepare_mutation_tracking,
+    )
+
+    root = make_tree(tmp_path.resolve(), name="Café")
+    first, alias, other = root / "note.txt", root / "NOTE.txt", root / "note.txt"
+    if case in {"overlap", "third_spelling"}:
+        first, alias = root / "CaféÅ", root / "Cafe\u0301Å"
+        other = first if case == "overlap" else root / "CaféA\u030a"
+    if case in {"same_path", "cancel_binary", "interrupted", "interrupted_overlap"} or case.endswith("_same_turn"):
+        alias = first
+    if case == "different_root_spelling":
+        other = root.with_name("Cafe\u0301") / first.name
+    first.write_bytes(b"original")
+    if not all(path.exists() and path.samefile(first) for path in (alias, other)):
+        pytest.skip("requires equivalent spellings on this volume")
+    ours, peer = make_coordinator(tmp_path), make_coordinator(tmp_path, "sess-b")
+    local = MutationTracker(SnapshotStore(tmp_path / "ours"))
+    remote = MutationTracker(SnapshotStore(tmp_path / "peer"))
+
+    async def prepare(tracker, coordinator, turn, path):
+        tracker.start_turn(turn)
+        return await prepare_mutation_tracking(
+            tracker, "write_file", {"path": str(path)}, str(turn), False, str(root), coordinator
+        )
+
+    async def write(tracker, coordinator, turn, path, data):
+        ctx = await prepare(tracker, coordinator, turn, path)
+        path.write_bytes(data)
+        await finalize_mutation_tracking(tracker, ctx, str(turn), coordinator)
+
+    peer_bytes = b"\x00binary" if case == "cancel_binary" else b"peer"
+    try:
+        await write(local, ours, 1, first, b"mine")
+        if case == "interrupted_overlap":
+            remote_ctx = await prepare(remote, peer, 1, first)
+            ctx = await prepare(local, ours, 2, first)
+            first.write_bytes(peer_bytes)
+            await finalize_mutation_tracking(remote, remote_ctx, "1", peer)
+            abort_mutation_tracking(ctx, ours, tracker=local, may_have_run=True)
+        elif case == "overlap":
+            ctx = await prepare(local, ours, 2, alias)
+            alias.write_bytes(b"later")
+            await write(remote, peer, 1, other, b"peer")
+            await finalize_mutation_tracking(local, ctx, "2", ours)
+        elif case in {"third_spelling", "different_root_spelling"}:
+            await write(local, ours, 2, alias, b"later")
+            await write(remote, peer, 1, other, b"peer")
+        else:
+            await write(remote, peer, 1, other, peer_bytes)
+            if case.endswith("_same_turn"):
+                ctx = await prepare_mutation_tracking(
+                    local, "edit_file", {"path": str(first)}, "retry", False, str(root), ours
+                )
+                if case == "unchanged_same_turn":
+                    first.write_bytes(peer_bytes)
+                await finalize_mutation_tracking(local, ctx, "retry", ours, tool_errored=case == "failed_same_turn")
+            elif case in {"cancel", "cancel_binary", "interrupted"}:
+                ctx = await prepare(local, ours, 2, alias)
+                abort_mutation_tracking(ctx, ours, tracker=local, may_have_run=case == "interrupted")
+            else:
+                await write(local, ours, 2, alias, b"later" if case == "real_edit" else b"peer")
+        local = MutationTracker.deserialize(local.serialize(), local.store)
+        ours.reclassify(local, force=True)
+        turns = {1} if case.endswith("_same_turn") else {1, 2}
+        plan = ours.augment_rollback_plan(local, local.get_rollback_plan_for_turns(turns))
+        results = local.rollback_turns(turns, plan=plan)
+        if case == "real_edit":
+            assert len(results) == 1 and results[0].ok
+            assert first.read_bytes() == b"original"
+        else:
+            reason = (
+                RollbackExclusionReason.CONTESTED if case == "overlap" else RollbackExclusionReason.PEER_MODIFIED_SINCE
+            )
+            assert plan.exclusions == [(str(first), reason)]
+            assert not results
+            assert first.read_bytes() == peer_bytes
+    finally:
+        ours.close()
+        peer.close()
+
+
+def test_legacy_physical_registry_observes_new_windows_and_claims(tmp_path):
+    import hashlib
+
+    root = make_tree(tmp_path, name="Cafe\u0301")
+    normalized = root.with_name("Café")
+    if not normalized.exists() or not normalized.samefile(root):
+        pytest.skip("requires equivalent root spellings")
+    registry = tmp_path / ATTRIBUTION_DIR_NAME
+    records = [
+        registry / hashlib.sha256(canonical_key(str(folder)).encode()).hexdigest()[:16] / "sess-a.json"
+        for folder in (root, normalized)
+    ]
+    coord = make_coordinator(tmp_path)
+    window_id = coord.open_window([str(root)])
+    assert window_id
+    mutation = make_mutation(root / "note", provenance=MutationProvenance.PROVEN)
+    assert coord.publish_claims([mutation]) == 1
+    for record in records:
+        data = json.loads(record.read_text())
+        assert len(data["claims"]) == 1
+        assert data["windows"][0]["id"] == window_id
+        assert data["windows"][0].get("end") is None
+    coord.close_window(window_id)
+    coord.close()
+    for record in records:
+        data = json.loads(record.read_text())
+        assert data["windows"][0]["end"] is not None
+        assert data["closed_at"] is not None
+
+
+@pytest.mark.parametrize("alternate", [False, True])
+def test_peer_delete_outlives_untracked_directory(tmp_path, alternate):
+    folder = tmp_path / "Cafe\u0301"
+    folder.mkdir()
+    target = folder / "note.txt"
+    target.write_bytes(b"original")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    row = tracker.record(str(target), MutationOp.MODIFY, MutationSource.WRITE_FILE, "edit")
+    assert row is not None
+    target.write_bytes(b"mine")
+    tracker.record_after(row, settled=True)
+    peer_target = folder.with_name("CAFÉ") / "NOTE.txt" if alternate else target
+    if not peer_target.exists() or not peer_target.samefile(target):
+        pytest.skip("requires equivalent directory spellings")
+    peer_target.unlink()
+    deletion = make_mutation(
+        peer_target,
+        provenance=MutationProvenance.PROVEN,
+        op=MutationOp.DELETE,
+        after_hash=None,
+        t_start=row.timestamp + 1,
+        t_end=row.timestamp + 2,
+    )
+    peer = make_coordinator(tmp_path, "other")
+    assert peer.publish_claims([deletion], fallback_root=str(tmp_path)) == 1
+    peer.close()
+    folder.rmdir()
+    plan = make_coordinator(tmp_path).augment_rollback_plan(
+        tracker, tracker.get_rollback_plan(), fallback_root=str(tmp_path)
+    )
+    assert plan.exclusions == [(str(target), RollbackExclusionReason.PEER_MODIFIED_SINCE)]
+    assert not tracker.rollback_turns({1}, plan=plan)
+    assert not folder.exists()

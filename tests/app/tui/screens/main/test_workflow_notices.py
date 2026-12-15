@@ -14,7 +14,6 @@ from textual.widgets import Button, Static, TabbedContent
 from chrys.app.tui import i18n as tui_i18n
 from chrys.app.tui.screens.dialogs.agent_load import AgentLoadDialog
 from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog, NoticeDialog
-from chrys.app.tui.screens.main import workflow_content
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chat.tool_call import ToolCall
 from chrys.app.tui.widgets.chrome.footer import ChrysFooter
@@ -22,6 +21,7 @@ from chrys.app.tui.widgets.chrome.input_bar import InputBar
 from chrys.app.tui.widgets.loading import ChrysLoadingIndicator
 from chrys.foundation.events import types as events
 from chrys.foundation.events.bus import EventBus
+from chrys.orchestration.workflows import preview as workflow_preview
 from chrys.orchestration.workflows.catalog import WorkflowCatalog
 from chrys.orchestration.workflows.preview import WorkflowPreview
 from tests.orchestration.workflows._hosting import make_workdir
@@ -191,8 +191,8 @@ async def test_source_read_error_does_not_reopen_notice_on_resume(
         main = app._main_screen
         assert main is not None
         await open_workflow(main, pilot, "demo-workflow")
-        read = create_autospec(workflow_content.read_entry_bytes, side_effect=OSError("source [unavailable]"))
-        monkeypatch.setattr(workflow_content, "read_entry_bytes", read)
+        read = create_autospec(workflow_preview.read_entry_bytes, side_effect=OSError("source [unavailable]"))
+        monkeypatch.setattr(workflow_preview, "read_entry_bytes", read)
         tabs = main._workflow_panel.query_one(TabbedContent)
         await click_when_settled(pilot, tabs.get_tab("workflow-code-tab"))
         await dismiss_workflow_notice(main, pilot, "source [unavailable]")

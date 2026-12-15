@@ -4,8 +4,9 @@
 
 This module is launched as ``python -m chrys.service.hooks.detached_worker <invocation>``.
 It runs the real hook subprocess after the parent Chrys process has already
-detached, then updates durable outbox state and removes temp payload/result
-files.  Keeping this logic in a worker is what makes ``delivery: durable`` and
+detached, then removes temp payload/result files. A confined worker writes
+its exit status through a per-attempt descriptor for the host to collect.
+Other workers update the durable outbox directly.  Keeping this logic in a worker is what makes ``delivery: durable`` and
 ``detach: true`` compatible without a long-lived daemon.
 """
 
@@ -14,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -42,9 +44,9 @@ async def _run_child(cmd: list[str], *, cwd: str, env: dict[str, str]) -> int | 
     return await proc.wait()
 
 
-async def _main(path: Path) -> int:
+async def _main(path: Path, receipt_fd: int | None = None) -> int:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(sys.stdin.buffer.read() if path == Path("-") else path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         _stderr(f"Error: failed to read detached hook invocation {path}: {exc}")
         return 1
@@ -65,7 +67,7 @@ async def _main(path: Path) -> int:
         if root is not None and job is not None and has_terminal_record(root, job.job_id):
             return 0
         exit_code = await _run_child(cmd, cwd=cwd, env=env)
-        if root is not None and job is not None:
+        if root is not None and job is not None and receipt_fd is None:
             outbox = Outbox(root)
             if exit_code == 0:
                 outbox.mark_done(job, exit_code=0)
@@ -77,8 +79,15 @@ async def _main(path: Path) -> int:
                 )
     finally:
         for cleanup_path in (result_path, payload_path, path):
+            if cleanup_path == Path("-"):
+                continue
             with contextlib.suppress(OSError):
                 cleanup_path.unlink(missing_ok=True)
+    if receipt_fd is not None:
+        # The worker alone inherits this descriptor. Publish completion after
+        # cleanup so a recovering host can treat the receipt as final.
+        with os.fdopen(receipt_fd, "wb") as stream:
+            stream.write(b"launch failed\n" if exit_code is None else f"{exit_code}\n".encode())
     return 0 if exit_code == 0 else 1
 
 
@@ -114,6 +123,8 @@ def _stderr(message: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
+    if len(args) == 2 and args[0] == "-" and args[1].isdecimal():
+        return asyncio.run(_main(Path("-"), int(args[1])))
     if len(args) != 1:
         _stderr("Usage: python -m chrys.service.hooks.detached_worker <invocation.json>")
         return 2

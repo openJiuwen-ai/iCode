@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from textual.containers import VerticalGroup, VerticalScroll
@@ -15,7 +17,7 @@ from textual.widgets._select import SelectOverlay
 
 import chrys.app.tui.screens.settings.dialog as dialog_module
 from chrys.app.tui.i18n import LocaleController
-from chrys.app.tui.screens.settings import GENERAL_TAB_ID, NOTIFICATIONS_TAB_ID, SettingsDialog
+from chrys.app.tui.screens.settings import GENERAL_TAB_ID, NOTIFICATIONS_TAB_ID, SettingsDialog, layout
 from chrys.app.tui.screens.settings.dialog import pane_id
 from chrys.app.tui.screens.settings.layout import tab_by_id
 from chrys.app.tui.screens.settings.panes.notifications import NotificationsPane
@@ -27,7 +29,7 @@ from chrys.foundation.config.spec import SettingOrigin, Source
 from chrys.foundation.config.user_settings import user_settings_path
 from chrys.foundation.i18n import DisplayPath
 from chrys.foundation.i18n.formatting import format_message
-from tests.app.tui.screens.settings.support import ROW_COUNT, Host, StubPorts, env_origin, wait_for_every_tab
+from tests.app.tui.screens.settings.support import Host, StubPorts, env_origin, row_count, wait_for_every_tab
 from tests.support.tui_helpers import click_when_settled
 from tests.support.waiting import wait_for, wait_until
 
@@ -87,7 +89,7 @@ async def test_mounting_the_dialog_writes_nothing_and_focuses_a_control() -> Non
         assert ports.notification_ports.saved == []
         assert isinstance(dialog.focused, Select)
         rows = dialog.rows()
-        assert len(rows) == ROW_COUNT == 41
+        assert len(rows) == row_count() == (42 if sys.platform in {"darwin", "linux"} else 41)
         assert all(row.spec.key != "trajectory.verify_commands" for row in rows)
         assert dialog.query_one(TabbedContent).active == pane_id(GENERAL_TAB_ID)
 
@@ -865,8 +867,6 @@ async def test_commit_pending_lands_a_focused_edit_without_closing() -> None:
 @pytest.mark.asyncio
 async def test_quit_commits_a_settings_dialog_that_sits_under_another_modal() -> None:
     """Ctrl+Q with a confirmation or file picker above the dialog still lands the edit."""
-    from types import SimpleNamespace
-
     from chrys.app.tui.app import ChrysApp
 
     committed: list[str] = []
@@ -978,7 +978,7 @@ def test_the_credential_refresh_interval_moved_from_the_models_tab_to_the_safety
     def keys(tab_id: str) -> set[str]:
         tab = tab_by_id(tab_id)
         assert tab is not None
-        return {row.key for section in tab.sections for row in section.rows}
+        return {row.key for section in tab.visible_sections for row in section.rows}
 
     assert "llm.credential_command.ttl_seconds" in keys("safety")
     assert "llm.credential_command.ttl_seconds" not in keys("models")
@@ -1182,3 +1182,212 @@ async def test_idle_cleanup_confirmation_matches_the_actual_write(
         updated = settings_path.read_text(encoding="utf-8")
         assert updated != previous
         assert updated.count("max_idle_days:") == 1
+
+
+@pytest.fixture
+def sandbox_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise selector interactions even on hosts where Settings hides it."""
+    if sys.platform not in {"darwin", "linux"}:
+        monkeypatch.setattr(layout, "sys", SimpleNamespace(platform="linux"))
+
+
+@pytest.mark.parametrize("backend", ["", "process", "jiuwenbox"])
+async def test_windows_omits_the_sandbox_section_even_with_saved_settings(monkeypatch, backend):
+    monkeypatch.setattr(layout, "sys", SimpleNamespace(platform="win32"))
+    ports = StubPorts(Settings(sandbox_backend=backend, sandbox_enabled=bool(backend)))
+    controller = LocaleController(Settings(locale="en"))
+    async with Host(controller).run_test(size=(90, 40)) as pilot:
+        dialog = SettingsDialog(ports, initial_tab="safety", locale_controller=controller)
+        await pilot.app.push_screen(dialog)
+        await wait_for_every_tab(dialog, pilot)
+        assert "sandbox.backend" not in _rows(dialog)
+        groups = list(dialog.query(f"#{pane_id('safety')} .settings-section"))
+        titles = [str(group.border_title) for group in groups]
+        assert "Sandbox" not in titles
+        assert titles[:2] == ["Approval", "Working directory trust"]
+        controller.switch_locale("zh-Hans")
+        assert [str(group.border_title) for group in groups[:2]] == ["审批", "工作目录信任"]
+        assert "sandbox.backend" not in _rows(dialog)
+        assert ports.persisted == []
+
+
+@pytest.mark.parametrize("platform,expected", [("darwin", ["", "process"]), ("linux", ["", "process", "jiuwenbox"])])
+async def test_settings_offers_the_platform_sandbox_choices(monkeypatch, platform, expected):
+    from chrys.app.tui.screens.settings.panes.sandbox import SandboxRow
+
+    monkeypatch.setattr(layout, "sys", SimpleNamespace(platform=platform))
+    async with Host().run_test(size=(90, 40)) as pilot:
+        dialog = await _open(pilot, StubPorts(), initial_tab="safety")
+        row = dialog.query_one(SandboxRow)
+        assert [value for _, value in row._base_options()] == expected
+
+
+@pytest.mark.usefixtures("sandbox_platform")
+async def test_sandbox_choice_confirms_and_persists_both_keys_together() -> None:
+    ports = StubPorts()
+    async with Host().run_test(size=(90, 40)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="safety")
+        row = _rows(dialog)["sandbox.backend"]
+        control = row.query_one(Select)
+        assert control.value == ""
+        assert "Restart" in _hint(row)
+        control.focus()
+        await wait_for(lambda: control.has_focus, pilot=pilot, description="sandbox selector focus")
+        ports.confirm_answer = False
+        await pilot.press("enter", "down", "enter")
+        await wait_for(
+            lambda: bool(ports.confirms) and control.value == "", pilot=pilot, description="cancelled sandbox choice"
+        )
+        assert ports.persisted == []
+        ports.confirm_answer = True
+        await pilot.press("enter", "down", "enter")
+        await wait_for(lambda: bool(ports.persisted), pilot=pilot, description="saved sandbox choice")
+        assert ports.persisted == [
+            {"sandbox.backend": "process", "sandbox.enabled": True, "sandbox.files.enabled": False}
+        ]
+        assert ports.confirm_default_cancel == [True, True]
+        assert "process" in format_message(ports.confirms[-1])
+        assert not ports.live
+
+
+@pytest.mark.parametrize("legacy_at_launch", [True, False])
+@pytest.mark.usefixtures("sandbox_platform")
+async def test_sandbox_selector_turns_off_legacy_process_setting_without_conflict(legacy_at_launch: bool) -> None:
+    from chrys.foundation import guard
+
+    initial = (
+        Settings(sandbox_files_enabled=True)
+        if legacy_at_launch
+        else Settings(sandbox_backend="process", sandbox_enabled=True)
+    )
+    ports = StubPorts(initial)
+    assert persist({"sandbox.backend": "process", "sandbox.enabled": True, "sandbox.files.enabled": True}).ok
+    async with Host().run_test(size=(90, 40)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="safety")
+        control = _rows(dialog)["sandbox.backend"].query_one(Select)
+        assert control.value == "process"
+        control.value = ""
+        await wait_for(lambda: bool(ports.persisted), pilot=pilot, description="disable legacy process")
+        assert ports.persisted == [
+            {"sandbox.backend": "process", "sandbox.enabled": False, "sandbox.files.enabled": False}
+        ]
+        assert persist(ports.persisted[0]).ok
+        _, launch = guard.decide([], user_settings_path().parent, env={})
+        assert not launch.selected_enabled
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+@pytest.mark.usefixtures("sandbox_platform")
+async def test_fork_sandbox_hint_distinguishes_inheritance_from_launch_flags(
+    monkeypatch: pytest.MonkeyPatch, explicit: bool
+) -> None:
+    from chrys.foundation import guard
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.foundation.sandbox.selection import SandboxSelection
+
+    _, decision = guard.decide(["--no-sandbox"] if explicit else [], user_settings_path().parent, env={})
+    monkeypatch.setattr(guard, "_launch_decision", decision)
+    monkeypatch.setattr(guard, "_fork_selection", SandboxSelection("jiuwenbox", False))
+    snapshot = load_settings()
+    ports = StubPorts(snapshot.settings)
+    ports.handle.install(snapshot)
+    async with Host().run_test(size=(90, 40)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="safety")
+        row = _rows(dialog)["sandbox.backend"]
+        assert row.query_one(Select).disabled
+        assert ("/reload" in _hint(row)) is not explicit
+        assert not ports.persisted
+
+
+@pytest.mark.parametrize("source", [Source.ENV, Source.CLI, Source.WORKDIR])
+@pytest.mark.usefixtures("sandbox_platform")
+async def test_sandbox_selector_respects_external_switches(source: Source) -> None:
+    ports = StubPorts(
+        Settings(sandbox_files_enabled=True),
+        provenance={
+            "sandbox.files.enabled": SettingOrigin(
+                layer=source, path=Path("settings.yaml") if source is Source.WORKDIR else None
+            )
+        },
+    )
+    async with Host().run_test(size=(90, 40)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="safety")
+        control = _rows(dialog)["sandbox.backend"].query_one(Select)
+        assert control.value == "process" and control.disabled
+        assert not ports.persisted
+
+
+@pytest.mark.usefixtures("sandbox_platform")
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_sandbox_off_cancels_a_pending_switch(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
+    from chrys.foundation.config.process_env import freeze_process_env
+    from chrys.foundation.config.process_settings import install_process_settings, route_restart_settings
+    from chrys.foundation.config.settings_store import load_settings
+    from tests.app.tui.screens.settings.test_coordinator import _Harness
+
+    freeze_process_env()
+    if enabled:
+        assert persist({"sandbox.backend": "jiuwenbox", "sandbox.enabled": True}).ok
+    initial = load_settings()
+    ports = StubPorts(initial.settings, provenance=initial.provenance)
+    harness = _Harness(monkeypatch, initial.settings, provenance=initial.provenance)
+    install_process_settings(initial)
+    async with Host().run_test(size=(90, 40)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="safety")
+        control = _rows(dialog)["sandbox.backend"].query_one(Select)
+        for index, choice in enumerate(("process", ""), start=1):
+            control.value = choice
+            await wait_for(
+                lambda index=index: len(ports.persisted) == index, pilot=pilot, description="confirmed sandbox choice"
+            )
+            result = persist(ports.persisted[-1])
+            assert result.ok
+            harness.coordinator.on_written(result)
+            assert bool(harness.coordinator.restart_pending_keys()) is bool(choice)
+        assert harness.coordinator.reload_dirty() is enabled
+        saved = load_settings(manual_reload=True)
+        assert saved.settings.sandbox_backend == "jiuwenbox"
+        routed, deferred = route_restart_settings(saved, initial)
+        assert "sandbox.backend" not in deferred
+        selection = routed.settings.sandbox_selection()
+        assert (selection.backend, selection.enabled, selection.problem) == ("jiuwenbox", False, "")
+        await harness.install_engine(reinstall=routed.settings)
+        await harness.close_and_settle()
+        assert harness.reloads == int(enabled)
+        assert not harness.coordinator.reload_dirty()
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+@pytest.mark.parametrize("backend,flag", [("jiuwenbox", "1"), ("process", "0")])
+async def test_sandbox_selector_names_the_process_environment_override(monkeypatch, platform, backend, flag):
+    from chrys.foundation.config.process_env import freeze_process_env
+    from chrys.foundation.config.settings_store import load_settings
+
+    monkeypatch.setattr(layout, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setenv("CHRYS_FILE_SANDBOX", flag)
+    freeze_process_env()
+    assert persist({"sandbox.backend": backend, "sandbox.enabled": flag == "0"}).ok
+    loaded = load_settings()
+    ports = StubPorts(loaded.settings, provenance=loaded.provenance)
+    async with Host().run_test(size=(90, 40)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="safety")
+        row = _rows(dialog)["sandbox.backend"]
+        assert row.query_one(Select).disabled
+        assert "CHRYS_FILE_SANDBOX" in _hint(row)
+
+
+@pytest.mark.usefixtures("sandbox_platform")
+async def test_sandbox_invalid_enable_can_be_repaired_by_selecting_off() -> None:
+    ports = StubPorts(sealed_keys=frozenset({"sandbox.enabled"}))
+    async with Host().run_test(size=(90, 40)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="safety")
+        control = _rows(dialog)["sandbox.backend"].query_one(Select)
+        assert control.value == "invalid"
+        control.value = ""
+        await wait_for(lambda: bool(ports.persisted), pilot=pilot, description="repair invalid sandbox settings")
+        ports.desired.update(ports.persisted[0])
+        dialog.reproject()
+        assert control.value == ""
+        assert ports.persisted == [
+            {"sandbox.backend": "jiuwenbox", "sandbox.enabled": False, "sandbox.files.enabled": False}
+        ]

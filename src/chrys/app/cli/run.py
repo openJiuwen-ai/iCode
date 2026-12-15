@@ -23,6 +23,7 @@ from chrys.app.parsing import (
     WorkspaceHelpFormatter,
     add_startup_session_option,
 )
+from chrys.foundation import guard
 from chrys.foundation.branding import APP_COMMAND, APP_DISPLAY_NAME
 from chrys.foundation.config.settings_store import LoadedSettings
 from chrys.foundation.config.spec import Source
@@ -274,7 +275,9 @@ def _read_task_file(task: str) -> str:
         raise TaskFileError(message, code="task_file_not_file")
 
     try:
-        raw = resolved.read_bytes()
+        # Only the task file was selected, not its directory or subsequent tools.
+        with guard.current().user_reads():
+            raw = resolved.read_bytes()
     except FileNotFoundError as exc:
         message = f"Task file does not exist: {task}"
         raise TaskFileError(message, code="task_file_not_found") from exc
@@ -430,6 +433,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if (args.prompt is None) == (args.task is None):
         parser.error("provide either a prompt or --task FILE, not both")
+    headless.report_sandbox(as_json=args.json)
     if (
         args.workspace is None
         and (missing_cwd := launch_cwd_missing_message(workdir_flag=True, workdir=args.cwd)) is not None

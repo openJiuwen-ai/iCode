@@ -75,6 +75,9 @@ def _validate_config(config: MCPServerConfig) -> None:
         not isinstance(config.allowed_tools, list) or not all(isinstance(name, str) for name in config.allowed_tools)
     ):
         raise ValueError(f"MCP server {config.name!r}: 'allowed_tools' must be a list of strings or null")
+    for field_name, paths in (("read_paths", config.read_paths), ("write_paths", config.write_paths)):
+        if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+            raise ValueError(f"MCP server {config.name!r}: {field_name!r} must be a list of strings")
     if not isinstance(config.always_load, list) or not all(isinstance(name, str) for name in config.always_load):
         raise ValueError(f"MCP server {config.name!r}: 'always_load' must be a list of strings")
     if policy_errors := validate_mcp_tool_loading_policy(
@@ -147,8 +150,10 @@ def _create_mcp_tool(config: MCPServerConfig) -> MCPTool:
             "env": env if env_is_complete else env or None,
             "encoding": config.encoding,
             "env_is_complete": env_is_complete,
+            "sandbox_read_paths": config.read_paths,
+            "sandbox_write_paths": config.write_paths,
         }
-        cwd = _STDIO_CWD_OVERRIDE.get()
+        cwd, kwargs["workspace_roots"] = _STDIO_CWD_OVERRIDE.get()
         if cwd is not None:
             kwargs["cwd"] = cwd
         return _SafeStdioTool(**kwargs)
@@ -180,6 +185,7 @@ def _create_tool_with_timeout_floor(
     *,
     resolved_stdio_env: dict[str, str] | None = None,
     stdio_cwd: str | None = None,
+    workspace_roots: tuple[str, ...] = (),
     resolved_http_headers: dict[str, str] | None = None,
 ) -> Any:
     """Build the MCP tool, injecting the timeout floor when none is configured.
@@ -203,7 +209,7 @@ def _create_tool_with_timeout_floor(
         dataclasses.replace(config, request_timeout=default_timeout) if config.request_timeout is None else config
     )
     env_token = _STDIO_ENV_OVERRIDE.set(resolved_stdio_env)
-    cwd_token = _STDIO_CWD_OVERRIDE.set(stdio_cwd)
+    cwd_token = _STDIO_CWD_OVERRIDE.set((stdio_cwd, workspace_roots))
     headers_token = _HTTP_HEADERS_OVERRIDE.set(resolved_http_headers)
     complete_token = _STDIO_ENV_IS_COMPLETE.set(resolved_stdio_env is not None)
     try:

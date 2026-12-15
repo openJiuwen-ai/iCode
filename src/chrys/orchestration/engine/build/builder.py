@@ -18,6 +18,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from chrys.foundation import guard
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.types import (
     AGENT_LOAD_PHASE_AGENT,
@@ -33,6 +34,7 @@ from chrys.foundation.events.types import (
     AGENT_LOAD_STATUS_SKIPPED,
     AgentRuntimeDetails,
     CompactionFinished,
+    CompactionProgress,
     CompactionStarted,
     InvocationContextPressure,
     InvocationRetryAttempt,
@@ -425,12 +427,15 @@ async def build_agent(
             by the next build. The folder index feeds the runtime reminder and
             never the system prompt.
             """
-            content = load_memory_content(profile.memory, workspace_cwd=workspace.primary_cwd if workspace else None)
-            index = (
-                workspace_index_lines(workspace, profile.memory, content)
-                if workspace is not None and workspace.id
-                else ()
-            )
+            with guard.current().workspace_reads((workspace.primary_cwd, *workspace_folders) if workspace else ()):
+                content = load_memory_content(
+                    profile.memory, workspace_cwd=workspace.primary_cwd if workspace else None
+                )
+                index = (
+                    workspace_index_lines(workspace, profile.memory, content)
+                    if workspace is not None and workspace.id
+                    else ()
+                )
             return content, index
 
         memory_content, workspace_index = await run_abandonable("icode-workspace-folders", read_workspace_context)
@@ -763,6 +768,7 @@ async def build_agent(
                 session_id=session_id,
                 cache=mcp_cache,
                 stdio_cwd=runtime.cwd,
+                workspace_roots=tuple(workspace_roots),
                 session_dir=effective_session_dir,
                 reserved_tool_names=reserved_tool_names,
             )
@@ -950,10 +956,15 @@ async def build_agent(
             )
 
         async def _publish_compaction_status(status: CompactionStatus) -> None:
+            if status.sample is not None:
+                await bus.publish(
+                    CompactionProgress(compaction_id=status.compaction_id, sample=status.sample, session_id=session_id)
+                )
+                return
             if status.stage == "started":
                 await bus.publish(CompactionStarted(compaction_id=status.compaction_id, session_id=session_id))
                 return
-            if status.stage == "committed":
+            if status.stage != "finished":
                 # The main agent has a dedicated post-commit signal already
                 # (``on_compaction`` → ToolCompacted); mapping this to
                 # CompactionFinished would publish a bogus second finish.

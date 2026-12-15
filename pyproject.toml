@@ -104,10 +104,6 @@ cache-keys = [
     { dir = "src/chrys/foundation/i18n/_catalogs" },
 ]
 
-[tool.uv.sources]
-#rich = { path = "../rich", editable = true }
-#textual = { path = "../textual", editable = true }
-
 [build-system]
 # Babel compiles the zh-Hans MO in hatch_build.py; bump it with the dev group's pin.
 requires = ["hatchling==1.33.0", "babel==2.18.0"]
@@ -148,7 +144,7 @@ packages = ["src/chrys"]
 [tool.hatch.build.targets.wheel.hooks.custom]
 # hatch_build.py compiles locales/zh-Hans/LC_MESSAGES/chrys.po into the wheel's
 # chrys/foundation/i18n/_catalogs/zh-Hans/LC_MESSAGES/chrys.mo, and force-includes
-# the vendored jiuwenbox package for a standard wheel.
+# the vendored jiuwenbox engine for a standard wheel.
 
 [tool.hatch.build]
 # Include vendored assets that are gitignored (downloaded at build time)
@@ -238,6 +234,11 @@ ignore = [
 "playground/*" = ["RUF001", "RUF012"]
 # Platform utilities — subprocess calls to system tools are safe
 "src/chrys/foundation/platform/__init__.py" = ["S603", "S607", "PLW1510"]
+# Sandbox runtime — starts its own confined processes from fixed argv; exec is the trampoline's job
+"src/chrys/foundation/sandbox/process/runtime/*" = ["S603", "S606"]
+"src/chrys/foundation/sandbox/process/*" = ["S603", "S606"]
+# Sandbox CLI — print is its output
+"src/chrys/app/cli/sandbox.py" = ["T20", "S603"]
 # Installer CLI — print is correct output, subprocess calls are platform setup
 "src/chrys/app/installer.py" = ["T20", "S603", "S607", "PLW1510"]
 # Wheel check — prints its progress and runs uv, git and the installed commands

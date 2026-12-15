@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from chrys.app.tui.screens.main.state import MainScreenState
     from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
     from chrys.app.tui.widgets.sidebar.context import ContextUsageState
+    from chrys.foundation.events.types import CompactionSample
     from chrys.foundation.i18n import MessageRef
     from chrys.foundation.models.background_tasks import BackgroundTaskView
     from chrys.foundation.models.hook_executions import HookExecutionView
@@ -265,6 +266,9 @@ class MainScreenPresenter:
 
     async def add_compaction_start(self, compaction_id: str) -> None:
         await self._view.add_compaction_start(compaction_id)
+
+    def update_compaction(self, compaction_id: str, sample: CompactionSample, invocation_id: str | None) -> None:
+        self._view.update_compaction(compaction_id, sample, invocation_id)
 
     def complete_compaction(self, *args: Any, **kwargs: Any) -> None:
         self._view.complete_compaction(*args, **kwargs)
