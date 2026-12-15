@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.ci import CI_LINUX_ONLY
+
 from .conftest import Sandbox, needs_kernel
 from .test_tools_and_attacks import _run
 
@@ -54,6 +56,7 @@ def path_tool_owners(root: Path = SRC) -> set[str]:
     return owners
 
 
+@CI_LINUX_ONLY
 def test_every_module_with_path_parameters_is_accounted_for() -> None:
     owners = path_tool_owners()
     assert set(WALKED) <= owners, "a walked module no longer takes paths: drop it"

@@ -21,6 +21,30 @@ _SESSION_ID = "stub-session"
 WIDE_PATCH_FILES = 600
 
 
+async def _write_frame(frame: bytes) -> None:
+    """Drain a whole test frame even when the asyncio stdout pipe fills."""
+    view = memoryview(frame + b"\n")
+    while view:
+        try:
+            written = os.write(1, view[: 1024 * 1024])
+        except BlockingIOError:
+            if sys.platform == "win32":
+                # The proactor loop has no add_writer.
+                await asyncio.sleep(0.01)
+                continue
+            # The SDK owns fd 1. Register a duplicate so its transport is untouched.
+            loop = asyncio.get_running_loop()
+            writable = asyncio.Event()
+            with os.fdopen(os.dup(1), "wb", buffering=0) as pipe:
+                loop.add_writer(pipe, writable.set)
+                try:
+                    await writable.wait()
+                finally:
+                    loop.remove_writer(pipe)
+        else:
+            view = view[written:]
+
+
 def _write_workspace_note(folder: Path) -> None:
     note = folder / "acp-output.txt"
     note.write_text("note", encoding="utf-8")
@@ -271,16 +295,7 @@ class StubAgent:
                 await self._send_text("discarded partial")
                 os._exit(7)
         if self._scenario == "oversized_frame":
-            # asyncio puts fd 1 in non-blocking mode: one os.write would be a
-            # silent short write, so push the whole flood chunk by chunk.
-            view = memoryview(b"x" * (50 * 1024 * 1024 + 1) + b"\n")
-            while view:
-                try:
-                    written = os.write(1, view[: 1024 * 1024])
-                except BlockingIOError:
-                    await asyncio.sleep(0.01)
-                    continue
-                view = view[written:]
+            await _write_frame(b"x" * (50 * 1024 * 1024 + 1))
             await asyncio.Event().wait()
         if self._scenario == "oversized_notification":
             # A protocol-legal ext notification whose params bust the item cap,
@@ -294,14 +309,7 @@ class StubAgent:
                 },
                 separators=(",", ":"),
             ).encode()
-            view = memoryview(frame + b"\n")
-            while view:
-                try:
-                    written = os.write(1, view[: 1024 * 1024])
-                except BlockingIOError:
-                    await asyncio.sleep(0.01)
-                    continue
-                view = view[written:]
+            await _write_frame(frame)
             await asyncio.Event().wait()
         if self._scenario == "prompt_internal_with_usage":
             raise RequestError.internal_error(

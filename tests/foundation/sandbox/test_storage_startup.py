@@ -31,17 +31,13 @@ pytestmark = needs_kernel
         "env",
         "both",
         "explicit-user",
-        "cli-on",
         "new",
         "invalid",
         "symlink",
         "disabled",
         "registered-omitted",
-        "registered-same",
-        "registered-relative",
         "registered-alias",
         "registered-empty",
-        "registered-empty-short",
     ],
 )
 def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sandbox, case: str) -> None:
@@ -57,13 +53,21 @@ def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sand
         PYTHONPATH=os.pathsep.join((str(repo / "src"), str(repo))),
     )
     sid = "12345678-1234-4234-8234-123456789abc"
-    for phase in ("prepare", "resume"):
+    # Vary equivalent CLI spellings across the two independent processes.
+    # Each still restores a real session and exercises the same tool checks.
+    resume = {
+        "user": "cli-on",
+        "registered-omitted": "registered-same",
+        "registered-alias": "registered-relative",
+        "registered-empty": "registered-empty-short",
+    }.get(case, case)
+    for phase, variant in (("prepare", case), ("resume", resume)):
         try:
             proc = subprocess.run(
                 [
                     sys.executable,
                     str(Path(__file__).with_name("_storage_startup_child.py")),
-                    case,
+                    variant,
                     str(home),
                     phase,
                     sid,
@@ -78,7 +82,7 @@ def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sand
             )
         except subprocess.TimeoutExpired as exc:
             stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr
-            pytest.fail(f"{case}/{phase} exceeded the unchanged 20s budget; child stages:\n{stderr}", pytrace=True)
+            pytest.fail(f"{variant}/{phase} exceeded the unchanged 20s budget; child stages:\n{stderr}", pytrace=True)
         assert proc.returncode == 0, proc.stdout + proc.stderr
         records = [
             json.loads(line.removeprefix("@@RESULT@@"))
@@ -87,7 +91,10 @@ def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sand
         ]
         assert len(records) == 1, proc.stdout + proc.stderr
         row = records[0]
+        assert (row["case"], row["phase"]) == (variant, phase)
         assert row["exit_code"] == 0, (row, proc.stderr)
+        if phase == "resume":
+            assert row["session_id"] == sid
         active = case not in {"disabled", "common-disabled"}
         assert row["active"] == row["confined"] == active, row
         assert row["storage_correct"] and row["restored_cwd"] == str(home / "workspace"), row
