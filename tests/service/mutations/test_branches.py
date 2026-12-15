@@ -579,17 +579,27 @@ def test_scan_excludes_default_dirs(tmp_path: Path) -> None:
 
 
 def test_scan_respects_max_depth(root: Path) -> None:
-    """Files beyond max_depth are not discovered."""
+    """Files up to and including max_depth are discovered; deeper files are skipped."""
     (root / "top.txt").write_text("x")
+    child_dir = root / "a"
+    child_dir.mkdir()
+    (child_dir / "child.txt").write_text("x")
     deep = root / "a" / "b" / "c"
     deep.mkdir(parents=True)
     (deep / "deep.txt").write_text("x")
 
+    # max_depth=0 scans root directory files only.
+    root_only = WorkspaceScanner(str(root), max_depth=0).scan()
+    root_rel = {os.path.relpath(p, str(root)) for p in root_only}
+    assert root_rel == {"top.txt"}
+
+    # max_depth=1 includes depth-0 and depth-1 files, excluding deeper ones.
     scanner = WorkspaceScanner(str(root), max_depth=1)
     result = scanner.scan()
 
     rel_paths = {os.path.relpath(p, str(root)) for p in result}
     assert "top.txt" in rel_paths
+    assert os.path.join("a", "child.txt") in rel_paths
     assert not any("deep.txt" in p for p in rel_paths)
 
 

@@ -280,11 +280,13 @@ class WorkspaceScanner:
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_raise_scan_error):
             if self._deadline is not None and time.monotonic() >= self._deadline:
                 return result
-            # Enforce max depth
+            # Enforce max depth (0 = root only)
             depth = dirpath[len(root) :].count(os.sep)
-            if depth >= self._max_depth:
+            if depth > self._max_depth:
                 dirnames.clear()
                 continue
+            if depth == self._max_depth:
+                dirnames.clear()
 
             # Prune excluded directories (in-place to prevent os.walk descent)
             dirnames[:] = [
