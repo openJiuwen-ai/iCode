@@ -163,10 +163,10 @@ async def test_playground_waits_for_manual_retry_then_continues_without_replayin
         else:
             await pilot.press("escape")
             await wait_for(lambda: app.screen is main and "flaky_check" in graph._retry_regions, pilot=pilot)
+            await screenshot("02-graph-retry.svg")
             region = graph._retry_regions["flaky_check"]
             x = region.x - round(graph.scroll_offset.x) + graph.diagram_origin.x
             y = region.y - round(graph.scroll_offset.y) + graph.diagram_origin.y
-            await screenshot("02-graph-retry.svg")
             await click_when_settled(pilot, graph, offset=(x + graph.gutter.left, y + graph.gutter.top))
             await wait_for(lambda: run.nodes["flaky_check"].attempt == 3, pilot=pilot)
             assert app.screen is main
