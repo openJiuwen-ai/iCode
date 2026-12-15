@@ -514,7 +514,7 @@ def _shell_filter_mode(raw: object) -> Literal["whitelist", "blacklist"]:
     if raw is None or raw == "":
         return "whitelist"
     if isinstance(raw, str) and raw in ("whitelist", "blacklist"):
-        return cast("Literal['whitelist', 'blacklist']", raw)
+        return raw
     msg = f"Agent profile field 'tools.shell_filter.mode' must be 'whitelist' or 'blacklist'; got {raw!r}"
     raise AgentProfileLoadError(msg, field="tools.shell_filter.mode")
 
