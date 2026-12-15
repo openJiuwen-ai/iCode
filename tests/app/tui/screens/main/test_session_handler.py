@@ -139,7 +139,13 @@ async def test_failed_session_load_after_close_clears_the_transcript_and_shows_t
                 "another-session" if action in {"resume", "restore-workspace"} else sid,
             )
 
-        await wait_for(lambda: app.screen is screen, pilot=pilot, description="load failure closes its dialog")
+        # Rollback can finish the command and dismiss its dialog before the
+        # frontend has cleared the previous session and mounted the error.
+        await wait_for(
+            lambda: app.screen is screen and screen.chat_session_id == "" and bool(screen.query(ErrorMessage)),
+            pilot=pilot,
+            description="failed session load clears the old session and displays the error",
+        )
         assert engine.session_id is None
         assert screen.chat_session_id == ""
         assert not screen.query(UserMessage)

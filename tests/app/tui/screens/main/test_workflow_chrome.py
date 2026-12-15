@@ -455,7 +455,15 @@ async def test_workflow_realigns_the_sidebar_after_scroll_reflow(
         # Textual's scroll reflow can update the tab geometry without notifying virtual_size watchers.
         monkeypatch.setattr(strip, "_size_updated", partial(strip._size_updated, layout=False))
         await switch_mode(main, pilot)
-        await wait_for(lambda: content.active == "tab-debug" and screen_is_settled(app, main), pilot=pilot)
+        await wait_for(
+            lambda: (
+                content.active == "tab-debug"
+                and strip.content_region.overlaps(content.get_tab("tab-debug").content_region)
+                and screen_is_settled(app, main)
+            ),
+            pilot=pilot,
+            description="the active Debug tab has scrolled into view after reflow",
+        )
         assert strip.content_region.overlaps(content.get_tab("tab-debug").content_region)
 
 

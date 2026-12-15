@@ -1118,6 +1118,7 @@ async def test_file_pick_preserves_the_whole_name_in_the_draft_and_on_send(
         popup = main.query_one(SuggestionList)
         editor = main.query_one("#chat-input", TextArea)
         editor.post_message(events.Paste(prefix))
+        await wait_for(lambda: editor.text == prefix, pilot=pilot, description="prose pasted before the reference")
         for char in query:
             editor.post_message(events.Key(char, char))
         await wait_for(lambda: popup._values == [filename], pilot=pilot, description="full filename query matched")
@@ -1157,10 +1158,14 @@ async def test_the_list_completes_the_reference_at_the_end_of_the_draft(
         await wait_for(lambda: popup._values == ["photo.png"], pilot=pilot, description="last reference matched")
         if edit is not None:
             revision = handler._file_query_revision
-            await pilot.press("home", *edit, "end")
+            await pilot.press("home")
+            await wait_for(lambda: editor.cursor_location == (0, 0), pilot=pilot, description="before the prose")
+            await pilot.press(*edit, "end")
             await wait_for(
                 lambda: (
-                    handler._file_query_revision > revision
+                    editor.text == edit + typed
+                    and handler._file_query_revision > revision
+                    and popup._values == ["photo.png"]
                     and handler._file_query_pending is None
                     and handler._file_query_worker is not None
                     and handler._file_query_worker.is_finished
