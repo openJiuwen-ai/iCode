@@ -855,7 +855,10 @@ def test_darwin_secure_open_rejects_files_with_extended_acls(tmp_path) -> None:
 
     # Mode bits stay 0600, but the ACL grants another principal read access.
     subprocess.run(
-        ["/bin/chmod", "+a", "group:everyone allow read", str(target)], check=True, timeout=ENGINE_TURN_TIMEOUT
+        ["/bin/chmod", "+a", "group:everyone allow read", str(target)],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        timeout=ENGINE_TURN_TIMEOUT,
     )
     assert stat.S_IMODE(os.stat(target).st_mode) == 0o600
 
@@ -869,6 +872,7 @@ def test_darwin_created_secure_files_strip_inherited_acls(tmp_path) -> None:
     shared.mkdir(mode=0o700)
     subprocess.run(
         ["/bin/chmod", "+a", "group:everyone allow read,file_inherit", str(shared)],
+        stdin=subprocess.DEVNULL,
         check=True,
         timeout=ENGINE_TURN_TIMEOUT,
     )

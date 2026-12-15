@@ -20,6 +20,7 @@ import pytest
 from chrys.foundation.sandbox.process import policy
 from chrys.foundation.sandbox.process.client import _running_binary
 from chrys.foundation.sandbox.process.runtime import confine
+from tests.support.waiting import ENGINE_TURN_TIMEOUT
 
 from . import conftest as sandbox_fixtures
 from .conftest import Sandbox, needs_kernel
@@ -959,6 +960,7 @@ def test_a_command_cannot_mount_a_disk_image_over_a_path(sandbox: Sandbox, home:
             "UDRO",
             str(image),
         ],
+        timeout=ENGINE_TURN_TIMEOUT,
         check=True,
         stdin=subprocess.DEVNULL,
     )

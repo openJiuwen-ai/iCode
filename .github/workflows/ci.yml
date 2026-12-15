@@ -201,10 +201,10 @@ jobs:
           python-version-file: .python-version
           allow-prereleases: true
       # Launch confined helpers with a single standalone executable, as in
-      # the packaged app. The other jobs still exercise framework Python.
+      # the packaged app. Also cover framework Python on the core runner.
       - run: uv sync
         env:
-          UV_MANAGED_PYTHON: ${{ matrix.label == 'macos/sandbox' }}
+          UV_PYTHON_PREFERENCE: ${{ matrix.label == 'macos/sandbox' && 'only-managed' || 'only-system' }}
       - name: Prewarm src bytecode
         run: uv run python -m compileall -q src
       - name: Prewarm test collection
@@ -223,6 +223,9 @@ jobs:
       - name: Fetch ripgrep binary
         if: steps.rg.outputs.cache-hit != 'true'
         run: ./scripts/fetch_rg.sh
+      - name: Check sandbox startup with framework Python
+        if: matrix.label == 'macos/core'
+        run: uv run pytest -q -n 0 -m "not integration and not gc_calibration" tests/foundation/sandbox/test_workspace_startup.py
       # ``gc_calibration`` tests are slow real-App probes covered by the
       # scheduled gc-freeze-calibration workflow, not PR CI.
       - name: Run tests
