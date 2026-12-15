@@ -91,7 +91,7 @@ def _json_safe(value: Any, *, depth: int) -> Any:
         # built on the caller's thread: leaving one in would raise there, out
         # of the writer's reach, and fail the very response it is describing.
         return _UNSUPPORTED
-    if isinstance(value, bool | int | float | str):
+    if value is None or isinstance(value, bool | int | float | str):
         return value
     if depth >= _MAX_NESTING_DEPTH:
         return _UNSUPPORTED
