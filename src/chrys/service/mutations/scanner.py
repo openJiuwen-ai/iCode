@@ -274,14 +274,15 @@ class WorkspaceScanner:
         """
         result: dict[str, FileStat] = {}
         root = self._root
-        root_len = len(root) + 1  # +1 for the separator
+        root_len = len(root) if root.endswith(os.sep) else len(root) + 1
         cap = self._max_files
 
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_raise_scan_error):
             if self._deadline is not None and time.monotonic() >= self._deadline:
                 return result
             # Enforce max depth (0 = root only)
-            depth = dirpath[len(root) :].count(os.sep)
+            rel_dir = "" if dirpath == root else dirpath[root_len:]
+            depth = 0 if not rel_dir else rel_dir.count(os.sep) + 1
             if depth > self._max_depth:
                 dirnames.clear()
                 continue
@@ -292,7 +293,7 @@ class WorkspaceScanner:
             dirnames[:] = [
                 d
                 for d in dirnames
-                if not self._is_excluded_dir(d, dirpath[root_len:] + os.sep + d if dirpath != root else d)
+                if not self._is_excluded_dir(d, rel_dir + os.sep + d if rel_dir else d)
                 and os.path.normcase(os.path.realpath(os.path.join(dirpath, d))) not in self._exclude_roots
             ]
 
