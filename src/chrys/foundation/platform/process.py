@@ -654,7 +654,8 @@ def _windows_resolve_application(command: str, env: dict[str, str], cwd: str) ->
         or _WINDOWS_DEFAULT_PATHEXT
     )
     suffix = ntpath.splitext(command)[1]
-    has_pathext = bool(suffix) and any(suffix.casefold() == extension.casefold() for extension in extensions)
+    known_pathext = {extension.casefold() for extension in (*extensions, *_WINDOWS_DEFAULT_PATHEXT)}
+    has_pathext = bool(suffix) and suffix.casefold() in known_pathext
     for raw_directory in (lookup.get("path") or "").split(";"):
         directory = raw_directory.strip().strip('"')
         if not directory:
@@ -671,7 +672,7 @@ def _windows_resolve_application(command: str, env: dict[str, str], cwd: str) ->
         if has_pathext:
             candidates = (base,)
         elif suffix:
-            candidates = (base, *(base + extension for extension in extensions))
+            candidates = (*(base + extension for extension in extensions), base)
         else:
             candidates = tuple(base + extension for extension in extensions)
         for candidate in candidates:
