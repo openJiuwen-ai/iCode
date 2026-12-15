@@ -27,6 +27,7 @@ from chrys.app.features.buddy.portrait import (
 from chrys.app.tui.buddy_messages import BUDDY_TITLE
 from chrys.app.tui.buddy_reply import PetReplyFlow
 from chrys.app.tui.i18n import render_str
+from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
 from chrys.app.tui.widgets.sidebar.empty_state import SidebarEmptyStateLabel
 from chrys.foundation.i18n import MessageRef, msg
@@ -181,8 +182,8 @@ class BuddyPanel(Widget):
     def reload(self) -> None:
         """Show the buddy as it is saved now. An unchanged buddy redraws nothing."""
         # A count or reply can finish after Textual starts removing the
-        # children, before Unmount cancels the worker and clears is_mounted.
-        if not self._pruning and not self._closing:
+        # children, while is_mounted is still true.
+        if composed_live(self):
             self.buddy = current_buddy()
 
     def on_show(self) -> None:

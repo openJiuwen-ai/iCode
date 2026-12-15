@@ -459,6 +459,7 @@ async def test_workflow_realigns_the_sidebar_after_scroll_reflow(
             lambda: (
                 content.active == "tab-debug"
                 and strip.content_region.overlaps(content.get_tab("tab-debug").content_region)
+                and not app.animator.is_being_animated(strip, "scroll_x")
                 and screen_is_settled(app, main)
             ),
             pilot=pilot,
