@@ -18,7 +18,32 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+_WM_FOCUS_CONTROL = 0x8001  # WM_APP + 1
+_FOCUS_CONTROLS = ("edit", "check")
+
+
+def focus_control(hwnd: int, control: Literal["edit", "check"]) -> int:
+    """Ask the testbed UI thread to move focus without generating keyboard or mouse input."""
+    from ctypes import wintypes
+
+    send = ctypes.WinDLL("user32", use_last_error=True).SendMessageTimeoutW
+    send.argtypes = [
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    send.restype = ctypes.c_ssize_t
+    focused = ctypes.c_size_t()
+    index = _FOCUS_CONTROLS.index(control)
+    if not send(hwnd, _WM_FOCUS_CONTROL, index, 0, 0, 1000, ctypes.byref(focused)) or not focused.value:
+        raise RuntimeError(f"Testbed could not confirm foreground focus on {control}.")
+    return focused.value
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -75,6 +100,10 @@ def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float, scenar
     user32.SetWindowTextW.restype = wintypes.BOOL
     user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     user32.SendMessageW.restype = LRESULT
+    user32.SetFocus.argtypes = [wintypes.HWND]
+    user32.SetFocus.restype = wintypes.HWND
+    user32.GetFocus.restype = wintypes.HWND
+    user32.GetForegroundWindow.restype = wintypes.HWND
     user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     user32.GetWindowRect.restype = wintypes.BOOL
     user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, wintypes.LPVOID]
@@ -199,6 +228,14 @@ def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float, scenar
         persist(hwnd)
 
     def wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+        if msg == _WM_FOCUS_CONTROL:
+            if wparam >= len(_FOCUS_CONTROLS) or user32.GetForegroundWindow() != hwnd:
+                return 0
+            child = handles.get(_FOCUS_CONTROLS[wparam])
+            if not child:
+                return 0
+            user32.SetFocus(child)
+            return child if user32.GetFocus() == child and user32.GetForegroundWindow() == hwnd else 0
         if msg == WM_COMMAND:
             ctrl_id = wparam & 0xFFFF
             # Controls can also notify about focus and redraw. Count BN_CLICKED only.
@@ -288,6 +325,7 @@ def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float, scenar
         None,
     )
     handles["main"] = hwnd
+    state["hwnd"] = hwnd
     # Also spawn a visible 0x0 top-level helper window (mirrors Windows IME/CEF/tray helper windows)
     # so Tier 1 multi-step batches continuously verify 0x0 windows never trip incomplete-enum fail-closed.
     handles["zero_helper"] = user32.CreateWindowExW(

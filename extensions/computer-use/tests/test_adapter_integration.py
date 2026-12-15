@@ -103,8 +103,10 @@ async def test_all_seven_tools_and_turn_context_roundtrip(tmp_path: Path) -> Non
 
 async def test_adapter_maps_policy_and_driver_errors_to_tool_error(tmp_path: Path) -> None:
     drv = FakeDriver(simulate_takeover_on_step=2)
+    fresh = FakeDriver()
+    drivers = iter((drv, fresh))
     cfg = ComputerConfig(lease_dir=str(tmp_path / "lease"), session_idle_seconds=0.0)
-    configure_driver_factory(lambda _o, _c: drv, cfg)
+    configure_driver_factory(lambda _o, _c: next(drivers), cfg)
 
     ctx = ToolContext.for_testing(tmp_path, data_dir=tmp_path / "data", session_id="s2", invocation_type="turn")
     with pytest.raises(ToolError) as exc:
@@ -124,12 +126,23 @@ async def test_adapter_maps_policy_and_driver_errors_to_tool_error(tmp_path: Pat
     with pytest.raises(ToolError) as takeover:
         await computer_act(ctx, steps=[{"op": "click", "ref": "e2"}])
     assert takeover.value.code == "human_takeover"
+    with pytest.raises(ToolError, match="human_takeover") as wait:
+        await computer_wait(ctx, until="delay", timeout_ms=100)
+    assert wait.value.code == "human_takeover"
     assert "[APPS]" in await computer_list_apps(ctx)
+    assert "[VIEW]" in await computer_observe(ctx, mode="ui_tree")
+    assert "action=read" in await computer_clipboard(ctx, action="read")
     await computer_close(ctx)
     with pytest.raises(ToolError) as blocked:
         await computer_clipboard(ctx, action="write", text="x")
     assert blocked.value.code == "human_takeover"
+    with pytest.raises(ToolError) as focus:
+        await computer_app(ctx, action="focus", window_id="w:1001")
+    assert focus.value.code == "human_takeover"
+    assert not fresh.is_open
     next_turn = ToolContext.for_testing(tmp_path, session_id="s2", invocation_type="turn", invocation_id="next")
+    assert "action=write" in await computer_clipboard(next_turn, action="write", text="resume")
+    assert fresh.clipboard_text == "resume"
     with pytest.raises(ToolError) as stale:
         await computer_act(next_turn, steps=[{"op": "click", "ref": "e999"}])
     assert stale.value.code == "stale_ref"
@@ -137,7 +150,29 @@ async def test_adapter_maps_policy_and_driver_errors_to_tool_error(tmp_path: Pat
     await computer_close(ctx)
 
 
-@pytest.mark.parametrize("capture", ["ok", "failure", "timeout"])
+async def test_takeover_raised_by_app_stops_wait_and_input(tmp_path: Path) -> None:
+    class InterruptedDriver(FakeDriver):
+        async def app(
+            self, *, action: p.AppAction, app_id: str = "", window_id: str = "", app_name: str = ""
+        ) -> p.ActionOutcome:
+            raise p.ComputerError("human_takeover", "User took control.")
+
+    drv = InterruptedDriver()
+    configure_driver_factory(lambda _o, _c: drv, ComputerConfig(lease_dir=str(tmp_path / "lease")))
+    ctx = ToolContext.for_testing(tmp_path, session_id="s3", invocation_type="turn", invocation_id="turn")
+    with pytest.raises(ToolError) as focus:
+        await computer_app(ctx, action="focus", window_id="w:1001")
+    assert focus.value.code == "human_takeover"
+    with pytest.raises(ToolError) as wait:
+        await computer_wait(ctx, until="window", window_id="w:1001")
+    assert wait.value.code == "human_takeover"
+    with pytest.raises(ToolError) as click:
+        await computer_act(ctx, steps=[{"op": "click", "ref": "e2"}])
+    assert click.value.code == "human_takeover" and not drv.act_calls
+    await computer_close(ctx)
+
+
+@pytest.mark.parametrize("capture", ["ok", "failure", "timeout", "takeover"])
 async def test_action_follow_up_never_replays_or_discards_input(tmp_path: Path, capture: str) -> None:
     class VisualDriver(FakeDriver):
         observations = 0
@@ -146,6 +181,8 @@ async def test_action_follow_up_never_replays_or_discards_input(tmp_path: Path, 
             assert request.window_id == "w:1001" and request.mode == "screenshot"
             self.observations += 1
             if self.observations > 1:
+                if capture == "takeover":
+                    raise p.ComputerError("human_takeover", "User took control during capture.")
                 if capture == "failure":
                     raise p.ComputerError("unavailable", "Simulated capture failure")
                 if capture == "timeout":
@@ -177,7 +214,9 @@ async def test_action_follow_up_never_replays_or_discards_input(tmp_path: Path, 
     assert "frame_id=frame1" in first and "[TIME]" in first
     click: p.ActionStep = {"op": "click", "x": 0, "y": 0}
     result = await computer_act(ctx, [click], frame_id="frame1", screenshot=True)
-    assert "ok=1/1" in result and "Do not replay" in result
+    assert "ok=1/1" in result
+    if capture != "takeover":
+        assert "Do not replay" in result
     step = drv.act_calls[0][0][0]
     assert (step.window_id, step.x, step.y) == ("w:1001", 120, 200)
     if capture == "ok":
@@ -185,6 +224,11 @@ async def test_action_follow_up_never_replays_or_discards_input(tmp_path: Path, 
         assert len(list((tmp_path / "session" / "screenshots").glob("*.png"))) == 2
         with pytest.raises(ToolError, match="Image expired"):
             await computer_act(ctx, [click], frame_id="frame1")
+    elif capture == "takeover":
+        assert "human_takeover" in result and "[SCREENSHOT]" not in result
+        with pytest.raises(ToolError) as wait:
+            await computer_wait(ctx, until="text", text="ready")
+        assert wait.value.code == "human_takeover"
     else:
         assert "Follow-up screenshot unavailable" in result and "[SCREENSHOT]" not in result
     assert len(drv.act_calls) == 1 and drv.observations == 2

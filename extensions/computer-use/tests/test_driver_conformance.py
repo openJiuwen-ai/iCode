@@ -440,6 +440,49 @@ async def test_real_helper_sampling_evidence(tmp_path: Path, scenario: str) -> N
         await driver.close()
 
 
+async def test_real_helper_rejects_keyboard_focus_change_within_the_same_window(tmp_path: Path) -> None:
+    import json
+
+    from desktop_fixture import await_quiet_desktop, desktop_fixture
+    from testbed import focus_control
+
+    helper = _require_real_helper()
+    assert await await_quiet_desktop(), "Interactive desktop is busy or unavailable."
+    config = ComputerConfig(helper_path=str(helper), block_system_input=True, allowed_apps=frozenset({"python"}))
+    driver = HelperDriver(Owner(("keyboard-focus", "session", ""), "session", 0.0), config)
+    await driver.start()
+    try:
+        async with desktop_fixture(tmp_path) as (title, path):
+            oracle = json.loads(path.read_text(encoding="utf-8"))
+            (window,) = [w for w in (await driver.list_apps()).windows if w.title == title and w.pid == oracle["pid"]]
+            await driver.app(action="focus", window_id=window.window_id)
+
+            async def capture() -> None:
+                shot = await driver.observe(ObserveRequest("screenshot", window_id=window.window_id))
+                assert shot.screenshot and shot.state.frame
+                assert shot.state.active_window and shot.state.active_window.window_id == window.window_id
+
+            typing = NormalizedStep("type", text="test", window_id=window.window_id)
+            edit = await asyncio.to_thread(focus_control, oracle["hwnd"], "edit")
+            await capture()
+            checkbox = await asyncio.to_thread(focus_control, oracle["hwnd"], "check")
+            assert edit != checkbox
+            (stale,) = (await driver.act([typing])).steps
+            assert stale.error_code == "stale_ref" and "Keyboard focus changed" in stale.detail, stale
+
+            # With a fresh frame, only the independent HID prohibition should stop this request.
+            await capture()
+            (blocked,) = (await driver.act([typing])).steps
+            assert blocked.error_code == "blocked" and "block_system_input" in blocked.detail, blocked
+            # Even a refused dispatch consumes the native frame.
+            (expired,) = (await driver.act([typing])).steps
+            assert expired.error_code == "stale_ref", expired
+            final = json.loads(path.read_text(encoding="utf-8"))
+            assert final["changes"] == final["toggles"] == final["clicks"] == 0 and not final["submissions"]
+    finally:
+        await driver.close()
+
+
 async def test_real_helper_window_crop_preserves_pixel_mapping_and_expires_the_previous_frame(tmp_path: Path) -> None:
     from desktop_fixture import desktop_fixture
 

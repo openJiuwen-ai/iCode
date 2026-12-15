@@ -248,6 +248,10 @@ class NormalizedStep:
     def global_input(self) -> bool:
         return not self.ref and self.op not in {"wait", "wait_text", "focus", "set_checked"}
 
+    @property
+    def needs_keyboard_frame(self) -> bool:
+        return not self.ref and self.op in {"type", "key", "press", "hotkey"}
+
 
 @dataclass(frozen=True, slots=True)
 class StepReport:
@@ -400,12 +404,9 @@ def validate_observe_request(
 ) -> ObserveRequest:
     if mode not in {"screenshot", "ui_tree", "both"}:
         raise ComputerError("bad_request", f"Invalid observe mode {mode!r}; use 'screenshot', 'ui_tree', or 'both'.")
-    if isinstance(max_depth, bool) or not isinstance(max_depth, int):
-        raise ComputerError("bad_request", "max_depth must be an integer.")
-    if isinstance(max_elements, bool) or not isinstance(max_elements, int):
-        raise ComputerError("bad_request", "max_elements must be an integer.")
-    if isinstance(max_chars, bool) or not isinstance(max_chars, int):
-        raise ComputerError("bad_request", "max_chars must be an integer.")
+    for name, value in (("max_depth", max_depth), ("max_elements", max_elements), ("max_chars", max_chars)):
+        if type(value) is not int:
+            raise ComputerError("bad_request", f"{name} must be an integer.")
     if not isinstance(region, (tuple, list)):
         raise ComputerError("bad_request", "region must be a list of pixel coordinates.")
     if region and (
@@ -593,5 +594,5 @@ def validate_steps(steps: Sequence[ActionStep], *, view_id: str = "") -> tuple[N
             )
         )
     if view_id and not any(s.ref for s in out):
-        raise ComputerError("bad_request", "view_id requires at least one referenced step.")
+        raise ComputerError("bad_request", "view_id requires a ref. Use frame_id for raw typing.")
     return tuple(out)

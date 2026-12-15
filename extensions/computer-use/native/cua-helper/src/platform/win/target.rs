@@ -2,7 +2,92 @@
 
 // Binding is stricter than app policy. Even a second allowed window in the same
 // process is not the window whose pixels the caller saw.
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GUITHREADINFO, GetAncestor, GetGUIThreadInfo,
+};
+
 use crate::protocol::{HelperError, StepInput, WindowInfo};
+
+// A foreground root can contain multiple keyboard destinations. Keep the child
+// handle private to the helper and never accept it from the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct KeyboardTarget {
+    root: HWND,
+    focus: HWND,
+}
+
+impl KeyboardTarget {
+    pub fn capture(root: HWND) -> Option<Self> {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            GetGUIThreadInfo(0, &mut info).ok()?;
+            let focus = info.hwndFocus;
+            (info.hwndActive == root
+                && !focus.0.is_null()
+                && (focus == root || GetAncestor(focus, GA_ROOT) == root))
+                .then_some(Self { root, focus })
+        }
+    }
+
+    pub fn current(root: HWND) -> Result<Self, HelperError> {
+        Self::capture(root).ok_or_else(|| {
+            HelperError::new("occluded", "No focused input target. Inspect the window.")
+        })
+    }
+
+    pub fn from_frame(root: HWND, captured: Option<Self>) -> Result<Self, HelperError> {
+        let current = Self::current(root)?;
+        if captured != Some(current) {
+            return Err(HelperError::new(
+                "stale_ref",
+                "Keyboard focus changed or was missing. Inspect a fresh window screenshot.",
+            ));
+        }
+        Ok(current)
+    }
+
+    pub fn verify(self) -> Result<(), HelperError> {
+        if Self::capture(self.root) != Some(self) {
+            return Err(HelperError::new(
+                "uncertain",
+                "Keyboard focus changed during input. Inspect partial effects before continuing.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn validate_hid_text(text: &str) -> Result<(), HelperError> {
+    if text.contains(['\r', '\n']) {
+        return Err(HelperError::new(
+            "blocked",
+            "Multiline text requires a writable UIA value control.",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_keyboard_steps(steps: &[StepInput]) -> Result<(), HelperError> {
+    for step in steps {
+        if step.ref_id.is_empty() && matches!(step.op.as_str(), "type" | "key" | "press" | "hotkey")
+        {
+            if steps.len() != 1 {
+                return Err(HelperError::new(
+                    "blocked",
+                    "Use a single keyboard step per window screenshot.",
+                ));
+            }
+            if step.op == "type" {
+                validate_hid_text(&step.text)?;
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn uses_system_input(step: &StepInput) -> bool {
     step.ref_id.is_empty()
@@ -57,6 +142,28 @@ pub(super) fn verify(
 mod tests {
     use super::*;
     use crate::protocol::Bounds;
+
+    #[test]
+    fn keyboard_submission_is_a_separate_single_frame_action() {
+        let step = |value| serde_json::from_value::<StepInput>(value).unwrap();
+        for raw in [
+            serde_json::json!({"op":"type", "text":"draft"}),
+            serde_json::json!({"op":"key", "key":"Enter"}),
+            serde_json::json!({"op":"hotkey", "key":"ctrl + RETURN"}),
+            serde_json::json!({"op":"hotkey", "key":"ctrl+v"}),
+        ] {
+            assert!(validate_keyboard_steps(&[step(raw.clone())]).is_ok());
+            let batch = [step(serde_json::json!({"op":"click"})), step(raw)];
+            assert_eq!(validate_keyboard_steps(&batch).unwrap_err().code, "blocked");
+        }
+        let multiline = step(serde_json::json!({"op":"type", "text":"a\nb"}));
+        assert!(validate_keyboard_steps(&[multiline]).is_err());
+        let writes = [
+            step(serde_json::json!({"op":"type", "ref":"e1", "text":"a\nb"})),
+            step(serde_json::json!({"op":"type", "ref":"$new2", "new_role":"edit"})),
+        ];
+        assert!(validate_keyboard_steps(&writes).is_ok());
+    }
 
     #[test]
     fn raw_input_needs_the_observed_window_and_unchanged_geometry() {

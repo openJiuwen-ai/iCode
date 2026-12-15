@@ -13,7 +13,13 @@ import pytest
 
 from icode_computer_use import protocol as p
 from icode_computer_use.egress import render_action_outcome, render_state_header
-from icode_computer_use.helper._wire import decode_screenshot_sync, observe_params, parse_capabilities, prepare_batch
+from icode_computer_use.helper._wire import (
+    decode_screenshot_sync,
+    observe_params,
+    parse_app,
+    parse_capabilities,
+    prepare_batch,
+)
 from icode_computer_use.helper.process import spawn_helper
 from icode_computer_use.policy import ComputerConfig, check_steps_policy
 from icode_computer_use.stages import prepare_actions
@@ -48,8 +54,23 @@ def test_no_controls_and_unknown_foreground_have_specific_recovery() -> None:
     )
 
 
+def test_focus_requires_confirmation_even_on_legacy_replies() -> None:
+    state = _state()
+    assert parse_app({}, state, "focus", "w1").batch_complete
+    assert parse_app({"warning": "slow"}, state, "restore", "w1").warning == "slow"
+    for reply, observed, target in [
+        ({"warning": "Focus unavailable"}, state, "w1"),
+        ({}, replace(state, active_window=None), "w1"),
+        ({}, state, "w2"),
+        ({}, replace(state, target_window_id="w2"), ""),
+    ]:
+        with pytest.raises(p.ComputerError, match="ask the user") as error:
+            parse_app(reply, observed, "focus", target)
+        assert error.value.code == "occluded"
+
+
 def test_old_helpers_do_not_silently_ignore_target_identity() -> None:
-    steps = p.validate_steps([{"op": "press", "key": "Enter", "window_id": "w1"}])
+    steps = p.validate_steps([{"op": "click", "x": 20, "y": 10, "window_id": "w1"}])
     with pytest.raises(p.ComputerError, match="Upgrade"):
         prepare_batch(steps, "", ())
     caps = parse_capabilities({"protocol_version": 2, "capabilities": ["targeted_hid"]})
@@ -79,7 +100,7 @@ def _state() -> p.DesktopState:
         active_window=window,
         input_mode="uia+hid",
         frame=p.Frame("full", p.Bounds(-11, -11, 1942, 1030), 1),
-        capabilities=("targeted_hid", "region"),
+        capabilities=("targeted_hid", "region", "keyboard_focus"),
     )
 
 
@@ -119,7 +140,7 @@ def test_frame_coordinates_and_2x_region_match_physical_screen_pixels() -> None:
 )
 def test_raw_input_binds_only_the_observed_foreground(action: p.ActionStep) -> None:
     state = _state()
-    bound = _plan(state, action)
+    bound = _plan(state, action, "full")
     assert prepare_batch([bound], "", state.capabilities)[0]["window_id"] == "w1"
     with pytest.raises(p.ComputerError):
         check_steps_policy([bound], ComputerConfig(block_system_input=True))
@@ -129,9 +150,74 @@ def test_raw_input_binds_only_the_observed_foreground(action: p.ActionStep) -> N
         replace(state, target_window_id=""),
     ]:
         with pytest.raises(p.ComputerError):
-            _plan(stale, action)
+            _plan(stale, action, "full")
     with pytest.raises(p.ComputerError):
-        _plan(state, {**action, "window_id": "w2"})
+        _plan(state, {**action, "window_id": "w2"}, "full")
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        {"op": "type", "text": "draft"},
+        {"op": "key", "key": "Enter"},
+        {"op": "press", "key": "return"},
+        {"op": "hotkey", "key": "Ctrl + Enter"},
+        {"op": "hotkey", "key": "ctrl+return"},
+        {"op": "hotkey", "key": "ctrl+v"},
+        {"op": "press", "key": "backspace"},
+        {"op": "key", "key": "Tab"},
+    ],
+)
+def test_raw_keyboard_input_requires_a_current_frame_and_focus_support(action: p.ActionStep) -> None:
+    state = _state()
+    with pytest.raises(p.ComputerError) as error:
+        _plan(state, action)
+    assert error.value.code == "blocked"
+    with pytest.raises(p.ComputerError):
+        _plan(state, action, "old")
+    bound = _plan(state, action, "full")
+    for missing in [("targeted_hid",), ("keyboard_focus",)]:
+        with pytest.raises(p.ComputerError) as error:
+            prepare_batch([bound], "", missing)
+        assert error.value.code == "blocked"
+    caps = parse_capabilities({"protocol_version": 2, "capabilities": ["targeted_hid", "keyboard_focus"]})
+    assert prepare_batch([bound], "", caps)[0]["window_id"] == "w1"
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [{"op": "click", "x": 20, "y": 10}, {"op": "type", "text": "draft"}],
+        [{"op": "type", "text": "draft"}, {"op": "key", "key": "Enter"}],
+        [{"op": "type", "text": "draft"}, {"op": "click", "x": 30, "y": 80}],
+        [{"op": "wait", "timeout_ms": 100}, {"op": "hotkey", "key": "ctrl+enter"}],
+        [{"op": "press", "key": "Return"}, {"op": "wait", "timeout_ms": 100}],
+        [{"op": "click", "x": 20, "y": 10}, {"op": "click", "x": 30, "y": 80}],
+    ],
+)
+def test_visual_batch_rejects_reusing_a_frame_before_dispatch(steps: list[p.ActionStep]) -> None:
+    with pytest.raises(p.ComputerError) as error:
+        prepare_actions(p.validate_steps(steps), _state(), ComputerConfig(), (), (), "", "full")
+    assert error.value.code == "blocked"
+
+
+def test_screen_coordinates_cannot_bypass_the_single_pointer_action_limit() -> None:
+    steps = p.validate_steps([{"op": "click", "x": 1, "y": 2}, {"op": "click", "x": 3, "y": 4}])
+    with pytest.raises(p.ComputerError, match="one pointer action"):
+        prepare_actions(steps, _state(), ComputerConfig(), (), (), "")
+
+
+@pytest.mark.parametrize("newline", ["\r", "\n", "\r\n"])
+def test_embedded_return_blocked_only_for_raw_typing(newline: str) -> None:
+    text = f"first{newline}second"
+    with pytest.raises(p.ComputerError) as error:
+        _plan(_state(), {"op": "type", "text": text}, "full")
+    assert error.value.code == "blocked"
+
+    state = replace(_state(), frame=None, view_id="V", capabilities=())
+    steps = p.validate_steps([{"op": "type", "ref": "e1", "text": text, "clear": True}], view_id="V")
+    plan = prepare_actions(steps, state, ComputerConfig(block_system_input=True), (), (), "")
+    assert prepare_batch(plan.steps, "V", ())[0]["text"] == text
 
 
 def test_crop_metadata_must_match_the_request() -> None:

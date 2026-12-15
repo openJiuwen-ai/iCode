@@ -12,6 +12,7 @@ from typing import Any, cast, get_args
 
 from ..protocol import (
     ActionOutcome,
+    AppAction,
     Bounds,
     ComputerError,
     DesktopState,
@@ -48,6 +49,7 @@ CAPABILITIES = (
     "new_field",
     "targeted_hid",
     "region",
+    "keyboard_focus",
 )
 
 
@@ -90,6 +92,8 @@ def prepare_batch(
         if step.global_input:
             if "targeted_hid" not in capabilities:
                 raise ComputerError("blocked", "Upgrade the helper to verify window identity before system input.")
+            if step.needs_keyboard_frame and "keyboard_focus" not in capabilities:
+                raise ComputerError("blocked", "Upgrade the helper to verify keyboard focus before sending keys.")
             if not step.window_id:
                 raise ComputerError("blocked", "Observe or focus the intended window before system input.")
         if step.new_role and (not checked_probe or "new_field" not in capabilities or "ref_check" not in capabilities):
@@ -113,6 +117,19 @@ def prepare_batch(
             probed = True
             checked_probe = step.checkpoint
     return [serialize_step(step) for step in steps]
+
+
+def parse_app(raw: Mapping[str, Any], state: DesktopState, action: AppAction, window_id: str) -> ActionOutcome:
+    warning = str(raw.get("warning", ""))
+    # Older helpers reported denied activation as a successful reply with a warning.
+    if action == "focus":
+        target = window_id or state.target_window_id
+        if warning or not target or not state.active_window or state.active_window.window_id != target:
+            raise ComputerError(
+                "occluded",
+                "Foreground focus unconfirmed. Stop and ask the user to activate the window. Do not retry or use shell input.",
+            )
+    return ActionOutcome(state=state, warning=warning)
 
 
 def parse_batch(raw: Mapping[str, Any], state: DesktopState, steps: Sequence[NormalizedStep]) -> ActionOutcome:

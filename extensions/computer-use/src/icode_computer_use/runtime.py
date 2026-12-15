@@ -111,7 +111,7 @@ class ComputerRegistry:
             if not self._quota and self._lease is not None and not self._lease.held:
                 self._lease = None
 
-    def require_input(self, key: OwnerKey, invocation_id: str | None) -> None:
+    def _require_control(self, key: OwnerKey, invocation_id: str | None) -> None:
         if key not in self._takeovers:
             return
         if not invocation_id or invocation_id == self._takeovers[key]:
@@ -147,6 +147,8 @@ class ComputerRegistry:
         *,
         lazy_start: bool = True,
         release_inputs_after: bool = False,
+        requires_control: bool = False,
+        invocation_id: str | None = None,
     ) -> T:
         """Run *fn* on *owner*'s desktop helper under its slot lock."""
         key = owner.key
@@ -159,6 +161,9 @@ class ComputerRegistry:
         slot.admitted += 1
         try:
             async with slot.lock:
+                # A queued call must see any takeover before it can (re)start a helper.
+                if requires_control:
+                    self._require_control(key, invocation_id)
                 if lazy_start and slot.close_epoch != seen_epoch:
                     raise ComputerError("not_found", "Desktop helper was closed while waiting; retry the call.")
                 inst = await self._acquire(slot, owner, bound, seen_epoch)
@@ -166,6 +171,12 @@ class ComputerRegistry:
                 try:
                     try:
                         result = await self._await_bounded(fn(inst.driver), self.config.op_timeout, inst, slot)
+                    except ComputerError as exc:
+                        if exc.code == "human_takeover":
+                            self.yield_input(key, invocation_id)
+                        if release_inputs_after:
+                            await self._release_after_act(inst, slot)
+                        raise
                     except _DeadlineExceeded as exc:
                         logger.warning(
                             "Desktop operation for %s exceeded %gs; closing poisoned helper",
@@ -190,10 +201,8 @@ class ComputerRegistry:
                             "timeout",
                             f"Desktop operation exceeded {self.config.op_timeout:g}s; {status_note}",
                         ) from exc
-                    if release_inputs_after and self._usable(inst) and not await self._best_effort_release_inputs(inst):
-                        logger.warning("release_held_inputs failed after act for %s; closing poisoned helper", key)
-                        inst.poisoned = True
-                        self._begin_close(slot, inst)
+                    if release_inputs_after:
+                        await self._release_after_act(inst, slot)
                     return result
                 except asyncio.CancelledError:
                     # Any cancelled in-flight RPC (act, app, clipboard, wait, observe) may still be running on the wire;
@@ -208,13 +217,15 @@ class ComputerRegistry:
             slot.admitted -= 1
             self._maybe_drop_slot(key, slot)
 
-    async def _best_effort_release_inputs(self, inst: _Instance) -> bool:
+    async def _release_after_act(self, inst: _Instance, slot: _Slot) -> None:
+        if not self._usable(inst):
+            return
         try:
             await asyncio.wait_for(inst.driver.release_held_inputs(), timeout=_RELEASE_INPUTS_TIMEOUT_SECONDS)
-            return True
         except Exception:
             logger.warning("release_held_inputs failed for %s", inst.owner.key, exc_info=True)
-            return False
+            inst.poisoned = True
+            self._begin_close(slot, inst)
 
     async def close(self, key: OwnerKey) -> bool:
         """Close every helper instance *key* holds; raises ``ComputerError('unavailable')`` if kill fails."""

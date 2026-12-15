@@ -7,7 +7,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     BOOL, CloseHandle, FILETIME, GlobalFree, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM,
@@ -30,12 +30,15 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
     SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetLastInputInfo, IsWindowEnabled, LASTINPUTINFO,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, PostMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    SetForegroundWindow, ShowWindow, WM_CLOSE, WindowFromPoint,
+    SetForegroundWindow, ShowWindow, ShowWindowAsync, WM_CLOSE, WindowFromPoint,
 };
 use windows::core::PWSTR;
 
@@ -457,55 +460,108 @@ pub fn foreground_root_matches(hwnd: HWND) -> bool {
     }
 }
 
-/// Focus *hwnd* (auto-restoring if minimized) and strictly verify that its root window actually became foreground.
-pub fn focus_hwnd_strict(hwnd: HWND) -> Result<(), HelperError> {
+pub(super) fn get_last_input_tick() -> u32 {
     unsafe {
-        if !IsWindow(hwnd).as_bool() {
+        let mut info = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if GetLastInputInfo(&mut info).as_bool() {
+            info.dwTime
+        } else {
+            0
+        }
+    }
+}
+
+pub(super) const FOCUS_REQUIRED: &str = "Foreground focus unconfirmed. Stop. Do not retry or use shell input. Ask the user to bring the target forward, then observe it again.";
+
+/// A request can succeed before the owning thread processes it. Poll only the
+/// verified state. Never repeat a request if the foreground remains elsewhere.
+fn request_once(
+    mut confirmed: impl FnMut() -> Result<bool, HelperError>,
+    request: impl FnOnce(),
+    mut pause: impl FnMut() -> bool,
+) -> Result<(), HelperError> {
+    if confirmed()? {
+        return Ok(());
+    }
+    request();
+    while !confirmed()? {
+        if !pause() {
+            return Err(HelperError::new("occluded", FOCUS_REQUIRED));
+        }
+    }
+    Ok(())
+}
+
+pub fn focus_hwnd_strict(hwnd: HWND, pid: u32, created: u64) -> Result<(), HelperError> {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let initial_tick = get_last_input_tick();
+    let initial_foreground = foreground_hwnd();
+    let pause = || {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(15)));
+        true
+    };
+    let verify = || {
+        let valid = verify_window_identity(hwnd, pid, created)
+            && unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let now = get_last_input_tick();
+        if initial_tick != 0 && now != 0 && now != initial_tick {
             return Err(HelperError::new(
-                "not_found",
-                "Target window no longer exists.",
+                "human_takeover",
+                "User input detected during focus. Stop and yield control.",
             ));
         }
-        let was_iconic = IsIconic(hwnd).as_bool();
-        if was_iconic {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            thread::sleep(Duration::from_millis(60));
+        if !valid {
+            return Err(HelperError::new(
+                "stale_ref",
+                "Focus target changed. Observe the window again.",
+            ));
         }
-        for attempt in 0..3 {
+        let active = foreground_hwnd();
+        if Instant::now() >= deadline
+            || !unsafe { IsWindowEnabled(hwnd) }.as_bool()
+            || (active.is_some() && active != initial_foreground && active != Some(hwnd))
+        {
+            return Err(HelperError::new("occluded", FOCUS_REQUIRED));
+        }
+        Ok(active == Some(hwnd))
+    };
+
+    // The restore may already activate the window. Both phases share one budget.
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        request_once(
+            || {
+                verify()?;
+                Ok(!unsafe { IsIconic(hwnd) }.as_bool())
+            },
+            || unsafe {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            },
+            pause,
+        )?;
+    }
+    request_once(
+        || {
+            let active = verify()?;
+            if unsafe { IsIconic(hwnd) }.as_bool() {
+                return Err(HelperError::new("occluded", FOCUS_REQUIRED));
+            }
+            Ok(active)
+        },
+        || unsafe {
             let _ = SetForegroundWindow(hwnd);
-            if foreground_root_matches(hwnd) {
-                return Ok(());
-            }
-            if !was_iconic || attempt == 2 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(40));
-        }
-        Err(HelperError::new(
-            "occluded",
-            "Target window did not become the active foreground window (SetForegroundWindow denied or preempted).",
-        ))
-    }
+        },
+        pause,
+    )
 }
 
-/// Best-effort focus for ``computer_app(action="focus")`` where foreground lock may apply in background sessions.
-pub fn focus_hwnd_best_effort(hwnd: HWND) -> Result<bool, HelperError> {
-    unsafe {
-        if !IsWindow(hwnd).as_bool() {
-            return Err(HelperError::new(
-                "not_found",
-                "Target window no longer exists.",
-            ));
-        }
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        }
-        let ok = SetForegroundWindow(hwnd).as_bool();
-        Ok(ok || GetForegroundWindow() == hwnd)
-    }
-}
-
-pub fn manage_hwnd(hwnd: HWND, action: &str) -> Result<String, HelperError> {
+pub fn manage_hwnd(hwnd: HWND, action: &str) -> Result<(), HelperError> {
     unsafe {
         if !IsWindow(hwnd).as_bool() {
             return Err(HelperError::new(
@@ -514,31 +570,23 @@ pub fn manage_hwnd(hwnd: HWND, action: &str) -> Result<String, HelperError> {
             ));
         }
         match action {
-            "focus" => {
-                let focused = focus_hwnd_best_effort(hwnd)?;
-                Ok(if focused {
-                    String::new()
-                } else {
-                    "SetForegroundWindow did not obtain foreground focus (Windows foreground lock or non-interactive desktop).".to_string()
-                })
-            }
             "minimize" => {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
-                Ok(String::new())
+                Ok(())
             }
             "maximize" => {
                 let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-                Ok(String::new())
+                Ok(())
             }
             "restore" => {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
-                Ok(String::new())
+                Ok(())
             }
             "close" => {
                 PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|e| {
                     HelperError::new("unavailable", format!("WM_CLOSE failed: {e}"))
                 })?;
-                Ok(String::new())
+                Ok(())
             }
             other => Err(HelperError::new(
                 "bad_request",
@@ -855,6 +903,55 @@ pub fn write_clipboard_text(text: &str) -> Result<(), HelperError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_only_requests_missing_changes_and_accepts_delayed_confirmation() {
+        request_once(
+            || Ok(true),
+            || panic!("already focused"),
+            || panic!("no wait"),
+        )
+        .unwrap();
+        let mut samples = [false, false, true].into_iter();
+        let mut requests = 0;
+        let mut pauses = 0;
+        request_once(
+            || Ok(samples.next().unwrap()),
+            || requests += 1,
+            || {
+                pauses += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!((requests, pauses), (1, 1));
+    }
+
+    #[test]
+    fn focus_does_not_retry_on_timeout_or_suppress_takeover_and_stale_target() {
+        let mut requests = 0;
+        let denied = request_once(|| Ok(false), || requests += 1, || false).unwrap_err();
+        assert_eq!(denied.code, "occluded");
+        assert_eq!(denied.message, FOCUS_REQUIRED);
+        assert_eq!(requests, 1);
+        for code in ["human_takeover", "stale_ref"] {
+            let before = request_once(
+                || Err(HelperError::new(code, "stop")),
+                || panic!("do not request focus after a failed check"),
+                || panic!("no wait"),
+            )
+            .unwrap_err();
+            assert_eq!(before.code, code);
+            let mut samples = [Ok(false), Err(HelperError::new(code, "stop"))].into_iter();
+            let err = request_once(
+                || samples.next().unwrap(),
+                || (),
+                || panic!("a failed check must stop immediately"),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, code);
+        }
+    }
 
     #[test]
     fn window_token_roundtrip_and_rejects_bare_or_zero_identity() {

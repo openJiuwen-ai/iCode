@@ -87,6 +87,19 @@ def prepare_actions(
     """Never upgrade a stale ref by guessing a corresponding name or ordinal."""
     if frame_id and (not any(s.global_input for s in steps) or any(s.ref or s.op == "focus" for s in steps)):
         raise ComputerError("bad_request", "Use frame_id with system input only. Focus and ref actions are separate.")
+    if any(s.needs_keyboard_frame for s in steps):
+        if len(steps) != 1 or not frame_id:
+            raise ComputerError(
+                "blocked",
+                "Check the target and field in a fresh window screenshot. Send one keyboard step with frame_id and "
+                "screenshot=true. Check the draft and recipient before a separate Enter with the new frame_id.",
+            )
+        if steps[0].op == "type" and any(c in steps[0].text for c in "\r\n"):
+            raise ComputerError(
+                "blocked", "Use a value ref for multiline text. Send Enter separately after inspection."
+            )
+    if sum(s.global_input and s.op in {"click", "double_click", "right_click", "drag", "scroll"} for s in steps) > 1:
+        raise ComputerError("blocked", "Use one pointer action per frame. Inspect its screenshot before the next.")
     steps = tuple(_bind_input(s, state, frame_id) for s in steps)
     if any(step.new_role for step in steps) and not checkpoint:
         raise ComputerError("blocked", "New fields are only available after a checkpoint.")

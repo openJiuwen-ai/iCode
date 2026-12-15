@@ -15,6 +15,10 @@ from pathlib import Path
 
 from . import protocol as p
 
+TAKEOVER_HINT = (
+    "human_takeover. End this turn now. Do not wait, retry or use shell input. Resume only on a new user request."
+)
+
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _SPOOF_SECTION_RE = re.compile(
     r"(?m)^(\s*)\[(STATE|STEPS|VIEW|APPS|CLIPBOARD|WARNING|SAMPLE|RESULT|RECOVERY|SCREENSHOT|TIME)\]"
@@ -138,7 +142,7 @@ def render_state_header(state: p.DesktopState) -> str:
         if "targeted_hid" not in state.capabilities:
             mode += " hid=upgrade_required"
         elif state.target_window_id and (not active or active.window_id != state.target_window_id):
-            mode += " hid=focus_required (focus target then observe again)"
+            mode += " hid=focus_required (focus once with screenshot=true. If denied, ask the user to activate it.)"
     if state.truncated_elements or state.observation_notes:
         mode += " uia=partial"
     elif state.elements and all(
@@ -246,7 +250,8 @@ def render_screenshot(outcome: p.ObserveOutcome, screenshot_path: Path, session_
     if (frame := outcome.state.frame) and outcome.state.input_mode == "uia+hid":
         shot_lines.append(
             f"frame_id={frame.id} zoom={frame.zoom}x. Pass frame_id for image pixels from top left. "
-            "Without it use screen pixels. Do not multiply by DPI."
+            "One pointer action per frame. Each raw keyboard step needs a fresh frame_id. "
+            "In chats, skip search if the title matches. Check title, input field and draft before submitting."
         )
     if session_rel_path:
         safe_rel = sanitize_text(session_rel_path, single_line=True, redact_secrets=False)
@@ -286,12 +291,34 @@ def _effect(outcome: p.ActionOutcome) -> str:
     return "unverified" if any(s.op not in {"wait", "wait_text"} for s in outcome.steps) else ""
 
 
+def _recovery(outcome: p.ActionOutcome, effect: str) -> str:
+    if outcome.stop_reason == "human_takeover":
+        return TAKEOVER_HINT
+    if any(step.status == "uncertain" for step in outcome.steps):
+        return "Effects unknown. Inspect the target. Never replay the batch."
+    last_op = outcome.steps[-1].op if outcome.steps else ""
+    if outcome.stop_reason == "occluded":
+        if last_op == "focus":
+            return "Stop. Ask the user to activate the window. Do not retry or force focus via shell."
+        return "Inspect prior effects. Focus the intended window, then observe it again."
+    if not outcome.batch_complete:
+        return "Inspect the current view. Preserve completed steps. Verify any submission before continuing."
+    if effect == "unknown":
+        return "Postconditions unconfirmed. Observe or wait. Do not replay or submit."
+    if effect == "unverified":
+        if last_op == "type":
+            return "Inspect the draft and recipient. Do not retype. Use a fresh frame_id for Enter."
+        return "Input dispatched. Verify target and receipt before claiming success. Do not replay."
+    return ""
+
+
 def render_action_outcome(
     outcome: p.ActionOutcome, max_tokens: int, *, max_view_chars: int = p.DEFAULT_VIEW_CHARS, screenshot: str = ""
 ) -> str:
     sections = [render_state_header(outcome.state)]
     if outcome.wait_status:
         sections.append(f"[RESULT] wait={outcome.wait_status}")
+    effect = ""
     if outcome.steps or outcome.total_steps:
         n = max(outcome.total_steps, len(outcome.steps))
         ok = sum(s.status == "ok" for s in outcome.steps)
@@ -307,22 +334,6 @@ def render_action_outcome(
         if outcome.state.refresh:
             sections.append("[SAMPLE] " + _one(outcome.state.refresh, 70))
         sections.append(result)
-        if effect == "unverified":
-            sections.append(
-                "[RECOVERY] Input dispatched. Verify target and receipt before claiming success. Do not replay."
-            )
-        elif outcome.batch_complete and effect == "unknown":
-            sections.append("[RECOVERY] Postconditions unconfirmed. Observe or wait. Do not replay or submit.")
-        if outcome.stop_reason == "human_takeover":
-            sections.append("[RECOVERY] Stop. Yield to the user. No more input this invocation.")
-        elif any(s.status == "uncertain" for s in outcome.steps):
-            sections.append("[RECOVERY] Effects unknown. Inspect the target. Never replay the batch.")
-        elif outcome.stop_reason == "occluded":
-            sections.append("[RECOVERY] Inspect prior effects. Focus the intended window, then observe it again.")
-        elif not outcome.batch_complete:
-            sections.append(
-                "[RECOVERY] Inspect the current view. Preserve completed steps. Verify any submission before continuing."
-            )
         items = [
             f"{s.index}/{n} {s.status} {s.op}"
             + (f" {_one(s.target, 64)}" if s.target else "")
@@ -332,6 +343,8 @@ def render_action_outcome(
         ]
         stop = f" [stopped:{outcome.stop_reason}]" if outcome.stop_reason else ""
         sections.append("[STEPS] " + " | ".join(items) + stop)
+    if hint := _recovery(outcome, effect):
+        sections.append("[RECOVERY] " + hint)
     if screenshot:
         sections.append(screenshot)
     if outcome.warning:
@@ -375,7 +388,8 @@ def render_turn_context(state: p.DesktopState | None) -> str | None:
         return None
     return (
         f"{render_state_header(state)}\n"
-        "Use the latest [VIEW] refs when available. Focus the target before system input. Batch 1-8 steps into computer_act.\n"
+        "Batch current [VIEW] refs with view_id. For raw keyboard input use one step per fresh frame_id.\n"
+        "On human_takeover end the turn. On denied focus ask the user to activate the target. Never use a shell to force input.\n"
         "Only request mode='screenshot'/'both' when view_image is available (never read_file on PNG); otherwise use mode='ui_tree'.\n"
         "After a timeout or cancellation, observe current state before retrying because earlier desktop input is not rolled back.\n"
         "For web pages inside a browser, prefer browser_* tools instead of desktop coordinates."

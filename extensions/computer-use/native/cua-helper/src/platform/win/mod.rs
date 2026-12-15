@@ -31,6 +31,7 @@ use crate::protocol::{
 
 use self::capture::capture_png;
 use self::input::InputController;
+use self::target::KeyboardTarget;
 use self::uia::{
     PublishedView, Sample, SampleLimits, StoredRef, UiaContext, has_keyboard_focus,
     query_live_bounds, try_uia_focus, try_uia_invoke, try_uia_set_value,
@@ -319,7 +320,7 @@ fn stop_reason_for_code(code: &str) -> &'static str {
 }
 
 fn focus_element_strict(stored: &StoredRef, ref_id: &str) -> Result<(), HelperError> {
-    focus_hwnd_strict(stored.hwnd)?;
+    focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time)?;
     if !try_uia_focus(stored) {
         return Err(HelperError::new(
             "occluded",
@@ -336,6 +337,11 @@ fn focus_element_strict(stored: &StoredRef, ref_id: &str) -> Result<(), HelperEr
     Ok(())
 }
 
+// A frame can support pointer input even when the window has no keyboard focus.
+struct CapturedFrame {
+    keyboard: Option<KeyboardTarget>,
+}
+
 pub struct PlatformBackend {
     // Field drop order invariant: ``refs`` holds COM ``IUIAutomationElement`` pointers and MUST drop
     // BEFORE ``uia`` drops ``ComGuard`` (CoUninitialize)!
@@ -343,7 +349,7 @@ pub struct PlatformBackend {
     watch: Option<events::Watch>,
     view: PublishedView,
     input: InputController,
-    frame_pending: bool,
+    frame_pending: Option<CapturedFrame>,
     last_target_window: Option<WindowInfo>,
     policy: PolicyGuard,
     uia: UiaContext,
@@ -365,7 +371,7 @@ impl PlatformBackend {
             watch: None,
             view: PublishedView::default(),
             input: InputController::new(),
-            frame_pending: false,
+            frame_pending: None,
             last_target_window: None,
             policy: PolicyGuard::with_host_ancestors(detect_host_ancestor_pids()),
             uia,
@@ -474,7 +480,7 @@ impl PlatformBackend {
         };
 
         self.last_target_window = None;
-        self.frame_pending = false;
+        self.frame_pending = None;
         let Some((hwnd, win_info)) = resolved else {
             self.view.invalidate();
             if strict_target && explicit {
@@ -593,6 +599,7 @@ impl PlatformBackend {
         &mut self,
         idx: usize,
         remaining: &[StepInput],
+        captured: Option<KeyboardTarget>,
         block_system_input: bool,
         allow_elevated: bool,
         cancel: &Arc<AtomicBool>,
@@ -819,7 +826,7 @@ impl PlatformBackend {
                     self.policy
                         .enforce_window(&info, allow_elevated)
                         .map_err(map_err)?;
-                    focus_hwnd_strict(hwnd).map_err(map_err)?;
+                    focus_hwnd_strict(hwnd, info.pid, info.process_create_time).map_err(map_err)?;
                     self.last_target_window = Some(info);
                     focused_target_hwnd = Some(hwnd);
                 }
@@ -870,7 +877,8 @@ impl PlatformBackend {
                     let bounds = query_live_bounds(stored).map_err(map_err)?;
                     let cx = bounds.x + bounds.width / 2;
                     let cy = bounds.y + bounds.height / 2;
-                    focus_hwnd_strict(stored.hwnd).map_err(map_err)?;
+                    focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time)
+                        .map_err(map_err)?;
                     thread::sleep(Duration::from_millis(25));
                     if is_point_occluded(stored.hwnd, cx, cy) {
                         return Err(make_err(
@@ -960,7 +968,7 @@ impl PlatformBackend {
                     .map_err(map_err)?;
             }
             "type" => {
-                let hwnd = if !step.ref_id.is_empty() {
+                let keyboard = if !step.ref_id.is_empty() {
                     let stored = resolve_ref()?;
                     if try_uia_set_value(stored, &step.text, step.clear).map_err(map_err)? {
                         return Ok(success("uia_value"));
@@ -971,11 +979,13 @@ impl PlatformBackend {
                             "Control does not expose UIA ValuePattern and system HID input is disabled.",
                         ));
                     }
+                    target::validate_hid_text(&step.text).map_err(map_err)?;
                     // Live re-verification before HID typing/clearing (prevents wiping wrong control).
                     let b = query_live_bounds(stored).map_err(map_err)?;
                     let cx = b.x + b.width / 2;
                     let cy = b.y + b.height / 2;
-                    focus_hwnd_strict(stored.hwnd).map_err(map_err)?;
+                    focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time)
+                        .map_err(map_err)?;
                     thread::sleep(Duration::from_millis(20));
                     if is_point_occluded(stored.hwnd, cx, cy) {
                         return Err(make_err(
@@ -990,23 +1000,28 @@ impl PlatformBackend {
                         .click(stored.hwnd, cx, cy, false, false)
                         .map_err(map_err)?;
                     focus_element_strict(stored, &step.ref_id).map_err(map_err)?;
-                    stored.hwnd
-                } else if block_system_input {
-                    return Err(make_err(
-                        "blocked",
-                        "Typing without UI ref disabled by block_system_input.",
-                    ));
+                    KeyboardTarget::current(stored.hwnd).map_err(map_err)?
                 } else {
-                    raw_hwnd()?
+                    let keyboard =
+                        KeyboardTarget::from_frame(raw_hwnd()?, captured).map_err(map_err)?;
+                    if block_system_input {
+                        return Err(make_err(
+                            "blocked",
+                            "Typing without UI ref disabled by block_system_input.",
+                        ));
+                    }
+                    keyboard
                 };
                 if step.clear {
-                    self.input.send_key_combo(hwnd, "ctrl+a").map_err(map_err)?;
                     self.input
-                        .send_key_combo(hwnd, "backspace")
+                        .send_key_combo(keyboard, "ctrl+a")
+                        .map_err(map_err)?;
+                    self.input
+                        .send_key_combo(keyboard, "backspace")
                         .map_err(map_err)?;
                 }
                 self.input
-                    .type_unicode(hwnd, &step.text, cancel)
+                    .type_unicode(keyboard, &step.text, cancel)
                     .map_err(map_err)?;
             }
             "key" | "press" | "hotkey" => {
@@ -1017,8 +1032,10 @@ impl PlatformBackend {
                     ));
                 }
                 self.policy.check_hotkey(&step.key).map_err(map_err)?;
+                let keyboard =
+                    KeyboardTarget::from_frame(raw_hwnd()?, captured).map_err(map_err)?;
                 self.input
-                    .send_key_combo(raw_hwnd()?, &step.key)
+                    .send_key_combo(keyboard, &step.key)
                     .map_err(map_err)?;
             }
             other => {
@@ -1062,7 +1079,7 @@ impl DesktopPlatform for PlatformBackend {
         params: &ObserveParams,
         cancel: &Arc<AtomicBool>,
     ) -> Result<ObserveResult, HelperError> {
-        self.frame_pending = false;
+        self.frame_pending = None;
         let need_tree = params.mode != "screenshot";
         let need_shot = params.mode != "ui_tree";
         let explicit = !params.app_id.is_empty() || !params.window_id.is_empty();
@@ -1128,6 +1145,7 @@ impl DesktopPlatform for PlatformBackend {
             };
             // Retain the input baseline through the model's image inspection, not just within a batch.
             self.input.begin_batch();
+            let keyboard = capture_hwnd.and_then(KeyboardTarget::capture);
             let (shot, masked_count) = capture_png(
                 capture_hwnd,
                 &state.display,
@@ -1144,7 +1162,9 @@ impl DesktopPlatform for PlatformBackend {
                     &state.target_window_id,
                     &live,
                 )?;
-                self.frame_pending = true;
+                self.frame_pending = Some(CapturedFrame {
+                    keyboard: keyboard.filter(|k| Some(*k) == KeyboardTarget::capture(hwnd)),
+                });
             }
             if masked_count > 0 {
                 state.observation_notes.push(format!(
@@ -1182,8 +1202,9 @@ impl DesktopPlatform for PlatformBackend {
         let mut stop_reason = String::new();
         let mut warning = String::new();
 
-        let from_frame = std::mem::take(&mut self.frame_pending)
-            && params.steps.iter().any(target::uses_system_input);
+        let frame = self.frame_pending.take();
+        target::validate_keyboard_steps(&params.steps)?;
+        let from_frame = frame.is_some() && params.steps.iter().any(target::uses_system_input);
         if !from_frame {
             self.input.begin_batch();
         }
@@ -1280,6 +1301,7 @@ impl DesktopPlatform for PlatformBackend {
             let focused_hwnd = match self.execute_one_step(
                 idx,
                 &params.steps[i..],
+                frame.as_ref().and_then(|f| f.keyboard),
                 params.block_system_input || restricted,
                 allow_elevated,
                 cancel,
@@ -1494,13 +1516,30 @@ impl DesktopPlatform for PlatformBackend {
             ));
         };
         self.policy.enforce_window(&info, allow_elevated)?;
-        let warning = manage_hwnd(hwnd, &params.action)?;
-        thread::sleep(Duration::from_millis(80));
+        if params.action == "focus" {
+            focus_hwnd_strict(hwnd, info.pid, info.process_create_time)?;
+        } else {
+            manage_hwnd(hwnd, &params.action)?;
+            thread::sleep(Duration::from_millis(80));
+        }
         let no_cancel = AtomicBool::new(false);
         let (state, _) = self
             .observe_state(&info.app_id, &info.window_id, None, false, &no_cancel)
             .unwrap_or_else(|_| (self.base_state(self.visible_windows()), None));
-        Ok(AppActionResult { state, warning })
+        if params.action == "focus"
+            && (state.target_window_id != info.window_id
+                || state
+                    .active_window
+                    .as_ref()
+                    .is_none_or(|w| w.window_id != info.window_id)
+                || foreground_hwnd() != Some(hwnd))
+        {
+            return Err(HelperError::new("occluded", windows_util::FOCUS_REQUIRED));
+        }
+        Ok(AppActionResult {
+            state,
+            warning: String::new(),
+        })
     }
 
     fn clipboard(&mut self, params: &ClipboardParams) -> Result<ClipboardResult, HelperError> {

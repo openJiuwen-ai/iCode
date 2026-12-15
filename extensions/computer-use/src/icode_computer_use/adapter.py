@@ -21,6 +21,7 @@ from chrys.extensions import Extension, ToolContext, ToolError, TurnContext
 
 from . import protocol as p
 from .egress import (
+    TAKEOVER_HINT,
     render_action_outcome,
     render_app_list,
     render_clipboard_outcome,
@@ -63,7 +64,8 @@ def _tool_errors() -> Generator[None]:
     try:
         yield
     except p.ComputerError as exc:
-        raise ToolError(sanitize_error(exc.message), code=exc.code) from exc
+        message = TAKEOVER_HINT if exc.code == "human_takeover" else exc.message
+        raise ToolError(sanitize_error(message), code=exc.code) from exc
 
 
 def _owner(ctx: ToolContext) -> Owner:
@@ -91,8 +93,6 @@ async def _gate[T](
 
         async def _run(driver: p.ComputerDriver) -> tuple[T, float]:
             first = registry.invocation_start(owner.key, ctx.invocation_id, started)
-            if sends_input:
-                registry.require_input(owner.key, ctx.invocation_id)
             result = await op(driver)
             if isinstance(result, p.ActionOutcome) and result.stop_reason == "human_takeover":
                 registry.yield_input(owner.key, ctx.invocation_id)
@@ -100,7 +100,12 @@ async def _gate[T](
 
         try:
             result, first = await registry.run(
-                owner, _run, lazy_start=spec.lazy_start, release_inputs_after=release_inputs_after
+                owner,
+                _run,
+                lazy_start=spec.lazy_start,
+                release_inputs_after=release_inputs_after,
+                requires_control=sends_input or name == "computer_wait",
+                invocation_id=ctx.invocation_id,
             )
         except p.ComputerError as exc:
             if sends_input and exc.code in {"timeout", "unavailable"}:
@@ -212,7 +217,11 @@ async def _action_tool(
                 raise p.ComputerError("unavailable", "No matching window screenshot.")
             image = render_screenshot(observation, saved, rel)
             return replace(result, state=observation.state)
-        except p.ComputerError, OSError:
+        except p.ComputerError as exc:
+            if exc.code == "human_takeover":
+                return replace(dispatched, stop_reason="human_takeover")
+            return dispatched
+        except OSError:
             return dispatched
 
     try:
@@ -239,7 +248,7 @@ async def computer_act(
     steps: Annotated[
         list[p.ActionStep],
         "1-8 ordered desktop steps. Prefer UI refs from [VIEW] (e.g. ref='e12') over raw (x, y) coordinates. "
-        "Pass view_id once for the batch. Use type(ref,text,clear=true) directly for value controls "
+        "Pass view_id only for refs. Use type(ref,text,clear=true) directly for value controls "
         "(default appends). Use set_checked(ref,checked=true/false) when caps includes set_checked. "
         "Supported op: set_checked, click, double_click, right_click, move, drag, scroll, type, key, press, hotkey, wait, wait_text, focus. "
         "Use timeout_ms for wait and wait_text. Reserve amount for scroll. Prefer wait_text with match_role='text' "
@@ -268,7 +277,8 @@ async def computer_act(
     ] = False,
     frame_id: Annotated[
         str,
-        "For system input on a saved window image, pass its latest frame_id. Coordinates are then image pixels, otherwise physical screen pixels. Never multiply by DPI.",
+        "Use the latest window frame_id for image pixels, one pointer action per frame. Otherwise use screen pixels. "
+        "Raw typing and all keystrokes need a fresh frame_id each, one step per call. Use screenshot=true and check the draft before Enter.",
     ] = "",
 ) -> str:
     """Execute 1-8 actions on current refs. UIA needs no focus click. Inspect the returned [VIEW] before retrying partial work. Protected actions require a separate click with live checks. Stop on human_takeover."""
@@ -304,7 +314,7 @@ async def computer_app(
         bool, "Save a fresh screenshot of the resulting window for view_image. Replaces UI refs."
     ] = False,
 ) -> str:
-    """Open, focus, minimize, maximize, restore, or close a desktop application window."""
+    """Open, focus, minimize, maximize, restore, or close a window. If focus fails, stop and ask the user to bring it forward. Never force focus via shell."""
     with _tool_errors():
         if action not in {"open", "focus", "close", "minimize", "maximize", "restore"}:
             raise p.ComputerError("bad_request", f"Invalid app action {action!r}.")

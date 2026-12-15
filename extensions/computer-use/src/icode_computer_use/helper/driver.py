@@ -43,6 +43,7 @@ from ._wire import (
     decode_screenshot_sync,
     delta_base,
     observe_params,
+    parse_app,
     parse_batch,
     parse_capabilities,
     parse_reply,
@@ -441,8 +442,7 @@ class HelperDriver:
                 "allow_elevated": self._config.allow_elevated,
             },
         )
-        state = self._publish(res)
-        return ActionOutcome(state=state, warning=str(res.get("warning", "")))
+        return parse_app(res, self._publish(res), action, window_id)
 
     async def clipboard(self, *, action: ClipboardAction, text: str = "") -> ClipboardOutcome:
         res = await self._rpc("clipboard", {"action": action, "text": text})

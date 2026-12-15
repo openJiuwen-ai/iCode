@@ -111,7 +111,8 @@ Prefer direct operations on `uia=invoke`, `uia=value` and `uia=toggle` controls.
 - Omitting `clear` appends. `set_checked` reads the live toggle state, skips an already satisfied request and checks the result after at most one toggle. Mixed and unreadable states stop the batch.
 - `view_id` is optional for compatibility. Passing it detects stale snapshots even if a restarted helper reuses a short ref. Each new published tree replaces the previous tree. A screenshot alone clears refs. Listing windows keeps the previous refs valid. An in-batch `wait_text` rechecks the remaining referenced controls against the matched sample. A standalone `computer_wait` publishes a new view.
 - Use `match_role` with the role shown in the tree to avoid matching text inside an edit field. A match can predate the action. Check the actual receipt or expected state change.
-- `[RESULT]` reports batch completion separately from the application outcome. `unreported` counts steps with no receipt. For `uncertain` or a lost reply, inspect the target before deciding what remains. Never resend the entire batch. After `human_takeover`, the same host invocation may inspect or close but cannot send input again. If the host supplies no invocation ID, start a new session.
+- `[RESULT]` reports batch completion separately from the application outcome. `unreported` counts steps with no receipt. For `uncertain` or a lost reply, inspect the target before deciding what remains. Never resend the entire batch.
+- After `human_takeover`, end the turn. The plugin blocks further actions, window management, clipboard writes and waits for that invocation, even after closing the helper. Inspection and closing remain available. Resume on a new user request. If the host supplies no invocation ID, start a new session. Never switch to shell input.
 - The optional continuation policy requires a verified, enabled foreground target and the same root before and after the step. A new window must also be a non-active, non-elevated, non-activating tool window of the same process instance with disjoint bounds. Remaining steps cannot fall back to HID. Keep the option off to retain conservative stops and inspect the warning.
 
 ## Working with a window image
@@ -131,7 +132,9 @@ Inspect the saved 320 × 144 image. Substitute the latest `frame_id` in this exa
 ```
 
 - With `frame_id`, use pixels of the saved file measured from its top left. The resulting screen origin can be negative on secondary displays. The plugin handles those offsets and the 2× zoom. Without `frame_id`, coordinates are physical screen pixels. Never apply DPI scaling.
-- An image ID applies to one current window observation. Refresh it after a new capture, action or wait. Keep ref actions and focus separate from frame-based input. A desktop-wide image cannot establish an input target. The helper rechecks foreground identity, bounds, DPI and pointer hits. Window contents can still change within the same window.
+- If Windows declines focus, ask the user to activate the window. Avoid repeated attempts or shell workarounds. Observe the foreground target again before continuing.
+- Take one coordinate click, drag or scroll per call, even with screen coordinates. Request a fresh screenshot to check the result. A desktop-wide screenshot cannot establish an input target. The helper rechecks foreground identity, bounds, DPI and pointer hits.
+- For typing without a UI ref, keys and shortcuts (including paste), use one step per fresh window `frame_id` with a helper that supports `keyboard_focus`. Use a value ref for multiline text. Request `screenshot=true` when typing a draft. Inspect the new image before sending Enter or Ctrl+Enter with its own fresh `frame_id`. A changed Windows keyboard target cancels input. Custom controls may share a single target, so check the conversation title and draft visually.
 - On a completed action, `screenshot=true` requests a new target image and replaces prior UI refs. If capture fails, inspect the reported steps before continuing. Never repeat a submission based on a missing screenshot.
 - `effect=unverified` indicates dispatched input. `effect=checks_verified` covers only the requested checks. `effect=unknown` warns about partial or inconclusive results. Confirm the recipient and draft before submission, then look for a fresh receipt.
 - `[TIME]` includes local time, call duration and elapsed time since the first computer call in this invocation while the helper remains open. Debug logs include observation RPC, native capture and encoding, Python decoding and screenshot save times. Capture and encoding are part of the RPC duration.
@@ -140,7 +143,11 @@ Inspect the saved 320 × 144 image. Substitute the latest `frame_id` in this exa
 
 优先使用当前控件引用。界面缺少可用控件时，用 `computer_app` 聚焦目标窗口并指定 `screenshot=true`，再用 `view_image` 检查新图。需要放大时，给 `computer_observe` 传入 `window_id` 和 `region=[左, 上, 宽, 高]`，按原窗口像素裁剪并放大两倍。
 
-给 `computer_act` 传入最新 `frame_id` 时，坐标从保存图片的左上角起算。省略时使用屏幕物理坐标。两种方式都无需手工换算 DPI。焦点、窗口位置或缩放发生变化后要重新观察。用户接管时停止输入。仅允许 UIA 的配置仍禁止系统输入。
+给 `computer_act` 传入最新 `frame_id` 时，坐标从保存图片的左上角起算。省略时使用屏幕物理坐标。两种方式都无需手工换算 DPI。每次调用只做一次坐标点击、拖动或滚动，再看新图。仅允许 UIA 的配置仍禁止系统输入。
+
+聊天标题已匹配时跳过搜索。没有控件引用的输入、按键和快捷键（包括粘贴）每次都要单独调用，传入最新窗口截图的 `frame_id`，需要支持 `keyboard_focus` 的 helper。先确认标题和输入区，输入草稿时指定 `screenshot=true`。核对新图里的草稿和收件人后，用新 `frame_id` 单独按回车或组合回车。多行文本用可写控件引用。键盘焦点变化会中止输入，自绘界面可能共用同一个窗口句柄，仍需看图核对。
+
+聚焦失败时请用户将窗口切到前台，再重新观察。遇到 `human_takeover` 立即结束本轮，不要切换到命令行模拟输入。同一轮内仍可查看状态或关闭助手，等待、桌面操作和剪贴板写入会被拒绝，关闭助手也不会解除限制。收到新的用户请求后再继续。
 
 `ok` 表示步骤已执行，`checks_verified` 只确认指定条件。提交前核对对象和内容，提交后检查新回执。截图失败或超时应先观察当前状态，避免重复提交。用 iCode 所在环境的 `icode-cua-setup --check` 核对实际加载路径、哈希和缺失能力。
 
