@@ -201,14 +201,14 @@ async def test_a_saved_choice_gives_way_to_a_hand_edit(agent_engine, tmp_path, m
             assert handle.loaded.source_for(key).layer is Source.RUNTIME, key
 
             edited = edit_key(path, key, second)
-            lines = await reload_report(session)
+            lines = await reload_report(session, via_composer=live is LIVE_KEYS[0])
 
             assert getattr(handle.settings, field_name) == second, key
             assert handle.loaded.source_for(key).layer is Source.USER, key
             assert live.shown(session) == second, key
             assert key in lines["controls.reload_applied"], key
             assert "controls.reload_shadowed" not in lines, key
-            await session.pilot.pause()
+            await session.pilot.pause(0)
             assert path.read_bytes() == edited, key
             assert not session.main._settings_persistence()._pending_values, key
 

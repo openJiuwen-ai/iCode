@@ -29,7 +29,7 @@ from tests.app.tui.screens.test_prompt_shortcut_send import (
 from tests.app.tui.screens.test_reload_live_settings import edit_key
 from tests.support.event_capture import capture_events
 from tests.support.pilot_barrier import screen_is_settled
-from tests.support.waiting import wait_for, wait_until, wait_until_quiet
+from tests.support.waiting import wait_for, wait_until_quiet
 
 pytestmark = pytest.mark.usefixtures("clear_model_profile_env", "frozen_earlier_heap")
 
@@ -59,10 +59,11 @@ async def settled(session: Session) -> None:
 async def populate(session: Session) -> None:
     panel = session.main.query_one(ChatPanel)
     transcript = []
-    for index in range(24):
+    for index in range(8):
         transcript += [UserMessage(f"Question {index}"), AgentMessage(f"## Answer {index}\n\nA paragraph.")]
     await panel.mount(*transcript)
     await settled(session)
+    assert panel.max_scroll_y > 0
 
 
 def count_repaints(app: ChrysApp, monkeypatch: pytest.MonkeyPatch) -> list[None]:
@@ -78,9 +79,15 @@ def count_repaints(app: ChrysApp, monkeypatch: pytest.MonkeyPatch) -> list[None]
 
 
 async def repainted(session: Session, repaints: list[None], count: int) -> None:
-    """Exactly *count* style passes so far: the last one ran and no other follows it."""
-    await wait_for(lambda: len(repaints) >= count, pilot=session.pilot, description=f"{count} style passes")
-    assert not await wait_until(lambda: len(repaints) > count, timeout=0.2, pilot=session.pilot)
+    # Textual schedules refresh_css with call_next. Finish the producer,
+    # then drain the app and widget queues even when no pass is expected.
+    await wait_for(
+        lambda: not session.main._manual_reloads_running and len(repaints) >= count,
+        pilot=session.pilot,
+        description=f"reload finished with {count} style passes",
+    )
+    await session.pilot.pause(0)
+    assert len(repaints) == count
 
 
 async def test_a_theme_added_edited_broken_deleted_and_restored_is_followed_with_one_repaint_each(
@@ -105,23 +112,23 @@ async def test_a_theme_added_edited_broken_deleted_and_restored_is_followed_with
 
         # The same name, a new body.
         theme_file("mine", "#445566")
-        await reload_report(session)
+        await reload_report(session, via_composer=False)
         assert app.theme == "mine"
         assert app.current_theme.primary == "#445566"
         await repainted(session, repaints, 2)
 
         # A theme nothing shows costs no style pass, new or edited.
         theme_file("other")
-        await reload_report(session)
+        await reload_report(session, via_composer=False)
         theme_file("other", "#778899")
-        await reload_report(session)
+        await reload_report(session, via_composer=False)
         assert app.get_theme("other").primary == "#778899"
         await repainted(session, repaints, 2)
 
         # Broken: the working one stays and the file is named.
         warnings = await capture_events(session.bus, ev.Warning)
         mine.write_text("primary: [\n", encoding="utf-8")
-        await reload_report(session)
+        await reload_report(session, via_composer=False)
         await wait_for(
             lambda: [warning for warning in warnings if warning.code == "user_theme_skipped"],
             pilot=session.pilot,
@@ -133,7 +140,7 @@ async def test_a_theme_added_edited_broken_deleted_and_restored_is_followed_with
 
         # Deleted: the screen falls back, the setting survives.
         mine.unlink()
-        lines = await reload_report(session)
+        lines = await reload_report(session, via_composer=False)
         assert app.theme == DEFAULT_THEME
         assert "mine" not in app.available_themes
         assert app.settings_handle.settings.theme == "mine"
@@ -143,7 +150,7 @@ async def test_a_theme_added_edited_broken_deleted_and_restored_is_followed_with
 
         # Restored: the setting that survived brings it back.
         theme_file("mine", "#445566")
-        await reload_report(session)
+        await reload_report(session, via_composer=False)
         assert app.theme == "mine"
         await repainted(session, repaints, 4)
         assert path.read_bytes() == edited
@@ -167,7 +174,7 @@ async def test_a_theme_the_styles_reject_is_never_shown_and_costs_no_style_pass(
         # The theme in use: it stays, with the body that worked.
         bad = "primary: '#778899'\nvariables:\n  footer-background: not-a-color\n"
         mine.write_text(bad, encoding="utf-8")
-        await reload_report(session)
+        await reload_report(session, via_composer=False)
         await wait_for(
             lambda: [warning for warning in warnings if "mine" in warning.message],
             pilot=session.pilot,
@@ -178,19 +185,19 @@ async def test_a_theme_the_styles_reject_is_never_shown_and_costs_no_style_pass(
         await repainted(session, repaints, 0)
 
         # A reload with no further edit tries again and still shows nothing new.
-        await reload_report(session)
+        await reload_report(session, via_composer=False)
         await repainted(session, repaints, 0)
 
         # Fixed: shown, once.
         theme_file("mine", "#778899")
-        await reload_report(session)
+        await reload_report(session, via_composer=False)
         assert app.current_theme.primary == "#778899"
         await repainted(session, repaints, 1)
 
         # A new theme named by the settings, rejected: the screen keeps what it has.
         (default_theme_directory() / "worse.yaml").write_text(bad, encoding="utf-8")
         edited = edit_key(path, "ui.theme", "worse")
-        await reload_report(session)
+        await reload_report(session, via_composer=False)
         assert app.theme == "mine"
         await repainted(session, repaints, 1)
         assert path.read_bytes() == edited

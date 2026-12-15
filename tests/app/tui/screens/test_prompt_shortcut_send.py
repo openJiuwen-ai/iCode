@@ -362,12 +362,11 @@ async def running_session(
     nothing is waited for. A load's dialog goes through its finished steps and
     closes without pausing on them unless *load_holds* keeps its real pauses.
     """
-    # Builtin profiles also construct sub-agent/approval clients: mocking the
-    # main model does not avoid their SDK imports. A cold worker can spend the
-    # entire UI-ready budget reading bytecode or waiting on those import locks.
-    # Prepare the real dependencies before mounting the app; all engine builds,
-    # progress events and loading-dialog transitions still run normally.
-    await asyncio.to_thread(preload_sdks)
+    # Auxiliary clients can use a different registered profile from the main
+    # model. Only real providers need SDK imports before the UI-ready deadline.
+    models = models if models is not None else mock_models()
+    if any(profile.provider != "mock" for profile in models.list_profiles()):
+        await asyncio.to_thread(preload_sdks)
     await import_off_loop(*IMPLEMENTATION_MODULES)
     if not load_holds:
         monkeypatch.setattr(AgentLoadDialog, "COMPLETE_STEP_HOLD_SECONDS", 0.0)
@@ -388,7 +387,6 @@ async def running_session(
         registry = AgentProfileRegistry()
         for profile in agents or (make_agent(ALPHA), make_agent(BETA)):
             registry.register(profile)
-    models = models if models is not None else mock_models()
     engine = agent_engine(
         bus,
         settings=settings or Settings(model_profile=MAIN_MODEL, workspace_change_notice=False),
