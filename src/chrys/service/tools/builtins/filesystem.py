@@ -11,6 +11,7 @@ Shell execution tools are in shell.py as instance tools.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import logging
 import os
@@ -232,15 +233,41 @@ def _atomic_write(path: str, content: str, encoding: str = "utf-8", errors: str 
             _cleanup_write_temp(tmp_path)
 
 
-def _detect_line_ending(raw: bytes, path: str = "") -> str:
+def _utf_multibyte_encoding(raw: bytes, encoding: str | None = None) -> str | None:
+    """Return a UTF-16/UTF-32 codec name when raw bytes are multi-byte UTF text."""
+    if encoding:
+        normalized = encoding.lower().replace("_", "-")
+        if normalized.startswith(("utf-16", "utf-32")):
+            return normalized
+    if raw[:4] in (codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE):
+        return "utf-32"
+    if raw[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+        return "utf-16"
+    return None
+
+
+def _detect_line_ending(raw: bytes, path: str = "", *, encoding: str | None = None) -> str:
     """Detect the predominant line ending in raw file bytes.
 
-    Falls back to ``_default_eol_for_new_file(path)`` when the file contains
-    no line endings (e.g. single-line or empty files).
+    Decodes UTF-16/UTF-32 payloads before counting newlines so NUL separator
+    bytes and non-newline code units containing ``0x0A``/``0x0D`` do not skew
+    detection. Falls back to ``_default_eol_for_new_file(path)`` when the file
+    contains no line endings (e.g. single-line or empty files).
     """
-    crlf = raw.count(b"\r\n")
-    cr = raw.count(b"\r") - crlf  # standalone \r only
-    lf = raw.count(b"\n") - crlf  # standalone \n only
+    utf_encoding = _utf_multibyte_encoding(raw, encoding)
+    if utf_encoding is not None:
+        try:
+            text = raw.decode(utf_encoding, errors="replace")
+        except LookupError:
+            utf_encoding = None
+    if utf_encoding is not None:
+        crlf = text.count("\r\n")
+        cr = text.count("\r") - crlf  # standalone \r only
+        lf = text.count("\n") - crlf  # standalone \n only
+    else:
+        crlf = raw.count(b"\r\n")
+        cr = raw.count(b"\r") - crlf  # standalone \r only
+        lf = raw.count(b"\n") - crlf  # standalone \n only
     if crlf >= lf and crlf >= cr and crlf > 0:
         return "\r\n"
     if cr > lf and cr > 0:
@@ -886,7 +913,7 @@ def plan_edit_file(
         if raw is None:
             with open(source, "rb") as f:
                 raw = f.read()
-        original_eol = _detect_line_ending(raw, resolved)
+        original_eol = _detect_line_ending(raw, resolved, encoding=encoding)
         decode_errors = "replace" if encoding.startswith(("utf-16", "utf-32")) else "surrogateescape"
         content = normalize_line_endings(raw.decode(encoding, errors=decode_errors))
 

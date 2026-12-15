@@ -897,6 +897,37 @@ def test_detect_line_ending_empty_fallback() -> None:
     assert _detect_line_ending(b"", "/tmp/test.bat") == "\r\n"
 
 
+def test_detect_line_ending_utf16_and_utf32_crlf_and_cjk() -> None:
+    """UTF-16/UTF-32 payloads must be decoded before counting CR/LF so NUL and CJK bytes do not skew EOL."""
+    import codecs
+
+    assert _detect_line_ending("a\r\nb\r\n".encode("utf-16"), "a.txt") == "\r\n"
+    assert _detect_line_ending(codecs.BOM_UTF16_BE + "a\r\nb\r\n".encode("utf-16-be"), "a.txt") == "\r\n"
+    assert _detect_line_ending("a\r\nb\r\n".encode("utf-32"), "a.txt") == "\r\n"
+    assert _detect_line_ending(codecs.BOM_UTF32_BE + "a\r\nb\r\n".encode("utf-32-be"), "a.txt") == "\r\n"
+    # BOM-less UTF-16-LE when explicit encoding is supplied.
+    assert _detect_line_ending("a\r\nb\r\n".encode("utf-16-le"), "a.txt", encoding="utf-16-le") == "\r\n"
+    # U+4E0D ('不') encodes to 0x0D 0x4E in UTF-16-LE; must not be counted as CR.
+    assert _detect_line_ending("不不不\nhello\n".encode("utf-16"), "a.txt") == "\n"
+    # U+4E0A ('上') encodes to 0x0A 0x4E in UTF-16-LE; single-line .bat must still fall back to CRLF.
+    assert _detect_line_ending("上".encode("utf-16"), "run.bat") == "\r\n"
+
+
+def test_edit_file_preserves_utf16_crlf_and_cjk_lf_endings(tmp_path: Path) -> None:
+    """edit_file preserves original CRLF and CJK-bearing LF line endings in UTF-16 files."""
+    crlf_file = tmp_path / "crlf_utf16.txt"
+    crlf_file.write_bytes("alpha\r\nbeta\r\n".encode("utf-16"))
+    res = edit_file(path=str(crlf_file), old_string="alpha", new_string="ALPHA")
+    assert "Error" not in res
+    assert crlf_file.read_bytes().decode("utf-16") == "ALPHA\r\nbeta\r\n"
+
+    cjk_lf_file = tmp_path / "cjk_lf_utf16.txt"
+    cjk_lf_file.write_bytes("不不不\nalpha\n".encode("utf-16"))
+    res2 = edit_file(path=str(cjk_lf_file), old_string="alpha", new_string="ALPHA")
+    assert "Error" not in res2
+    assert cjk_lf_file.read_bytes().decode("utf-16") == "不不不\nALPHA\n"
+
+
 def test_default_eol_shell_scripts() -> None:
     for ext in (".sh", ".bash", ".zsh", ".fish", ".ksh", ".csh", ".tcsh", ".command"):
         assert _default_eol_for_new_file(f"/tmp/script{ext}") == "\n", ext
