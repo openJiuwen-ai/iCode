@@ -69,7 +69,7 @@ Hooks, skill scripts and MCP servers run under the same limits: a hook that writ
 
 When Shell write tracing is available, iCode uses a temporary file for each command and removes it after processing the trace. If it cannot reserve the file, the command runs without tracing.
 
-Git works in a repository's root, a linked worktree and a submodule. This includes worktrees of bare repositories and submodules inside linked worktrees. If your working folder is a subfolder of a repository, git also has to read the rest of the repository. That isn't open by default; add the repository's root under `sandbox.files.commands.allow_paths` if you want git to work there.
+Git works in a repository's root, a linked worktree and a submodule. This includes worktrees of bare repositories and submodules inside linked worktrees. Submodules also work with Git’s per-worktree configuration, which can remain in use after you disable sparse checkout. If your working folder is a subfolder of a repository, git also has to read the rest of the repository. That isn't open by default; add the repository's root under `sandbox.files.commands.allow_paths` if you want git to work there.
 
 Under `sandbox.files`, use a YAML list for `main.allow_paths`, `commands.allow_paths`, `commands.write_paths` and `floor.extra`. Each item is one path, even when it contains a comma. Delimited text still works. After changing these settings, `/reload` reports that a restart is required.
 

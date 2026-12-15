@@ -477,6 +477,9 @@ def test_git_commits_in_a_linked_worktree(sandbox: Sandbox, home: Path, bare: bo
         ("root", "mod"),
         ("subfolder", "mod"),
         ("worktree", "mod"),
+        ("sparse", "mod"),
+        ("sparse_worktree", "app#1"),
+        ("sparse_disabled", "mod"),
         ("alias", "mod"),
         ("root", "app#1"),
         ("root", "mod;name"),
@@ -486,18 +489,29 @@ def test_git_commits_in_a_submodule(sandbox: Sandbox, home: Path, location: str,
     source = sandbox.root / "source"
     source.mkdir()
     (source / "tracked").write_text("a\n", encoding="utf-8")
+    if location.startswith("sparse"):
+        for folder in ("files", "other"):
+            (source / folder).mkdir()
+            (source / folder / "note").write_text("note\n", encoding="utf-8")
     _git(source, "init", "-q")
     _git(source, "add", "-A")
     _git(source, "commit", "-qm", "first")
     repo = sandbox.root / "repo"
     repo.mkdir()
     _git(repo, "init", "-q")
-    if location == "worktree":
+    if location in {"worktree", "sparse_worktree"}:
         _git(repo, "commit", "--allow-empty", "-qm", "first")
         _git(repo, "worktree", "add", "-q", str(sandbox.root / "wt"), "-b", "wt")
         repo = sandbox.root / "wt"
     _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(source), name)
     workspace = repo / name
+    if location.startswith("sparse"):
+        _git(workspace, "sparse-checkout", "set", "--cone", "files")
+        assert (workspace / "files" / "note").is_file()
+        assert not (workspace / "other" / "note").exists()
+        if location == "sparse_disabled":
+            _git(workspace, "sparse-checkout", "disable")
+            assert (workspace / "other" / "note").is_file()
     if location == "alias":
         workspace = repo / name.upper()
         if not workspace.is_dir() or not workspace.samefile(repo / name):

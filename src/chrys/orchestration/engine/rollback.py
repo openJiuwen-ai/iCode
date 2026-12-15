@@ -673,7 +673,7 @@ class RollbackController:
                         return
                     result.warnings.extend(w.message for w in plan.warnings)
                     paths = plan.paths
-                    selected = paths if only_paths is None else paths & only_paths
+                    selected = {path for path, _ in plan.selected_entries(only_paths)}
                     result.untouched_paths = sorted(paths)
 
                     from chrys.foundation import guard

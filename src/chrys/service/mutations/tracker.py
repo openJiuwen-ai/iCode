@@ -31,15 +31,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import stat
 import time
+import unicodedata
 from collections import deque
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from threading import RLock
 from typing import Any, TypeVar
 
 from chrys.foundation.models.mutation_scope import MutationScope, WorkflowRunScope
+from chrys.foundation.platform.files import directory_ignores_case
 from chrys.service.mutations.git_state import entry_display_path
 from chrys.service.mutations.store import BlobSaveResult, SnapshotStore
 from chrys.service.mutations.types import (
@@ -63,6 +66,56 @@ from chrys.service.mutations.types import (
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
+
+
+def _same_rollback_entry(left: str, right: str) -> bool:
+    """Verify a spelling collision without following the final symlink or merging hard links."""
+    parent, name = os.path.split(left)
+    other_parent, other_name = os.path.split(right)
+    try:
+        if parent != other_parent:
+            directory = os.lstat(parent)
+            if not stat.S_ISDIR(directory.st_mode) or not os.path.samestat(directory, os.lstat(other_parent)):
+                return False
+        if name == other_name:
+            return True
+        try:
+            entry = os.lstat(left)
+        except FileNotFoundError:
+            # No inode remains. Only infer simple ASCII case pairs, and
+            # only on a filesystem that confirms case-insensitive lookup.
+            if not (name.isascii() and other_name.isascii() and directory_ignores_case(parent)):
+                return False
+            try:
+                os.lstat(right)
+            except FileNotFoundError:
+                return True
+            return False
+        return entry.st_nlink == 1 and os.path.samestat(entry, os.lstat(right))
+    except OSError, ValueError:
+        return False
+
+
+def _rollback_aliases(periods: list[MutationPeriod]) -> dict[str, str]:
+    """Use the first spelling in this window. Only probe the filesystem on collisions."""
+    aliases: dict[str, str] = {}
+    candidates: dict[str, list[str]] = {}
+    for period in periods:
+        for mutation in period.mutations:
+            for path in (mutation.old_path, mutation.path):
+                if not path or path in aliases:
+                    continue
+                key = unicodedata.normalize("NFD", path.casefold())
+                names = candidates.setdefault(key, [])
+                if path in names:
+                    continue
+                for name in names:
+                    if _same_rollback_entry(name, path):
+                        aliases[path] = name
+                        break
+                else:
+                    names.append(path)
+    return aliases
 
 
 class _ProvenanceBadges:
@@ -1199,68 +1252,54 @@ class MutationTracker:
            on-disk content is skip-marked is left untouched — it may be
            that escaped content.
         """
+        periods = sorted(rolled_back, key=lambda t: t.period_index)
+        aliases = _rollback_aliases(periods)
         earliest: dict[str, FileSnapshot] = {}
         changed: set[str] = set()
         foreign_touched: set[str] = set()
         contested: set[str] = set()
         blob_cache: dict[str, bool] = {}
-        for turn in rolled_back:
+        for turn in periods:
             for m in turn.mutations:
-                if m.provenance is MutationProvenance.FOREIGN:
-                    foreign_touched.add(m.path)
-                    if m.old_path:
-                        foreign_touched.add(m.old_path)
-                if m.contested:
-                    contested.add(m.path)
-                    if m.old_path:
-                        contested.add(m.old_path)
-                if m.proves_no_change:
-                    # A same-content rewrite does not mark the path changed and
-                    # must not block rollback if its backup was removed, but when
-                    # its pre-turn backup is intact we still preserve it as the
-                    # earliest snapshot so a later turn (e.g. after an external
-                    # delete) restores the original content, matching main.
-                    key = MutationLog.snapshot_key(m.path, turn.period_index)
+                for raw in (m.old_path, m.path):
+                    if not raw:
+                        continue
+                    path = aliases.get(raw, raw)
+                    if m.provenance is MutationProvenance.FOREIGN:
+                        foreign_touched.add(path)
+                    if m.contested:
+                        contested.add(path)
+                    if not m.proves_no_change:
+                        changed.add(path)
+                    if path in earliest:
+                        continue
+                    # Keep stored keys intact for saved sessions and single-turn rollback.
+                    key = MutationLog.snapshot_key(raw, turn.period_index)
                     snap = self._log.snapshots.get(key)
-                    if (
-                        snap
-                        and snap.existed
-                        and not self._snapshot_blob_missing(snap, blob_cache)
-                        and (m.path not in earliest or turn.period_index < earliest[m.path].period_index)
-                    ):
-                        earliest[m.path] = snap
-                    continue
-                changed.add(m.path)
-                if m.old_path is not None:
-                    changed.add(m.old_path)
-                key = MutationLog.snapshot_key(m.path, turn.period_index)
-                snap = self._log.snapshots.get(key)
-                if snap and (m.path not in earliest or turn.period_index < earliest[m.path].period_index):
-                    earliest[m.path] = snap
-                if m.old_path:
-                    old_key = MutationLog.snapshot_key(m.old_path, turn.period_index)
-                    old_snap = self._log.snapshots.get(old_key)
-                    if old_snap and (
-                        m.old_path not in earliest or turn.period_index < earliest[m.old_path].period_index
-                    ):
-                        earliest[m.old_path] = old_snap
+                    if snap is None:
+                        continue
+                    # A same-content rewrite can supply an earlier baseline, but
+                    # its missing backup must not block a later real change.
+                    if m.proves_no_change and (not snap.existed or self._snapshot_blob_missing(snap, blob_cache)):
+                        continue
+                    earliest[path] = snap if snap.path == path else replace(snap, path=path)
 
         poisoned: set[str] = set()
         vacated: set[str] = set()
         last_after: dict[str, SnapshotSkipReason | None] = {}
-        for turn in sorted(rolled_back, key=lambda t: t.period_index):
+        for turn in periods:
             for m in turn.mutations:
+                path = aliases.get(m.path, m.path)
                 if m.operation is MutationOp.DELETE or m.after_skip is SnapshotSkipReason.UNREADABLE:
                     # An unreadable endpoint may be a vacated move source.
-                    # record_after correctly avoids asserting DELETE, but
-                    # that uncertainty must not release the last-copy guard.
-                    vacated.add(m.path)
-                last_after[m.path] = m.after_skip
+                    vacated.add(path)
+                last_after[path] = m.after_skip
                 if m.old_path:
-                    vacated.add(m.old_path)
-                    src = earliest.get(m.old_path)
-                    if src is None or not self._snapshot_is_restorable(src, blob_cache) or m.old_path in poisoned:
-                        poisoned.add(m.path)
+                    old = aliases.get(m.old_path, m.old_path)
+                    vacated.add(old)
+                    src = earliest.get(old)
+                    if src is None or not self._snapshot_is_restorable(src, blob_cache) or old in poisoned:
+                        poisoned.add(path)
 
         unrecoverable_policy_escape = any(
             (snap := earliest.get(path)) is not None and not snap.restorable for path in vacated
@@ -1283,18 +1322,19 @@ class MutationTracker:
             for path, snap in earliest.items()
             if path in owned_paths and snap.restorable and snap.existed and snap.content_hash is not None
         }
-        for turn in sorted(rolled_back, key=lambda t: t.period_index):
+        for turn in periods:
             for m in turn.mutations:
-                if m.path in foreign_touched:
+                path = aliases.get(m.path, m.path)
+                if path in foreign_touched:
                     continue
                 if not m.proves_no_change:
                     for content_hash in (m.before_hash, m.after_hash):
                         if content_hash is not None:
                             required_blobs.add(content_hash)
                             if not self._has_blob(content_hash, blob_cache):
-                                missing_paths.add(m.path)
-                if m.old_path in missing_paths:
-                    missing_paths.add(m.path)
+                                missing_paths.add(path)
+                if m.old_path and aliases.get(m.old_path, m.old_path) in missing_paths:
+                    missing_paths.add(path)
         window_has_missing_blob = bool(missing_paths)
         # Reason precedence (display-only, one per path): strongest
         # attribution first — not-ours beats ours-but-conflicted beats
@@ -1322,6 +1362,7 @@ class MutationTracker:
             exclusions=exclusions,
             blocked_by_missing_backup=window_has_missing_blob,
             required_blobs=tuple(sorted(required_blobs)),
+            aliases=aliases,
         )
 
     def get_rollback_plan_for_periods(self, scopes: set[MutationScope]) -> RollbackPlan:
@@ -1333,7 +1374,7 @@ class MutationTracker:
         """
         with self._state_lock:
             periods = [self.get_period(scope) for scope in scopes]
-            return self._build_rollback_plan(sorted(periods, key=lambda period: period.period_index))
+            return self._build_rollback_plan(periods)
 
     _PREREAD_BUDGET_BYTES = 64 * 1024 * 1024
 
@@ -1349,8 +1390,8 @@ class MutationTracker:
             if plan.blocked_by_missing_backup:
                 return None
             selected_hashes: set[str] = set()
-            for path, snapshot in plan.entries:
-                if not snapshot.existed or (only_paths is not None and path not in only_paths):
+            for _, snapshot in plan.selected_entries(only_paths):
+                if not snapshot.existed:
                     continue
                 if snapshot.content_hash is None:
                     return None
@@ -1388,9 +1429,7 @@ class MutationTracker:
                 raise ValueError(
                     "Rollback window contains missing or unreadable backups (possibly removed by idle cleanup); file rollback refused."
                 )
-            entries = plan.entries
-            if only_paths is not None:
-                entries = [(path, snapshot) for path, snapshot in entries if path in only_paths]
+            entries = plan.selected_entries(only_paths)
             return self._restore_plan(entries, blob_contents=blob_contents)
 
     def get_rollback_plan(self, num_turns: int = 1) -> RollbackPlan:
@@ -1471,9 +1510,7 @@ class MutationTracker:
                 raise ValueError(
                     "Rollback window contains missing or unreadable backups (possibly removed by idle cleanup); file rollback refused."
                 )
-            entries = plan.entries
-            if only_paths is not None:
-                entries = [(path, snapshot) for path, snapshot in entries if path in only_paths]
+            entries = plan.selected_entries(only_paths)
 
             results = self._restore_plan(entries, blob_contents=blob_contents)
 
@@ -1515,9 +1552,7 @@ class MutationTracker:
                 raise ValueError(
                     "Rollback window contains missing or unreadable backups (possibly removed by idle cleanup); file rollback refused."
                 )
-            entries = plan.entries
-            if only_paths is not None:
-                entries = [(path, snapshot) for path, snapshot in entries if path in only_paths]
+            entries = plan.selected_entries(only_paths)
 
             results = self._restore_plan(entries, blob_contents=blob_contents)
             self._remove_turn_ids(turn_ids)

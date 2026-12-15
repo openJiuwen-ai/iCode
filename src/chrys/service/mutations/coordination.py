@@ -57,7 +57,7 @@ import os
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -824,14 +824,15 @@ class MutationCoordinator:
                     if m.provenance is MutationProvenance.FOREIGN:
                         continue
                     end = m.t_end if m.t_end is not None else m.timestamp
-                    for p in (m.path, m.old_path) if m.old_path else (m.path,):
+                    for raw in (m.path, m.old_path) if m.old_path else (m.path,):
+                        p = plan.path_for(raw)
                         if p in wanted and end > last.get(p, float("-inf")):
                             last[p] = end
             return last
 
         last_write = tracker.with_locked_log(_last_writes)
 
-        reference_paths = list(entry_paths) + [path for path, _reason in plan.exclusions] + list(scope_paths or [])
+        reference_paths = [*entry_paths, *plan.aliases, *(path for path, _ in plan.exclusions), *(scope_paths or [])]
         with self._lock:
             repo_keys = self._repo_keys_for_paths(reference_paths, fallback_root)
         peers = [peer for repo_key in repo_keys for peer in self._read_peers(repo_key)]
@@ -842,6 +843,12 @@ class MutationCoordinator:
                 claims_by_key.setdefault(claim.key, []).append(claim)
                 if claim.old_key:
                     claims_by_key.setdefault(claim.old_key, []).append(claim)
+
+        # Historical peer keys may retain another Unicode spelling.
+        for alias, path in plan.aliases.items():
+            alternate, primary = canonical_key(alias), canonical_key(path)
+            if alternate != primary and alternate in claims_by_key:
+                claims_by_key.setdefault(primary, []).extend(claims_by_key[alternate])
 
         kept: list[tuple[str, Any]] = []
         added_exclusions: list[tuple[str, RollbackExclusionReason]] = []
@@ -875,12 +882,11 @@ class MutationCoordinator:
 
         if not added_exclusions and len(warnings) == len(plan.warnings):
             return plan
-        return RollbackPlan(
+        return replace(
+            plan,
             entries=kept,
             exclusions=sorted([*plan.exclusions, *added_exclusions], key=lambda item: item[0]),
             warnings=warnings,
-            blocked_by_missing_backup=plan.blocked_by_missing_backup,
-            required_blobs=plan.required_blobs,
         )
 
     @staticmethod

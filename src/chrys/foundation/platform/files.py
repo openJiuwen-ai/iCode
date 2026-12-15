@@ -128,6 +128,29 @@ def _is_macos() -> bool:
     return get_platform().is_macos
 
 
+def directory_ignores_case(path: str) -> bool:
+    """Check the filesystem when an entry no longer exists to compare by identity."""
+    if _is_macos():
+        # Darwin's _PC_CASE_SENSITIVE is missing from os.pathconf_names.
+        return cast(Any, os).pathconf(path, 11) == 0
+    if not _is_windows():
+        return False
+
+    # Windows can enable case sensitivity per directory. Query the parent
+    # with FILE_READ_ATTRIBUTES and FILE_FLAG_BACKUP_SEMANTICS.
+    kernel = _windows_file_api().kernel32
+    handle = kernel.CreateFileW(path, 0x80, WINDOWS_SECURE_OPEN_SHARE_MODE, None, 3, 0x02000000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        return False
+    try:
+        flags = wintypes.DWORD()
+        # FileCaseSensitiveInfo (23), FILE_CS_FLAG_CASE_SENSITIVE_DIR (1).
+        ok = kernel.GetFileInformationByHandleEx(handle, 23, ctypes.byref(flags), ctypes.sizeof(flags))
+        return bool(ok) and not flags.value & 1
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def fsync_directory(path: Path) -> None:
     """Best-effort fsync of a directory after an atomic rename."""
     if os.name == "nt":

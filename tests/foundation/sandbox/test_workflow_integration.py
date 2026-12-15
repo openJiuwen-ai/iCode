@@ -354,6 +354,8 @@ asyncio.run(run())
         ("shell_git", True),
         ("shell_configured", True),
         ("shell_workspace", True),
+        ("shell", True),
+        ("write_file", True),
     ],
 )
 def test_approved_external_file_rolls_back_each_turn(sandbox: Sandbox, tool: str, alternate_case: bool) -> None:
@@ -394,7 +396,7 @@ async def main():
     tool = os.environ["FILE_TOOL"]
     target = Path(os.environ["FIRST_FILE"])
     command_dir = os.environ["COMMAND_DIR"]
-    second = Path(command_dir) / "second.txt" if tool.startswith("shell_") else target
+    second = Path(command_dir) / ("second.txt" if tool.startswith("shell_") else target.name)
     calls = [
         ("write_file", "first", {"path": str(target), "content": "writing", "overwrite": True}),
         ("write_file", "second", {"path": str(second), "content": "done", "overwrite": True}),
@@ -433,7 +435,8 @@ async def main():
             for turn in (1, 0):
                 plan = plan_for_target(tracker, turn)
                 results["plans"].append([len(plan.entries), [reason.value for _, reason in plan.exclusions]])
-            for turn, path in ((1, second), (0, target)):
+            steps = ((0, target),) if os.environ["ROLLBACK_BOTH"] == "1" else ((1, second), (0, target))
+            for turn, path in steps:
                 await host.event_bus.publish(UserRollback(target_turn=turn, revert_changes=True), raise_handler_errors=True)
                 results["sizes"].append(path.stat().st_size)
                 assert client.current_scope.get() is None
@@ -443,15 +446,25 @@ async def main():
 
 asyncio.run(main())
 """,
-        env={**_ENV, "FILE_TOOL": tool, "FIRST_FILE": str(target), "COMMAND_DIR": str(command_dir)},
+        env={
+            **_ENV,
+            "FILE_TOOL": tool,
+            "FIRST_FILE": str(target),
+            "COMMAND_DIR": str(command_dir),
+            "ROLLBACK_BOTH": "1" if alternate_case and not tool.startswith("shell_") else "0",
+        },
     )
     second_kind = "shell" if tool.startswith("shell") else "filesystem.write"
     sandbox_prompts = ["sandbox.write"] if external_grant else []
     assert results["prompts"] == [*sandbox_prompts, "filesystem.write", second_kind]
     separate_files = tool.startswith("shell_")
     assert results["plans"] == [[1, []], [2 if separate_files else 1, []]]
-    assert results["rollbacks"] == [[True, 1, 0], [True, 1, 0]]
-    assert results["sizes"] == [7, 4, 9 if separate_files else 7, 8]
+    if alternate_case and not separate_files:
+        assert results["rollbacks"] == [[True, 1, 0]]
+        assert results["sizes"] == [7, 4, 8]
+    else:
+        assert results["rollbacks"] == [[True, 1, 0], [True, 1, 0]]
+        assert results["sizes"] == [7, 4, 9 if separate_files else 7, 8]
     assert target.read_bytes() == b"original"
     assert sibling.read_bytes() == b"untouched"
 

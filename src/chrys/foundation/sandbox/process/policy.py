@@ -470,15 +470,36 @@ def _git_config_path(value: str) -> str:
     return "".join(path)
 
 
+def _module_config(text: str) -> tuple[str | None, bool]:
+    """Read Git's single-line core.worktree and extensions.worktreeConfig settings."""
+    section = ""
+    worktree = None
+    per_worktree = False
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            section = line[1:].partition("]")[0].lower()
+            continue
+        key, sep, value = line.partition("=")
+        key = key.strip().lower()
+        if section == "core" and key == "worktree":
+            worktree = _git_config_path(value.strip())
+        elif section == "extensions" and key == "worktreeconfig":
+            flag = value.partition("#")[0].partition(";")[0].strip().strip('"').lower()
+            per_worktree = not sep or flag in {"true", "yes", "on", "1"}
+    return worktree, per_worktree
+
+
 def _module_names_back(linked: str, marker: str, read: Callable[[str], str]) -> bool:
-    for line in read(os.path.join(linked, "config")).splitlines():
-        key, _, value = line.partition("=")
-        if key.strip() == "worktree" and value.strip():
-            target = _git_config_path(value.strip())
-            return bool(target) and confine.same_directory(
-                confine.real(os.path.join(linked, target)), confine.real(os.path.dirname(marker))
-            )
-    return False
+    target, per_worktree = _module_config(read(os.path.join(linked, "config")))
+    if per_worktree:
+        # Sparse checkout moves core.worktree here, even after it is disabled.
+        override, _ = _module_config(read(os.path.join(linked, "config.worktree")))
+        if override is not None:
+            target = override
+    if not target:
+        return False
+    return confine.same_directory(confine.real(os.path.join(linked, target)), confine.real(os.path.dirname(marker)))
 
 
 def _linked_git_dirs(marker: str, read: Callable[[str], str]) -> list[str]:

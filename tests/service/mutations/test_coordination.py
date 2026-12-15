@@ -731,6 +731,29 @@ class TestRollbackAugmentation:
         assert plan.entries == []
         assert plan.exclusions == [(str(target), RollbackExclusionReason.PEER_MODIFIED_SINCE)]
 
+    @pytest.mark.parametrize("when", [25.0, 45.0])
+    def test_peer_claim_on_other_spelling_uses_latest_write(self, tmp_path, when):
+        root = make_tree(tmp_path)
+        first, second = root / "Café", root / "Cafe\u0301"
+        write_peer_file(
+            tmp_path / ATTRIBUTION_DIR_NAME,
+            root,
+            "sess-peer",
+            claims=[peer_claim(second, t0=when, t1=when + 1)],
+        )
+        tracker = make_tracker(
+            tmp_path,
+            [make_mutation(first, t_end=20.0), make_mutation(second, t_end=40.0)],
+        )
+        original = self._plan_for(first)
+        original.aliases[str(second)] = str(first)
+        plan = make_coordinator(tmp_path).augment_rollback_plan(tracker, original)
+        assert plan.path_for(str(second)) == str(first)
+        if when > 40:
+            assert plan.exclusions == [(str(first), RollbackExclusionReason.PEER_MODIFIED_SINCE)]
+        else:
+            assert plan.paths == {str(first)}
+
     def test_peer_claim_older_than_our_last_write_keeps_entry(self, tmp_path):
         root = make_tree(tmp_path)
         target = root / "f.py"
