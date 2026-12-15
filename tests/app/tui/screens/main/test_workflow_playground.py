@@ -118,9 +118,10 @@ async def test_playground_waits_for_manual_retry_then_continues_without_replayin
         run = main._workflow.session_view.projector.current
         assert run is not None
 
-        # Export the actual screen after projection/layout, not an illustration.
+        # Export each distinct screen once across the two retry routes.
         main._workflow.refresh()
-        await screenshot("01-awaiting-retry.svg")
+        if retry_entry == "details":
+            await screenshot("01-awaiting-retry.svg")
         graph = panel.query_one(WorkflowGraph)
         graph.select_node("flaky_check")
         graph.focus()
@@ -134,29 +135,30 @@ async def test_playground_waits_for_manual_retry_then_continues_without_replayin
         dialog = app.screen
         assert isinstance(dialog, WorkflowNodeDialog)
         assert dialog.selected is not None and dialog.selected.attempt == 2
-        tabs = dialog.query_one(TabbedContent)
-        assert not dialog.query("#workflow-transcript-tab")
-        tabs.active = "workflow-output-tab"
-        retry = dialog.query_one("#workflow-node-retry", Button)
-        await wait_for(
-            lambda: (
-                "Intentional playground failure (2/2)" in str(dialog.query_one("#workflow-node-error", Static).content)
-                and tabs.get_pane("workflow-output-tab").display
-                and retry.region.width > 0
-                and app.get_widget_at(retry.region.x, retry.region.y)[0] is retry
-            ),
-            pilot=pilot,
-        )
-        assert not retry.disabled and dialog.query_one("#workflow-node-actions").display
-        assert str(dialog.query_one("#workflow-node").border_subtitle) == "awaiting retry"
-        assert dialog.query_one("#workflow-node-errors").display
-        assert not dialog.query("#workflow-node-cancel")
-        await screenshot("02-node-retry.svg")
-        await wait_for(
-            lambda: "RuntimeError" in str(dialog.query_one("#workflow-node-diagnostics", Static).content),
-            pilot=pilot,
-        )
         if retry_entry == "details":
+            tabs = dialog.query_one(TabbedContent)
+            assert not dialog.query("#workflow-transcript-tab")
+            tabs.active = "workflow-output-tab"
+            retry = dialog.query_one("#workflow-node-retry", Button)
+            await wait_for(
+                lambda: (
+                    "Intentional playground failure (2/2)"
+                    in str(dialog.query_one("#workflow-node-error", Static).content)
+                    and tabs.get_pane("workflow-output-tab").display
+                    and retry.region.width > 0
+                    and app.get_widget_at(retry.region.x, retry.region.y)[0] is retry
+                ),
+                pilot=pilot,
+            )
+            assert not retry.disabled and dialog.query_one("#workflow-node-actions").display
+            assert str(dialog.query_one("#workflow-node").border_subtitle) == "awaiting retry"
+            assert dialog.query_one("#workflow-node-errors").display
+            assert not dialog.query("#workflow-node-cancel")
+            await screenshot("02-node-retry.svg")
+            await wait_for(
+                lambda: "RuntimeError" in str(dialog.query_one("#workflow-node-diagnostics", Static).content),
+                pilot=pilot,
+            )
             await click_when_settled(pilot, retry)
         else:
             await pilot.press("escape")
@@ -184,11 +186,14 @@ async def test_playground_waits_for_manual_retry_then_continues_without_replayin
             lambda: "flaky_check: 3 attempts" in str(panel.query_one("#workflow-outputs", Static).content),
             pilot=pilot,
         )
-        panel.query_one("#workflow-outputs-scroll", VerticalScroll).scroll_end(animate=False)
-        await screenshot("03-completed.svg")
+        if retry_entry == "graph":
+            panel.query_one("#workflow-outputs-scroll", VerticalScroll).scroll_end(animate=False)
+            await screenshot("03-completed.svg")
 
 
-async def test_playground_rerun_gets_a_fresh_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_playground_rerun_gets_a_fresh_worker_and_can_cancel_at_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     async with _playground_awaiting_retry(tmp_path, monkeypatch) as playground:
         app, pilot, host, main = playground.app, playground.pilot, playground.host, playground.main
         panel, projector = main._workflow_panel, main._workflow.session_view.projector
@@ -223,22 +228,15 @@ async def test_playground_rerun_gets_a_fresh_worker(tmp_path: Path, monkeypatch:
         rerun = projector.current
         assert rerun is not None and rerun.nodes["flaky_check"].attempt == 2
         assert playground.client.call_count == 0
-
-
-async def test_playground_cancel_at_the_retry_boundary_ends_the_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    async with _playground_awaiting_retry(tmp_path, monkeypatch) as playground:
-        pilot, host, main = playground.pilot, playground.host, playground.main
-        panel = main._workflow_panel
-        run = main._workflow.session_view.projector.current
-        assert run is not None
-        # Stop at the boundary where Retry would continue the run cancels it instead.
+        # The new worker is already at the same retry boundary. Cancel it
+        # through the real confirmation and verify the preceding run stays complete.
+        assert rerun.nodes["healthy_check"].state == "completed"
         assert str(panel.query_one("#workflow-stop", Button).label) == "■ Cancel"
         await click_when_settled(pilot, "#workflow-stop")
         await confirm_workflow_cancel(pilot)
-        await wait_for(lambda: run.finished is not None, pilot=pilot)
+        await wait_for(lambda: rerun.finished is not None, pilot=pilot)
         await host.engine.wait_for_run_task()
-        assert run.finished is not None and run.finished.outcome == "cancelled"
-        assert run.nodes["flaky_check"].attempt == 2
+        assert rerun.finished is not None and rerun.finished.outcome == "cancelled"
+        assert rerun.nodes["flaky_check"].attempt == 2
+        assert run.finished.outcome == "completed"
         assert playground.client.call_count == 0

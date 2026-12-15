@@ -28,7 +28,7 @@ from chrys.app.tui.widgets.chat.messages import (
     UserMessage,
     _FoldRowHeader,
 )
-from chrys.app.tui.widgets.chat.panel import _WAITING_ROW_DELAY_SECONDS, ChatPanel
+from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chat.process_block import ProcessBlock
 from chrys.app.tui.widgets.chat.tool_call import ToolGroup
 from chrys.app.tui.widgets.chat.waiting_row import WaitingRow
@@ -58,7 +58,7 @@ from tests.support.tui_helpers import (
     click_when_settled,
     open_process_for,
 )
-from tests.support.waiting import DEFAULT_WAIT_TIMEOUT, wait_for, wait_until
+from tests.support.waiting import DEFAULT_WAIT_TIMEOUT, wait_for
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -245,6 +245,13 @@ async def test_a_reopened_interrupted_turn_folds_as_it_did_when_stopped() -> Non
         assert not any(_shown(_members(panel)))
 
 
+def _assert_no_waiting_row(panel: ChatPanel) -> None:
+    # After layout, an already visible row or a pending timer could put a
+    # second indicator below the title. A cancelled timer cannot show it.
+    assert not panel.query_one(WaitingRow).display
+    assert panel._waiting_row_timer is None
+
+
 @pytest.mark.parametrize("reopened", [False, True], ids=["live", "reopened"])
 @pytest.mark.parametrize("opened", [False, True], ids=["folded", "open"])
 async def test_continuing_after_only_thinking_reuses_the_row_for_reply_progress(reopened: bool, opened: bool) -> None:
@@ -276,9 +283,7 @@ async def test_continuing_after_only_thinking_reuses_the_row_for_reply_progress(
         assert row.collapsed is not opened and thinking in row.members and thinking.display is opened
         if not opened:
             assert _painted(row) == stopped_title == "▸ Activity"
-        assert not await wait_until(
-            lambda: panel.query_one(WaitingRow).display, timeout=_WAITING_ROW_DELAY_SECONDS * 2, pilot=pilot
-        )
+        _assert_no_waiting_row(panel)
 
         await panel.add_answer_delta("next", "New reply in progress.")
         await _settled(pilot)
@@ -600,13 +605,12 @@ async def test_continuing_runs_the_stopped_title_at_once_with_no_waiting_row_bel
         panel.capture_settled_status()
         panel.agent_running = True
         await panel.clear_settled_status()
-        await pilot.pause(_WAITING_ROW_DELAY_SECONDS * 2)
         await _settled(pilot)
         running = _row(panel)
         assert not panel.query(ProcessBlock) and not panel.query(InterruptedMessage)
         assert chat_content_children(panel).index(running) == place and running.collapsed is not opened
         assert all(group.display is opened for group in panel.query(ToolGroup))
-        assert not panel.query_one(WaitingRow).display, "no row of its own below the title while the turn waits"
+        _assert_no_waiting_row(panel)
         assert _painted(running) == title, "the stopped call does not read as running again"
         assert all(group in running.members for group in panel.query(ToolGroup))
         if not opened:
@@ -617,9 +621,7 @@ async def test_continuing_runs_the_stopped_title_at_once_with_no_waiting_row_bel
         await panel.abandon_thinking(("abandoned",))
         await _settled(pilot)
         assert _painted(running) == title
-        assert not await wait_until(
-            lambda: panel.query_one(WaitingRow).display, timeout=_WAITING_ROW_DELAY_SECONDS * 2, pilot=pilot
-        )
+        _assert_no_waiting_row(panel)
 
         await _read(panel, "c4", "/tmp/c4.py")
         await _settled(pilot)
@@ -718,11 +720,7 @@ async def test_continuing_keeps_no_waiting_row_when_old_steps_are_withdrawn_or_a
             await remove((segment,))
             await _settled(pilot)
             assert _rows(panel) == [running] and running.collapsed is not opened
-            assert not await wait_until(
-                lambda: panel.query_one(WaitingRow).display,
-                timeout=_WAITING_ROW_DELAY_SECONDS * 2,
-                pilot=pilot,
-            )
+            _assert_no_waiting_row(panel)
         assert not panel.query(AgentMessage) and not panel.query(ThinkingMessage)
         assert panel.query_one(ToolGroup) in running.members
 
@@ -1103,13 +1101,30 @@ async def test_second_continue_adopts_steps_left_by_the_first_before_replay_load
             assert preview.display and preview in row.guide_members()
 
 
+# Keep the title and the prompt in the prepend, with multiple real batches
+# still to mount. The title-in-tail / title-pending matrix above also checks
+# the production foreground limit with long histories.
+_PENDING_CALLS = 24
+
+
+@asynccontextmanager
+async def _hold_pending_title(
+    panel: ChatPanel, monkeypatch: pytest.MonkeyPatch, *, reply: str = ""
+) -> AsyncIterator[None]:
+    monkeypatch.setattr(replay_mount_module, "REPLAY_FOREGROUND_ENTRY_LIMIT", 16)
+    async with _hold_replay_before_prompt(panel, monkeypatch, calls=_PENDING_CALLS, reply=reply):
+        assert not panel.query(ProcessBlock)
+        assert 0 < len(panel.query(ToolGroup)) < _PENDING_CALLS
+        yield
+
+
 @pytest.mark.parametrize("stop_again", [False, True], ids=["first-continue", "second-continue"])
 async def test_a_pending_title_does_not_take_activity_from_below_a_kept_reply(
     monkeypatch: pytest.MonkeyPatch, stop_again: bool
 ) -> None:
     async with ChatPanelApp(thinking_expanded=lambda: False).run_test() as pilot:
         panel = pilot.app.query_one(ChatPanel)
-        async with _hold_replay_before_prompt(panel, monkeypatch, calls=180, reply="Kept reply."):
+        async with _hold_pending_title(panel, monkeypatch, reply="Kept reply."):
             await _continue(pilot, panel)
             reply = next(message for message in panel.query(AgentMessage) if message.text == "Kept reply.")
             await _think(panel, "first", "A thought below the kept reply.")
@@ -1124,7 +1139,7 @@ async def test_a_pending_title_does_not_take_activity_from_below_a_kept_reply(
         await _settled(pilot)
         original = panel.query_one(ProcessBlock)
         assert _row(panel) is row and row.tally.total == 0
-        assert original.tool_count == 180 and original.region.y < reply.region.y < row.region.y
+        assert original.tool_count == _PENDING_CALLS and original.region.y < reply.region.y < row.region.y
 
 
 @pytest.mark.parametrize("opened", [False, True], ids=["folded", "open"])
@@ -1133,7 +1148,7 @@ async def test_the_replayed_title_joins_an_answer_that_started_before_it_mounted
 ) -> None:
     async with ChatPanelApp().run_test() as pilot:
         panel = pilot.app.query_one(ChatPanel)
-        async with _hold_replay_before_prompt(panel, monkeypatch, calls=180):
+        async with _hold_pending_title(panel, monkeypatch):
             panel.capture_settled_status()
             panel.agent_running = True
             await panel.clear_settled_status()
@@ -1146,7 +1161,7 @@ async def test_the_replayed_title_joins_an_answer_that_started_before_it_mounted
 
         row = _row(panel)
         await _settled(pilot)
-        assert row.tally.total == 180 and preview in row.guide_members()
+        assert row.tally.total == _PENDING_CALLS and preview in row.guide_members()
         assert row.collapsed is not opened and preview.display is opened and preview.collapsed is not opened
         if not opened:
             assert row._render_title().plain.startswith("▸ Replying...")
@@ -1160,7 +1175,7 @@ async def test_a_replayed_title_respects_how_its_boundary_displays_the_preview(
 ) -> None:
     async with ChatPanelApp(thinking_expanded=_on).run_test() as pilot:
         panel = pilot.app.query_one(ChatPanel)
-        async with _hold_replay_before_prompt(panel, monkeypatch, calls=180):
+        async with _hold_pending_title(panel, monkeypatch):
             panel.capture_settled_status()
             panel.agent_running = True
             await panel.clear_settled_status()
@@ -1176,7 +1191,7 @@ async def test_a_replayed_title_respects_how_its_boundary_displays_the_preview(
                 panel.complete_compaction("compact", outcome="ok", duration_ms=1000)
 
         row = _row(panel)
-        assert row.settled and row.tally.total == 181
+        assert row.settled and row.tally.total == _PENDING_CALLS + 1
         if boundary == "injection":
             assert row.answering is answer and not answer.display
         else:
@@ -1193,7 +1208,7 @@ async def test_a_replayed_title_joins_the_row_sealed_before_it_mounted(
 ) -> None:
     async with ChatPanelApp().run_test() as pilot:
         panel = pilot.app.query_one(ChatPanel)
-        async with _hold_replay_before_prompt(panel, monkeypatch, calls=180):
+        async with _hold_pending_title(panel, monkeypatch):
             panel.capture_settled_status()
             panel.agent_running = True
             await panel.clear_settled_status()
@@ -1210,7 +1225,7 @@ async def test_a_replayed_title_joins_the_row_sealed_before_it_mounted(
 
         settled, active = _rows(panel)
         assert settled is first and settled.settled and not active.settled
-        assert (settled.tally.total, active.tally.total) == (181, 1)
+        assert (settled.tally.total, active.tally.total) == (_PENDING_CALLS + 1, 1)
         assert not panel.query(ProcessBlock)
         entries = panel.current_turn_children()
         assert entries.index(settled) < entries.index(divider) < entries.index(active)
@@ -1223,7 +1238,7 @@ async def test_interrupt_before_the_prompt_mounts_folds_the_continued_turn(
 ) -> None:
     async with ChatPanelApp().run_test() as pilot:
         panel = pilot.app.query_one(ChatPanel)
-        async with _hold_replay_before_prompt(panel, monkeypatch, calls=180):
+        async with _hold_pending_title(panel, monkeypatch):
             panel.hide_trailing_status_action()
             panel.agent_running = True
             await _read(panel, "next", "/tmp/next.py")
@@ -1235,9 +1250,11 @@ async def test_interrupt_before_the_prompt_mounts_folds_the_continued_turn(
 
         assert panel.query_one(UserMessage).text == "prompt"
         (block,) = panel.query(ProcessBlock)
-        assert block.collapsed is not open_process and block.tool_count == 181
+        assert block.collapsed is not open_process and block.tool_count == _PENDING_CALLS + 1
         groups = list(panel.query(ToolGroup))
-        assert len(groups) == 181 and all(group in block.members and group.display is open_process for group in groups)
+        assert len(groups) == _PENDING_CALLS + 1 and all(
+            group in block.members and group.display is open_process for group in groups
+        )
         notice = panel.query_one(InterruptedMessage)
         assert notice.display and notice not in block.members
 
@@ -1390,7 +1407,7 @@ async def test_empty_reply_after_another_continue_drops_the_old_stop(
             panel.agent_running = True
             await panel.clear_settled_status()
 
-        async with _hold_replay_before_prompt(panel, monkeypatch, calls=180):
+        async with _hold_pending_title(panel, monkeypatch):
             await resume()
             await _read(panel, "next", "/tmp/next.py")
             await panel.add_interrupted()
@@ -1399,7 +1416,7 @@ async def test_empty_reply_after_another_continue_drops_the_old_stop(
                 await resume()
 
         if loaded:
-            assert panel.query_one(ProcessBlock).tool_count == 181
+            assert panel.query_one(ProcessBlock).tool_count == _PENDING_CALLS + 1
             await resume()
         await panel.add_agent_message("")
         panel.agent_running = False
