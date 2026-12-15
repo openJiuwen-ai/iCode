@@ -15,6 +15,7 @@ from tests.architecture._hygiene_core import (
     _SCOPE_BOUNDARY_NODES,
     _allowlist_target_trees,
     _meta_guard_problem,
+    _module_nodes,
     _pins_allowlist,
     _qualified_name,
     _resolved_import_module,
@@ -68,7 +69,7 @@ def _assert_no_scroll_relative(sources: Mapping[Path, str]) -> None:
     violations = [
         f"{path}:{node.lineno}: use _simulate_chat_panel_user_scroll_y instead of scroll_relative"
         for path, source in sources.items()
-        for node in ast.walk(_tree(path, source))
+        for node in _module_nodes(_tree(path, source))
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "scroll_relative"
     ]
     assert violations == [], "\n".join(violations)
@@ -78,7 +79,7 @@ def _assert_no_unapproved_local_polling_helpers(sources: Mapping[Path, str]) -> 
     """Ban today's polling identifiers, not structurally similar clones."""
     violations: list[str] = []
     for path, source in sources.items():
-        for node in ast.walk(_tree(path, source)):
+        for node in _module_nodes(_tree(path, source)):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name not in _POLLING_HELPER_NAMES:
                 continue
             if path == Path("tests/support/waiting.py"):
@@ -488,7 +489,7 @@ def _assert_integration_marker_directory_disjoint(sources: Mapping[Path, str]) -
     for path, source in sources.items():
         if not path.is_relative_to(Path("tests/integration")):
             continue
-        for node in ast.walk(_tree(path, source)):
+        for node in _module_nodes(_tree(path, source)):
             if isinstance(node, ast.Attribute) and _qualified_name(node) == "pytest.mark.integration":
                 violations.append(
                     f"{path}:{node.lineno}: tests/integration contains offline cross-layer tests; "
@@ -537,7 +538,7 @@ def _direct_engine_start_lines(tree: ast.Module) -> list[int]:
     """
     lines: list[int] = []
     constructor_refs = _agent_engine_constructor_refs(tree)
-    for function in (node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))):
+    for function in (node for node in _module_nodes(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))):
         engine_names = _assigned_engine_names(function, constructor_refs)
         lines.extend(
             node.lineno
@@ -576,8 +577,8 @@ def _assert_quarantine_marker_metadata(sources: Mapping[Path, str], *, today: da
     violations: list[str] = []
     for path, source in sources.items():
         tree = _tree(path, source)
-        call_funcs = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
-        for node in ast.walk(tree):
+        call_funcs = {id(node.func) for node in _module_nodes(tree) if isinstance(node, ast.Call)}
+        for node in _module_nodes(tree):
             if (
                 isinstance(node, ast.Attribute)
                 and id(node) not in call_funcs
@@ -616,7 +617,7 @@ def _assert_quarantine_marker_metadata(sources: Mapping[Path, str], *, today: da
 def _raw_tool_loop_layer_aliases(tree: ast.Module) -> set[str]:
     """Local names bound to the raw ToolLoopLayer by imports, aliases included."""
     names = {"ToolLoopLayer"}
-    for node in ast.walk(tree):
+    for node in _module_nodes(tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
                 if alias.name == "ToolLoopLayer" and alias.asname:
@@ -688,7 +689,7 @@ def _assert_trajectory_prefix_checks_use_physical_slots(sources: Mapping[Path, s
         "so the prefix check sees physical slots"
         for path, source in sources.items()
         if path not in _DIRECT_TRAJECTORY_PREFIX_ORACLE_ALLOWLIST
-        for node in ast.walk(_tree(path, source))
+        for node in _module_nodes(_tree(path, source))
         if isinstance(node, ast.Call) and _qualified_name(node.func).endswith("verify_accounted_prefix")
     ]
     assert violations == [], "\n".join(violations)
@@ -711,7 +712,7 @@ def test_local_polling_allowlist_entries_are_live() -> None:
             continue
         matches = [
             node
-            for node in ast.walk(tree)
+            for node in _module_nodes(tree)
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == helper_name
         ]
         if helper_name not in _POLLING_HELPER_NAMES:
@@ -788,7 +789,7 @@ def test_raw_tool_loop_layer_allowlist_entries_are_live() -> None:
             continue
         definitions = [
             node
-            for node in ast.walk(tree)
+            for node in _module_nodes(tree)
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == scope
         ]
         matches = [(line, kind) for line, found_scope, kind in _raw_tool_loop_layer_uses(tree) if found_scope == scope]
@@ -838,7 +839,7 @@ def test_direct_trajectory_prefix_oracle_allowlist_entries_are_live() -> None:
             continue
         calls = [
             node
-            for node in ast.walk(tree)
+            for node in _module_nodes(tree)
             if isinstance(node, ast.Call) and _qualified_name(node.func).endswith("verify_accounted_prefix")
         ]
         if not calls:

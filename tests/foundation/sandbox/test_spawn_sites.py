@@ -12,6 +12,8 @@ unconfined, so the scan below lists them and each must be accounted for.
 from __future__ import annotations
 
 import ast
+import unicodedata
+from collections.abc import Iterator
 from pathlib import Path
 
 from tests.support.ci import CI_LINUX_ONLY
@@ -39,11 +41,24 @@ ACCOUNTED = {
 """Each call that starts a program without Popen, and why that is safe for now."""
 
 
+def _candidate_modules(root: Path, identifiers: set[str]) -> Iterator[tuple[Path, ast.Module]]:
+    """Only parse files that could contain one of the target identifiers.
+
+    Python normalizes identifiers to NFKC. Match substrings conservatively
+    and leave all decisions about imports, attribute access and calls to AST.
+    """
+    for file in root.rglob("*.py"):
+        source = file.read_text(encoding="utf-8")
+        normalized = unicodedata.normalize("NFKC", source)
+        if any(name in normalized for name in identifiers):
+            yield file, ast.parse(source, filename=str(file))
+
+
 def spawn_sites(root: Path = SRC) -> dict[str, list[str]]:
     """Files that start a program without Popen, with what they call."""
     found: dict[str, list[str]] = {}
-    for file in root.rglob("*.py"):
-        tree = ast.parse(file.read_text(encoding="utf-8"))
+    names_of_interest = OS_SPAWNERS | FORBIDDEN_IMPORTS | {name for _, name in MODULE_SPAWNERS} | {"CreateProcessW"}
+    for file, tree in _candidate_modules(root, names_of_interest):
         calls: list[str] = []
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
@@ -74,7 +89,12 @@ def test_every_way_to_start_a_program_is_accounted_for() -> None:
 def test_the_scan_notices_a_fork(tmp_path: Path) -> None:
     (tmp_path / "fresh.py").write_text("import os\nos.posix_spawn('/bin/sh', ['sh'], {})\n", encoding="utf-8")
     (tmp_path / "pool.py").write_text("from multiprocessing import Pool\n", encoding="utf-8")
-    assert spawn_sites(tmp_path) == {"fresh.py": ["os.posix_spawn"], "pool.py": ["import multiprocessing"]}
+    (tmp_path / "normalized.py").write_text("os.\N{FULLWIDTH LATIN SMALL LETTER F}ork()", encoding="utf-8")
+    assert spawn_sites(tmp_path) == {
+        "fresh.py": ["os.posix_spawn"],
+        "pool.py": ["import multiprocessing"],
+        "normalized.py": ["os.fork"],
+    }
 
 
 # Opening or renaming a file without the functions ``patches.py`` hooks: in a tool call the
@@ -111,9 +131,10 @@ ACCOUNTED_FILE_CALLS = {
 
 def unhooked_file_sites(root: Path = SRC) -> dict[str, list[str]]:
     found: dict[str, list[str]] = {}
-    for file in root.rglob("*.py"):
+    names_of_interest = NATIVE_RENAME_HELPERS | {name for _, name in UNHOOKED_FILE_CALLS} | {"FileIO"}
+    for file, tree in _candidate_modules(root, names_of_interest):
         calls: list[str] = []
-        for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
+        for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             func = node.func

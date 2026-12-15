@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import re
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -42,7 +43,11 @@ def path_tool_owners(root: Path = SRC) -> set[str]:
     """Modules that define a tool parameter named like a path (``name: Annotated[...]``)."""
     owners = set()
     for file in root.rglob("*.py"):
-        tree = ast.parse(file.read_text(encoding="utf-8"))
+        source = file.read_text(encoding="utf-8")
+        # An Annotated subscript needs the identifier, including Python's NFKC aliases.
+        if "Annotated" not in unicodedata.normalize("NFKC", source):
+            continue
+        tree = ast.parse(source, filename=str(file))
         for node in ast.walk(tree):
             if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 continue
@@ -70,7 +75,10 @@ def test_the_scan_notices_a_new_path_tool(tmp_path: Path) -> None:
     (package / "fresh.py").write_text(
         "from typing import Annotated\ndef peek(target_file: Annotated[str, 'x']) -> str: ...\n", encoding="utf-8"
     )
-    assert path_tool_owners(tmp_path / "chrys") == {"chrys.service.fresh"}
+    (package / "normalized.py").write_text(
+        "def peek(path: \N{FULLWIDTH LATIN CAPITAL LETTER A}nnotated[str, 'x']): ...", encoding="utf-8"
+    )
+    assert path_tool_owners(tmp_path / "chrys") == {"chrys.service.fresh", "chrys.service.normalized"}
 
 
 WALK = (

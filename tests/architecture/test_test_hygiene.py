@@ -34,6 +34,7 @@ from tests.architecture._hygiene_core import (
     _architecture_definitions,
     _definition_sites,
     _meta_guard_problem,
+    _module_nodes,
     _rule_module_paths,
     _src_sources,
     _test_sources,
@@ -176,6 +177,7 @@ def test_hygiene_rules_hold_across_test_sources(shard: int) -> None:
                 rule(single_source)
             except AssertionError as exc:
                 failures.append(str(exc))
+        _module_nodes.cache_clear()
         _tree.cache_clear()
     assert not failures, "\n\n".join(failures)
 
@@ -195,6 +197,7 @@ def test_exchange_walker_guard_holds_across_src_sources(shard: int) -> None:
                 rule(single_source)
             except AssertionError as exc:
                 failures.append(str(exc))
+        _module_nodes.cache_clear()
         _tree.cache_clear()
     assert not failures, "\n\n".join(failures)
 
@@ -286,6 +289,7 @@ def test_global_src_hygiene_rules_hold_across_all_sources() -> None:
             rule(sources)
         except AssertionError as exc:
             failures.append(str(exc))
+    _module_nodes.cache_clear()
     _tree.cache_clear()
     assert not failures, "\n\n".join(failures)
 
