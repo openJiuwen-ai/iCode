@@ -720,7 +720,7 @@ def test_prune_old_pyapp_versions_covers_the_wheel_named_flavors(
     _isolate_pyapp_cache(monkeypatch, tmp_path)
     monkeypatch.setattr(sys, "executable", str(exe))
     monkeypatch.delenv("PYAPP_INSTALL_DIR_CHRYS", raising=False)
-    monkeypatch.delenv("PYAPP_INSTALL_DIR_ICODE-TUI", raising=False)
+    monkeypatch.delenv("PYAPP_INSTALL_DIR_ICODE_TUI", raising=False)
 
     installer._prune_old_pyapp_versions()
 
@@ -897,13 +897,22 @@ def test_prune_old_pyapp_versions_ignores_version_like_non_pyapp_path(
     assert older_dir.is_dir()
 
 
-def test_prune_old_pyapp_versions_skips_install_dir_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    siblings_dir = tmp_path / "pyapp" / "chrys" / "dist-id"
+@pytest.mark.parametrize(
+    ("project_name", "env_var"),
+    [
+        ("chrys", "PYAPP_INSTALL_DIR_CHRYS"),
+        ("icode-tui", "PYAPP_INSTALL_DIR_ICODE_TUI"),
+    ],
+)
+def test_prune_old_pyapp_versions_skips_install_dir_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, project_name: str, env_var: str
+) -> None:
+    siblings_dir = tmp_path / "pyapp" / project_name / "dist-id"
     _current, exe = _make_pyapp_version(siblings_dir, "0.6.11")
     older, _ = _make_pyapp_version(siblings_dir, "0.6.9")
 
     monkeypatch.setattr(sys, "executable", str(exe))
-    monkeypatch.setenv("PYAPP_INSTALL_DIR_CHRYS", str(tmp_path / "custom-install"))
+    monkeypatch.setenv(env_var, str(tmp_path / "custom-install"))
 
     installer._prune_old_pyapp_versions()
 

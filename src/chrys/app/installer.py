@@ -170,7 +170,7 @@ _PYAPP_PROJECT_NAMES = frozenset({"chrys", "icode-tui"})
 
 def _is_default_pyapp_version_dir(exe_path: Path, version_dir: Path) -> bool:
     """Return whether ``version_dir`` matches PyApp's default Chrys layout."""
-    if any(os.environ.get(f"PYAPP_INSTALL_DIR_{name.upper()}") for name in _PYAPP_PROJECT_NAMES):
+    if any(os.environ.get(f"PYAPP_INSTALL_DIR_{name.upper().replace('-', '_')}") for name in _PYAPP_PROJECT_NAMES):
         return False
 
     try:
