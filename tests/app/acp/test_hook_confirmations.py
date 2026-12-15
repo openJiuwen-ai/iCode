@@ -12,6 +12,7 @@ a failed or closed frontend answers unavailable, never "the user declined".
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -37,9 +38,17 @@ from tests.app.acp._server_fakes import (
     _FakeSession,
     _LoadedSession,
 )
+from tests.support.gc_isolation import earlier_tests_heap_frozen
 from tests.support.waiting import wait_for, wait_until
 
 _SESSION = "s1"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_confirmation_timing() -> Iterator[None]:
+    """Keep full collections of earlier tests' objects out of the short ACP confirmation deadlines."""
+    with earlier_tests_heap_frozen():
+        yield
 
 
 async def _setup(client: _FakeClient) -> tuple[EventBus, HookConfirmationService, AcpSessionHookConfirmations]:
