@@ -1569,7 +1569,7 @@ def test_tui_argv_restore_ignores_workdir_until_replacement_is_chosen(
                 await click_when_settled(pilot, "#confirm-yes")
             else:
                 await _choose_folder(pilot, dialog, tmp_path, replacement)
-        await await_engine_startup(app)
+        await await_engine_startup(app, pilot)
         assert registry.snapshot().workspace_id_for_session(TARGET_SESSION) == (
             None if entry == "choose-replacement" else workspace.id
         )
@@ -1676,7 +1676,7 @@ def test_tui_workspace_argv(registry, workspace_argv, monkeypatch, tmp_path, out
             dialog = await _top_screen(pilot, StartupSessionChoiceDialog)
             assert "was not found" in str(dialog.query_one("#confirm-message", Static).content)
             await click_when_settled(pilot, "#confirm-yes")
-        await await_engine_startup(app)
+        await await_engine_startup(app, pilot)
         engine = app._engine
         assert Path.cwd().samefile(primary)
         assert engine.workspace.primary_cwd == str(primary)
@@ -1761,7 +1761,7 @@ async def test_failed_startup_build_settles_workspace_sidebar_after_dismissal(tm
             pilot=pilot,
             timeout=MAIN_SCREEN_BUILD_TIMEOUT,
         )
-        await await_engine_startup(app)
+        await await_engine_startup(app, pilot)
         main = next(screen for screen in app.screen_stack if isinstance(screen, MainScreen))
         assert main.is_startup_agent_loading() is False
         await click_when_settled(pilot, "#agent-load-ok")
