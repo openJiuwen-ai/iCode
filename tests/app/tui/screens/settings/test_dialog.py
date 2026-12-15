@@ -89,7 +89,7 @@ async def test_mounting_the_dialog_writes_nothing_and_focuses_a_control() -> Non
         assert ports.notification_ports.saved == []
         assert isinstance(dialog.focused, Select)
         rows = dialog.rows()
-        assert len(rows) == row_count() == (42 if sys.platform in {"darwin", "linux"} else 41)
+        assert len(rows) == row_count() == (41 if sys.platform in {"darwin", "linux"} else 40)
         assert all(row.spec.key != "trajectory.verify_commands" for row in rows)
         assert dialog.query_one(TabbedContent).active == pane_id(GENERAL_TAB_ID)
 
