@@ -971,23 +971,22 @@ def test_bootstrap_preserves_dangling_settings_symlink_across_restarts(monkeypat
         assert bootstrap.loaded.document_error is not None
         assert startup.trusted_idle_cleanup_days(bootstrap.loaded) == 0
 
-    # Boot 3 (online, external file has no migration ledger yet): startup migrations
-    # replace the healthy link, just like ordinary saves on main.
+    # Boot 3: with nothing to migrate, startup must leave the recovered link intact.
     offline_target.parent.mkdir(parents=True, exist_ok=True)
     offline_target.write_text("mutations:\n  snapshot:\n    max_idle_days: 90\n", encoding="utf-8")
     online = startup.bootstrap_runtime(apply_patches=False, setup_telemetry=False)
-    assert not settings_file.is_symlink()
+    assert settings_file.is_symlink() and settings_file.samefile(offline_target)
     assert online.loaded.document_error is None
     assert online.loaded.settings.mutation_snapshot_max_idle_days == 90
+    assert startup.trusted_idle_cleanup_days(online.loaded) == 90
 
-    # Boot 4: the external target is independent after the ordinary migration
-    # replaced the link; editing it no longer changes the saved settings.
+    # Boot 4: the next startup must see the edit made on the external drive.
     offline_target.write_text("mutations:\n  snapshot:\n    max_idle_days: 0\n", encoding="utf-8")
     disabled = startup.bootstrap_runtime(apply_patches=False, setup_telemetry=False)
-    assert not settings_file.is_symlink()
+    assert settings_file.is_symlink() and settings_file.samefile(offline_target)
     assert disabled.loaded.document_error is None
-    assert disabled.loaded.settings.mutation_snapshot_max_idle_days == 90
-    assert startup.trusted_idle_cleanup_days(disabled.loaded) == 90
+    assert disabled.loaded.settings.mutation_snapshot_max_idle_days == 0
+    assert startup.trusted_idle_cleanup_days(disabled.loaded) == 0
 
 
 def test_bootstrap_marks_dangling_config_dir_symlink_untrusted_with_online_sessions(monkeypatch, tmp_path):

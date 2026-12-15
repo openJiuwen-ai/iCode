@@ -1765,6 +1765,9 @@ import chrys.service.sandbox.types
 import chrys.service.sandbox.client
 import chrys.service.sandbox.backend
 import chrys.service.sandbox.supervisor
+from chrys.foundation.sandbox.selection import select_backend
+select_backend(backend="process", enabled=True)
+select_backend(backend="jiuwenbox", enabled=True)
 banned = [
     name
     for name in sys.modules
@@ -1827,6 +1830,9 @@ import chrys.service.sandbox.types
 import chrys.service.sandbox.client
 import chrys.service.sandbox.backend
 import chrys.service.sandbox.supervisor
+from chrys.foundation.sandbox.selection import select_backend
+select_backend(backend="process", enabled=True)
+select_backend(backend="jiuwenbox", enabled=True)
 added = set(sys.modules) - before
 banned = [
     name
@@ -1852,7 +1858,10 @@ class _BoundaryHit:
 
 
 def _boundary_violations(root: Path, *, allowed_file: Path) -> list[str]:
-    """jiuwenbox strings and imports may live only inside functions of ``allowed_file``.
+    """Engine references live only inside functions of ``allowed_file``.
+
+    The pure option schema may compare its backend name and diagnose an
+    unknown option. This permits no engine imports or dynamic import calls.
 
     Nothing may depend on jiuwenswarm, the product the engine was taken from:
     no import, no string value (a path, env name or module name) and no data
@@ -1885,7 +1894,7 @@ def _scan_boundary(root: Path) -> list[_BoundaryHit]:
             data = path.read_bytes()
             if path.suffix == ".py":
                 tree = ast.parse(data.decode("utf-8"))
-                _walk_boundary(tree, path, False, hits)
+                _walk_boundary(tree, path, False, hits, _schema_literal_ids(tree, path.relative_to(root).as_posix()))
                 continue
             if b"jiuwenswarm" not in data.lower():
                 continue
@@ -1894,6 +1903,27 @@ def _scan_boundary(root: Path) -> list[_BoundaryHit]:
                 if "jiuwenswarm" in line.lower():
                     hits.append(_BoundaryHit(path, lineno, "jiuwenswarm-data", False))
     return hits
+
+
+def _schema_literal_ids(tree: ast.Module, relative: str) -> frozenset[int]:
+    """The public backend enum names an engine without loading it."""
+    if relative != "foundation/sandbox/selection.py":
+        return frozenset()
+    found: set[int] = set()
+    for owner in tree.body:
+        if not isinstance(owner, ast.ClassDef) or owner.name != "SandboxBackend":
+            continue
+        for node in owner.body:
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "JIUWENBOX"
+                and isinstance(node.value, ast.Constant)
+                and node.value.value == "jiuwenbox"
+            ):
+                found.add(id(node.value))
+    return frozenset(found)
 
 
 def _names_package(module: str, package: str) -> bool:
@@ -1905,6 +1935,7 @@ def _walk_boundary(
     path: Path,
     in_function: bool,
     hits: list[_BoundaryHit],
+    schema_literals: frozenset[int],
     docstring: ast.AST | None = None,
 ) -> None:
     modules: list[str] = []
@@ -1918,7 +1949,7 @@ def _walk_boundary(
                 hits.append(_BoundaryHit(path, node.lineno, f"{package}-import", in_function))
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         lowered = node.value.lower()
-        if "jiuwenbox" in lowered:
+        if "jiuwenbox" in lowered and id(node) not in schema_literals and node is not docstring:
             hits.append(_BoundaryHit(path, node.lineno, "jiuwenbox-string", in_function))
         if "jiuwenswarm" in lowered and node is not docstring:
             hits.append(_BoundaryHit(path, node.lineno, "jiuwenswarm-string", in_function))
@@ -1929,7 +1960,7 @@ def _walk_boundary(
         docstring = first.value if isinstance(first, ast.Expr) else None
     child_in_function = in_function or isinstance(node, _FUNCTION_NODES)
     for child in ast.iter_child_nodes(node):
-        _walk_boundary(child, path, child_in_function, hits, docstring)
+        _walk_boundary(child, path, child_in_function, hits, schema_literals, docstring)
 
 
 def _dependency_name_and_specifier(requirement: str) -> tuple[str, str]:

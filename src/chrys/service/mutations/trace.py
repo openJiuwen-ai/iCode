@@ -43,6 +43,7 @@ import uuid
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
+from chrys.foundation import guard
 from chrys.foundation.platform.process import windows_hidden_subprocess_kwargs
 from chrys.service.mutations.coordination import canonical_key, fold_case
 
@@ -162,16 +163,23 @@ def allocate_trace_file(mutations_dir: Path) -> tuple[list[str], str] | None:
     Returns ``(argv_prefix, trace_file)`` or None when tracing is
     unavailable.  The file is nonce-named: provider call IDs are not
     unique across replay/reuse and must not key on-disk artifacts.
-    fsatrace creates/truncates the file itself; if the wrapped launch
-    never happens the path simply never exists.
+    Confined children use the same temporary directory as the successful
+    probe. The normal trace cleanup owns the reserved file even on abort.
     """
     binary = resolve_fsatrace()
     if binary is None:
         return None
     try:
+        if guard.current().active:
+            # A trace write can fail after the command has already run. Reserve
+            # a private file before launch and never retry a completed command.
+            with guard.host_storage():
+                fd, trace_file = tempfile.mkstemp(prefix="icode-trace-", suffix=".log")
+                os.close(fd)
+            return [binary, TRACE_OPS, trace_file, "--"], trace_file
         mutations_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
-        logger.debug("Could not create trace dir %s", mutations_dir, exc_info=True)
+        logger.debug("Could not reserve shell trace for %s", mutations_dir, exc_info=True)
         return None
     trace_file = str(mutations_dir / f"trace-{uuid.uuid4().hex}.log")
     return [binary, TRACE_OPS, trace_file, "--"], trace_file

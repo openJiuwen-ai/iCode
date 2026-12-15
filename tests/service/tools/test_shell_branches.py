@@ -858,10 +858,17 @@ _PIPE_CMD = "false | tail -n 1"
 
 
 @pytest.mark.parametrize("name", sorted(_PIPEFAIL_SHELLS))
-def test_argv_variants_inject_pipefail_for_allowlisted_shells(name: str) -> None:
+@pytest.mark.parametrize("confined", [False, True])
+def test_argv_variants_inject_pipefail_for_allowlisted_shells(
+    name: str, confined: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.foundation import guard
+
+    monkeypatch.setattr(guard, "_process_confined", confined)
     shell = ShellInfo(name=name, path=f"/bin/{name}", args=["-c"])
     (argv,) = _shell_argv_variants(shell, _PIPE_CMD)
-    assert argv == (shell.path, "-o", "pipefail", "-c", _PIPE_CMD)
+    startup = ("--norc",) if confined and name in {"bash", "git_bash"} else ()
+    assert argv == (shell.path, *startup, "-o", "pipefail", "-c", _PIPE_CMD)
 
 
 @pytest.mark.parametrize(
@@ -872,7 +879,6 @@ def test_argv_variants_inject_pipefail_for_allowlisted_shells(name: str) -> None
         ("ash", ["-c"]),
         ("ksh", ["-c"]),
         ("mksh", ["-c"]),
-        ("fish", ["-c"]),
         ("tcsh", ["-c"]),
         ("csh", ["-c"]),
         ("pwsh", ["-NoProfile", "-Command"]),
@@ -887,10 +893,13 @@ def test_argv_variants_unlisted_shells_get_no_injection(name: str, args: list[st
     assert argv == (shell.path, *args, _PIPE_CMD)
 
 
-def test_argv_variants_traced_and_bare_share_pipefail() -> None:
+@pytest.mark.parametrize("confined", [False, True])
+def test_argv_variants_traced_and_bare_share_pipefail(confined: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """The fsatrace-wrapped and bare variants must behave identically."""
+    from chrys.foundation import guard
     from chrys.service.mutations.trace import shell_trace_argv
 
+    monkeypatch.setattr(guard, "_process_confined", confined)
     shell = ShellInfo(name="bash", path="/bin/bash", args=["-c"])
     prefix = ("/opt/fsatrace/fsatrace", "rwmdq", "/dev/null", "--")
     token = shell_trace_argv.set(prefix)
@@ -898,5 +907,35 @@ def test_argv_variants_traced_and_bare_share_pipefail() -> None:
         traced, bare = _shell_argv_variants(shell, _PIPE_CMD)
     finally:
         shell_trace_argv.reset(token)
-    assert bare == (shell.path, "-o", "pipefail", "-c", _PIPE_CMD)
+    startup = ("--norc",) if confined else ()
+    assert bare == (shell.path, *startup, "-o", "pipefail", "-c", _PIPE_CMD)
+    assert traced == (*prefix, *bare)
+
+
+@pytest.mark.parametrize("args", [["-lc"], ["-ic"], ["--login", "-c"], ["--norc", "-c"]])
+def test_explicit_shell_startup_modes_are_preserved(args: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    from chrys.foundation import guard
+
+    monkeypatch.setattr(guard, "_process_confined", True)
+    shell = ShellInfo(name="bash", path="/bin/bash", args=args)
+    assert _shell_argv_variants(shell, _PIPE_CMD) == [(shell.path, "-o", "pipefail", *args, _PIPE_CMD)]
+
+
+@pytest.mark.parametrize("confined", [False, True])
+def test_fish_tool_commands_keep_personal_configuration_and_history_untouched(
+    confined: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.foundation import guard
+    from chrys.service.mutations.trace import shell_trace_argv
+
+    monkeypatch.setattr(guard, "_process_confined", confined)
+    shell = ShellInfo(name="fish", path="/usr/bin/fish", args=["-c"])
+    prefix = ("/opt/fsatrace/fsatrace", "rwmdq", "/dev/null", "--")
+    token = shell_trace_argv.set(prefix)
+    try:
+        traced, bare = _shell_argv_variants(shell, _PIPE_CMD)
+    finally:
+        shell_trace_argv.reset(token)
+    startup = ("--no-config", "--private") if confined else ()
+    assert bare == (shell.path, *startup, "-c", _PIPE_CMD)
     assert traced == (*prefix, *bare)

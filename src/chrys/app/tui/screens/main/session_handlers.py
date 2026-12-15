@@ -608,14 +608,22 @@ class SessionHandler:
         from chrys.app.tui.screens.dialogs.fork_session import ForkSessionDialog
         from chrys.app.tui.terminal.fork_tab import detect_fork_tab_target
         from chrys.app.tui.terminal.launcher import can_open_new_chrys_window
+        from chrys.foundation import guard
 
         if self._fork_dialog is not None:
             return
+        settings_handle = self._services.settings_handle
+        sandbox_selection = (
+            guard.runtime_selection(settings_handle.loaded.settings.sandbox_selection())
+            if settings_handle is not None
+            else None
+        )
         dialog = ForkSessionDialog(
             show_new_window=can_open_new_chrys_window(),
             tab_target=detect_fork_tab_target(),
             cwd=s.workspace_cwd(),
             locale_controller=self._locale_controller,
+            sandbox_selection=sandbox_selection,
         )
         self._fork_dialog = dialog
         self._fork_session_id = session_id

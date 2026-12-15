@@ -135,6 +135,10 @@ def migrate_notifications_v0(*, backup: Callable[[Path, bytes | None], None] | N
     def fold_in(doc: dict[str, Any]) -> dict[str, Any]:
         entry = _ledger_entry(doc)
         completed = entry is not None and not _pending_cleanup(entry)
+        # A dotfiles link must survive startup when there is nothing to
+        # import. Recording an empty migration would replace the link.
+        if entry is None and legacy_doc is None and user_settings_path().is_symlink():
+            raise _AlreadyComplete
         if completed and legacy_doc is None:
             # This file has no role left once the component completes, which
             # renamed the file away. Anything back at this path was written by

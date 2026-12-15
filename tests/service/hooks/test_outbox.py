@@ -272,3 +272,23 @@ def test_list_stale_pending_isolates_corrupt_records(tmp_path: Path, caplog: pyt
     stale = outbox.list_stale_pending(retry_age_seconds=0.0)
     assert [job.job_id for job in stale] == [good.job_id]
     assert "ignoring" in caplog.text.lower() or "failed to read" in caplog.text.lower()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Only POSIX workers use isolated receipts")
+def test_retry_retires_incomplete_receipt_and_collects_only_the_new_attempt(tmp_path: Path) -> None:
+    box = Outbox(tmp_path / "outbox")
+    job = box.write_pending(hook_id="note", event="session_end", payload={})
+    assert box.mark_started(job)
+    first = box.receipt_path(job)
+    with first.open("wb") as interrupted:
+        assert box.mark_started(job)
+        assert not first.exists()
+        interrupted.write(b"0\n")
+    assert not box.collect_receipt(job)
+    receipt = box.receipt_path(job)
+    receipt.write_bytes(b"launch failed\n")
+    assert box.list_stale_pending(retry_age_seconds=0) == []
+    assert not list((box.root / PENDING).iterdir())
+    record = json.loads(next((box.root / FAILED).glob("*.json")).read_bytes())
+    assert record["error"] == "launch failed"
+    assert record["retries"] == 2

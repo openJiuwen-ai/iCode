@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation import guard
 from chrys.foundation.config.context import EvalContext
 from chrys.foundation.config.errors import RELOAD_SESSION_CHANGED, ConfigError, ConfigValueError
 from chrys.foundation.config.process_settings import reattribute_command_line, route_restart_settings
@@ -45,6 +46,7 @@ from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import Workspace, same_directory
 from chrys.foundation.platform import safe_getcwd
 from chrys.foundation.platform.files import surrogate_safe_text
+from chrys.foundation.sandbox.selection import SANDBOX_KEYS
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.engine.reload_resources import (
@@ -196,6 +198,10 @@ _WORKSPACE_CHANGE_CANCELLED = msg(
     "controls.workspace_change_cancelled", fallback="Changing the working directory or workspace was cancelled."
 )
 _WORKSPACE_SESSION_CHANGED = msg("controls.workspace_session_changed", fallback="The active session changed.")
+_SANDBOX_CONFLICT = msg(
+    "controls.sandbox_conflict",
+    fallback="Sandbox settings conflict. Check sandbox.backend, sandbox.enabled and sandbox.files.enabled before restarting.",
+)
 _CONTROLS_SETTINGS_RESTART_REQUIRED = msg(
     "controls.settings_restart_required",
     fallback="Restart to apply these settings: {keys}.",
@@ -751,6 +757,12 @@ class RuntimeControls:
                     pins["session_scoped_model"] = event.session_scoped_model
                 # Before the read: a choice confirmed after it may be newer than what was read.
                 confirmed = self._settings_handle.confirmed_overrides() if event.manual else {}
+                sandbox_revision = self._settings_handle.sandbox_write_revision
+                # A confirmed F10 edit can cancel a switch deferred by /reload.
+                # Read it without the parent window's startup overlay.
+                sandbox_edited = sandbox_revision > (old_loaded.sandbox_write_revision or 0)
+                if sandbox_edited:
+                    pins["reload_sandbox"] = True
                 candidate = await asyncio.to_thread(
                     load_settings,
                     workdir=self._session_workdir(),
@@ -801,10 +813,32 @@ class RuntimeControls:
                     reattribute_command_line(candidate, old_loaded),
                     old_loaded,
                 )
+                loaded = dataclasses.replace(loaded, sandbox_write_revision=sandbox_revision)
+                consume_fork_selection = (event.manual or sandbox_edited) and set(deferred_keys).isdisjoint(
+                    SANDBOX_KEYS
+                )
                 # A reload is the moment a user finds out their edit did not take.
                 # Startup already reports these; dropping them here would make the
                 # same bad value silent from the second read onwards.
-                for warning in settings_warning_events(loaded):
+                warnings = settings_warning_events(loaded)
+                if loaded.sandbox_next_invalid:
+                    # Retain the fork snapshot, but never recommend restarting
+                    # into an invalid selector. Individual errors already warn.
+                    deferred_keys = tuple(key for key in deferred_keys if not key.startswith("sandbox."))
+                    request = candidate.requested_sandbox_selection or candidate.settings.sandbox_selection()
+                    if request.problem and candidate.sealed_keys.isdisjoint(SANDBOX_KEYS):
+                        conflict = _SANDBOX_CONFLICT.bind()
+                        if event.manual:
+                            report.append(conflict)
+                        else:
+                            warnings.append(
+                                Warning(
+                                    code="sandbox_config_error",
+                                    message=format_message(conflict),
+                                    display_message=conflict,
+                                )
+                            )
+                for warning in warnings:
                     await self._bus.publish(dataclasses.replace(warning, session_id=self._session.session_id))
                 if deferred_keys and not event.manual:
                     display_message = _CONTROLS_SETTINGS_RESTART_REQUIRED.bind(keys=DisplaySequence(deferred_keys))
@@ -914,8 +948,13 @@ class RuntimeControls:
                         session=session,
                     )
                 finally:
-                    if release_pin and self._settings_handle.base is not old_loaded:
-                        self._session.model_profile_pinned = False
+                    if self._settings_handle.base is not old_loaded:
+                        # Retire an inherited selection only when the explicit change lands,
+                        # including a rebuild that fails after installing it.
+                        if consume_fork_selection:
+                            guard.clear_fork_selection()
+                        if release_pin:
+                            self._session.model_profile_pinned = False
                 if resources is not None:
                     report.extend(mcp_refresh_report(resources.mcp))
                 if (
@@ -931,6 +970,8 @@ class RuntimeControls:
                         await finish_close(asyncio.create_task(asyncio.to_thread(profiles.normalize)))
                         profiles.check_versions()
                     self._settings_handle.install_prepared(self._settings_handle.prepare(loaded, session=session))
+                    if consume_fork_selection:
+                        guard.clear_fork_selection()
                     if release_pin:
                         self._session.model_profile_pinned = False
                     if profiles is not None:
@@ -981,7 +1022,10 @@ class RuntimeControls:
                     if not (name == "model_profile" and kept_model)
                     and name in new.file_values
                     and new.file_values[name] != after[name]
-                    and new.source_for(entry.key).layer in upper_layers
+                    and (
+                        new.next_source_for(entry.key) if entry.key in SANDBOX_KEYS else new.source_for(entry.key)
+                    ).layer
+                    in upper_layers
                 )
                 if shadowed:
                     report.append(_RELOAD_SHADOWED.bind(keys=DisplaySequence(tuple(shadowed))))

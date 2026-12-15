@@ -131,6 +131,11 @@ class Workspace:
         raw = cwd or os.getcwd()
         return cls(primary_cwd=os.path.abspath(os.path.expanduser(raw)))
 
+    @property
+    def roots(self) -> tuple[str, ...]:
+        """Snapshot of the primary and additional working directories in session order."""
+        return (self.primary_cwd, *(directory.path for directory in self.working_dirs))
+
     def missing_primary(self) -> str | None:
         """Return the primary cwd when it is no longer a directory, else ``None``.
 

@@ -43,6 +43,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation import guard
 from chrys.foundation.config.process_env import canonical_env_name
 from chrys.foundation.config.runtime_pointer import MODEL_POINTER_ENV
 from chrys.foundation.errors import format_exception_log_summary, format_exception_traceback_for_log
@@ -127,6 +128,7 @@ class MCPEffectiveConfig:
     stdio_env: dict[str, str] | None = None
     resolved_stdio_cwd: str | None = None
     http_headers: dict[str, str] | None = None
+    workspace_roots: tuple[str, ...] = ()
 
 
 def _stable_mapping(mapping: dict[str, str]) -> list[tuple[str, str]]:
@@ -184,7 +186,9 @@ def resolve_stdio_cwd(configured: str, workspace_cwd: str | None, *, location: s
     return os.path.normpath(written) if windows else written
 
 
-def resolve_mcp_effective_config(config: MCPServerConfig, *, stdio_cwd: str | None = None) -> MCPEffectiveConfig:
+def resolve_mcp_effective_config(
+    config: MCPServerConfig, *, stdio_cwd: str | None = None, workspace_roots: tuple[str, ...] = ()
+) -> MCPEffectiveConfig:
     """Resolve the effective config used for keying and connection creation.
 
     Stdio MCP child processes start in the folder ``resolve_stdio_cwd`` names
@@ -223,6 +227,17 @@ def resolve_mcp_effective_config(config: MCPServerConfig, *, stdio_cwd: str | No
             "env": _stable_mapping(key_env),
             "cwd": resolved_stdio_cwd,
         }
+        # A confined server keeps its launch permissions even after the engine
+        # swaps workspaces. Key and launch against the same physical folders.
+        if workspace_roots and guard.current().active:
+            workspace_roots = tuple(sorted({os.path.realpath(root) for root in workspace_roots}))
+            payload["stdio"]["workspace_roots"] = list(workspace_roots)
+        else:
+            workspace_roots = ()
+        # Only when set: a server without them keeps the key it always had.
+        for name, paths in (("read_paths", config.read_paths), ("write_paths", config.write_paths)):
+            if paths:
+                payload["stdio"][name] = list(paths)
         stdio_env = child_env
     elif config.transport == "http":
         http_headers = _resolved_http_headers(config)
@@ -243,13 +258,16 @@ def resolve_mcp_effective_config(config: MCPServerConfig, *, stdio_cwd: str | No
         key=key,
         stdio_env=stdio_env,
         resolved_stdio_cwd=resolved_stdio_cwd,
+        workspace_roots=workspace_roots if config.transport == "stdio" else (),
         http_headers=http_headers,
     )
 
 
-def mcp_config_cache_key(config: MCPServerConfig, *, stdio_cwd: str | None = None) -> str:
+def mcp_config_cache_key(
+    config: MCPServerConfig, *, stdio_cwd: str | None = None, workspace_roots: tuple[str, ...] = ()
+) -> str:
     """Build a canonical fingerprint for the effective MCP server config."""
-    return resolve_mcp_effective_config(config, stdio_cwd=stdio_cwd).key
+    return resolve_mcp_effective_config(config, stdio_cwd=stdio_cwd, workspace_roots=workspace_roots).key
 
 
 def clone_mcp_function_tool(
@@ -581,11 +599,12 @@ class MCPConnectionCache:
         config: MCPServerConfig,
         *,
         stdio_cwd: str | None = None,
+        workspace_roots: tuple[str, ...] = (),
         acquisition_scope: MCPAcquisitionScope | None = None,
     ) -> MCPConnectionLease:
         """Acquire a lease for ``config``, connecting once per cache key."""
         try:
-            effective = resolve_mcp_effective_config(config, stdio_cwd=stdio_cwd)
+            effective = resolve_mcp_effective_config(config, stdio_cwd=stdio_cwd, workspace_roots=workspace_roots)
         except Exception as exc:
             error = self._connection_error(config, exc)
             if acquisition_scope is not None:
@@ -792,6 +811,7 @@ class MCPConnectionCache:
                 _connection.DEFAULT_CONNECT_TIMEOUT_SECONDS,
                 resolved_stdio_env=effective.stdio_env,
                 stdio_cwd=effective.resolved_stdio_cwd,
+                workspace_roots=effective.workspace_roots,
                 resolved_http_headers=effective.http_headers,
             )
             await mcp_tool.__aenter__()

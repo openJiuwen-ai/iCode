@@ -236,6 +236,7 @@ class MCPAdapter:
         *,
         cache: MCPConnectionCache | None = None,
         stdio_cwd: str | None = None,
+        workspace_roots: tuple[str, ...] = (),
         session_dir: Path | None = None,
         reserved_tool_names: Collection[str] = (),
     ) -> None:
@@ -258,6 +259,7 @@ class MCPAdapter:
         self._bus = bus
         self._session_id = session_id
         self._stdio_cwd = stdio_cwd
+        self._workspace_roots = workspace_roots
         self._session_dir = session_dir
         self._reserved_tool_names = frozenset(reserved_tool_names)
         # Serializes the registration critical section shared by ``connect``
@@ -631,12 +633,12 @@ class MCPAdapter:
         namespace: set[str]
 
         try:
-            if acquisition_scope is None:
-                lease = await self._cache.acquire(config, stdio_cwd=self._stdio_cwd)
-            else:
-                lease = await self._cache.acquire(
-                    config, stdio_cwd=self._stdio_cwd, acquisition_scope=acquisition_scope
-                )
+            lease = await self._cache.acquire(
+                config,
+                stdio_cwd=self._stdio_cwd,
+                workspace_roots=self._workspace_roots,
+                acquisition_scope=acquisition_scope,
+            )
         except MCPConnectionError as err:
             self._failures[config.name] = err
             raise

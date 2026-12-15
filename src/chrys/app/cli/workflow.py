@@ -557,6 +557,7 @@ def main(argv: list[str] | None = None) -> int:
         return _list_command(args)
     if args.command == "validate":
         return _validate_main(args)
+    headless.report_sandbox(as_json=args.json)
     if args.timeout is not None and not (math.isfinite(args.timeout) and args.timeout > 0):
         parser.error("--timeout must be a positive number of seconds")
     try:

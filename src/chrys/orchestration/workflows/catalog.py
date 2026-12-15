@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from chrys.foundation import guard
 from chrys.foundation.events.types import WorkflowPreviewProgress
 from chrys.foundation.models.workflow_session import WorkflowIdentity
 from chrys.foundation.platform.files import can_unlink_owner_verified, secure_unlink_owner_verified
@@ -222,11 +223,12 @@ class WorkflowCatalog:
         """
         source = preview.source
         try:
-            if read_entry_bytes(Path(source.canonical_path), source.source_kind) != source.source:
-                return False
-            package = source.package
-            if package is not None and package_signature(Path(package.directory)) != package.signature:
-                return False
+            with guard.current().workspace_reads((str(self.workdir),)):
+                if read_entry_bytes(Path(source.canonical_path), source.source_kind) != source.source:
+                    return False
+                package = source.package
+                if package is not None and package_signature(Path(package.directory)) != package.signature:
+                    return False
         except OSError:
             return False
         shadowing = _path_states(self._shadowing_paths(source))
@@ -237,7 +239,8 @@ class WorkflowCatalog:
 
     def check_delete(self, canonical_path: str) -> None:
         """Raise the ``ValueError`` or ``OSError`` :meth:`delete` would raise for *canonical_path*, deleting nothing."""
-        self._deletion(canonical_path)
+        with guard.current().workspace_reads((str(self.workdir),)):
+            self._deletion(canonical_path)
 
     def delete(self, canonical_path: str) -> None:
         """Delete a user workflow, then forget its confirmation; run history stays.
@@ -247,11 +250,12 @@ class WorkflowCatalog:
         workflow while everything else in it (a ``.git``, a ``.venv``, data)
         stays; *canonical_path* may name the entry or the folder.
         """
-        path, folder_entry = self._deletion(canonical_path)
-        if not folder_entry:
-            path.unlink()
-        elif not secure_unlink_owner_verified(path):
-            raise ValueError(f"{path} could not be deleted safely; remove it yourself.")
+        with guard.current().workspace_reads((str(self.workdir),)):
+            path, folder_entry = self._deletion(canonical_path)
+            if not folder_entry:
+                path.unlink()
+            elif not secure_unlink_owner_verified(path):
+                raise ValueError(f"{path} could not be deleted safely; remove it yourself.")
         self.ledger().remove(str(path))
         self._previews.pop(str(path), None)
 

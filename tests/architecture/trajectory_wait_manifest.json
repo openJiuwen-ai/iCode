@@ -153,7 +153,7 @@
       ],
       "_monitor_process_group_stopped": [
         ["sleep", "await asyncio.sleep(_STOPPED_PROCESS_POLL_INTERVAL)", "unresolved"],
-        ["thread_pool", "await asyncio.to_thread(_process_group_has_stopped_member, process_group_id)", "unresolved"]
+        ["thread_pool", "await asyncio.to_thread(_processes_have_stopped_member, process_group_id, 0)", "unresolved"]
       ],
       "_monitor_processes_stopped": [
         ["sleep", "await asyncio.sleep(_STOPPED_PROCESS_POLL_INTERVAL)", "unresolved"],
@@ -201,6 +201,25 @@
         ["awaitable", "await attempt_fn()", "unresolved"],
         ["awaitable", "await self._publish_retry(err_msg, retry_attempt, retry_max_attempts, delay, last_exc)", "unresolved"],
         ["awaitable", "await self._sleep(delay)", "unresolved"]
+      ]
+    },
+    "chrys.foundation.sandbox.process.client": {
+      "Runtime.start_broker": [
+        ["subprocess", "proc.wait()", "unresolved"]
+      ]
+    },
+    "chrys.foundation.sandbox.process.launch": {
+      "_exec_status.check": [
+        ["awaitable", "await asyncio.get_running_loop().sock_recv(reader, 1)", "unresolved"]
+      ]
+    },
+    "chrys.foundation.sandbox.process.runtime.broker": {
+      "Broker._reap_helper": [
+        ["subprocess", "proc.wait()", "unresolved"]
+      ],
+      "Broker._run_slot": [
+        ["subprocess", "proc.wait()", "unresolved"],
+        ["subprocess", "proc.wait()", "unresolved"]
       ]
     },
     "chrys.foundation.trajectory.writer": {
@@ -3015,7 +3034,7 @@
         ["wrapper", "await self._fire_sub_agent_hook(HookEvent.SUB_AGENT_START, tool_name=tool_name, invocation_id=invocation_id, parent_call_id=parent_call_id, parent_provider_call_id=parent_provider_call_id, target_operation_id=sub_agent_trace.operation_id if sub_agent_trace is not None else None)", "unresolved", "chrys.orchestration.sub_agents.tools.SubAgentTools._fire_sub_agent_hook"],
         ["wrapper", "await prepare_extensions(conversation, origin, invocation_reminder, prompt)", "unresolved", "chrys.orchestration.invoker.runtime.prepare_extensions"],
         ["awaitable", "await self._bus.publish(warning)", "unresolved"],
-        ["wrapper", "await create_approval(conversation, ApprovalInputs(approval_policy=approval_policy, event_bus=self._bus, session_id=self._session_id, tool_kinds=self._tool_kinds.get(tool_name), caller_name=self._display_names.get(tool_name, tool_name), workspace_roots=self._workspace_roots, approval_mode=self._approval_mode, allow_git_writes=self._allow_git_writes, approval_judge=self._approval_judge, approval_log_dir=self._approval_log_dir, workspace_cwd=self._workspace_cwd, dev_mode=False, hook_manager=self._hook_manager, profile_name=self._hook_profile_names.get(tool_name, tool_name), session_archive_read_roots=[self._session_dir / COMPACTIONS_DIR_NAME] if self._session_dir else None, turn_context=self._turn_context, extension_hooks=self._extension_hooks.get(tool_name), inherited_context=child_inherited_context, ask_user_registry=sub_session.ask_user_evidence))", "unresolved", "chrys.orchestration.invoker.runtime.create_approval"],
+        ["wrapper", "await create_approval(conversation, ApprovalInputs(approval_policy=approval_policy, event_bus=self._bus, session_id=self._session_id, tool_kinds=self._tool_kinds.get(tool_name), caller_name=self._display_names.get(tool_name, tool_name), workspace_roots=self._workspace_roots, approval_mode=self._approval_mode, allow_git_writes=self._allow_git_writes, approval_judge=self._approval_judge, approval_log_dir=self._approval_log_dir, workspace_cwd=self._workspace_cwd, dev_mode=False, hook_manager=self._hook_manager, profile_name=self._hook_profile_names.get(tool_name, tool_name), session_archive_read_roots=[self._session_dir / COMPACTIONS_DIR_NAME] if self._session_dir else None, turn_context=self._turn_context, extension_hooks=self._extension_hooks.get(tool_name), inherited_context=child_inherited_context, ask_user_registry=sub_session.ask_user_evidence, sandbox_can_request=False))", "unresolved", "chrys.orchestration.invoker.runtime.create_approval"],
         ["awaitable", "await controller.run()", "unresolved"],
         ["wrapper", "await _finish_cancellation_cleanup(controller.finalize_cancellation())", "unresolved", "chrys.orchestration.sub_agents.tools._finish_cancellation_cleanup"],
         ["awaitable", "await log_writer.write(status='cancelled', ended=True)", "unresolved"],
@@ -3248,7 +3267,7 @@
         ["awaitable", "await res.bus.publish(warning)", "unresolved"],
         ["wrapper", "await create_skills_provider(profile.skills, runtime=environment, session_dir=res.session_dir, workdir_skills_enabled=res.settings.workdir_skills_enabled, discovery_scope=initialization.skills)", "unresolved", "chrys.service.skills.adapter.create_skills_provider"],
         ["awaitable", "await res.bus.publish(Warning(code=warn.code, message=warn.message, session_id=session_id))", "unresolved"],
-        ["wrapper", "await run_abandonable('icode-workspace-folders', load_memory_content, profile.memory, workspace_cwd=res.workspace.primary_cwd)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
+        ["wrapper", "await run_abandonable('icode-workspace-folders', read_node_memory)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["awaitable", "await res.bus.publish(memory_truncated_warning(memory_content, session_id=session_id))", "unresolved"],
         ["awaitable", "await agent.__aenter__()", "unresolved"],
         ["awaitable", "await conversation.own_or_release(lambda: agent.__aexit__(None, None, None))", "unresolved"],
@@ -3294,7 +3313,7 @@
         ["thread_pool", "await asyncio.to_thread(discover_workflows, config_dir=config_dir, workdir=workdir)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(ConfirmationLedger, ledger_path(config_dir))", "unresolved"],
         ["wrapper", "await materialize_runtime_sdk(config_dir)", "unresolved", "chrys.orchestration.workflows.preview.materialize_runtime_sdk"],
-        ["wrapper", "await prepare_workflow_environment(source, sdk=sdk)", "unresolved", "chrys.orchestration.workflows.preview.prepare_workflow_environment"],
+        ["wrapper", "await prepare_workflow_environment(source, sdk=sdk, workspace=workdir)", "unresolved", "chrys.orchestration.workflows.preview.prepare_workflow_environment"],
         ["wrapper", "await load_workflow(source, environment=environment, sdk=sdk, workspace=workdir, bytecode_cache=worker_bytecode_cache_dir(config_dir), ask_handler=callbacks.ask, emit_handler=callbacks.emit)", "unresolved", "chrys.orchestration.workflows.preview.load_workflow"],
         ["awaitable", "await owner.prepare(run_id=execution.run_id, identity=identity, title=admitted.graph.title, settings=settings, model_registry=self._model_registry, hooks=self._build_hooks, request_id=event.request_id, has_agents=bool(admitted.resolved_nodes()))", "unresolved"],
         ["wrapper", "await finish_close(asyncio.create_task(owner.save()))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
@@ -3429,7 +3448,7 @@
         ["awaitable", "await WorkflowEnvironmentManager(sdk_digest=sdk.digest).prepare(plan)", "unresolved"]
       ],
       "preview_workflow": [
-        ["wrapper", "await prepare_workflow_environment(source, sdk=sdk)", "unresolved", "chrys.orchestration.workflows.preview.prepare_workflow_environment"],
+        ["wrapper", "await prepare_workflow_environment(source, sdk=sdk, workspace=workspace)", "unresolved", "chrys.orchestration.workflows.preview.prepare_workflow_environment"],
         ["awaitable", "await on_environment_ready(environment)", "unresolved"],
         ["wrapper", "await load_workflow(source, environment=environment, sdk=sdk, workspace=workspace, bytecode_cache=bytecode_cache, diagnose=diagnose)", "unresolved", "chrys.orchestration.workflows.preview.load_workflow"],
         ["wrapper", "await _close_worker(loaded.client)", "unresolved", "chrys.orchestration.workflows.preview._close_worker"]
@@ -4012,16 +4031,24 @@
         ["multi_wait", "await asyncio.wait({task}, timeout=_STDERR_DRAIN_TIMEOUT_SECONDS)", "unresolved"],
         ["future", "await task", "unresolved"]
       ],
-      "spawn_acp_process": [
-        ["wrapper", "await spawn_managed_stdio_process(command, *args, cwd=cwd, env=env, limit=ACP_STDIO_LIMIT_BYTES, parent_env=parent_env)", "unresolved", "chrys.foundation.platform.process.spawn_managed_stdio_process"],
+      "_close_failed_spawn": [
         ["timeout", "await asyncio.wait_for(process.wait(), timeout=2)", "unresolved"],
         ["subprocess", "process.wait()", "unresolved"]
+      ],
+      "spawn_acp_process": [
+        ["wrapper", "await spawn_managed_stdio_process(command, *args, cwd=cwd, env=env, limit=ACP_STDIO_LIMIT_BYTES, parent_env=parent_env)", "unresolved", "chrys.foundation.platform.process.spawn_managed_stdio_process"],
+        ["awaitable", "await check_exec()", "unresolved"],
+        ["wrapper", "await _close_failed_spawn(process)", "unresolved", "chrys.service.acp_client.spawn._close_failed_spawn"]
       ],
       "with_fresh_tokens": [
         ["wrapper", "await refresh(values)", "unresolved", "chrys.service.command_credentials.refresh"]
       ]
     },
     "chrys.service.agent_middleware.control.approval": {
+      "ApprovalMiddleware._close_owned": [
+        ["awaitable", "await group.drain()", "unresolved"],
+        ["awaitable", "await self._approval_arbiter.close()", "unresolved"]
+      ],
       "ApprovalMiddleware._ensure_auto_fulfill_block_subscription": [
         ["awaitable", "await self._approval_arbiter.ensure_subscription()", "unresolved"]
       ],
@@ -4058,13 +4085,20 @@
         ["thread_pool", "await asyncio.to_thread(binding.service.remember, candidate, choice)", "unresolved"],
         ["awaitable", "await self._bus.publish(Warning(session_id=self._session_id, code='approval_reuse_save_failed', message=_REMEMBER_FAILED.fallback, display_message=_REMEMBER_FAILED.bind()))", "unresolved"]
       ],
+      "ApprovalMiddleware.ask": [
+        ["async_context", "async with correlation", "unresolved"],
+        ["awaitable", "await self._bus.publish(ApprovalRequest(request_id=request_id, call_id=get_call_id(context), tool_name=tool_name, tool_kind='', presentation_kind=kind, args={'path': path, 'tool': tool_name}, intent_summary=intent, session_id=self._session_id, caller_name=self._caller_name, user_message=self._user_message, workspace_roots=list(self._workspace_roots), workspace_cwd=self._workspace_cwd or '', reuse_offer=offer))", "unresolved"],
+        ["future", "await correlation.future", "unresolved"],
+        ["wrapper", "await self._publish_abandoned(request_id, ended_by=ended_by if ended_by is not None else asyncio.CancelledError())", "unresolved", "chrys.service.agent_middleware.control.approval.ApprovalMiddleware._publish_abandoned"]
+      ],
       "ApprovalMiddleware.close": [
-        ["awaitable", "await self._pass_binding.commit_tasks.drain()", "unresolved"],
-        ["awaitable", "await self._fallback_commit_tasks.drain()", "unresolved"],
-        ["awaitable", "await self._approval_arbiter.close()", "unresolved"]
+        ["awaitable", "await self._close_once()", "unresolved"]
       ],
       "ApprovalMiddleware.process": [
-        ["wrapper", "await self._process_with_evidence(context, call_next, evidence)", "unresolved", "chrys.service.agent_middleware.control.approval.ApprovalMiddleware._process_with_evidence"]
+        ["awaitable", "await self._guard_calls.run(context, lambda: self._process_with_evidence(context, call_next, evidence, pass_binding, mode))", "unresolved"]
+      ],
+      "ApprovalMiddleware.publish": [
+        ["awaitable", "await self._bus.publish(event)", "unresolved"]
       ]
     },
     "chrys.service.agent_middleware.control.approval_hooks": {
@@ -4232,7 +4266,7 @@
         ["wrapper", "await self._process_tool_call(context, call_next, call_id, provider_call_id, tool_name, args, trajectory, preamble, origin)", "unresolved", "chrys.service.agent_middleware.events.sub_agent_events.SubAgentEventMiddleware._process_tool_call"]
       ],
       "SubAgentEventMiddleware._process_tool_call": [
-        ["wrapper", "await prepare_mutation_tracking(self._mutation_tracker, tool_name, args, call_id, is_shell, workspace_cwd=self._workspace_cwd, coordinator=self._mutation_coordinator, tool_operation_id=tool_operation_id(_meta))", "unresolved", "chrys.service.mutations.pipeline.prepare_mutation_tracking"],
+        ["wrapper", "await prepare_mutation_tracking(self._mutation_tracker, tool_name, args, call_id, is_shell, workspace_cwd=self._workspace_cwd, coordinator=self._mutation_coordinator, session_id=self._session_id, tool_operation_id=tool_operation_id(_meta))", "unresolved", "chrys.service.mutations.pipeline.prepare_mutation_tracking"],
         ["awaitable", "await self._bus.publish(InvocationToolCallStart(origin=origin, agent_name=self._agent_name, tool_name=tool_name, tool_kind=tool_kind, args=args, call_id=call_id, session_id=self._session_id))", "unresolved"],
         ["awaitable", "await self._hosted_bridge.local_call_start_published(provider_call_id)", "unresolved"],
         ["awaitable", "await preamble.finished(outcome=PreparationOutcome.HANDOFF)", "unresolved"],
@@ -4294,7 +4328,7 @@
         ["wrapper", "await self._process_tool_call(context, call_next, call_id, provider_call_id, tool_name, args, trajectory, preamble, origin)", "unresolved", "chrys.service.agent_middleware.events.tool_events.ToolEventMiddleware._process_tool_call"]
       ],
       "ToolEventMiddleware._process_tool_call": [
-        ["wrapper", "await prepare_mutation_tracking(self._mutation_tracker, tool_name, args, call_id, is_shell, workspace_cwd=self._workspace_cwd, coordinator=self._mutation_coordinator, tool_operation_id=tool_operation_id(_meta))", "unresolved", "chrys.service.mutations.pipeline.prepare_mutation_tracking"],
+        ["wrapper", "await prepare_mutation_tracking(self._mutation_tracker, tool_name, args, call_id, is_shell, workspace_cwd=self._workspace_cwd, coordinator=self._mutation_coordinator, session_id=self._session_id, tool_operation_id=tool_operation_id(_meta))", "unresolved", "chrys.service.mutations.pipeline.prepare_mutation_tracking"],
         ["awaitable", "await self._bus.publish(InvocationToolCallStart(origin=origin, tool_name=tool_name, tool_kind=tool_kind, args=args, call_id=call_id, session_id=self._session_id))", "unresolved"],
         ["awaitable", "await self._on_start_published(provider_call_id)", "unresolved"],
         ["awaitable", "await bus.subscribe(ShellToBackground, move_to_background)", "unresolved"],
@@ -4951,7 +4985,11 @@
         ["wrapper", "await wait_for_subprocess(drain_process_pipes(proc, stdout, stderr), timeout=hook.execution.timeout_seconds, process_group_id=process_group_id)", "unresolved", "chrys.foundation.platform.process.wait_for_subprocess"]
       ],
       "HookRunner.spawn_detached": [
-        ["thread_pool", "await asyncio.to_thread(subprocess.Popen, worker_cmd, **kwargs)", "unresolved"]
+        ["wrapper", "await finish_close(asyncio.create_task(asyncio.to_thread(self._spawn_detached, hook, payload, job, payload_text)))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
+        ["thread_pool", "asyncio.to_thread(self._spawn_detached, hook, payload, job, payload_text)", "unresolved"]
+      ],
+      "_collect_detached": [
+        ["subprocess", "proc.wait()", "unresolved"]
       ]
     },
     "chrys.service.llm.anthropic_messages.client": {
@@ -5199,7 +5237,8 @@
       ],
       "tolerant_stdio_client": [
         ["wrapper", "await refresh(server.env.values())", "unresolved", "chrys.service.command_credentials.refresh"],
-        ["async_context", "async with stdio_client(stock_server, errlog=errlog)", "unresolved"],
+        ["async_context", "async with contextlib.AsyncExitStack()", "unresolved"],
+        ["awaitable", "await stack.enter_async_context(stdio_client(stock_server, errlog=errlog))", "unresolved"],
         ["awaitable", "await _create_platform_compatible_process(command=command, args=server.args, env=env, errlog=cast('TextIO', subprocess.PIPE), cwd=server.cwd)", "unresolved"],
         ["awaitable", "await read_stream.aclose()", "unresolved"],
         ["awaitable", "await write_stream.aclose()", "unresolved"],
@@ -5237,8 +5276,7 @@
     },
     "chrys.service.mcp.adapter": {
       "MCPAdapter._acquire_new": [
-        ["sync_primitive", "await self._cache.acquire(config, stdio_cwd=self._stdio_cwd)", "unresolved"],
-        ["sync_primitive", "await self._cache.acquire(config, stdio_cwd=self._stdio_cwd, acquisition_scope=acquisition_scope)", "unresolved"],
+        ["sync_primitive", "await self._cache.acquire(config, stdio_cwd=self._stdio_cwd, workspace_roots=self._workspace_roots, acquisition_scope=acquisition_scope)", "unresolved"],
         ["wrapper", "await self._release_unregistered_lease(config.name, lease)", "unresolved", "chrys.service.mcp.adapter.MCPAdapter._release_unregistered_lease"],
         ["sync_primitive", "async with self._lock", "unresolved"],
         ["wrapper", "await self._release_unregistered_lease(config.name, lease)", "unresolved", "chrys.service.mcp.adapter.MCPAdapter._release_unregistered_lease"],
@@ -5529,34 +5567,37 @@
       ]
     },
     "chrys.service.mutations.pipeline": {
+      "_acquire_for_prepare": [
+        ["thread_pool", "await asyncio.get_running_loop().run_in_executor(None, worker)", "unresolved"]
+      ],
       "_finish_shell_capture": [
         ["wrapper", "await finish_close(asyncio.create_task(_record_completed_shell(tracker, ctx, call_id, coordinator, tool_errored)))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "_record_completed_shell": [
-        ["thread_pool", "await loop.run_in_executor(None, _track_shell_scan_after, ctx.shell_scan_before, tracker)", "unresolved"],
-        ["wrapper", "await _track_git_calibrate_after(ctx.git_calibrator, same_call_paths)", "unresolved", "chrys.service.mutations.pipeline._track_git_calibrate_after"],
-        ["thread_pool", "await loop.run_in_executor(None, _settle_shell_observations, tracker, ctx, observations, call_id, truncated)", "unresolved"],
-        ["thread_pool", "await loop.run_in_executor(None, _coordinate_after_detection, tracker, ctx, coordinator, tool_errored, proven)", "unresolved"]
+        ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_track_shell_scan_after), ctx.shell_scan_before, tracker)", "unresolved"],
+        ["wrapper", "await _track_git_calibrate_after(ctx, ctx.git_calibrator, same_call_paths)", "unresolved", "chrys.service.mutations.pipeline._track_git_calibrate_after"],
+        ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_settle_shell_observations), tracker, ctx, observations, call_id, truncated)", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_coordinate_after_detection), tracker, ctx, coordinator, tool_errored, proven)", "unresolved"]
       ],
       "_track_git_calibrate_after": [
-        ["thread_pool", "await asyncio.get_running_loop().run_in_executor(None, _calibrate)", "unresolved"]
+        ["thread_pool", "await asyncio.get_running_loop().run_in_executor(None, ctx.observe(_calibrate))", "unresolved"]
       ],
       "_track_git_capture_before": [
-        ["thread_pool", "await asyncio.get_running_loop().run_in_executor(None, _capture)", "unresolved"]
+        ["thread_pool", "await asyncio.get_running_loop().run_in_executor(None, ctx.observe(_capture))", "unresolved"]
       ],
       "finalize_mutation_tracking": [
-        ["thread_pool", "await loop.run_in_executor(None, partial(tracker.record_after, ctx.file_mutation, settled=True))", "unresolved"],
-        ["thread_pool", "await loop.run_in_executor(None, _read_file_snapshot_with_status, tracker, ctx.file_mutation)", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, ctx.observe(partial(tracker.record_after, ctx.file_mutation, settled=True)))", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_read_file_snapshot_with_status), tracker, ctx.file_mutation)", "unresolved"],
         ["wrapper", "await _finish_shell_capture(tracker, ctx, call_id, coordinator, tool_errored)", "unresolved", "chrys.service.mutations.pipeline._finish_shell_capture"],
-        ["thread_pool", "await loop.run_in_executor(None, _read_shell_snapshots, tracker, shell_mutations)", "unresolved"],
-        ["thread_pool", "await loop.run_in_executor(None, _coordinate_after_detection, tracker, ctx, coordinator, tool_errored, [])", "unresolved"]
+        ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_read_shell_snapshots), tracker, shell_mutations)", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_coordinate_after_detection), tracker, ctx, coordinator, tool_errored, [])", "unresolved"]
       ],
       "prepare_mutation_tracking": [
-        ["thread_pool", "await loop.run_in_executor(None, _open_window)", "unresolved"],
-        ["thread_pool", "await loop.run_in_executor(None, allocate_trace_file, tracker.store.mutations_dir)", "unresolved"],
-        ["thread_pool", "await loop.run_in_executor(None, _track_file_mutation_before, tracker, tool_name, args, call_id, workspace_cwd, tool_operation_id)", "unresolved"],
-        ["wrapper", "await _track_git_capture_before(tracker, args, workspace_cwd, ctx.shell_capture)", "unresolved", "chrys.service.mutations.pipeline._track_git_capture_before"],
-        ["thread_pool", "await loop.run_in_executor(None, _track_shell_scan_before, tracker, args, workspace_cwd, ctx.shell_capture)", "unresolved"]
+        ["wrapper", "await _acquire_for_prepare(partial(coordinator.open_window, scope, fallback_root=workspace_cwd), coordinator.close_window)", "unresolved", "chrys.service.mutations.pipeline._acquire_for_prepare"],
+        ["wrapper", "await _acquire_for_prepare(partial(allocate_trace_file, tracker.store.mutations_dir), lambda reserved: discard_trace_file(reserved[1]))", "unresolved", "chrys.service.mutations.pipeline._acquire_for_prepare"],
+        ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_track_file_mutation_before), tracker, tool_name, args, call_id, workspace_cwd, tool_operation_id)", "unresolved"],
+        ["wrapper", "await _track_git_capture_before(tracker, args, ctx)", "unresolved", "chrys.service.mutations.pipeline._track_git_capture_before"],
+        ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_track_shell_scan_before), tracker, args, workspace_cwd, ctx.shell_capture)", "unresolved"]
       ],
       "settle_cancelled_tool": [
         ["wrapper", "await _finish_shell_capture(tracker, ctx, call_id, coordinator, False)", "unresolved", "chrys.service.mutations.pipeline._finish_shell_capture"]
@@ -5800,6 +5841,30 @@
         ["async_context", "async with _new_client(**kwargs)", "unresolved"]
       ]
     },
+    "chrys.service.sandbox.process_calls": {
+      "SandboxToolCalls._admit": [
+        ["awaitable", "await host.ask(context, path=blocked.path, tool_name=tool_name, kind=kind, intent=f'Allow {verb} {blocked.path} (outside the workspace)', offer=offer)", "unresolved"],
+        ["wrapper", "await self._apply_answer(scope, blocked.path, remember, access, offer, validity)", "unresolved", "chrys.service.sandbox.process_calls.SandboxToolCalls._apply_answer"]
+      ],
+      "SandboxToolCalls._apply_answer": [
+        ["sleep", "await asyncio.sleep(min(0.05, remaining))", "unresolved"]
+      ],
+      "SandboxToolCalls._grant_mentions": [
+        ["thread_pool", "await asyncio.to_thread(sandbox_reads.mentioned_paths, messages, host.workspace_cwd)", "unresolved"]
+      ],
+      "SandboxToolCalls._report": [
+        ["awaitable", "await host.publish(SandboxAccessDenied(session_id=host.session_id, path=denial.path, tool=tool, outcome=denial.outcome, access=denial.access, tool_call_id=call_id))", "unresolved"]
+      ],
+      "SandboxToolCalls.run": [
+        ["thread_pool", "await asyncio.to_thread(sandbox_reads.candidate_paths, tool_kind, context.arguments, host.workspace_cwd)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(sandbox_reads.write_targets, tool_kind, context.arguments, host.workspace_cwd)", "unresolved"],
+        ["wrapper", "await self._grant_mentions(scope, tool_name, validity)", "unresolved", "chrys.service.sandbox.process_calls.SandboxToolCalls._grant_mentions"],
+        ["wrapper", "await self._admit(context, scope, blocked, tool_name, call_grants, validity)", "unresolved", "chrys.service.sandbox.process_calls.SandboxToolCalls._admit"],
+        ["wrapper", "await self._admit(context, scope, blocked, tool_name, call_grants, validity, access='write')", "unresolved", "chrys.service.sandbox.process_calls.SandboxToolCalls._admit"],
+        ["awaitable", "await proceed()", "unresolved"],
+        ["wrapper", "await self._report(tuple(denials), tool_name, call_id)", "unresolved", "chrys.service.sandbox.process_calls.SandboxToolCalls._report"]
+      ]
+    },
     "chrys.service.sandbox.runtime_hold": {
       "RuntimeHold.release": [
         ["wrapper", "await release_external_sandboxes()", "unresolved", "chrys.service.sandbox.backend.release_external_sandboxes"],
@@ -5905,6 +5970,11 @@
         ["wrapper", "await _shutdown(unless)", "unresolved", "chrys.service.sandbox.supervisor._shutdown"]
       ]
     },
+    "chrys.service.sandbox.tool_calls": {
+      "_NoToolCalls.run": [
+        ["awaitable", "await proceed()", "unresolved"]
+      ]
+    },
     "chrys.service.session.persistence": {
       "SessionPersistence.delete_session": [
         ["awaitable", "await self._state_store.delete_session(session_id, allow_active=allow_active)", "unresolved"]
@@ -5952,11 +6022,11 @@
       "create_skills_provider": [
         ["wrapper", "await run_abandonable('icode-skill-paths', _prepare_skill_paths, config, runtime, workdir_skills_enabled=workdir_skills_enabled)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["awaitable", "await provider.initialize()", "unresolved"],
-        ["awaitable", "await discovery_scope.discover(paths, script_extensions=script_ext)", "unresolved"],
+        ["awaitable", "await discovery_scope.discover(paths, script_extensions=script_ext, workspace_roots=workspace_roots)", "unresolved"],
         ["awaitable", "await provider.initialize(initial_skills=_merge_skills(file_skills, failures))", "unresolved"]
       ],
       "create_skills_provider._load_all_skills": [
-        ["wrapper", "await run_abandonable('icode-skills', discover_file_skills, paths, script_extensions=script_ext)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"]
+        ["wrapper", "await run_abandonable('icode-skills', _scan_skills)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"]
       ]
     },
     "chrys.service.skills.discovery": {
@@ -5990,7 +6060,7 @@
         ["wrapper", "await self._run_skill_script_chrys(self._skills, skill_name, script_name, args, arguments, cwd, max_tokens)", "unresolved", "chrys.service.skills.provider.ChrysSkillsProvider._run_skill_script_chrys"]
       ],
       "ChrysSkillsProvider._read_skill_resource": [
-        ["thread_pool", "await asyncio.to_thread(is_contained_skill_path, resource.full_path, skill.path)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(checked_skill_resource_path, resource.full_path, skill.path)", "unresolved"],
         ["awaitable", "await resource.read()", "unresolved"]
       ],
       "ChrysSkillsProvider._reload": [
@@ -6237,7 +6307,7 @@
         ["wrapper", "await self._bound_result('\\n'.join(parts), budget, captures)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._bound_result"]
       ],
       "ShellTools._run": [
-        ["wrapper", "await self._run_sandboxed(command, shell, cwd, timeout, budget)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._run_sandboxed"],
+        ["wrapper", "await self._run_sandboxed(command, self._shell, cwd, timeout, budget)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._run_sandboxed"],
         ["wrapper", "await retire_bundled_server()", "unresolved", "chrys.service.sandbox.runtime_hold.retire_bundled_server"],
         ["wrapper", "await self._execute_pipe(command, shell, cwd, timeout, reason)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._execute_pipe"],
         ["wrapper", "await self._execute_pty(command, shell, cwd, timeout, reason)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._execute_pty"],

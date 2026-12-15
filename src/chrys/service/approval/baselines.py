@@ -11,6 +11,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from chrys.foundation import guard
 from chrys.foundation.platform.files import atomic_write_owner_only_bytes, secure_open_owner_only_binary
 from chrys.foundation.util.lock import FileLock
 from chrys.foundation.util.session_ids import normalized_session_id
@@ -158,9 +159,10 @@ class BaselineStore:
         shared = []
         local = []
         try:
-            rules = self.load()
-            if self.pause_reason():
-                return ()
+            with guard.host_storage():
+                rules = self.load()
+                if self.pause_reason():
+                    return ()
             for rule in rules:
                 # Discarding an ungranted session candidate must not create a veto.
                 if rule.candidate_withdrawal is not None:

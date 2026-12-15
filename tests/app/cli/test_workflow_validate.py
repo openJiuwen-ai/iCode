@@ -420,3 +420,36 @@ def test_exit_codes_for_usage_interrupts_and_internal_errors(
     monkeypatch.setattr(workflow_cli, "validate_workflow_path", interrupted)
     assert workflow_cli.main(["validate", "chain.py"]) == workflow_cli.EXIT_INTERRUPTED
     assert "Interrupted" in capsys.readouterr().err
+
+
+def test_unreadable_parent_reports_a_listing_error(
+    project: Path, validate: Validate, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry = _plant(project / "review.py", CHAIN)
+    scandir = os.scandir
+
+    def list_folder(path):
+        if path == project:
+            raise PermissionError("cannot read this directory")
+        return scandir(path)
+
+    monkeypatch.setattr(validation_module.os, "scandir", list_folder)
+    code, report = _json(validate, str(entry))
+    assert code == 1
+    diagnostic = report["diagnostics"][0]
+    assert (diagnostic["stage"], diagnostic["code"]) == ("resolve", "source_unreadable")
+    assert "cannot read this directory" in diagnostic["message"]
+
+
+def test_real_workflow_folder_wins_over_current_directory_alias(
+    project: Path, validate: Validate, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = project / "review"
+    _plant(folder / "review.py", CHAIN)
+    alias = project / "another-name"
+    symlink_or_skip(alias, folder, target_is_directory=True)
+    # Windows preserves a junction's spelling in the current directory.
+    monkeypatch.setattr(Path, "cwd", classmethod(lambda cls: alias))
+    code, report = _json(validate, str(folder))
+    assert code == 0, report["diagnostics"]
+    assert report["target"]["path"] == str(folder)

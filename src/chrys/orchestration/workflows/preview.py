@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
+from chrys.foundation import guard
 from chrys.foundation.events.types import WorkflowRunRequest
 from chrys.foundation.models.workflow_session import WorkflowPins, WorkflowTarget
 from chrys.foundation.platform.files import surrogate_safe_text
@@ -35,14 +36,16 @@ from chrys.orchestration.workflows.worker_client import (
     load_diagnostics,
 )
 from chrys.service.workflows.admission import spec_digest
-from chrys.service.workflows.discovery import WORKFLOWS_DIR_NAME, WorkflowSource
+from chrys.service.workflows.discovery import WORKFLOWS_DIR_NAME, WorkflowSource, read_entry_bytes
 from chrys.service.workflows.environment import (
+    ByoPlan,
     EnvironmentPlan,
     PreparedEnvironment,
     WorkflowEnvironmentError,
     WorkflowEnvironmentManager,
     parse_environment_request,
     plan_environment,
+    venv_read_paths,
 )
 from chrys.service.workflows.graph import ManifestWarning, manifest_warnings
 from chrys.service.workflows.ledger import LedgerEntry
@@ -128,6 +131,12 @@ class WorkflowPreview:
     load: LoadResult
     manifest: dict[str, Any]
     spec_digest: str
+    workspace: Path
+
+    def read_current_source(self) -> bytes:
+        """Re-read the entry in the workspace this preview captured, even if chat is elsewhere."""
+        with guard.current().workspace_reads((str(self.workspace),)):
+            return read_entry_bytes(Path(self.source.canonical_path), self.source.source_kind)
 
     @property
     def title(self) -> str:
@@ -192,12 +201,16 @@ async def materialize_runtime_sdk(config_dir: Path) -> SdkArtifact:
     return await asyncio.to_thread(materialize_sdk_artifact, sdk_artifact_dir(config_dir))
 
 
-async def prepare_workflow_environment(source: WorkflowSource, *, sdk: SdkArtifact) -> PreparedEnvironment:
+async def prepare_workflow_environment(
+    source: WorkflowSource, *, sdk: SdkArtifact, workspace: Path
+) -> PreparedEnvironment:
     """Parse the file's environment request, choose the interpreter, and probe it."""
     try:
         request = parse_environment_request(source.source)
         plan = plan_environment(request, entry_path=Path(source.canonical_path))
-        return await WorkflowEnvironmentManager(sdk_digest=sdk.digest).prepare(plan)
+        reads = venv_read_paths(plan.interpreter) if isinstance(plan, ByoPlan) else ()
+        with guard.current().launching_configured(reads=reads, workspace_roots=(str(workspace),)):
+            return await WorkflowEnvironmentManager(sdk_digest=sdk.digest).prepare(plan)
     except WorkflowEnvironmentError as exc:
         raise WorkflowPreviewError(PREVIEW_ENVIRONMENT_ERROR, _located(exc)) from exc
 
@@ -275,7 +288,7 @@ async def preview_workflow(
 ) -> WorkflowPreview:
     """Prepare the environment and load the file on a worker that is closed before returning."""
     _require_workspace(workspace)
-    environment = await prepare_workflow_environment(source, sdk=sdk)
+    environment = await prepare_workflow_environment(source, sdk=sdk, workspace=workspace)
     if on_environment_ready is not None:
         await on_environment_ready(environment)
     loaded = await load_workflow(
@@ -293,6 +306,7 @@ async def preview_workflow(
         load=loaded.load,
         manifest=loaded.manifest,
         spec_digest=loaded.spec_digest,
+        workspace=workspace,
     )
 
 

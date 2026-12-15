@@ -19,15 +19,18 @@ from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.terminal.fork_tab import TAB_UNAVAILABLE, ForkTabTarget
 from chrys.app.tui.terminal.launcher import TerminalLaunchError, launch_new_chrys_window
 from chrys.app.tui.widgets import ChrysLoadingIndicator, DialogButtonRow, DialogButtonSpec
+from chrys.foundation import guard
 from chrys.foundation.branding import APP_COMMAND
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
+from chrys.foundation.sandbox.selection import SandboxBackend
 from chrys.foundation.util.session_ids import session_short_id
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult
 
     from chrys.app.tui.i18n import LocaleController
+    from chrys.foundation.sandbox.selection import SandboxSelection
 
 ForkSessionResult = Literal["stay", "switch", "new_window", "new_tab"]
 ForkSessionState = Literal["loading", "success", "error"]
@@ -38,10 +41,18 @@ _FORK_CREATED = msg("tui.fork_session.created", fallback="Created fork {fork_sho
 _FORK_TITLE_LOADING = msg("tui.fork_session.title.loading", fallback="Forking Session")
 _FORK_TITLE_ERROR = msg("tui.fork_session.title.error", fallback="Fork Failed")
 _FORK_TITLE_SUCCESS = msg("tui.fork_session.title.success", fallback="Session Forked")
+_FORK_SANDBOX = msg(
+    "tui.fork_session.sandbox",
+    fallback="The process sandbox cannot open a separate terminal. Switch here or copy the command to another terminal.",
+)
 _FORK_SWITCH = msg("tui.fork_session.button.switch", fallback="Switch")
 _FORK_OPEN_NEW_WINDOW = msg("tui.fork_session.button.open_new_window", fallback="Open in New Window")
 _FORK_NEW_TAB = msg("tui.fork_session.button.new_tab", fallback="Open in New Tab")
 _FORK_COPY = msg("tui.fork_session.button.copy_command", fallback="Copy Resume Command")
+_FORK_RESUME_HINT = msg(
+    "tui.fork_session.resume_hint",
+    fallback="The command uses settings from the new terminal. If {backend} is enabled there, omit --sandbox.",
+)
 _FORK_STAY = msg("tui.fork_session.button.stay", fallback="Stay")
 _FORK_OK = msg("tui.fork_session.button.ok", fallback="Ok")
 
@@ -65,13 +76,18 @@ class ForkSessionDialog(BaseDialog[ForkSessionResult | None]):
         tab_target: ForkTabTarget | None = None,
         cwd: str = "",
         locale_controller: LocaleController | None = None,
+        sandbox_selection: SandboxSelection | None = None,
     ) -> None:
         self._locale_controller = locale_controller
         self._fork_id = fork_id
-        self._show_new_window = show_new_window
-        self._tab_target = tab_target
+        confined = guard.confined()
+        self._show_new_window = show_new_window and not confined
+        self._tab_target = None if confined else tab_target
         self._cwd = cwd
-        self._open_error: ForkSessionMessage | None = None if tab_target else TAB_UNAVAILABLE.bind()
+        self._sandbox_selection = sandbox_selection
+        self._open_error: ForkSessionMessage | None = (
+            _FORK_SANDBOX.bind() if confined else None if tab_target else TAB_UNAVAILABLE.bind()
+        )
         self._opening = False
         self._state: ForkSessionState = "success" if fork_id else "loading"
         self._message_value: ForkSessionMessage = (
@@ -106,6 +122,10 @@ class ForkSessionDialog(BaseDialog[ForkSessionResult | None]):
                     )
                 )
                 yield Static(id="fork-session-tab-reason")
+                yield Static(
+                    Text(self._render_message(_FORK_RESUME_HINT.bind(backend=SandboxBackend.JIUWENBOX.value))),
+                    id="fork-session-resume-hint",
+                )
                 yield Static(id="fork-session-command")
                 with HorizontalGroup(id="fork-session-copy-row"):
                     yield Button(Text(self._render_message(_FORK_COPY.bind())), id="fork-session-copy", compact=True)
@@ -169,6 +189,7 @@ class ForkSessionDialog(BaseDialog[ForkSessionResult | None]):
         if self._open_error is not None:
             reason.update(Text(self._render_message(self._open_error)))
         command = self.query_one("#fork-session-command", Static)
+        self.query_one("#fork-session-resume-hint").display = success
         command.display = success
         command.update(Text(self._resume_command))
         self.query_one("#fork-session-copy-row", HorizontalGroup).display = success
@@ -202,7 +223,15 @@ class ForkSessionDialog(BaseDialog[ForkSessionResult | None]):
 
     @property
     def _resume_command(self) -> str:
-        return f"{APP_COMMAND} -s {self._fork_id}"
+        # A portable command uses public options only. Preserve a requested
+        # process sandbox even when the next terminal has a different environment.
+        selection = self._sandbox_selection
+        command = f"{APP_COMMAND} -s {self._fork_id}"
+        if selection is not None and selection.backend == SandboxBackend.PROCESS and selection.enabled:
+            return f"{command} --sandbox"
+        if guard.startup_file_flag() is False:
+            return f"{command} --no-sandbox"
+        return command
 
     @on(Button.Pressed, "#fork-session-copy")
     def _on_copy(self, event: Button.Pressed) -> None:
@@ -225,11 +254,21 @@ class ForkSessionDialog(BaseDialog[ForkSessionResult | None]):
         target = self._tab_target
         try:
             if target:
-                self._open_error = await target.open(self._fork_id, self._cwd)
+                if self._sandbox_selection is not None:
+                    self._open_error = await target.open(
+                        self._fork_id, self._cwd, sandbox_selection=self._sandbox_selection
+                    )
+                else:
+                    self._open_error = await target.open(self._fork_id, self._cwd)
                 if self._open_error:
                     self._tab_target = None
             else:
-                await launch_new_chrys_window(self._fork_id, cwd=self._cwd)
+                if self._sandbox_selection is not None:
+                    await launch_new_chrys_window(
+                        self._fork_id, cwd=self._cwd, sandbox_selection=self._sandbox_selection
+                    )
+                else:
+                    await launch_new_chrys_window(self._fork_id, cwd=self._cwd)
                 self._open_error = None
         except TerminalLaunchError as exc:
             self._open_error = exc.display_message or sanitize_legacy_scalar(str(exc))

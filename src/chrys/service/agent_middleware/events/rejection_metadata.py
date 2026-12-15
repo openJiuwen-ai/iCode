@@ -27,8 +27,8 @@ def rejection_result_metadata(metadata: Any) -> dict[str, Any]:
         TOOL_FAILED_METADATA_KEY: True,
         TOOL_ERROR_MESSAGE_METADATA_KEY: message,
     }
-    if source == "hook":
-        result[TOOL_ERROR_KIND_METADATA_KEY] = "hook_denied"
+    if source in {"hook", "sandbox"}:
+        result[TOOL_ERROR_KIND_METADATA_KEY] = f"{source}_denied"
     elif source == "approval_invalidated":
         result[TOOL_ERROR_KIND_METADATA_KEY] = "approval_invalidated"
     elif source == "approval_unanswered":
@@ -44,7 +44,7 @@ def rejection_source(metadata: Any) -> str:
     if not isinstance(metadata, dict):
         return ""
     source = metadata.get(_REJECTION_SOURCE_KEY)
-    return source if source in {"user", "hook", "approval_invalidated", "approval_unanswered"} else ""
+    return source if source in {"user", "hook", "sandbox", "approval_invalidated", "approval_unanswered"} else ""
 
 
 def hook_confirmation(metadata: Any) -> str:
@@ -64,6 +64,8 @@ def rejection_message(metadata: Any, source: str) -> str:
             return message
     if source == "hook":
         return "Tool execution was blocked by hook."
+    if source == "sandbox":
+        return "Tool execution was blocked by sandbox."
     if source == "approval_invalidated":
         return "Tool arguments changed after approval."
     if source == "approval_unanswered":

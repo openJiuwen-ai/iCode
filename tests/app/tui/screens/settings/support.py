@@ -21,8 +21,10 @@ from chrys.foundation.config.spec import ChoiceProvider, SettingOrigin, Source, 
 from chrys.foundation.i18n import MessageRef
 from tests.support.waiting import wait_for
 
-ROW_COUNT = sum(len(section.rows) for tab in TABS if tab.id != NOTIFICATIONS_TAB_ID for section in tab.sections)
-"""Setting rows across every tab; the notifications tab is a pane of its own."""
+
+def row_count() -> int:
+    """Count visible rows across tabs, excluding the dedicated notifications pane."""
+    return sum(len(section.rows) for tab in TABS if tab.id != NOTIFICATIONS_TAB_ID for section in tab.visible_sections)
 
 
 class StubNotificationPorts:
@@ -164,6 +166,9 @@ class StubPorts:
             return self.desired[key]
         return dataclasses.asdict(self.loaded.settings)[field_names_by_key(Settings)[key]]
 
+    def sandbox_edit_pending(self) -> bool:
+        return "sandbox.backend" in self.desired
+
     def restart_pending_keys(self) -> frozenset[str]:
         return self.restart_pending
 
@@ -206,7 +211,7 @@ def env_origin() -> SettingOrigin:
 
 def every_tab_projected(dialog: SettingsDialog) -> bool:
     """Every row and the notifications pane show their values, the later tabs included."""
-    return len(dialog.rows()) == ROW_COUNT and any(pane.projected for pane in dialog.query(NotificationsPane))
+    return len(dialog.rows()) == row_count() and any(pane.projected for pane in dialog.query(NotificationsPane))
 
 
 async def wait_for_every_tab(dialog: SettingsDialog, pilot: Any) -> None:
@@ -215,12 +220,12 @@ async def wait_for_every_tab(dialog: SettingsDialog, pilot: Any) -> None:
 
 
 __all__ = [
-    "ROW_COUNT",
     "Host",
     "StubNotificationPorts",
     "StubPorts",
     "StubSessionStorage",
     "env_origin",
     "every_tab_projected",
+    "row_count",
     "wait_for_every_tab",
 ]

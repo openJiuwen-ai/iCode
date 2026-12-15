@@ -626,6 +626,34 @@ async def test_the_stock_fallback_reads_a_relative_command_from_the_cwd(tmp_path
     assert forwarded.cwd == str(tmp_path)
 
 
+async def test_stock_fallback_uses_server_paths_only_during_spawn(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    from mcp.client.stdio import StdioServerParameters
+
+    from chrys.foundation import guard
+
+    server = StdioServerParameters(command="example", cwd=str(tmp_path), args=["a"])
+    launch = MagicMock()
+    with patch.object(guard, "current", return_value=launch):
+        async with (
+            _stock_client_fallback(),
+            tolerant_stdio_client(
+                server, sandbox_read_paths=[os.path.join("..", "data")], sandbox_write_paths=["logs"], inherit_env=False
+            ),
+        ):
+            launch.launching_configured.assert_called_once_with(
+                "example",
+                ["a"],
+                str(tmp_path),
+                env=server.env,
+                reads=[str(tmp_path / ".." / "data")],
+                writes=[str(tmp_path / "logs")],
+                workspace_roots=(),
+            )
+            launch.launching_configured.return_value.__exit__.assert_called_once()
+
+
 async def test_the_stock_fallback_names_a_missing_cwd_before_spawning(tmp_path: Path) -> None:
     from mcp.client.stdio import StdioServerParameters
 

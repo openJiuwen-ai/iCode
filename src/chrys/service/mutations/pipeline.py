@@ -10,14 +10,17 @@ duplicated mutation-tracking code.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import threading
 import time
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING
 
+from chrys.foundation import guard
 from chrys.foundation.platform.paths import resolve_workspace_path
 from chrys.foundation.util.once_close import finish_close
 from chrys.service.mutations.coordination import canonical_key, fold_case
@@ -39,6 +42,7 @@ from chrys.service.mutations.types import (
 from chrys.service.tools.background import BACKGROUND_DIR_NAME
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Generator
     from contextvars import Token
 
     from chrys.service.mutations.coordination import MutationCoordinator
@@ -63,6 +67,7 @@ class MutationContext:
 
     tool_operation_id: str | None = None
     file_mutation: FileMutation | None = None
+    capture_at_publication: bool = False
     # True for calls whose writes only implicit detection can observe
     # (shell / implicit write tools).  Every artifact below is optional —
     # coordination off, non-Git cwd, no heuristic targets, fsatrace
@@ -86,6 +91,7 @@ class MutationContext:
     # that set it, before settlement is handed to a child task.
     trace_file: str | None = None
     trace_token: Token[tuple[str, ...] | None] | None = None
+    observe: guard.WorkspaceObserver = field(default_factory=guard.WorkspaceObserver)
 
 
 @dataclass
@@ -156,6 +162,58 @@ def _track_file_mutation_before(
         op = MutationOp.MODIFY
         source = MutationSource.EDIT_FILE
     return tracker.record(resolved, op, source, call_id, tool_operation_id=tool_operation_id)
+
+
+_publication_observer: ContextVar[Callable[[str], contextlib.AbstractContextManager[None]] | None] = ContextVar(
+    "file_publication_observer", default=None
+)
+
+
+def observe_publication(path: str) -> contextlib.AbstractContextManager[None]:
+    """Run inside the filesystem tool's write lock and active path grant."""
+    observer = _publication_observer.get()
+    return observer(path) if observer else contextlib.nullcontext()
+
+
+@contextlib.contextmanager
+def observe_file_writes(
+    ctx: MutationContext | None, tracker: MutationTracker | None, tool_name: str, call_id: str
+) -> Generator[None]:
+    """Bind snapshots to the actual publication without extending a tool grant."""
+    if ctx is None or tracker is None or not (ctx.capture_at_publication or ctx.file_mutation is not None):
+        with _publication_observer.set(None):
+            yield
+        return
+
+    @contextlib.contextmanager
+    def capture(path: str) -> Generator[None]:
+        mutation = ctx.file_mutation or _track_file_mutation_before(
+            tracker, tool_name, {"path": path}, call_id, ctx.workspace_cwd, ctx.tool_operation_id
+        )
+        if mutation is None:
+            yield
+            return
+        ctx.file_mutation = mutation
+        mutation.t_start = mutation.timestamp
+        try:
+            yield
+        except OSError:
+            # A failed atomic publication left the destination untouched. In
+            # particular, a competing creator's file must never be rolled back.
+            mutation.t_end = time.time()
+            tracker.settle_failed_publication(mutation)
+            raise
+        else:
+            mutation.t_end = time.time()
+            try:
+                tracker.record_after(mutation, settled=True)
+            except OSError:
+                # The write has already completed. Leave the endpoint unsettled
+                # for the normal finalizer without changing the tool's result.
+                logger.warning("Could not save the file snapshot at publication", exc_info=True)
+
+    with _publication_observer.set(capture):
+        yield
 
 
 def _track_shell_scan_before(
@@ -263,12 +321,12 @@ def _git_calibration_scope_paths(cwd: str, workspace_cwd: str | None) -> list[st
 async def _track_git_capture_before(
     tracker: MutationTracker,
     args: dict,
-    workspace_cwd: str | None = None,
-    capture: ShellCapture | None = None,
+    ctx: MutationContext,
 ) -> GitDiffCalibrator | None:
     """Capture git state before a shell command for implicit change detection."""
     from chrys.service.mutations.git_calibrator import GitDiffCalibrator
 
+    workspace_cwd, capture = ctx.workspace_cwd, ctx.shell_capture
     raw_cwd = args.get("workdir") or args.get("cwd") or workspace_cwd
     cwd = resolve_workspace_path(raw_cwd, base_cwd=workspace_cwd) if raw_cwd else resolve_workspace_path(".")
 
@@ -288,7 +346,7 @@ async def _track_git_capture_before(
         return cal
 
     try:
-        return await asyncio.get_running_loop().run_in_executor(None, _capture)
+        return await asyncio.get_running_loop().run_in_executor(None, ctx.observe(_capture))
     except Exception:
         logger.debug("Git calibration capture_before failed", exc_info=True)
         tracker.note_shell_detection_truncated(capture)
@@ -296,6 +354,7 @@ async def _track_git_capture_before(
 
 
 async def _track_git_calibrate_after(
+    ctx: MutationContext,
     calibrator: GitDiffCalibrator,
     same_call_paths: set[str],
 ) -> list[_ShellObservation]:
@@ -317,7 +376,7 @@ async def _track_git_calibrate_after(
         ]
 
     try:
-        return await asyncio.get_running_loop().run_in_executor(None, _calibrate)
+        return await asyncio.get_running_loop().run_in_executor(None, ctx.observe(_calibrate))
     except Exception:
         logger.debug("Git calibration detect_implicit failed", exc_info=True)
         calibrator.mark_detection_truncated()
@@ -512,6 +571,41 @@ def _read_shell_snapshots(
 # ---------------------------------------------------------------------------
 
 
+async def _acquire_for_prepare[T](acquire: Callable[[], T | None], release: Callable[[T], None]) -> T | None:
+    """Transfer a resource from the executor to preparation, or release it on cancellation.
+
+    Cancelling the await leaves a running worker alone. Whichever side sees
+    both the resource and the cancellation owns cleanup, outside the lock.
+    """
+    lock = threading.Lock()
+    abandoned = False
+    result: T | None = None
+
+    def worker() -> T | None:
+        nonlocal result
+        value = acquire()
+        with lock:
+            if not abandoned:
+                result = value
+                return value
+        if value is not None:
+            release(value)
+        return None
+
+    try:
+        return await asyncio.get_running_loop().run_in_executor(None, worker)
+    except BaseException:
+        with lock:
+            abandoned = True
+            orphan = result
+        if orphan is not None:
+            try:
+                release(orphan)
+            except Exception:
+                logger.debug("Could not release abandoned mutation tracking resource", exc_info=True)
+        raise
+
+
 async def prepare_mutation_tracking(
     tracker: MutationTracker | None,
     tool_name: str,
@@ -521,12 +615,15 @@ async def prepare_mutation_tracking(
     workspace_cwd: str | None = None,
     coordinator: MutationCoordinator | None = None,
     tool_operation_id: str | None = None,
+    session_id: str | None = None,
 ) -> MutationContext:
     """Capture pre-execution mutation state.
 
     Call this before publishing the start event and executing the tool.
     """
-    ctx = MutationContext(workspace_cwd=workspace_cwd, tool_operation_id=tool_operation_id)
+    ctx = MutationContext(
+        workspace_cwd=workspace_cwd, tool_operation_id=tool_operation_id, observe=guard.WorkspaceObserver(session_id)
+    )
     if tracker is None:
         return ctx
 
@@ -544,37 +641,9 @@ async def prepare_mutation_tracking(
         cwd = resolve_workspace_path(raw_cwd, base_cwd=workspace_cwd) if raw_cwd else resolve_workspace_path(".")
         scope = _git_calibration_scope_paths(cwd, workspace_cwd)
         ctx.window_opened_at = time.time()
-        # A cancellation landing exactly on this await abandons the
-        # executor call, but the thread may still open (or already have
-        # opened) the window — with the id lost to every abort path, it
-        # would advertise a live command until shutdown.  The handshake
-        # makes exactly one side close it: the thread publishes the id
-        # under the lock unless the await was abandoned first, in which
-        # case the thread closes its own window.
-        window_lock = threading.Lock()
-        window_state: dict[str, str | bool | None] = {"id": None, "abandoned": False}
-
-        def _open_window() -> str | None:
-            wid = coordinator.open_window(scope, fallback_root=workspace_cwd)
-            with window_lock:
-                if not window_state["abandoned"]:
-                    window_state["id"] = wid
-                    return wid
-            coordinator.close_window(wid)
-            return None
-
-        try:
-            ctx.window_id = await loop.run_in_executor(None, _open_window)
-        except BaseException:
-            with window_lock:
-                window_state["abandoned"] = True
-                orphaned = window_state["id"]
-            if isinstance(orphaned, str):
-                try:
-                    coordinator.close_window(orphaned)
-                except Exception:
-                    logger.debug("Orphaned window close failed", exc_info=True)
-            raise
+        ctx.window_id = await _acquire_for_prepare(
+            partial(coordinator.open_window, scope, fallback_root=workspace_cwd), coordinator.close_window
+        )
 
     # Everything below the window open runs guarded: a cancellation
     # landing on any of these awaits would propagate before the caller
@@ -587,16 +656,29 @@ async def prepare_mutation_tracking(
         # untouched).  ShellTools has no session-dir access — this is the
         # handoff point.  The first call pays a one-shot binary probe.
         if is_shell:
-            allocation = await loop.run_in_executor(None, allocate_trace_file, tracker.store.mutations_dir)
+            allocation = await _acquire_for_prepare(
+                partial(allocate_trace_file, tracker.store.mutations_dir),
+                lambda reserved: discard_trace_file(reserved[1]),
+            )
             if allocation is not None:
                 wrapper_prefix, trace_file = allocation
                 ctx.trace_file = trace_file
                 ctx.trace_token = shell_trace_argv.set(tuple(wrapper_prefix))
 
         # File mutation snapshot (write_file / edit_file)
-        if tool_name in _FILE_TOOLS:
+        # A sandboxed tool can receive its path grant after preparation and
+        # release it before finalization. Choose the capture site once per call.
+        ctx.capture_at_publication = tool_name in _FILE_TOOLS and guard.current().active
+        if tool_name in _FILE_TOOLS and not ctx.capture_at_publication:
             ctx.file_mutation = await loop.run_in_executor(
-                None, _track_file_mutation_before, tracker, tool_name, args, call_id, workspace_cwd, tool_operation_id
+                None,
+                ctx.observe(_track_file_mutation_before),
+                tracker,
+                tool_name,
+                args,
+                call_id,
+                workspace_cwd,
+                tool_operation_id,
             )
             if ctx.file_mutation is not None:
                 # Tight write-interval lower bound: record() runs pre-write.
@@ -604,10 +686,10 @@ async def prepare_mutation_tracking(
 
         # Git calibration + shell heuristic scan
         if is_shell or tool_name in _IMPLICIT_WRITE_TOOLS:
-            ctx.git_calibrator = await _track_git_capture_before(tracker, args, workspace_cwd, ctx.shell_capture)
+            ctx.git_calibrator = await _track_git_capture_before(tracker, args, ctx)
             if is_shell:
                 ctx.shell_scan_before = await loop.run_in_executor(
-                    None, _track_shell_scan_before, tracker, args, workspace_cwd, ctx.shell_capture
+                    None, ctx.observe(_track_shell_scan_before), tracker, args, workspace_cwd, ctx.shell_capture
                 )
     except BaseException:
         abort_mutation_tracking(ctx, coordinator, tracker=tracker, may_have_run=False)
@@ -641,14 +723,14 @@ async def finalize_mutation_tracking(
 
     # Capture after-content for file mutations (for DiffView replay)
     if ctx.file_mutation is not None:
-        # The tool has returned, so this endpoint is final.
-        await loop.run_in_executor(None, partial(tracker.record_after, ctx.file_mutation, settled=True))
-        # Tight write-interval upper bound: the disk write happened
-        # during tool execution, strictly before this stamp.
-        ctx.file_mutation.t_end = time.time()
+        if not ctx.file_mutation.settled:
+            await loop.run_in_executor(
+                None, ctx.observe(partial(tracker.record_after, ctx.file_mutation, settled=True))
+            )
+            ctx.file_mutation.t_end = time.time()
         result.file_changed_at = ctx.file_mutation.changed_at
         before_text, after_text, before_missing, after_missing = await loop.run_in_executor(
-            None, _read_file_snapshot_with_status, tracker, ctx.file_mutation
+            None, ctx.observe(_read_file_snapshot_with_status), tracker, ctx.file_mutation
         )
         result.file_snapshot = (before_text, after_text)
         result.file_before_missing = before_missing
@@ -670,9 +752,13 @@ async def finalize_mutation_tracking(
     if ctx.implicit_detection:
         shell_mutations = await _finish_shell_capture(tracker, ctx, call_id, coordinator, tool_errored)
         if shell_mutations:
-            result.shell_snapshots = await loop.run_in_executor(None, _read_shell_snapshots, tracker, shell_mutations)
+            result.shell_snapshots = await loop.run_in_executor(
+                None, ctx.observe(_read_shell_snapshots), tracker, shell_mutations
+            )
     elif coordinator is not None:
-        await loop.run_in_executor(None, _coordinate_after_detection, tracker, ctx, coordinator, tool_errored, [])
+        await loop.run_in_executor(
+            None, ctx.observe(_coordinate_after_detection), tracker, ctx, coordinator, tool_errored, []
+        )
 
     return result
 
@@ -735,7 +821,7 @@ async def _record_completed_shell(
     if ctx.shell_scan_before is not None:
         try:
             observations, truncated = await loop.run_in_executor(
-                None, _track_shell_scan_after, ctx.shell_scan_before, tracker
+                None, ctx.observe(_track_shell_scan_after), ctx.shell_scan_before, tracker
             )
         except OSError:
             logger.debug("Shell after-scan failed", exc_info=True)
@@ -743,14 +829,16 @@ async def _record_completed_shell(
 
     if ctx.git_calibrator is not None:
         same_call_paths = {observation.path for observation in observations}
-        observations.extend(await _track_git_calibrate_after(ctx.git_calibrator, same_call_paths))
+        observations.extend(await _track_git_calibrate_after(ctx, ctx.git_calibrator, same_call_paths))
         truncated |= ctx.git_calibrator.detection_truncated
 
     mutations, proven = await loop.run_in_executor(
-        None, _settle_shell_observations, tracker, ctx, observations, call_id, truncated
+        None, ctx.observe(_settle_shell_observations), tracker, ctx, observations, call_id, truncated
     )
     if coordinator is not None:
-        await loop.run_in_executor(None, _coordinate_after_detection, tracker, ctx, coordinator, tool_errored, proven)
+        await loop.run_in_executor(
+            None, ctx.observe(_coordinate_after_detection), tracker, ctx, coordinator, tool_errored, proven
+        )
     return mutations
 
 
@@ -931,10 +1019,10 @@ def abort_mutation_tracking(
         may_have_run = ctx.shell_capture.accepted
         if not may_have_run:
             ctx.shell_capture.discarded = True
-    if tracker is not None and ctx.file_mutation is not None:
+    if tracker is not None and ctx.file_mutation is not None and not ctx.file_mutation.settled:
         try:
             if may_have_run:
-                tracker.record_after(ctx.file_mutation)
+                ctx.observe(tracker.record_after)(ctx.file_mutation)
             else:
                 tracker.settle_unexecuted(ctx.file_mutation)
         except Exception:

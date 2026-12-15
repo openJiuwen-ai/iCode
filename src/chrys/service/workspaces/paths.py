@@ -5,16 +5,19 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from chrys.foundation.i18n import DisplayPath, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
-from chrys.foundation.models.workspace import path_identity
+from chrys.foundation.models.workspace import path_identity, same_directory
 from chrys.service.mutations.coordination import fold_case
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
+
+    from chrys.foundation.models.workspace import Workspace
 
 PRIMARY_MISSING = msg(
     "workspaces.primary_missing",
@@ -107,3 +110,25 @@ def _split_missing_tail(
 def folders_overlap(first: str, second: str) -> bool:
     """Whether two folder paths are equal or either contains the other."""
     return contains(first, second) or contains(second, first)
+
+
+def resolve_reference_dirs(workspace: Workspace) -> tuple[Workspace, tuple[str, ...]]:
+    working_dirs = []
+    missing = []
+    primary = resolve_workspace_directory(workspace.primary_cwd) if workspace.working_dirs else None
+    for directory in workspace.working_dirs:
+        if (resolved := resolve_workspace_directory(directory.path)) is None:
+            missing.append(directory.path)
+        elif primary is None or not same_directory(resolved, primary):
+            # The same physical folder as the primary, under any spelling, is not an extra root.
+            working_dirs.append(replace(directory, path=resolved))
+    return replace(workspace, working_dirs=working_dirs), tuple(missing)
+
+
+def keeps_workspace_primary(primary: str, target: str, *, resolved_primary: str | None) -> bool:
+    """Use the same exact-path and physical-directory test at launch and restore."""
+    return target == primary or (
+        resolved_primary is not None
+        and (resolved_target := resolve_workspace_directory(target)) is not None
+        and same_directory(resolved_primary, resolved_target)
+    )

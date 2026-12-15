@@ -14,7 +14,6 @@ from chrys.app.tui.widgets.workflow import text
 from chrys.app.tui.widgets.workflow.output import WorkflowOutputText
 from chrys.app.tui.widgets.workflow.records import stored_output_value
 from chrys.service.workflows.artifacts import read_node_output, read_run_source
-from chrys.service.workflows.discovery import read_entry_bytes
 from chrys.service.workflows.layout import run_dir
 from chrys.service.workflows.store import read_run_header, read_run_output, read_run_spec
 
@@ -155,8 +154,7 @@ class WorkflowContent:
                 return read_run_source(run_dir(view.directory, view.run_id))
             if view.preview is None:
                 raise RuntimeError("Reading workflow source requires a run or a preview.")
-            source = view.preview.source
-            return read_entry_bytes(Path(source.canonical_path), source.source_kind)
+            return view.preview.read_current_source()
 
         def current() -> bool:
             panel = self._panel

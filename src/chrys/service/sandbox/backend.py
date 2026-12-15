@@ -422,6 +422,14 @@ async def run_shell(
     """
     if not linux:
         raise SandboxError("Sandbox execution is supported only on Linux.")
+    from chrys.foundation import guard
+
+    if guard.confined():
+        raise SandboxError(
+            "The Shell sandbox cannot be combined with the file-access sandbox. "
+            "To use the Shell sandbox, restart iCode with --no-sandbox. "
+            "To keep the file-access sandbox, set sandbox.enabled to false. The command was not run."
+        )
     if workspace_root is not None:
         _reject_root_mounts(_workspace_mounts(workspace_root, workspace_dirs))
 

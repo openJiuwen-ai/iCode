@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from chrys.foundation import guard
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import OnceClose
 from chrys.service.skills.loader import DEFAULT_RESOURCE_EXTENSIONS, DEFAULT_SEARCH_DEPTH, discover_file_skills
@@ -36,6 +37,7 @@ class _DiscoveryKey:
     script_extensions: tuple[str, ...]
     resource_extensions: tuple[str, ...]
     search_depth: int
+    workspace_roots: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -49,16 +51,17 @@ def _discover(key: _DiscoveryKey) -> _Snapshot:
     outcome = "failed"
     skill_count = failure_count = 0
     try:
-        skills, failures = discover_file_skills(
-            key.paths,
-            script_extensions=key.script_extensions,
-            resource_extensions=key.resource_extensions,
-            search_depth=key.search_depth,
-        )
-        skill_count, failure_count = len(skills), len(failures)
-        # Stage once with discovery, off the event loop: revisions stat every
-        # discovered file and must remain fixed across all consumers of this snapshot.
-        staged = StagedSkillRefresh(skills)
+        with guard.current().workspace_reads(key.workspace_roots):
+            skills, failures = discover_file_skills(
+                key.paths,
+                script_extensions=key.script_extensions,
+                resource_extensions=key.resource_extensions,
+                search_depth=key.search_depth,
+            )
+            skill_count, failure_count = len(skills), len(failures)
+            # Stage once with discovery, off the event loop: revisions stat every
+            # discovered file and must remain fixed across all consumers of this snapshot.
+            staged = StagedSkillRefresh(skills)
         outcome = "discovered"
         return _Snapshot(tuple(staged.skills), tuple(failures))
     finally:
@@ -117,11 +120,14 @@ class SkillDiscoveryScope:
         script_extensions: Sequence[str],
         resource_extensions: Sequence[str] = DEFAULT_RESOURCE_EXTENSIONS,
         search_depth: int = DEFAULT_SEARCH_DEPTH,
+        workspace_roots: tuple[str, ...] = (),
     ) -> tuple[list[Skill], list[SkillLoadFailure]]:
         """Return private mutable data from a shared, revision-stamped snapshot."""
         if self._closed:
             raise RuntimeError("Skill discovery scope is closed")
-        key = _DiscoveryKey(tuple(paths), tuple(script_extensions), tuple(resource_extensions), search_depth)
+        key = _DiscoveryKey(
+            tuple(paths), tuple(script_extensions), tuple(resource_extensions), search_depth, workspace_roots
+        )
         task = self._tasks.get(key)
         if task is None:
             task = asyncio.create_task(run_abandonable("icode-skills", _discover, key))

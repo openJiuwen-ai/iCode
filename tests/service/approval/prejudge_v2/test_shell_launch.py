@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from chrys.foundation import guard
+from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse
 from chrys.foundation.models.session_env import SessionEnvironment
@@ -320,7 +322,9 @@ async def test_uncertified_or_sensitive_bash_source_never_reaches_execution(
         assert [entry["status"] for entry in middleware.drain_decisions()] == ["user_rejected"]
 
 
-@pytest.mark.parametrize("changed", ["source", "dialect", "args", "path", "task"])
+@pytest.mark.parametrize(
+    "changed", ["source", "dialect", "args", "path", "task", "jiuwenbox", "process", "retained-confinement"]
+)
 async def test_bash_approval_invalidates_when_identity_changes(bash_tool, changed, monkeypatch):
     source = "echo approved-source"
     await _write_policy([{"argv_exact": ["echo", "approved-source"]}])
@@ -344,6 +348,14 @@ async def test_bash_approval_invalidates_when_identity_changes(bash_tool, change
         if changed == "source":
             # Simulate a downstream hook changing benign source after approval.
             actual_source = "echo changed-source"
+        if changed in {"jiuwenbox", "process"}:
+            target = ShellTools(
+                SessionEnvironment.capture(),
+                shell=bash_tool.shell,
+                settings=Settings(sandbox_backend=changed, sandbox_enabled=True),
+            )
+        if changed == "retained-confinement":
+            monkeypatch.setattr(guard, "_process_confined", True)
 
         async def launch() -> str:
             return await target.execute(actual_source, reason="Check authorization binding")
@@ -363,6 +375,35 @@ async def test_bash_approval_invalidates_when_identity_changes(bash_tool, change
         assert not requests
         assert metadata[TOOL_ERROR_KIND_METADATA_KEY] == "approval_invalidated"
         assert isolated_shell_call.get() is None
+
+
+@pytest.mark.parametrize("case", ["jiuwenbox", "legacy-process", "retained-confinement", "invalid-backend"])
+async def test_prejudge_leaves_sandbox_shells_to_ordinary_approval(bash_tool, case, monkeypatch, caplog):
+    source = "echo sandboxed"
+    await _write_policy([{"argv_exact": ["echo", "sandboxed"]}])
+    settings = {
+        "jiuwenbox": Settings(sandbox_backend="jiuwenbox", sandbox_enabled=True),
+        "legacy-process": Settings(sandbox_files_enabled=True),
+        "retained-confinement": Settings(sandbox_backend="process", sandbox_enabled=False),
+        "invalid-backend": Settings(sandbox_backend="invalid"),
+    }[case]
+    if case == "retained-confinement":
+        monkeypatch.setattr(guard, "_process_confined", True)
+    tool = ShellTools(SessionEnvironment.capture(), shell=bash_tool.shell, settings=settings).tools()[0]
+    context = FunctionInvocationContext(tool, {"command": source, "reason": "Check sandbox approval routing"})
+    caplog.set_level(logging.INFO, logger="chrys.service.agent_middleware.control.approval.prejudge")
+    reached = False
+
+    async def execute() -> None:
+        nonlocal reached
+        assert isolated_shell_call.get() is None
+        reached = True
+
+    async with _approval(tool, approve=True) as (middleware, _):
+        await middleware.process(context, execute)
+        assert reached
+        assert "route=defer reason=unsupported_shell_configuration" in caplog.text
+        assert all(entry["status"] != "prejudge_approved" for entry in middleware.drain_decisions())
 
 
 @pytest.mark.parametrize("cancel", [False, True], ids=["exception", "cancellation"])
