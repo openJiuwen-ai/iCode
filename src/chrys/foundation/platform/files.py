@@ -128,6 +128,53 @@ def _is_macos() -> bool:
     return get_platform().is_macos
 
 
+def directory_normalizes_unicode(path: str) -> bool:
+    """Recognize local Mac volumes with normalization-insensitive lookup."""
+    if not _is_macos():
+        return False
+
+    import psutil
+
+    try:
+        device = os.stat(path).st_dev
+        mounts = psutil.disk_partitions(all=True)
+    except OSError, psutil.Error:
+        return False
+    # Mount paths may themselves have alternate spellings. Verify the
+    # device instead of inferring the volume from a path prefix.
+    for mount in mounts:
+        if mount.fstype in {"apfs", "hfs"}:
+            try:
+                if os.stat(mount.mountpoint).st_dev == device:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def directory_ignores_case(path: str) -> bool:
+    """Check the filesystem when an entry no longer exists to compare by identity."""
+    if _is_macos():
+        # Darwin's _PC_CASE_SENSITIVE is missing from os.pathconf_names.
+        return cast(Any, os).pathconf(path, 11) == 0
+    if not _is_windows():
+        return False
+
+    # Windows can enable case sensitivity per directory. Query the parent
+    # with FILE_READ_ATTRIBUTES and FILE_FLAG_BACKUP_SEMANTICS.
+    kernel = _windows_file_api().kernel32
+    handle = kernel.CreateFileW(path, 0x80, WINDOWS_SECURE_OPEN_SHARE_MODE, None, 3, 0x02000000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        return False
+    try:
+        flags = wintypes.DWORD()
+        # FileCaseSensitiveInfo (23), FILE_CS_FLAG_CASE_SENSITIVE_DIR (1).
+        ok = kernel.GetFileInformationByHandleEx(handle, 23, ctypes.byref(flags), ctypes.sizeof(flags))
+        return bool(ok) and not flags.value & 1
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def fsync_directory(path: Path) -> None:
     """Best-effort fsync of a directory after an atomic rename."""
     if os.name == "nt":

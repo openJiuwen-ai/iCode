@@ -8,7 +8,11 @@ from pathlib import Path
 
 import pytest
 
-from chrys.app.tui.screens.diff.rollback_modal import _build_cumulative_entries, _exclusion_note_text
+from chrys.app.tui.screens.diff.rollback_modal import (
+    _build_cumulative_entries,
+    _build_preview_state,
+    _exclusion_note_text,
+)
 from chrys.app.tui.screens.diff.screen import _build_period_entries, _build_session_entries
 from chrys.app.tui.screens.main.live_diff import LiveFileMutation, build_live_diff_entries
 from chrys.app.tui.util.diff_labels import is_within_cwd
@@ -53,3 +57,24 @@ def test_diff_and_rollback_keep_physical_entries_inside_alias_cwd(tmp_path: Path
         assert is_within_cwd(entries[0].rel_path)
     note = _exclusion_note_text([(str(target), RollbackExclusionReason.UNRESTORABLE)], str(alias))
     assert "file.txt" in note and "../" not in note and str(real) not in note
+
+
+@pytest.mark.parametrize("ending", [b"final", b"original"])
+def test_cumulative_rollback_previews_the_last_alias_edit(tmp_path: Path, ending: bytes) -> None:
+    target = tmp_path / "Café"
+    alias = tmp_path / "Cafe\u0301"
+    target.write_bytes(b"original")
+    if not alias.exists() or not alias.samefile(target):
+        pytest.skip("requires a normalization-insensitive directory")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    for turn, (path, content) in enumerate(((target, b"middle"), (alias, ending)), 1):
+        tracker.start_turn(turn)
+        row = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, str(turn))
+        assert row is not None
+        path.write_bytes(content)
+        tracker.record_after(row)
+    entries, plan = _build_preview_state(tracker, 0, str(tmp_path))
+    assert plan is not None and plan.paths == {str(target)}
+    assert [(e.before_text, e.after_text) for e in entries] == (
+        [] if ending == b"original" else [("final", "original")]
+    )

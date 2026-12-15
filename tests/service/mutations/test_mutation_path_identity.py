@@ -148,3 +148,126 @@ def test_saved_legacy_alias_keys_are_not_reinterpreted_after_retarget(tmp_path: 
     assert saved is not None and saved.content_hash == SnapshotStore.content_hash(b"original")
     assert tracker.get_original_snapshot(path) is saved
     assert list(tracker.serialize()["snapshots"]) == [key]
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        "edit",
+        "delete",
+        "foreign",
+        "contested",
+        "missing_backup",
+        "hardlink",
+        "delete_unicode",
+        "delete_sigma",
+        "delete_dotted",
+        "delete_sharp_s",
+        "hardlink_unicode",
+    ],
+)
+def test_rollback_across_entry_spellings_after_resume(tmp_path: Path, ending: str) -> None:
+    from chrys.service.mutations.types import MutationProvenance, RollbackExclusionReason
+
+    target = tmp_path / "note.txt"
+    alias = tmp_path / "NOTE.txt"
+    if ending in {"delete_unicode", "hardlink_unicode"}:
+        target, alias = tmp_path / "Café", tmp_path / "Cafe\u0301"
+    if ending == "delete_sigma":
+        target, alias = tmp_path / "Σ.txt", tmp_path / "ς.txt"
+    if ending == "delete_sharp_s":
+        target, alias = tmp_path / "ẞ.txt", tmp_path / "ß.txt"
+    if ending == "delete_dotted":
+        target, alias = tmp_path / "İ.txt", tmp_path / "i\u0307.txt"
+    target.write_bytes(b"original")
+    if not alias.exists() or not alias.samefile(target):
+        pytest.skip("requires a case-insensitive directory")
+    if ending in {"hardlink", "hardlink_unicode"}:
+        (tmp_path / "other").hardlink_to(target)
+    store = SnapshotStore(tmp_path / "session")
+    tracker = MutationTracker(store)
+    for turn, path in enumerate((target, alias), 1):
+        tracker.start_turn(turn)
+        deleting = turn == 2 and ending.startswith("delete")
+        op = MutationOp.DELETE if deleting else MutationOp.MODIFY
+        row = tracker.record(str(path), op, MutationSource.EDIT_FILE, str(turn))
+        assert row is not None
+        if deleting:
+            path.unlink()
+        else:
+            path.write_bytes(b"middle" if turn == 1 else b"final")
+        tracker.record_after(row)
+        if turn == 2 and ending == "foreign":
+            row.provenance = MutationProvenance.FOREIGN
+        if turn == 2 and ending == "contested":
+            row.contested = True
+    tracker = MutationTracker.deserialize(tracker.serialize(), store)
+    if ending == "missing_backup":
+        store.remove_blobs({store.content_hash(b"middle")})
+    plan = tracker.get_rollback_plan(2)
+    if ending in {"foreign", "contested"}:
+        assert plan.exclusions == [(str(target), RollbackExclusionReason(ending))]
+        assert not plan.entries
+    elif ending == "missing_backup":
+        assert plan.blocked_by_missing_backup and not plan.entries
+    else:
+        assert plan.paths == {str(target)}
+        assert len(tracker.rollback_turns({1, 2}, only_paths=plan.paths)) == 1
+        assert target.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("kind", ["file", "hardlink", "symlink"])
+def test_case_sensitive_twins_remain_separate_entries(tmp_path: Path, kind: str) -> None:
+    # Full Unicode folding collides even for distinct directory entries on APFS.
+    first, second = tmp_path / "straße", tmp_path / "strasse"
+    first.write_bytes(b"first")
+    if second.exists():
+        pytest.skip("requires distinct entries whose Unicode case folds match")
+    if kind == "file":
+        second.write_bytes(b"second")
+    elif kind == "hardlink":
+        second.hardlink_to(first)
+    else:
+        from tests.support.symlinks import symlink_or_skip
+
+        symlink_or_skip(second, first)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    for turn, path in enumerate((first, second), 1):
+        tracker.start_turn(turn)
+        assert tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, str(turn))
+    assert tracker.get_rollback_plan(2).paths == {str(first), str(second)}
+
+
+def test_rollback_after_case_variant_directory_is_removed(tmp_path: Path) -> None:
+    first, other = tmp_path / "Dir" / "file", tmp_path / "dir" / "file"
+    first.parent.mkdir()
+    first.write_bytes(b"original")
+    if not other.exists() or not first.samefile(other):
+        pytest.skip("requires a case-insensitive directory")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    row = tracker.record(str(first), MutationOp.MODIFY, MutationSource.WRITE_FILE, "edit")
+    assert row is not None
+    first.write_bytes(b"middle")
+    tracker.record_after(row, settled=True)
+    tracker.start_turn(2)
+    tracker.pre_snapshot([str(other)])
+    other.unlink()
+    other.parent.rmdir()
+    tracker.record(str(other), MutationOp.DELETE, MutationSource.SHELL, "delete")
+    assert tracker.get_rollback_plan(2).paths == {str(first)}
+    assert len(tracker.rollback_turns({1, 2})) == 1
+    assert first.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("normalizes", [False, True])
+def test_missing_names_do_not_assume_multicharacter_case_expansion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, normalizes: bool
+) -> None:
+    from chrys.service.mutations import path_identity
+
+    monkeypatch.setattr(path_identity, "directory_ignores_case", lambda _: True)
+    monkeypatch.setattr(path_identity, "directory_normalizes_unicode", lambda _: normalizes)
+    assert not path_identity.same_directory_entry(str(tmp_path / "ßs"), str(tmp_path / "sß"))
+    assert not path_identity.same_directory_entry(str(tmp_path / "ß"), str(tmp_path / "ss"))
+    assert path_identity.same_directory_entry(str(tmp_path / "ẞΣ"), str(tmp_path / "ßς")) is normalizes

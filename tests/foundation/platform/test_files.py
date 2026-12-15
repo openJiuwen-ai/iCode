@@ -1261,3 +1261,35 @@ def test_windows_secure_open_owner_only_append_forwards_tighten_legacy_permissio
     assert handle.fd == 5151
     assert handle.created is False
     assert calls == [False, True]
+
+
+@pytest.mark.parametrize(("ok", "flags", "expected"), [(True, 0, True), (True, 1, False), (False, 0, False)])
+def test_windows_directory_case_lookup_requires_affirmative_result(
+    monkeypatch: pytest.MonkeyPatch, ok: bool, flags: int, expected: bool
+) -> None:
+    def query(handle, info_class, buffer, _size):
+        assert (handle, info_class) == (42, 23)
+        buffer._obj.value = flags
+        return ok
+
+    kernel = Mock()
+    kernel.CreateFileW.return_value = 42
+    kernel.GetFileInformationByHandleEx.side_effect = query
+    monkeypatch.setattr(files, "_is_macos", lambda: False)
+    monkeypatch.setattr(files, "_is_windows", lambda: True)
+    monkeypatch.setattr(files, "_windows_file_api", lambda: SimpleNamespace(kernel32=kernel))
+    assert files.directory_ignores_case("folder") is expected
+    kernel.CloseHandle.assert_called_once_with(42)
+
+
+@pytest.mark.parametrize(("fstype", "expected"), [("exfat", False), ("apfs", True)])
+def test_unicode_lookup_matches_the_device_even_with_an_aliased_mount(monkeypatch, fstype, expected):
+    import psutil
+
+    mounts = [SimpleNamespace(fstype="apfs", mountpoint="/"), SimpleNamespace(fstype=fstype, mountpoint="/Volumes/USB")]
+    monkeypatch.setattr(files, "_is_macos", lambda: True)
+    monkeypatch.setattr(psutil, "disk_partitions", lambda **_: mounts)
+    fake_os = Mock(wraps=os)
+    fake_os.stat.side_effect = lambda path: SimpleNamespace(st_dev=1 if path == "/" else 2)
+    monkeypatch.setattr(files, "os", fake_os)
+    assert files.directory_normalizes_unicode("/Volumes/usb/project") is expected

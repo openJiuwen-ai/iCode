@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import os
+import re
 import shutil
 import sys
 from collections.abc import Callable
@@ -470,15 +471,52 @@ def _git_config_path(value: str) -> str:
     return "".join(path)
 
 
+def _git_config_true(value: str) -> bool:
+    """Git accepts true words and nonzero signed 32-bit config integers."""
+    if value in {"true", "yes", "on", "1"}:
+        return True
+    number = re.fullmatch(r"([+-]?)(0x[0-9a-f]+|0[0-7]*|[1-9][0-9]*)([kmg]?)", value)
+    if not number:
+        return False
+    sign, digits, suffix = number.groups()
+    base = 16 if digits.startswith("0x") else 8 if digits.startswith("0") else 10
+    digits = digits.removeprefix("0x").lstrip("0")
+    if not digits or len(digits) > 11:
+        return False
+    parsed = int(sign + digits, base) << {"": 0, "k": 10, "m": 20, "g": 30}[suffix]
+    return -(1 << 31) <= parsed < 1 << 31
+
+
+def _module_config(text: str) -> tuple[str | None, bool]:
+    """Read Git's single-line core.worktree and extensions.worktreeConfig settings."""
+    section = ""
+    worktree = None
+    per_worktree = False
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            section = line[1:].partition("]")[0].lower()
+            continue
+        key, sep, value = line.partition("=")
+        key = key.strip().lower()
+        if section == "core" and key == "worktree":
+            worktree = _git_config_path(value.strip())
+        elif section == "extensions" and key == "worktreeconfig":
+            flag = value.partition("#")[0].partition(";")[0].strip().strip('"').lower()
+            per_worktree = not sep or _git_config_true(flag)
+    return worktree, per_worktree
+
+
 def _module_names_back(linked: str, marker: str, read: Callable[[str], str]) -> bool:
-    for line in read(os.path.join(linked, "config")).splitlines():
-        key, _, value = line.partition("=")
-        if key.strip() == "worktree" and value.strip():
-            target = _git_config_path(value.strip())
-            return bool(target) and confine.same_directory(
-                confine.real(os.path.join(linked, target)), confine.real(os.path.dirname(marker))
-            )
-    return False
+    target, per_worktree = _module_config(read(os.path.join(linked, "config")))
+    if per_worktree:
+        # Sparse checkout moves core.worktree here, even after it is disabled.
+        override, _ = _module_config(read(os.path.join(linked, "config.worktree")))
+        if override is not None:
+            target = override
+    if not target:
+        return False
+    return confine.same_directory(confine.real(os.path.join(linked, target)), confine.real(os.path.dirname(marker)))
 
 
 def _linked_git_dirs(marker: str, read: Callable[[str], str]) -> list[str]:

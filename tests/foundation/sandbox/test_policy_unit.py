@@ -893,3 +893,36 @@ def test_user_settings_at_home_are_not_a_workdir_override(tmp_path: Path) -> Non
     _settings_dir(config, "workdir.config_enabled: true\nsandbox.files.enabled: false\n")
     _, settings = bootstrap.resolve_settings(["-C", str(tmp_path), "--sandbox"], config, env={})
     assert settings.enabled and not settings.workdir_off_ignored
+
+
+@pytest.mark.parametrize(
+    ("extension", "common", "local", "expected"),
+    [
+        ("true", "other", "mod", True),
+        ("2", "other", "mod", True),
+        ("-3", "other", "mod", True),
+        ("0x10", "other", "mod", True),
+        ("01k", "other", "mod", True),
+        ("-0", "other", "mod", False),
+        ("08", "other", "mod", False),
+        ("2g", "other", "mod", False),
+        ("2oops", "other", "mod", False),
+        ("true", "mod", "other", False),
+        ("false", "other", "mod", False),
+        ("false", "mod", "other", True),
+        ("true", "mod", None, True),
+    ],
+)
+def test_module_worktree_config_precedence(
+    tmp_path: Path, extension: str, common: str, local: str | None, expected: bool
+) -> None:
+    linked = tmp_path / "metadata"
+    linked.mkdir()
+    (linked / "config").write_text(
+        f"[core]\nworktree = ../{common}\n[extensions]\nworktreeConfig = {extension}\n", encoding="utf-8"
+    )
+    if local is not None:
+        (linked / "config.worktree").write_text(f"[core]\nworktree = ../{local}\n", encoding="utf-8")
+    marker = tmp_path / "mod" / ".git"
+    marker.parent.mkdir()
+    assert policy._module_names_back(str(linked), str(marker), policy._read_small) is expected

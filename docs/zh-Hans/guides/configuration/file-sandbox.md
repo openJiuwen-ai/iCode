@@ -69,7 +69,7 @@ process 后端随 iCode 主安装包提供，只有请求保护时才加载。�
 
 启用 Shell 写入追踪时，iCode 为每条命令分配临时文件，处理完追踪记录后将其删除。如果无法创建临时文件，命令会继续执行并跳过本次追踪。
 
-Git 支持仓库根目录、关联工作树和子模块，包括裸仓库的关联工作树和关联工作树中的子模块。如果工作文件夹是仓库的一个子目录，git 还要读仓库的其他部分，默认不开放；需要的话把仓库根目录加入 `sandbox.files.commands.allow_paths`。
+Git 支持仓库根目录、关联工作树和子模块，包括裸仓库的关联工作树和关联工作树中的子模块。子模块启用稀疏检出后，即使再关闭稀疏检出，iCode 也能识别 Git 保留的工作树专用配置。如果工作文件夹是仓库的一个子目录，git 还要读仓库的其他部分，默认不开放；需要的话把仓库根目录加入 `sandbox.files.commands.allow_paths`。
 
 在 `sandbox.files` 下，建议用 YAML 列表配置 `main.allow_paths`、`commands.allow_paths`、`commands.write_paths` 和 `floor.extra`。每一项代表一条完整路径，路径中的逗号会保留。原有的分隔文本写法仍然有效。修改后执行 `/reload` 会提示需要重启。
 
