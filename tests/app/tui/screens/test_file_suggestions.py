@@ -1158,14 +1158,13 @@ async def test_the_list_completes_the_reference_at_the_end_of_the_draft(
         await wait_for(lambda: popup._values == ["photo.png"], pilot=pilot, description="last reference matched")
         if edit is not None:
             revision = handler._file_query_revision
-            await pilot.press("home")
-            await wait_for(lambda: editor.cursor_location == (0, 0), pilot=pilot, description="before the prose")
-            await pilot.press(*edit, "end")
+            # A burst can queue the edit before Home has bubbled to the app.
+            editor.post_message(events.Key("home", None))
+            _type(editor, edit)
+            editor.post_message(events.Key("end", None))
             await wait_for(
                 lambda: (
-                    editor.text == edit + typed
-                    and handler._file_query_revision > revision
-                    and popup._values == ["photo.png"]
+                    handler._file_query_revision > revision
                     and handler._file_query_pending is None
                     and handler._file_query_worker is not None
                     and handler._file_query_worker.is_finished
@@ -1173,6 +1172,7 @@ async def test_the_list_completes_the_reference_at_the_end_of_the_draft(
                 pilot=pilot,
                 description="query after the edit answered",
             )
+            assert editor.text == edit + typed
             assert popup._values == ["photo.png"]
         await pilot.press("enter")
         assert editor.text == expected
