@@ -171,10 +171,11 @@ jobs:
               tests/service/sandbox/test_backend.py::test_non_linux_does_not_open_a_connection
               tests/service/sandbox/test_supervisor.py::test_non_linux_does_not_spawn_the_launcher
           # Keep settings on the third shard to leave headroom for widget tests.
+          # Limit overlap between app startup, preview subprocesses and full GC.
           - label: macos/1/tui
             artifact: macos-tui-1
             os: macos
-            workers: 6
+            workers: 4
             pytest_args: tests/app/tui/screens/main tests/app/tui/terminal
           - label: macos/2/tui
             artifact: macos-tui-2
@@ -188,7 +189,7 @@ jobs:
           - label: macos/3/tui
             artifact: macos-tui-3
             os: macos
-            workers: 6
+            workers: 4
             pytest_args: >-
               tests/app/tui --ignore=tests/app/tui/screens/main
               --ignore=tests/app/tui/terminal
