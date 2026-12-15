@@ -1164,7 +1164,9 @@ async def test_the_list_completes_the_reference_at_the_end_of_the_draft(
             editor.post_message(events.Key("end", None))
             await wait_for(
                 lambda: (
-                    handler._file_query_revision > revision
+                    editor.cursor_location == (0, len(edit + typed))
+                    and popup.display
+                    and handler._file_query_revision > revision
                     and handler._file_query_pending is None
                     and handler._file_query_worker is not None
                     and handler._file_query_worker.is_finished

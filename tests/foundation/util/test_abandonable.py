@@ -6,6 +6,7 @@ import threading
 import pytest
 
 from chrys.foundation.util.abandonable import run_abandonable
+from tests.support.waiting import wait_for
 
 
 def test_exit_does_not_wait_for_a_held_read() -> None:
@@ -18,7 +19,10 @@ def test_exit_does_not_wait_for_a_held_read() -> None:
 
     async def open_and_quit() -> None:
         read = asyncio.create_task(run_abandonable("test-held-read", held_read))
-        assert await asyncio.to_thread(started.wait, 5)
+        await wait_for(lambda: started.is_set() or read.done(), description="read worker entered")
+        if read.done():
+            await read
+        assert started.is_set() and not read.done()
         read.cancel()
         with pytest.raises(asyncio.CancelledError):
             await read
@@ -29,7 +33,9 @@ def test_exit_does_not_wait_for_a_held_read() -> None:
         assert not finished.is_set()
     finally:
         release.set()
-        assert finished.wait(5)
+        if started.is_set():
+            finished.wait(5)
+    assert finished.is_set()
 
 
 async def test_result_and_error_reach_the_caller() -> None:
