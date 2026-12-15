@@ -11,6 +11,7 @@ from pathlib import Path
 
 from rich.cells import cell_len
 
+from chrys.app.tui.screens.sessions import presenter
 from chrys.app.tui.screens.sessions.presenter import (
     COLUMNS,
     DEFAULT_SORT_COLUMN,
@@ -585,3 +586,44 @@ class TestRankSearchMatches:
         rows = build_workflow_rows(sessions, query="parser")
         assert [(row.meta.session_id, row.prompt_only) for row in rows] == [("wf-1", True)]
         assert set(rows[0].cells) == {column.key for column in WORKFLOW_COLUMNS}
+
+    def test_shared_directory_is_elided_once_per_ranking(self, monkeypatch) -> None:
+        sessions = [
+            _meta("aaa", title="project first", cwd="/work/shared-directory-name-that-is-very-long"),
+            _meta("bbb", minutes_old=1, title="project second", cwd="/work/shared-directory-name-that-is-very-long"),
+            _meta("ccc", minutes_old=2, title="project third", cwd="/work/shared-directory-name-that-is-very-long"),
+            _meta("ddd", minutes_old=3, title="project fourth", cwd="/work/another-long-directory-name-here"),
+        ]
+        calls = 0
+        real_elide = presenter.elide_middle
+
+        def counting(text: str, width: int) -> str:
+            nonlocal calls
+            calls += 1
+            return real_elide(text, width)
+
+        monkeypatch.setattr(presenter, "elide_middle", counting)
+        assert _ranked(sessions, "project") == ["aaa", "bbb", "ccc", "ddd"]
+        assert calls == 2
+        assert _ranked(sessions, "project") == ["aaa", "bbb", "ccc", "ddd"]
+        assert calls == 4
+
+    def test_the_directory_cache_does_not_change_the_ranking(self, monkeypatch) -> None:
+        sessions = [
+            _meta("aaa", title="alpha 项目", cwd="/work/一个非常非常长的中文目录名称用来测试截断"),
+            _meta("bbb", minutes_old=1, title="alpha 🇨🇳", cwd="/work/🇨🇳🇨🇳🇨🇳🇨🇳🇨🇳🇨🇳🇨🇳"),
+            _meta("ccc", minutes_old=2, title="alpha other", cwd="/other/一个非常非常长的中文目录名称用来测试截断"),
+        ]
+        direct = _ranked(sessions, "alpha")
+        calls = 0
+        real_elide = presenter.elide_middle
+
+        def counting(text: str, width: int) -> str:
+            nonlocal calls
+            calls += 1
+            return real_elide(text, width)
+
+        monkeypatch.setattr(presenter, "elide_middle", counting)
+        assert _ranked(sessions, "alpha") == direct == ["aaa", "bbb", "ccc"]
+        # The same directory name under a different parent reuses the same cut.
+        assert calls == 2
