@@ -2,7 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 # Contains code adapted from Textual (MIT License; see NOTICE).
 
-"""Keep source order without walking the entire stylesheet for every node.
+"""Keep source order without hashing the entire stylesheet for every node.
 
 Textual already selects candidate rules by selector name. It then hashes every
 rule in the sheet to recover reverse source order, even on a style cache hit.
@@ -29,11 +29,23 @@ _PATCH = FilePatch(
         indexed = getattr(self, "_chrys_rule_order", None)
         if indexed is None or indexed[0] is not source:
             order = {rule: i for i, rule in enumerate(source)}
-            indexed = self._chrys_rule_order = (source, source.copy(), order)
+            # The selector map can predate the first apply. Only index a
+            # one-to-one match of the current rules and the mapped objects.
+            mapped = {rule for group in rules_map.values() for rule in group}
+            valid = len(order) == len(source) and order.keys() == mapped
+            indexed = self._chrys_rule_order = (source, source.copy(), order if valid else None)
         _, snapshot, order = indexed
-        # Comparing identical references in a list avoids calling RuleSet.__hash__.
-        if len(order) == len(source) and self._rules_map is rules_map and source == snapshot:
-            rules = sorted(limit_rules, key=order.__getitem__, reverse=True)
+        # List comparison avoids hashing unrelated rules. RuleSet compares
+        # by value but hashes by identity, so also check each candidate.
+        positions = None
+        if order is not None and self._rules_map is rules_map and source == snapshot:
+            positions = [
+                i for rule in limit_rules
+                if (i := order.get(rule)) is not None and source[i] is rule
+            ]
+        if positions is not None and len(positions) == len(limit_rules):
+            positions.sort(reverse=True)
+            rules = [source[i] for i in positions]
         else:
             # Preserve duplicates, in-place edits and lazy reparses.
             rules = [rule for rule in reversed(source) if rule in limit_rules]""",
