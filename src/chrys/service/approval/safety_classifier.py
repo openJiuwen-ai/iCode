@@ -1177,13 +1177,13 @@ class ShellReviewReason(StrEnum):
 
 
 def _posix_indirection_review_reason(command: str, *, shell_name: str, depth: int) -> ShellReviewReason | None:
-    if depth >= _MAX_SHELL_SENSITIVE_RECURSION:
-        return None
     _, substitutions = _posix_source_parts(command, decoded_carriers=False)
     payloads: list[_SourcePayload] = [(shell_name, payload) for payload in substitutions if payload is not None]
     payloads.extend(
         _posix_shell_payloads(_posix_command_segments(command), shell_name=shell_name, decoded_carriers=False)
     )
+    if depth >= _MAX_SHELL_SENSITIVE_RECURSION:
+        return ShellReviewReason.UNRESOLVED_SYNTAX if any(isinstance(payload, tuple) for payload in payloads) else None
     reason = None
     for payload in payloads:
         if not isinstance(payload, tuple):

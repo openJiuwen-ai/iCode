@@ -759,3 +759,15 @@ def test_cmd_environment_expansion_still_requires_review():
 )
 def test_wildcards_in_windows_path_arguments_require_review(shell, command, reason):
     assert shell_command_review_reason(command, shell_name=shell) is reason
+
+
+def test_nested_indirection_beyond_recursion_limit_fails_closed():
+    """Shell indirection deeper than _MAX_SHELL_SENSITIVE_RECURSION must require review instead of failing open."""
+    deep_sensitive = """bash -c 'bash -c '\\''bash -c "bash -c printenv"'\\'''"""
+    assert shell_command_review_reason(deep_sensitive, shell_name="bash") is ShellReviewReason.UNRESOLVED_SYNTAX
+    assert shell_command_may_access_sensitive_data(deep_sensitive, shell_name="bash") is True
+
+    # 3 levels deep with a plain non-sensitive leaf still finishes analysis cleanly.
+    three_deep_benign = """bash -c 'bash -c "bash -c echo"'"""
+    assert shell_command_review_reason(three_deep_benign, shell_name="bash") is None
+    assert shell_command_may_access_sensitive_data(three_deep_benign, shell_name="bash") is False
