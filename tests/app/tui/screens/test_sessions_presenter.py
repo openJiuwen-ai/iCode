@@ -627,3 +627,20 @@ class TestRankSearchMatches:
         assert _ranked(sessions, "alpha") == direct == ["aaa", "bbb", "ccc"]
         # The same directory name under a different parent reuses the same cut.
         assert calls == 2
+
+    def test_shared_directory_is_elided_once_across_chat_and_workflow(self, monkeypatch) -> None:
+        chat = _meta("chat-a", title="alpha chat", cwd="/work/a-directory-name-longer-than-the-cap")
+        workflow = _workflow("wf-a", title="alpha wf", input_text="alpha")
+        workflow.primary_cwd = "/other/a-directory-name-longer-than-the-cap"
+        calls = 0
+        real_elide = presenter.elide_middle
+
+        def counting(text: str, width: int) -> str:
+            nonlocal calls
+            calls += 1
+            return real_elide(text, width)
+
+        monkeypatch.setattr(presenter, "elide_middle", counting)
+        sessions: list[SessionMeta] = [chat, workflow]
+        assert _ranked(sessions, "alpha") == ["chat-a", "wf-a"]
+        assert calls == 1
