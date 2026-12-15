@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -944,3 +945,41 @@ def test_prune_old_pyapp_versions_reports_a_removal_that_fails(
     # Only a failed delete is worth another try; retrying a failed open would call it wrongly.
     assert ("first failure" not in out) is retried
     assert "Removed 1 old version" not in out
+
+
+def test_windows_install_to_path_passes_install_dir_via_env_without_substring_match(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Windows PATH update must pass install_dir via env and match exact PATH entries, not -notlike."""
+    src_bin = tmp_path / "source-icode.exe"
+    src_bin.write_bytes(b"binary")
+    # Include PowerShell metacharacters/wildcards to ensure raw interpolation cannot happen.
+    local_app_data = tmp_path / "app$data[1]"
+    expected_install_dir = local_app_data / "chrys" / "bin"
+    recorded: dict[str, object] = {}
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        recorded["cmd"] = cmd
+        recorded["env"] = kwargs.get("env")
+        return subprocess.CompletedProcess(cmd, 0, stdout="Added to user PATH\n", stderr="")
+
+    monkeypatch.setenv("PYAPP", str(src_bin))
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+    monkeypatch.setattr(installer, "get_platform", lambda: SimpleNamespace(is_windows=True))
+    monkeypatch.setattr(installer, "_require_no_running_chrys_instances", lambda: True)
+    monkeypatch.setattr(installer, "_install_command_alias", lambda _src, _dest: None)
+    monkeypatch.setattr(installer, "_prune_old_pyapp_versions", lambda: None)
+    monkeypatch.setattr(installer, "_find_windows_powershell", lambda: "powershell.exe")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    installer.install_to_path()
+
+    cmd = recorded["cmd"]
+    assert isinstance(cmd, list)
+    script = cmd[-1]
+    assert str(expected_install_dir) not in script
+    assert "-notlike" not in script
+    assert "$env:ICODE_INSTALL_DIR" in script
+    env = recorded["env"]
+    assert isinstance(env, dict)
+    assert env["ICODE_INSTALL_DIR"] == str(expected_install_dir)

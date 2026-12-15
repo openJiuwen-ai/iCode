@@ -608,22 +608,27 @@ def install_to_path() -> None:
         # Add to user PATH if not already there
         from chrys.foundation.platform.process import windows_hidden_subprocess_kwargs
 
+        add_user_path_script = (
+            # A failed .NET call ends only its own statement, so without "Stop" a refused
+            # write would still report the entry as added.
+            '$ErrorActionPreference = "Stop"; '
+            '$dir = $env:ICODE_INSTALL_DIR.TrimEnd("\\"); '
+            '$p = [Environment]::GetEnvironmentVariable("Path", "User"); '
+            '$parts = @(if ($p) { $p -split ";" | Where-Object { $_ } }); '
+            'if ($parts | Where-Object { $_.TrimEnd("\\") -eq $dir }) { "Already in PATH" } '
+            "else { "
+            '$updated = (@($dir) + $parts) -join ";"; '
+            '[Environment]::SetEnvironmentVariable("Path", $updated, "User"); '
+            '"Added $dir to user PATH (restart terminal to take effect)" }'
+        )
         result = subprocess.run(
             [
                 _find_windows_powershell(),
                 "-NoProfile",
                 "-Command",
-                (
-                    # A failed .NET call ends only its own statement, so without "Stop" a refused
-                    # write would still report the entry as added.
-                    '$ErrorActionPreference = "Stop"; '
-                    f'$p = [Environment]::GetEnvironmentVariable("Path","User"); '
-                    f'if ($p -notlike "*{install_dir}*") {{ '
-                    f'[Environment]::SetEnvironmentVariable("Path", "{install_dir};$p", "User"); '
-                    f'"Added {install_dir} to user PATH (restart terminal to take effect)" }} '
-                    f'else {{ "Already in PATH" }}'
-                ),
+                add_user_path_script,
             ],
+            env={**os.environ, "ICODE_INSTALL_DIR": str(install_dir)},
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
