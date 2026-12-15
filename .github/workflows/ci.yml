@@ -162,20 +162,20 @@ jobs:
               --ignore=tests/foundation/sandbox/test_syscall_filter.py
               tests/service/sandbox/test_backend.py::test_non_linux_does_not_open_a_connection
               tests/service/sandbox/test_supervisor.py::test_non_linux_does_not_spawn_the_launcher
-          # Main-screen tests take a larger share of macOS time. Pair them
-          # with behaviors here and keep chat with the remaining widgets.
+          # Keep chat history separate from the rest of the screens,
+          # as on Linux and Windows.
           - label: macos/1/tui
             artifact: macos-tui-1
             os: macos
             workers: 4
-            pytest_args: tests/app/tui/screens/main tests/app/tui/terminal tests/app/tui/behaviors
+            pytest_args: tests/app/tui/screens/main tests/app/tui/terminal tests/app/tui/widgets/chat
           - label: macos/2/tui
             artifact: macos-tui-2
             os: macos
             workers: 4
             pytest_args: >-
               tests/app/tui --ignore=tests/app/tui/screens/main
-              --ignore=tests/app/tui/terminal --ignore=tests/app/tui/behaviors
+              --ignore=tests/app/tui/terminal --ignore=tests/app/tui/widgets/chat
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
