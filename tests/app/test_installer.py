@@ -910,6 +910,7 @@ def test_prune_old_pyapp_versions_skips_install_dir_override(
     project_name: str,
     env_var: str,
 ) -> None:
+    _isolate_pyapp_cache(monkeypatch, tmp_path)
     siblings_dir = tmp_path / "pyapp" / project_name / "dist-id"
     current, exe = _make_pyapp_version(siblings_dir, "0.6.11")
     fallback, _ = _make_pyapp_version(siblings_dir, "0.6.10")
