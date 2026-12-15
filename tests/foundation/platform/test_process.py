@@ -103,6 +103,27 @@ def test_signal_process_session_signals_each_session_group(monkeypatch: pytest.M
     assert calls == [(100, 15), (200, 15)]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX session APIs")
+def test_signal_unlinked_session_when_ps_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    def time_out(argv, **kwargs):
+        raise process_mod.subprocess.TimeoutExpired(argv, timeout=kwargs["timeout"])
+
+    calls = []
+    monkeypatch.setattr(process_mod, "_linked_sessions", {})
+    monkeypatch.setattr(process_mod, "_iter_posix_process_statuses", process_mod._iter_ps_process_statuses)
+    monkeypatch.setattr(process_mod.shutil, "which", lambda _name: "/usr/bin/ps")
+    monkeypatch.setattr(process_mod.subprocess, "run", time_out)
+    monkeypatch.setattr(process_mod, "session_processes", lambda sid: {11: 0.0, 12: 0.0, 13: 0.0} if sid == 300 else {})
+    monkeypatch.setattr(process_mod.os, "getpgrp", lambda: 999)
+    monkeypatch.setattr(process_mod.os, "getpgid", lambda pid: 100 if pid in (11, 12) else 200)
+    # The third PID is no longer in the session when the group is checked.
+    monkeypatch.setattr(process_mod.os, "getsid", lambda pid: 300 if pid in (11, 12) else 999)
+    monkeypatch.setattr(process_mod.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)))
+
+    assert process_mod.signal_process_session(300, signal.SIGTERM)
+    assert calls == [(100, signal.SIGTERM)]
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX session APIs (os.getsid) unavailable on Windows")
 def test_signal_process_session_signals_members_of_a_refused_group(monkeypatch: pytest.MonkeyPatch) -> None:
     """macOS may refuse a group signal that each member of the group accepts."""
@@ -1088,7 +1109,8 @@ def test_terminate_process_group_uses_platform_abstraction(monkeypatch: pytest.M
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
 @pytest.mark.parametrize("stub_alive", [True, False])
-def test_linked_group_termination_reaches_each_command_process_once(monkeypatch, stub_alive):
+@pytest.mark.parametrize("empty_listing", [False, True])
+def test_linked_group_termination_reaches_each_command_process_once(monkeypatch, stub_alive, empty_listing):
     stub, command, child = 100001, 100002, 100003
     remaining_stub_group_member = 100004
     statuses = [
@@ -1108,7 +1130,11 @@ def test_linked_group_termination_reaches_each_command_process_once(monkeypatch,
             delivered.append(group)
 
     monkeypatch.setattr(process_mod, "_linked_sessions", {stub: lambda: command})
-    monkeypatch.setattr(process_mod, "_iter_posix_process_statuses", lambda: iter(statuses))
+    by_pid = {status.pid: status for status in statuses}
+    monkeypatch.setattr(process_mod, "_iter_posix_process_statuses", lambda: iter([] if empty_listing else statuses))
+    monkeypatch.setattr(process_mod, "session_processes", lambda sid: dict.fromkeys(by_pid, 0.0) if sid == stub else {})
+    monkeypatch.setattr(process_mod.os, "getpgid", lambda pid: by_pid[pid].pgid)
+    monkeypatch.setattr(process_mod.os, "getsid", lambda pid: by_pid[pid].session_id if pid else 999)
     monkeypatch.setattr(process_mod.os, "killpg", signal_group)
     monkeypatch.setattr(process_mod.os, "kill", lambda pid, signum: delivered.append(pid))
 
@@ -1124,7 +1150,11 @@ def test_linked_group_termination_reaches_stub_when_process_listing_times_out(mo
     def time_out(argv, **kwargs):
         raise process_mod.subprocess.TimeoutExpired(argv, timeout=kwargs["timeout"])
 
+    def unavailable(_sid):
+        raise OSError("process list unavailable")
+
     monkeypatch.setattr(process_mod, "_linked_sessions", {stub: lambda: command})
+    monkeypatch.setattr(process_mod, "session_processes", unavailable)
     monkeypatch.setattr(process_mod, "_iter_posix_process_statuses", process_mod._iter_ps_process_statuses)
     monkeypatch.setattr(process_mod.shutil, "which", lambda _name: "/usr/bin/ps")
     monkeypatch.setattr(process_mod.subprocess, "run", time_out)
