@@ -34,11 +34,6 @@ Source:    https://github.com/Textualize/textual
 Copyright: Copyright (c) 2021 Will McGugan
 License:   MIT (Part 4.1)
 
-In src/chrys/foundation/patches/textual_stylesheet.py, old_fragment
-quotes one line of Stylesheet.apply from Textual 8.2.7 under the MIT
-license (src/textual/css/stylesheet.py). The replacement rule index was
-written for iCode and falls under the Apache License, Version 2.0.
-
 ------------------------------------------------------------------------------
 1.2 textual-serve
 ------------------------------------------------------------------------------
