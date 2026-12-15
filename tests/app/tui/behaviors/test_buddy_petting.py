@@ -9,6 +9,7 @@ from random import Random
 import pytest
 from textual.app import App, ComposeResult
 from textual.css.query import NoMatches
+from textual.screen import Screen
 
 from chrys.app.features.buddy import actions
 from chrys.app.tui.screens.main.commands import SlashCommandActions
@@ -243,6 +244,26 @@ async def test_a_muted_buddy_is_still_petted_and_counted_but_asks_nobody(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_buddy_mount_during_shutdown_skips_timers_and_redraw() -> None:
+    mounted = []
+
+    class MountingPanel(BuddyPanel):
+        def on_mount(self) -> None:
+            # Textual dispatches BuddyPanel.on_mount immediately afterwards.
+            mounted.append(self)
+
+    class Holder(Screen):
+        def compose(self) -> ComposeResult:
+            yield MountingPanel()
+
+    async with App().run_test() as pilot:
+        # Exit before the pushed screen can finish mounting its children.
+        pilot.app.push_screen(Holder())
+    (panel,) = mounted
+    assert panel._timer is None and panel._shiny_timer is None
+
+
+@pytest.mark.asyncio
 async def test_a_pet_count_delivered_during_removal_does_not_redraw_the_panel() -> None:
     actions.hatch(Random(1))
     async with _PanelApp().run_test(size=(42, 40)) as pilot:
@@ -252,10 +273,14 @@ async def test_a_pet_count_delivered_during_removal_does_not_redraw_the_panel() 
         # The worker can resume after pruning begins but before Unmount
         # cancels it. Reproduce that ordering without racing the disk.
         actions.record_pet()
+        ticks = panel._tick_count
         removal = panel.remove()
         panel.reload()
+        panel.refresh_localization()
+        panel._on_tick()
         await removal
         assert panel.buddy == before
+        assert panel._tick_count == ticks
         assert _pets() == before.record.pets + 1
 
 
