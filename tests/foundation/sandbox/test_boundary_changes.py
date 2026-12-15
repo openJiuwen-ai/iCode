@@ -338,20 +338,20 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters
 from chrys.service.mcp._stdio_transport import tolerant_stdio_client
 
-async def read_with(read_paths, path):
+async def read_with(read_paths, targets):
     params = StdioServerParameters(command=sys.executable, args=[os.path.join(WS, "server.py")])
     async with tolerant_stdio_client(params, sandbox_read_paths=read_paths) as (r, w):
         async with ClientSession(r, w) as session:
             await session.initialize()
-            result = await session.call_tool("cat", {"path": path})
-            return result.content[0].text
+            for name, path in targets.items():
+                result = await session.call_tool("cat", {"path": path})
+                results[name] = {"ok": True, "value": result.content[0].text}
 
 async def main():
     target = os.path.join(GRANT, "f.txt")
-    results["configured"] = {"ok": True, "value": await read_with([GRANT], target)}
-    results["other server"] = {"ok": True, "value": await read_with([], target)}
-    results["other folder"] = {"ok": True, "value": await read_with([GRANT], os.path.join(OTHER, "f.txt"))}
-    results["protected"] = {"ok": True, "value": await read_with([FLOOR], os.path.join(FLOOR, "id_rsa"))}
+    await read_with([GRANT], {"configured": target, "other folder": os.path.join(OTHER, "f.txt")})
+    await read_with([], {"other server": target})
+    await read_with([FLOOR], {"protected": os.path.join(FLOOR, "id_rsa")})
 asyncio.run(main())
 """
 

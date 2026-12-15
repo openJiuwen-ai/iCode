@@ -21,6 +21,7 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,9 +39,12 @@ jobs:
       - run: uv run ruff check src/ tests/ scripts/chrys_test.py scripts/check_wheel.py scripts/calibrate_gc_freeze.py scripts/gc_freeze_calibration_math.py scripts/chat_panel_workloads.py hatch_build.py scripts/i18n_mo.py
       - run: uv run ruff format --check src/ tests/ scripts/chrys_test.py scripts/check_wheel.py scripts/calibrate_gc_freeze.py scripts/gc_freeze_calibration_math.py scripts/chat_panel_workloads.py hatch_build.py scripts/i18n_mo.py
 
+  # Allow up to 30 minutes per job. End pytest earlier so type checking
+  # and result uploads have time to run even after a hung worker.
   test_linux:
     name: Unix shard (${{ matrix.label }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -50,36 +54,20 @@ jobs:
             os: linux
             workers: 4
             pytest_args: tests --ignore=tests/architecture --ignore=tests/app/tui
-          # The TUI suite fills three runners, cut the same on every platform
-          # by directory at measured, roughly even points: the main screen's
-          # and terminal tests; widgets', behaviors', themes' and settings';
-          # and the rest, mostly the files directly under screens/, where new
-          # tests land. The third shard takes everything the first two do not
-          # name. Move a cut by the shards' JUnit times when one nears the
-          # step limit.
+          # Balance the two TUI jobs by JUnit time. The second takes all
+          # remaining paths, including new test directories.
           - label: linux/1/tui
             artifact: linux-tui-1
             os: linux
             workers: 4
-            pytest_args: tests/app/tui/screens/main tests/app/tui/terminal
+            pytest_args: tests/app/tui/screens/main tests/app/tui/terminal tests/app/tui/widgets/chat
           - label: linux/2/tui
             artifact: linux-tui-2
             os: linux
             workers: 4
             pytest_args: >-
-              tests/app/tui/widgets tests/app/tui/behaviors
-              tests/app/tui/screens/themes tests/app/tui/screens/settings
-          - label: linux/3/tui
-            artifact: linux-tui-3
-            os: linux
-            workers: 4
-            pytest_args: >-
               tests/app/tui --ignore=tests/app/tui/screens/main
-              --ignore=tests/app/tui/terminal
-              --ignore=tests/app/tui/widgets
-              --ignore=tests/app/tui/behaviors
-              --ignore=tests/app/tui/screens/themes
-              --ignore=tests/app/tui/screens/settings
+              --ignore=tests/app/tui/terminal --ignore=tests/app/tui/widgets/chat
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -124,7 +112,7 @@ jobs:
       # ``gc_calibration`` tests are slow real-App probes covered by the
       # scheduled gc-freeze-calibration workflow, not PR CI.
       - name: Run tests
-        timeout-minutes: 20
+        timeout-minutes: 27
         env:
           CHRYS_TEST_STALL_DIAGNOSTICS: "1"
         run: uv run pytest -q --tb=short --durations=20 --dist=worksteal --junitxml=test-results-${{ matrix.artifact }}.xml -n ${{ matrix.workers }} -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
@@ -144,6 +132,7 @@ jobs:
   test_macos:
     name: Unix shard (${{ matrix.label }})
     runs-on: macos-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -158,11 +147,12 @@ jobs:
               --ignore=tests/foundation --ignore=tests/service/sandbox
               --ignore=tests/service/state --ignore=tests/service/mutations
           # Share the shorter native sandbox job with other filesystem suites.
-          # Bound simultaneous interpreter and file-helper launches on this host.
+          # Each storage test starts two CLI processes in sequence. Limit
+          # concurrent cold starts and the file helpers they spawn.
           - label: macos/sandbox
             artifact: macos-sandbox
             os: macos
-            workers: 4
+            workers: 2
             skip_typecheck: true
             # Seatbelt and Mac filesystem behaviour need a native runner.
             # The Shell backend and seccomp run on Linux. Keep both refusal
@@ -172,32 +162,20 @@ jobs:
               --ignore=tests/foundation/sandbox/test_syscall_filter.py
               tests/service/sandbox/test_backend.py::test_non_linux_does_not_open_a_connection
               tests/service/sandbox/test_supervisor.py::test_non_linux_does_not_spawn_the_launcher
-          # Keep settings on the third shard to leave headroom for widget tests.
-          # Limit overlap between app startup, preview subprocesses and full GC.
+          # Main-screen tests take a larger share of macOS time. Pair them
+          # with behaviors here and keep chat with the remaining widgets.
           - label: macos/1/tui
             artifact: macos-tui-1
             os: macos
             workers: 4
-            pytest_args: tests/app/tui/screens/main tests/app/tui/terminal
+            pytest_args: tests/app/tui/screens/main tests/app/tui/terminal tests/app/tui/behaviors
           - label: macos/2/tui
             artifact: macos-tui-2
-            os: macos
-            # History replays walk large widget trees and collect on completion.
-            # Avoid six workers competing for CPU and memory during those walks.
-            workers: 4
-            pytest_args: >-
-              tests/app/tui/widgets tests/app/tui/behaviors
-              tests/app/tui/screens/themes
-          - label: macos/3/tui
-            artifact: macos-tui-3
             os: macos
             workers: 4
             pytest_args: >-
               tests/app/tui --ignore=tests/app/tui/screens/main
-              --ignore=tests/app/tui/terminal
-              --ignore=tests/app/tui/widgets
-              --ignore=tests/app/tui/behaviors
-              --ignore=tests/app/tui/screens/themes
+              --ignore=tests/app/tui/terminal --ignore=tests/app/tui/behaviors
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -233,7 +211,7 @@ jobs:
       # ``gc_calibration`` tests are slow real-App probes covered by the
       # scheduled gc-freeze-calibration workflow, not PR CI.
       - name: Run tests
-        timeout-minutes: 20
+        timeout-minutes: 27
         env:
           CHRYS_TEST_STALL_DIAGNOSTICS: "1"
         run: uv run pytest -q --tb=short --durations=20 --dist=worksteal --junitxml=test-results-${{ matrix.artifact }}.xml -n ${{ matrix.workers }} -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
@@ -253,12 +231,12 @@ jobs:
   test_windows:
     name: Windows shard (${{ matrix.label }})
     runs-on: windows-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          # The core suite fits one four-vCPU runner; the TUI suite takes the
-          # same cut as Linux and macOS (see test_linux).
+          # Use the same TUI split as Linux.
           - label: windows/core
             artifact: windows-core
             workers: 4
@@ -268,25 +246,14 @@ jobs:
             artifact: windows-tui-1
             workers: 4
             py39: false
-            pytest_args: tests/app/tui/screens/main tests/app/tui/terminal
+            pytest_args: tests/app/tui/screens/main tests/app/tui/terminal tests/app/tui/widgets/chat
           - label: windows/2/tui
             artifact: windows-tui-2
             workers: 4
             py39: false
             pytest_args: >-
-              tests/app/tui/widgets tests/app/tui/behaviors
-              tests/app/tui/screens/themes tests/app/tui/screens/settings
-          - label: windows/3/tui
-            artifact: windows-tui-3
-            workers: 4
-            py39: false
-            pytest_args: >-
               tests/app/tui --ignore=tests/app/tui/screens/main
-              --ignore=tests/app/tui/terminal
-              --ignore=tests/app/tui/widgets
-              --ignore=tests/app/tui/behaviors
-              --ignore=tests/app/tui/screens/themes
-              --ignore=tests/app/tui/screens/settings
+              --ignore=tests/app/tui/terminal --ignore=tests/app/tui/widgets/chat
     steps:
       # Hosted Windows images already disable real-time Defender scanning, so
       # changing Defender settings here is a measured no-op.
@@ -350,7 +317,7 @@ jobs:
       # pytest-timeout's thread method can fail to kill workers blocked in
       # Windows IOCP, so the step also has a hard wall-clock limit.
       - name: Run tests
-        timeout-minutes: 20
+        timeout-minutes: 27
         env:
           CHRYS_TEST_STALL_DIAGNOSTICS: "1"
         # Separate runners give the TUI and core suites independent CPU
@@ -372,6 +339,7 @@ jobs:
   architecture:
     name: Architecture
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -387,7 +355,7 @@ jobs:
           allow-prereleases: true
       - run: uv sync
       - name: Run architecture tests
-        timeout-minutes: 20
+        timeout-minutes: 27
         run: uv run pytest -q --tb=short --durations=20 --junitxml=test-results-architecture.xml -n 0 -m "not integration and not gc_calibration" tests/architecture
       - name: Upload architecture test results
         if: always()
@@ -441,6 +409,7 @@ jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -479,6 +448,7 @@ jobs:
     name: Install wheel (${{ matrix.label }})
     needs: build
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

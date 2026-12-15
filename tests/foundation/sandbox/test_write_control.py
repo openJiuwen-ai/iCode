@@ -807,20 +807,20 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters
 from chrys.service.mcp._stdio_transport import tolerant_stdio_client
 
-async def write_with(writes, path):
+async def write_with(writes, targets):
     params = StdioServerParameters(command=sys.executable, args=[os.path.join(WS, "server.py")])
     async with tolerant_stdio_client(params, sandbox_write_paths=writes) as (r, w):
         async with ClientSession(r, w) as session:
             await session.initialize()
-            result = await session.call_tool("put", {"path": path})
-            return result.content[0].text
+            for name, path in targets.items():
+                result = await session.call_tool("put", {"path": path})
+                results[name] = {"ok": True, "value": result.content[0].text}
 
 async def main():
     H = os.environ["HOME"]
-    results["configured"] = {"ok": True, "value": await write_with([GRANT], os.path.join(GRANT, "n"))}
-    results["other server"] = {"ok": True, "value": await write_with([], os.path.join(GRANT, "m"))}
-    results["other folder"] = {"ok": True, "value": await write_with([GRANT], os.path.join(OTHER, "n"))}
-    results["floor"] = {"ok": True, "value": await write_with([H + "/.config"], H + "/.config/n")}
+    await write_with([GRANT], {"configured": os.path.join(GRANT, "n"), "other folder": os.path.join(OTHER, "n")})
+    await write_with([], {"other server": os.path.join(GRANT, "m")})
+    await write_with([H + "/.config"], {"floor": H + "/.config/n"})
 asyncio.run(main())
 """
 
