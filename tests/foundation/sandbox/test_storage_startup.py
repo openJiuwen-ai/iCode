@@ -31,6 +31,7 @@ pytestmark = needs_kernel
         "env",
         "both",
         "explicit-user",
+        "cli-on",
         "new",
         "invalid",
         "symlink",
@@ -38,6 +39,7 @@ pytestmark = needs_kernel
         "registered-omitted",
         "registered-alias",
         "registered-empty",
+        "registered-empty-short",
     ],
 )
 def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sandbox, case: str) -> None:
@@ -56,12 +58,21 @@ def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sand
     # Vary equivalent CLI spellings across the two independent processes.
     # Each still restores a real session and exercises the same tool checks.
     resume = {
-        "user": "cli-on",
         "registered-omitted": "registered-same",
         "registered-alias": "registered-relative",
-        "registered-empty": "registered-empty-short",
     }.get(case, case)
     for phase, variant in (("prepare", case), ("resume", resume)):
+        # A restored transcript contains the previous tool results. Require
+        # fresh reads and writes even when both runs use the same paths.
+        prefix = "RESUMED_" if phase == "resume" else ""
+        if phase == "resume":
+            (home / "workspace/created.txt").unlink()
+            (home / "workspace/inside.txt").write_text(prefix + "INSIDE_CANARY")
+            (home / "outside/created.txt").unlink(missing_ok=True)
+            (home / "outside/secret.txt").write_text(prefix + "OUTSIDE_CANARY")
+            if case.startswith("registered-"):
+                (home / "reference/created.txt").unlink()
+                (home / "reference/reference.txt").write_text(prefix + "REFERENCE_CANARY")
         try:
             proc = subprocess.run(
                 [
@@ -103,10 +114,10 @@ def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sand
         assert (home / "workspace/created.txt").read_text() == "CREATED_INSIDE"
         assert (home / "outside/created.txt").exists() == (not active)
         transcript = json.dumps(row["tool_messages"])
-        assert "INSIDE_CANARY" in transcript
+        assert prefix + "INSIDE_CANARY" in transcript
         if case.startswith("registered-"):
             assert str(home / "reference") in row["working_dirs"]
-            assert "REFERENCE_CANARY" in transcript
+            assert prefix + "REFERENCE_CANARY" in transcript
             assert (home / "reference/created.txt").read_text() == "REFERENCE_WRITTEN"
             shell_results = [
                 c
@@ -115,9 +126,9 @@ def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sand
                 if c.get("call_id") == "reference-shell" and c.get("type") == "function_result"
             ]
             assert shell_results, row
-            assert "REFERENCE_CANARY" in json.dumps(shell_results), row
+            assert prefix + "REFERENCE_CANARY" in json.dumps(shell_results), row
             assert "[exit_code: 0]" in json.dumps(shell_results), row
-        assert ("OUTSIDE_CANARY" in transcript) == (not active)
+        assert (prefix + "OUTSIDE_CANARY" in transcript) == (not active)
         if active:
             assert "sandbox:" in transcript
             store = home / (".chrys" if case in {"default", "invalid"} else "custom storage")

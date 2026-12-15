@@ -82,6 +82,10 @@ def main() -> None:
         if case.startswith("common-"):
             doc["workdir.config_enabled"] = False
             doc["sandbox"] = {"backend": "process", "enabled": case == "common-enabled"}
+        if case == "cli-on":
+            # Only the CLI flag can enable confinement in this case.
+            doc["workdir.config_enabled"] = False
+            doc["sandbox.files.enabled"] = False
         if case == "explicit-user":
             doc["sandbox.files.enabled"] = True
         plant_owner_only_bytes(config / "settings.yaml", json.dumps(doc).encode())

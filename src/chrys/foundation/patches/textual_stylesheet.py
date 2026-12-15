@@ -28,12 +28,14 @@ _PATCH = FilePatch(
         source = self.rules
         indexed = getattr(self, "_chrys_rule_order", None)
         if indexed is None or indexed[0] is not source:
-            indexed = self._chrys_rule_order = (source, {rule: i for i, rule in enumerate(source)})
-        order = indexed[1]
-        if len(order) == len(source) and self._rules_map is rules_map:
+            order = {rule: i for i, rule in enumerate(source)}
+            indexed = self._chrys_rule_order = (source, source.copy(), order)
+        _, snapshot, order = indexed
+        # Comparing identical references in a list avoids calling RuleSet.__hash__.
+        if len(order) == len(source) and self._rules_map is rules_map and source == snapshot:
             rules = sorted(limit_rules, key=order.__getitem__, reverse=True)
         else:
-            # Preserve duplicate occurrences and the original lazy-parse behaviour.
+            # Preserve duplicates, in-place edits and lazy reparses.
             rules = [rule for rule in reversed(source) if rule in limit_rules]""",
     description="Order candidate CSS rules by their positions in the parsed stylesheet",
 )

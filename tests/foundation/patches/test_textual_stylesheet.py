@@ -30,6 +30,17 @@ def test_equal_specificity_follows_source_order_after_reparse() -> None:
     assert second.styles.color == Color.parse("blue")
 
 
+def test_reordering_the_same_rules_list_changes_the_cascade() -> None:
+    sheet = Stylesheet()
+    sheet.add_source(".first {color: red;} .second {color: blue;}")
+    node = DOMNode(classes="first second")
+    sheet.apply(node)
+    assert node.styles.color == Color.parse("blue")
+    sheet.rules.reverse()
+    sheet.apply(node)
+    assert node.styles.color == Color.parse("red")
+
+
 def test_a_repeated_rule_still_wins_at_its_last_occurrence() -> None:
     sheet = Stylesheet()
     sheet.add_source(".hit {color: red;} .hit {color: blue;}")
@@ -37,6 +48,9 @@ def test_a_repeated_rule_still_wins_at_its_last_occurrence() -> None:
     node = DOMNode(classes="hit")
     sheet.apply(node)
     assert node.styles.color == Color.parse("red")
+    sheet.rules.pop()
+    sheet.apply(node)
+    assert node.styles.color == Color.parse("blue")
 
 
 def test_another_node_does_not_hash_unrelated_rules(monkeypatch: pytest.MonkeyPatch) -> None:
