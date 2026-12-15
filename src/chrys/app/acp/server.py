@@ -1330,7 +1330,7 @@ class ChrysAcpServer:
                 if (session_id, event.request_id) not in self._permission_cancel_tombstones:
                     pending_approvals[event.request_id] = event
             else:
-                await self._request_permission(session_id, event)
+                await self._request_permission(session_id, event, bridge=bridge)
             return
         if isinstance(event, SandboxAccessDenied):
             await self._client_or_error().ext_notification(
@@ -1350,6 +1350,7 @@ class ChrysAcpServer:
             if cancel_key in self._permission_cancel_tombstones:
                 pending_approvals.pop(event.request_id, None)
                 return
+            request = pending_approvals.pop(event.request_id, None)
             await self._client_or_error().ext_notification(
                 "chrys/approval_reviewed",
                 {
@@ -1357,11 +1358,13 @@ class ChrysAcpServer:
                     "requestId": event.request_id,
                     "approved": event.approved,
                     "reason": event.reason,
+                    **({"toolCallId": request.call_id or event.request_id} if request is not None else {}),
+                    **({"triggered": list(event.triggered)} if event.triggered else {}),
+                    **({"failureReason": event.failure_reason} if event.failure_reason else {}),
                 },
             )
-            request = pending_approvals.pop(event.request_id, None)
             if request is not None and not event.approved and cancel_key not in self._permission_cancel_tombstones:
-                await self._request_permission(session_id, request, reason=event.reason)
+                await self._request_permission(session_id, request, reason=event.reason, bridge=bridge)
             return
         if isinstance(event, QuestionToUser):
             await self._request_input(session_id, event)
@@ -2236,7 +2239,14 @@ class ChrysAcpServer:
         response_event.session_id = event.session_id or session_id
         await event_bus.publish(response_event)
 
-    async def _request_permission(self, session_id: str, event: ApprovalRequest, *, reason: str = "") -> None:
+    async def _request_permission(
+        self,
+        session_id: str,
+        event: ApprovalRequest,
+        *,
+        reason: str = "",
+        bridge: AcpEventBridge | None = None,
+    ) -> None:
         client = self._client_or_error()
         remember: ReuseChoice = ""
         event_bus = self._manager.get(session_id).host.event_bus
@@ -2272,6 +2282,7 @@ class ChrysAcpServer:
                 {
                     "toolName": event.tool_name,
                     "toolKind": event.tool_kind or event.presentation_kind,
+                    **({"approvalRequestId": event.request_id} if event.request_id else {}),
                     **({"humanOnly": True} if event.human_only else {}),
                 },
             ),
@@ -2386,6 +2397,15 @@ class ChrysAcpServer:
             else:
                 request_task.cancel()
                 request_task.add_done_callback(_observe_task_exception)
+        if (
+            approved
+            and bridge is not None
+            and (resume_update := bridge.resume_tool_call_update(event.call_id)) is not None
+        ):
+            try:
+                await client.session_update(session_id=session_id, update=resume_update)
+            except Exception:
+                logger.debug("Failed to restore tool card %s to in_progress", event.call_id, exc_info=True)
         await event_bus.publish(
             ApprovalResponse(
                 request_id=event.request_id,

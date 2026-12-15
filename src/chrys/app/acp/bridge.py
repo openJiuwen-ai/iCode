@@ -296,6 +296,20 @@ class AcpEventBridge:
                 update.field_meta = with_chrys_metadata(update.field_meta, turn_meta)
         return updates
 
+    def resume_tool_call_update(self, call_id: str) -> acp_schema.ToolCallProgress | None:
+        """Restore an open main-agent tool card to ``in_progress`` after permission is allowed.
+
+        Returns ``None`` when *call_id* does not name an open main-agent card
+        (sub-agent calls and forwarded ACP permissions own no standard card).
+        """
+        if not call_id or call_id not in self._open_tool_calls:
+            return None
+        update = update_tool_call(call_id, status="in_progress")
+        turn_meta = self._turn_meta()
+        if turn_meta:
+            update.field_meta = with_chrys_metadata(update.field_meta, turn_meta)
+        return update
+
     def _content_chunk(
         self, event: InvocationContentDelta
     ) -> acp_schema.AgentMessageChunk | acp_schema.AgentThoughtChunk:
