@@ -19,7 +19,7 @@ import json
 import logging
 import math
 import weakref
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -34,7 +34,7 @@ from chrys.foundation.text.images import inspect_image_dimensions
 from chrys.foundation.tool_execution_stamp import EXECUTION_STAMP_KEY
 
 from ._content import Content
-from ._types import ChatResponse, Message
+from ._types import ChatResponse, ChatResponseUpdate, Message
 from .exchanges import (
     TOOL_CALL_CONTENT_TYPES,
     Exchange,
@@ -227,6 +227,24 @@ class LastWordsCompleter(Protocol):
         responses the completer subsequently rejects (a refused response
         still spent real tokens).  It must be cheap and non-raising.
         """
+        ...
+
+
+@runtime_checkable
+class LastWordsProgressCompleter(LastWordsCompleter, Protocol):
+    """A LAST_WORDS completer that also offers live response updates."""
+
+    async def complete_last_words_with_updates(
+        self,
+        base_messages: Sequence[Message],
+        instruction: str,
+        *,
+        max_output_tokens: int,
+        on_usage: Callable[[Mapping[str, Any]], None] | None = None,
+        on_update: Callable[[ChatResponseUpdate], Awaitable[None]] | None = None,
+        keep_tool_choice: bool = False,
+    ) -> LastWordsCompletion:
+        """Run the same side call, awaiting the observer for each streamed update."""
         ...
 
 

@@ -22,6 +22,7 @@ from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice
 from openai.types.chat.chat_completion_message import ChatCompletionMessage
 
 from chrys.foundation.errors import ProviderResponseError
+from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 from chrys.foundation.util.chrys_headers import X_SESSION_ID_HEADER
 from chrys.kernel import Content, Message
 from chrys.kernel.client import _ClientLastWordsCompleter, start_with_wire_progress
@@ -52,6 +53,7 @@ from tests.service.context.compaction._last_words_helpers import (
     long_structured_note,
     make_generator,
     retry_collector,
+    status_collector,
     structured_note,
     user,
 )
@@ -1209,6 +1211,44 @@ async def test_a_fallback_reply_that_asks_for_a_tool_is_asked_for_again_and_neve
     assert [(event.attempt, event.reason) for event in retry_events] == [
         (1, "last-words fallback call returned tool-call content")
     ]
+
+
+@pytest.mark.parametrize("extend", [True, False], ids=["live-request", "scoped-slice"])
+async def test_client_completer_publishes_progress_before_the_note_finishes(tmp_path, extend: bool) -> None:
+    status, publish = status_collector()
+    generator = make_generator(tmp_path, publish_status=publish)
+    first, separator, tail = structured_note().partition("\n\n")
+    second = separator + tail
+    note = [_note_chunk(first), _note_chunk(second, finish_reason="stop")]
+    observed: list[int] = []
+
+    async def before_event() -> None:
+        latest = status[-1]
+        if latest.sample is not None:
+            assert latest.stage == "progress"
+            assert latest.sample.arrived_at is not None
+            observed.append(latest.sample.units)
+
+    async with scripted_openai([note], pace=before_event) as wire:
+        client = ChatCompletionsClient(model="model", sdk_client=wire.client)
+        result = await generate(
+            generator,
+            "Current task",
+            None,
+            [],
+            completer=_ClientLastWordsCompleter(client, stream=True, options={}, client_kwargs={}),
+            entry_messages=[user("Earlier task"), Message("assistant", ["Done"]), user("Current task")]
+            if extend
+            else None,
+        )
+
+    assert result == first + second
+    [request] = wire.requests
+    assert (request["messages"][0]["content"] == "Earlier task") is extend
+    tokenizer = MixedLanguageTokenizer()
+    first_units = tokenizer.count_token_units(first)
+    assert observed == [first_units, first_units + tokenizer.count_token_units(second)]
+    assert status[-1].stage == "finished" and status[-1].outcome == "ok"
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["blocking", "streaming"])

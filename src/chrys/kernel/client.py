@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeGuard, T
 from chrys.foundation.errors import ProviderResponseError
 from chrys.foundation.trajectory.context import TRAJECTORY_EXCHANGE_KWARG, ExchangeTrace, side_call_scope
 from chrys.foundation.trajectory.envelope import ActorRole
+from chrys.foundation.util.once_close import close_after_failure
 
 from ._content import normalize_stream_usage
 from ._serialization import SerializationMixin, make_json_safe
@@ -87,10 +88,6 @@ def start_with_wire_progress(awaitable: Awaitable[Any], on_progress: Callable[[]
     """
     with wire_progress_scope(on_progress):
         return asyncio.ensure_future(awaitable)
-
-
-def _report_side_call_update(_update: ChatResponseUpdate) -> None:
-    report_wire_progress()
 
 
 EXHAUSTION_TAIL_KWARG = "exhaustion_tail"
@@ -781,6 +778,24 @@ class _ClientLastWordsCompleter:
         on_usage: Callable[[Mapping[str, Any]], None] | None = None,
         keep_tool_choice: bool = False,
     ) -> LastWordsCompletion:
+        return await self.complete_last_words_with_updates(
+            base_messages,
+            instruction,
+            max_output_tokens=max_output_tokens,
+            on_usage=on_usage,
+            keep_tool_choice=keep_tool_choice,
+        )
+
+    async def complete_last_words_with_updates(
+        self,
+        base_messages: Sequence[Message],
+        instruction: str,
+        *,
+        max_output_tokens: int,
+        on_usage: Callable[[Mapping[str, Any]], None] | None = None,
+        on_update: Callable[[ChatResponseUpdate], Awaitable[None]] | None = None,
+        keep_tool_choice: bool = False,
+    ) -> LastWordsCompletion:
         from chrys.foundation.util.chrys_headers import RequestRole
 
         from .compaction import (
@@ -823,7 +838,7 @@ class _ClientLastWordsCompleter:
         # particular) silent: even if the model ignores the no-tools
         # instruction and the guard below rejects the response, nothing
         # about it may be published or persisted.  It covers the stream
-        # drain too — stream hooks fire during ``get_final_response()``.
+        # drain and the result hooks that run when the stream ends.
         forwarded_kwargs = {
             key: value
             for key, value in self._client_kwargs.items()
@@ -849,16 +864,20 @@ class _ClientLastWordsCompleter:
                     options=side_options,
                     **forwarded_kwargs,
                 )
-                response: ChatResponse[Any]
-                if _is_chat_response_stream(result):
-                    response = await result.with_transform_hook(_report_side_call_update).get_final_response()
+                resolved = result if _is_chat_response_stream(result) else await result
+                if isinstance(resolved, ResponseStream):
+                    try:
+                        # Keep the callback outside the iterator's exhaustion boundary.
+                        async for update in resolved:
+                            report_wire_progress()
+                            if on_update is not None:
+                                await on_update(update)
+                        response = await resolved.get_final_response()
+                    except asyncio.CancelledError, Exception:
+                        await close_after_failure(resolved.aclose())
+                        raise
                 else:
-                    awaited = await result
-                    response = (
-                        await awaited.with_transform_hook(_report_side_call_update).get_final_response()
-                        if isinstance(awaited, ResponseStream)
-                        else awaited
-                    )
+                    response = resolved
         except ProviderResponseError as err:
             # A response the adapter failed consumed provider tokens too.
             if on_usage is not None and err.usage_details:

@@ -10,7 +10,10 @@ resource is released even when every caller gives up waiting.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
+
+_log = logging.getLogger(__name__)
 
 
 async def finish_close[T](work: asyncio.Future[T]) -> T:
@@ -25,6 +28,20 @@ async def finish_close[T](work: asyncio.Future[T]) -> T:
     if cancelled is not None:
         raise cancelled
     return result
+
+
+async def close_after_failure(close: Awaitable[None]) -> None:
+    """Release an abandoned resource without replacing the original failure."""
+
+    async def close_and_log() -> None:
+        try:
+            await close
+        except Exception:
+            # Handle the secondary error inside the task so a waiter
+            # cancellation during close still propagates from finish_close.
+            _log.debug("Resource cleanup failed after an operation error", exc_info=True)
+
+    await finish_close(asyncio.create_task(close_and_log()))
 
 
 class OnceClose:

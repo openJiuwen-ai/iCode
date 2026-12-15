@@ -25,6 +25,7 @@ from chrys.service.context.compaction.last_words import (
 from chrys.service.context.compaction.scoped import ScopedGroup
 from tests.orchestration.invoker._main_pass import fresh_pass
 from tests.service.context.compaction._last_words_helpers import (
+    FakeCompleter,
     generate,
     make_generator,
     retry_collector,
@@ -668,30 +669,92 @@ async def test_last_words_generator_fresh_cancel_in_finished_publish_keeps_origi
 
 
 async def test_last_words_generator_swallows_status_publish_failures(tmp_path):
-    """Status publication is UX-only; a broken publisher must not fail generation."""
-    from chrys.service.context.compaction.last_words import LastWordsGenerator
-    from chrys.service.profiles.models.resolver import default_profile
+    """A broken publisher must not fail generation, including while output streams."""
+    from chrys.kernel import ChatResponse, ChatResponseUpdate, ResponseStream
+    from chrys.service.context.compaction.last_words import CompactionStatus
 
-    class _Response:
-        usage_details = None
-        additional_properties: ClassVar[dict[str, object]] = {}
-        messages: ClassVar[tuple[Message, ...]] = ()
-        finish_reason = None
-        raw_text = structured_note()
+    attempted: list[str] = []
 
-    class _Client:
-        async def get_response(self, *_args, **_kwargs):  # type: ignore[no-untyped-def]
-            return _Response()
+    async def updates():
+        yield ChatResponseUpdate(contents=[Content.from_text(structured_note())], role="assistant")
 
-    async def _publish_status(_status: object) -> None:
+    class Client:
+        async def get_response(self, messages, *, stream, options):
+            assert stream
+            return ResponseStream(updates(), finalizer=ChatResponse.from_updates)
+
+    async def publish(status: CompactionStatus) -> None:
+        attempted.append(status.stage)
         raise RuntimeError("bus is down")
 
-    gen = LastWordsGenerator(profile=default_profile(), log_dir=tmp_path, publish_status=_publish_status)
-    gen._client = _Client()  # type: ignore[assignment]
+    gen = make_generator(tmp_path, publish_status=publish)
+    gen._profile.stream = True
+    gen._client = Client()
 
-    out = await generate(gen, user_request="do X", previous_last_words=None, dropped_messages=[])
+    assert await generate(gen, user_request="do X", previous_last_words=None, dropped_messages=[]) == structured_note()
+    assert attempted == ["started", "progress", "progress", "finished"]
 
-    assert out == structured_note()
+
+async def test_progress_counts_readable_output_once_across_extension_slice_and_fallback(tmp_path):
+    from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
+    from chrys.kernel import ChatResponse, ChatResponseUpdate, LastWordsCompletion, ResponseStream
+
+    statuses, publish = status_collector()
+    gen = make_generator(tmp_path, publish_status=publish)
+    gen._profile.stream = True
+    note = structured_note()
+
+    class Completer(FakeCompleter):
+        async def complete_last_words_with_updates(
+            self, base_messages, instruction, *, max_output_tokens, on_usage, on_update, keep_tool_choice=False
+        ):
+            piece = Content.from_text_reasoning(text="文")
+            await on_update(
+                ChatResponseUpdate(contents=[piece, piece, Content.from_text_reasoning(protected_data="opaque")])
+            )
+            await on_update(ChatResponseUpdate.transport_heartbeat())
+            await on_update(ChatResponseUpdate(contents=[piece, Content.from_text("a")]))
+            # The count is visible before the next provider read. No interim text escapes.
+            assert statuses[-1].sample.units == (85 if keep_tool_choice else 230)
+            if keep_tool_choice:
+                await on_update(ChatResponseUpdate.retry_boundary())
+                assert statuses[-1].sample.arrived_at is None
+                await on_update(ChatResponseUpdate(contents=[piece]))
+                assert statuses[-1].sample.units == 145
+                return LastWordsCompletion("")
+            raise ValueError("use reconstruction")
+
+    async def updates():
+        yield ChatResponseUpdate(contents=[Content.from_text(note)], role="assistant")
+        assert statuses[-1].stage == "progress"
+        assert statuses[-1].sample.units == 230 + MixedLanguageTokenizer().count_token_units(note)
+
+    class Client:
+        async def get_response(self, messages, *, stream, options):
+            assert stream
+            return ResponseStream(updates(), finalizer=ChatResponse.from_updates)
+
+    gen._client = Client()
+    completer = Completer([AssertionError("the request should observe streamed progress")])
+    result = await generate(gen, "task", None, [], entry_messages=[user("task")], completer=completer)
+    assert result == note
+    assert statuses[0].stage == "started" and statuses[-1].stage == "finished"
+    assert len({status.compaction_id for status in statuses}) == 1
+    progress = statuses[1:-1]
+    assert all(s.stage == "progress" and s.last_words == "" for s in progress)
+    total = 230 + MixedLanguageTokenizer().count_token_units(note)
+    assert [(s.sample.units, s.sample.arrived_at is None) for s in progress] == [
+        (60, False),
+        (85, False),
+        (85, True),
+        (145, False),
+        (145, True),
+        (205, False),
+        (230, False),
+        (230, True),
+        (total, False),
+        (total, True),
+    ]
 
 
 async def test_last_words_generator_uses_model_profile_stream_setting(tmp_path):

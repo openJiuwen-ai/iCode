@@ -53,6 +53,7 @@ INVOCATION_EVENTS = (
     events.InvocationToolCallResult,
     events.InvocationProgress,
     events.InvocationCompactionStarted,
+    events.InvocationCompactionProgress,
     events.InvocationCompactionFinished,
     events.InvocationCompactionCommitted,
     events.InvocationRetryAttempt,
@@ -216,6 +217,10 @@ class WorkflowProjector:
         for run in (self.current, self.previous):
             journal = run.journals.get(key) if run is not None else None
             if run is not None and journal is not None:
+                if isinstance(event, events.InvocationCompactionProgress):
+                    if event.origin.session_id == (run.started.session_id or ""):
+                        journal.update_compaction(event.compaction_id, event.sample)
+                    return
                 if isinstance(event, events.InvocationStarted) and event.opening_prompt:
                     run.prompts.setdefault(invocation_id, event.opening_prompt)
                 if isinstance(event, events.InvocationProgress):

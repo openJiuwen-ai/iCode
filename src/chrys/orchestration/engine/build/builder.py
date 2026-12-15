@@ -34,6 +34,7 @@ from chrys.foundation.events.types import (
     AGENT_LOAD_STATUS_SKIPPED,
     AgentRuntimeDetails,
     CompactionFinished,
+    CompactionProgress,
     CompactionStarted,
     InvocationContextPressure,
     InvocationRetryAttempt,
@@ -955,10 +956,15 @@ async def build_agent(
             )
 
         async def _publish_compaction_status(status: CompactionStatus) -> None:
+            if status.sample is not None:
+                await bus.publish(
+                    CompactionProgress(compaction_id=status.compaction_id, sample=status.sample, session_id=session_id)
+                )
+                return
             if status.stage == "started":
                 await bus.publish(CompactionStarted(compaction_id=status.compaction_id, session_id=session_id))
                 return
-            if status.stage == "committed":
+            if status.stage != "finished":
                 # The main agent has a dedicated post-commit signal already
                 # (``on_compaction`` → ToolCompacted); mapping this to
                 # CompactionFinished would publish a bogus second finish.
