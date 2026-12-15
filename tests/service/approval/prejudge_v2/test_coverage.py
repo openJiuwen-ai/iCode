@@ -34,6 +34,16 @@ def test_non_ascii_prefix_prevents_using_heredoc_byte_offsets_as_string_indices(
     assert not analysis.literal_heredocs
 
 
+@pytest.mark.parametrize(("command", "argument"), [("cat", "file"), ("bash", "./script.sh")])
+def test_heredoc_argument_after_opener_is_part_of_the_command(command, argument):
+    header = f"{command} <<'TAG' {argument}"
+    analysis = analyze(f"{header}\nfixture\nTAG\n")
+    assert analysis.coverage is SourceCoverage.PARTIAL
+    (node,) = analysis.executable_nodes
+    assert node.argv == (command, argument)
+    assert node.source_span == (0, len(header))
+
+
 def test_partial_ast_keeps_verified_heredoc_boundaries():
     source = "printf first; cat 3<<-'ONE' | wc\n\tfixture one\n\tONE\ncat <<\"TWO\"\nfixture two\nTWO\nprintf last"
     analysis = analyze(source)

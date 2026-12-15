@@ -1150,6 +1150,9 @@ def _blank_source_spans(command: str, spans: Iterable[tuple[int, int]]) -> str:
     parts: list[str] = []
     offset = 0
     for start, end in sorted(spans):
+        if end <= offset:
+            continue
+        start = max(start, offset)
         parts.append(command[offset:start])
         parts.append(re.sub(r"[^\n]", " ", command[start:end]))
         offset = end
