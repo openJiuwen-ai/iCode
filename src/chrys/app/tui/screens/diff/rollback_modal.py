@@ -10,16 +10,18 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import suppress
-from typing import TYPE_CHECKING, ClassVar, Protocol
+from typing import TYPE_CHECKING, ClassVar, Protocol, Self
 
 from rich.text import Text
-from textual import events, on
+from textual import events
 from textual.binding import Binding
 from textual.containers import HorizontalGroup, VerticalGroup
 from textual.content import Content
+from textual.errors import NoWidget
 from textual.strip import Strip
 from textual.visual import Visual
 from textual.widgets import Button, Static, Tree
+from textual.widgets._select import SelectCurrent, SelectOverlay
 
 from chrys.app.tui.binding_display import CLOSE_BINDING, TOGGLE_VIEW_BINDING, localized_binding
 from chrys.app.tui.i18n import render_str
@@ -106,12 +108,8 @@ _REFRESH_PREVIEW_ERROR = msg(
 _MORE_EXCLUSIONS = msg("tui.rollback.exclusions.more", fallback="+{extra_count} more")
 
 
-# Dismissal payload: ``(target_turn, revert_changes, selected_paths | None)``
-# — or ``None`` on close/cancel.  ``selected_paths`` is ``None`` when the
-# user pressed the plain rollback button (no file revert) and a concrete
-# list of absolute paths when they pressed "& Revert Changes".  An empty
-# list means the user un-checked everything before confirming — still a
-# valid outcome (turns are still popped) and treated as "revert nothing".
+# Dismiss with the target, whether to restore files, and the checked absolute paths.
+# Conversation-only discard carries False and None. Cancelling returns no choice.
 RollbackChoice = tuple[int, bool, list[str] | None]
 
 
@@ -586,6 +584,102 @@ class _RangeNote(Static):
         return self._full if width <= 0 or self._full.cell_len <= width else self._short
 
 
+class _RollbackButton(Button):
+    """Finish the choice before later input can change which files it covers."""
+
+    BINDINGS: ClassVar[list] = [Binding("enter", "press", show=False, priority=True)]
+
+    def press(self) -> Self:
+        if self.is_disabled or not self.display or not self.is_attached:
+            return self
+        screen = self.screen
+        if isinstance(screen, RollbackModal) and self.app.screen is screen:
+            screen.accept_button(self)
+        return self
+
+    def show_press(self) -> None:
+        # Keep Textual's pressed style without posting a second activation.
+        self.disable_messages(Button.Pressed)
+        super().press()
+
+
+class _RevertCheckbox(Checkbox):
+    """Apply bulk toggles in the same input order as individual tree clicks."""
+
+    BINDINGS: ClassVar[list] = [Binding("enter", "toggle_button", show=False, priority=True)]
+
+    def action_toggle_button(self) -> None:
+        screen = self.screen
+        if self.display and not self.is_disabled and isinstance(screen, RollbackModal) and not screen._finishing:
+            self.toggle()
+
+
+class _TurnOverlay(SelectOverlay):
+    """Choose the highlighted turn before a later input can move focus or change files."""
+
+    BINDINGS: ClassVar[list] = [
+        Binding("up", "cursor_up", show=False, priority=True),
+        Binding("down", "cursor_down", show=False, priority=True),
+        Binding("home", "first", show=False, priority=True),
+        Binding("end", "last", show=False, priority=True),
+        Binding("pageup", "page_up", show=False, priority=True),
+        Binding("pagedown", "page_down", show=False, priority=True),
+        Binding("enter", "select", show=False, priority=True),
+    ]
+
+    def suppress_click(self) -> None:
+        # Blur closes the menu. Suppress a second toggle on its header, but
+        # preserve the press when another control took focus.
+        down = self.app._mouse_down_widget
+        if down is not None and self.parent in down.ancestors_with_self:
+            super().suppress_click()
+
+    def focus(self, scroll_visible: bool = True) -> Self:
+        # A deferred focus change would route the next key to the closed picker.
+        self.screen.set_focus(self, scroll_visible=scroll_visible)
+        return self
+
+    def action_select(self) -> None:
+        picker = self.parent
+        if isinstance(picker, _TurnPicker) and picker.expanded and self.highlighted is not None:
+            picker._update_selection(self.UpdateSelection(self.highlighted))
+
+    def _forward_event(self, event: events.Event) -> None:
+        # Keep type-to-search ahead of priority Enter, including pasted key bursts.
+        if isinstance(event, events.Key) and self._type_to_search and event.character and event.is_printable:
+            self._search_reset_timer.reset()
+            self._search_query += event.character
+            if (match := self._find_search_match(self._search_query)) is not None:
+                self.select(match)
+            return
+        if isinstance(event, events.Click):
+            index = event.style.meta.get("option")
+            if index is not None and 0 <= index < self.option_count and not self.is_disabled:
+                self.highlighted = index
+                self.action_select()
+            return
+        super()._forward_event(event)
+
+
+class _TurnPicker(Select[int]):
+    BINDINGS: ClassVar[list] = [Binding("enter,down,up", "show_overlay", show=False, priority=True)]
+
+    def focus(self, scroll_visible: bool = True) -> Self:
+        # Select._update_selection returns focus to the picker. Finish that
+        # handoff before another Tab or click can move focus elsewhere.
+        self.screen.set_focus(self, scroll_visible=scroll_visible)
+        return self
+
+    def compose(self) -> ComposeResult:
+        yield SelectCurrent(self.prompt)
+        yield _TurnOverlay(type_to_search=self._type_to_search).data_bind(compact=Select.compact)
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "show_overlay":
+            return not self.expanded
+        return super().check_action(action, parameters)
+
+
 class _RollbackContent(VerticalGroup):
     """Modal content composed with the shell.
 
@@ -608,7 +702,7 @@ class _RollbackContent(VerticalGroup):
         self._render_message = render_message
 
     def compose(self) -> ComposeResult:
-        select: Select[int] = Select(
+        select = _TurnPicker(
             self._options,
             id="rollback-turn-select",
             value=self._selected_turn,
@@ -620,33 +714,40 @@ class _RollbackContent(VerticalGroup):
             yield Static(_RANGE_NOTE_GLYPH, id="rollback-range-glyph", markup=False)
             yield _RangeNote()
 
-        with VerticalGroup(id="rollback-diff-wrapper"):
+        with VerticalGroup(id="rollback-diff-wrapper", disabled=True):
             yield ChrysLoadingIndicator(id="rollback-loading")
 
         with HorizontalGroup(id="rollback-buttons"):
-            checkbox = Checkbox(
+            checkbox = _RevertCheckbox(
                 self._render_message(_REVERT_FILE_CHANGES.bind(count=0)),
                 value=True,
                 id="revert-checkbox",
+                disabled=True,
             )
             # Hidden until a preview with actual file changes mounts.
             checkbox.display = False
             yield checkbox
             yield Static("", id="rollback-buttons-spacer")
-            yield Button(
+            yield _RollbackButton(
                 self._render_message(ROLLBACK_TITLE.bind()),
                 id="btn-rollback",
                 variant="primary",
                 flat=True,
                 disabled=True,
             )
-            yield Button(self._render_message(_ROLLBACK_CLOSE.bind()), id="btn-close", variant="warning", flat=True)
+            yield _RollbackButton(
+                self._render_message(_ROLLBACK_CLOSE.bind()), id="btn-close", variant="warning", flat=True
+            )
 
 
 class RollbackModal(BaseDialog[RollbackChoice | None]):
     """Compact modal for choosing a rollback target and action."""
 
     BINDINGS: ClassVar[list] = [
+        # Deferred content can have no focus, so navigation belongs to the
+        # screen. Tab must precede activation even when leaving an open menu.
+        Binding("tab", "cycle_focus(1)", show=False, priority=True),
+        Binding("shift+tab", "cycle_focus(-1)", show=False, priority=True),
         localized_binding("escape", "close", CLOSE_BINDING, priority=True),
         # ``space`` mirrors the full /diff screen: toggles split/unified
         # view for the file currently shown in the DiffView.
@@ -721,6 +822,9 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         self._initial_selection = initial_selection
         self._selected_turn: int = initial_selection if initial_selection is not None else self._default_selection()
         self._pane: DiffPeriodPane | None = None
+        self._pending_turn: int | None = None
+        self._preview_press: _RollbackButton | _RevertCheckbox | None = None
+        self._button_accepted = False
         self._content_loading = True
         self._content_ready = False
         self._preview_refreshing = False
@@ -775,7 +879,7 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
                         markup=False,
                     )
                     self._content_loading = False
-                    self.dismiss(None)
+                    self.dismiss_when_topmost(None)
                     return
                 self._apply_loaded_state(state)
                 deferred_content = _RollbackContent(
@@ -792,12 +896,18 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
             if deferred_content is not None:
                 await self._reveal_deferred_content(deferred_content)
             self._content_loading = False
+            self.watch(
+                self.query_one("#revert-checkbox", Checkbox), "value", self._on_revert_checkbox_changed, init=False
+            )
+            picker = self.query_one(Select)
+            self.watch(picker, "expanded", self._sync_confirm_enabled, init=False)
             self._content_ready = True
             # Re-enables the rollback button and refreshes bindings.
             self._set_preview_refreshing(False)
+            self.watch(picker, "value", self._on_turn_changed)
         except RollbackLoadCancelled:
             self._content_loading = False
-            self.dismiss(None)
+            self.dismiss_when_topmost(None)
         except Exception as exc:
             self._content_ready = False
             try:
@@ -846,6 +956,14 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
             return
         with suppress(Exception):
             self.query_one("#btn-rollback", Button).disabled = True
+        # An initial failure leaves no preview worker to follow a new turn.
+        # Changing focus may itself trigger the failing binding refresh.
+        with suppress(Exception):
+            picker = self.query_one(Select)
+            picker.value = self._selected_turn
+            picker.disabled = True
+        with suppress(Exception):
+            self._set_preview_refreshing(False)
         self._set_revert_checkbox_visible(False)
         self._set_empty_layout(True)
         message = Static(
@@ -867,7 +985,7 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
             await remove_children_shielded(loading_state)
             await loading_state.mount(
                 message,
-                Button(
+                _RollbackButton(
                     self._render_message(_ROLLBACK_CLOSE.bind()),
                     id="btn-close",
                     variant="warning",
@@ -890,18 +1008,18 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
 
     def _undo_range(self) -> tuple[int, int]:
         latest = self._current_turn if self._current_turn is not None else max(self._available_turns, default=0) + 1
-        return self._selected_turn + 1, latest
+        target = self._pending_turn if self._pending_turn is not None else self._selected_turn
+        return target + 1, latest
 
-    def _refresh_range_note(self) -> None:
+    def _refresh_range_note(self, *, restore_files: bool) -> None:
         first, last = self._undo_range()
         label = self._render_message(
             _DISCARD_TURN.bind(turn=first) if first == last else _DISCARD_AFTER_TURN.bind(first=first, last=last)
         )
         full = label
-        if self._pane is not None:
-            checkbox = self.query_one("#revert-checkbox", Checkbox)
+        if self._pane is not None and self._pending_turn is None:
             reference = (
-                _RANGE_RESTORE.bind(range=label, turn=first) if checkbox.value else _RANGE_KEEP_FILES.bind(range=label)
+                _RANGE_RESTORE.bind(range=label, turn=first) if restore_files else _RANGE_KEEP_FILES.bind(range=label)
             )
             full = self._render_message(reference)
         self.query_one("#rollback-range-note", _RangeNote).show_note(full, short=label)
@@ -988,24 +1106,35 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
                 release(owner)
 
     async def _refresh_diff_pane(self) -> None:
-        """Load and rebuild the preview for a newly selected turn."""
-        self._preview_failed = False
-        self._set_preview_refreshing(True)
+        """One worker owns the active target, including across projection awaits.
+
+        New requests overwrite just the pending slot. Even a round trip back
+        to the active turn invalidates the in-flight result.
+        """
         try:
-            entries, plan = await self._load_preview_state_guarded()
-            await self._render_diff_pane(entries, plan)
-        except RollbackLoadCancelled:
-            self.dismiss(None)
+            while self._pending_turn is not None and not self._finishing:
+                self._selected_turn = self._pending_turn
+                self._pending_turn = None
+                self._preview_failed = False
+                try:
+                    entries, plan = await self._load_preview_state_guarded()
+                    if self._pending_turn is not None or self._finishing:
+                        continue
+                    await self._render_diff_pane(entries, plan)
+                    if self._pending_turn is None and not self._finishing:
+                        await self.wait_for_refresh()
+                except RollbackLoadCancelled:
+                    self.dismiss_when_topmost(None)
+                    return
+                except Exception as exc:
+                    if self._pending_turn is not None or self._finishing:
+                        continue
+                    self._preview_failed = True
+                    logger.warning("Rollback preview refresh failed", exc_info=True)
+                    await self._show_preview_error(exc)
         except asyncio.CancelledError:
             self._preview_failed = True
             raise
-        except Exception as exc:
-            # The selected target changes before its projection is loaded.  A
-            # failure must therefore invalidate the old pane: otherwise its
-            # checked paths could be confirmed against the new target turn.
-            self._preview_failed = True
-            logger.warning("Rollback preview refresh failed", exc_info=True)
-            await self._show_preview_error(exc)
         finally:
             self._set_preview_refreshing(False)
 
@@ -1073,9 +1202,7 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
                     )
                 )
             await wrapper.mount(*widgets)
-            # Reset checkbox state so the next turn (which may have
-            # changes) starts in a known state.
-            self._sync_revert_checkbox(selected=0, total=0)
+            self._sync_revert_checkbox()
             return
         # ``checkable=True`` renders [x]/[ ] prefixes on every tree
         # entry.  Defaults to all-checked; rebuilding the pane on turn
@@ -1084,6 +1211,7 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         pane = DiffPeriodPane(
             entries,
             checkable=True,
+            on_selection_changed=self._on_preview_selection_changed,
             lazy=True,
             column_titles=(self._render_message(_NOW.bind()), self._render_message(_AFTER_UNDO.bind())),
         )
@@ -1105,16 +1233,32 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         await wrapper.mount(*widgets_with_pane)
         await pane.ensure_initialized()
         self._pane = pane
-        # Fresh pane → every entry starts checked.
-        self._sync_revert_checkbox(selected=len(entries), total=len(entries))
+        self._sync_revert_checkbox()
 
     def _set_preview_refreshing(self, refreshing: bool) -> None:
         """Disable destructive/preview actions while a turn projection is rebuilt."""
+        if self._finishing or not self._composed_live:
+            return
+        if refreshing:
+            self._preview_press = None
         self._preview_refreshing = refreshing
-        with suppress(Exception):
-            self.query_one("#btn-rollback", Button).disabled = refreshing or self._preview_failed
+        for widget in self.query("#rollback-diff-wrapper, #revert-checkbox"):
+            widget.disabled = refreshing
+        self._sync_confirm_enabled()
         if self._content_ready:
             self.refresh_bindings()
+
+    @property
+    def _can_confirm(self) -> bool:
+        if self._finishing or not self._preview_ready:
+            return False
+        picker = self.query_one(Select)
+        return not picker.expanded and picker.value == self._selected_turn
+
+    def _sync_confirm_enabled(self) -> None:
+        # Opening the picker precedes both the option click and the value change.
+        if self._composed_live and not self._finishing:
+            self.query_one("#btn-rollback", Button).disabled = not self._can_confirm
 
     def _set_revert_checkbox_visible(self, visible: bool) -> None:
         """Toggle visibility of the footer revert checkbox."""
@@ -1141,143 +1285,147 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
             return
         container.set_class(empty, "empty")
 
-    def _sync_revert_checkbox(self, *, selected: int, total: int) -> None:
-        """Update the revert checkbox's label to reflect the current count.
+    def _on_preview_selection_changed(self) -> None:
+        if self._preview_ready and not self._finishing:
+            self._sync_revert_checkbox()
 
-        Also auto-flips ``value`` at the edges so the visible state
-        matches what the confirmation button will actually do:
-
-        - ``selected == 0`` → uncheck (nothing to revert, revert=False).
-        - ``selected == total`` → check (every file included).
-
-        Programmatic value changes suppress ``Checkbox.Changed`` at the
-        source so they cannot cascade back onto the tree after this method
-        returns (the tree is the source of truth here).
-        """
-        try:
-            cb = self.query_one("#revert-checkbox", Checkbox)
-        except Exception:
-            return
+    def _sync_revert_checkbox(self) -> None:
+        """Reflect the tree selection without triggering a select-all action."""
+        cb = self.query_one("#revert-checkbox", Checkbox)
+        selected = len(self._pane.selected_paths()) if self._pane is not None else 0
         cb.label = self._render_message(_REVERT_FILE_CHANGES.bind(count=selected))
         with cb.prevent(Checkbox.Changed):
-            if selected == 0 and cb.value:
-                cb.value = False
-            # On turn change (total changed) force-reset value to True so
-            # the user doesn't inherit the previous turn's toggle state.
-            # Heuristic: a new turn always starts with selected == total.
-            if selected == total and total > 0 and not cb.value:
-                cb.value = True
-        self._refresh_range_note()
+            cb.value = selected > 0
+        self._refresh_range_note(restore_files=selected > 0)
 
     def _refresh_button_labels(self) -> None:
         first, last = self._undo_range()
         reference = (
             _DISCARD_CONVERSATION_ONLY.bind()
-            if self._blocked_by_missing_backup
+            if self._blocked_by_missing_backup and self._pending_turn is None
             else _DISCARD_ALL.bind()
-            if self._selected_turn == 0
+            if first == 1
             else _DISCARD_TURN.bind(turn=first)
             if first == last
             else _DISCARD_AFTER_TURN.bind(first=first, last=last)
         )
         self.query_one("#btn-rollback", Button).label = self._render_message(reference)
 
-    @on(Select.Changed, "#rollback-turn-select")
-    async def _on_turn_changed(self, event: Select.Changed) -> None:
-        if event.value is Select.NULL:
+    def _on_turn_changed(self, new_turn: int) -> None:
+        """The non-blank picker only offers valid engine targets."""
+        if self._finishing:
             return
-        new_turn = int(event.value)
-        if new_turn == self._selected_turn:
+        if not self._preview_refreshing and new_turn == self._selected_turn:
             return
-        if new_turn not in self._available_turns or not self._content_ready or self._preview_refreshing:
-            # A change landing before content is ready (or while a
-            # refresh is in flight) cannot be honored.  Either way the
-            # Select must not be left displaying a turn that
-            # ``_selected_turn`` doesn't hold — a silent drop here
-            # desyncs the dropdown from the turn a later confirm
-            # dismisses with.  Snap back to the prior valid target;
-            # ``prevent`` suppresses the recursive ``Select.Changed``
-            # the reassignment would otherwise emit.
-            with self.prevent(Select.Changed):
-                event.select.value = self._selected_turn
-            return
-        self._selected_turn = new_turn
+        self._pending_turn = new_turn
         self._refresh_button_labels()
-        await self._refresh_diff_pane()
-
-    @on(Button.Pressed, "#btn-rollback")
-    def _on_rollback(self, _event: Button.Pressed) -> None:
-        """Confirm handler — decide whether to revert files based on
-        the footer checkbox **and** the tree selection.
-
-        The rule the user asked for: revert iff the checkbox is
-        checked *and* at least one file is selected in the tree.
-        Otherwise fall through to a history-only rollback with no
-        file restoration — matches what the user sees in the
-        checkbox state.
-        """
-        if not self._content_ready or self._preview_refreshing or self._preview_failed:
+        self._refresh_range_note(restore_files=False)
+        if self._preview_refreshing:
             return
-        paths = self._pane.selected_paths() if self._pane is not None else []
-        try:
-            cb = self.query_one("#revert-checkbox", Checkbox)
-            want_revert = bool(cb.value)
-        except Exception:
-            want_revert = False
-        if want_revert and paths and not self._blocked_by_missing_backup:
-            self.dismiss((self._selected_turn, True, paths))
-        else:
-            # No revert — selected_paths is moot, pass ``None`` so the
-            # backend takes the plain-rollback path unambiguously.
-            self.dismiss((self._selected_turn, False, None))
+        self._set_preview_refreshing(True)
+        self.run_worker(self._refresh_diff_pane(), group="rollback-modal-content")
 
-    @on(Button.Pressed, "#btn-close")
-    def _on_close(self, _event: Button.Pressed) -> None:
-        self.dismiss(None)
+    @property
+    def _finishing(self) -> bool:
+        """A button owns the pressed frame, or Escape/backdrop already dismissed the dialog."""
+        return self._button_accepted or self.dismiss_requested
 
-    @on(DiffPeriodPane.SelectionChanged)
-    def _on_selection_changed(self, event: DiffPeriodPane.SelectionChanged) -> None:
-        """Keep the revert-checkbox label in sync with the tree."""
-        event.stop()
-        self._sync_revert_checkbox(selected=event.selected_count, total=event.total_count)
+    @property
+    def _preview_ready(self) -> bool:
+        return self._content_ready and not self._preview_refreshing and not self._preview_failed
 
-    @on(Checkbox.Changed, "#revert-checkbox")
-    def _on_revert_checkbox_changed(self, event: Checkbox.Changed) -> None:
-        """Cascade footer checkbox → every leaf in the tree.
-
-        Clicking the "Revert N file changes" checkbox off should clear
-        the tree selection; clicking it back on should re-select
-        everything. Programmatic writes from ``_sync_revert_checkbox``
-        prevent this message at the source because they already reflect the
-        tree state.
-        """
-        event.stop()
-        if self._pane is None:
+    def accept_button(self, button: _RollbackButton) -> None:
+        """Freeze the first choice now, then dismiss after the native pressed frame."""
+        if self._finishing:
             return
-        self._pane.set_all_checked(bool(event.value))
-        selected, total = self._pane.selection_counts()
-        self._sync_revert_checkbox(selected=selected, total=total)
+        choice: RollbackChoice | None = None
+        if button.id == "btn-rollback":
+            if not self._can_confirm:
+                return
+            paths = self._pane.selected_paths() if self._pane is not None else []
+            restore = bool(paths) and not self._blocked_by_missing_backup
+            choice = (self._selected_turn, restore, paths if restore else None)
+
+        self._button_accepted = True
+        button.show_press()
+        # Queue the button region before the callback, even if the button has not gone idle yet.
+        self.refresh(button.region)
+        if not self.call_after_refresh(self.dismiss_when_topmost, choice):
+            self.dismiss_when_topmost(choice)
+
+    def _forward_event(self, event: events.Event) -> None:
+        # Keep the preview that is about to be painted consistent with the frozen choice.
+        if self._finishing and isinstance(event, events.MouseEvent):
+            return
+        if isinstance(event, events.MouseDown) and event.button == 1:
+            # Footer widgets survive preview replacement. A press may only
+            # finish on the preview it started on, even for a round trip.
+            self._preview_press = None
+            with suppress(NoWidget):
+                pressed, _ = self.get_widget_at(event.screen_x, event.screen_y)
+                if isinstance(pressed, (_RollbackButton, _RevertCheckbox)) and not pressed.is_disabled:
+                    self._preview_press = pressed
+        if isinstance(event, events.Click) and self.app.mouse_captured is None:
+            # Right-click copy runs on MouseDown. Its subsequent Click and
+            # middle clicks must never change the turn or files to restore.
+            if event.button != 1:
+                return
+            target = event.widget
+            if isinstance(target, SelectCurrent) or (target is not None and isinstance(target.parent, SelectCurrent)):
+                picker = self.query_one(_TurnPicker)
+                if not picker.is_disabled:
+                    picker.expanded = not picker.expanded
+                return
+            if target is self:
+                self.on_click(event)
+                return
+            if isinstance(target, _RollbackButton):
+                if target.id == "btn-close" or self._preview_press is target:
+                    target.press()
+                return
+            if isinstance(target, _RevertCheckbox):
+                if self._preview_press is target:
+                    target.action_toggle_button()
+                return
+        super()._forward_event(event)
+
+    def _allow_click_outside_dismiss(self) -> bool:
+        return not self._finishing and super()._allow_click_outside_dismiss()
+
+    def _on_revert_checkbox_changed(self, checked: bool) -> None:
+        """Apply a user toggle to the current pane before a turn change can replace it."""
+        pane = self._pane
+        if self._finishing or pane is None or self._preview_refreshing or bool(pane.selected_paths()) == checked:
+            return
+        pane.set_all_checked(checked)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """Hide and disable preview actions until interactive content is ready."""
-        if action in self._CONTENT_ACTIONS and (
-            not self._content_ready or self._preview_refreshing or self._preview_failed
-        ):
+        if action in self._CONTENT_ACTIONS and not self._preview_ready:
             return False
         return super().check_action(action, parameters)
 
     def _before_dismiss(self, _result: object | None = None) -> None:
-        """Cancel initial preview work before any Esc, button, or backdrop dismissal."""
-        if self._content_loading and self.is_attached:
+        """Cancel initial and subsequent previews on every dismissal path."""
+        if (self._content_loading or self._preview_refreshing) and self.is_attached:
             self.workers.cancel_group(self, "rollback-modal-content")
         super()._before_dismiss(_result)
 
+    def action_cycle_focus(self, direction: int) -> None:
+        if self._finishing:
+            return
+        if direction < 0:
+            self.focus_previous()
+        else:
+            self.focus_next()
+
     def action_close(self) -> None:
-        self.dismiss(None)
+        if not self._finishing:
+            self.dismiss(None)
 
     def action_toggle_view(self) -> None:
         """Space binding — delegate split/unified toggle to the pane."""
-        if self._content_ready and not self._preview_refreshing and not self._preview_failed and self._pane is not None:
+        if not self._finishing and self._preview_ready and self._pane is not None:
             self._pane.toggle_view()
 
     def action_toggle_check(self) -> None:
@@ -1288,7 +1436,7 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         (fully-checked folders flip to unchecked, otherwise everything
         flips on) per the common tri-state convention.
         """
-        if not self._content_ready or self._preview_refreshing or self._preview_failed or self._pane is None:
+        if self._finishing or not self._preview_ready or self._pane is None:
             return
         focused = self.focused
         if not isinstance(focused, Tree):
