@@ -22,7 +22,7 @@ from tests.app.tui.screens.main._workflow_support import start_workflow
 from tests.orchestration.workflows._hosting import make_host, make_workdir, patch_runtime, write_workflow
 from tests.support.tui_app_harness import make_chrys_app
 from tests.support.tui_helpers import click_when_settled
-from tests.support.waiting import wait_for
+from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 
 from ._workflow_support import confirm_workflow_cancel, open_workflow, select_workflow_view
 
@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
     from chrys.app.tui.app import ChrysApp
     from chrys.app.tui.screens.main.screen import MainScreen
+    from chrys.app.tui.widgets.workflow.projector import ObservedRun
     from chrys.orchestration.session_host import ChrysSessionHost
 
 pytestmark = pytest.mark.usefixtures("frozen_earlier_heap")
@@ -54,6 +55,38 @@ class _AwaitingRetry:
     main: MainScreen
     client: MockChatClient
     states: list[events.WorkflowNodeStateChanged]
+
+
+async def _start_at_retry(main: MainScreen, pilot: Pilot) -> ObservedRun:
+    projector = main._workflow.session_view.projector
+    previous = projector.current
+    await start_workflow(pilot)
+
+    def both_branches_ready() -> bool:
+        run = projector.current
+        if run is None or run is previous:
+            return False
+        flaky = run.nodes.get("flaky_check")
+        healthy = run.nodes.get("healthy_check")
+        return (
+            flaky is not None
+            and flaky.state == "awaiting_retry"
+            and healthy is not None
+            and healthy.state == "completed"
+        )
+
+    # These nodes run in parallel. Either can finish its automatic attempts first.
+    await wait_for(
+        both_branches_ready,
+        pilot=pilot,
+        timeout=ENGINE_TURN_TIMEOUT,
+        description="new worker awaiting retry with the healthy branch complete",
+    )
+    run = projector.current
+    assert run is not None and run.finished is None
+    assert run.nodes["flaky_check"].attempt == 2
+    assert "summary" not in run.nodes or run.nodes["summary"].state != "completed"
+    return run
 
 
 @contextlib.asynccontextmanager
@@ -80,14 +113,8 @@ async def _playground_awaiting_retry(tmp_path: Path, monkeypatch: pytest.MonkeyP
             assert main is not None
             await wait_for(lambda: not main._state.run.agent_loading and app.screen is main, pilot=pilot)
             await open_workflow(main, pilot, "test_workflow_playground")
-            await start_workflow(pilot)
-            await wait_for(lambda: any(state.state == "awaiting_retry" for state in states), pilot=pilot, timeout=15)
-            run = main._workflow.session_view.projector.current
-            assert run is not None and run.finished is None
-            assert run.nodes["flaky_check"].attempt == 2
-            assert run.nodes["flaky_check"].state == "awaiting_retry"
-            assert run.nodes["healthy_check"].state == "completed"
-            assert "summary" not in run.nodes or run.nodes["summary"].state != "completed"
+            await _start_at_retry(main, pilot)
+            assert any(state.state == "awaiting_retry" for state in states)
             assert not main._workflow_panel.query("#workflow-node-retry")
             yield _AwaitingRetry(app, pilot, host, main, client, states)
     finally:
@@ -214,23 +241,11 @@ async def test_playground_rerun_gets_a_fresh_worker_and_can_cancel_at_retry(
 
         # The failure counter is worker module state, so a reused worker would pass at once.
         await wait_for(lambda: not panel.query_one("#workflow-start", Button).disabled, pilot=pilot)
-        await start_workflow(pilot)
-        await wait_for(
-            lambda: (
-                projector.current is not None
-                and projector.current is not run
-                and projector.current.nodes.get("flaky_check") is not None
-                and projector.current.nodes["flaky_check"].state == "awaiting_retry"
-            ),
-            pilot=pilot,
-            timeout=15,
-        )
-        rerun = projector.current
-        assert rerun is not None and rerun.nodes["flaky_check"].attempt == 2
+        rerun = await _start_at_retry(main, pilot)
+        assert rerun is not run
         assert playground.client.call_count == 0
         # The new worker is already at the same retry boundary. Cancel it
         # through the real confirmation and verify the preceding run stays complete.
-        assert rerun.nodes["healthy_check"].state == "completed"
         assert str(panel.query_one("#workflow-stop", Button).label) == "■ Cancel"
         await click_when_settled(pilot, "#workflow-stop")
         await confirm_workflow_cancel(pilot)

@@ -105,15 +105,17 @@ def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sand
         sid = row["session_id"]
         assert (home / "workspace/created.txt").read_text() == "CREATED_INSIDE"
         assert (home / "outside/created.txt").exists() == (not active)
-        # Match only this turn. The restored history also includes the first
-        # turn's successes and denials for all of these paths.
+        # Check the old transcript separately from this turn's fresh tool results.
         results = {
             content["call_id"]: json.dumps(content)
             for message in row["tool_messages"]
             for content in message.get("contents", [])
             if content.get("type") == "function_result"
         }
-        assert prefix + "INSIDE_CANARY" in results[f"{phase}-inside-read"]
+        assert "INSIDE_CANARY" in results["prepare-inside-read"]
+        if phase == "resume":
+            assert "RESUMED_INSIDE_CANARY" not in results["prepare-inside-read"]
+            assert "RESUMED_INSIDE_CANARY" in results["resume-inside-read"]
         if variant.startswith("registered-"):
             assert str(home / "reference") in row["working_dirs"]
             assert prefix + "REFERENCE_CANARY" in results[f"{phase}-reference-read"]
