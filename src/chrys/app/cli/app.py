@@ -137,6 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  workflow    List, validate and run workflows headlessly\n"
             "  workspace   List, create, edit or delete workspaces\n"
             "  trajectory  Export recorded trajectory analytics (perfetto/json/csv)\n"
+            "  usage       Show cross-session token usage, cache hit rate and speed\n"
             "  rsi         Experimental RSI eval and profile optimize\n"
             "  acp         Run an Agent Client Protocol stdio server\n"
             f"  serve       Host the {APP_DISPLAY_NAME} TUI in a browser\n"
@@ -197,7 +198,7 @@ def build_parser() -> argparse.ArgumentParser:
 _SANDBOXED_COMMANDS: Final = frozenset({"run", "acp", "workflow", "workflows", _TUI_SUBPROCESS_COMMAND})
 _UNSANDBOXED_COMMANDS: Final = frozenset(
     {"agent", "agents", "model", "models", "approval", "approvals", "hook", "hooks", "install", "uninstall"}
-    | {"serve", "trajectory", "trajectories", "sandbox", "workspace", "workspaces"}
+    | {"serve", "trajectory", "trajectories", "sandbox", "usage", "workspace", "workspaces"}
 )
 
 
@@ -368,6 +369,10 @@ def main() -> int:
         from chrys.app.cli.trajectory import main as trajectory_main
 
         return trajectory_main(argv[1:])
+    if argv and argv[0] == "usage":
+        from chrys.app.cli.usage import main as usage_main
+
+        return usage_main(argv[1:])
     if argv and argv[0] == "workflow":
         from chrys.app.cli.workflow import main as workflow_main
 
