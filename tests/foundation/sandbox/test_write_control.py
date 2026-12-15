@@ -478,6 +478,7 @@ def test_git_commits_in_a_linked_worktree(sandbox: Sandbox, home: Path, bare: bo
         ("subfolder", "mod"),
         ("worktree", "mod"),
         ("sparse", "mod"),
+        ("sparse_numeric", "mod"),
         ("sparse_worktree", "app#1"),
         ("sparse_disabled", "mod"),
         ("alias", "mod"),
@@ -509,6 +510,8 @@ def test_git_commits_in_a_submodule(sandbox: Sandbox, home: Path, location: str,
         _git(workspace, "sparse-checkout", "set", "--cone", "files")
         assert (workspace / "files" / "note").is_file()
         assert not (workspace / "other" / "note").exists()
+        if location == "sparse_numeric":
+            _git(workspace, "config", "extensions.worktreeConfig", "2")
         if location == "sparse_disabled":
             _git(workspace, "sparse-checkout", "disable")
             assert (workspace / "other" / "note").is_file()

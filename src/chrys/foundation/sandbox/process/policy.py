@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import os
+import re
 import shutil
 import sys
 from collections.abc import Callable
@@ -470,6 +471,22 @@ def _git_config_path(value: str) -> str:
     return "".join(path)
 
 
+def _git_config_true(value: str) -> bool:
+    """Git accepts true words and nonzero signed 32-bit config integers."""
+    if value in {"true", "yes", "on", "1"}:
+        return True
+    number = re.fullmatch(r"([+-]?)(0x[0-9a-f]+|0[0-7]*|[1-9][0-9]*)([kmg]?)", value)
+    if not number:
+        return False
+    sign, digits, suffix = number.groups()
+    base = 16 if digits.startswith("0x") else 8 if digits.startswith("0") else 10
+    digits = digits.removeprefix("0x").lstrip("0")
+    if not digits or len(digits) > 11:
+        return False
+    parsed = int(sign + digits, base) << {"": 0, "k": 10, "m": 20, "g": 30}[suffix]
+    return -(1 << 31) <= parsed < 1 << 31
+
+
 def _module_config(text: str) -> tuple[str | None, bool]:
     """Read Git's single-line core.worktree and extensions.worktreeConfig settings."""
     section = ""
@@ -486,7 +503,7 @@ def _module_config(text: str) -> tuple[str | None, bool]:
             worktree = _git_config_path(value.strip())
         elif section == "extensions" and key == "worktreeconfig":
             flag = value.partition("#")[0].partition(";")[0].strip().strip('"').lower()
-            per_worktree = not sep or flag in {"true", "yes", "on", "1"}
+            per_worktree = not sep or _git_config_true(flag)
     return worktree, per_worktree
 
 

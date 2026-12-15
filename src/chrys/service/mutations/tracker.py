@@ -31,9 +31,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import stat
 import time
-import unicodedata
 from collections import deque
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -42,8 +40,8 @@ from threading import RLock
 from typing import Any, TypeVar
 
 from chrys.foundation.models.mutation_scope import MutationScope, WorkflowRunScope
-from chrys.foundation.platform.files import directory_ignores_case
 from chrys.service.mutations.git_state import entry_display_path
+from chrys.service.mutations.path_identity import same_directory_entry, spelling_key
 from chrys.service.mutations.store import BlobSaveResult, SnapshotStore
 from chrys.service.mutations.types import (
     FileEditSnapshotRef,
@@ -68,34 +66,6 @@ logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 
-def _same_rollback_entry(left: str, right: str) -> bool:
-    """Verify a spelling collision without following the final symlink or merging hard links."""
-    parent, name = os.path.split(left)
-    other_parent, other_name = os.path.split(right)
-    try:
-        if parent != other_parent:
-            directory = os.lstat(parent)
-            if not stat.S_ISDIR(directory.st_mode) or not os.path.samestat(directory, os.lstat(other_parent)):
-                return False
-        if name == other_name:
-            return True
-        try:
-            entry = os.lstat(left)
-        except FileNotFoundError:
-            # No inode remains. Only infer simple ASCII case pairs, and
-            # only on a filesystem that confirms case-insensitive lookup.
-            if not (name.isascii() and other_name.isascii() and directory_ignores_case(parent)):
-                return False
-            try:
-                os.lstat(right)
-            except FileNotFoundError:
-                return True
-            return False
-        return entry.st_nlink == 1 and os.path.samestat(entry, os.lstat(right))
-    except OSError, ValueError:
-        return False
-
-
 def _rollback_aliases(periods: list[MutationPeriod]) -> dict[str, str]:
     """Use the first spelling in this window. Only probe the filesystem on collisions."""
     aliases: dict[str, str] = {}
@@ -105,12 +75,12 @@ def _rollback_aliases(periods: list[MutationPeriod]) -> dict[str, str]:
             for path in (mutation.old_path, mutation.path):
                 if not path or path in aliases:
                     continue
-                key = unicodedata.normalize("NFD", path.casefold())
+                key = spelling_key(path)
                 names = candidates.setdefault(key, [])
                 if path in names:
                     continue
                 for name in names:
-                    if _same_rollback_entry(name, path):
+                    if same_directory_entry(name, path):
                         aliases[path] = name
                         break
                 else:
@@ -605,7 +575,7 @@ class MutationTracker:
             # otherwise the mutation's before_hash == after_hash and the entry
             # drops out of rollback-diff aggregation as net-zero.
             snap_key = MutationLog.snapshot_key(norm, turn.period_index)
-            chain_severed = snap_key in self._snapshotted and norm not in self._last_known_hash
+            already_snapshotted = snap_key in self._snapshotted
             if source == MutationSource.SHELL and operation == MutationOp.CREATE and snap_key not in self._snapshotted:
                 snap = self._register_snapshot(
                     FileSnapshot(path=norm, period_index=turn.period_index, existed=False), key=snap_key
@@ -615,22 +585,18 @@ class MutationTracker:
             else:
                 snap = self._ensure_snapshot(norm, turn.period_index, key=snap_key)
 
-            # before_hash: use last known hash if the file was already mutated
-            # earlier in this turn; otherwise fall back to the turn-level snapshot.
-            if norm in self._last_known_hash:
-                before_hash = self._last_known_hash[norm]
-                before_skip = self._last_known_skip.get(norm)
-            elif chain_severed and source != MutationSource.SHELL:
-                # Snapshotted this turn but the content chain was cleared
-                # (retry/resume) or never completed (an interrupted write):
-                # the snapshot may predate earlier same-turn mutations.
-                # File-tool records run pre-write, so the true before
-                # endpoint is the current disk content.  Shell records run
-                # post-execution — too late to observe it — and rely on
-                # pre_snapshot having reseeded the chain instead.
+            # A peer may have changed the file since our previous call, even
+            # within one turn. Keep the turn snapshot for rollback, but read
+            # the actual pre-write endpoint for each subsequent file tool.
+            if already_snapshotted and source in (MutationSource.EDIT_FILE, MutationSource.WRITE_FILE):
                 current = self._store.save_blob(norm)
                 before_hash = current.content_hash
                 before_skip = current.skip_reason
+            elif norm in self._last_known_hash:
+                # Shell records are post-execution. Only their pre-scan can
+                # supply the prior endpoint.
+                before_hash = self._last_known_hash[norm]
+                before_skip = self._last_known_skip.get(norm)
             else:
                 before_hash = snap.content_hash if snap else None
                 before_skip = snap.skip_reason if snap else None

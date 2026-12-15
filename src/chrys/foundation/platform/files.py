@@ -128,6 +128,30 @@ def _is_macos() -> bool:
     return get_platform().is_macos
 
 
+def directory_normalizes_unicode(path: str) -> bool:
+    """Recognize local Mac volumes with normalization-insensitive lookup."""
+    if not _is_macos():
+        return False
+
+    import psutil
+
+    try:
+        device = os.stat(path).st_dev
+        mounts = psutil.disk_partitions(all=True)
+    except OSError, psutil.Error:
+        return False
+    # Mount paths may themselves have alternate spellings. Verify the
+    # device instead of inferring the volume from a path prefix.
+    for mount in mounts:
+        if mount.fstype in {"apfs", "hfs"}:
+            try:
+                if os.stat(mount.mountpoint).st_dev == device:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def directory_ignores_case(path: str) -> bool:
     """Check the filesystem when an entry no longer exists to compare by identity."""
     if _is_macos():

@@ -1280,3 +1280,16 @@ def test_windows_directory_case_lookup_requires_affirmative_result(
     monkeypatch.setattr(files, "_windows_file_api", lambda: SimpleNamespace(kernel32=kernel))
     assert files.directory_ignores_case("folder") is expected
     kernel.CloseHandle.assert_called_once_with(42)
+
+
+@pytest.mark.parametrize(("fstype", "expected"), [("exfat", False), ("apfs", True)])
+def test_unicode_lookup_matches_the_device_even_with_an_aliased_mount(monkeypatch, fstype, expected):
+    import psutil
+
+    mounts = [SimpleNamespace(fstype="apfs", mountpoint="/"), SimpleNamespace(fstype=fstype, mountpoint="/Volumes/USB")]
+    monkeypatch.setattr(files, "_is_macos", lambda: True)
+    monkeypatch.setattr(psutil, "disk_partitions", lambda **_: mounts)
+    fake_os = Mock(wraps=os)
+    fake_os.stat.side_effect = lambda path: SimpleNamespace(st_dev=1 if path == "/" else 2)
+    monkeypatch.setattr(files, "os", fake_os)
+    assert files.directory_normalizes_unicode("/Volumes/usb/project") is expected

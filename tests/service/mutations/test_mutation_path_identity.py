@@ -150,20 +150,27 @@ def test_saved_legacy_alias_keys_are_not_reinterpreted_after_retarget(tmp_path: 
     assert list(tracker.serialize()["snapshots"]) == [key]
 
 
-@pytest.mark.parametrize("ending", ["edit", "delete", "foreign", "contested", "missing_backup"])
+@pytest.mark.parametrize(
+    "ending",
+    ["edit", "delete", "foreign", "contested", "missing_backup", "hardlink", "delete_unicode", "hardlink_unicode"],
+)
 def test_rollback_across_entry_spellings_after_resume(tmp_path: Path, ending: str) -> None:
     from chrys.service.mutations.types import MutationProvenance, RollbackExclusionReason
 
     target = tmp_path / "note.txt"
     alias = tmp_path / "NOTE.txt"
+    if ending in {"delete_unicode", "hardlink_unicode"}:
+        target, alias = tmp_path / "Café", tmp_path / "Cafe\u0301"
     target.write_bytes(b"original")
     if not alias.exists() or not alias.samefile(target):
         pytest.skip("requires a case-insensitive directory")
+    if ending in {"hardlink", "hardlink_unicode"}:
+        (tmp_path / "other").hardlink_to(target)
     store = SnapshotStore(tmp_path / "session")
     tracker = MutationTracker(store)
     for turn, path in enumerate((target, alias), 1):
         tracker.start_turn(turn)
-        deleting = turn == 2 and ending == "delete"
+        deleting = turn == 2 and ending in {"delete", "delete_unicode"}
         op = MutationOp.DELETE if deleting else MutationOp.MODIFY
         row = tracker.record(str(path), op, MutationSource.EDIT_FILE, str(turn))
         assert row is not None
