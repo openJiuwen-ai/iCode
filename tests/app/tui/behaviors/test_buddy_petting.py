@@ -243,6 +243,23 @@ async def test_a_muted_buddy_is_still_petted_and_counted_but_asks_nobody(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_a_pet_count_delivered_during_removal_does_not_redraw_the_panel() -> None:
+    actions.hatch(Random(1))
+    async with _PanelApp().run_test(size=(42, 40)) as pilot:
+        panel = pilot.app.query_one(BuddyPanel)
+        before = panel.buddy
+        assert before is not None
+        # The worker can resume after pruning begins but before Unmount
+        # cancels it. Reproduce that ordering without racing the disk.
+        actions.record_pet()
+        removal = panel.remove()
+        panel.reload()
+        await removal
+        assert panel.buddy == before
+        assert _pets() == before.record.pets + 1
+
+
+@pytest.mark.asyncio
 async def test_closing_the_panel_stops_waiting_for_the_answer(monkeypatch: pytest.MonkeyPatch) -> None:
     model = HeldPetReply(monkeypatch)
     actions.hatch(Random(1))

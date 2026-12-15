@@ -180,7 +180,10 @@ class BuddyPanel(Widget):
 
     def reload(self) -> None:
         """Show the buddy as it is saved now. An unchanged buddy redraws nothing."""
-        self.buddy = current_buddy()
+        # A count or reply can finish after Textual starts removing the
+        # children, before Unmount cancels the worker and clears is_mounted.
+        if not self._pruning and not self._closing:
+            self.buddy = current_buddy()
 
     def on_show(self) -> None:
         self._composited = True
