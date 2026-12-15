@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import stat as stat_mod
 import threading
 from dataclasses import dataclass
@@ -43,6 +44,8 @@ CHRYS_DIR_NAME = ".chrys"
 
 MAX_COMMAND_FILE_BYTES = 256 * 1024
 """Larger files are skipped: a prompt this long is almost certainly not one."""
+
+_FRONTMATTER_OPEN_RE = re.compile(r"---[ \t]*(?:\n|\Z)")
 
 MAX_COMMAND_FILES = 500
 """Files read per directory; a directory linked to somewhere large stops here."""
@@ -405,7 +408,7 @@ def _parse_file(path: Path, name: str, *, size: int) -> PromptShortcut | None:
     content = decode_bytes(raw).replace("\r\n", "\n").replace("\r", "\n")
     fields: dict[str, object] = {}
     body = content.removeprefix("\ufeff")
-    if body.startswith("---"):
+    if _FRONTMATTER_OPEN_RE.match(body):
         match = FRONTMATTER_RE.search(content)
         if match is None:
             logger.warning("Prompt shortcuts: skipping %s: frontmatter is not closed by a --- line", os.fspath(path))

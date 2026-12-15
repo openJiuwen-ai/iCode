@@ -869,3 +869,20 @@ def test_a_special_file_named_like_a_shortcut_is_skipped_and_never_read(
 
     assert [c.name for c in commands] == ["good"]
     assert "not a regular file" in caplog.text
+
+
+def test_markdown_thematic_break_or_banner_starting_with_dashes_is_not_unclosed_frontmatter(
+    config_dir: Path,
+) -> None:
+    """Plain Markdown starting with ``----`` or ``--- Title ---`` must load as a shortcut body."""
+    folder = config_dir / "shortcuts"
+    _write(folder / "hr4.md", "----\nReview this PR.\n")
+    _write(folder / "banner.md", "--- IMPORTANT ---\nCheck tests.\n")
+    _write(folder / "broken.md", "---\ndescription: unclosed\n")
+
+    commands = {c.name: c.template for c in load_prompt_shortcuts(config_dir=config_dir, workspace=None)}
+
+    assert commands == {
+        "banner": "--- IMPORTANT ---\nCheck tests.",
+        "hr4": "----\nReview this PR.",
+    }
