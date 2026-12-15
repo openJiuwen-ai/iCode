@@ -44,7 +44,7 @@ print(json.dumps([(os.read(target,1).decode(),os.get_inheritable(target)) for _,
     assert json.loads(child.stdout) == [[chr(65 + i), True] for i in range(len(targets))]
 
 
-@pytest.mark.parametrize("case", ["json", "body", "header", "large", "valid"])
+@pytest.mark.parametrize("case", ["json", "body", "header", "large", "receipt", "valid"])
 def test_received_fds_close_on_frame_error(case: str, monkeypatch: pytest.MonkeyPatch) -> None:
     reader, writer = socket.socketpair()
     read_fd, write_fd = os.pipe()
@@ -62,6 +62,7 @@ def test_received_fds_close_on_frame_error(case: str, monkeypatch: pytest.Monkey
         "body": wire.HEADER.pack(4) + b"{}",
         "header": b"\x00",
         "large": wire.HEADER.pack(wire.MAX_MESSAGE + 1),
+        "receipt": wire.HEADER.pack(2) + b"{}",
         "valid": wire.HEADER.pack(2) + b"{}",
     }
     try:
@@ -72,8 +73,10 @@ def test_received_fds_close_on_frame_error(case: str, monkeypatch: pytest.Monkey
             assert message == {} and fds == received and len(fds) == 1
             os.fstat(fds[0])
         else:
+            if case == "receipt":
+                reader.shutdown(socket.SHUT_WR)
             with pytest.raises((ConnectionError, json.JSONDecodeError)):
-                wire.recv(reader)
+                wire.recv(reader, confirm_fds=case == "receipt")
             assert len(received) == 1
             for fd in received:
                 with pytest.raises(OSError):
@@ -112,3 +115,44 @@ def test_truncated_ancillary_data_closes_delivered_fds(monkeypatch: pytest.Monke
         for fd in (read_fd, write_fd, *received):
             with contextlib.suppress(OSError):
                 os.close(fd)
+
+
+@pytest.mark.parametrize("receipt", [wire.FD_RECEIPT, b"", b"?"])
+def test_broker_keeps_helper_socket_open_until_receipt(monkeypatch: pytest.MonkeyPatch, receipt: bytes) -> None:
+    from chrys.foundation.sandbox.process.runtime import broker, confine
+
+    server = object.__new__(broker.Broker)
+    client, control = socket.socketpair()
+    endpoint, helper = socket.socketpair()
+    with client, control, endpoint, helper:
+        fd = endpoint.fileno()
+        monkeypatch.setattr(server, "helper", lambda profile: endpoint.detach())
+        original_recv = socket.socket.recv
+        handoffs = []
+        queries = []
+        monkeypatch.setattr(server, "slot_pid", queries.append)
+
+        def observe(sock: socket.socket, size: int, *args: int) -> bytes:
+            if sock is control and size == 1:
+                # The sender must still own the endpoint when the receiver adopts it.
+                os.fstat(fd)
+                reply, received = confine.recv(client, confirm_fds=receipt == wire.FD_RECEIPT)
+                with socket.socket(fileno=received[0]) as adopted:
+                    helper.sendall(b"x")
+                    handoffs.append((reply, adopted.recv(1)))
+                if receipt != wire.FD_RECEIPT:
+                    client.sendall(receipt)
+                if receipt:
+                    confine.send(client, {"op": "slot_pid", "slot": 17})
+                client.shutdown(socket.SHUT_WR)
+            return original_recv(sock, size, *args)
+
+        monkeypatch.setattr(socket.socket, "recv", observe)
+        confine.send(client, {"op": "helper"})
+        control.settimeout(ENGINE_TURN_TIMEOUT)
+        server._serve_requests(control)
+        assert control.gettimeout() == ENGINE_TURN_TIMEOUT
+        assert handoffs == [({"ok": True}, b"x")]
+        assert queries == ([17] if receipt == wire.FD_RECEIPT else [])
+        with pytest.raises(OSError):
+            os.fstat(fd)

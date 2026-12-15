@@ -50,7 +50,7 @@ class Broker:
 
     def call(self, message: object, fds: list[int] | None = None) -> tuple[dict, list[int]]:
         confine.send(self.control, message, fds or [])  # type: ignore[arg-type]
-        reply, received = confine.recv(self.control)
+        reply, received = confine.recv(self.control, confirm_fds=True)
         assert reply is not None, "the broker went away"
         return reply, received
 
@@ -165,6 +165,18 @@ def _start_helper(broker: Broker) -> socket.socket | None:
     if not reply.get("ok"):
         return None
     return socket.socket(fileno=fds[0])
+
+
+def test_invalid_helper_receipt_closes_control_while_a_slot_is_open(broker: Broker) -> None:
+    with broker.reserve(broker.profile()):
+        confine.send(broker.control, {"op": "helper", "profile": {"mode": "only", "allow": [str(broker.root / "ws")]}})
+        reply, fds = confine.recv(broker.control)
+        assert reply == {"ok": True}
+        with socket.socket(fileno=fds[0]):
+            broker.control.sendall(b"?")
+            broker.control.settimeout(DEFAULT_WAIT_TIMEOUT)
+            assert broker.control.recv(1) == b""
+            assert broker.process.poll() is None
 
 
 def test_commands_still_run_and_are_confined(broker: Broker) -> None:
@@ -302,7 +314,7 @@ def test_a_folder_holding_the_floor_cannot_be_renamed_and_granted(sandbox: Sandb
         assert confine.recv(mine)[0]["ok"] is True
         outer.rename(sandbox.root / "moved")
         confine.send(mine, {"op": "helper", "profile": {"mode": "only", "allow": [str(sandbox.root / "moved")]}})
-        reply, fds = confine.recv(mine)
+        reply, fds = confine.recv(mine, confirm_fds=True)
         for fd in fds:
             os.close(fd)
         assert reply["ok"] is False and reply.get("refused") is True
@@ -439,13 +451,13 @@ def test_a_floor_path_created_later_is_known_by_identity_too(sandbox: Sandbox) -
         later.mkdir()
         time.sleep(1.1)  # the broker notes the floor again at most once a second
         confine.send(mine, {"op": "helper", "profile": {"mode": "only", "allow": [str(sandbox.root / "ws")]}})
-        _, fds = confine.recv(mine)
+        _, fds = confine.recv(mine, confirm_fds=True)
         for fd in fds:
             os.close(fd)
         moved = sandbox.root / "moved-keys"
         later.rename(moved)
         confine.send(mine, {"op": "helper", "profile": {"mode": "only", "allow": [str(moved)]}})
-        reply, fds = confine.recv(mine)
+        reply, fds = confine.recv(mine, confirm_fds=True)
         for fd in fds:
             os.close(fd)
         assert reply["ok"] is False and reply.get("refused") is True

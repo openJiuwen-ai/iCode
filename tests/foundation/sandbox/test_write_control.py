@@ -228,10 +228,9 @@ def _broker(config: dict) -> tuple[socket.socket, subprocess.Popen]:
 
 def _ask(control: socket.socket, profile: dict) -> dict:
     theirs, keep = socket.socketpair()
-    confine.send(control, {"op": "slot", "profile": profile}, [theirs.fileno()])
-    theirs.close()
-    reply, _ = confine.recv(control)
-    keep.close()
+    with theirs, keep:
+        confine.send(control, {"op": "slot", "profile": profile}, [theirs.fileno()])
+        reply, _ = confine.recv(control)
     assert reply is not None
     return reply
 
@@ -940,30 +939,28 @@ with client.scoped(scope):
 @pytest.mark.skipif(confine.PLATFORM != "macos", reason="disk images are macOS's")
 def test_a_command_cannot_mount_a_disk_image_over_a_path(sandbox: Sandbox, home: Path, tmp_path: Path) -> None:
     """Review: mounting over ``~/.local/bin`` changes what it holds without any write."""
-    # Use a unique volume name even across concurrent test runs, and retain
-    # hdiutil diagnostics if the host cannot create the fixture.
-    image = tmp_path / "evil.dmg"
+    # Unlike create -srcfolder, makehybrid builds the HFS+ image directly
+    # without attaching a temporary volume during fixture setup.
+    image = tmp_path / "fixture.dmg"
     source = tmp_path / "content"
     source.mkdir()
     (source / "evil").write_text("EVIL", encoding="utf-8")
     subprocess.run(
         [
             "/usr/bin/hdiutil",
-            "create",
-            "-fs",
-            "HFS+",
-            "-volname",
+            "makehybrid",
+            "-hfs",
+            "-hfs-volume-name",
             sandbox.root.name,
-            "-srcfolder",
-            str(source),
-            "-format",
-            "UDRO",
+            "-o",
             str(image),
+            str(source),
         ],
         timeout=ENGINE_TURN_TIMEOUT,
         check=True,
         stdin=subprocess.DEVNULL,
     )
+    assert image.stat().st_size > 0
     mountpoint = sandbox.ws / "mnt"
     mountpoint.mkdir()
     try:
@@ -973,15 +970,22 @@ def test_a_command_cannot_mount_a_disk_image_over_a_path(sandbox: Sandbox, home:
             f"""
 scope = policy.Scope(key="s", roots=(WS,), workdir_root=WS)
 with client.scoped(scope):
-    results["attach"] = {{"ok": True, "value": sh("hdiutil attach -quiet -nobrowse -mountpoint {mountpoint} {image}")}}
+    command = ["/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", {str(mountpoint)!r}, {str(image)!r}]
+    done = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout={ENGINE_TURN_TIMEOUT})
+    results["attach"] = [done.returncode, done.stdout, done.stderr]
 """,
         )
-        # ``hdiutil -quiet`` exits 0 either way: what counts is whether anything is there.
+        # hdiutil -quiet can exit 0 either way. Check the mount itself.
+        assert not mountpoint.is_mount(), r["attach"]
         assert not (mountpoint / "evil").exists(), r["attach"]
     finally:
-        subprocess.run(
-            ["hdiutil", "detach", "-quiet", str(mountpoint)], stdin=subprocess.DEVNULL, capture_output=True, check=False
-        )
+        if mountpoint.is_mount():
+            subprocess.run(
+                ["/usr/bin/hdiutil", "detach", str(mountpoint)],
+                stdin=subprocess.DEVNULL,
+                timeout=ENGINE_TURN_TIMEOUT,
+                check=True,
+            )
 
 
 def test_commands_outside_a_tool_call_write_only_their_own_workspace(sandbox: Sandbox, home: Path) -> None:
