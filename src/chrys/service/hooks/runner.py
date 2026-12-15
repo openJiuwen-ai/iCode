@@ -37,6 +37,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -134,15 +135,20 @@ class HookInvocation:
 TEMPLATE_VARIABLES: Final = ("workspace_cwd", "chrys_home", "session_id", "profile")
 """The ``${name}`` placeholders :func:`_expand_template` fills in; any other ``${...}`` is passed on as written."""
 
+_TEMPLATE_RE: Final = re.compile(r"\$\{(" + "|".join(TEMPLATE_VARIABLES) + r")\}")
+
 
 def _expand_template(value: str, *, workspace_cwd: str, chrys_home: Path, session_id: str, profile: str) -> str:
     """Substitute the ``${var}`` placeholders documented on :class:`HookRun`."""
     if not value:
         return value
-    filled = zip(TEMPLATE_VARIABLES, (workspace_cwd, str(chrys_home), session_id, profile), strict=True)
-    for name, text in filled:
-        value = value.replace(f"${{{name}}}", text)
-    return value
+    replacements = {
+        "workspace_cwd": workspace_cwd,
+        "chrys_home": str(chrys_home),
+        "session_id": session_id,
+        "profile": profile,
+    }
+    return _TEMPLATE_RE.sub(lambda match: replacements[match.group(1)], value)
 
 
 def _resolve_script_path(rel_or_abs: str, hooks_dir: Path) -> Path:
