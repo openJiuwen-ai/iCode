@@ -604,3 +604,16 @@ def test_unhashable_yaml_mapping_key_reports_invalid_document(tmp_path: Path) ->
     path = tmp_path / "settings.yaml"
     path.write_text("? [a, b]\n: value\n", encoding="utf-8")
     assert read_yaml_doc(path) is None
+
+
+def test_untrusted_read_preserves_binary_bytes_for_utf16_and_crlf(tmp_path: Path) -> None:
+    """Opening untrusted YAML in binary mode prevents Windows CRT text-mode truncation at 0x1A and CR stripping."""
+    # UTF-16-LE encoding of U+391A starts with byte 0x1A (Ctrl-Z), which Windows _O_TEXT treats as EOF.
+    utf16_path = tmp_path / "utf16.yaml"
+    utf16_path.write_bytes("description: \u391a\r\nui:\r\n  theme: chrys\r\n".encode("utf-16"))
+    assert yaml_store.read_yaml_doc_readonly(utf16_path) == {"description": "\u391a", "ui": {"theme": "chrys"}}
+
+    crlf_path = tmp_path / "crlf.yaml"
+    raw_crlf = b"a: 1\r\nb: 2\r\n"
+    crlf_path.write_bytes(raw_crlf)
+    assert yaml_store._read_bytes_untrusted(crlf_path) == raw_crlf

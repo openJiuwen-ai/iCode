@@ -57,7 +57,9 @@ keys, so anything near this bound is not a settings document.
 # Windows, where the ``lstat`` screen below is the only line of defense —
 # creating symlinks there requires elevated rights, so the residual
 # check-to-open race is accepted.
-_UNTRUSTED_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+_UNTRUSTED_OPEN_FLAGS = (
+    os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+)
 
 # ``openat``-style resolution (``dir_fd``) is what makes the parent check and
 # the file open one atomic act; POSIX has it, Windows does not.
