@@ -98,6 +98,30 @@ def test_convert_prompt_blocks_rejects_images_it_cannot_compress() -> None:
         convert_prompt_blocks([image_block(data, "image/png")], vision_enabled=True)
 
 
+def test_convert_prompt_blocks_rejects_small_corrupt_and_oversized_dimension_images() -> None:
+    """Images within max_bytes must still pass decoder and pixel-limit validation."""
+    import struct
+    import zlib
+
+    corrupt_small = base64.b64encode(b"\x89PNG\r\n\x1a\nnot-a-valid-png").decode("ascii")
+    with pytest.raises(AcpContentError, match="could not be read as a supported image"):
+        convert_prompt_blocks([image_block(corrupt_small, "image/png")], vision_enabled=True)
+
+    # Minimal 10000x10000 (100M pixel > 80M limit) PNG header that is tiny in raw byte size.
+    ihdr_body = struct.pack(">IIBBBBB", 10_000, 10_000, 8, 2, 0, 0, 0)
+    ihdr_chunk = (
+        struct.pack(">I", len(ihdr_body)) + b"IHDR" + ihdr_body + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr_body))
+    )
+    iend_chunk = struct.pack(">I", 0) + b"IEND" + struct.pack(">I", zlib.crc32(b"IEND"))
+    bomb_png = b"\x89PNG\r\n\x1a\n" + ihdr_chunk + iend_chunk
+    assert len(bomb_png) < MAX_IMAGE_BYTES
+    with pytest.raises(AcpContentError):
+        convert_prompt_blocks(
+            [image_block(base64.b64encode(bomb_png).decode("ascii"), "image/png")],
+            vision_enabled=True,
+        )
+
+
 def test_convert_prompt_blocks_rejects_base64_over_the_source_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(content_module, "_MAX_BASE64_IMAGE_CHARS", 8)
     data = base64.b64encode(image_bytes("PNG")).decode("ascii")
