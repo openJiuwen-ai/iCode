@@ -149,18 +149,21 @@ jobs:
           - label: macos/core
             artifact: macos
             os: macos
-            workers: 6
+            # Six full collections on one host caused multi-second GC stalls.
+            workers: 4
             pytest_args: >-
               tests --ignore=tests/architecture --ignore=tests/app/tui
-              --ignore=tests/foundation/sandbox --ignore=tests/service/sandbox
-          # Native sandbox tests spend much of this shard's time in subprocesses.
+              --ignore=tests/foundation --ignore=tests/service/sandbox
+              --ignore=tests/service/state --ignore=tests/service/mutations
+          # Share the shorter native sandbox job with other filesystem suites.
+          # Bound simultaneous interpreter and file-helper launches on this host.
           - label: macos/sandbox
             artifact: macos-sandbox
             os: macos
-            workers: 6
+            workers: 4
             skip_typecheck: true
-            pytest_args: tests/foundation/sandbox tests/service/sandbox
-          # The same TUI cut as Linux and Windows (see test_linux).
+            pytest_args: tests/foundation tests/service/sandbox tests/service/state tests/service/mutations
+          # Keep settings on the third shard to leave headroom for widget tests.
           - label: macos/1/tui
             artifact: macos-tui-1
             os: macos
@@ -172,7 +175,7 @@ jobs:
             workers: 6
             pytest_args: >-
               tests/app/tui/widgets tests/app/tui/behaviors
-              tests/app/tui/screens/themes tests/app/tui/screens/settings
+              tests/app/tui/screens/themes
           - label: macos/3/tui
             artifact: macos-tui-3
             os: macos
@@ -183,7 +186,6 @@ jobs:
               --ignore=tests/app/tui/widgets
               --ignore=tests/app/tui/behaviors
               --ignore=tests/app/tui/screens/themes
-              --ignore=tests/app/tui/screens/settings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -194,10 +196,15 @@ jobs:
           prune-cache: true
           enable-cache: true
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        if: matrix.label != 'macos/sandbox'
         with:
           python-version-file: .python-version
           allow-prereleases: true
+      # Launch confined helpers with a single standalone executable, as in
+      # the packaged app. The other jobs still exercise framework Python.
       - run: uv sync
+        env:
+          UV_MANAGED_PYTHON: ${{ matrix.label == 'macos/sandbox' }}
       - name: Prewarm src bytecode
         run: uv run python -m compileall -q src
       - name: Prewarm test collection
@@ -327,6 +334,12 @@ jobs:
       - name: Fetch ripgrep binary
         if: steps.rg.outputs.cache-hit != 'true'
         run: .\scripts\fetch_rg.ps1
+      # The installer tests time the shell and script separately. Warm the
+      # Windows PowerShell 5.1 runtime before four workers compete for it.
+      - name: Prewarm Windows PowerShell
+        if: matrix.label == 'windows/core'
+        shell: powershell
+        run: Write-Output $PSVersionTable.PSVersion
       # pytest-timeout's thread method can fail to kill workers blocked in
       # Windows IOCP, so the step also has a hard wall-clock limit.
       - name: Run tests

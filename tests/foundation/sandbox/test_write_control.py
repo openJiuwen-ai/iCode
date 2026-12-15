@@ -939,12 +939,26 @@ with client.scoped(scope):
 @pytest.mark.skipif(confine.PLATFORM != "macos", reason="disk images are macOS's")
 def test_a_command_cannot_mount_a_disk_image_over_a_path(sandbox: Sandbox, home: Path, tmp_path: Path) -> None:
     """Review: mounting over ``~/.local/bin`` changes what it holds without any write."""
+    # Use a unique volume name even across concurrent test runs, and retain
+    # hdiutil diagnostics if the host cannot create the fixture.
     image = tmp_path / "evil.dmg"
     source = tmp_path / "content"
     source.mkdir()
     (source / "evil").write_text("EVIL", encoding="utf-8")
     subprocess.run(
-        ["hdiutil", "create", "-quiet", "-srcfolder", str(source), "-format", "UDRO", str(image)],
+        [
+            "/usr/bin/hdiutil",
+            "create",
+            "-fs",
+            "HFS+",
+            "-volname",
+            sandbox.root.name,
+            "-srcfolder",
+            str(source),
+            "-format",
+            "UDRO",
+            str(image),
+        ],
         check=True,
         stdin=subprocess.DEVNULL,
     )

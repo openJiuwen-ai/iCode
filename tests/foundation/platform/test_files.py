@@ -19,6 +19,7 @@ from unittest.mock import Mock
 import pytest
 
 from chrys.foundation.platform import files
+from tests.support.waiting import ENGINE_TURN_TIMEOUT
 from tests.support.windows_replace import briefly_held_unlink, briefly_locked_rename
 
 
@@ -853,7 +854,9 @@ def test_darwin_secure_open_rejects_files_with_extended_acls(tmp_path) -> None:
     files.atomic_write_owner_only_bytes(target, b"secret")
 
     # Mode bits stay 0600, but the ACL grants another principal read access.
-    subprocess.run(["/bin/chmod", "+a", "everyone allow read", str(target)], check=True)
+    subprocess.run(
+        ["/bin/chmod", "+a", "group:everyone allow read", str(target)], check=True, timeout=ENGINE_TURN_TIMEOUT
+    )
     assert stat.S_IMODE(os.stat(target).st_mode) == 0o600
 
     with pytest.raises(files.SecureFileError, match="ACL"):
@@ -864,7 +867,11 @@ def test_darwin_secure_open_rejects_files_with_extended_acls(tmp_path) -> None:
 def test_darwin_created_secure_files_strip_inherited_acls(tmp_path) -> None:
     shared = tmp_path / "shared"
     shared.mkdir(mode=0o700)
-    subprocess.run(["/bin/chmod", "+a", "everyone allow read,file_inherit", str(shared)], check=True)
+    subprocess.run(
+        ["/bin/chmod", "+a", "group:everyone allow read,file_inherit", str(shared)],
+        check=True,
+        timeout=ENGINE_TURN_TIMEOUT,
+    )
 
     # secure_open create path: born with inherited entries, stripped before
     # verification; the reject-on-open reopen proves none survived.
@@ -886,7 +893,8 @@ def test_darwin_strip_inherited_acl_helpers_leave_nothing_to_inherit(tmp_path) -
     shared = tmp_path / "shared"
     shared.mkdir(mode=0o700)
     subprocess.run(
-        ["/bin/chmod", "+a", "everyone allow read,list,search,file_inherit,directory_inherit", str(shared)],
+        ["/bin/chmod", "+a", "group:everyone allow read,list,search,file_inherit,directory_inherit", str(shared)],
+        timeout=ENGINE_TURN_TIMEOUT,
         stdin=subprocess.DEVNULL,
         check=True,
     )

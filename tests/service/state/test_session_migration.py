@@ -34,6 +34,7 @@ from chrys.service.state.store import (
     session_write_lock_path,
 )
 from tests.support.secure_files import plant_owner_only_bytes
+from tests.support.waiting import ENGINE_TURN_TIMEOUT
 
 
 def _make_session(root: Path, short_id: str, *, text: str = "hello") -> Path:
@@ -729,7 +730,8 @@ def test_migrated_copies_drop_an_acl_the_destination_passes_on(tmp_path: Path) -
     shared = tmp_path / "shared"
     shared.mkdir()
     granted = subprocess.run(
-        ["chmod", "+a", "everyone allow read,list,search,file_inherit,directory_inherit", str(shared)],
+        ["/bin/chmod", "+a", "group:everyone allow read,list,search,file_inherit,directory_inherit", str(shared)],
+        timeout=ENGINE_TURN_TIMEOUT,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         check=False,
