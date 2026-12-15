@@ -1345,3 +1345,69 @@ async def test_rollback_respects_peer_writes_across_spellings(tmp_path, case):
     finally:
         ours.close()
         peer.close()
+
+
+def test_legacy_physical_registry_observes_new_windows_and_claims(tmp_path):
+    import hashlib
+
+    root = make_tree(tmp_path, name="Cafe\u0301")
+    normalized = root.with_name("Café")
+    if not normalized.exists() or not normalized.samefile(root):
+        pytest.skip("requires equivalent root spellings")
+    registry = tmp_path / ATTRIBUTION_DIR_NAME
+    records = [
+        registry / hashlib.sha256(canonical_key(str(folder)).encode()).hexdigest()[:16] / "sess-a.json"
+        for folder in (root, normalized)
+    ]
+    coord = make_coordinator(tmp_path)
+    window_id = coord.open_window([str(root)])
+    assert window_id
+    mutation = make_mutation(root / "note", provenance=MutationProvenance.PROVEN)
+    assert coord.publish_claims([mutation]) == 1
+    for record in records:
+        data = json.loads(record.read_text())
+        assert len(data["claims"]) == 1
+        assert data["windows"][0]["id"] == window_id
+        assert data["windows"][0].get("end") is None
+    coord.close_window(window_id)
+    coord.close()
+    for record in records:
+        data = json.loads(record.read_text())
+        assert data["windows"][0]["end"] is not None
+        assert data["closed_at"] is not None
+
+
+@pytest.mark.parametrize("alternate", [False, True])
+def test_peer_delete_outlives_untracked_directory(tmp_path, alternate):
+    folder = tmp_path / "Cafe\u0301"
+    folder.mkdir()
+    target = folder / "note.txt"
+    target.write_bytes(b"original")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    row = tracker.record(str(target), MutationOp.MODIFY, MutationSource.WRITE_FILE, "edit")
+    assert row is not None
+    target.write_bytes(b"mine")
+    tracker.record_after(row, settled=True)
+    peer_target = folder.with_name("CAFÉ") / "NOTE.txt" if alternate else target
+    if not peer_target.exists() or not peer_target.samefile(target):
+        pytest.skip("requires equivalent directory spellings")
+    peer_target.unlink()
+    deletion = make_mutation(
+        peer_target,
+        provenance=MutationProvenance.PROVEN,
+        op=MutationOp.DELETE,
+        after_hash=None,
+        t_start=row.timestamp + 1,
+        t_end=row.timestamp + 2,
+    )
+    peer = make_coordinator(tmp_path, "other")
+    assert peer.publish_claims([deletion], fallback_root=str(tmp_path)) == 1
+    peer.close()
+    folder.rmdir()
+    plan = make_coordinator(tmp_path).augment_rollback_plan(
+        tracker, tracker.get_rollback_plan(), fallback_root=str(tmp_path)
+    )
+    assert plan.exclusions == [(str(target), RollbackExclusionReason.PEER_MODIFIED_SINCE)]
+    assert not tracker.rollback_turns({1}, plan=plan)
+    assert not folder.exists()

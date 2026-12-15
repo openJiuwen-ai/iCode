@@ -65,7 +65,7 @@ from typing import TYPE_CHECKING, Any
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import atomic_write_text
-from chrys.service.mutations.path_identity import same_directory_entry, spelling_key
+from chrys.service.mutations.path_identity import normalized_spelling, same_directory_entry, spelling_key
 from chrys.service.mutations.types import (
     FileMutation,
     MutationProvenance,
@@ -149,37 +149,16 @@ def resolve_tree_root(path: str) -> str | None:
 
 
 def repo_key_for_root(tree_root: str) -> str:
-    """First 16 hex chars of sha256 over the canonicalized tree root."""
-    return _registry_id(_normalized_root(_physical_path(tree_root)))
+    """The physical spelling is the durable registry key used by existing sessions."""
+    return _registry_id(_physical_path(tree_root))
 
 
 def _registry_id(root: str) -> str:
     return hashlib.sha256(fold_case(root).encode("utf-8")).hexdigest()[:16]
 
 
-def _normalized_root(root: str) -> str:
-    # Keep separate registry directories for distinct Unicode names on
-    # normalization-sensitive volumes.
-    normalized = unicodedata.normalize("NFC", root)
-    if normalized != root:
-        with contextlib.suppress(OSError, ValueError):
-            if os.path.samefile(root, normalized):
-                return normalized
-    return root
-
-
 def _scope_key(path: str) -> str:
-    """Compare observation scopes using the existing parent of a deleted file."""
-    physical = _physical_path(path)
-    if physical.isascii():
-        return fold_case(physical)
-    existing = physical
-    while not os.path.exists(existing):
-        parent = os.path.dirname(existing)
-        if parent == existing:
-            break
-        existing = parent
-    return fold_case(_normalized_root(existing) + physical[len(existing) :])
+    return fold_case(normalized_spelling(_physical_path(path)))
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -438,23 +417,24 @@ class MutationCoordinator:
             return directory
         return None
 
-    def _repo_keys_for_paths(
-        self, paths: Iterable[str], fallback_root: str | None, *, include_legacy: bool = True
-    ) -> dict[str, str]:
-        """Map repo_key -> tree root for every resolvable path."""
+    def _repo_keys_for_paths(self, paths: Iterable[str], fallback_root: str | None) -> dict[str, str]:
+        """Map every compatible registry key to its logical tree, for readers and writers."""
         keys: dict[str, str] = {}
         roots = dict.fromkeys(self._tree_root_for(p, fallback_root) for p in paths)
         for root in roots:
             if root is None:
                 continue
-            root = _physical_path(root)
-            primary = _normalized_root(root)
-            keys.setdefault(_registry_id(primary), root)
-            if include_legacy and not root.isascii():
-                # Read older registries under existing spellings of the same root.
-                for variant in {root, unicodedata.normalize("NFD", root)} - {primary}:
-                    if _normalized_root(variant) == primary:
-                        keys.setdefault(_registry_id(variant), root)
+            physical = _physical_path(root)
+            primary = normalized_spelling(physical)
+            # Older sessions know only the original physical spelling. Keep
+            # publishing there even when a normalized alias is available.
+            identity = _registry_id(primary)
+            keys[identity] = identity
+            if not physical.isascii():
+                keys[_registry_id(physical)] = identity
+                decomposed = unicodedata.normalize("NFD", physical)
+                if decomposed not in (primary, physical) and normalized_spelling(decomposed) == primary:
+                    keys[_registry_id(decomposed)] = identity
         return keys
 
     # -- Own-file serialization ----------------------------------------
@@ -551,7 +531,7 @@ class MutationCoordinator:
             id=uuid.uuid4().hex, scope=[os.path.abspath(p) for p in scope_paths], start=self._now()
         )
         with self._lock:
-            keys = self._repo_keys_for_paths(scope_paths, fallback_root, include_legacy=False)
+            keys = self._repo_keys_for_paths(scope_paths, fallback_root)
             if not keys:
                 return None
             self._window_trees[window.id] = list(keys)
@@ -605,14 +585,11 @@ class MutationCoordinator:
                     old_path=m.old_path,
                     old_key=canonical_key(m.old_path) if m.old_path else None,
                 )
-                # A MOVE names two paths, but a same-repo rename (the
-                # common case) resolves both to one tree — dedupe or the
-                # claim lands twice and burns MAX_CLAIMS double.
-                repo_keys: set[str] = set()
-                for path in (m.path, m.old_path) if m.old_path else (m.path,):
-                    root = self._tree_root_for(path, fallback_root)
-                    if root is not None:
-                        repo_keys.add(repo_key_for_root(root))
+                # A same-tree MOVE or mirrored registry still represents one
+                # publication. Append only once to each physical registry.
+                paths = (m.path, m.old_path) if m.old_path else (m.path,)
+                repo_keys = self._repo_keys_for_paths(paths, fallback_root)
+                published += len(set(repo_keys.values()))
                 for repo_key in sorted(repo_keys):
                     state = self._state_for(repo_key)
                     state.claims.append(claim)
@@ -620,7 +597,6 @@ class MutationCoordinator:
                         # Bounded by count, not age — FIFO.
                         del state.claims[: len(state.claims) - self._max_claims]
                     touched.add(repo_key)
-                    published += 1
             for repo_key in touched:
                 self._write_state(repo_key)
         return published
