@@ -179,7 +179,9 @@ jobs:
           - label: macos/2/tui
             artifact: macos-tui-2
             os: macos
-            workers: 6
+            # History replays walk large widget trees and collect on completion.
+            # Avoid six workers competing for CPU and memory during those walks.
+            workers: 4
             pytest_args: >-
               tests/app/tui/widgets tests/app/tui/behaviors
               tests/app/tui/screens/themes

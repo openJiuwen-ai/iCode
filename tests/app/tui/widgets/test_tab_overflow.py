@@ -350,6 +350,7 @@ def _shown_characters(tabs: Tabs, strip: Widget) -> set[tuple[int, int]]:
     ],
     ids=["english-1", "english-2", "english-3", "chinese-3", "chinese-5", "chinese-workflow-4"],
 )
+@pytest.mark.usefixtures("settled_pointer_steps")
 async def test_a_narrow_tab_strip_pages_without_skipping_a_character(
     monkeypatch: pytest.MonkeyPatch,
     labels: tuple[str, ...] | None,

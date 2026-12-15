@@ -150,6 +150,7 @@ async def test_closing_the_compact_theme_editor_fits_the_sidebar_beside_the_chat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("locale", "narrow"), [("en", 40), ("zh-Hans", 42)])
+@pytest.mark.usefixtures("settled_pointer_steps")
 async def test_active_sidebar_tab_stays_in_view_and_underlined_across_padding_changes(
     tmp_path: Path, locale: str, narrow: int
 ) -> None:
