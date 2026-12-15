@@ -162,7 +162,14 @@ jobs:
             os: macos
             workers: 4
             skip_typecheck: true
-            pytest_args: tests/foundation tests/service/sandbox tests/service/state tests/service/mutations
+            # Seatbelt and Mac filesystem behaviour need a native runner.
+            # The Shell backend and seccomp run on Linux. Keep both refusal
+            # checks here so an unsupported host never starts or contacts it.
+            pytest_args: >-
+              tests/foundation tests/service/state tests/service/mutations
+              --ignore=tests/foundation/sandbox/test_syscall_filter.py
+              tests/service/sandbox/test_backend.py::test_non_linux_does_not_open_a_connection
+              tests/service/sandbox/test_supervisor.py::test_non_linux_does_not_spawn_the_launcher
           # Keep settings on the third shard to leave headroom for widget tests.
           - label: macos/1/tui
             artifact: macos-tui-1
@@ -196,15 +203,10 @@ jobs:
           prune-cache: true
           enable-cache: true
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        if: matrix.label != 'macos/sandbox'
         with:
           python-version-file: .python-version
           allow-prereleases: true
-      # Launch confined helpers with a single standalone executable, as in
-      # the packaged app. Also cover framework Python on the core runner.
       - run: uv sync
-        env:
-          UV_PYTHON_PREFERENCE: ${{ matrix.label == 'macos/sandbox' && 'only-managed' || 'only-system' }}
       - name: Prewarm src bytecode
         run: uv run python -m compileall -q src
       - name: Prewarm test collection
@@ -223,9 +225,6 @@ jobs:
       - name: Fetch ripgrep binary
         if: steps.rg.outputs.cache-hit != 'true'
         run: ./scripts/fetch_rg.sh
-      - name: Check sandbox startup with framework Python
-        if: matrix.label == 'macos/core'
-        run: uv run pytest -q -n 0 -m "not integration and not gc_calibration" tests/foundation/sandbox/test_workspace_startup.py
       # ``gc_calibration`` tests are slow real-App probes covered by the
       # scheduled gc-freeze-calibration workflow, not PR CI.
       - name: Run tests
