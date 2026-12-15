@@ -1,0 +1,58 @@
+# Copyright (c) 2021 Will McGugan
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+# Contains code adapted from Textual (MIT License; see NOTICE).
+
+"""Keep source order without walking the entire stylesheet for every node.
+
+Textual already selects candidate rules by selector name. It then hashes every
+rule in the sheet to recover reverse source order, even on a style cache hit.
+Index positions once per parsed list instead. The index belongs to the sheet
+because different sheets may share rules in different orders. Selector matching,
+specificity and pseudo-class checks still run on the current node as usual.
+"""
+
+from __future__ import annotations
+
+import logging
+
+from chrys.foundation.patches.patcher import FilePatch
+from chrys.foundation.patches.staged_members import install_patched_members
+
+logger = logging.getLogger(__name__)
+
+_PATCH = FilePatch(
+    package="textual",
+    module_file="css/stylesheet.py",
+    old_fragment="        rules = list(filter(limit_rules.__contains__, reversed(self.rules)))",
+    new_fragment="""\
+        source = self.rules
+        indexed = getattr(self, "_chrys_rule_order", None)
+        if indexed is None or indexed[0] is not source:
+            indexed = self._chrys_rule_order = (source, {rule: i for i, rule in enumerate(source)})
+        order = indexed[1]
+        if len(order) == len(source) and self._rules_map is rules_map:
+            rules = sorted(limit_rules, key=order.__getitem__, reverse=True)
+        else:
+            # Preserve duplicate occurrences and the original lazy-parse behaviour.
+            rules = [rule for rule in reversed(source) if rule in limit_rules]""",
+    description="Order candidate CSS rules by their positions in the parsed stylesheet",
+)
+
+
+def apply_runtime_patch() -> None:
+    """Install only on the Textual version whose parse and reparse replace the rules list."""
+    try:
+        import textual
+        from textual.css import stylesheet
+    except ImportError:
+        return
+    if textual.__version__ != "8.2.7":
+        logger.warning("Skipping stylesheet runtime patch for Textual %s", textual.__version__)
+        return
+    install_patched_members(
+        stylesheet,
+        (_PATCH,),
+        {"Stylesheet": ["apply"]},
+        marker="_chrys_indexed_rule_order",
+        label="stylesheet",
+    )
