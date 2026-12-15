@@ -324,14 +324,18 @@ def test_windows_application_resolution_never_consults_parent_drive_state(
 def test_windows_application_resolution_appends_pathext_for_dotted_commands(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Bare commands with non-PATHEXT dots like python3.12 or my.tool must still search PATHEXT."""
-    present = {r"C:\Python312\python3.12.EXE", r"C:\tools\my.tool.CMD"}
+    """Bare commands with non-PATHEXT dots search both as-is and with PATHEXT appended."""
+    present = {r"C:\Python312\python3.12.EXE", r"C:\tools\my.tool.CMD", r"C:\tools\agent.cmd"}
     monkeypatch.setattr(os.path, "isfile", lambda candidate: candidate in present)
     monkeypatch.setattr(process_mod, "is_windows_store_python_stub", lambda _candidate: False)
 
     env = {"PATH": r"C:\Python312;C:\tools", "PATHEXT": ".EXE;.CMD"}
     assert process_mod._windows_resolve_application("python3.12", env, r"C:\ws") == r"C:\Python312\python3.12.EXE"
     assert process_mod._windows_resolve_application("my.tool", env, r"C:\ws") == r"C:\tools\my.tool.CMD"
+
+    # When PATHEXT omits an explicit extension (e.g. PATHEXT=".EXE"), exact dotted filenames still resolve.
+    narrow_env = {"PATH": r"C:\tools", "PATHEXT": ".EXE"}
+    assert process_mod._windows_resolve_application("agent.cmd", narrow_env, r"C:\ws") == r"C:\tools\agent.cmd"
 
 
 def test_windows_batch_serializer_quotes_representable_values() -> None:

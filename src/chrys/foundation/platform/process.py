@@ -668,7 +668,12 @@ def _windows_resolve_application(command: str, env: dict[str, str], cwd: str) ->
             # not even the isfile probe consults parent state.
             continue
         base = ntpath.join(directory, command)
-        candidates = (base,) if has_pathext else tuple(base + extension for extension in extensions)
+        if has_pathext:
+            candidates = (base,)
+        elif suffix:
+            candidates = (base, *(base + extension for extension in extensions))
+        else:
+            candidates = tuple(base + extension for extension in extensions)
         for candidate in candidates:
             if os.path.isfile(candidate) and not is_windows_store_python_stub(candidate):
                 return ntpath.normpath(candidate)
