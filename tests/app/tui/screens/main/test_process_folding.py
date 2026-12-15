@@ -23,7 +23,9 @@ if TYPE_CHECKING:
 
 # Enough turns to fill several screens. Every turn lays the whole transcript out again, so each one costs more than
 # the one before it.
-_TURNS = 24
+# Keep several screenfuls of history. Layout, restyle and recompose calls
+# are counted directly, so duplicating further turns adds only setup cost.
+_TURNS = 12
 
 
 async def test_completed_turns_fold_without_global_restyle_or_recompose(tmp_path: Path) -> None:

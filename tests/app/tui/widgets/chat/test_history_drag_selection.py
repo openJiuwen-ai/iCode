@@ -500,7 +500,8 @@ async def test_sidebar_gap_selection_keeps_its_boundary_after_wheel_scroll(
         screen = app.main_screen
         panel = screen.query_one(ChatPanel)
         await wait_for(lambda: bool(panel.size), pilot=pilot)
-        await panel.replay_history(_turns(100))
+        turns = 72
+        await panel.replay_history(_turns(turns))
         await wait_for(
             lambda: not panel._history_scroll.restoring_tail and panel.scroll_y == panel.max_scroll_y, pilot=pilot
         )
@@ -508,6 +509,9 @@ async def test_sidebar_gap_selection_keeps_its_boundary_after_wheel_scroll(
             await panel.wait_replay_complete()
             await pilot.pause()
         prompt = await _open_history_turn(pilot, panel, 30)
+        # Keep a real gap between the selected page and the mounted tail
+        # in cold history. Warm history has already mounted the middle.
+        assert bool(panel.query("#turn-50")) is warm
         chrome_id = "#status-text" if suffix else "#header-title"
         chrome = screen.query_one(chrome_id, Static).content_region.offset
         side = _sidebar_gap(screen, screen.query_one("SidebarPanel"), prompt.content_region.y)
@@ -524,7 +528,7 @@ async def test_sidebar_gap_selection_keeps_its_boundary_after_wheel_scroll(
 
         await wait_for(lambda: bool(copied), pilot=pilot)
         questions = [line for line in copied[0].splitlines() if line.startswith("question ")]
-        indices = range(29, 100) if suffix else range(30)
+        indices = range(29, turns) if suffix else range(30)
         assert questions == [f"question {index}" for index in indices]
 
 

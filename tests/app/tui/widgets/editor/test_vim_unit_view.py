@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from random import Random
 
 import pytest
@@ -85,6 +86,7 @@ def _collapse(host: _UnitHost) -> tuple[str, tuple[int, int], tuple[tuple[int, i
     return collapsed, position(host.cursor), (position(host.selection_range.start), position(host.selection_range.end))
 
 
+@lru_cache(maxsize=16)
 def _corpus(marked: str) -> tuple[str, tuple[tuple[int, int], ...]]:
     """Angle marks delimit test fields; their punctuation is deliberately hostile."""
     pieces: list[str] = []

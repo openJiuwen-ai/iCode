@@ -442,7 +442,12 @@ async def test_copy_from_chat_keeps_its_boundary_when_replay_heights_shrink(
 
         monkeypatch.setattr(right_click_copy, "copy_text_to_clipboards", record_copy)
         screen.action_copy_text()
-        await wait_for(lambda: bool(copied), pilot=pilot, description="copy of a chat-to-input drag")
+        # Clipboard delivery and the layout pass that applies measured heights are independent.
+        await wait_for(
+            lambda: bool(copied) and panel.virtual_size.height < before_height,
+            pilot=pilot,
+            description="chat-to-input drag copied and replay height corrected",
+        )
         assert panel.virtual_size.height < before_height
         if start_on_notice:
             assert copied[0].splitlines()[0].endswith("archive boundary notice")
@@ -722,7 +727,11 @@ async def test_copy_and_quote_wait_for_history_between_two_mounted_pages(
             ready.set()
 
         await wait_for(
-            lambda: bool(copied) and (page_away or screen._pending_quote_pick is not None),
+            lambda: (
+                bool(copied)
+                and (page_away or screen._pending_quote_pick is not None)
+                and (not tall_estimate or cp.virtual_size.height < estimated_height)
+            ),
             pilot=pilot,
             description="whole range available to clipboard and the quote pill",
         )

@@ -198,7 +198,10 @@ async def test_user_theme_loading_keeps_picker_responsive_and_checks_ownership(
         with patch.object(UserThemeStore, "load", autospec=True, side_effect=blocked_load):
             try:
                 await pilot.click(options, offset=(4, options.region.height - 1))
-                await wait_for(started.is_set)
+                await wait_for(
+                    lambda: started.is_set() and app._batch_count == 0,
+                    description="theme load allows painting while blocked",
+                )
                 worker = next(worker for worker in app.workers if worker.name == "open-theme-editor")
                 assert not main._theme_editor_opening
                 assert app._batch_count == 0
@@ -214,6 +217,7 @@ async def test_user_theme_loading_keeps_picker_responsive_and_checks_ownership(
                 release.set()
             await worker.wait()
         assert not main._theme_editor_opening
+        await wait_for(lambda: app._batch_count == 0, pilot=pilot, description="theme editor batches finished")
         assert app._batch_count == 0
         assert not picker._opening_editor
         if while_loading == "continue":

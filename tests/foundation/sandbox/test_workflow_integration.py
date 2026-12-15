@@ -272,27 +272,48 @@ def test_validate_from_workflow_folder(sandbox: Sandbox) -> None:
     home = sandbox.root / "home"
     home.mkdir()
     (home / ".chrys").mkdir()
-    for target in (".", "demo.py", str(folder)):
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "from chrys.app.cli.app import main; raise SystemExit(main())",
-                "workflow",
-                "validate",
-                target,
-                "--sandbox",
-                "--json",
-            ],
-            cwd=folder,
-            env={**os.environ, "HOME": str(home), "CHRYS_OTEL": "0"},
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-        assert result.returncode == 0, (result.stdout, result.stderr)
-        assert json.loads(result.stdout)["diagnostics"] == []
+    # All spellings share one launch directory and guard policy. Re-enter
+    # the real dispatcher, including argument parsing and a fresh validation
+    # worker for each target, without booting three identical interpreters.
+    script = r"""
+import contextlib
+import io
+import json
+import sys
+from unittest.mock import patch
+from chrys.app.cli.app import main
+from chrys.foundation import guard
+
+reports = []
+for target in sys.argv[1:]:
+    sys.argv = ["icode", "workflow", "validate", target, "--sandbox", "--json"]
+    with patch.object(guard, "install_at_startup", wraps=guard.install_at_startup) as install:
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            code = main()
+        if code:
+            sys.exit(f"{target} failed ({code}): {output.getvalue()}")
+        install.assert_called_once()
+        assert guard.current().active, target
+    reports.append(json.loads(output.getvalue()))
+print(json.dumps(reports))
+"""
+    targets = (".", "demo.py", str(folder))
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("CHRYS_", "OTEL_"))}
+    env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), CHRYS_OTEL="0")
+    result = subprocess.run(
+        [sys.executable, "-c", script, *targets],
+        cwd=folder,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    reports = json.loads(result.stdout)
+    for target, report in zip(targets, reports, strict=True):
+        assert report["status"] == "pass" and report["diagnostics"] == [], (target, report)
+        assert report["target"]["entry"] == str(folder / "demo.py"), (target, report)
 
 
 def test_two_recoveries_of_one_detached_attempt(sandbox: Sandbox) -> None:

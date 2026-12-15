@@ -380,8 +380,14 @@ async def test_continue_shows_resuming_while_waiting_for_the_transcript(tmp_path
         stopped = panel.query_one(ProcessBlock)
         button = panel.query_one(InterruptedMessage).query_one(".status-action-btn")
         async with panel._turn_completion_lock:
-            assert await pilot.click(button)
-            await wait_for(lambda: main._state.run.agent_running, pilot=pilot)
+            await click_when_settled(pilot, button)
+            # Run admission can precede the end of another widget's batch. The
+            # app must be free to paint Resuming *before* we release the lock.
+            await wait_for(
+                lambda: main._state.run.agent_running and app._batch_count == 0,
+                pilot=pilot,
+                description="Continue can repaint while the transcript is locked",
+            )
             assert not panel.query(LiveProcessRow)
             assert stopped.render().plain.strip() == "▸ Resuming"
             assert not waiting.display

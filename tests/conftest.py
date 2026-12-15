@@ -41,6 +41,7 @@ from chrys.foundation.patches import textual_removed_node_caches as _textual_rem
 from chrys.foundation.patches import textual_removed_screen_callbacks as _textual_removed_screen_callbacks
 from chrys.foundation.patches import textual_selection_extract as _textual_selection_extract
 from chrys.foundation.patches import textual_strip_cycles as _textual_strip_cycles
+from chrys.foundation.patches import textual_stylesheet as _textual_stylesheet
 from chrys.foundation.patches import textual_tab_selection as _textual_tab_selection
 from chrys.foundation.patches import textual_timer_skip as _textual_timer_skip
 from chrys.foundation.patches import textual_win_sleep as _textual_win_sleep
@@ -149,6 +150,7 @@ _textual_box_model_children.apply_runtime_patch()
 # Screens paint strips exactly as in the app; unpatched, every line painted at its own width is
 # a reference cycle that only the cyclic collector frees.
 _textual_strip_cycles.apply_runtime_patch()
+_textual_stylesheet.apply_runtime_patch()
 
 # Widgets cache box models, queries and rendered lines exactly as in the app; it must be installed
 # before the first cache exists.

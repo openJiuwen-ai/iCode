@@ -192,14 +192,16 @@ def test_real_finished_commands_do_not_accumulate_links(sandbox: Sandbox) -> Non
         """
 from chrys.foundation.platform import process
 before = len(process._linked_sessions)
-for _ in range(130):
+# Pruning starts at 32 links. Run two full batches of real commands.
+# The registration tests exercise 259 links and per-launch cost.
+for _ in range(65):
     subprocess.run(['/bin/sh', '-c', 'exit 0'], check=True)
 results['remaining'] = len(process._linked_sessions) - before
 results['usable'] = subprocess.check_output(['/bin/cat', os.path.join(WS, 'f.txt')], text=True)
 results['denied'] = subprocess.run(['/bin/cat', os.path.join(OTHER, 'f.txt')], capture_output=True).returncode
 """
     )
-    assert observed["remaining"] < 64
+    assert observed["remaining"] <= 32
     assert observed["usable"] == "WS"
     assert observed["denied"] != 0
 

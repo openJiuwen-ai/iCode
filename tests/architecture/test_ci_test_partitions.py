@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Every platform's CI shards retain the complete test inventory and required gates."""
+"""Each platform runs its applicable test inventory and required gates."""
 
 from __future__ import annotations
 
@@ -23,14 +23,19 @@ def test_platform_shards_cover_every_test_module_once(platform: str) -> None:
         if path.name.startswith("test_") or path.name.endswith("_test.py")
     }
     expected = {path for path in inventory if not path.is_relative_to("tests/architecture")}
+    if platform == "macos":
+        expected = {path for path in expected if not path.is_relative_to("tests/service/sandbox")}
+        expected.remove(Path("tests/foundation/sandbox/test_syscall_filter.py"))
     job_id = f"test_{platform}"
     rows = jobs[job_id]["strategy"]["matrix"]["include"]
     selected: Counter[Path] = Counter()
+    individual = []
     for row in rows:
         if platform != "windows":
             assert row["os"] == platform
         args = shlex.split(row["pytest_args"])
-        roots = [Path(arg) for arg in args if not arg.startswith("-")]
+        individual.extend(arg for arg in args if "::" in arg)
+        roots = [Path(arg) for arg in args if not arg.startswith("-") and "::" not in arg]
         ignored = [Path(arg.removeprefix("--ignore=")) for arg in args if arg.startswith("--ignore=")]
         assert all(not arg.startswith("-") or arg.startswith("--ignore=") for arg in args), args
         assert roots and all((REPO_ROOT / root).is_dir() for root in roots)
@@ -40,6 +45,14 @@ def test_platform_shards_cover_every_test_module_once(platform: str) -> None:
             if any(path.is_relative_to(root) for root in roots)
             and not any(path.is_relative_to(ignore) for ignore in ignored)
         )
+    assert sorted(individual) == (
+        [
+            "tests/service/sandbox/test_backend.py::test_non_linux_does_not_open_a_connection",
+            "tests/service/sandbox/test_supervisor.py::test_non_linux_does_not_spawn_the_launcher",
+        ]
+        if platform == "macos"
+        else []
+    )
     assert set(selected) == expected, {"missing": expected - selected.keys(), "extra": selected.keys() - expected}
     assert all(count == 1 for count in selected.values()), [path for path, count in selected.items() if count != 1]
 

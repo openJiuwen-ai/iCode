@@ -134,22 +134,6 @@ class _ModalHostApp(App):
         self.push_screen(self._modal, _on_dismiss)
 
 
-async def _wait_for_empty_class(container: VerticalGroup, pilot, *, expected: bool) -> None:
-    """Poll until the rollback container's ``empty`` class matches ``expected``.
-
-    The initial loading worker and ``Select.Changed`` both finish the
-    preview before flipping the class. On Windows under xdist load a single
-    ``pilot.pause()`` can return mid-chain, so observe the class state
-    directly.
-    """
-
-    await wait_for(
-        lambda: container.has_class("empty") == expected,
-        pilot=pilot,
-        description=f"rollback container reaches empty={expected!r}",
-    )
-
-
 async def _wait_for_content_ready(modal: RollbackModal, pilot) -> None:
     """Wait for the deferred initial preview to replace its loading shell."""
     # The loader owns this flag. A Pilot barrier also waits for unrelated
@@ -1404,39 +1388,38 @@ async def test_empty_turn_collapses_modal_height(tmp_path: Path) -> None:
     #     (turn 2 had no mutations).
     #   target_turn=0 ("session start") → full turn-1 changeset.
     # That gives us an empty turn and a non-empty turn to toggle.
-    modal = RollbackModal(
-        tracker=tracker,
-        available_turns=[0, 1],
-        cwd=str(tmp_path),
-        turn_prompts={},
-    )
-    # Pre-select the empty turn so on_mount lands on the collapsed layout.
-    modal._selected_turn = 1
-
+    modal = RollbackModal(tracker=tracker, available_turns=[0, 1], cwd=str(tmp_path), initial_selection=1)
     host = _ModalHostApp(modal)
     async with host.run_test() as pilot:
-        await pilot.pause()
-        container = host.screen.query_one("#rollback-container", VerticalGroup)
-        # The container composes with ``empty`` already set, so the class
-        # alone doesn't prove the preview landed — wait for readiness
-        # (a Select change before that would be snapped back).
         await _wait_for_content_ready(modal, pilot)
-        await _wait_for_empty_class(container, pilot, expected=True)
-
-        # Switch to target=0 (session start) — full turn-1 changeset.
+        container = host.screen.query_one("#rollback-container", VerticalGroup)
         select = host.screen.query_one("#rollback-turn-select", Select)
-        select.value = 0
-        await _wait_for_empty_class(container, pilot, expected=False)
+        assert select.value == modal._selected_turn == 1
+        assert container.has_class("empty")
 
-        # And back: target=1 → no changes → collapsed again.
-        select.value = 1
-        await _wait_for_empty_class(container, pilot, expected=True)
+        for turn in (0, 1):
+            select.value = turn
+            # The class changes before the pane finishes mounting. A second
+            # selection during that interval is intentionally rejected.
+            await wait_for(
+                lambda turn=turn: modal._selected_turn == turn and not modal._preview_refreshing,
+                pilot=pilot,
+                description=f"rollback preview finished for turn {turn}",
+            )
+            assert not modal._preview_failed
+            assert select.value == turn
+            assert container.has_class("empty") == (turn == 1)
 
 
 @pytest.mark.asyncio
-async def test_eol_only_rollback_preview_stays_selectable(tmp_path: Path) -> None:
-    """EOL-only changes should show as selectable zero-line diff rows."""
-    tracker = _make_tracker_with_eol_only_change(tmp_path)
+@pytest.mark.parametrize(
+    "make_tracker",
+    [_make_tracker_with_eol_only_change, _make_tracker_with_metadata_only_change],
+    ids=["eol", "metadata"],
+)
+async def test_zero_line_rollback_preview_stays_selectable(tmp_path: Path, make_tracker) -> None:
+    """EOL and metadata changes must remain selectable even without changed lines."""
+    tracker = make_tracker(tmp_path)
     changed_path = str(tmp_path / "Power.yaml")
     modal = RollbackModal(
         tracker=tracker,
@@ -1447,10 +1430,9 @@ async def test_eol_only_rollback_preview_stays_selectable(tmp_path: Path) -> Non
 
     host = _ModalHostApp(modal)
     async with host.run_test() as pilot:
-        await pilot.pause()
         await _wait_for_content_ready(modal, pilot)
         container = host.screen.query_one("#rollback-container", VerticalGroup)
-        await _wait_for_empty_class(container, pilot, expected=False)
+        assert not container.has_class("empty")
 
         pane = host.screen.query_one(DiffPeriodPane)
         assert pane.selected_paths() == [changed_path]
@@ -1461,40 +1443,7 @@ async def test_eol_only_rollback_preview_stays_selectable(tmp_path: Path) -> Non
         await wait_for(
             lambda: host.dismiss_result != "<unset>",
             pilot=pilot,
-            description="EOL-only rollback dismissal",
-        )
-        assert host.dismiss_result == (0, True, [changed_path])
-
-
-@pytest.mark.asyncio
-async def test_metadata_only_rollback_preview_stays_selectable(tmp_path: Path) -> None:
-    """Byte-only text changes should show as selectable zero-line diff rows."""
-    tracker = _make_tracker_with_metadata_only_change(tmp_path)
-    changed_path = str(tmp_path / "Power.yaml")
-    modal = RollbackModal(
-        tracker=tracker,
-        available_turns=[0],
-        cwd=str(tmp_path),
-        turn_prompts={},
-    )
-
-    host = _ModalHostApp(modal)
-    async with host.run_test() as pilot:
-        await pilot.pause()
-        await _wait_for_content_ready(modal, pilot)
-        container = host.screen.query_one("#rollback-container", VerticalGroup)
-        await _wait_for_empty_class(container, pilot, expected=False)
-
-        pane = host.screen.query_one(DiffPeriodPane)
-        assert pane.selected_paths() == [changed_path]
-        checkbox = host.screen.query_one("#revert-checkbox", Checkbox)
-        assert checkbox.display is True
-
-        host.screen.query_one("#btn-rollback", Button).press()
-        await wait_for(
-            lambda: host.dismiss_result != "<unset>",
-            pilot=pilot,
-            description="metadata-only rollback dismissal",
+            description="zero-line rollback dismissal",
         )
         assert host.dismiss_result == (0, True, [changed_path])
 

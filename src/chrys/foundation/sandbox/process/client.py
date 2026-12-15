@@ -267,7 +267,7 @@ class Runtime:
                 raise confine.ConfineError("sandbox broker is not running")
             try:
                 confine.send(self._control, message, fds or [])
-                reply, got = confine.recv(self._control)
+                reply, got = confine.recv(self._control, confirm_fds=True)
                 if reply is not None:
                     return reply, got
                 failure = None

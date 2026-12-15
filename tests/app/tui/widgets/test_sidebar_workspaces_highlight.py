@@ -85,19 +85,23 @@ def _lit(panel: WorkspacePanel, tree: Tree[str]) -> set[tuple[str, int]]:
     band = panel.get_component_rich_style("workspace--hover").bgcolor
     region = tree.content_region
     strips = panel.screen._compositor.render_strips()
-    return {
-        (str(tree.get_node_at_line(y + tree.scroll_offset.y).data), x)
-        for y in range(region.height)
-        for x in range(region.width)
-        for _, style, _ in strips[region.y + y].crop(region.x + x, region.x + x + 1)
-        if style is not None and style.bgcolor == band
-    }
+    lit: set[tuple[str, int]] = set()
+    for y in range(region.height):
+        x = 0
+        for segment in strips[region.y + y].crop(region.x, region.right):
+            end = x + segment.cell_length
+            if segment.style is not None and segment.style.bgcolor == band:
+                row = str(tree.get_node_at_line(y + tree.scroll_offset.y).data)
+                lit.update((row, column) for column in range(x, end))
+            x = end
+    return lit
 
 
 async def _hover(pilot, tree: Tree[str], data: str, x: int) -> None:
     await pilot.hover(tree, offset=workspace_tree_cell(tree, x, workspace_tree_line(tree, data)))
 
 
+@pytest.mark.usefixtures("settled_pointer_steps")
 async def test_hover_lights_exactly_the_cells_whose_click_does_the_same(tmp_path):
     registry = WorkspaceRegistry(tmp_path / "workspaces.json")
     work = registry.create("工作区 🫠", _folder(tmp_path, "work"))

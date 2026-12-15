@@ -551,8 +551,10 @@ async def test_sidebar_refresh_under_emoji_title_spares_unrelated_rows(
         if not sidebar.display:
             main.action_toggle_sidebar()
         panel = main.query_one(ChatPanel)
+        messages = []
         for index in range(8):
-            await panel.mount(UserMessage(f"问题 {index}"), AgentMessage(f"## Answer {index}\n\nA **paragraph**."))
+            messages.extend((UserMessage(f"问题 {index}"), AgentMessage(f"## Answer {index}\n\nA **paragraph**.")))
+        await panel.mount(*messages)
         dialog = SessionTitleDialog(custom_title="🫠 Investigate sidebar repaint regression")
         await app.push_screen(dialog)
         await wait_for(lambda: dialog.is_mounted and screen_is_settled(app, dialog), pilot=pilot)

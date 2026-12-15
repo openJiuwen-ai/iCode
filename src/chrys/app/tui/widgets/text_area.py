@@ -162,7 +162,7 @@ class EnhancedTextArea(TextArea):
             return False
         return super().check_action(action, parameters)
 
-    def _runs_own_bindings_on_arrival(self) -> bool:
+    def _runs_own_bindings_on_arrival(self, key: str) -> bool:
         """Whether ``handle_key`` runs this area's own binding for a key at once (subclasses may defer)."""
         return True
 
@@ -178,7 +178,7 @@ class EnhancedTextArea(TextArea):
         above prevented, so keymaps that consume a key keep it. The App would pick
         this same binding first, as the focused widget leads its binding chain.
         """
-        if self._runs_own_bindings_on_arrival():
+        if self._runs_own_bindings_on_arrival(event.key):
             for binding in self._bindings.key_to_bindings.get(event.key, ()):
                 if not binding.priority and await self.app.run_action(binding.action, self):
                     event.stop()

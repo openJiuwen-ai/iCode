@@ -3,7 +3,7 @@
 
 msgid ""
 msgstr ""
-"Project-Id-Version: Chrys 0.39.0\n"
+"Project-Id-Version: Chrys 0.40.0\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
 "POT-Creation-Date: 2026-01-01 00:00+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
@@ -1465,13 +1465,6 @@ msgstr ""
 #. chrys-meta={"fingerprint":"e900839e0cb419651c36d199a1ebc7efea285ff567afcfb709d7d57cb54a1ff6","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
 msgid "settings.approval.auto_review.label"
-msgstr ""
-
-#. English: Suggest rules every N saved main replies (0 = off, activate
-#. manually)
-#. chrys-meta={"fingerprint":"43ddc06ee0646ed1741eecb7a84ce99dcb89f23317c066cb3dffef83ab658c1a","multiline":false,"placeholders":[]}
-#: src/chrys/foundation/config/settings.py
-msgid "settings.approval.baseline_learning_interval_replies.label"
 msgstr ""
 
 #. English: Default approval mode

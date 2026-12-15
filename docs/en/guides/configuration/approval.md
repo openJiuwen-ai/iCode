@@ -139,13 +139,7 @@ After you revoke a rule, other rules, [remembered approvals](#manage-remembered-
 
 Automatic learning is off by default. To learn without running `learn` manually, set a learning interval. For example, with an interval of `3`, iCode starts learning after every three successfully saved replies from the main agent in each session. It uses the current model in the background while you continue chatting.
 
-**Use the Settings dialog**
-
-1. When the agent is idle, enter `/settings safety`, or press **F10** and select **Safety**.
-2. Under **Approval**, find **Suggest rules every N saved main replies**.
-3. Enter a positive integer such as `3`. Press **Enter** to save and **Esc** to return to chat. No restart is needed.
-
-**Alternatively, edit your user settings file**
+**Edit your user settings file**
 
 Use `~/.chrys/settings.yaml` on macOS and Linux or `%APPDATA%\chrys\settings.yaml` on Windows. If the file already has an `approval` section, add or update the interval there.
 

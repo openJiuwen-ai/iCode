@@ -1276,8 +1276,22 @@ def signal_process_session(process_session_id: int, signum: int) -> bool:
         if process_session_id == os.getsid(0):
             return False
     statuses = list(_iter_posix_process_statuses())
-    members = [status for status in statuses if status.session_id == process_session_id and status.pgid > 0]
     linked = _linked_session(process_session_id)
+    if not statuses:
+        # A timed-out ps gives us no listing at all. Use the shutdown
+        # poll's live PIDs (including the linked command), rechecking
+        # membership after reading each group. Leave relay decisions below.
+        try:
+            live = session_processes(process_session_id)
+        except OSError:
+            return False
+        for pid in live:
+            with contextlib.suppress(OSError):
+                pgid = os.getpgid(pid)
+                sid = os.getsid(pid)
+                if pgid > 0 and sid > 0 and sid in (process_session_id, linked):
+                    statuses.append(_ProcessStatus(pid, "?", pgid, sid))
+    members = [status for status in statuses if status.session_id == process_session_id and status.pgid > 0]
     stub_group = next(
         (status.pgid for status in members if status.pid == process_session_id and status.state[:1] not in {"Z", ""}),
         None,

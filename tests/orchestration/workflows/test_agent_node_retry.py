@@ -49,7 +49,6 @@ from tests.orchestration.workflows._hosting import (
 )
 from tests.support.acp_fixtures import STUB_SCRIPT
 from tests.support.event_capture import capture_event_sequence
-from tests.support.provider_errors import openai_status
 from tests.support.scripted_clients import HostedMockChatClient, HostedMockResponse
 from tests.support.tool_packs import install_tools
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
@@ -345,6 +344,8 @@ async def test_a_node_that_keeps_timing_out_fails_with_agent_timeout_after_its_a
 async def test_a_rate_limit_after_a_tool_retries_the_request_in_place(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from tests.support.provider_errors import openai_status
+
     monkeypatch.setattr(agent_node_build_module, "RETRY_BACKOFF_SCHEDULE", (0,))
     rate_limited = await openai_status(
         429, {"error": {"type": "requests", "code": "rate_limit_exceeded", "message": "Rate limit reached"}}
@@ -389,6 +390,8 @@ async def test_a_rate_limit_after_a_tool_retries_the_request_in_place(
 
 
 async def test_an_exhausted_quota_is_not_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.support.provider_errors import openai_status
+
     quota = await openai_status(
         429, {"error": {"type": "insufficient_quota", "code": "insufficient_quota", "message": "Quota exceeded"}}
     )
@@ -423,6 +426,8 @@ async def test_an_exhausted_quota_is_not_retried(tmp_path: Path, monkeypatch: py
 async def test_a_timeout_during_the_retry_backoff_sends_no_further_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from tests.support.provider_errors import openai_status
+
     expire = _hold_node_deadline(monkeypatch)
     rate_limited = await openai_status(
         429, {"error": {"type": "requests", "code": "rate_limit_exceeded", "message": "Rate limit reached"}}

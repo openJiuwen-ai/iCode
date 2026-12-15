@@ -26,6 +26,15 @@ from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT,
 from tests.support.workspace_registry import save_chat_session
 
 
+async def _start_argument(pilot, composer: InputBar, action: str, argument: str = "") -> None:
+    # A bare command must open suggestions before the argument can filter them.
+    # Keep the real keyboard transition without typing every setup character.
+    suggestions = pilot.app.screen.query_one(SuggestionList)
+    composer.value = "/workspace"
+    await wait_for(lambda: suggestions.is_visible and "workspace" in suggestions._values, pilot=pilot)
+    await pilot.press(" ", *action, " ", *argument)
+
+
 async def test_named_workspace_status_label_follows_locale(live_workspace_chat, monkeypatch):
     from chrys.app.tui import i18n as tui_i18n
 
@@ -193,7 +202,7 @@ async def test_a_reread_landing_after_the_user_moved_keeps_their_row_for_enter(
     composer.value = ""
     composer.focus_input()
     try:
-        await pilot.press(*"/workspace delete Target")
+        await _start_argument(pilot, composer, "delete", "Target")
         await wait_for(lambda: started.is_set() and suggestions._values == ["Target", "Target Next"], pilot=pilot)
         await pilot.press("down")
         assert suggestions.chosen_value == "Target Next"
@@ -285,7 +294,7 @@ async def test_an_empty_argument_list_fills_when_its_reread_finds_a_workspace(
         registry.update, current.id, name=current.name, primary=current.primary_cwd, folders=[str(added)]
     )
     try:
-        await pilot.press(*"/workspace remove-folder ")
+        await _start_argument(pilot, composer, "remove-folder")
         # The list stays open on its no-results row while the reread runs.
         await wait_for(
             lambda: started.is_set() and suggestions.is_visible and suggestions._values == [None], pilot=pilot
@@ -332,7 +341,7 @@ async def test_named_workspace_argument_completion(live_workspace_chat, action, 
     suggestions = main.query_one(SuggestionList)
     composer.focus_input()
     value = {"partial": "swi", "exact": renamed.name, "empty": ""}[argument]
-    await pilot.press(*f"/workspace {action} {value}")
+    await _start_argument(pilot, composer, action, value)
     await wait_for(lambda: suggestions.is_visible and suggestions.mode == "subcommands", pilot=pilot)
     selected = current if argument == "empty" else renamed
     assert suggestions._values == ([current.name, renamed.name] if argument == "empty" else [renamed.name])
@@ -522,7 +531,12 @@ async def test_workspace_remove_folder_completion_removes_only_the_reference_fol
     composer.focus_input()
     (reference,) = current.working_dirs
     command = "/workspace remove-folder "
-    await pilot.press(*(command + (reference.path if exact else "")))
+    await _start_argument(pilot, composer, "remove-folder")
+    if exact:
+        # The fixture path can run to hundreds of characters on CI.
+        composer.value = command + reference.path[:-1]
+        await pilot.press(reference.path[-1])
+        assert composer.value == command + reference.path
     suggestions = main.query_one(SuggestionList)
     await wait_for(lambda: suggestions.is_visible and suggestions.mode == "subcommands", pilot=pilot)
     assert suggestions.render().plain.splitlines() == [reference.path]
@@ -716,7 +730,7 @@ async def test_new_delete_draft_does_not_reuse_choices_from_a_cleared_draft(live
     suggestions = main.query_one(SuggestionList)
     await wait_for(lambda: main._workspace_picker._snapshot().workspace(target.id) is not None, pilot=pilot)
     composer.focus_input()
-    await pilot.press(*"/workspace delete Target")
+    await _start_argument(pilot, composer, "delete", "Target")
     await wait_for(lambda: suggestions._values == ["Target"], pilot=pilot)
     await pilot.press("escape")
     composer.value = ""
@@ -749,7 +763,7 @@ async def test_a_delete_suggestion_does_not_delete_a_same_named_replacement(
     composer = main.query_one(InputBar)
     suggestions = main.query_one(SuggestionList)
     composer.focus_input()
-    await pilot.press(*"/workspace delete Target")
+    await _start_argument(pilot, composer, "delete", "Target")
     await wait_for(lambda: suggestions._values == ["Target"], pilot=pilot)
     replacement_dir = tmp_path / "replacement"
     replacement_dir.mkdir()
@@ -777,7 +791,7 @@ async def test_a_delete_suggestion_does_not_delete_a_same_named_replacement(
     # The refusal refreshes the list, so running it again deletes the workspace now listed.
     await wait_for(lambda: main._workspace_picker._snapshot().workspace(replacement.id) is not None, pilot=pilot)
     composer.focus_input()
-    await pilot.press(*"/workspace delete Target")
+    await _start_argument(pilot, composer, "delete", "Target")
     await wait_for(lambda: suggestions._values == ["Target"], pilot=pilot)
     await pilot.press("enter")
     await wait_for(

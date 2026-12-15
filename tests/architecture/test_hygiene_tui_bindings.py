@@ -13,6 +13,7 @@ import pytest
 from tests.architecture._hygiene_core import (
     _TUI_ROOT,
     _literal_string,
+    _module_nodes,
     _pins_allowlist,
     _qualified_name,
     _src_sources,
@@ -602,9 +603,9 @@ def _assert_tui_binding_display_construction_is_canonical(sources: Mapping[Path,
         if not path.is_relative_to(_TUI_ROOT):
             continue
         tree = _tree(path, source)
-        parents = {id(child): parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        parents = {id(child): parent for parent in _module_nodes(tree) for child in ast.iter_child_nodes(parent)}
         binding_references = _binding_constructor_references(tree)
-        for node in ast.walk(tree):
+        for node in _module_nodes(tree):
             if isinstance(node, ast.Call) and (
                 _qualified_name(node.func) in binding_references
                 or _qualified_name(node.func).rsplit(".", maxsplit=1)[-1] == "Binding"
@@ -651,9 +652,9 @@ def test_tui_binding_display_guard_allowlist_entries_are_live_and_unambiguous() 
         if not path.is_relative_to(_TUI_ROOT):
             continue
         tree = _tree(path, source)
-        parents = {id(child): parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        parents = {id(child): parent for parent in _module_nodes(tree) for child in ast.iter_child_nodes(parent)}
         binding_references = _binding_constructor_references(tree)
-        for node in ast.walk(tree):
+        for node in _module_nodes(tree):
             if isinstance(node, ast.Call) and (
                 _qualified_name(node.func) in binding_references
                 or _qualified_name(node.func).rsplit(".", maxsplit=1)[-1] == "Binding"
