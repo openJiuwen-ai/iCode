@@ -292,3 +292,27 @@ def test_retry_retires_incomplete_receipt_and_collects_only_the_new_attempt(tmp_
     record = json.loads(next((box.root / FAILED).glob("*.json")).read_bytes())
     assert record["error"] == "launch failed"
     assert record["retries"] == 2
+
+
+def test_write_json_atomic_does_not_double_close_fd_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Once os.fdopen takes ownership of fd, an error after close must not call os.close(fd) again."""
+    closed_fds: list[int] = []
+    real_close = os.close
+
+    def _spy_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    def _fail_replace(_src: Path, _dst: Path) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(outbox_module.os, "close", _spy_close)
+    monkeypatch.setattr(outbox_module, "replace_with_retry", _fail_replace)
+
+    target = tmp_path / "job.json"
+    with pytest.raises(OSError, match="simulated replace failure"):
+        outbox_module._write_json_atomic_owner_only(target, {"ok": True})
+
+    assert closed_fds == []
+    assert not target.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
