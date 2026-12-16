@@ -41,7 +41,7 @@ from typing import Any, TypeVar
 
 from chrys.foundation.models.mutation_scope import MutationScope, WorkflowRunScope
 from chrys.service.mutations.git_state import entry_display_path
-from chrys.service.mutations.path_identity import same_directory_entry, spelling_key
+from chrys.service.mutations.path_identity import is_physical_route, same_directory_entry, spelling_key
 from chrys.service.mutations.store import BlobSaveResult, SnapshotStore
 from chrys.service.mutations.types import (
     FileEditSnapshotRef,
@@ -1177,7 +1177,9 @@ class MutationTracker:
 
     @staticmethod
     def _snapshot_policy_blocked(snap: FileSnapshot) -> bool:
-        return not snap.restorable
+        # Earlier writes in this window can predate a directory replacement.
+        # The last component may itself be a link being restored.
+        return not snap.restorable or not is_physical_route(os.path.dirname(snap.path))
 
     def _snapshot_blob_missing(self, snap: FileSnapshot, blob_cache: dict[str, bool] | None = None) -> bool:
         return (
@@ -1536,6 +1538,12 @@ class MutationTracker:
         results: list[RestoreResult] = []
         for _path, snapshot in plan:
             try:
+                # A preview or an earlier restore may have changed the route.
+                if not is_physical_route(os.path.dirname(snapshot.path)):
+                    results.append(
+                        RestoreResult(snapshot.path, RestoreOutcome.FAILED, "cannot verify original parent directory")
+                    )
+                    continue
                 content = (
                     blob_contents.get(snapshot.content_hash)
                     if blob_contents is not None and snapshot.content_hash is not None

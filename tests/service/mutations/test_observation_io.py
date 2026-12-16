@@ -487,6 +487,39 @@ async def test_shell_directory_swap_restores_link_entry(
         assert original.read_bytes() == b"untouched"
 
 
+@pytest.mark.parametrize("created", [True, False])
+def test_earlier_backup_cannot_restore_through_replaced_parent(tmp_path: Path, created: bool) -> None:
+    current = tmp_path / "current"
+    release = tmp_path / "release"
+    current.mkdir()
+    release.mkdir()
+    target = current / "config"
+    untouched = release / "config"
+    untouched.write_bytes(b"unrelated")
+    if not created:
+        target.write_bytes(b"original")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    operation = MutationOp.CREATE if created else MutationOp.MODIFY
+    mutation = tracker.record(str(target), operation, MutationSource.WRITE_FILE, "earlier")
+    assert mutation is not None
+    target.write_bytes(b"written")
+    tracker.record_after(mutation)
+    old_plan = tracker.get_rollback_plan()
+    assert len(old_plan.entries) == 1
+
+    current.rename(tmp_path / "saved")
+    symlink_or_skip(current, Path("release"), target_is_directory=True)
+    plan = tracker.get_rollback_plan()
+    assert plan.entries == []
+    assert plan.exclusions == [(str(target), RollbackExclusionReason.UNRESTORABLE)]
+    # The route may have changed since the user opened the rollback preview.
+    results = tracker.restore_files(old_plan)
+    assert len(results) == 1 and not results[0].ok
+    tracker.rollback_turns({1})
+    assert untouched.read_bytes() == b"unrelated"
+
+
 async def test_explicit_child_parent_replaced_by_link(tmp_path: Path) -> None:
     repo = tmp_path / "work"
     parent = repo / "parent"

@@ -24,6 +24,7 @@ from chrys.foundation import guard
 from chrys.foundation.platform.paths import resolve_workspace_path
 from chrys.foundation.util.once_close import finish_close
 from chrys.service.mutations.coordination import canonical_key, fold_case
+from chrys.service.mutations.path_identity import is_physical_route
 from chrys.service.mutations.tool_names import _FILE_TOOLS, _IMPLICIT_WRITE_TOOLS
 from chrys.service.mutations.trace import (
     allocate_trace_file,
@@ -295,7 +296,6 @@ def _track_shell_scan_before(
 
 def _track_shell_scan_after(before_info: _ShellScanBefore, tracker: MutationTracker) -> _ShellScanResult:
     """Collect targeted file changes after shell command execution."""
-    from chrys.service.mutations.git_state import entry_display_path
     from chrys.service.mutations.scanner import WorkspaceScanner
 
     target_paths = before_info.targets
@@ -303,13 +303,8 @@ def _track_shell_scan_after(before_info: _ShellScanBefore, tracker: MutationTrac
     probes = before_info.probes
     # Target parents were resolved before execution. A replacement link
     # redirects both child reads and any eventual rollback through that path.
-    redirected_parents = {
-        path for path in target_paths if os.path.normcase(entry_display_path(path)) != os.path.normcase(path)
-    }
-    redirected = bool(redirected_parents) or any(
-        os.path.islink(path) or os.path.normcase(os.path.realpath(path)) != os.path.normcase(path)
-        for path in before_info.directories
-    )
+    redirected_parents = {path for path in target_paths if not is_physical_route(os.path.dirname(path))}
+    redirected = bool(redirected_parents) or any(not is_physical_route(path) for path in before_info.directories)
     if before_scan is None:
         return _ShellScanResult(truncated=True, redirected=redirected)
     if redirected:

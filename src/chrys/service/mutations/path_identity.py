@@ -10,6 +10,15 @@ import unicodedata
 from chrys.foundation.platform.files import directory_ignores_case, directory_normalizes_unicode
 
 
+def is_physical_route(path: str) -> bool:
+    """Check a previously resolved path, allowing deleted directories to be recreated."""
+    try:
+        resolved = os.path.realpath(path, strict=os.path.ALLOW_MISSING)
+    except OSError, ValueError:
+        return False
+    return os.path.normcase(resolved) == os.path.normcase(path)
+
+
 def spelling_key(path: str) -> str:
     """Find potential aliases. Equality alone does not prove file identity."""
     return unicodedata.normalize("NFD", path.casefold())
