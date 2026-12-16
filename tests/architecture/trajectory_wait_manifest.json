@@ -5417,8 +5417,7 @@
       "MCPConnectionCache._connect_and_store": [
         ["wrapper", "await self._open_marked_tool(effective)", "unresolved", "chrys.service.mcp.cache.MCPConnectionCache._open_marked_tool"],
         ["sync_primitive", "async with self._lock", "unresolved"],
-        ["wrapper", "await self._close_tool(config.name, mcp_tool)", "unresolved", "chrys.service.mcp.cache.MCPConnectionCache._close_tool"],
-        ["wrapper", "await self._close_tool(config.name, mcp_tool)", "unresolved", "chrys.service.mcp.cache.MCPConnectionCache._close_tool"],
+        ["wrapper", "await self._close_untracked_tools((mcp_tool,))", "unresolved", "chrys.service.mcp.cache.MCPConnectionCache._close_untracked_tools"],
         ["sync_primitive", "async with self._lock", "unresolved"]
       ],
       "MCPConnectionCache._open_marked_tool": [

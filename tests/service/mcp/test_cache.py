@@ -1102,3 +1102,31 @@ async def test_shared_cache_clones_carry_static_context_per_consumer() -> None:
         await adapter_a.disconnect_all()
         await adapter_b.disconnect_all()
         await cache.close_all()
+
+
+async def test_connect_and_store_cancelled_waiting_on_lock_closes_tool_once() -> None:
+    """Cancellation while awaiting self._lock after open must close MCPTool exactly once, not twice."""
+    cache = MCPConnectionCache()
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    effective = resolve_mcp_effective_config(config)
+    key = effective.key
+    fake = _FakeMCPTool()
+    opened = asyncio.Event()
+
+    async def _fake_open(_effective: object) -> _FakeMCPTool:
+        await fake.__aenter__()
+        opened.set()
+        return fake
+
+    with patch.object(cache, "_open_marked_tool", side_effect=_fake_open):
+        async with cache._lock:
+            task = asyncio.create_task(cache._connect_and_store(key, effective))
+            await opened.wait()
+            # Yield once so task reaches `async with self._lock`.
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    assert fake.enter_count == 1
+    assert fake.exit_count == 1
