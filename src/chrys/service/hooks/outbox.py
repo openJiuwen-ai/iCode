@@ -321,12 +321,12 @@ class Outbox:
             if not anchor:
                 out.append(job)
                 continue
-            # ISO-8601 strings written by ``_now_iso`` end in ``Z``; strip
-            # it before parsing because ``datetime.fromisoformat`` accepts
-            # ``+00:00`` but not the ``Z`` shorthand on every Python build.
-            iso = anchor.removesuffix("Z")
+            # ISO-8601 strings written by ``_now_iso`` end in ``Z``; normalize
+            # trailing ``Z`` to ``+00:00`` while preserving any explicit offset.
+            iso = f"{anchor[:-1]}+00:00" if anchor.endswith(("Z", "z")) else anchor
             try:
-                anchor_ts = datetime.fromisoformat(iso).replace(tzinfo=UTC).timestamp()
+                parsed = datetime.fromisoformat(iso)
+                anchor_ts = (parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)).timestamp()
             except ValueError:
                 out.append(job)
                 continue
