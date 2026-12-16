@@ -30,23 +30,14 @@ jobs:
         include:
           - label: linux/core
             artifact: linux
-            os: linux
             workers: 4
-            pytest_args: tests --ignore=tests/architecture --ignore=tests/app/tui
-          # Balance the two TUI jobs by JUnit time. The second takes all
-          # remaining paths, including new test directories.
-          - label: linux/1/tui
-            artifact: linux-tui-1
-            os: linux
+            # Screen tests account for about half the Linux JUnit time.
+            # All other regular tests, including new directories, run here.
+            pytest_args: tests --ignore=tests/architecture --ignore=tests/app/tui/screens
+          - label: linux/screens/tui
+            artifact: linux-tui
             workers: 4
-            pytest_args: tests/app/tui/screens/main tests/app/tui/terminal tests/app/tui/widgets/chat
-          - label: linux/2/tui
-            artifact: linux-tui-2
-            os: linux
-            workers: 4
-            pytest_args: >-
-              tests/app/tui --ignore=tests/app/tui/screens/main
-              --ignore=tests/app/tui/terminal --ignore=tests/app/tui/widgets/chat
+            pytest_args: tests/app/tui/screens
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,7 +66,6 @@ jobs:
       - name: Prewarm test collection
         # Measured on #553: cuts the test step ~90-100s on Linux/Windows, but
         # costs ~27s on macOS with no test-step payback — skip it there.
-        if: matrix.os != 'macos'
         run: uv run pytest --collect-only -qq -n 0 -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
       - name: Cache the vendored ripgrep binary
         # Keyed by the fetch scripts themselves: a version bump edits their default,
@@ -97,9 +87,8 @@ jobs:
         run: uv run pytest -q --tb=short --durations=20 --dist=worksteal --junitxml=test-results-${{ matrix.artifact }}.xml -n ${{ matrix.workers }} -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
       - name: Typecheck (ty)
         # Keep test and type diagnostics independent; run once after tests,
-        # even if they failed, but stop when the workflow is cancelled. A
-        # platform's extra core shards opt out, so the check runs once.
-        if: ${{ !cancelled() && !endsWith(matrix.label, '/tui') && !matrix.skip_typecheck }}
+        # even if they failed, but stop when the workflow is cancelled.
+        if: ${{ !cancelled() && !endsWith(matrix.label, '/tui') }}
         run: uv run ty check --error-on-warning src/chrys
       - name: Upload test results
         if: always()
@@ -116,32 +105,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Share the shorter native sandbox job with other filesystem suites.
-          # Each storage test starts two CLI processes in sequence. Limit
-          # concurrent cold starts and the file helpers they spawn.
-          - label: macos/sandbox
-            artifact: macos-sandbox
-            os: macos
-            workers: 2
-            skip_typecheck: true
-            # Seatbelt and Mac filesystem behaviour need a native runner.
-            # The Shell backend and seccomp run on Linux. Keep both refusal
-            # checks here so an unsupported host never starts or contacts it.
-            pytest_args: >-
-              tests/foundation tests/service/state tests/service/mutations
-              --ignore=tests/foundation/sandbox/test_syscall_filter.py
-              tests/service/sandbox/test_backend.py::test_non_linux_does_not_open_a_connection
-              tests/service/sandbox/test_supervisor.py::test_non_linux_does_not_spawn_the_launcher
-          # Keep chat history separate from the rest of the screens,
-          # as on Linux and Windows.
+          # Keep chat history separate from the other screens, as on Windows.
           - label: macos/1/tui
             artifact: macos-tui-1
-            os: macos
             workers: 4
             pytest_args: tests/app/tui/screens/main tests/app/tui/terminal tests/app/tui/widgets/chat
           - label: macos/2/tui
             artifact: macos-tui-2
-            os: macos
             workers: 4
             pytest_args: >-
               tests/app/tui --ignore=tests/app/tui/screens/main
@@ -162,11 +132,6 @@ jobs:
       - run: uv sync
       - name: Prewarm src bytecode
         run: uv run python -m compileall -q -j 4 src
-      - name: Prewarm test collection
-        # Measured on #553: cuts the test step ~90-100s on Linux/Windows, but
-        # costs ~27s on macOS with no test-step payback — skip it there.
-        if: matrix.os != 'macos'
-        run: uv run pytest --collect-only -qq -n 0 -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
       - name: Cache the vendored ripgrep binary
         # Keyed by the fetch scripts themselves: a version bump edits their default,
         # which rotates the key, so nothing here repeats the version.
@@ -181,15 +146,15 @@ jobs:
       # ``gc_calibration`` tests are slow real-App probes covered by the
       # scheduled gc-freeze-calibration workflow, not PR CI.
       - name: Run tests
+        id: tests
         timeout-minutes: 27
         env:
           CHRYS_TEST_STALL_DIAGNOSTICS: "1"
         run: uv run pytest -q --tb=short --durations=20 --dist=worksteal --junitxml=test-results-${{ matrix.artifact }}.xml -n ${{ matrix.workers }} -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
       - name: Typecheck (ty)
         # Keep test and type diagnostics independent; run once after tests,
-        # even if they failed, but stop when the workflow is cancelled. A
-        # platform's extra core shards opt out, so the check runs once.
-        if: ${{ !cancelled() && !endsWith(matrix.label, '/tui') && !matrix.skip_typecheck }}
+        # even if they failed, but stop when the workflow is cancelled.
+        if: ${{ !cancelled() && !endsWith(matrix.label, '/tui') }}
         run: uv run ty check --error-on-warning src/chrys
       - name: Upload test results
         if: always()
@@ -197,6 +162,22 @@ jobs:
         with:
           name: test-results-${{ matrix.artifact }}
           path: test-results-${{ matrix.artifact }}.xml
+
+      # Reuse the core checkout, but start fresh workers and cap concurrent
+      # CLI launches. Keep the sandbox report even if either suite fails.
+      - name: Run sandbox and filesystem tests
+        id: sandbox
+        timeout-minutes: 27
+        if: ${{ !cancelled() && matrix.sandbox_args && steps.tests.outcome != 'skipped' }}
+        env:
+          CHRYS_TEST_STALL_DIAGNOSTICS: "1"
+        run: uv run pytest -q --tb=short --durations=20 --dist=worksteal --junitxml=test-results-macos-sandbox.xml -n 2 -m "not integration and not gc_calibration" ${{ matrix.sandbox_args }}
+      - name: Upload sandbox test results
+        if: ${{ always() && matrix.sandbox_args && steps.sandbox.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-macos-sandbox
+          path: test-results-macos-sandbox.xml
 
       # Exercise the exact wheel built on Linux even when tests fail.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -222,13 +203,20 @@ jobs:
         include:
           - label: macos/core
             artifact: macos
-            os: macos
             # Six full collections on one host caused multi-second GC stalls.
             workers: 4
             pytest_args: >-
               tests --ignore=tests/architecture --ignore=tests/app/tui
               --ignore=tests/foundation --ignore=tests/service/sandbox
               --ignore=tests/service/state --ignore=tests/service/mutations
+            # Seatbelt and Mac filesystem behaviour need a native runner.
+            # The Shell backend and seccomp run on Linux. Keep both refusal
+            # checks here so an unsupported host never starts or contacts it.
+            sandbox_args: >-
+              tests/foundation tests/service/state tests/service/mutations
+              --ignore=tests/foundation/sandbox/test_syscall_filter.py
+              tests/service/sandbox/test_backend.py::test_non_linux_does_not_open_a_connection
+              tests/service/sandbox/test_supervisor.py::test_non_linux_does_not_spawn_the_launcher
     steps: *macos_steps
 
   test_windows:
@@ -239,7 +227,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Use the same TUI split as Linux.
+          # Use the same TUI split as macOS.
           - label: windows/1/tui
             artifact: windows-tui-1
             workers: 4
@@ -323,9 +311,8 @@ jobs:
         run: uv run pytest -q --tb=short --durations=20 --dist=worksteal --junitxml=test-results-${{ matrix.artifact }}.xml -n ${{ matrix.workers }} -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
       - name: Typecheck (ty)
         # Keep test and type diagnostics independent; run once after tests,
-        # even if they failed, but stop when the workflow is cancelled. A
-        # platform's extra core shards opt out, so the check runs once.
-        if: ${{ !cancelled() && !endsWith(matrix.label, '/tui') && !matrix.skip_typecheck }}
+        # even if they failed, but stop when the workflow is cancelled.
+        if: ${{ !cancelled() && !endsWith(matrix.label, '/tui') }}
         run: uv run ty check --error-on-warning src/chrys
       - name: Upload test results
         if: always()

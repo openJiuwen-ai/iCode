@@ -33,13 +33,19 @@ def test_platform_shards_cover_every_test_module_once(platform: str) -> None:
     if platform == "macos":
         expected = {path for path in expected if not path.is_relative_to("tests/service/sandbox")}
         expected.remove(Path("tests/foundation/sandbox/test_syscall_filter.py"))
-    rows = [row for job in _shards(jobs, platform) for row in job["strategy"]["matrix"]["include"]]
+    shards = _shards(jobs, platform)
+    runner = "ubuntu-latest" if platform == "linux" else f"{platform}-latest"
+    assert all(job["runs-on"] == runner for job in shards)
+    rows = [row for job in shards for row in job["strategy"]["matrix"]["include"]]
+    suites = [row["pytest_args"] for row in rows]
+    if platform == "macos":
+        [core] = jobs["test_macos_core"]["strategy"]["matrix"]["include"]
+        suites.append(core["sandbox_args"])
+        assert sum("sandbox_args" in row for row in rows) == 1
     selected: Counter[Path] = Counter()
     individual = []
-    for row in rows:
-        if platform != "windows":
-            assert row["os"] == platform
-        args = shlex.split(row["pytest_args"])
+    for suite in suites:
+        args = shlex.split(suite)
         individual.extend(arg for arg in args if "::" in arg)
         roots = [Path(arg) for arg in args if not arg.startswith("-") and "::" not in arg]
         ignored = [Path(arg.removeprefix("--ignore=")) for arg in args if arg.startswith("--ignore=")]
@@ -89,17 +95,31 @@ def test_typecheck_remains_enabled_for_unrecognized_core_labels(platform: str) -
     step = next(step for step in steps if step.get("name") == "Typecheck (ty)")
     # A status function prevents the implicit success() gate from suppressing
     # type diagnostics after pytest fails, while respecting cancellation.
-    assert step["if"] == "${{ !cancelled() && !endsWith(matrix.label, '/tui') && !matrix.skip_typecheck }}"
+    assert step["if"] == "${{ !cancelled() && !endsWith(matrix.label, '/tui') }}"
     test_step = next(step for step in steps if step.get("name") == "Run tests")
     assert steps.index(test_step) < steps.index(step)
     assert not step.get("continue-on-error", False)
     rows = [row for job in shards for row in job["strategy"]["matrix"]["include"]]
-    # Opting out is an explicit boolean per row; a quoted "false" would be truthy
-    # in the workflow expression, and a core shard without the key typechecks.
-    assert all(isinstance(row.get("skip_typecheck", False), bool) for row in rows)
-    labels = [row["label"] for row in rows if not row["label"].endswith("/tui") and not row.get("skip_typecheck")]
+    labels = [row["label"] for row in rows if not row["label"].endswith("/tui")]
     assert step["run"] == "uv run ty check --error-on-warning src/chrys"
     assert len(labels) == 1
+
+
+def test_macos_core_runs_sandbox_with_its_own_workers_and_report() -> None:
+    jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
+    core = jobs["test_macos_core"]
+    [row] = core["strategy"]["matrix"]["include"]
+    assert row["workers"] == 4
+    steps = core["steps"]
+    regular = next(step for step in steps if step.get("id") == "tests")
+    sandbox = next(step for step in steps if step.get("id") == "sandbox")
+    report = next(step for step in steps if step.get("with", {}).get("name") == "test-results-macos-sandbox")
+    assert steps.index(regular) < steps.index(sandbox) < steps.index(report)
+    assert "!cancelled()" in sandbox["if"] and "matrix.sandbox_args" in sandbox["if"]
+    assert not sandbox.get("continue-on-error", False)
+    assert "-n 2 " in sandbox["run"] and "${{ matrix.sandbox_args }}" in sandbox["run"]
+    assert "always()" in report["if"] and "matrix.sandbox_args" in report["if"]
+    assert f"--junitxml={report['with']['path']}" in sandbox["run"]
 
 
 @pytest.mark.parametrize("platform", ["macos", "windows"])
