@@ -180,6 +180,41 @@ class _PendingAsk:
     )
 
 
+@dataclass(slots=True)
+class _LoopState:
+    """Per-loop-activation runtime state shared by all persistent nodes inside one loop."""
+
+    latch: ExecutionValidityLatch
+    sessions: dict[str, LoopNodeSession] = field(default_factory=dict)
+    pending_commits: list[StagedLoopCommit] = field(default_factory=list)
+    close_task: asyncio.Task[None] | None = None
+
+    def stage_commit(self, staged: StagedLoopCommit) -> None:
+        self.pending_commits.append(staged)
+
+    def commit_iteration(self) -> None:
+        pending = self.pending_commits
+        self.pending_commits = []
+        for staged in pending:
+            staged.commit()
+
+    async def rollback_iteration(self) -> None:
+        pending = list(reversed(self.pending_commits))
+        self.pending_commits = []
+        try:
+            for staged in pending:
+                await staged.rollback()
+        finally:
+            for staged in pending:
+                staged.discard()
+
+    def discard_iteration(self) -> None:
+        pending = self.pending_commits
+        self.pending_commits = []
+        for staged in pending:
+            staged.discard()
+
+
 class WorkflowRunner:
     """Executes one run of an admitted workflow; see the module docstring for the ordering contract."""
 
@@ -218,10 +253,7 @@ class WorkflowRunner:
         self._aborts: set[asyncio.Task[None]] = set()
         self._invocations: dict[str, str] = {}
         self._shells: dict[str, WorkflowAgentShell] = {}
-        self._loop_latches: dict[str, ExecutionValidityLatch] = {}
-        self._loop_sessions: dict[tuple[str, str], LoopNodeSession] = {}
-        self._pending_loop_commits: dict[str, list[StagedLoopCommit]] = {}
-        self._closing_loop_tasks: dict[str, asyncio.Task[None]] = {}
+        self._loops: dict[str, _LoopState] = {}
         self._started = 0.0
         self._asks: dict[str, _PendingAsk] = {}
         self._terminal: RunFinished | None = None
@@ -515,7 +547,7 @@ class WorkflowRunner:
             if shell.loop_session is not None:
                 staged = shell.stage_loop_activation(activation_id=ref.activation_id)
                 if staged is not None:
-                    self._pending_loop_commits.setdefault(shell.loop_session.loop_activation_id, []).append(staged)
+                    self._loop_state(shell.loop_session.loop_activation_id).stage_commit(staged)
                 shell.release_loop_binding()
             self._spawn(self._close_shell(ref.activation_id))
         if (
@@ -526,20 +558,20 @@ class WorkflowRunner:
         ):
             await self._rollback_loop_iteration(ref.activation_id)
         if kind == KIND_LOOP and decision.state in _DURABLE_STATES:
-            self._discard_loop_iteration(ref.activation_id)
-            latch = self._loop_latches.pop(ref.activation_id, None)
-            if latch is not None:
-                latch.invalidate(f"loop_{decision.state.value}")
-            if any(loop_act_id == ref.activation_id for loop_act_id, _node_id in self._loop_sessions):
-                close_task = self._spawn(self._close_loop_sessions(ref.activation_id))
-                self._closing_loop_tasks[ref.activation_id] = close_task
-                close_task.add_done_callback(
-                    lambda task, act_id=ref.activation_id: (
-                        self._closing_loop_tasks.pop(act_id, None)
-                        if self._closing_loop_tasks.get(act_id) is task
-                        else None
+            state = self._loops.get(ref.activation_id)
+            if state is not None:
+                state.discard_iteration()
+                state.latch.invalidate(f"loop_{decision.state.value}")
+                if state.sessions:
+                    close_task = self._spawn(self._close_loop_sessions(ref.activation_id, state))
+                    state.close_task = close_task
+                    close_task.add_done_callback(
+                        lambda task, act_id=ref.activation_id, loop_state=state: self._on_loop_close_done(
+                            act_id, loop_state, task
+                        )
                     )
-                )
+                else:
+                    self._loops.pop(ref.activation_id, None)
 
     def _on_terminal(self, decision: RunFinished) -> None:
         self._terminal = decision
@@ -582,13 +614,15 @@ class WorkflowRunner:
         return loops
 
     async def _await_predecessor_loop_closes(self, node_id: str) -> None:
-        if not self._closing_loop_tasks:
+        if not self._loops:
             return
         predecessor_loops = self._ancestor_loop_activations(node_id)
         pending = [
             task
             for loop_act_id in predecessor_loops
-            if (task := self._closing_loop_tasks.get(loop_act_id)) is not None and not task.done()
+            if (state := self._loops.get(loop_act_id)) is not None
+            and (task := state.close_task) is not None
+            and not task.done()
         ]
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
@@ -677,9 +711,9 @@ class WorkflowRunner:
                 with contextlib.suppress(Exception):
                     await shell.close()
                 if shell.loop_session is not None and not shell.loop_session.is_open:
-                    key = (shell.loop_session.loop_activation_id, ref.node_id)
-                    if self._loop_sessions.get(key) is shell.loop_session:
-                        del self._loop_sessions[key]
+                    state = self._loops.get(shell.loop_session.loop_activation_id)
+                    if state is not None and state.sessions.get(ref.node_id) is shell.loop_session:
+                        del state.sessions[ref.node_id]
                     with contextlib.suppress(Exception):
                         await shell.loop_session.close()
                 del self._shells[ref.activation_id]  # the next attempt builds a fresh shell under the same identity
@@ -905,8 +939,22 @@ class WorkflowRunner:
         """Update live agent shells and persistent loop sessions; later openings read the launch policy."""
         for shell in list(self._shells.values()):
             shell.set_approval_mode(mode)
-        for loop_session in list(self._loop_sessions.values()):
-            loop_session.set_approval_mode(mode)
+        for loop in list(self._loops.values()):
+            for loop_session in list(loop.sessions.values()):
+                loop_session.set_approval_mode(mode)
+
+    def _loop_state(self, loop_activation_id: str) -> _LoopState:
+        state = self._loops.get(loop_activation_id)
+        if state is None:
+            state = _LoopState(latch=ExecutionValidityLatch(self._run_validity_latch.validity))
+            self._loops[loop_activation_id] = state
+        return state
+
+    def _on_loop_close_done(self, loop_activation_id: str, state: _LoopState, task: asyncio.Task[None]) -> None:
+        if state.close_task is task:
+            state.close_task = None
+        if not state.sessions and not state.pending_commits and self._loops.get(loop_activation_id) is state:
+            self._loops.pop(loop_activation_id, None)
 
     def _loop_session_for(self, ref: AttemptRef) -> LoopNodeSession | None:
         binding = self._admitted.binding(ref.node_id)
@@ -916,13 +964,9 @@ class WorkflowRunner:
         if parent_loop is None:
             raise RuntimeError(f"Agent node {ref.node_id!r} with context_mode='loop' has no parent loop.")
         loop_act_id = make_activation_id(parent_loop, 1)
-        key = (loop_act_id, ref.node_id)
-        loop_session = self._loop_sessions.get(key)
+        state = self._loop_state(loop_act_id)
+        loop_session = state.sessions.get(ref.node_id)
         if loop_session is None:
-            loop_latch = self._loop_latches.get(loop_act_id)
-            if loop_latch is None:
-                loop_latch = ExecutionValidityLatch(self._run_validity_latch.validity)
-                self._loop_latches[loop_act_id] = loop_latch
             loop_session = LoopNodeSession(
                 run_id=self._run_id,
                 loop_id=parent_loop,
@@ -930,9 +974,9 @@ class WorkflowRunner:
                 node_id=ref.node_id,
                 binding=binding,
                 resources=self._resources,
-                loop_validity=loop_latch.validity,
+                loop_validity=state.latch.validity,
             )
-            self._loop_sessions[key] = loop_session
+            state.sessions[ref.node_id] = loop_session
         return loop_session
 
     def _shell_for(self, ref: AttemptRef) -> WorkflowAgentShell:
@@ -963,34 +1007,24 @@ class WorkflowRunner:
         del self._shells[activation_id]
 
     def _commit_loop_iteration(self, loop_activation_id: str) -> None:
-        for staged in self._pending_loop_commits.pop(loop_activation_id, ()):
-            staged.commit()
+        if (state := self._loops.get(loop_activation_id)) is not None:
+            state.commit_iteration()
 
     async def _rollback_loop_iteration(self, loop_activation_id: str) -> None:
-        pending = list(reversed(self._pending_loop_commits.pop(loop_activation_id, ())))
-        try:
-            for staged in pending:
-                await staged.rollback()
-        finally:
-            for staged in pending:
-                staged.discard()
+        if (state := self._loops.get(loop_activation_id)) is not None:
+            await state.rollback_iteration()
 
-    def _discard_loop_iteration(self, loop_activation_id: str) -> None:
-        for staged in self._pending_loop_commits.pop(loop_activation_id, ()):
-            staged.discard()
-
-    async def _close_loop_sessions(self, loop_activation_id: str) -> None:
-        keys = [key for key in list(self._loop_sessions) if key[0] == loop_activation_id]
+    async def _close_loop_sessions(self, loop_activation_id: str, state: _LoopState) -> None:
+        del loop_activation_id
         first_error: Exception | None = None
-        for key in keys:
-            loop_session = self._loop_sessions.get(key)
-            if loop_session is None:
+        for node_id, loop_session in list(state.sessions.items()):
+            if state.sessions.get(node_id) is not loop_session:
                 continue
             try:
                 await loop_session.close()
             except Exception as exc:
-                if self._loop_sessions.get(key) is loop_session:
-                    del self._loop_sessions[key]
+                if state.sessions.get(node_id) is loop_session:
+                    del state.sessions[node_id]
                 if first_error is None:
                     first_error = exc
                 elif isinstance(exc, WorkflowStorageFailed) and not isinstance(first_error, WorkflowStorageFailed):
@@ -998,7 +1032,7 @@ class WorkflowRunner:
                         logging.WARNING,
                         "workflow run %s: loop session %s did not close cleanly",
                         self._run_id,
-                        key[1],
+                        node_id,
                         exc=first_error,
                     )
                     first_error = exc
@@ -1007,12 +1041,12 @@ class WorkflowRunner:
                         logging.WARNING,
                         "workflow run %s: loop session %s did not close cleanly",
                         self._run_id,
-                        key[1],
+                        node_id,
                         exc=exc,
                     )
             else:
-                if self._loop_sessions.get(key) is loop_session:
-                    del self._loop_sessions[key]
+                if state.sessions.get(node_id) is loop_session:
+                    del state.sessions[node_id]
         if first_error is not None:
             raise first_error
 
@@ -1087,26 +1121,25 @@ class WorkflowRunner:
                 )
                 self._unexpected_failure(summary)
         self._shells.clear()
-        for loop_act_id in list(self._pending_loop_commits):
-            self._discard_loop_iteration(loop_act_id)
-        for latch in self._loop_latches.values():
-            latch.invalidate(AbortCause.OWNER_CLOSE.value)
-        self._loop_latches.clear()
-        for (_loop_act_id, node_id), loop_session in list(self._loop_sessions.items()):
-            try:
-                await loop_session.close()
-            except WorkflowStorageFailed as exc:
-                self._storage_failed(str(exc))
-            except Exception as exc:
-                summary = self._log_exception(
-                    logging.WARNING,
-                    "workflow run %s: loop session %s did not close cleanly",
-                    self._run_id,
-                    node_id,
-                    exc=exc,
-                )
-                self._unexpected_failure(summary)
-        self._loop_sessions.clear()
+        for state in list(self._loops.values()):
+            state.discard_iteration()
+            state.latch.invalidate(AbortCause.OWNER_CLOSE.value)
+            for node_id, loop_session in list(state.sessions.items()):
+                try:
+                    await loop_session.close()
+                except WorkflowStorageFailed as exc:
+                    self._storage_failed(str(exc))
+                except Exception as exc:
+                    summary = self._log_exception(
+                        logging.WARNING,
+                        "workflow run %s: loop session %s did not close cleanly",
+                        self._run_id,
+                        node_id,
+                        exc=exc,
+                    )
+                    self._unexpected_failure(summary)
+            state.sessions.clear()
+        self._loops.clear()
         await self._collect_run_output()
         await self._worker.close()
 

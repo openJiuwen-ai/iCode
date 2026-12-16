@@ -16,7 +16,7 @@ import asyncio
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.errors import (
     format_exception_log_summary,
@@ -25,16 +25,14 @@ from chrys.foundation.errors import (
 from chrys.foundation.models.execution_validity import ExecutionValidity, ExecutionValidityLatch
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.util.once_close import finish_close
-from chrys.orchestration.invoker.acp import AcpInvocationCounters
-from chrys.orchestration.invoker.acp_protocol import AcpUpdateTranslator
 from chrys.orchestration.invoker.contracts import AbortCause, RunRequest, Unbind
-from chrys.orchestration.invoker.kernel import KernelPassObserver
 from chrys.orchestration.invoker.origin import BoundEmitter
 from chrys.orchestration.invoker.resources import Conversation, OperationBinding, PassResources, PreparedAgent
 from chrys.orchestration.workflows.agent_node_build import (
-    AgentNodeCallbacks,
     AgentNodeResources,
+    KernelNodeCallbacks,
     KernelNodeParts,
+    LoopScope,
     build_kernel_node,
 )
 from chrys.service.context.compaction.spill import rollback_spill_records
@@ -54,159 +52,196 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class LoopPassHost(KernelPassObserver, OperationBinding, Protocol):
-    """Activation-scoped shell ports routed through one persistent :class:`LoopNodeSession`."""
-
-    @property
-    def origin_emitter(self) -> BoundEmitter: ...
-
-    @property
-    def invocation_id(self) -> str: ...
-
-    @property
-    def stats(self) -> SubAgentLogStats: ...
-
-    def current_projector(self) -> ContentProjector | None: ...
-
-    async def response_ready(self, response: ChatResponse, final: bool) -> None: ...
-
-    async def mark_dirty(self) -> None: ...
-
-    def on_usage(
-        self,
-        total: int,
-        input_tokens: int = 0,
-        output_tokens: int = 0,
-        local_tokens: int = 0,
-        calibration_ratio: float = 1.0,
-        system_overhead_tokens: int = 0,
-        cache_hit_tokens: int | None = None,
-        _calibration_initialized: bool = False,
-        use_local_context_estimate: bool = False,
-        *_rest: Any,
-    ) -> None: ...
-
-    def on_side_call_usage(self, usage_details: Mapping[str, Any]) -> None: ...
-
-    def on_recall_usage(self, usage_details: Mapping[str, Any]) -> None: ...
-
-    async def publish_wire_retry(
-        self, message: str, attempt: int, max_attempts: int, delay_seconds: int, exc: BaseException
-    ) -> None: ...
-
-    async def publish_service_retry(
-        self, message: str, attempt: int, max_attempts: int, delay_seconds: int, exc: BaseException
-    ) -> None: ...
-
-    async def interruptible_sleep(self, seconds: int) -> bool: ...
-
-
 class _ActivePassRouter:
-    """Dynamic callback router forwarding persistent-session hooks to the active iteration shell."""
+    """Dynamic callback router forwarding persistent-session hooks to the active iteration callbacks."""
 
     def __init__(self, validity: ExecutionValidity) -> None:
         self._validity = validity
-        self._host: LoopPassHost | None = None
+        self._callbacks: KernelNodeCallbacks | None = None
         self._fallback_emitter: BoundEmitter | None = None
+        self._inflight = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
 
-    def attach(self, host: LoopPassHost) -> None:
-        self._host = host
-        self._fallback_emitter = host.origin_emitter
+    def attach(self, callbacks: KernelNodeCallbacks) -> None:
+        self._callbacks = callbacks
+        self._fallback_emitter = callbacks.emitter()
 
-    def detach(self, host: LoopPassHost) -> None:
-        if self._host is host:
-            self._host = None
+    def detach(self, callbacks: KernelNodeCallbacks) -> None:
+        if self._callbacks is callbacks:
+            self._fallback_emitter = callbacks.emitter()
+            self._callbacks = None
 
-    def _require_host(self) -> LoopPassHost:
-        if self._host is None:
+    async def drain(self) -> None:
+        """Wait for any in-flight forwarded router call to finish."""
+        await self._idle.wait()
+
+    def _enter_call(self) -> None:
+        self._inflight += 1
+        self._idle.clear()
+
+    def _leave_call(self) -> None:
+        self._inflight -= 1
+        if self._inflight == 0:
+            self._idle.set()
+
+    def _require_callbacks(self) -> KernelNodeCallbacks:
+        if self._callbacks is None:
             raise RuntimeError("No active workflow agent shell is attached to this loop session.")
-        return self._host
+        return self._callbacks
+
+    def callbacks(self) -> KernelNodeCallbacks:
+        """Build the single persistent callback bundle wired into the shared kernel runtime."""
+        return KernelNodeCallbacks(
+            observer=self,
+            content=self.content,
+            response_ready=self.response_ready,
+            checkpoint=self.checkpoint,
+            usage=self.usage,
+            side_call_usage=self.side_call_usage,
+            recall_usage=self.recall_usage,
+            wire_retry=self.wire_retry,
+            service_retry=self.service_retry,
+            interruptible_sleep=self.interruptible_sleep,
+            emitter=self.emitter,
+        )
 
     # -- KernelPassObserver -------------------------------------------------
 
     async def begin(self, request: RunRequest, resources: PassResources) -> None:
-        await self._require_host().begin(request, resources)
+        callbacks = self._require_callbacks()
+        self._enter_call()
+        try:
+            await callbacks.observer.begin(request, resources)
+        finally:
+            self._leave_call()
 
     async def succeeded(self, response: AgentResponse[Any], /) -> None:
-        await self._require_host().succeeded(response)
+        callbacks = self._require_callbacks()
+        self._enter_call()
+        try:
+            await callbacks.observer.succeeded(response)
+        finally:
+            self._leave_call()
 
     async def failed(self, error: Exception, /) -> None:
-        await self._require_host().failed(error)
+        callbacks = self._require_callbacks()
+        self._enter_call()
+        try:
+            await callbacks.observer.failed(error)
+        finally:
+            self._leave_call()
 
     async def finished(self) -> None:
-        await self._require_host().finished()
+        callbacks = self._require_callbacks()
+        self._enter_call()
+        try:
+            await callbacks.observer.finished()
+        finally:
+            self._leave_call()
 
     async def interrupt(self) -> None:
-        if self._host is not None:
-            await self._host.interrupt()
+        callbacks = self._callbacks
+        if callbacks is None:
+            return
+        self._enter_call()
+        try:
+            await callbacks.observer.interrupt()
+        finally:
+            self._leave_call()
 
     def cancelled(self) -> None:
-        if self._host is not None:
-            self._host.cancelled()
+        if self._callbacks is not None:
+            self._callbacks.observer.cancelled()
 
     def abort_cause(self) -> AbortCause | None:
-        if self._host is not None:
-            return self._host.abort_cause()
+        if self._callbacks is not None:
+            return self._callbacks.observer.abort_cause()
         if not self._validity.is_valid:
             return AbortCause.CASCADE
         return None
 
-    # -- AgentNodeCallbacks targets -----------------------------------------
+    # -- KernelNodeCallbacks targets ----------------------------------------
 
     def content(self) -> ContentProjector | None:
-        return self._host.current_projector() if self._host is not None else None
+        return self._callbacks.content() if self._callbacks is not None else None
 
     async def response_ready(self, response: ChatResponse, final: bool) -> None:
-        if self._host is not None:
-            await self._host.response_ready(response, final)
+        callbacks = self._callbacks
+        if callbacks is None:
+            return
+        self._enter_call()
+        try:
+            await callbacks.response_ready(response, final)
+        finally:
+            self._leave_call()
 
     async def checkpoint(self) -> None:
-        if self._host is not None:
-            await self._host.mark_dirty()
+        callbacks = self._callbacks
+        if callbacks is None:
+            return
+        self._enter_call()
+        try:
+            await callbacks.checkpoint()
+        finally:
+            self._leave_call()
 
     def usage(self, *args: Any, **kwargs: Any) -> None:
-        if self._host is not None:
-            self._host.on_usage(*args, **kwargs)
+        if self._callbacks is not None:
+            self._callbacks.usage(*args, **kwargs)
 
     def side_call_usage(self, usage_details: Mapping[str, Any]) -> None:
-        if self._host is not None:
-            self._host.on_side_call_usage(usage_details)
+        if self._callbacks is not None:
+            self._callbacks.side_call_usage(usage_details)
 
     def recall_usage(self, usage_details: Mapping[str, Any]) -> None:
-        if self._host is not None:
-            self._host.on_recall_usage(usage_details)
+        if self._callbacks is not None:
+            target = self._callbacks.recall_usage or self._callbacks.side_call_usage
+            target(usage_details)
 
     async def wire_retry(
         self, message: str, attempt: int, max_attempts: int, delay_seconds: int, exc: BaseException
     ) -> None:
-        if self._host is not None:
-            await self._host.publish_wire_retry(message, attempt, max_attempts, delay_seconds, exc)
+        callbacks = self._callbacks
+        if callbacks is None:
+            return
+        self._enter_call()
+        try:
+            await callbacks.wire_retry(message, attempt, max_attempts, delay_seconds, exc)
+        finally:
+            self._leave_call()
 
     async def service_retry(
         self, message: str, attempt: int, max_attempts: int, delay_seconds: int, exc: BaseException
     ) -> None:
-        if self._host is not None:
-            await self._host.publish_service_retry(message, attempt, max_attempts, delay_seconds, exc)
+        callbacks = self._callbacks
+        if callbacks is None:
+            return
+        self._enter_call()
+        try:
+            await callbacks.service_retry(message, attempt, max_attempts, delay_seconds, exc)
+        finally:
+            self._leave_call()
 
     async def interruptible_sleep(self, seconds: int) -> bool:
-        if self._host is not None:
-            return await self._host.interruptible_sleep(seconds)
-        return not self._validity.is_valid
+        callbacks = self._callbacks
+        if callbacks is None:
+            return not self._validity.is_valid
+        self._enter_call()
+        try:
+            return await callbacks.interruptible_sleep(seconds)
+        finally:
+            self._leave_call()
 
     def emitter(self) -> BoundEmitter:
-        if self._host is not None:
-            return self._host.origin_emitter
+        callbacks = self._callbacks
+        if callbacks is not None:
+            current = callbacks.emitter()
+            self._fallback_emitter = current
+            return current
         if self._fallback_emitter is not None:
             return self._fallback_emitter
         raise RuntimeError("Loop session emitter requested before any activation attached.")
-
-
-async def _noop_adopt_translator(_translator: AcpUpdateTranslator) -> None:
-    return None
-
-
-def _noop_acp_usage(*_args: Any, **_kwargs: Any) -> None:
-    return None
 
 
 @dataclass(slots=True)
@@ -226,7 +261,12 @@ class LoopActivationCheckpoint:
     spill_record_ids: frozenset[str] | None
     warning_armed: bool = True
     _active: bool = True
+    _turn_open: bool = True
     _rollback_task: asyncio.Task[Any] | None = None
+
+    @property
+    def is_active(self) -> bool:
+        return self._active
 
     @property
     def rollback_in_flight(self) -> bool:
@@ -238,12 +278,26 @@ class LoopActivationCheckpoint:
         if task is not None and not task.done():
             await finish_close(task)
 
-    async def rollback(self, origin: InvocationOrigin, *, seed_item_id: str) -> None:
-        """Restore history, discard failed folds, roll back Phase-4 spills cancel-safely, and invalidate extensions."""
+    def end_turn(self) -> None:
+        """End this activation's current temporary sandbox grants once per attempt; idempotent."""
+        if not self._turn_open:
+            return
+        self._turn_open = False
+        self.parts.approval.end_turn()
+
+    async def rollback(self, origin: InvocationOrigin, *, seed_item_id: str, reopen_attempt: bool = False) -> None:
+        """Restore history, discard failed folds, roll back Phase-4 spills cancel-safely, and invalidate extensions.
+
+        When *reopen_attempt* is true (an outgoing-edge failure restarting the
+        same activation from scratch), temporary grants from the failed attempt
+        are revoked now and the fresh retry attempt gets its own cleanup window.
+        """
+        if not self._active:
+            return
+        self.end_turn()
         self.parts.backend.restore(self.history_snapshot, discard_published_folds=True)
         self.parts.history.recorder.reset()
         self.parts.reminder.sources.context_warning.restore_armed(self.warning_armed)
-        self.parts.approval.end_turn()
         if (
             self.resources.spill_quota is not None
             and self.parts.spill_record_dir is not None
@@ -267,6 +321,8 @@ class LoopActivationCheckpoint:
                     self._rollback_task = None
         if (scope := self.parts.backend.owner.extension_scope) is not None:
             await scope.rollback_activation(origin, inputs=(seed_item_id,))
+        if reopen_attempt and self._active:
+            self._turn_open = True
 
     def stage(
         self,
@@ -277,7 +333,7 @@ class LoopActivationCheckpoint:
         seed_item_id: str,
     ) -> StagedLoopCommit:
         """End this node's own temporary sandbox grants and stage multi-turn settlement for the loop barrier."""
-        self.end_node_turn()
+        self.end_turn()
         return StagedLoopCommit(
             checkpoint=self,
             activation_id=activation_id,
@@ -286,30 +342,25 @@ class LoopActivationCheckpoint:
             seed_item_id=seed_item_id,
         )
 
-    def end_node_turn(self) -> None:
-        """End this node's own temporary sandbox grants upon node completion."""
+    def _finish_activation(self) -> bool:
+        """Close the activation boundary once, revoking any open grants and ending extension scope."""
         if not self._active:
-            return
-        self.parts.approval.end_turn()
+            return False
+        self._active = False
+        self.end_turn()
+        if (scope := self.parts.backend.owner.extension_scope) is not None:
+            scope.end_activation()
+        return True
 
     def commit(self, *, activation_id: str, usage: Mapping[str, Any]) -> None:
         """Finalize the activation after the loop iteration settles and advance multi-turn state."""
-        if not self._active:
+        if not self._finish_activation():
             return
-        self._active = False
-        self.parts.approval.end_turn()
-        if (scope := self.parts.backend.owner.extension_scope) is not None:
-            scope.end_activation()
         self.session.record_turn_completed(activation_id=activation_id, usage=usage)
 
     def discard(self) -> None:
         """Release checkpoint tracking when an activation closes without committing."""
-        if not self._active:
-            return
-        self._active = False
-        self.parts.approval.end_turn()
-        if (scope := self.parts.backend.owner.extension_scope) is not None:
-            scope.end_activation()
+        self._finish_activation()
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,6 +383,8 @@ class StagedLoopCommit:
         self.checkpoint.commit(activation_id=self.activation_id, usage=self.usage)
 
     async def rollback(self) -> None:
+        if not self.checkpoint.is_active:
+            return
         try:
             await self.checkpoint.rollback(self.origin, seed_item_id=self.seed_item_id)
         finally:
@@ -430,24 +483,32 @@ class LoopNodeSession:
 
     async def acquire(
         self,
-        host: LoopPassHost,
+        operation: OperationBinding,
         *,
+        callbacks: KernelNodeCallbacks,
+        invocation_id: str,
+        stats: SubAgentLogStats,
         archive_log_dir: Path,
     ) -> tuple[KernelNodeParts, LoopActivationCheckpoint, Unbind]:
-        """Open the shared kernel runtime on first use and bind *host* for the active iteration."""
-        self._router.attach(host)
+        """Open the shared kernel runtime on first use and bind *operation* and *callbacks* for the active iteration."""
+        self._router.attach(callbacks)
+        activation_started = False
         try:
             if self._parts is None or self._conversation is None:
-                await self._open_runtime(host, archive_log_dir=archive_log_dir)
+                await self._open_runtime(
+                    invocation_id=invocation_id,
+                    stats=stats,
+                    archive_log_dir=archive_log_dir,
+                )
             parts = self._parts
             conversation = self._conversation
             if parts is None or conversation is None:
                 raise RuntimeError("LoopNodeSession failed to initialize its kernel runtime.")
             parts.trace.reset()
             parts.events.rebind_activation(
-                origin=host.origin_emitter.origin,
-                invocation_id=host.invocation_id,
-                stats=host.stats,
+                origin=callbacks.emitter().origin,
+                invocation_id=invocation_id,
+                stats=stats,
             )
             self.set_approval_mode(self._resources.approval_mode())
             history_snapshot = parts.backend.checkpoint()
@@ -461,6 +522,7 @@ class LoopNodeSession:
             )
             if (scope := parts.backend.owner.extension_scope) is not None:
                 scope.begin_activation()
+                activation_started = True
             checkpoint = LoopActivationCheckpoint(
                 session=self,
                 parts=parts,
@@ -469,52 +531,40 @@ class LoopNodeSession:
                 spill_record_ids=spill_record_ids,
                 warning_armed=parts.reminder.sources.context_warning.armed,
             )
-            conversation_unbind = conversation.bind_operation(host)
+            conversation_unbind = conversation.bind_operation(operation)
         except BaseException:
-            if self._parts is not None and (scope := self._parts.backend.owner.extension_scope) is not None:
+            if (
+                activation_started
+                and self._parts is not None
+                and (scope := self._parts.backend.owner.extension_scope) is not None
+            ):
                 scope.end_activation()
-            self._router.detach(host)
+            self._router.detach(callbacks)
             raise
 
         def unbind() -> None:
             try:
                 conversation_unbind()
             finally:
-                self._router.detach(host)
+                self._router.detach(callbacks)
 
         return parts, checkpoint, unbind
 
-    async def _open_runtime(self, host: LoopPassHost, *, archive_log_dir: Path) -> None:
+    async def _open_runtime(self, *, invocation_id: str, stats: SubAgentLogStats, archive_log_dir: Path) -> None:
+        loop_scope = LoopScope(run_id=self._run_id, session_scope_id=self._session_scope_id)
+
         async def _open_conversation(conversation: Conversation) -> Conversation:
             conversation.attach_parent_validity(self._latch.validity)
-            callbacks = AgentNodeCallbacks(
-                observer=self._router,
-                content=self._router.content,
-                response_ready=self._router.response_ready,
-                checkpoint=self._router.checkpoint,
-                usage=self._router.usage,
-                side_call_usage=self._router.side_call_usage,
-                recall_usage=self._router.recall_usage,
-                wire_retry=self._router.wire_retry,
-                service_retry=self._router.service_retry,
-                interruptible_sleep=self._router.interruptible_sleep,
-                emitter=self._router.emitter,
-                acp_usage=_noop_acp_usage,
-                adopt_translator=_noop_adopt_translator,
-                acp_counters=AcpInvocationCounters(),
-            )
             self._parts = await build_kernel_node(
                 conversation,
                 binding=self._binding,
                 node_id=self._node_id,
-                invocation_id=host.invocation_id,
+                invocation_id=invocation_id,
                 res=self._resources,
                 archive_log_dir=archive_log_dir,
-                callbacks=callbacks,
-                stats=host.stats,
-                persistent_loop_session=True,
-                session_scope_id=self._session_scope_id,
-                run_id=self._run_id,
+                callbacks=self._router.callbacks(),
+                stats=stats,
+                loop_scope=loop_scope,
             )
             return conversation
 
@@ -556,18 +606,19 @@ class LoopNodeSession:
         if self._parts is not None:
             self._parts.backend.invalidate_active(AbortCause.OWNER_CLOSE.value)
         self._prepared.invalidate_conversations(AbortCause.OWNER_CLOSE.value)
-        if self._parts is not None:
-            try:
-                await self._parts.events.flush_progress()
-            except Exception as exc:
-                logger.debug(
-                    "workflow loop node %s: progress flush failed during close: %s",
-                    self._node_id,
-                    format_exception_log_summary(exc),
-                )
         try:
             await self._prepared.aclose()
         finally:
+            await self._router.drain()
+            if self._parts is not None:
+                try:
+                    await self._parts.events.flush_progress()
+                except Exception as exc:
+                    logger.debug(
+                        "workflow loop node %s: progress flush failed during close: %s",
+                        self._node_id,
+                        format_exception_log_summary(exc),
+                    )
             self._conversation = None
             self._parts = None
             await self._resources.usage_publisher.drain()

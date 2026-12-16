@@ -1059,11 +1059,11 @@ async def test_loop_agent_scoped_spill_catalog_pointer_is_isolated_from_main_and
 
     async def _observe_build(*args: Any, **kwargs: Any) -> Any:
         parts = await orig_build(*args, **kwargs)
-        if kwargs.get("persistent_loop_session") and kwargs.get("node_id") and kwargs.get("session_scope_id"):
+        loop_scope = kwargs.get("loop_scope")
+        if loop_scope is not None and kwargs.get("node_id"):
             res = kwargs.get("res")
-            run_scope = kwargs.get("run_id") or (res.session_id if res is not None else "")
             built_scopes[kwargs["node_id"]] = workflow_dropped_turn_relative_path(
-                run_scope, f"{kwargs['node_id']}_{kwargs['session_scope_id']}", 0
+                loop_scope.run_id, kwargs["node_id"], 0, scope_id=loop_scope.session_scope_id
             ).parent
             if res is not None and not captured_quota:
                 captured_quota.append(res.spill_quota)

@@ -98,9 +98,10 @@ from chrys.orchestration.invoker.resources import Conversation, PassResources, P
 from chrys.orchestration.invoker.runtime import prepare_extensions
 from chrys.orchestration.workflows.agent_archive import CoalescedCheckpoint
 from chrys.orchestration.workflows.agent_node_build import (
+    AcpNodeCallbacks,
     AcpNodeParts,
-    AgentNodeCallbacks,
     AgentNodeResources,
+    KernelNodeCallbacks,
     KernelNodeParts,
     build_acp_node,
     build_kernel_node,
@@ -231,67 +232,8 @@ class WorkflowAgentShell:
         return self._loop_session
 
     @property
-    def origin_emitter(self) -> BoundEmitter:
-        return self._emitter
-
-    @property
-    def stats(self) -> SubAgentLogStats:
-        return self._stats
-
-    @property
     def last_turn_usage(self) -> Mapping[str, Any]:
         return self._last_usage_details
-
-    def current_projector(self) -> ContentProjector | None:
-        return self._projector
-
-    async def mark_dirty(self) -> None:
-        await self._mark_dirty()
-
-    def on_usage(
-        self,
-        total: int,
-        input_tokens: int = 0,
-        output_tokens: int = 0,
-        local_tokens: int = 0,
-        calibration_ratio: float = 1.0,
-        system_overhead_tokens: int = 0,
-        cache_hit_tokens: int | None = None,
-        _calibration_initialized: bool = False,
-        use_local_context_estimate: bool = False,
-        *_rest: Any,
-    ) -> None:
-        self._on_usage(
-            total,
-            input_tokens,
-            output_tokens,
-            local_tokens,
-            calibration_ratio,
-            system_overhead_tokens,
-            cache_hit_tokens,
-            _calibration_initialized,
-            use_local_context_estimate,
-            *_rest,
-        )
-
-    def on_side_call_usage(self, usage_details: Mapping[str, Any]) -> None:
-        self._on_side_call_usage(usage_details, source_kind="last_words")
-
-    def on_recall_usage(self, usage_details: Mapping[str, Any]) -> None:
-        self._on_side_call_usage(usage_details, source_kind="context_recall")
-
-    async def publish_wire_retry(
-        self, message: str, attempt: int, max_attempts: int, delay_seconds: int, exc: BaseException
-    ) -> None:
-        await self._publish_wire_retry(message, attempt, max_attempts, delay_seconds, exc)
-
-    async def publish_service_retry(
-        self, message: str, attempt: int, max_attempts: int, delay_seconds: int, exc: BaseException
-    ) -> None:
-        await self._publish_service_retry(message, attempt, max_attempts, delay_seconds, exc)
-
-    async def interruptible_sleep(self, seconds: int) -> bool:
-        return await self._interruptible_sleep(seconds)
 
     def abort_cause(self) -> AbortCause | None:
         """The latched caller cause; also the kernel observer's abort-cause port."""
@@ -332,7 +274,11 @@ class WorkflowAgentShell:
     async def _open_backend(self) -> None:
         if self._loop_session is not None:
             self._parts, self._activation_checkpoint, self._unbind = await self._loop_session.acquire(
-                self, archive_log_dir=self._archive.log_dir
+                self,
+                callbacks=self._kernel_callbacks(),
+                invocation_id=self._invocation_id,
+                stats=self._stats,
+                archive_log_dir=self._archive.log_dir,
             )
             self._turn_index = self._loop_session.turn_index
             self._inherited_from_activation = self._loop_session.last_completed_activation
@@ -769,24 +715,31 @@ class WorkflowAgentShell:
 
     # ------------------------------------------------------------------ construction
 
-    async def _open_conversation(self, conversation: Conversation) -> Conversation:
-        conversation.attach_parent_validity(self._activation_latch.validity)
-        callbacks = AgentNodeCallbacks(
+    def _kernel_callbacks(self) -> KernelNodeCallbacks:
+        return KernelNodeCallbacks(
             observer=self,
             content=lambda: self._projector,
             response_ready=self.response_ready,
             checkpoint=self._mark_dirty,
             usage=self._on_usage,
-            side_call_usage=self.on_side_call_usage,
-            recall_usage=self.on_recall_usage,
+            side_call_usage=lambda usage: self._on_side_call_usage(usage, source_kind="last_words"),
+            recall_usage=lambda usage: self._on_side_call_usage(usage, source_kind="context_recall"),
             wire_retry=self._publish_wire_retry,
             service_retry=self._publish_service_retry,
             interruptible_sleep=self._interruptible_sleep,
+            emitter=lambda: self._emitter,
+        )
+
+    def _acp_callbacks(self) -> AcpNodeCallbacks:
+        return AcpNodeCallbacks(
             emitter=lambda: self._emitter,
             acp_usage=self._on_acp_usage,
             adopt_translator=self._adopt_acp_translator,
             acp_counters=self._acp_counters,
         )
+
+    async def _open_conversation(self, conversation: Conversation) -> Conversation:
+        conversation.attach_parent_validity(self._activation_latch.validity)
         if self._binding.agent.acp is not None:
             self._parts = build_acp_node(
                 conversation,
@@ -795,7 +748,7 @@ class WorkflowAgentShell:
                 invocation_id=self._invocation_id,
                 res=self._resources,
                 archive=self._archive,
-                callbacks=callbacks,
+                callbacks=self._acp_callbacks(),
                 parent_validity=conversation.validity,
             )
         else:
@@ -805,8 +758,8 @@ class WorkflowAgentShell:
                 node_id=self._node_id,
                 invocation_id=self._invocation_id,
                 res=self._resources,
-                archive=self._archive,
-                callbacks=callbacks,
+                archive_log_dir=self._archive.log_dir,
+                callbacks=self._kernel_callbacks(),
                 stats=self._stats,
             )
         # Construction awaits sub-agent registration, MCP connection and skill discovery; a mode
@@ -875,7 +828,9 @@ class WorkflowAgentShell:
                 self._active_run_input = []
                 self._pass_start_index = 0
                 self._last_usage_details = {}
-                await self._activation_checkpoint.rollback(self.origin, seed_item_id=self._seed_item_id)
+                await self._activation_checkpoint.rollback(
+                    self.origin, seed_item_id=self._seed_item_id, reopen_attempt=True
+                )
             parts.reminder.prepare_turn(
                 usage=self._loop_session.last_turn_usage,
                 preserve_last_words=False,

@@ -159,8 +159,8 @@ class AgentNodeResources:
 
 
 @dataclass(frozen=True, slots=True)
-class AgentNodeCallbacks:
-    """Lifecycle and accounting callbacks retained by the activation shell."""
+class KernelNodeCallbacks:
+    """Lifecycle and accounting callbacks for a kernel workflow agent node."""
 
     observer: KernelPassObserver
     content: Callable[[], ContentProjector | None]
@@ -174,10 +174,31 @@ class AgentNodeCallbacks:
     interruptible_sleep: Callable[[int], Awaitable[bool]]
     emitter: Callable[[], BoundEmitter]
     """The publisher of the attempt in flight; each scheduler attempt publishes under its own origin."""
+    recall_usage: Callable[[Mapping[str, Any]], None] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AcpNodeCallbacks:
+    """Lifecycle and accounting callbacks for an external ACP workflow agent node."""
+
+    emitter: Callable[[], BoundEmitter]
     acp_usage: Callable[..., None]
     adopt_translator: Callable[[AcpUpdateTranslator], Awaitable[None]]
     acp_counters: AcpInvocationCounters
-    recall_usage: Callable[[Mapping[str, Any]], None] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LoopScope:
+    """Identity scope for a loop-persistent kernel agent node."""
+
+    run_id: str
+    session_scope_id: str
+
+    def __post_init__(self) -> None:
+        if not self.run_id:
+            raise ValueError("LoopScope.run_id must be non-empty.")
+        if not self.session_scope_id:
+            raise ValueError("LoopScope.session_scope_id must be non-empty.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,13 +244,10 @@ async def build_kernel_node(
     node_id: str,
     invocation_id: str,
     res: AgentNodeResources,
-    archive: AgentNodeArchive | None = None,
-    archive_log_dir: Path | None = None,
-    callbacks: AgentNodeCallbacks,
+    archive_log_dir: Path | None,
+    callbacks: KernelNodeCallbacks,
     stats: SubAgentLogStats,
-    persistent_loop_session: bool = False,
-    session_scope_id: str | None = None,
-    run_id: str | None = None,
+    loop_scope: LoopScope | None = None,
 ) -> KernelNodeParts:
     async with initialize_dependencies(res.mcp_cache) as initialization:
         return await _build_kernel_node(
@@ -238,13 +256,11 @@ async def build_kernel_node(
             node_id=node_id,
             invocation_id=invocation_id,
             res=res,
-            archive_log_dir=archive_log_dir if archive_log_dir is not None else archive.log_dir if archive else None,
+            archive_log_dir=archive_log_dir,
             callbacks=callbacks,
             stats=stats,
             initialization=initialization,
-            persistent_loop_session=persistent_loop_session,
-            session_scope_id=session_scope_id,
-            run_id=run_id,
+            loop_scope=loop_scope,
         )
 
 
@@ -256,12 +272,10 @@ async def _build_kernel_node(
     invocation_id: str,
     res: AgentNodeResources,
     archive_log_dir: Path | None,
-    callbacks: AgentNodeCallbacks,
+    callbacks: KernelNodeCallbacks,
     stats: SubAgentLogStats,
     initialization: AgentInitialization,
-    persistent_loop_session: bool = False,
-    session_scope_id: str | None = None,
-    run_id: str | None = None,
+    loop_scope: LoopScope | None = None,
 ) -> KernelNodeParts:
     session_id = res.session_id
     display_name = binding.agent.display_name or binding.agent.name
@@ -269,7 +283,8 @@ async def _build_kernel_node(
     if model is None:
         raise RuntimeError("A kernel workflow node requires a model binding.")
     profile = binding.agent
-    scope_id = session_scope_id or invocation_id
+    is_loop = loop_scope is not None
+    scope_id = loop_scope.session_scope_id if loop_scope is not None else invocation_id
     chat_options = effective_chat_options(model)
     client = await create_client(
         model,
@@ -342,9 +357,7 @@ async def _build_kernel_node(
         tools.extend(await mcp_adapter.connect_all(profile.tools.mcp, acquisition_scope=initialization.mcp))
         warn_if_tool_loading_unbinds_thinking(profile, model, chat_options, mcp_adapter.tool_names_by_server)
     # Extensions come last: their tools yield every name the agent's other tools take.
-    context_reserved = (
-        ("compress_context", "list_compressed_contexts", "recall_context") if persistent_loop_session else ()
-    )
+    context_reserved = ("compress_context", "list_compressed_contexts", "recall_context") if is_loop else ()
     extensions = await tool_packs.assemble_extensions(
         tool_build,
         profile.extensions,
@@ -392,9 +405,9 @@ async def _build_kernel_node(
     )
     log_dir = archive_log_dir
     spill_record_dir = (
-        workflow_dropped_turn_relative_path(run_id or session_id, node_id, 0, scope_id=scope_id).parent
-        if persistent_loop_session
-        else sub_agent_dropped_turn_relative_path(node_id, scope_id, 0).parent
+        workflow_dropped_turn_relative_path(loop_scope.run_id, node_id, 0, scope_id=loop_scope.session_scope_id).parent
+        if loop_scope is not None
+        else sub_agent_dropped_turn_relative_path(node_id, invocation_id, 0).parent
     )
     context_inputs = ContextInputs(
         profile=model,
@@ -404,15 +417,15 @@ async def _build_kernel_node(
         debug_log_dir=log_dir,
         spill_quota=res.spill_quota,
         spill_record_dir=spill_record_dir,
-        include_context_management=persistent_loop_session,
+        include_context_management=is_loop,
         session_id=(
             derive_llm_route_session_id(
                 session_id,
                 route_kind="workflow-context-recall",
-                route_parts=(run_id or "", node_id, profile.name, scope_id),
+                route_parts=(loop_scope.run_id, node_id, profile.name, loop_scope.session_scope_id),
                 model_profile=model,
             )
-            if persistent_loop_session
+            if loop_scope is not None
             else None
         ),
         warn_threshold_pct=res.settings.warn_threshold_pct,
@@ -439,8 +452,8 @@ async def _build_kernel_node(
         session_root=res.session_dir,
         file_read_available=any(get_tool_kind(tool) == KIND_FILESYSTEM_READ for tool in tools),
         spill_quota=res.spill_quota,
-        catalog_pointer_enabled=persistent_loop_session,
-        catalog_relative_path=spill_record_dir / CATALOG_FILE_NAME if persistent_loop_session else None,
+        catalog_pointer_enabled=is_loop,
+        catalog_relative_path=spill_record_dir / CATALOG_FILE_NAME if is_loop else None,
         skill_catalog_provider=skills_provider.render_catalog_reminder if skills_provider is not None else None,
         mcp_instructions_provider=mcp_adapter.render_instructions_reminder if mcp_adapter is not None else None,
         extension_contexts=extensions.contexts,
@@ -492,7 +505,7 @@ async def _build_kernel_node(
     agent = runtime.agent
     await agent.__aenter__()
     await conversation.own_or_release(lambda: agent.__aexit__(None, None, None))
-    if not persistent_loop_session:
+    if not is_loop:
         runtime.reminder.prepare_turn()
 
     sub_event_mw = SubAgentEventMiddleware(
@@ -705,7 +718,7 @@ async def _build_kernel_node(
         ask_user=ask_user,
         sleep=sleep,
         hook_commit=hook_commit,
-        spill_record_dir=spill_record_dir if persistent_loop_session else None,
+        spill_record_dir=spill_record_dir if is_loop else None,
     )
 
 
@@ -793,7 +806,7 @@ def build_acp_node(
     invocation_id: str,
     res: AgentNodeResources,
     archive: AgentNodeArchive,
-    callbacks: AgentNodeCallbacks,
+    callbacks: AcpNodeCallbacks,
     parent_validity: ExecutionValidity | None = None,
 ) -> AcpNodeParts:
     session_id = res.session_id

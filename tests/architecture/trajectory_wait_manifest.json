@@ -3186,17 +3186,17 @@
         ["sleep", "await asyncio.sleep(1)", "unresolved"]
       ],
       "WorkflowAgentShell._open_backend": [
-        ["sync_primitive", "await self._loop_session.acquire(self, archive_log_dir=self._archive.log_dir)", "unresolved"],
+        ["sync_primitive", "await self._loop_session.acquire(self, callbacks=self._kernel_callbacks(), invocation_id=self._invocation_id, stats=self._stats, archive_log_dir=self._archive.log_dir)", "unresolved"],
         ["awaitable", "await self._prepared.open(self._open_conversation)", "unresolved"]
       ],
       "WorkflowAgentShell._open_conversation": [
-        ["wrapper", "await build_kernel_node(conversation, binding=self._binding, node_id=self._node_id, invocation_id=self._invocation_id, res=self._resources, archive=self._archive, callbacks=callbacks, stats=self._stats)", "unresolved", "chrys.orchestration.workflows.agent_node_build.build_kernel_node"]
+        ["wrapper", "await build_kernel_node(conversation, binding=self._binding, node_id=self._node_id, invocation_id=self._invocation_id, res=self._resources, archive_log_dir=self._archive.log_dir, callbacks=self._kernel_callbacks(), stats=self._stats)", "unresolved", "chrys.orchestration.workflows.agent_node_build.build_kernel_node"]
       ],
       "WorkflowAgentShell._pass": [
         ["awaitable", "await backend.run(request)", "unresolved"]
       ],
       "WorkflowAgentShell._prepare_fresh_pass": [
-        ["awaitable", "await self._activation_checkpoint.rollback(self.origin, seed_item_id=self._seed_item_id)", "unresolved"],
+        ["awaitable", "await self._activation_checkpoint.rollback(self.origin, seed_item_id=self._seed_item_id, reopen_attempt=True)", "unresolved"],
         ["awaitable", "await scope.restart()", "unresolved"]
       ],
       "WorkflowAgentShell._project": [
@@ -3257,21 +3257,9 @@
         ["awaitable", "await self._projector.finish('interrupted' if self._abort_cause is not None else self._pass_status)", "unresolved"],
         ["awaitable", "await self._parts.events.reject_hosted_attempt('Execution interrupted')", "unresolved"]
       ],
-      "WorkflowAgentShell.interruptible_sleep": [
-        ["wrapper", "await self._interruptible_sleep(seconds)", "unresolved", "chrys.orchestration.workflows.agent_node.WorkflowAgentShell._interruptible_sleep"]
-      ],
-      "WorkflowAgentShell.mark_dirty": [
-        ["awaitable", "await self._mark_dirty()", "unresolved"]
-      ],
       "WorkflowAgentShell.open": [
         ["wrapper", "await self._open_backend()", "unresolved", "chrys.orchestration.workflows.agent_node.WorkflowAgentShell._open_backend"],
         ["awaitable", "await self._emitter.publish(InvocationStarted(origin=self.origin, agent_name=self._display_name, tool_name=self._node_id, session_id=self._session_id, opening_prompt=self._user_prompt(prompt)))", "unresolved"]
-      ],
-      "WorkflowAgentShell.publish_service_retry": [
-        ["wrapper", "await self._publish_service_retry(message, attempt, max_attempts, delay_seconds, exc)", "unresolved", "chrys.orchestration.workflows.agent_node.WorkflowAgentShell._publish_service_retry"]
-      ],
-      "WorkflowAgentShell.publish_wire_retry": [
-        ["wrapper", "await self._publish_wire_retry(message, attempt, max_attempts, delay_seconds, exc)", "unresolved", "chrys.orchestration.workflows.agent_node.WorkflowAgentShell._publish_wire_retry"]
       ],
       "WorkflowAgentShell.response_ready": [
         ["awaitable", "await self._projector.response_ready(response, shown=shown)", "unresolved"]
@@ -3308,7 +3296,7 @@
       ],
       "build_kernel_node": [
         ["wrapper", "async with initialize_dependencies(res.mcp_cache)", "unresolved", "chrys.orchestration.initialization.initialize_dependencies"],
-        ["wrapper", "await _build_kernel_node(conversation, binding=binding, node_id=node_id, invocation_id=invocation_id, res=res, archive_log_dir=archive_log_dir if archive_log_dir is not None else archive.log_dir if archive else None, callbacks=callbacks, stats=stats, initialization=initialization, persistent_loop_session=persistent_loop_session, session_scope_id=session_scope_id, run_id=run_id)", "unresolved", "chrys.orchestration.workflows.agent_node_build._build_kernel_node"]
+        ["wrapper", "await _build_kernel_node(conversation, binding=binding, node_id=node_id, invocation_id=invocation_id, res=res, archive_log_dir=archive_log_dir, callbacks=callbacks, stats=stats, initialization=initialization, loop_scope=loop_scope)", "unresolved", "chrys.orchestration.workflows.agent_node_build._build_kernel_node"]
       ]
     },
     "chrys.orchestration.workflows.catalog": {
@@ -3469,8 +3457,9 @@
         ["awaitable", "await scope.rollback_activation(origin, inputs=(seed_item_id,))", "unresolved"]
       ],
       "LoopNodeSession._close": [
-        ["awaitable", "await self._parts.events.flush_progress()", "unresolved"],
         ["awaitable", "await self._prepared.aclose()", "unresolved"],
+        ["awaitable", "await self._router.drain()", "unresolved"],
+        ["awaitable", "await self._parts.events.flush_progress()", "unresolved"],
         ["awaitable", "await self._resources.usage_publisher.drain()", "unresolved"]
       ],
       "LoopNodeSession._open_runtime": [
@@ -3478,13 +3467,13 @@
         ["wrapper", "await self._reset_failed_open()", "unresolved", "chrys.orchestration.workflows.loop_session.LoopNodeSession._reset_failed_open"]
       ],
       "LoopNodeSession._open_runtime._open_conversation": [
-        ["wrapper", "await build_kernel_node(conversation, binding=self._binding, node_id=self._node_id, invocation_id=host.invocation_id, res=self._resources, archive_log_dir=archive_log_dir, callbacks=callbacks, stats=host.stats, persistent_loop_session=True, session_scope_id=self._session_scope_id, run_id=self._run_id)", "unresolved", "chrys.orchestration.workflows.agent_node_build.build_kernel_node"]
+        ["wrapper", "await build_kernel_node(conversation, binding=self._binding, node_id=self._node_id, invocation_id=invocation_id, res=self._resources, archive_log_dir=archive_log_dir, callbacks=self._router.callbacks(), stats=stats, loop_scope=loop_scope)", "unresolved", "chrys.orchestration.workflows.agent_node_build.build_kernel_node"]
       ],
       "LoopNodeSession._reset_failed_open": [
         ["awaitable", "await self._prepared.aclose()", "unresolved"]
       ],
       "LoopNodeSession.acquire": [
-        ["wrapper", "await self._open_runtime(host, archive_log_dir=archive_log_dir)", "unresolved", "chrys.orchestration.workflows.loop_session.LoopNodeSession._open_runtime"]
+        ["wrapper", "await self._open_runtime(invocation_id=invocation_id, stats=stats, archive_log_dir=archive_log_dir)", "unresolved", "chrys.orchestration.workflows.loop_session.LoopNodeSession._open_runtime"]
       ],
       "LoopNodeSession.close": [
         ["wrapper", "await finish_close(self._close_task)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
@@ -3493,34 +3482,37 @@
         ["awaitable", "await self.checkpoint.rollback(self.origin, seed_item_id=self.seed_item_id)", "unresolved"]
       ],
       "_ActivePassRouter.begin": [
-        ["awaitable", "await self._require_host().begin(request, resources)", "unresolved"]
+        ["awaitable", "await callbacks.observer.begin(request, resources)", "unresolved"]
       ],
       "_ActivePassRouter.checkpoint": [
-        ["awaitable", "await self._host.mark_dirty()", "unresolved"]
+        ["awaitable", "await callbacks.checkpoint()", "unresolved"]
+      ],
+      "_ActivePassRouter.drain": [
+        ["sync_primitive", "await self._idle.wait()", "unresolved"]
       ],
       "_ActivePassRouter.failed": [
-        ["awaitable", "await self._require_host().failed(error)", "unresolved"]
+        ["awaitable", "await callbacks.observer.failed(error)", "unresolved"]
       ],
       "_ActivePassRouter.finished": [
-        ["awaitable", "await self._require_host().finished()", "unresolved"]
+        ["awaitable", "await callbacks.observer.finished()", "unresolved"]
       ],
       "_ActivePassRouter.interrupt": [
-        ["awaitable", "await self._host.interrupt()", "unresolved"]
+        ["awaitable", "await callbacks.observer.interrupt()", "unresolved"]
       ],
       "_ActivePassRouter.interruptible_sleep": [
-        ["awaitable", "await self._host.interruptible_sleep(seconds)", "unresolved"]
+        ["awaitable", "await callbacks.interruptible_sleep(seconds)", "unresolved"]
       ],
       "_ActivePassRouter.response_ready": [
-        ["awaitable", "await self._host.response_ready(response, final)", "unresolved"]
+        ["awaitable", "await callbacks.response_ready(response, final)", "unresolved"]
       ],
       "_ActivePassRouter.service_retry": [
-        ["awaitable", "await self._host.publish_service_retry(message, attempt, max_attempts, delay_seconds, exc)", "unresolved"]
+        ["awaitable", "await callbacks.service_retry(message, attempt, max_attempts, delay_seconds, exc)", "unresolved"]
       ],
       "_ActivePassRouter.succeeded": [
-        ["awaitable", "await self._require_host().succeeded(response)", "unresolved"]
+        ["awaitable", "await callbacks.observer.succeeded(response)", "unresolved"]
       ],
       "_ActivePassRouter.wire_retry": [
-        ["awaitable", "await self._host.publish_wire_retry(message, attempt, max_attempts, delay_seconds, exc)", "unresolved"]
+        ["awaitable", "await callbacks.wire_retry(message, attempt, max_attempts, delay_seconds, exc)", "unresolved"]
       ]
     },
     "chrys.orchestration.workflows.preview": {
@@ -3661,7 +3653,7 @@
         ["awaitable", "await write", "unresolved"]
       ],
       "WorkflowRunner._rollback_loop_iteration": [
-        ["awaitable", "await staged.rollback()", "unresolved"]
+        ["awaitable", "await state.rollback_iteration()", "unresolved"]
       ],
       "WorkflowRunner._run_agent": [
         ["wrapper", "await self._write_input(ref, record)", "workflow-blocking", "chrys.orchestration.workflows.runner.WorkflowRunner._write_input"],
@@ -3757,6 +3749,9 @@
         ["shield", "await asyncio.shield(self._abandon(REASON_SHUTDOWN))", "unresolved"],
         ["wrapper", "await self._abandon(reason)", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._abandon"],
         ["wrapper", "await self._finish()", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._finish"]
+      ],
+      "_LoopState.rollback_iteration": [
+        ["awaitable", "await staged.rollback()", "unresolved"]
       ]
     },
     "chrys.orchestration.workflows.session": {
