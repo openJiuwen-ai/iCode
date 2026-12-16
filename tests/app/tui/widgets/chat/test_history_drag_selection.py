@@ -323,13 +323,15 @@ async def test_crossing_into_the_sidebar_copies_a_contiguous_chat_range(
         assert screen._pending_quote_pick is not None and screen._pending_quote_pick[0] == copied[0]
 
 
+@pytest.mark.usefixtures("frozen_earlier_heap")
 async def test_sidebar_drag_from_gap_survives_estimated_rows_rebasing(monkeypatch: pytest.MonkeyPatch) -> None:
     app = _MainScreenApp()
     copied: list[str] = []
     monkeypatch.setattr(right_click_copy, "copy_text_to_clipboards", lambda _app, text: copied.append(text) or True)
-    messages = _turns(100, with_tools=True)
+    turns = 80
+    messages = _turns(turns, with_tools=True)
     output = "\n".join(f"line {index}: output content from tool execution" for index in range(25))
-    for index in range(100):
+    for index in range(turns):
         call, result = messages[index * 5 + 1 : index * 5 + 3]
         call["contents"][0].update(name="execute_shell", arguments={"command": f"echo {index}"})
         result["contents"][0]["result"] = output
@@ -344,7 +346,7 @@ async def test_sidebar_drag_from_gap_survives_estimated_rows_rebasing(monkeypatc
         panel.toggle_fold_all()
         await pilot.pause()
 
-        prompt = await _open_history_turn(pilot, panel, 97)
+        prompt = await _open_history_turn(pilot, panel, 77)
         origin = Offset(panel.content_region.x, prompt.content_region.y + 1)
         assert screen.get_widget_and_offset_at(*origin) == (panel, None)
         await pilot.mouse_down(offset=origin)
@@ -357,9 +359,9 @@ async def test_sidebar_drag_from_gap_survives_estimated_rows_rebasing(monkeypatc
             await wait_for(
                 lambda: not panel.history_layout_is_held() and panel._history_scroll.relative is None, pilot=pilot
             )
-            await pilot.pause()
+            await pilot.pause(0)
         visible_turns = [child.id for child in panel.query(UserMessage) if child.region.overlaps(panel.content_region)]
-        assert visible_turns == ["turn-92", "turn-93"]
+        assert visible_turns == ["turn-72", "turn-73"]
         assert panel.scroll_offset.y > state.start.container_initial_scroll_offset.y
 
         sidebar = screen.query_one("SidebarPanel")
@@ -370,7 +372,7 @@ async def test_sidebar_drag_from_gap_survives_estimated_rows_rebasing(monkeypatc
 
         await wait_for(lambda: bool(copied), pilot=pilot)
         questions = [line for line in copied[0].splitlines() if line.startswith("question ")]
-        assert questions == [f"question {index}" for index in range(92, 97)]
+        assert questions == [f"question {index}" for index in range(72, 77)]
 
 
 async def test_cross_panel_copy_ignores_mounted_messages_outside_the_selection(
@@ -407,9 +409,11 @@ async def test_cross_panel_copy_ignores_mounted_messages_outside_the_selection(
 
 @pytest.mark.parametrize("retry", [False, True], ids=["new-turn", "retry-resumes"])
 @pytest.mark.parametrize("reverse", [False, True], ids=["header-to-sidebar", "sidebar-to-header"])
+@pytest.mark.usefixtures("frozen_earlier_heap")
 async def test_drag_between_header_and_sidebar_copies_the_full_transcript(
     monkeypatch: pytest.MonkeyPatch, reverse: bool, retry: bool
 ) -> None:
+    turns = 80
     app = _MainScreenApp()
     copied: list[str] = []
     monkeypatch.setattr(right_click_copy, "copy_text_to_clipboards", lambda _app, text: copied.append(text) or True)
@@ -417,7 +421,7 @@ async def test_drag_between_header_and_sidebar_copies_the_full_transcript(
         screen = app.main_screen
         panel = screen.query_one(ChatPanel)
         await wait_for(lambda: bool(panel.size), pilot=pilot)
-        await panel.replay_history(_turns(120))
+        await panel.replay_history(_turns(turns))
         await wait_for(
             lambda: not panel._history_scroll.restoring_tail and panel.scroll_y == panel.max_scroll_y, pilot=pilot
         )
@@ -436,7 +440,7 @@ async def test_drag_between_header_and_sidebar_copies_the_full_transcript(
         await pilot.hover(offset=end)
         assert screen._select_state is not None and screen._select_state.selection_bounds.overlaps(panel.region)
         await pilot.mouse_up(offset=end)
-        assert not panel.query("#turn-60")
+        assert not panel.query("#turn-40")
         if not retry:
             await panel.add_user_message("question appended after release")
         await panel.add_answer_delta("late-answer", "answer appended after release")
@@ -446,7 +450,7 @@ async def test_drag_between_header_and_sidebar_copies_the_full_transcript(
         await wait_for(lambda: bool(copied), pilot=pilot)
         assert len(copied) == 1
         messages = [line for line in copied[0].splitlines() if line.startswith(("question ", "answer "))]
-        assert messages == [line for i in range(120) for line in (f"question {i}", f"answer {i}")]
+        assert messages == [line for i in range(turns) for line in (f"question {i}", f"answer {i}")]
 
 
 @pytest.mark.parametrize("reverse", [False, True], ids=["header-to-gap", "gap-to-header"])

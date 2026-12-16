@@ -136,6 +136,7 @@ async def test_notice_is_recorded_hidden_and_shown_on_return(tmp_path: Path, mon
 
 
 @pytest.mark.parametrize("trigger", ["show", "timer", "start"])
+@pytest.mark.usefixtures("settled_pointer_steps")
 async def test_changed_source_disables_start_and_code_escape_is_local(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

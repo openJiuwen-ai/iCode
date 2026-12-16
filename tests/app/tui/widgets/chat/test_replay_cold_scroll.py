@@ -1042,7 +1042,9 @@ async def test_early_page_steps_back_from_an_estimated_edge_use_the_expanded_ext
 
 
 async def test_page_down_while_cold_home_is_loading_starts_at_the_top(monkeypatch: pytest.MonkeyPatch) -> None:
-    async with ChatPanelApp().run_test(size=(100, 320)) as pilot:
+    # Holding the first prepend keeps Home pending when Page Down arrives,
+    # so a normal viewport suffices to exercise the queued scroll.
+    async with ChatPanelApp().run_test(size=(100, 60)) as pilot:
         panel = pilot.app.query_one(ChatPanel)
         await panel.replay_history(_turns(65, with_tools=True))
         await _settle(panel, pilot)

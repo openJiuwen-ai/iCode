@@ -59,7 +59,8 @@ async def settled(session: Session) -> None:
 async def populate(session: Session) -> None:
     panel = session.main.query_one(ChatPanel)
     transcript = []
-    for index in range(8):
+    # Keep the panel scrollable without restyling extra turns on each reload.
+    for index in range(5):
         transcript += [UserMessage(f"Question {index}"), AgentMessage(f"## Answer {index}\n\nA paragraph.")]
     await panel.mount(*transcript)
     await settled(session)
