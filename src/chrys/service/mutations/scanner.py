@@ -334,14 +334,13 @@ class WorkspaceScanner:
                 if entry is None:
                     continue
                 if since_ns and entry.mtime_ns < since_ns:
-                    if cap and len(result.filtered_out) >= cap:
-                        result.complete = False
-                    else:
+                    if not cap or len(result.filtered_out) < cap:
                         result.filtered_out[fpath] = entry
-                    continue
-
-                # Only another eligible file proves the result limit truncated the scan.
-                if cap and len(result) >= cap:
+                        continue
+                    if result.complete:
+                        logger.warning("WorkspaceScanner: exceeded max_files cap (%d) for filtered files", cap)
+                        result.complete = False
+                elif cap and len(result) >= cap:
                     logger.warning(
                         "WorkspaceScanner: hit max_files cap (%d) — scan truncated. "
                         "Use scan_paths() for targeted scanning on large repos.",
@@ -349,7 +348,12 @@ class WorkspaceScanner:
                     )
                     result.complete = False
                     return result
-                result[fpath] = entry
+                else:
+                    result[fpath] = entry
+
+                # After losing older stats, only additional matches can still be retained.
+                if not result.complete and len(result) >= cap:
+                    return result
 
         return result
 

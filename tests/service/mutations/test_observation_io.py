@@ -317,6 +317,28 @@ def test_delete_candidates_always_observe_the_after_endpoint(
     assert summary.content_unavailable is (after == "unreadable")
 
 
+@pytest.mark.parametrize("match_index", [0, 2])
+def test_filtered_scan_stops_when_both_budgets_are_exhausted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, match_index: int
+) -> None:
+    # One file per directory fixes the visit order independently of scandir ordering.
+    cutoff = 2_000_000_000_000_000_000
+    directory = tmp_path
+    paths = []
+    for index in range(3):
+        path = directory / "file"
+        path.touch()
+        stamp = cutoff if index == match_index else cutoff // 2
+        os.utime(path, ns=(stamp, stamp))
+        paths.append(str(path))
+        directory /= "nested"
+        directory.mkdir()
+
+    _block_scandir(monkeypatch, directory)
+    scanner = WorkspaceScanner(str(tmp_path), max_files=1)
+    assert set(scanner.scan(since_ns=cutoff)) == {paths[match_index]}
+
+
 @pytest.mark.parametrize("depth", [0, 1, 2])
 def test_targeted_walk_stops_before_unreadable_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int
