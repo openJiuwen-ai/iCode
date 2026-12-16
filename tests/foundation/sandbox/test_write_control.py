@@ -1173,7 +1173,10 @@ def _rollback(sandbox: Sandbox, home: Path, body: str) -> dict:
     return _run(sandbox, home, "import pathlib\n" + ROLLBACK + body)
 
 
-def test_rollback_stays_inside_the_session_when_a_folder_was_swapped(sandbox: Sandbox, home: Path) -> None:
+@pytest.mark.parametrize("late_swap", [False, True])
+def test_rollback_stays_inside_the_session_when_a_folder_was_swapped(
+    sandbox: Sandbox, home: Path, late_swap: bool
+) -> None:
     """A folder on a recorded path, swapped for a link after the turn: the rollback can't follow it out."""
     for name in ("kept", "made", "linkdir"):
         (sandbox.ws / name).mkdir()
@@ -1183,6 +1186,7 @@ def test_rollback_stays_inside_the_session_when_a_folder_was_swapped(sandbox: Sa
     r = _rollback(
         sandbox,
         home,
+        f"late_swap = {late_swap!r}\n"
         r"""
 def change(path, text):
     m = tracker.record(path, MutationOp.MODIFY if os.path.exists(path) else MutationOp.CREATE, MutationSource.WRITE_FILE, "t")
@@ -1199,25 +1203,47 @@ m = tracker.record(link, MutationOp.MODIFY, MutationSource.WRITE_FILE, "t")
 os.unlink(link)
 os.symlink("second", link)
 tracker.record_after(m)
-# Swapped after the turn: each recorded folder now leads out of the workspace.
-for name in ("kept", "made", "linkdir"):
+def swap(name):
     os.rename(os.path.join(WS, name), os.path.join(WS, name + ".old"))
     os.symlink(OTHER, os.path.join(WS, name))
+
+folders = ("kept", "made", "linkdir")
+if late_swap:
+    # The tracker has already checked the route. Exercise the sandbox
+    # independently by swapping each folder just before the real I/O.
+    restore = store.restore
+    def swap_then_restore(snapshot, **kwargs):
+        name = pathlib.Path(snapshot.path).parent.name
+        if name in folders:
+            swap(name)
+        return restore(snapshot, **kwargs)
+    store.restore = swap_then_restore
+else:
+    for name in folders:
+        swap(name)
 with session_scope("sess-rb", [WS], WS):
-    results["out"] = {"ok": True, "value": outcome(tracker.rollback_turns({1}))}
+    plan = tracker.get_rollback_plan_for_turns({1})
+    excluded = {os.path.relpath(p, WS): reason.value for p, reason in plan.exclusions}
+    results["excluded"] = {"ok": True, "value": excluded}
+    results["out"] = {"ok": True, "value": outcome(tracker.rollback_turns({1}, plan=plan))}
 """,
     )
     out = r["out"]["value"]
     assert out["plain.txt"][0] == "applied", out
     for name in ("kept/f.txt", "made/new.txt", "linkdir/l"):
-        assert out[name][0] == "failed", (name, out)
-        assert "sandbox" in out[name][1], (name, out)
+        if late_swap:
+            assert out[name][0] == "failed", (name, out)
+            assert "sandbox" in out[name][1], (name, out)
+        else:
+            assert name not in out
+            assert r["excluded"]["value"][name] == "unrestorable"
     assert (sandbox.ws / "plain.txt").read_text(encoding="utf-8") == "BEFORE"
     assert sorted(p.name for p in sandbox.other.iterdir()) == ["f.txt", "new.txt"]
     assert (sandbox.other / "f.txt").read_text(encoding="utf-8") == "OTHER"
     assert (sandbox.other / "new.txt").read_text(encoding="utf-8") == "OTHER-NEW"
-    events = (sandbox.root / "config" / "sandbox" / "audit.jsonl").read_text(encoding="utf-8")
-    assert '"access": "write"' in events and str(sandbox.other.resolve()) in events
+    if late_swap:
+        events = (sandbox.root / "config" / "sandbox" / "audit.jsonl").read_text(encoding="utf-8")
+        assert '"access": "write"' in events and str(sandbox.other.resolve()) in events
 
 
 def test_a_normal_rollback_still_restores_everything(sandbox: Sandbox, home: Path) -> None:

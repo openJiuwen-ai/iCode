@@ -106,7 +106,9 @@ def _rollback_moves(period: MutationPeriod, aliases: dict[str, str]) -> Iterator
     """Group decomposed moves in execution order, regardless of scan order."""
     calls: dict[tuple[str, str | None], list[tuple[int, FileMutation]]] = {}
     for index, m in enumerate(period.mutations):
-        if not m.independent_edit:
+        # Dedicated write/edit tools never imply a move, even when they
+        # reuse a call id. Explicit moves still carry an old_path.
+        if not m.independent_edit and (m.old_path or m.source in (MutationSource.SHELL, MutationSource.IMPLICIT)):
             calls.setdefault((m.tool_call_id, m.tool_operation_id), []).append((index, m))
     for rows in calls.values():
         index = rows[0][0]
@@ -131,6 +133,29 @@ def _rollback_moves(period: MutationPeriod, aliases: dict[str, str]) -> Iterator
             move.sources.difference_update(move.destinations)
         if move.sources:
             yield index, move
+
+
+class _MoveDependencies:
+    """Follow each move once, even when a destination was vacated first."""
+
+    def __init__(self, moves: list[RollbackMove], *, reverse: bool = False) -> None:
+        self._by_path: dict[str, list[int]] = {}
+        self._targets: dict[int, set[str]] = {}
+        for index, move in enumerate(moves):
+            self._targets[index] = move.sources if reverse else move.destinations
+            for path in move.destinations if reverse else move.sources:
+                self._by_path.setdefault(path, []).append(index)
+
+    def follow(self, paths: Iterable[str]) -> set[str]:
+        """Consume reachable edges and return the newly reached endpoints."""
+        reached: set[str] = set()
+        pending = list(paths)
+        while pending:
+            for index in self._by_path.pop(pending.pop(), ()):
+                if targets := self._targets.pop(index, None):
+                    pending.extend(targets - reached)
+                    reached.update(targets)
+        return reached
 
 
 def _restore_order(plan: list[tuple[str, FileSnapshot]], moves: list[RollbackMove]) -> list[str]:
@@ -1367,6 +1392,7 @@ class MutationTracker:
         moves: list[RollbackMove] = []
         blocked_entries = {path for path in earliest if not is_physical_route(os.path.dirname(path))}
         poisoned: set[str] = set()
+        unavailable_copies: set[str] = set()
         vacated: set[str] = set()
         last_after: dict[str, SnapshotSkipReason | None] = {}
         for turn in periods:
@@ -1403,6 +1429,7 @@ class MutationTracker:
                         unavailable = True
                 if unavailable:
                     poisoned.update(move.destinations)
+                    unavailable_copies.update(move.destinations)
             poisoned.update(protected)
             for m in turn.mutations:
                 path = aliases.get(m.path, m.path)
@@ -1412,6 +1439,10 @@ class MutationTracker:
                 if m.old_path:
                     vacated.add(aliases.get(m.old_path, m.old_path))
 
+        if unavailable_copies:
+            # If B was moved to C to make room for A, failing to restore
+            # A means B must stay put and C still holds B's original.
+            poisoned.update(_MoveDependencies(moves).follow(unavailable_copies))
         unrecoverable_policy_escape = any(
             (snap := earliest.get(path)) is not None and not snap.restorable for path in vacated
         )
@@ -1681,11 +1712,8 @@ class MutationTracker:
         # A source unchecked in the preview can still be paired with a
         # selected destination. Validate those sources too.
         check = {path for path, _ in plan}
-        move_sources: set[str] = set()
-        for move in reversed(rollback.moves):
-            if not move.destinations.isdisjoint(check):
-                check.update(move.sources)
-                move_sources.update(move.sources)
+        move_sources = _MoveDependencies(rollback.moves, reverse=True).follow(check)
+        check.update(move_sources)
 
         def can_restore(path: str) -> bool:
             return is_physical_route(os.path.dirname(path)) and (path not in move_sources or is_restorable_leaf(path))
@@ -1698,11 +1726,7 @@ class MutationTracker:
         selected = dict(plan)
         results: dict[str, RestoreResult] = {}
         blocked: set[str] = set()
-        dependents: dict[str, list[int]] = {}
-        for index, move in enumerate(rollback.moves):
-            for source in move.sources:
-                dependents.setdefault(source, []).append(index)
-        blocked_moves: set[int] = set()
+        dependents = _MoveDependencies(rollback.moves)
         for path in _restore_order(plan, rollback.moves):
             if path not in selected:
                 continue
@@ -1729,18 +1753,7 @@ class MutationTracker:
                 logger.exception("Rollback: unexpected error restoring %s", snapshot.path)
                 results[path] = RestoreResult(path, RestoreOutcome.FAILED, str(exc))
             if not results[path].ok:
-                # A path may have been vacated before another file moved
-                # into it. Follow dependencies in either command order.
-                pending = [path]
-                while pending:
-                    failed = pending.pop()
-                    if failed in blocked:
-                        continue
-                    blocked.add(failed)
-                    for index in dependents.get(failed, ()):
-                        if index not in blocked_moves:
-                            blocked_moves.add(index)
-                            pending.extend(rollback.moves[index].destinations)
+                blocked.update(dependents.follow([path]))
         return [results[path] for path, _ in plan]
 
     # -- Cleanup --

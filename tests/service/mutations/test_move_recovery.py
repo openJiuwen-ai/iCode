@@ -201,6 +201,20 @@ async def test_source_failure_preserves_displaced_copy(
 
 
 @pytest.mark.parametrize("use_git", [False])
+@pytest.mark.parametrize("stale", [False, True])
+async def test_displaced_copy_requires_restorable_source(repo: Path, tracker: MutationTracker, stale: bool) -> None:
+    saved, displaced = repo / "saved", repo / "displaced"
+    source = repo / "current/config"
+    await _run(tracker, repo, "mv saved displaced", lambda: saved.rename(displaced), "vacate")
+    await _run(tracker, repo, "mv current/config saved", lambda: source.rename(saved), "move")
+    preview = tracker.get_rollback_plan() if stale else None
+    source.mkdir()
+    tracker.rollback_turns({1}, only_paths={str(displaced)}, plan=preview)
+    assert saved.read_bytes() == _ORIGINAL
+    assert displaced.read_bytes() == b"prior"
+
+
+@pytest.mark.parametrize("use_git", [False])
 async def test_long_link_restore(repo: Path, tracker: MutationTracker) -> None:
     source = repo / "current" / ("a" * 230)
     symlink_or_skip(source, Path("config"))
