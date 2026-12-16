@@ -27,6 +27,7 @@ from chrys.foundation.text.images import (
     ImageProcessingError,
     compress_image_data,
     format_mb,
+    inspect_image_dimensions,
     wire_image_media_type,
 )
 from chrys.kernel import Content
@@ -142,10 +143,11 @@ def _image_content(block: ImageContentBlock, *, max_bytes: int) -> Content:
     if (media_type := wire_image_media_type(data, None)) is None:
         msg = "Unsupported image format. Use PNG, JPEG, GIF, or WebP."
         raise AcpContentError(msg)
-    if len(data) > max_bytes:
-        try:
+    try:
+        inspect_image_dimensions(data)
+        if len(data) > max_bytes:
             data = compress_image_data(data, max_bytes=max_bytes)
-        except ImageProcessingError as exc:
-            raise AcpContentError(str(exc)) from exc
-        media_type = COMPRESSED_IMAGE_MEDIA_TYPE
+            media_type = COMPRESSED_IMAGE_MEDIA_TYPE
+    except ImageProcessingError as exc:
+        raise AcpContentError(str(exc)) from exc
     return Content.from_data(data=data, media_type=media_type)
