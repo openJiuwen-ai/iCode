@@ -365,13 +365,17 @@ class ShellMutationDetector:
 
         elif cmd in cls._MOVE_CMDS:
             if len(file_args) >= 2:
-                src = os.path.normpath(os.path.join(cwd, file_args[-2]))
                 dst = os.path.normpath(os.path.join(cwd, file_args[-1]))
                 results.append((dst, MutationOp.MOVE))
-                results.append((src, MutationOp.DELETE))
-                synth = cls._synth_dir_target(src, dst, file_args[-1])
-                if synth is not None:
-                    results.append((synth, MutationOp.MOVE))
+                # Each operand of `mv a b dir` may overwrite a different
+                # existing child. Keep the directory itself as a scan root.
+                sources = file_args[:-1] if cmd == "mv" and os.path.isdir(dst) else file_args[-2:-1]
+                for source in sources:
+                    src = os.path.normpath(os.path.join(cwd, source))
+                    results.append((src, MutationOp.DELETE))
+                    synth = cls._synth_dir_target(src, dst, file_args[-1])
+                    if synth is not None:
+                        results.append((synth, MutationOp.MOVE))
 
         elif cmd in cls._COPY_CMDS:
             if len(file_args) >= 2:

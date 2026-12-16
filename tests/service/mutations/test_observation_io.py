@@ -530,16 +530,19 @@ async def test_move_over_existing_file_with_redirected_source(
 
 
 @pytest.mark.parametrize("use_git", [False, True])
-@pytest.mark.parametrize("existing_dir", [False, True])
+@pytest.mark.parametrize("layout", ["replaced", "existing", "multiple"])
 async def test_earlier_child_snapshot_cannot_overwrite_moved_directory(
-    tmp_path: Path, git_repo_factory: Callable[[Path], Path], use_git: bool, existing_dir: bool
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], use_git: bool, layout: str
 ) -> None:
+    existing_dir = layout != "replaced"
     repo = git_repo_factory(tmp_path / "repo") if use_git else tmp_path / "repo"
     current, dest = repo / "current", repo / "dest"
     current.mkdir(parents=True)
     dest.mkdir()
     (repo / "release").mkdir()
     (current / "config").write_bytes(b"only copy")
+    if layout == "multiple":
+        (current / "second").write_bytes(b"second")
     saved = dest / "config"
     saved.write_bytes(b"old")
     sibling = dest / "note" if existing_dir else repo / "dest-other"
@@ -561,11 +564,14 @@ async def test_earlier_child_snapshot_cannot_overwrite_moved_directory(
         saved.unlink()
         dest.rmdir()
     await finalize_mutation_tracking(tracker, context, "edit")
-    move = "mv current/config dest && mv current previous" if existing_dir else "mv current dest"
+    sources = "current/config current/second" if layout == "multiple" else "current/config"
+    move = f"mv {sources} dest && mv current previous" if existing_dir else "mv current dest"
     command = move + " && ln -s release current"
     context = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "mv", True, str(repo))
     if existing_dir:
         (current / "config").replace(saved)
+        if layout == "multiple":
+            (current / "second").rename(dest / "second")
         current.rename(repo / "previous")
     else:
         current.rename(dest)
@@ -575,6 +581,8 @@ async def test_earlier_child_snapshot_cannot_overwrite_moved_directory(
     tracker.rollback_turns({1})
     assert saved.read_bytes() == b"only copy"
     assert sibling.read_bytes() == b"before"
+    if layout == "multiple":
+        assert (dest / "second").read_bytes() == b"second"
 
 
 @pytest.mark.parametrize("use_git", [False, True])
