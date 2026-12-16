@@ -4,14 +4,12 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from textual.containers import VerticalScroll
 from textual.widgets import Button, Static, TabbedContent, Tabs
 
 from chrys.app.tui.screens.dialogs.workflow_node import WorkflowNodeDialog
@@ -36,13 +34,13 @@ if TYPE_CHECKING:
     from chrys.app.tui.widgets.workflow.projector import ObservedRun
     from chrys.orchestration.session_host import ChrysSessionHost
 
-pytestmark = pytest.mark.usefixtures("frozen_earlier_heap")
+pytestmark = pytest.mark.usefixtures("frozen_earlier_heap", "settled_pointer_steps")
 
 PLAYGROUND_SOURCE = Path(__file__).resolve().parents[4] / "service/workflows/fixtures/retry_playground.py"
 # The fixture paces itself for a person watching. These tests follow its events, so a slow
 # runner spends its per-test budget on the two real workers and the TUI, not on waiting.
 # No line ending in the needle: a Windows checkout gives the fixture CRLF.
-_DEMO_PACE, _TEST_PACE = b"PACE = 0.8", b"PACE = 0.1"
+_DEMO_PACE, _TEST_PACE = b"PACE = 0.8", b"PACE = 0.01"
 
 
 @dataclass
@@ -134,21 +132,11 @@ async def test_playground_waits_for_manual_retry_then_continues_without_replayin
             playground.states,
         )
 
-        async def screenshot(name: str) -> None:
-            await pilot.wait_for_scheduled_animations()
-            refreshed = asyncio.Event()
-            app.call_after_refresh(refreshed.set)
-            await wait_for(refreshed.is_set, pilot=pilot)
-            app.save_screenshot(name, path=str(tmp_path))
-
         panel = main._workflow_panel
         run = main._workflow.session_view.projector.current
         assert run is not None
 
-        # Export each distinct screen once across the two retry routes.
         main._workflow.refresh()
-        if retry_entry == "details":
-            await screenshot("01-awaiting-retry.svg")
         graph = panel.query_one(WorkflowGraph)
         graph.select_node("flaky_check")
         graph.focus()
@@ -181,7 +169,6 @@ async def test_playground_waits_for_manual_retry_then_continues_without_replayin
             assert str(dialog.query_one("#workflow-node").border_subtitle) == "awaiting retry"
             assert dialog.query_one("#workflow-node-errors").display
             assert not dialog.query("#workflow-node-cancel")
-            await screenshot("02-node-retry.svg")
             await wait_for(
                 lambda: "RuntimeError" in str(dialog.query_one("#workflow-node-diagnostics", Static).content),
                 pilot=pilot,
@@ -190,7 +177,8 @@ async def test_playground_waits_for_manual_retry_then_continues_without_replayin
         else:
             await pilot.press("escape")
             await wait_for(lambda: app.screen is main and "flaky_check" in graph._retry_regions, pilot=pilot)
-            await screenshot("02-graph-retry.svg")
+            # Read the click coordinates after returning to the graph and finishing any scroll.
+            await pilot.wait_for_scheduled_animations()
             region = graph._retry_regions["flaky_check"]
             x = region.x - round(graph.scroll_offset.x) + graph.diagram_origin.x
             y = region.y - round(graph.scroll_offset.y) + graph.diagram_origin.y
@@ -213,9 +201,6 @@ async def test_playground_waits_for_manual_retry_then_continues_without_replayin
             lambda: "flaky_check: 3 attempts" in str(panel.query_one("#workflow-outputs", Static).content),
             pilot=pilot,
         )
-        if retry_entry == "graph":
-            panel.query_one("#workflow-outputs-scroll", VerticalScroll).scroll_end(animate=False)
-            await screenshot("03-completed.svg")
 
 
 async def test_playground_rerun_gets_a_fresh_worker_and_can_cancel_at_retry(

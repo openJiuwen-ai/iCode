@@ -113,11 +113,10 @@ class LiveKey:
     first: Any = None
     second: Any = None
 
-    def values(self) -> tuple[Any, Any]:
+    def values(self, default: Any) -> tuple[Any, Any]:
         """A choice that is not the default, then a hand edit that differs from it."""
         if self.first is not None:
             return self.first, self.second
-        default = getattr(Settings(), FIELDS[self.key])
         return (not default), default
 
 
@@ -191,10 +190,12 @@ async def test_a_saved_choice_gives_way_to_a_hand_edit(agent_engine, tmp_path, m
     activate_model_profile(MAIN_MODEL)
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         handle = session.app.settings_handle
+        defaults = Settings()
         for live in LIVE_KEYS:
             key, field_name = live.key, FIELDS[live.key]
-            first, second = live.values()
-            assert getattr(handle.settings, field_name) == getattr(Settings(), field_name), key
+            default = getattr(defaults, field_name)
+            first, second = live.values(default)
+            assert getattr(handle.settings, field_name) == default, key
             live.choose(session, first)
             await on_disk(session, path, key, first)
             assert live.shown(session) == first, key

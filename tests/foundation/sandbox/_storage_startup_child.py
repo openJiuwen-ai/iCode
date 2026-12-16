@@ -13,9 +13,7 @@ import sys
 import time
 from functools import partial
 from pathlib import Path
-from unittest.mock import create_autospec
-
-import pytest
+from unittest.mock import patch
 
 _STARTED = time.monotonic()
 
@@ -105,9 +103,11 @@ def main() -> None:
         registry.set_session_workspace(sid, workspace.id)
         if case == "registered-alias":
             (root / "workspace-link").symlink_to(saved, target_is_directory=True)
-    with pytest.MonkeyPatch.context() as patch:
+    # This helper runs in a fresh interpreter for each phase. Keep pytest
+    # and its plugin dependencies in the parent process.
+    with contextlib.ExitStack() as stack:
         if case in {"env", "both"}:
-            patch.setenv("CHRYS_SESSION_ROOT_DIR", str(store_root))
+            os.environ["CHRYS_SESSION_ROOT_DIR"] = str(store_root)
         responses = [
             MockResponse(
                 tool_calls=[
@@ -152,14 +152,13 @@ def main() -> None:
                 ]
             )
         model = MockChatClient(responses=responses)
-        patch.setattr(builder, "create_client", create_autospec(builder.create_client, return_value=model))
+        stack.enter_context(patch.object(builder, "create_client", autospec=True, return_value=model))
         _, models = helpers._make_settings_and_models()
         profile = helpers._make_profile()
         profile.tools = ToolsConfig(builtins=["filesystem.read", "filesystem.write", "shell"])
         profiles = helpers._make_agent_registry(profile)
-        patch.setattr(
-            run, "ChrysSessionHost", partial(ChrysSessionHost, agent_registry=profiles, model_registry=models)
-        )
+        host = partial(ChrysSessionHost, agent_registry=profiles, model_registry=models)
+        stack.enter_context(patch.object(run, "ChrysSessionHost", host))
         args = ["icode", "run", "-a", "Headless", "Execute the requested checks.", "--json"]
         args += (
             ["-C", str(saved)]
@@ -187,8 +186,8 @@ def main() -> None:
             _phase("guard ready")
             return rest
 
-        patch.setattr(app, "_enable_sandbox", traced_startup)
-        patch.setattr(sys, "argv", args)
+        stack.enter_context(patch.object(app, "_enable_sandbox", traced_startup))
+        stack.enter_context(patch.object(sys, "argv", args))
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             _phase("CLI start")

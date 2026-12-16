@@ -32,6 +32,18 @@ needs_kernel = pytest.mark.skipif(
     reason=f"no sandbox backend: {MECHANISM}" if not SUPPORTED else "the test runner itself is sandboxed",
 )
 
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Start expensive subprocess suites alongside lightweight foundation tests on macOS CI."""
+    if os.environ.get("CHRYS_TEST_SANDBOX_STARTUP_FIRST") != "1":
+        return
+    # Worksteal initially gives each worker a contiguous half. Keep the cold
+    # compiler and repeated CLI launches together instead of racing each other.
+    here = Path(__file__).parent
+    first = {here / "test_broker_hardening.py", here / "test_storage_startup.py"}
+    items.sort(key=lambda item: item.path not in first)
+
+
 PRELUDE = r"""
 import json, os, subprocess, sys
 ROOT = sys.argv[1]

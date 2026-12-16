@@ -602,10 +602,20 @@ def test_released_wheels_are_installed_and_run_as_pypi_users_get_them() -> None:
         # Every platform's ripgrep goes into the wheel before it is built, and the check follows the build.
         assert steps.index("./scripts/fetch_rg.sh --all") < build < steps.index(check_all)
 
-    install = ci_jobs["wheel_install"]
-    assert install["needs"] == "build"
-    assert {row["os"] for row in install["strategy"]["matrix"]["include"]} == {"macos-latest", "windows-latest"}
-    assert "python scripts/check_wheel.py dist/icode_tui-*.whl" in commands(install)
+    for platform in ("macos", "windows"):
+        core = ci_jobs[f"test_{platform}_core"]
+        assert core["runs-on"] == f"{platform}-latest"
+        assert core["needs"] == "build"
+        [row] = core["strategy"]["matrix"]["include"]
+        assert row["label"] == f"{platform}/core"
+        download = next(step for step in core["steps"] if step.get("id") == "wheel")
+        assert download["uses"].startswith("actions/download-artifact@")
+        assert download["with"] == {"name": "dist", "path": "dist"}
+        assert f"matrix.label == '{platform}/core'" in download["if"]
+        install = next(step for step in core["steps"] if "check_wheel.py" in step.get("run", ""))
+        assert core["steps"].index(download) < core["steps"].index(install)
+        assert "steps.wheel.outcome == 'success'" in install["if"]
+        assert install["run"] == "python scripts/check_wheel.py dist/icode_tui-*.whl"
 
 
 def test_releases_upload_the_checked_wheel_to_pypi_without_a_stored_secret() -> None:

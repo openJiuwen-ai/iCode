@@ -681,6 +681,7 @@ async def test_idle_agent_has_transcript_tab_but_python_and_loop_nodes_do_not(
 
 
 @pytest.mark.parametrize("kind", ["python", "agent", "join"])
+@pytest.mark.usefixtures("settled_pointer_steps")
 async def test_node_records_attempts_previous_output_and_transcript(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
