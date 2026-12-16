@@ -289,7 +289,7 @@ class WorkspaceScanner:
         )
         self._deadline = deadline
 
-    def scan(self, *, since_ns: int = 0) -> dict[str, FileStat]:
+    def scan(self, *, since_ns: int = 0, stop_at_limit: bool = False) -> dict[str, FileStat]:
         """Walk the workspace and return ``{abs_path: stat}`` for every file.
 
         Skips directories in the exclude set, respects max_depth and
@@ -304,6 +304,9 @@ class WorkspaceScanner:
             since_ns: Only include files with ``mtime_ns >= since_ns`` when
                 nonzero. Older stats are retained for ``diff()`` even when
                 both snapshots use a cutoff.
+            stop_at_limit: Return an incomplete snapshot as soon as
+                ``max_files`` matches are found. Use this when reaching the
+                limit already proves overflow. Zero remains unlimited.
         """
         result = _ScanResult()
         cap = self._max_files
@@ -351,8 +354,9 @@ class WorkspaceScanner:
                 else:
                     result[fpath] = entry
 
-                # After losing older stats, only additional matches can still be retained.
-                if not result.complete and len(result) >= cap:
+                # Normally an exact fit still needs a look ahead to prove completeness.
+                if (stop_at_limit or not result.complete) and cap and len(result) >= cap:
+                    result.complete = False
                     return result
 
         return result

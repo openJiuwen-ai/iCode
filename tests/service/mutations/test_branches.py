@@ -843,6 +843,20 @@ def test_diff_partial_copy_retains_changes_to_observed_files(root: Path) -> None
     assert dict(scanner.diff(before, after)) == {str(edited): MutationOp.MODIFY}
 
 
+def test_scan_stop_at_limit_does_not_claim_complete_coverage(root: Path) -> None:
+    (root / "one").touch()
+    scanner = WorkspaceScanner(str(root), max_files=1)
+    complete = scanner.scan()
+    stopped = scanner.scan(stop_at_limit=True)
+    assert stopped == complete
+    (root / "two").touch()
+    unlimited = WorkspaceScanner(str(root), max_files=0).scan(stop_at_limit=True)
+    assert len(unlimited) == 2
+    assert scanner.diff(complete, unlimited) == [(str(root / "two"), MutationOp.CREATE)]
+    assert scanner.diff(stopped, unlimited) == []
+    assert scanner.diff(unlimited, stopped) == []
+
+
 def test_scan_max_files_cap_warns_and_returns_partial(root: Path, caplog: pytest.LogCaptureFixture) -> None:
     """Hitting ``max_files`` stops the scan, logs a warning, returns partial results."""
     for i in range(10):

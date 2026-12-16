@@ -18,7 +18,7 @@ import pytest
 
 from chrys.foundation.models.workspace import WorkingDir, Workspace
 from chrys.foundation.platform import get_platform
-from chrys.service.mutations import workspace_changes
+from chrys.service.mutations import scanner, workspace_changes
 from chrys.service.mutations.git_state import (
     GitDeltaResult,
     GitHeadState,
@@ -44,6 +44,7 @@ from chrys.service.mutations.workspace_changes import (
     format_retained_changes_notice,
     format_workspace_change_notice,
 )
+from tests.support.frozen_clock import freeze_monotonic
 
 _WINDOWS = get_platform().is_windows
 
@@ -867,20 +868,48 @@ def test_root_limit_line_survives_diagnostic_overflow(tmp_path: Path) -> None:
     assert rendered.splitlines()[-1] == "3 additional workspace root(s) were not inspected."
 
 
-def test_non_git_scan_cap_boundary(tmp_path: Path) -> None:
+def test_non_git_scan_cap_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "scan"
     root.mkdir()
     for index in range(5_000):
         (root / f"f{index:04}.txt").touch()
+    tail = root / "tail"
+    tail.mkdir()
+    (tail / ".DS_Store").touch()
+    other = tmp_path / "other"
+    other.mkdir()
+    target = other / "important.txt"
+    target.write_bytes(b"before")
     tracker = WorkspaceChangeTracker()
-    tracker.apply_retarget(tracker.resolve_retarget(_workspace(root)))
+    tracker.apply_retarget(tracker.resolve_retarget(_workspace(root, other)))
 
-    valid = tracker.capture_baseline(1)
-    assert len(valid.roots[_root_key(root)].files) == 5_000
+    # os.walk lists child directories after the root files. Opening this one
+    # after overflow would spend the remaining deadline for both roots.
+    original = os.scandir
+    tail_key = _root_key(tail)
+    with monkeypatch.context() as patch:
+        clock = freeze_monotonic(patch, scanner, workspace_changes)
+        visits = []
 
-    (root / "overflow.txt").touch()
-    overflow = tracker.capture_baseline(2)
+        def scandir(path="."):
+            if isinstance(path, str) and os.path.normcase(path) == tail_key:
+                visits.append(path)
+                if len(visits) > 1:
+                    clock.now += workspace_changes._CAPTURE_DEADLINE_SECONDS + 1
+            return original(path)
+
+        patch.setattr(os, "scandir", create_autospec(original, side_effect=scandir))
+        valid = tracker.capture_baseline(1)
+        assert len(valid.roots[_root_key(root)].files) == 5_000
+        assert len(visits) == 1
+        (root / "overflow.txt").touch()
+        overflow = tracker.capture_baseline(2)
     assert overflow.degraded[_root_key(root)].reason is DegradedReason.TOO_MANY_FILES
+    assert len(visits) == 1
+    assert _root_key(other) in overflow.roots
+    target.write_bytes(b"changed externally")
+    notice = _tracker_notice(tracker, other, turn_id=3)
+    assert notice is not None and '- modified: "important.txt"' in notice
 
 
 def test_git_permission_changes_for_clean_and_dirty_paths(git_workspace: Path) -> None:

@@ -1006,7 +1006,9 @@ def _capture_scan_root(
         exclude_roots=capture_root.exclude_roots,
         deadline=deadline,
     )
-    files = scanner.scan()
+    # The sentinel is already one file beyond the baseline limit. Leave
+    # the remaining capture time for the other workspace roots.
+    files = scanner.scan(stop_at_limit=True)
     if time.monotonic() >= deadline:
         return None, DegradedReason.CAPTURE_DEADLINE
     if len(files) >= _SCAN_OVERFLOW_SENTINEL:
