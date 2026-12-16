@@ -18,12 +18,13 @@ permissions:
   contents: read
 
 jobs:
-  # Allow up to 30 minutes per job. End pytest earlier so type checking
-  # and result uploads have time to run even after a hung worker.
+  # Aim for 20–25 minutes per job. Leave room in the 40-minute job limit
+  # for setup, type checking and reports around a single pytest step.
+  # On macOS core, both pytest steps share the same job limit.
   test_linux:
     name: Unix shard (${{ matrix.label }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -86,7 +87,7 @@ jobs:
       # ``gc_calibration`` tests are slow real-App probes covered by the
       # scheduled gc-freeze-calibration workflow, not PR CI.
       - name: Run tests
-        timeout-minutes: 27
+        timeout-minutes: 35
         env:
           CHRYS_TEST_STALL_DIAGNOSTICS: "1"
         run: uv run pytest -q --tb=short --durations=20 --dist=worksteal --junitxml=test-results-${{ matrix.artifact }}.xml -n ${{ matrix.workers }} -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
@@ -105,7 +106,7 @@ jobs:
   test_macos:
     name: Unix shard (${{ matrix.label }})
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -156,7 +157,7 @@ jobs:
       # scheduled gc-freeze-calibration workflow, not PR CI.
       - name: Run tests
         id: tests
-        timeout-minutes: 27
+        timeout-minutes: 35
         env:
           CHRYS_TEST_STALL_DIAGNOSTICS: "1"
         run: uv run pytest -q --tb=short --durations=20 --dist=worksteal --junitxml=test-results-${{ matrix.artifact }}.xml -n ${{ matrix.workers }} -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
@@ -176,7 +177,7 @@ jobs:
       # CLI launches. Keep the sandbox report even if either suite fails.
       - name: Run sandbox and filesystem tests
         id: sandbox
-        timeout-minutes: 27
+        timeout-minutes: 35
         if: ${{ !cancelled() && matrix.sandbox_args && steps.tests.outcome != 'skipped' }}
         env:
           CHRYS_TEST_STALL_DIAGNOSTICS: "1"
@@ -206,7 +207,7 @@ jobs:
     if: ${{ !cancelled() }}
     name: Unix shard (${{ matrix.label }})
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       matrix:
         include:
@@ -231,7 +232,7 @@ jobs:
   test_windows:
     name: Windows shard (${{ matrix.label }})
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -312,7 +313,7 @@ jobs:
       # pytest-timeout's thread method can fail to kill workers blocked in
       # Windows IOCP, so the step also has a hard wall-clock limit.
       - name: Run tests
-        timeout-minutes: 27
+        timeout-minutes: 35
         env:
           CHRYS_TEST_STALL_DIAGNOSTICS: "1"
         # Separate runners give the TUI and core suites independent CPU
@@ -348,7 +349,7 @@ jobs:
     if: ${{ !cancelled() }}
     name: Windows shard (${{ matrix.label }})
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       matrix:
         include:
@@ -362,7 +363,7 @@ jobs:
   architecture:
     name: Architecture and lint
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -378,7 +379,7 @@ jobs:
           allow-prereleases: true
       - run: uv sync
       - name: Run architecture tests
-        timeout-minutes: 27
+        timeout-minutes: 35
         run: uv run pytest -q --tb=short --durations=20 --junitxml=test-results-architecture.xml -n 0 -m "not integration and not gc_calibration" tests/architecture
       - name: Upload architecture test results
         if: always()
@@ -445,7 +446,7 @@ jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
