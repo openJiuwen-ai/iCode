@@ -19,11 +19,11 @@ from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.types import (
     ApprovalRequest,
     ApprovalResponse,
-    WorkflowNodeRetryRequest,
+    InvocationResumed,
     WorkflowNodeStateChanged,
 )
 from chrys.foundation.models.history_markers import HistoryMarkerKind
-from chrys.kernel import FunctionTool, Message, UsageDetails
+from chrys.kernel import FunctionTool, UsageDetails
 from chrys.service.acp_client.spawn import AcpSpawnResult
 from chrys.service.acp_client.spec import AcpAgentSpec
 from chrys.service.approval.policy import ApprovalMode
@@ -46,26 +46,29 @@ from tests.orchestration.workflows._hosting import (
     make_host,
     make_profile,
     make_workdir,
+    of_type,
     patch_runtime,
     run,
     write_workflow,
+)
+from tests.orchestration.workflows._loop_support import (
+    LoopWorkflowHarness,
+    auto_retry_node,
+    tool_result_texts,
+)
+from tests.orchestration.workflows._loop_support import (
+    assistant_texts as _assistant_texts,
+)
+from tests.orchestration.workflows._loop_support import (
+    call_messages as _call_messages,
+)
+from tests.orchestration.workflows._loop_support import (
+    user_texts as _user_texts,
 )
 from tests.support.acp_fixtures import STUB_SCRIPT
 from tests.support.phase4_stubs import StubLastWordsGenerator
 from tests.support.tool_packs import install_tools
 from tests.support.waiting import ENGINE_TURN_TIMEOUT
-
-
-def _call_messages(entry: tuple[list[Message], Any]) -> list[Message]:
-    return entry[0]
-
-
-def _user_texts(entry: tuple[list[Message], Any]) -> list[str]:
-    return [message.text for message in _call_messages(entry) if message.role == "user"]
-
-
-def _assistant_texts(entry: tuple[list[Message], Any]) -> list[str]:
-    return [message.text for message in _call_messages(entry) if message.role == "assistant"]
 
 
 async def test_loop_mixed_kernel_loop_isolated_and_acp_nodes_keep_independent_lifecycles(
@@ -825,32 +828,20 @@ async def test_loop_agent_phase4_spills_rolled_back_on_outgoing_edge_failure(
     )
     spills_before_retry: list[int] = []
 
-    async def _retry_on_awaiting(event: WorkflowNodeStateChanged) -> None:
-        if event.state == "awaiting_retry" and event.node_id == "coder":
-            # Confirm Phase 4 really wrote spills during failed attempt 1 before rollback runs!
-            assert captured_quota and captured_spill_dir
-            spills_before_retry.append(len(captured_quota[0].catalog_records_under(captured_spill_dir[0])))
-            await host.event_bus.publish(
-                WorkflowNodeRetryRequest(
-                    run_id=event.run_id,
-                    node_id=event.node_id,
-                    activation_id=event.activation_id,
-                    request_id=f"retry-p4-{fail_iter}",
-                    expected_failed_attempt=event.attempt,
-                    session_id=event.session_id,
-                )
-            )
+    def _record_spills(_event: WorkflowNodeStateChanged) -> None:
+        # Confirm Phase 4 really wrote spills during failed attempt 1 before rollback runs!
+        assert captured_quota and captured_spill_dir
+        spills_before_retry.append(len(captured_quota[0].catalog_records_under(captured_spill_dir[0])))
 
-    await host.event_bus.subscribe(WorkflowNodeStateChanged, _retry_on_awaiting)
     try:
-        await confirm(host, "phase4_outgoing_rb")
-        result, _events = await asyncio.wait_for(
-            run(host, "phase4_outgoing_rb", input_text="inspect giant file"), timeout=ENGINE_TURN_TIMEOUT
-        )
-        assert host.workflow_session_dir is not None
-        session_dir = host.workflow_session_dir
+        async with auto_retry_node(host, "coder", request_prefix=f"retry-p4-{fail_iter}", on_pause=_record_spills):
+            await confirm(host, "phase4_outgoing_rb")
+            result, _events = await asyncio.wait_for(
+                run(host, "phase4_outgoing_rb", input_text="inspect giant file"), timeout=ENGINE_TURN_TIMEOUT
+            )
+            assert host.workflow_session_dir is not None
+            session_dir = host.workflow_session_dir
     finally:
-        await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _retry_on_awaiting)
         await host.shutdown()
 
     assert result.outcome is RunOutcome.COMPLETED
@@ -1033,27 +1024,13 @@ async def test_loop_agent_responses_store_true_rollback_and_compaction_invalidat
         allow_user_interaction=True,
     )
 
-    async def _retry_on_awaiting(event: WorkflowNodeStateChanged) -> None:
-        if event.state == "awaiting_retry" and event.node_id == "coder":
-            await host.event_bus.publish(
-                WorkflowNodeRetryRequest(
-                    run_id=event.run_id,
-                    node_id=event.node_id,
-                    activation_id=event.activation_id,
-                    request_id="retry-resp-iter2",
-                    expected_failed_attempt=event.attempt,
-                    session_id=event.session_id,
-                )
-            )
-
-    await host.event_bus.subscribe(WorkflowNodeStateChanged, _retry_on_awaiting)
     try:
-        await confirm(host, "responses_loop")
-        result, _events = await asyncio.wait_for(
-            run(host, "responses_loop", input_text="seed"), timeout=ENGINE_TURN_TIMEOUT
-        )
+        async with auto_retry_node(host, "coder", request_prefix="retry-resp-iter2"):
+            await confirm(host, "responses_loop")
+            result, _events = await asyncio.wait_for(
+                run(host, "responses_loop", input_text="seed"), timeout=ENGINE_TURN_TIMEOUT
+            )
     finally:
-        await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _retry_on_awaiting)
         await host.shutdown()
 
     assert result.outcome is RunOutcome.COMPLETED
@@ -1075,12 +1052,11 @@ async def test_loop_agent_responses_store_true_rollback_and_compaction_invalidat
 
 
 async def test_loop_agent_high_usage_warning_survives_whole_rollback_and_does_not_duplicate_on_resume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    loop_harness: LoopWorkflowHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """P3: Whole-activation rollback restores context-warning arming; mid-activation resume does not duplicate it."""
     from chrys.service.agent_middleware.reminders.context_usage import CONTEXT_USAGE_WARNING_MANUAL
 
-    project = make_workdir(tmp_path)
     profile = AgentProfile(
         name=PROFILE,
         instructions="You are a test assistant.",
@@ -1145,8 +1121,7 @@ async def test_loop_agent_high_usage_warning_survives_whole_rollback_and_does_no
     patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client], builtin_tools=True)
     install_tools(monkeypatch, [work_tool])
 
-    write_workflow(
-        project,
+    loop_harness.write(
         "manual_warn_rollback",
         (
             "from chrys.workflows import Retry, WorkflowBuilder\n"
@@ -1171,49 +1146,44 @@ async def test_loop_agent_high_usage_warning_survives_whole_rollback_and_does_no
             "    return coder, sink\n"
             "loop = wf.loop('L', body=body, until=stop, max_iterations=2)\n"
             "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
-        ).encode(),
+        ),
     )
 
-    host = make_host(
-        tmp_path,
-        project=project,
+    host = loop_harness.open_host(
         profiles=[profile],
         models=[model],
         settings=Settings(model_profile="manual-4k-rollback", warn_threshold_pct=0.70, max_transient_retries=0),
         allow_user_interaction=True,
     )
-    retried_edges = 0
-
-    async def _retry_on_awaiting(event: WorkflowNodeStateChanged) -> None:
-        nonlocal retried_edges
-        if event.state == "awaiting_retry" and event.node_id == "coder":
-            retried_edges += 1
-            await host.event_bus.publish(
-                WorkflowNodeRetryRequest(
-                    run_id=event.run_id,
-                    node_id=event.node_id,
-                    activation_id=event.activation_id,
-                    request_id=f"retry-warn-{retried_edges}",
-                    expected_failed_attempt=event.attempt,
-                    session_id=event.session_id,
-                )
-            )
-
-    await host.event_bus.subscribe(WorkflowNodeStateChanged, _retry_on_awaiting)
-    try:
-        await confirm(host, "manual_warn_rollback")
-        result, _events = await asyncio.wait_for(
-            run(host, "manual_warn_rollback", input_text="go"), timeout=ENGINE_TURN_TIMEOUT
+    async with loop_harness.auto_retry(host, "coder", request_prefix="retry-warn") as retried_edges:
+        result, events = await loop_harness.run_workflow(
+            host, "manual_warn_rollback", input_text="go", include_node_activity=True
         )
-    finally:
-        await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _retry_on_awaiting)
-        await host.shutdown()
 
     assert result.outcome is RunOutcome.COMPLETED
     assert result.outputs[0].value.text == "iter2-recovered-ok"
-    assert retried_edges == 1
+    assert len(retried_edges) == 1
     assert work_calls == 1
     assert len(node_client.call_history) == 4
+
+    # Call 2 (fresh rerun after outgoing-edge rollback) must no longer carry the rolled-back reply.
+    assert "iter2-edge-fail" not in _assistant_texts(node_client.call_history[2])
+
+    # Confirm the simulated disconnect really drove a scheduler resume on iteration 2 attempt 3.
+    iter2_states = [
+        event
+        for event in of_type(events, WorkflowNodeStateChanged)
+        if event.node_id == "coder" and event.activation_id == "coder@iter#2" and event.invocation_id
+    ]
+    assert iter2_states
+    iter2_invocation_id = iter2_states[0].invocation_id
+    resumed = [
+        event for event in of_type(events, InvocationResumed) if event.origin.invocation_id == iter2_invocation_id
+    ]
+    assert [event.origin.attempt for event in resumed] == [3]
+
+    # Call 3 (attempt 3 mid-activation resume) keeps the completed tool result from attempt 2.
+    assert any("work-ok-1" in text for text in tool_result_texts(node_client.call_history[3]))
 
     def _warning_count(call_idx: int) -> int:
         return sum(text.count(CONTEXT_USAGE_WARNING_MANUAL) for text in _user_texts(node_client.call_history[call_idx]))

@@ -27,15 +27,15 @@ from chrys.foundation.events.types import (
     InvocationResumed,
     SetApprovalMode,
     WorkflowCancelRequest,
-    WorkflowNodeRetryRequest,
     WorkflowNodeStateChanged,
 )
 from chrys.foundation.trajectory.event_types import EventType
 from chrys.foundation.trajectory.reader import read_trajectory
-from chrys.kernel import Content, FunctionTool, Message
+from chrys.kernel import Content, FunctionTool, Message, UsageDetails
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.profiles.agents.schema import SubAgentRef, SubAgentsConfig
+from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.trajectory.session import trajectory_events_path
 from chrys.service.workflows.layout import run_dir
 from chrys.service.workflows.outcomes import RunOutcome
@@ -52,6 +52,19 @@ from tests.orchestration.workflows._hosting import (
     run,
     write_workflow,
 )
+from tests.orchestration.workflows._loop_support import (
+    LoopWorkflowHarness,
+    auto_retry_node,
+)
+from tests.orchestration.workflows._loop_support import (
+    assistant_texts as _assistant_texts,
+)
+from tests.orchestration.workflows._loop_support import (
+    call_messages as _call_messages,
+)
+from tests.orchestration.workflows._loop_support import (
+    user_texts as _user_texts,
+)
 from tests.support.event_capture import capture_event_sequence
 from tests.support.extensions import install_file_extension
 from tests.support.scripted_clients import ErrorMockChatClient, HostedMockChatClient, HostedMockResponse
@@ -59,14 +72,6 @@ from tests.support.tool_packs import install_tools
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 
 _NODE_TIMEOUT = 3600.0
-
-
-def _call_messages(entry: tuple[list[Message], Any]) -> list[Message]:
-    return entry[0]
-
-
-def _assistant_texts(entry: tuple[list[Message], Any]) -> list[str]:
-    return [message.text for message in _call_messages(entry) if message.role == "assistant"]
 
 
 def _hold_node_deadline(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
@@ -325,28 +330,13 @@ async def test_loop_agent_initial_open_failure_recovers_cleanly_on_manual_retry(
     )
 
     host = make_host(tmp_path, project=project, profiles=[profile], allow_user_interaction=True)
-
-    async def _retry_on_awaiting(event: WorkflowNodeStateChanged) -> None:
-        if event.state == "awaiting_retry" and event.node_id == "coder":
-            await host.event_bus.publish(
-                WorkflowNodeRetryRequest(
-                    run_id=event.run_id,
-                    node_id=event.node_id,
-                    activation_id=event.activation_id,
-                    request_id="retry-open-fail",
-                    expected_failed_attempt=event.attempt,
-                    session_id=event.session_id,
-                )
-            )
-
-    await host.event_bus.subscribe(WorkflowNodeStateChanged, _retry_on_awaiting)
     try:
-        await confirm(host, "open_fail_retry")
-        result, _events = await asyncio.wait_for(
-            run(host, "open_fail_retry", input_text="go"), timeout=ENGINE_TURN_TIMEOUT
-        )
+        async with auto_retry_node(host, "coder", request_prefix="retry-open-fail"):
+            await confirm(host, "open_fail_retry")
+            result, _events = await asyncio.wait_for(
+                run(host, "open_fail_retry", input_text="go"), timeout=ENGINE_TURN_TIMEOUT
+            )
     finally:
-        await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _retry_on_awaiting)
         await host.shutdown()
 
     assert result.outcome is RunOutcome.COMPLETED
@@ -396,36 +386,23 @@ async def test_loop_agent_until_failure_keeps_loop_session_alive_for_iter2_after
     )
 
     host = make_host(tmp_path, project=project, profiles=[profile], allow_user_interaction=True)
-    saw_until_awaiting = False
 
-    async def _retry_until(event: WorkflowNodeStateChanged) -> None:
-        nonlocal saw_until_awaiting
-        if event.state == "awaiting_retry" and event.node_id == "L":
-            saw_until_awaiting = True
-            # Loop session must still be alive (NOT closed yet) while until awaits retry!
-            assert close_count == 0
-            await host.event_bus.publish(
-                WorkflowNodeRetryRequest(
-                    run_id=event.run_id,
-                    node_id=event.node_id,
-                    activation_id=event.activation_id,
-                    request_id="retry-until",
-                    expected_failed_attempt=event.attempt,
-                    session_id=event.session_id,
-                )
-            )
+    def _assert_session_alive(_event: WorkflowNodeStateChanged) -> None:
+        # Loop session must still be alive (NOT closed yet) while until awaits retry!
+        assert close_count == 0
 
-    await host.event_bus.subscribe(WorkflowNodeStateChanged, _retry_until)
     try:
-        await confirm(host, "until_retry")
-        result, _events = await asyncio.wait_for(run(host, "until_retry", input_text="go"), timeout=ENGINE_TURN_TIMEOUT)
+        async with auto_retry_node(host, "L", request_prefix="retry-until", on_pause=_assert_session_alive) as paused:
+            await confirm(host, "until_retry")
+            result, _events = await asyncio.wait_for(
+                run(host, "until_retry", input_text="go"), timeout=ENGINE_TURN_TIMEOUT
+            )
     finally:
-        await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _retry_until)
         await host.shutdown()
 
     assert result.outcome is RunOutcome.COMPLETED
     assert result.outputs[0].value.text == "ITER2_DONE"
-    assert saw_until_awaiting is True
+    assert len(paused) == 1
     assert "ITER1_SECRET" in _assistant_texts(node_client.call_history[1])
     assert close_count == 1
 
@@ -1341,33 +1318,16 @@ async def on_request(request):
     )
     try:
         await confirm(host, "ext_edge_rollback")
-        retried = False
-
-        async def _retry_on_iter2_edge_fail(event: WorkflowNodeStateChanged) -> None:
-            nonlocal retried
-            if event.node_id == "coder" and event.state == "awaiting_retry" and not retried:
-                retried = True
-                await host.event_bus.publish(
-                    WorkflowNodeRetryRequest(
-                        run_id=event.run_id,
-                        node_id=event.node_id,
-                        activation_id=event.activation_id,
-                        request_id="retry-ext-iter2",
-                        expected_failed_attempt=event.attempt,
-                    )
-                )
-
-        await host.event_bus.subscribe(WorkflowNodeStateChanged, _retry_on_iter2_edge_fail)
-        try:
+        async with auto_retry_node(
+            host, "coder", max_retries=1, request_prefix="retry-ext-iter2", include_session_id=False
+        ) as retried:
             result, _ = await asyncio.wait_for(
                 run(host, "ext_edge_rollback", input_text="start"), timeout=ENGINE_TURN_TIMEOUT
             )
-        finally:
-            await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _retry_on_iter2_edge_fail)
 
         assert result.outcome is RunOutcome.COMPLETED
         assert result.outputs[0].value.text == "iter2-fresh-clean-reply"
-        assert retried is True
+        assert len(retried) == 1
 
         ext_mod = sys.modules["_chrys_extension_loop_observer"]
         recorded: list[tuple[str, str, str]] = ext_mod.recorded_events
@@ -1463,41 +1423,27 @@ async def test_loop_agent_cancel_during_spill_rollback_waits_for_thread_before_s
     host = make_host(tmp_path, project=project, profiles=[make_profile()], allow_user_interaction=True)
     try:
         await confirm(host, "cancel_rollback")
-        failed_event: list[WorkflowNodeStateChanged] = []
-
-        async def _on_state(event: WorkflowNodeStateChanged) -> None:
-            if event.node_id == "coder" and event.state == "awaiting_retry" and not failed_event:
-                failed_event.append(event)
-                await host.event_bus.publish(
-                    WorkflowNodeRetryRequest(
-                        run_id=event.run_id,
-                        node_id=event.node_id,
-                        activation_id=event.activation_id,
-                        request_id="retry-cancel-rollback",
-                        expected_failed_attempt=event.attempt,
-                    )
+        async with auto_retry_node(
+            host, "coder", max_retries=1, request_prefix="retry-cancel-rollback", include_session_id=False
+        ) as failed_event:
+            try:
+                run_task = asyncio.create_task(run(host, "cancel_rollback", input_text="go"))
+                await wait_for(
+                    lambda: entered.is_set() or run_task.done(),
+                    timeout=ENGINE_TURN_TIMEOUT,
+                    description="blocked rollback_spill_records thread entered",
                 )
-
-        await host.event_bus.subscribe(WorkflowNodeStateChanged, _on_state)
-        try:
-            run_task = asyncio.create_task(run(host, "cancel_rollback", input_text="go"))
-            await wait_for(
-                lambda: entered.is_set() or run_task.done(),
-                timeout=ENGINE_TURN_TIMEOUT,
-                description="blocked rollback_spill_records thread entered",
-            )
-            assert entered.is_set() and not run_task.done()
-            ev = failed_event[0]
-            await host.event_bus.publish(WorkflowCancelRequest(session_id=ev.session_id, run_id=ev.run_id))
-            # Give the event loop a few ticks: session MUST NOT close while the rollback thread is still blocked!
-            for _ in range(5):
-                await asyncio.sleep(0.02)
-            assert "session_closed" not in timeline
-            release.set()
-            result, _ = await asyncio.wait_for(run_task, timeout=ENGINE_TURN_TIMEOUT)
-        finally:
-            release.set()
-            await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _on_state)
+                assert entered.is_set() and not run_task.done()
+                ev = failed_event[0]
+                await host.event_bus.publish(WorkflowCancelRequest(session_id=ev.session_id, run_id=ev.run_id))
+                # Give the event loop a few ticks: session MUST NOT close while the rollback thread is still blocked!
+                for _ in range(5):
+                    await asyncio.sleep(0.02)
+                assert "session_closed" not in timeline
+                release.set()
+                result, _ = await asyncio.wait_for(run_task, timeout=ENGINE_TURN_TIMEOUT)
+            finally:
+                release.set()
 
         assert result.outcome is RunOutcome.CANCELLED
         assert timeline.index("rollback_start") < timeline.index("rollback_finished") < timeline.index("session_closed")
@@ -1791,26 +1737,42 @@ async def test_loop_resume_phase1_compaction_preserves_tool_call_and_result_orde
 
 
 async def test_loop_no_value_manual_retry_rolls_back_failed_iteration_and_keeps_until_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    loop_harness: LoopWorkflowHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """P2-2: LOOP_NO_VALUE manual retry discards the skipped-exit iteration; until retry keeps the committed body."""
-    from chrys.service.workflows.layout import run_dir
-    from chrys.service.workflows.transcript import read_node_transcript
+    from chrys.service.agent_middleware.reminders.context_usage import CONTEXT_USAGE_WARNING_MANUAL
 
-    project = make_workdir(tmp_path)
     profile = make_profile(builtins=[])
+    model = ModelProfile(
+        id="manual-4k-loop-no-value",
+        name="manual-4k-loop-no-value",
+        provider="mock",
+        model_id="mock",
+        stream=False,
+        max_context_tokens=4000,
+        max_output_tokens=256,
+    )
 
     node_client = MockChatClient(
         responses=[
-            MockResponse(text="iter1-committed"),
-            MockResponse(text="iter2-skipped-exit-reply"),
-            MockResponse(text="iter2-retry-success"),
+            # Iter 1 ends at 85% usage (3400/4000 >= 70%) so Iter 2 triggers the manual high-usage warning.
+            MockResponse(
+                text="iter1-committed",
+                usage_details=UsageDetails(input_token_count=3300, output_token_count=100),
+            ),
+            MockResponse(
+                text="iter2-skipped-exit-reply",
+                usage_details=UsageDetails(input_token_count=3450, output_token_count=50),
+            ),
+            MockResponse(
+                text="iter2-retry-success",
+                usage_details=UsageDetails(input_token_count=3450, output_token_count=50),
+            ),
         ]
     )
     patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
 
-    write_workflow(
-        project,
+    loop_harness.write(
         "loop_no_value_retry",
         (
             "from chrys.workflows import WorkflowBuilder\n"
@@ -1838,44 +1800,23 @@ async def test_loop_no_value_manual_retry_rolls_back_failed_iteration_and_keeps_
             "    return coder, sink\n"
             "loop = wf.loop('L', body=body, until=stop, max_iterations=3)\n"
             "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
-        ).encode(),
+        ),
     )
 
-    host = make_host(
-        tmp_path,
-        project=project,
+    host = loop_harness.open_host(
         profiles=[profile],
-        settings=Settings(model_profile="mock", max_transient_retries=0),
+        models=[model],
+        settings=Settings(model_profile="manual-4k-loop-no-value", warn_threshold_pct=0.70, max_transient_retries=0),
         allow_user_interaction=True,
     )
-    loop_retries: list[tuple[str, str]] = []
-
-    async def _retry_loop(event: WorkflowNodeStateChanged) -> None:
-        if event.node_id == "L" and event.state == "awaiting_retry":
-            loop_retries.append((event.error_class, event.failure_phase))
-            await host.event_bus.publish(
-                WorkflowNodeRetryRequest(
-                    run_id=event.run_id,
-                    node_id=event.node_id,
-                    activation_id=event.activation_id,
-                    request_id=f"retry-L-{len(loop_retries)}",
-                    expected_failed_attempt=event.attempt,
-                )
-            )
-
-    try:
-        await confirm(host, "loop_no_value_retry")
-        await host.event_bus.subscribe(WorkflowNodeStateChanged, _retry_loop)
-        try:
-            result, _ = await asyncio.wait_for(
-                run(host, "loop_no_value_retry", input_text="seed-input"), timeout=ENGINE_TURN_TIMEOUT
-            )
-        finally:
-            await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _retry_loop)
+    async with loop_harness.auto_retry(
+        host, "L", request_prefix="retry-L", include_session_id=False
+    ) as paused_loop_events:
+        result, _ = await loop_harness.run_workflow(host, "loop_no_value_retry", input_text="seed-input")
         assert host.workflow_session_dir is not None
         session_dir = host.workflow_session_dir
-    finally:
-        await host.shutdown()
+
+    loop_retries = [(event.error_class, event.failure_phase) for event in paused_loop_events]
 
     assert result.outcome is RunOutcome.COMPLETED
     assert result.outputs[0].value.text == "out:iter2-retry-success"
@@ -1883,6 +1824,13 @@ async def test_loop_no_value_manual_retry_rolls_back_failed_iteration_and_keeps_
     assert loop_retries == [("loop_no_value", "body"), ("evaluation_error", "until")]
     # Model ran exactly 3 times: Iter 1, Iter 2 (skipped exit), Iter 2 (manual retry) — until retry did NOT rerun body.
     assert len(node_client.call_history) == 3
+
+    # LOOP_NO_VALUE whole-iteration rollback restores context-warning arming so Iter 2's rerun shows the warning once.
+    warning_counts = [
+        sum(text.count(CONTEXT_USAGE_WARNING_MANUAL) for text in _user_texts(entry))
+        for entry in node_client.call_history
+    ]
+    assert warning_counts == [0, 1, 1]
 
     # On Iter 2 manual retry (3rd call): Iter 1 history is retained, failed Iter 2 reply is absent,
     # and the Iter 2 prompt ("out:iter1-committed") appears only once.

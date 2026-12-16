@@ -174,3 +174,84 @@ async def test_multi_turn_repair_preserves_tool_order_after_phase1_right_shift()
     )
 
     assert history.messages()[3:] == [turn1_user, t1_call, t1_result, t2_call, t2_result]
+
+
+async def test_archive_state_matches_repair_order_after_right_and_left_anchor_shifts() -> None:
+    """Archive slicing and failure recovery share the same anchor-relative merge algorithm."""
+    turn0_user, _ = _stamped_user("iter 1")
+    turn0_answer = Message("assistant", [Content.from_text("iter 1 answer")])
+    turn1_user, turn1_id = _stamped_user("iter 2")
+    t1_call = Message("assistant", [Content.from_function_call(call_id="c1", name="t1", arguments="{}")])
+    t1_result = Message("tool", [Content.from_function_result(call_id="c1", result="t1-ok")])
+    history = _history(turn0_user, turn0_answer, turn1_user, t1_call, t1_result)
+
+    pass_start_index, pass_anchor_offset = history.capture_pass_position(activation_anchor_id=turn1_id)
+    assert (pass_start_index, pass_anchor_offset) == (5, 3)
+
+    # Right shift (Phase-1 summary inserted before turn1_user: anchor 2 -> 3).
+    phase1_summary = Message(
+        "user", ["[Phase 1 summary]"], additional_properties={HistoryMarkerKind.KEY: HistoryMarkerKind.SUMMARY}
+    )
+    history.messages().insert(0, phase1_summary)
+    t2_call = Message("assistant", [Content.from_function_call(call_id="c2", name="t2", arguments="{}")])
+    t2_result = Message("tool", [Content.from_function_result(call_id="c2", result="t2-ok")])
+    await history.recorder.record_pre_call([phase1_summary, turn0_user, turn0_answer, turn1_user, t1_call, t1_result])
+    await history.recorder.record_pre_call(
+        [phase1_summary, turn0_user, turn0_answer, turn1_user, t1_call, t1_result, t2_call, t2_result]
+    )
+
+    archived_right = history.archive_state(
+        [],
+        pass_start_index,
+        activation_anchor_id=turn1_id,
+        pass_anchor_offset=pass_anchor_offset,
+    )
+    assert archived_right["messages"] == [turn1_user, t1_call, t1_result, t2_call, t2_result]
+    # Live model history stays untouched by archiving.
+    assert history.messages() == [phase1_summary, turn0_user, turn0_answer, turn1_user, t1_call, t1_result]
+
+    # Left shift (prior turns folded into one summary: anchor 3 -> 1).
+    history.messages()[:3] = [phase1_summary]
+    archived_left = history.archive_state(
+        [],
+        pass_start_index,
+        activation_anchor_id=turn1_id,
+        pass_anchor_offset=pass_anchor_offset,
+    )
+    assert archived_left["messages"] == [turn1_user, t1_call, t1_result, t2_call, t2_result]
+    assert history.activation_messages(activation_anchor_id=turn1_id, pass_start_index=pass_start_index) == [
+        turn1_user,
+        t1_call,
+        t1_result,
+    ]
+
+    history.repair_after_failure(
+        [],
+        pass_start_index,
+        activation_anchor_id=turn1_id,
+        pass_anchor_offset=pass_anchor_offset,
+    )
+    assert history.messages()[1:] == archived_left["messages"]
+
+
+async def test_archive_state_when_anchor_not_yet_in_history_uses_active_input() -> None:
+    turn0_user, _ = _stamped_user("iter 1")
+    turn0_answer = Message("assistant", [Content.from_text("iter 1 answer")])
+    history = _history(turn0_user, turn0_answer)
+    turn1_user, turn1_id = _stamped_user("iter 2")
+    pass_start_index, pass_anchor_offset = history.capture_pass_position(activation_anchor_id=turn1_id)
+    assert (pass_start_index, pass_anchor_offset) == (2, 1)
+
+    t1_call = Message("assistant", [Content.from_function_call(call_id="c1", name="t1", arguments="{}")])
+    t1_result = Message("tool", [Content.from_function_result(call_id="c1", result="t1-ok")])
+    await history.recorder.record_pre_call([turn0_user, turn0_answer, turn1_user])
+    await history.recorder.record_pre_call([turn0_user, turn0_answer, turn1_user, t1_call, t1_result])
+
+    archived = history.archive_state(
+        [turn1_user],
+        pass_start_index,
+        activation_anchor_id=turn1_id,
+        pass_anchor_offset=pass_anchor_offset,
+    )
+    assert archived["messages"] == [turn1_user, t1_call, t1_result]
+    assert history.messages() == [turn0_user, turn0_answer]

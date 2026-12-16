@@ -15,7 +15,6 @@ import pytest
 import chrys.orchestration.workflows.agent_node_build as agent_node_build
 from chrys.foundation.events.types import (
     WorkflowCancelRequest,
-    WorkflowNodeRetryRequest,
     WorkflowNodeStateChanged,
     WorkflowRunFinished,
 )
@@ -35,19 +34,20 @@ from tests.orchestration.workflows._hosting import (
     run,
     write_workflow,
 )
+from tests.orchestration.workflows._loop_support import (
+    LoopWorkflowHarness,
+    auto_retry_node,
+)
+from tests.orchestration.workflows._loop_support import (
+    assistant_texts as _assistant_texts,
+)
+from tests.orchestration.workflows._loop_support import (
+    call_messages as _call_messages,
+)
+from tests.orchestration.workflows._loop_support import (
+    user_texts as _user_texts,
+)
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
-
-
-def _call_messages(entry: tuple[list[Message], Any]) -> list[Message]:
-    return entry[0]
-
-
-def _user_texts(entry: tuple[list[Message], Any]) -> list[str]:
-    return [message.text for message in _call_messages(entry) if message.role == "user"]
-
-
-def _assistant_texts(entry: tuple[list[Message], Any]) -> list[str]:
-    return [message.text for message in _call_messages(entry) if message.role == "assistant"]
 
 
 async def test_loop_agent_retains_context_across_iterations_and_slices_archives(
@@ -513,29 +513,16 @@ async def test_loop_agent_scheduler_attempt2_on_iter2_first_request_failure_pres
     )
     attempts_seen: list[tuple[str, int, str]] = []
 
-    async def _track_and_retry(event: WorkflowNodeStateChanged) -> None:
-        if event.node_id == "coder":
-            attempts_seen.append((event.activation_id, event.attempt, event.state))
-            if event.state == "awaiting_retry":
-                await host.event_bus.publish(
-                    WorkflowNodeRetryRequest(
-                        run_id=event.run_id,
-                        node_id=event.node_id,
-                        activation_id=event.activation_id,
-                        request_id="retry-sched-iter2",
-                        expected_failed_attempt=event.attempt,
-                        session_id=event.session_id,
-                    )
-                )
+    def _record_state(event: WorkflowNodeStateChanged) -> None:
+        attempts_seen.append((event.activation_id, event.attempt, event.state))
 
-    await host.event_bus.subscribe(WorkflowNodeStateChanged, _track_and_retry)
     try:
-        await confirm(host, "sched_retry_iter2")
-        result, _events = await asyncio.wait_for(
-            run(host, "sched_retry_iter2", input_text="start"), timeout=ENGINE_TURN_TIMEOUT
-        )
+        async with auto_retry_node(host, "coder", request_prefix="retry-sched-iter2", on_node_state=_record_state):
+            await confirm(host, "sched_retry_iter2")
+            result, _events = await asyncio.wait_for(
+                run(host, "sched_retry_iter2", input_text="start"), timeout=ENGINE_TURN_TIMEOUT
+            )
     finally:
-        await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _track_and_retry)
         await host.shutdown()
 
     assert result.outcome is RunOutcome.COMPLETED
@@ -548,9 +535,8 @@ async def test_loop_agent_scheduler_attempt2_on_iter2_first_request_failure_pres
 
 
 async def test_loop_agent_outgoing_edge_failure_rolls_back_only_current_iteration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    loop_harness: LoopWorkflowHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project = make_workdir(tmp_path)
     profile = make_profile(builtins=[])
     node_client = MockChatClient(
         responses=[
@@ -568,8 +554,7 @@ async def test_loop_agent_outgoing_edge_failure_rolls_back_only_current_iteratio
     )
     patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
 
-    write_workflow(
-        project,
+    loop_harness.write(
         "edge_rollback",
         (
             "from chrys.workflows import WorkflowBuilder\n"
@@ -593,35 +578,14 @@ async def test_loop_agent_outgoing_edge_failure_rolls_back_only_current_iteratio
             "    return coder, end\n"
             "loop = wf.loop('L', body=body, until=lambda _v: rounds >= 3, max_iterations=4)\n"
             "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
-        ).encode(),
+        ),
     )
 
-    host = make_host(tmp_path, project=project, profiles=[profile], allow_user_interaction=True)
-
-    async def _retry_on_awaiting(event: WorkflowNodeStateChanged) -> None:
-        if event.state == "awaiting_retry" and event.node_id == "coder":
-            await host.event_bus.publish(
-                WorkflowNodeRetryRequest(
-                    run_id=event.run_id,
-                    node_id=event.node_id,
-                    activation_id=event.activation_id,
-                    request_id="retry-edge-iter2",
-                    expected_failed_attempt=event.attempt,
-                    session_id=event.session_id,
-                )
-            )
-
-    await host.event_bus.subscribe(WorkflowNodeStateChanged, _retry_on_awaiting)
-    try:
-        await confirm(host, "edge_rollback")
-        result, _events = await asyncio.wait_for(
-            run(host, "edge_rollback", input_text="begin"), timeout=ENGINE_TURN_TIMEOUT
-        )
+    host = loop_harness.open_host(profiles=[profile], allow_user_interaction=True)
+    async with loop_harness.auto_retry(host, "coder", request_prefix="retry-edge-iter2"):
+        result, _events = await loop_harness.run_workflow(host, "edge_rollback", input_text="begin")
         assert host.workflow_session_dir is not None
         session_dir = host.workflow_session_dir
-    finally:
-        await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _retry_on_awaiting)
-        await host.shutdown()
 
     assert result.outcome is RunOutcome.COMPLETED
     assert result.outputs[0].value.text == "after-3:iter3-final"
@@ -644,10 +608,9 @@ async def test_loop_agent_outgoing_edge_failure_rolls_back_only_current_iteratio
 
 
 async def test_loop_agent_outgoing_edge_failure_discards_failed_attempt_published_fold(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    loop_harness: LoopWorkflowHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """P1-A / TC-RETRY-03: Outgoing-edge rollback discards compress_context folds published during the failed attempt."""
-    project = make_workdir(tmp_path)
     profile = make_profile(builtins=[])
     node_client = MockChatClient(
         responses=[
@@ -670,8 +633,7 @@ async def test_loop_agent_outgoing_edge_failure_discards_failed_attempt_publishe
     )
     patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
 
-    write_workflow(
-        project,
+    loop_harness.write(
         "edge_fold_rollback",
         (
             "from chrys.workflows import WorkflowBuilder\n"
@@ -695,33 +657,12 @@ async def test_loop_agent_outgoing_edge_failure_discards_failed_attempt_publishe
             "    return coder, end\n"
             "loop = wf.loop('L', body=body, until=lambda _v: rounds >= 2, max_iterations=3)\n"
             "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
-        ).encode(),
+        ),
     )
 
-    host = make_host(tmp_path, project=project, profiles=[profile], allow_user_interaction=True)
-
-    async def _retry_on_awaiting(event: WorkflowNodeStateChanged) -> None:
-        if event.state == "awaiting_retry" and event.node_id == "coder":
-            await host.event_bus.publish(
-                WorkflowNodeRetryRequest(
-                    run_id=event.run_id,
-                    node_id=event.node_id,
-                    activation_id=event.activation_id,
-                    request_id="retry-fold-iter2",
-                    expected_failed_attempt=event.attempt,
-                    session_id=event.session_id,
-                )
-            )
-
-    await host.event_bus.subscribe(WorkflowNodeStateChanged, _retry_on_awaiting)
-    try:
-        await confirm(host, "edge_fold_rollback")
-        result, _events = await asyncio.wait_for(
-            run(host, "edge_fold_rollback", input_text="begin"), timeout=ENGINE_TURN_TIMEOUT
-        )
-    finally:
-        await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _retry_on_awaiting)
-        await host.shutdown()
+    host = loop_harness.open_host(profiles=[profile], allow_user_interaction=True)
+    async with loop_harness.auto_retry(host, "coder", request_prefix="retry-fold-iter2"):
+        result, _events = await loop_harness.run_workflow(host, "edge_fold_rollback", input_text="begin")
 
     assert result.outcome is RunOutcome.COMPLETED
     assert result.outputs[0].value.text == "r2:iter2-attempt2-clean"

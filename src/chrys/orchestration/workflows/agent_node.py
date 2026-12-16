@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Awaitable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -69,11 +69,6 @@ from chrys.kernel import AgentResponse, Message
 from chrys.orchestration.invoker.acp import AcpConversation, AcpInvocationCounters
 from chrys.orchestration.invoker.acp_protocol import AcpUpdateTranslator
 from chrys.orchestration.invoker.attempts import drop_continuation_token, has_live_continuation_token
-from chrys.orchestration.invoker.child_history import (
-    active_input_message,
-    anchor_index,
-    resolve_pass_insert_index,
-)
 from chrys.orchestration.invoker.content_projection import ContentProjector
 from chrys.orchestration.invoker.contracts import (
     AbortCause,
@@ -108,7 +103,6 @@ from chrys.orchestration.workflows.agent_node_build import (
 )
 from chrys.service.agent_middleware.events.hosted_tools import FinalSegment
 from chrys.service.context.compaction.strategy import CompactionRetrySnapshot
-from chrys.service.session.history import SessionHistoryManager, stamp_history_item_ids
 from chrys.service.session.sub_agent_logs import SubAgentLogStats
 from chrys.service.tools.background import TaskScope
 from chrys.service.workflows.graph import CONTEXT_MODE_LOOP
@@ -638,13 +632,9 @@ class WorkflowAgentShell:
         self._projector = ContentProjector(self._emitter, agent_name=self._display_name)
         parts.events.bind_text_segments(self._projector.end_segment)
         self._pass_status = "completed"
-        history_messages = parts.history.messages()
-        self._pass_start_index = len(history_messages)
-        if self._loop_session is not None:
-            found = self._activation_slice_start(history_messages)
-            self._pass_anchor_offset = (len(history_messages) - found) if found is not None else 1
-        else:
-            self._pass_anchor_offset = None
+        self._pass_start_index, self._pass_anchor_offset = parts.history.capture_pass_position(
+            activation_anchor_id=self._loop_anchor_id()
+        )
         resources.begin()
         self._active_run_input = list(request.messages)
         await self._save_transcript()
@@ -660,8 +650,8 @@ class WorkflowAgentShell:
             self._active_run_input,
             self._pass_start_index,
             self._take_unlanded_answer(),
-            activation_anchor_id=self._seed_item_id if self._loop_session is not None else None,
-            pass_anchor_offset=self._pass_anchor_offset if self._loop_session is not None else None,
+            activation_anchor_id=self._loop_anchor_id(),
+            pass_anchor_offset=self._pass_anchor_offset,
         )
         if self._abort_cause is None:
             # An aborted pass can still end in an error; finished() settles its cards as interrupted.
@@ -678,8 +668,8 @@ class WorkflowAgentShell:
                     self._active_run_input,
                     self._pass_start_index,
                     self._take_unlanded_answer(),
-                    activation_anchor_id=self._seed_item_id if self._loop_session is not None else None,
-                    pass_anchor_offset=self._pass_anchor_offset if self._loop_session is not None else None,
+                    activation_anchor_id=self._loop_anchor_id(),
+                    pass_anchor_offset=self._pass_anchor_offset,
                 )
             # The pass's open segment ends with it, keeping the text it showed.
             if self._projector is not None:
@@ -965,11 +955,8 @@ class WorkflowAgentShell:
         # A stall already outlasted the in-pass retries; a later attempt may find the stream moving again.
         return is_retryable(exception) or classify_error(exception).kind is ErrorKind.STREAM_STALLED
 
-    def _activation_slice_start(self, messages: Sequence[Any]) -> int | None:
-        """Locate where this loop activation begins in *messages*, surviving compaction of earlier turns."""
-        if self._loop_session is None:
-            return None
-        return anchor_index(messages, self._seed_item_id)
+    def _loop_anchor_id(self) -> str | None:
+        return self._seed_item_id if self._loop_session is not None else None
 
     def _repeats_hosted_work(self, outcome: Failed | Aborted) -> bool:
         """Whether resuming would run provider-hosted tool calls a second time.
@@ -984,10 +971,11 @@ class WorkflowAgentShell:
             return False
         if parts.backend.service_session_storage_enabled:
             return outcome.effects.hosted_observed.observed > 0
-        messages = parts.history.messages()
-        found = self._activation_slice_start(messages)
-        start = found if found is not None else self._pass_start_index
-        return bool(parts.hosted_unkept(messages[start:]))
+        activation_messages = parts.history.activation_messages(
+            activation_anchor_id=self._loop_anchor_id(),
+            pass_start_index=self._pass_start_index,
+        )
+        return bool(parts.hosted_unkept(activation_messages))
 
     def _has_live_continuation_token(self) -> bool:
         return isinstance(self._parts, KernelNodeParts) and has_live_continuation_token(self._parts.run_kwargs)
@@ -1048,36 +1036,12 @@ class WorkflowAgentShell:
             # Keep message identities while merging into a detached list. This
             # reuses the same recovery merge as Chat without mutating the
             # active model history or deduplicating repeated provider call IDs.
-            if self._loop_session is not None:
-                full_messages = self._parts.history.messages()
-                found = self._activation_slice_start(full_messages)
-                if found is not None:
-                    sliced_messages = list(full_messages[found:])
-                    full_insert = resolve_pass_insert_index(
-                        full_messages,
-                        pass_start_index=self._pass_start_index,
-                        activation_anchor_id=self._seed_item_id,
-                        pass_anchor_offset=self._pass_anchor_offset,
-                    )
-                    insert_index = max(1, min(full_insert - found, len(sliced_messages)))
-                else:
-                    sliced_messages = []
-                    input_message = active_input_message(self._active_run_input)
-                    if input_message is not None:
-                        sliced_messages.append(input_message)
-                    insert_index = len(sliced_messages)
-                state = {"messages": sliced_messages}
-            else:
-                state = dict(self._parts.history.state())
-                state["messages"] = list(state.get("messages", []))
-                input_message = active_input_message(self._active_run_input)
-                if not state["messages"] and input_message is not None:
-                    state["messages"].append(input_message)
-                insert_index = self._pass_start_index
-            manager = SessionHistoryManager()
-            manager.bind(state)
-            manager.merge_loop_messages(self._parts.history.recorder, insert_index=insert_index)
-            stamp_history_item_ids(state)
+            state = self._parts.history.archive_state(
+                self._active_run_input,
+                self._pass_start_index,
+                activation_anchor_id=self._loop_anchor_id(),
+                pass_anchor_offset=self._pass_anchor_offset,
+            )
         extra_meta = (
             {
                 "context_mode": CONTEXT_MODE_LOOP,
