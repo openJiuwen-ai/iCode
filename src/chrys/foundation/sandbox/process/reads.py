@@ -145,14 +145,16 @@ def write_targets(tool_kind: str, arguments: Any, workspace_cwd: str | None) -> 
 def blocked_writes(scope: policy.Scope, paths: list[str]) -> Generator[Blocked]:
     """The paths in *paths* outside what the scope may change, and whether a person could grant each."""
     rt = sandbox_client.runtime()
-    if rt is None:
+    if rt is None or not paths:
         return
     allowed = None
-    workspace_roots = tuple(confine.real(root) for root in scope.roots)
+    workspace_roots: tuple[str, ...] | None = None
     for path in paths:
         if allowed is None:
             allowed = rt.write_set(scope)
         if any(confine.is_within(path, root) for root in allowed):
+            if workspace_roots is None:
+                workspace_roots = tuple(confine.real(root) for root in scope.roots)
             if not any(confine.is_within(path, root) for root in workspace_roots):
                 rt.claim_turn_grants(scope.key, path, access="write")
             continue

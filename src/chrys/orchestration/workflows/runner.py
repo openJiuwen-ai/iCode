@@ -47,7 +47,7 @@ from chrys.orchestration.invoker.contracts import AbortCause
 from chrys.orchestration.workflows.agent_archive import AgentNodeArchive
 from chrys.orchestration.workflows.agent_node import WorkflowAgentShell
 from chrys.orchestration.workflows.agent_node_build import AgentNodeResources
-from chrys.orchestration.workflows.loop_session import LoopNodeSession
+from chrys.orchestration.workflows.loop_session import LoopNodeSession, StagedLoopCommit
 from chrys.orchestration.workflows.worker_client import (
     AskUnavailable,
     AttemptTimeout,
@@ -220,6 +220,7 @@ class WorkflowRunner:
         self._shells: dict[str, WorkflowAgentShell] = {}
         self._loop_latches: dict[str, ExecutionValidityLatch] = {}
         self._loop_sessions: dict[tuple[str, str], LoopNodeSession] = {}
+        self._pending_loop_commits: dict[str, list[StagedLoopCommit]] = {}
         self._closing_loop_tasks: dict[str, asyncio.Task[None]] = {}
         self._started = 0.0
         self._asks: dict[str, _PendingAsk] = {}
@@ -456,6 +457,7 @@ class WorkflowRunner:
                 case EvaluateOutgoing():
                     self._spawn(self._evaluate_outgoing(decision))
                 case EvaluateLoopUntil():
+                    self._commit_loop_iteration(decision.ref.activation_id)
                     self._spawn(self._evaluate_until(decision))
                 case ScheduleRetry():
                     self._spawn(self._backoff(decision))
@@ -505,14 +507,26 @@ class WorkflowRunner:
         )
         if decision.state is ActivationState.COMPLETED and ref.activation_id in self._shells:
             # Body success alone is not terminal: outgoing conditions can still
-            # fail and retry the same activation. Release only after settlement,
-            # outside the scheduler lock because close drains event publishers.
+            # fail and retry the same activation, and a loop iteration can still
+            # fail with LOOP_NO_VALUE if all edges into its exit are closed.
+            # Stage loop-node settlement for the loop iteration barrier, and
+            # release the shell outside the scheduler lock.
             shell = self._shells[ref.activation_id]
             if shell.loop_session is not None:
-                shell.commit_loop_activation(activation_id=ref.activation_id)
+                staged = shell.stage_loop_activation(activation_id=ref.activation_id)
+                if staged is not None:
+                    self._pending_loop_commits.setdefault(shell.loop_session.loop_activation_id, []).append(staged)
                 shell.release_loop_binding()
             self._spawn(self._close_shell(ref.activation_id))
+        if (
+            kind == KIND_LOOP
+            and failure is not None
+            and failure.error_class is ErrorClass.LOOP_NO_VALUE
+            and decision.state in (ActivationState.AWAITING_RETRY, ActivationState.RETRYING)
+        ):
+            await self._rollback_loop_iteration(ref.activation_id)
         if kind == KIND_LOOP and decision.state in _DURABLE_STATES:
+            self._discard_loop_iteration(ref.activation_id)
             latch = self._loop_latches.pop(ref.activation_id, None)
             if latch is not None:
                 latch.invalidate(f"loop_{decision.state.value}")
@@ -948,6 +962,23 @@ class WorkflowRunner:
         await self._shells[activation_id].close()
         del self._shells[activation_id]
 
+    def _commit_loop_iteration(self, loop_activation_id: str) -> None:
+        for staged in self._pending_loop_commits.pop(loop_activation_id, ()):
+            staged.commit()
+
+    async def _rollback_loop_iteration(self, loop_activation_id: str) -> None:
+        pending = list(reversed(self._pending_loop_commits.pop(loop_activation_id, ())))
+        try:
+            for staged in pending:
+                await staged.rollback()
+        finally:
+            for staged in pending:
+                staged.discard()
+
+    def _discard_loop_iteration(self, loop_activation_id: str) -> None:
+        for staged in self._pending_loop_commits.pop(loop_activation_id, ()):
+            staged.discard()
+
     async def _close_loop_sessions(self, loop_activation_id: str) -> None:
         keys = [key for key in list(self._loop_sessions) if key[0] == loop_activation_id]
         first_error: Exception | None = None
@@ -1056,6 +1087,8 @@ class WorkflowRunner:
                 )
                 self._unexpected_failure(summary)
         self._shells.clear()
+        for loop_act_id in list(self._pending_loop_commits):
+            self._discard_loop_iteration(loop_act_id)
         for latch in self._loop_latches.values():
             latch.invalidate(AbortCause.OWNER_CLOSE.value)
         self._loop_latches.clear()

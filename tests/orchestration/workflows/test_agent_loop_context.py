@@ -399,7 +399,10 @@ async def test_loop_agent_exposes_context_management_tools_and_recalls_folded_tu
     assert u4 is not None and t4 is not None
     assert u4.usage_tokens == 220 + 280 + 50
     assert t4.context_tokens == 280
-    assert any(event.total_tokens == 50 for event in usage_events)
+    recall_usage_events = [event for event in usage_events if event.usage_source_id.endswith(":context_recall")]
+    assert len(recall_usage_events) == 1
+    assert recall_usage_events[0].total_tokens == 50
+    assert not any(event.usage_source_id.endswith(":last_words") for event in usage_events)
 
 
 async def test_loop_agent_first_request_failure_on_iter2_preserves_iter1_and_retries(

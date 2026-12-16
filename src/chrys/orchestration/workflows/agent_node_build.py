@@ -177,6 +177,7 @@ class AgentNodeCallbacks:
     acp_usage: Callable[..., None]
     adopt_translator: Callable[[AcpUpdateTranslator], Awaitable[None]]
     acp_counters: AcpInvocationCounters
+    recall_usage: Callable[[Mapping[str, Any]], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,7 +392,7 @@ async def _build_kernel_node(
     )
     log_dir = archive_log_dir
     spill_record_dir = (
-        workflow_dropped_turn_relative_path(run_id or session_id, f"{node_id}_{scope_id}", 0).parent
+        workflow_dropped_turn_relative_path(run_id or session_id, node_id, 0, scope_id=scope_id).parent
         if persistent_loop_session
         else sub_agent_dropped_turn_relative_path(node_id, scope_id, 0).parent
     )
@@ -422,7 +423,7 @@ async def _build_kernel_node(
         tool_result_ceiling_tokens=res.settings.tool_result_ceiling_tokens,
         memory_text=memory_content.text,
         request_scope=RequestScope.WORKFLOW,
-        on_side_call_usage=callbacks.side_call_usage,
+        on_side_call_usage=callbacks.recall_usage or callbacks.side_call_usage,
     )
     ctx = create_context(context_inputs)
     context_tool_names = ctx.context_mgmt_provider.tool_names if ctx.context_mgmt_provider is not None else []

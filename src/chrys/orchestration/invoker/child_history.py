@@ -54,6 +54,28 @@ def anchor_index(messages: Sequence[Any], anchor_item_id: str | None) -> int | N
     return None
 
 
+def resolve_pass_insert_index(
+    messages: Sequence[Any],
+    *,
+    pass_start_index: int,
+    activation_anchor_id: str | None = None,
+    pass_anchor_offset: int | None = None,
+) -> int:
+    """Resolve where in-flight loop messages merge even after earlier turns shift the anchor.
+
+    When *activation_anchor_id* and *pass_anchor_offset* are provided, locate the
+    current activation's opening user message and add the offset captured when the
+    pass began so earlier-turn folding (left shift) or Phase-1 summary insertion
+    (right shift) never inserts new tool calls before retained tool results.
+    """
+    if activation_anchor_id is not None:
+        found = anchor_index(messages, activation_anchor_id)
+        if found is not None:
+            target = (found + pass_anchor_offset) if pass_anchor_offset is not None else pass_start_index
+            return max(found + 1, min(target, len(messages)))
+    return max(0, min(pass_start_index, len(messages)))
+
+
 class ChildHistory:
     """Read the session's current state each time, including after retry rollback."""
 
@@ -83,28 +105,37 @@ class ChildHistory:
         partial_answer: Sequence[Content] = (),
         *,
         activation_anchor_id: str | None = None,
+        pass_anchor_offset: int | None = None,
     ) -> None:
         """Keep completed local work and the answer the pass showed; discard the failed service continuation."""
         messages = self.messages()
         has_work = bool(self.recorder.loop_messages) or any((content.text or "").strip() for content in partial_answer)
-        effective_insert_index = pass_start_index
         # Kept work or a kept answer needs the prompt it answers in front of it.
         if has_work:
             input_message = active_input_message(active_input)
             if activation_anchor_id is not None:
-                found = anchor_index(messages, activation_anchor_id)
-                if found is None:
+                if anchor_index(messages, activation_anchor_id) is None:
                     if input_message is not None:
                         messages.append(input_message)
                     effective_insert_index = len(messages)
                 else:
-                    effective_insert_index = max(found + 1, min(pass_start_index, len(messages)))
-            elif input_message is not None and not messages:
-                messages.append(input_message)
-        elif activation_anchor_id is not None:
-            found = anchor_index(messages, activation_anchor_id)
-            if found is not None:
-                effective_insert_index = max(found + 1, min(pass_start_index, len(messages)))
+                    effective_insert_index = resolve_pass_insert_index(
+                        messages,
+                        pass_start_index=pass_start_index,
+                        activation_anchor_id=activation_anchor_id,
+                        pass_anchor_offset=pass_anchor_offset,
+                    )
+            else:
+                if input_message is not None and not messages:
+                    messages.append(input_message)
+                effective_insert_index = pass_start_index
+        else:
+            effective_insert_index = resolve_pass_insert_index(
+                messages,
+                pass_start_index=pass_start_index,
+                activation_anchor_id=activation_anchor_id,
+                pass_anchor_offset=pass_anchor_offset,
+            )
         manager = SessionHistoryManager()
         state = self.state()
         stamp_history_item_ids(state)

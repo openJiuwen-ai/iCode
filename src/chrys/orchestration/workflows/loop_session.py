@@ -88,6 +88,8 @@ class LoopPassHost(KernelPassObserver, OperationBinding, Protocol):
 
     def on_side_call_usage(self, usage_details: Mapping[str, Any]) -> None: ...
 
+    def on_recall_usage(self, usage_details: Mapping[str, Any]) -> None: ...
+
     async def publish_wire_retry(
         self, message: str, attempt: int, max_attempts: int, delay_seconds: int, exc: BaseException
     ) -> None: ...
@@ -169,6 +171,10 @@ class _ActivePassRouter:
     def side_call_usage(self, usage_details: Mapping[str, Any]) -> None:
         if self._host is not None:
             self._host.on_side_call_usage(usage_details)
+
+    def recall_usage(self, usage_details: Mapping[str, Any]) -> None:
+        if self._host is not None:
+            self._host.on_recall_usage(usage_details)
 
     async def wire_retry(
         self, message: str, attempt: int, max_attempts: int, delay_seconds: int, exc: BaseException
@@ -260,8 +266,32 @@ class LoopActivationCheckpoint:
         if (scope := self.parts.backend.owner.extension_scope) is not None:
             await scope.rollback_activation(origin, inputs=(seed_item_id,))
 
+    def stage(
+        self,
+        *,
+        activation_id: str,
+        usage: Mapping[str, Any],
+        origin: InvocationOrigin,
+        seed_item_id: str,
+    ) -> StagedLoopCommit:
+        """End this node's own temporary sandbox grants and stage multi-turn settlement for the loop barrier."""
+        self.end_node_turn()
+        return StagedLoopCommit(
+            checkpoint=self,
+            activation_id=activation_id,
+            usage=dict(usage),
+            origin=origin,
+            seed_item_id=seed_item_id,
+        )
+
+    def end_node_turn(self) -> None:
+        """End this node's own temporary sandbox grants upon node completion."""
+        if not self._active:
+            return
+        self.parts.approval.end_turn()
+
     def commit(self, *, activation_id: str, usage: Mapping[str, Any]) -> None:
-        """Finalize the activation after outgoing edges succeed and advance multi-turn state."""
+        """Finalize the activation after the loop iteration settles and advance multi-turn state."""
         if not self._active:
             return
         self._active = False
@@ -278,6 +308,35 @@ class LoopActivationCheckpoint:
         self.parts.approval.end_turn()
         if (scope := self.parts.backend.owner.extension_scope) is not None:
             scope.end_activation()
+
+
+@dataclass(frozen=True, slots=True)
+class StagedLoopCommit:
+    """Completed loop-node activation staged until its loop iteration barrier settles.
+
+    Node completion ends temporary sandbox grants immediately so parallel
+    siblings do not leak grants, while multi-turn history, spill, and extension
+    state commit only once the iteration produces a valid exit value
+    (``EvaluateLoopUntil``) and roll back if ``LOOP_NO_VALUE`` triggers a retry.
+    """
+
+    checkpoint: LoopActivationCheckpoint
+    activation_id: str
+    usage: dict[str, Any]
+    origin: InvocationOrigin
+    seed_item_id: str
+
+    def commit(self) -> None:
+        self.checkpoint.commit(activation_id=self.activation_id, usage=self.usage)
+
+    async def rollback(self) -> None:
+        try:
+            await self.checkpoint.rollback(self.origin, seed_item_id=self.seed_item_id)
+        finally:
+            self.checkpoint.discard()
+
+    def discard(self) -> None:
+        self.checkpoint.discard()
 
 
 class LoopNodeSession:
@@ -432,6 +491,7 @@ class LoopNodeSession:
                 checkpoint=self._router.checkpoint,
                 usage=self._router.usage,
                 side_call_usage=self._router.side_call_usage,
+                recall_usage=self._router.recall_usage,
                 wire_retry=self._router.wire_retry,
                 service_retry=self._router.service_retry,
                 interruptible_sleep=self._router.interruptible_sleep,

@@ -541,3 +541,35 @@ def test_reconcile_preserves_per_catalog_fifo_replay_order_when_reappended_recor
     # and workflow record C (written after B) stays after B.
     assert ordered_paths.index(b_path) < ordered_paths.index(a_path)
     assert ordered_paths == [b_path, a_path, wf_path]
+
+
+def test_workflow_dropped_turn_relative_path_bounds_long_unicode_node_names(tmp_path: Path) -> None:
+    """P3-2: Long CJK node names + 32-hex scope_id stay within 255 UTF-8 bytes and remain collision-free."""
+    scope_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    long_cjk_a = "循环代码审查节点" * 13 + "甲"  # > 300 UTF-8 bytes
+    long_cjk_b = "循环代码审查节点" * 13 + "乙"
+    long_run_id = "运行标识" * 30  # > 360 UTF-8 bytes
+
+    path_a = workflow_dropped_turn_relative_path(long_run_id, long_cjk_a, 1, scope_id=scope_id)
+    path_b = workflow_dropped_turn_relative_path(long_run_id, long_cjk_b, 1, scope_id=scope_id)
+
+    for rel_path in (path_a, path_b):
+        for part in rel_path.parts:
+            assert len(part.encode("utf-8")) <= 255
+        # Node directory keeps the unique scope_id suffix intact.
+        assert rel_path.parts[3].endswith(f"_{scope_id}")
+    assert path_a.parts[3] != path_b.parts[3]
+
+    # Actually write a spill batch under the bounded path to verify filesystem creation succeeds.
+    quota = SpillQuota()
+    result = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("g1", [("c1", "read_file", {"path": "x.txt"}, "X" * 200, None)])],
+        record_dir=path_a,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s-cjk",
+    )
+    assert len(result.entries) == 1
+    assert (tmp_path / result.entries[0].relative_path).is_file()

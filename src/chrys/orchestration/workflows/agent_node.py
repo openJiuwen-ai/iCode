@@ -69,7 +69,11 @@ from chrys.kernel import AgentResponse, Message
 from chrys.orchestration.invoker.acp import AcpConversation, AcpInvocationCounters
 from chrys.orchestration.invoker.acp_protocol import AcpUpdateTranslator
 from chrys.orchestration.invoker.attempts import drop_continuation_token, has_live_continuation_token
-from chrys.orchestration.invoker.child_history import active_input_message, anchor_index
+from chrys.orchestration.invoker.child_history import (
+    active_input_message,
+    anchor_index,
+    resolve_pass_insert_index,
+)
 from chrys.orchestration.invoker.content_projection import ContentProjector
 from chrys.orchestration.invoker.contracts import (
     AbortCause,
@@ -114,7 +118,7 @@ if TYPE_CHECKING:
     from chrys.foundation.models.invocations import ContentStatus
     from chrys.kernel import ChatResponse, Content
     from chrys.orchestration.workflows.agent_archive import AgentNodeArchive
-    from chrys.orchestration.workflows.loop_session import LoopActivationCheckpoint, LoopNodeSession
+    from chrys.orchestration.workflows.loop_session import LoopActivationCheckpoint, LoopNodeSession, StagedLoopCommit
     from chrys.service.approval.policy import ApprovalMode
     from chrys.service.workflows.admission import AgentBinding
 
@@ -205,6 +209,7 @@ class WorkflowAgentShell:
         self._prompt = ""
         self._active_run_input: list[Any] = []
         self._pass_start_index = 0
+        self._pass_anchor_offset: int | None = None
 
     # ------------------------------------------------------------------ identity
 
@@ -270,7 +275,10 @@ class WorkflowAgentShell:
         )
 
     def on_side_call_usage(self, usage_details: Mapping[str, Any]) -> None:
-        self._on_side_call_usage(usage_details)
+        self._on_side_call_usage(usage_details, source_kind="last_words")
+
+    def on_recall_usage(self, usage_details: Mapping[str, Any]) -> None:
+        self._on_side_call_usage(usage_details, source_kind="context_recall")
 
     async def publish_wire_retry(
         self, message: str, attempt: int, max_attempts: int, delay_seconds: int, exc: BaseException
@@ -380,12 +388,17 @@ class WorkflowAgentShell:
             self._ticket = None
             self._resume = False
 
-    def commit_loop_activation(self, *, activation_id: str) -> None:
-        """Commit the active loop checkpoint after outgoing edges succeed."""
-        if self._activation_checkpoint is not None:
-            self._activation_checkpoint.commit(activation_id=activation_id, usage=self._last_usage_details)
-        elif self._loop_session is not None:
-            self._loop_session.record_turn_completed(activation_id=activation_id, usage=self._last_usage_details)
+    def stage_loop_activation(self, *, activation_id: str) -> StagedLoopCommit | None:
+        """End this node's turn grants now and hand off multi-turn settlement to the loop barrier."""
+        checkpoint, self._activation_checkpoint = self._activation_checkpoint, None
+        if checkpoint is not None:
+            return checkpoint.stage(
+                activation_id=activation_id,
+                usage=self._last_usage_details,
+                origin=self.origin,
+                seed_item_id=self._seed_item_id,
+            )
+        return None
 
     def release_loop_binding(self) -> None:
         """Synchronously detach from a shared loop session before the next iteration activates."""
@@ -679,7 +692,13 @@ class WorkflowAgentShell:
         self._projector = ContentProjector(self._emitter, agent_name=self._display_name)
         parts.events.bind_text_segments(self._projector.end_segment)
         self._pass_status = "completed"
-        self._pass_start_index = len(parts.history.messages())
+        history_messages = parts.history.messages()
+        self._pass_start_index = len(history_messages)
+        if self._loop_session is not None:
+            found = self._activation_slice_start(history_messages)
+            self._pass_anchor_offset = (len(history_messages) - found) if found is not None else 1
+        else:
+            self._pass_anchor_offset = None
         resources.begin()
         self._active_run_input = list(request.messages)
         await self._save_transcript()
@@ -696,6 +715,7 @@ class WorkflowAgentShell:
             self._pass_start_index,
             self._take_unlanded_answer(),
             activation_anchor_id=self._seed_item_id if self._loop_session is not None else None,
+            pass_anchor_offset=self._pass_anchor_offset if self._loop_session is not None else None,
         )
         if self._abort_cause is None:
             # An aborted pass can still end in an error; finished() settles its cards as interrupted.
@@ -713,6 +733,7 @@ class WorkflowAgentShell:
                     self._pass_start_index,
                     self._take_unlanded_answer(),
                     activation_anchor_id=self._seed_item_id if self._loop_session is not None else None,
+                    pass_anchor_offset=self._pass_anchor_offset if self._loop_session is not None else None,
                 )
             # The pass's open segment ends with it, keeping the text it showed.
             if self._projector is not None:
@@ -756,7 +777,8 @@ class WorkflowAgentShell:
             response_ready=self.response_ready,
             checkpoint=self._mark_dirty,
             usage=self._on_usage,
-            side_call_usage=self._on_side_call_usage,
+            side_call_usage=self.on_side_call_usage,
+            recall_usage=self.on_recall_usage,
             wire_retry=self._publish_wire_retry,
             service_retry=self._publish_service_retry,
             interruptible_sleep=self._interruptible_sleep,
@@ -1080,7 +1102,13 @@ class WorkflowAgentShell:
                 found = self._activation_slice_start(full_messages)
                 if found is not None:
                     sliced_messages = list(full_messages[found:])
-                    insert_index = max(1, min(self._pass_start_index - found, len(sliced_messages)))
+                    full_insert = resolve_pass_insert_index(
+                        full_messages,
+                        pass_start_index=self._pass_start_index,
+                        activation_anchor_id=self._seed_item_id,
+                        pass_anchor_offset=self._pass_anchor_offset,
+                    )
+                    insert_index = max(1, min(full_insert - found, len(sliced_messages)))
                 else:
                     sliced_messages = []
                     input_message = active_input_message(self._active_run_input)
@@ -1182,12 +1210,12 @@ class WorkflowAgentShell:
             )
         )
 
-    def _on_side_call_usage(self, usage_details: Mapping[str, Any]) -> None:
-        """Charge summary generation to this node without replacing its context-window reading."""
+    def _on_side_call_usage(self, usage_details: Mapping[str, Any], *, source_kind: str = "last_words") -> None:
+        """Charge side-call spend (last-words summary or context recall) without replacing context window."""
         self._resources.usage_publisher.accumulate_side_call_usage(
             usage_details,
             agent_profile=self._binding.agent.name,
-            usage_source_id=f"{self._invocation_id}:last_words",
+            usage_source_id=f"{self._invocation_id}:{source_kind}",
             max_context_tokens=self._binding.model.max_context_tokens if self._binding.model is not None else None,
         )
         self._usage_total += int(usage_details.get("total_token_count") or 0)

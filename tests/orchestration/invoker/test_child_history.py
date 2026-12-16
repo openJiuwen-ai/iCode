@@ -8,7 +8,7 @@ from chrys.foundation.models.history_markers import ANSWER_SEGMENT_KEY, HistoryM
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
 from chrys.kernel import AgentSession, Content, LoopRecorder, Message
-from chrys.orchestration.invoker.child_history import ChildHistory, anchor_index
+from chrys.orchestration.invoker.child_history import ChildHistory, anchor_index, resolve_pass_insert_index
 
 
 def _history(*messages: Message) -> ChildHistory:
@@ -124,3 +124,53 @@ def test_multi_turn_anchor_survives_prior_turn_folding_index_shift() -> None:
         ("seg-2",),
     )
     assert history.messages()[0] is summary
+
+
+async def test_multi_turn_repair_preserves_tool_order_after_phase1_right_shift() -> None:
+    """P2-1: Phase-1 summary insertion shifts the activation anchor right; relative offset keeps T2 after T1."""
+    turn0_user, _ = _stamped_user("iter 1")
+    turn0_answer = Message("assistant", [Content.from_text("iter 1 answer")])
+    turn1_user, turn1_id = _stamped_user("iter 2")
+    t1_call = Message("assistant", [Content.from_function_call(call_id="c1", name="t1", arguments="{}")])
+    t1_result = Message("tool", [Content.from_function_result(call_id="c1", result="t1-ok")])
+    # Attempt 2 began with [turn0_user, turn0_answer, turn1_user(2), t1_call(3), t1_result(4)]:
+    # pass_start_index = 5, pass_anchor_offset = 5 - 2 = 3.
+    history = _history(turn0_user, turn0_answer, turn1_user, t1_call, t1_result)
+    pass_start_index = len(history.messages())
+    anchor_before = anchor_index(history.messages(), turn1_id)
+    assert anchor_before == 2
+    pass_anchor_offset = pass_start_index - anchor_before
+    assert pass_anchor_offset == 3
+
+    # Phase-1 compaction inserts a cached summary before turn1_user, shifting turn1_user from 2 -> 3.
+    phase1_summary = Message(
+        "user", ["[Phase 1 summary]"], additional_properties={HistoryMarkerKind.KEY: HistoryMarkerKind.SUMMARY}
+    )
+    history.messages().insert(0, phase1_summary)
+    assert anchor_index(history.messages(), turn1_id) == 3
+
+    # Attempt 2 runs T2 and fails before after_run.
+    t2_call = Message("assistant", [Content.from_function_call(call_id="c2", name="t2", arguments="{}")])
+    t2_result = Message("tool", [Content.from_function_result(call_id="c2", result="t2-ok")])
+    await history.recorder.record_pre_call([phase1_summary, turn0_user, turn0_answer, turn1_user, t1_call, t1_result])
+    await history.recorder.record_pre_call(
+        [phase1_summary, turn0_user, turn0_answer, turn1_user, t1_call, t1_result, t2_call, t2_result]
+    )
+
+    assert (
+        resolve_pass_insert_index(
+            history.messages(),
+            pass_start_index=pass_start_index,
+            activation_anchor_id=turn1_id,
+            pass_anchor_offset=pass_anchor_offset,
+        )
+        == 6
+    )
+    history.repair_after_failure(
+        [],
+        pass_start_index,
+        activation_anchor_id=turn1_id,
+        pass_anchor_offset=pass_anchor_offset,
+    )
+
+    assert history.messages()[3:] == [turn1_user, t1_call, t1_result, t2_call, t2_result]

@@ -493,13 +493,26 @@ def sub_agent_dropped_turn_relative_path(tool_name: str, invocation_id: str, abs
     )
 
 
-def workflow_dropped_turn_relative_path(run_id: str, node_scope_id: str, absolute_turn: int) -> Path:
+def workflow_dropped_turn_relative_path(
+    run_id: str,
+    node_scope_id: str,
+    absolute_turn: int,
+    *,
+    scope_id: str = "",
+) -> Path:
     """Return the isolated dropped-record directory for one workflow loop node session."""
+    safe_run = bounded_safe_stem(run_id, default="run")
+    if scope_id:
+        safe_scope = bounded_safe_stem(scope_id, default="scope", max_filename_bytes=64)
+        suffix = f"_{safe_scope}"
+        safe_node = f"{bounded_safe_stem(node_scope_id, suffix=suffix, default='node')}{suffix}"
+    else:
+        safe_node = bounded_safe_stem(node_scope_id, default="node")
     return (
         Path(COMPACTIONS_DIR_NAME)
         / WORKFLOWS_DIR_NAME
-        / safe_platform_basename(run_id, default="run")
-        / safe_platform_basename(node_scope_id, default="node")
+        / safe_run
+        / safe_node
         / DROPPED_DIR_NAME
         / turn_directory_name(absolute_turn)
     )

@@ -1575,3 +1575,329 @@ async def test_loop_agent_trajectory_resets_attempt_index_per_iteration_and_trac
     # New loop iteration (Iter 2) starts fresh at attempt_index=0 with no previous_run_operation_id!
     assert iter2_a1.payload["attempt_index"] == 0
     assert iter2_a1.payload.get("previous_run_operation_id") is None
+
+
+async def test_loop_resume_phase1_compaction_preserves_tool_call_and_result_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-1: Retaining T1, then running Phase-1 compaction during resume before T2 fails, preserves T1->T2 order."""
+    from chrys.kernel import UsageDetails
+    from chrys.orchestration.workflows import loop_session as loop_session_module
+    from chrys.service.context.compaction.budgets import derive_compaction_budgets
+    from chrys.service.profiles.agents.schema import AgentProfile, ApprovalConfig, CompactionConfig, ToolsConfig
+    from chrys.service.profiles.models.schema import ModelProfile
+    from chrys.service.workflows.layout import run_dir
+    from chrys.service.workflows.transcript import read_node_transcript
+    from tests.support.phase4_stubs import StubLastWordsGenerator
+
+    project = make_workdir(tmp_path)
+    profile = AgentProfile(
+        name=PROFILE,
+        instructions="You are a test assistant.",
+        tools=ToolsConfig(builtins=[]),
+        approval=ApprovalConfig(default="require", overrides={}),
+        compaction=CompactionConfig(enabled=True),
+    )
+    tight_model = ModelProfile(
+        id="tight-phase1-resume",
+        name="tight",
+        provider="mock",
+        model_id="mock",
+        stream=False,
+        max_context_tokens=64000,
+        max_output_tokens=1000,
+    )
+    budgets = derive_compaction_budgets(tight_model)
+    big_iter1_blob = "ITER1_LARGE_BLOB_" + ("alpha " * 28000)
+
+    t1_calls = 0
+    t2_calls = 0
+
+    async def _fetch_blob() -> str:
+        return big_iter1_blob
+
+    async def _t1() -> str:
+        nonlocal t1_calls
+        t1_calls += 1
+        return f"t1-result-{t1_calls}"
+
+    async def _t2() -> str:
+        nonlocal t2_calls
+        t2_calls += 1
+        return f"t2-result-{t2_calls}"
+
+    tools = [
+        FunctionTool(name="fetch_blob", description="Fetch iter1 blob", func=_fetch_blob),
+        FunctionTool(name="t1_work", description="First iter3 tool", func=_t1),
+        FunctionTool(name="t2_work", description="Second iter3 tool", func=_t2),
+    ]
+
+    phase1_shifts: list[tuple[int, int]] = []
+    orig_build = loop_session_module.build_kernel_node
+
+    async def _observe_build(*args: Any, **kwargs: Any) -> Any:
+        parts = await orig_build(*args, **kwargs)
+        parts.compaction.set_last_words_generator(StubLastWordsGenerator(text="stub summary"))
+        orig_compact_group = parts.compaction._compact_group
+
+        def _spy_compact_group(messages: list[Any], group_id: str, group_msgs: list[Any]) -> list[str] | None:
+            before_len = len(parts.history.messages())
+            res = orig_compact_group(messages, group_id, group_msgs)
+            after_len = len(parts.history.messages())
+            if res is not None:
+                phase1_shifts.append((before_len, after_len))
+            return res
+
+        parts.compaction._compact_group = _spy_compact_group  # type: ignore[method-assign]
+        return parts
+
+    monkeypatch.setattr(loop_session_module, "build_kernel_node", _observe_build)
+
+    class _ResumePhase1Client(MockChatClient):
+        def __init__(self) -> None:
+            super().__init__(
+                responses=[
+                    # Iter 1: fetch a large blob so Phase 1 later has a prior turn to summarize.
+                    MockResponse(
+                        tool_calls=[("fetch_blob", "c-blob", {})],
+                        usage_details=UsageDetails(input_token_count=2000, output_token_count=20),
+                    ),
+                    MockResponse(
+                        text="iter1-done",
+                        usage_details=UsageDetails(input_token_count=20000, output_token_count=30),
+                    ),
+                    # Iter 2: completes cleanly below compaction threshold.
+                    MockResponse(
+                        text="iter2-done",
+                        usage_details=UsageDetails(input_token_count=25000, output_token_count=30),
+                    ),
+                    # Iter 3 attempt 1: executes t1_work, then crashes before final reply.
+                    MockResponse(
+                        tool_calls=[("t1_work", "c-t1", {})],
+                        usage_details=UsageDetails(input_token_count=26000, output_token_count=20),
+                    ),
+                    # Iter 3 attempt 2 (resume): executes t2_work with high usage so Phase 1 compacts
+                    # Iter 1 before the next model call, shifting Iter 3's anchor right, then crashes again!
+                    MockResponse(
+                        tool_calls=[("t2_work", "c-t2", {})],
+                        usage_details=UsageDetails(
+                            input_token_count=budgets.trigger_tokens + 2000, output_token_count=20
+                        ),
+                    ),
+                    # Iter 3 attempt 3 (second resume): finishes cleanly.
+                    MockResponse(
+                        text="iter3-recovered-ordered",
+                        usage_details=UsageDetails(input_token_count=12000, output_token_count=30),
+                    ),
+                ]
+            )
+            self._failed_after_t1 = False
+            self._failed_after_t2 = False
+
+        def _call_model(self, messages: Any, **kwargs: Any) -> Any:
+            if self._call_index == 4 and not self._failed_after_t1:
+                self._failed_after_t1 = True
+                raise ConnectionError("attempt 1 drop right after T1")
+            if self._call_index == 5 and not self._failed_after_t2:
+                self._failed_after_t2 = True
+                raise ConnectionError("attempt 2 drop right after Phase 1 + T2")
+            return super()._call_model(messages, **kwargs)
+
+    node_client = _ResumePhase1Client()
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client], builtin_tools=True)
+    install_tools(monkeypatch, tools)
+
+    write_workflow(
+        project,
+        "resume_phase1_order",
+        (
+            "from chrys.workflows import Retry, WorkflowBuilder\n"
+            "step = 0\n"
+            "def next_round(v):\n"
+            "    global step\n"
+            "    step += 1\n"
+            "    return f'round-{step}:{v.text}'\n"
+            "wf = WorkflowBuilder('resume phase1 order')\n"
+            "def body(scope):\n"
+            f"    coder = scope.agent('coder', profile={PROFILE!r}, context_mode='loop', "
+            "retry=Retry(max_attempts=3, backoff=0))\n"
+            "    bump = scope.python('bump', next_round)\n"
+            "    scope.edge(coder, bump)\n"
+            "    return coder, bump\n"
+            "loop = wf.loop('L', body=body, until=lambda _v: step >= 3, max_iterations=3)\n"
+            "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
+        ).encode(),
+    )
+
+    host = make_host(
+        tmp_path,
+        project=project,
+        profiles=[profile],
+        models=[tight_model],
+        settings=Settings(model_profile="tight-phase1-resume", max_transient_retries=0),
+    )
+    try:
+        await confirm(host, "resume_phase1_order")
+        result, _ = await asyncio.wait_for(
+            run(host, "resume_phase1_order", input_text="start"), timeout=ENGINE_TURN_TIMEOUT
+        )
+        assert host.workflow_session_dir is not None
+        session_dir = host.workflow_session_dir
+    finally:
+        await host.shutdown()
+
+    assert result.outcome is RunOutcome.COMPLETED
+    assert result.outputs[0].value.text == "round-3:iter3-recovered-ordered"
+    assert t1_calls == 1
+    assert t2_calls == 1
+    # Verify Phase-1 compaction actually ran and inserted a summary (right-shifting history length).
+    assert any(after > before for before, after in phase1_shifts), f"Expected Phase-1 right-shift, got {phase1_shifts}"
+
+    # Inspect Attempt 3's actual model request: after Iter 3's user prompt, T1 call/result precedes T2 call/result.
+    attempt3_messages = node_client.call_history[-1][0]
+    iter3_idx = next(i for i, m in enumerate(attempt3_messages) if m.role == "user" and "round-2:iter2-done" in m.text)
+    iter3_events: list[tuple[str, str]] = []
+    for msg in attempt3_messages[iter3_idx + 1 :]:
+        for c in msg.contents:
+            if c.type == "function_call":
+                iter3_events.append(("call", str(c.name)))
+            elif c.type == "function_result":
+                iter3_events.append(("result", str(c.result)))
+    assert iter3_events == [
+        ("call", "t1_work"),
+        ("result", "t1-result-1"),
+        ("call", "t2_work"),
+        ("result", "t2-result-1"),
+    ]
+
+    # Inspect both Attempt 2's failed archive and Attempt 3's completed archive: T1 and T2 appear once in exact order.
+    rdir = run_dir(session_dir, result.run_id)
+    for attempt_no in (2, 3):
+        transcript = read_node_transcript(rdir, "coder@iter#3", attempt_no)
+        assert transcript is not None
+        archive_events: list[tuple[str, str]] = []
+        for msg in transcript.replay.messages:
+            for c in msg["contents"]:
+                if c.get("type") == "function_call":
+                    archive_events.append(("call", str(c["name"])))
+                elif c.get("type") == "function_result":
+                    archive_events.append(("result", str(c["result"])))
+        assert archive_events == [
+            ("call", "t1_work"),
+            ("result", "t1-result-1"),
+            ("call", "t2_work"),
+            ("result", "t2-result-1"),
+        ]
+
+
+async def test_loop_no_value_manual_retry_rolls_back_failed_iteration_and_keeps_until_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-2: LOOP_NO_VALUE manual retry discards the skipped-exit iteration; until retry keeps the committed body."""
+    from chrys.service.workflows.layout import run_dir
+    from chrys.service.workflows.transcript import read_node_transcript
+
+    project = make_workdir(tmp_path)
+    profile = make_profile(builtins=[])
+
+    node_client = MockChatClient(
+        responses=[
+            MockResponse(text="iter1-committed"),
+            MockResponse(text="iter2-skipped-exit-reply"),
+            MockResponse(text="iter2-retry-success"),
+        ]
+    )
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
+
+    write_workflow(
+        project,
+        "loop_no_value_retry",
+        (
+            "from chrys.workflows import WorkflowBuilder\n"
+            "edge_evals = 0\n"
+            "until_evals = 0\n"
+            "def allow_exit(v):\n"
+            "    global edge_evals\n"
+            "    edge_evals += 1\n"
+            "    # Iter 1 succeeds; Iter 2 first try closes every edge into exit -> LOOP_NO_VALUE;\n"
+            "    # Iter 2 manual retry opens the edge and succeeds.\n"
+            "    return edge_evals != 2\n"
+            "def stop(v):\n"
+            "    global until_evals\n"
+            "    until_evals += 1\n"
+            "    if until_evals == 1:\n"
+            "        return False\n"
+            "    if until_evals == 2:\n"
+            "        raise RuntimeError('transient until boom')\n"
+            "    return True\n"
+            "wf = WorkflowBuilder('loop no value retry')\n"
+            "def body(scope):\n"
+            f"    coder = scope.agent('coder', profile={PROFILE!r}, context_mode='loop')\n"
+            "    sink = scope.python('sink', lambda v: f'out:{v.text}')\n"
+            "    scope.edge(coder, sink, when=allow_exit)\n"
+            "    return coder, sink\n"
+            "loop = wf.loop('L', body=body, until=stop, max_iterations=3)\n"
+            "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
+        ).encode(),
+    )
+
+    host = make_host(
+        tmp_path,
+        project=project,
+        profiles=[profile],
+        settings=Settings(model_profile="mock", max_transient_retries=0),
+        allow_user_interaction=True,
+    )
+    loop_retries: list[tuple[str, str]] = []
+
+    async def _retry_loop(event: WorkflowNodeStateChanged) -> None:
+        if event.node_id == "L" and event.state == "awaiting_retry":
+            loop_retries.append((event.error_class, event.failure_phase))
+            await host.event_bus.publish(
+                WorkflowNodeRetryRequest(
+                    run_id=event.run_id,
+                    node_id=event.node_id,
+                    activation_id=event.activation_id,
+                    request_id=f"retry-L-{len(loop_retries)}",
+                    expected_failed_attempt=event.attempt,
+                )
+            )
+
+    try:
+        await confirm(host, "loop_no_value_retry")
+        await host.event_bus.subscribe(WorkflowNodeStateChanged, _retry_loop)
+        try:
+            result, _ = await asyncio.wait_for(
+                run(host, "loop_no_value_retry", input_text="seed-input"), timeout=ENGINE_TURN_TIMEOUT
+            )
+        finally:
+            await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _retry_loop)
+        assert host.workflow_session_dir is not None
+        session_dir = host.workflow_session_dir
+    finally:
+        await host.shutdown()
+
+    assert result.outcome is RunOutcome.COMPLETED
+    assert result.outputs[0].value.text == "out:iter2-retry-success"
+    # First loop pause is LOOP_NO_VALUE (body phase); second pause is until-phase failure.
+    assert loop_retries == [("loop_no_value", "body"), ("evaluation_error", "until")]
+    # Model ran exactly 3 times: Iter 1, Iter 2 (skipped exit), Iter 2 (manual retry) — until retry did NOT rerun body.
+    assert len(node_client.call_history) == 3
+
+    # On Iter 2 manual retry (3rd call): Iter 1 history is retained, failed Iter 2 reply is absent,
+    # and the Iter 2 prompt ("out:iter1-committed") appears only once.
+    retry_messages = node_client.call_history[2][0]
+    retry_user_texts = [m.text for m in retry_messages if m.role == "user"]
+    retry_assistant_texts = [m.text for m in retry_messages if m.role == "assistant"]
+    assert any("seed-input" in text for text in retry_user_texts)
+    assert sum("out:iter1-committed" in text for text in retry_user_texts) == 1
+    assert "iter1-committed" in retry_assistant_texts
+    assert "iter2-skipped-exit-reply" not in retry_assistant_texts
+
+    # Turn index advanced only once for Iter 2 (turn_index=1 on retried activation, inherited from coder@iter#1).
+    rdir = run_dir(session_dir, result.run_id)
+    t_iter1 = read_node_transcript(rdir, "coder@iter#1", 1)
+    t_iter2_retry = read_node_transcript(rdir, "coder@iter#3", 1)
+    assert t_iter1 is not None and t_iter2_retry is not None
+    assert (t_iter1.turn_index, t_iter1.inherited_from_activation) == (0, "")
+    assert (t_iter2_retry.turn_index, t_iter2_retry.inherited_from_activation) == (1, "coder@iter#1")
