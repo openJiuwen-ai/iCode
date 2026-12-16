@@ -178,6 +178,29 @@ async def test_source_failure_preserves_destination(
 
 
 @pytest.mark.parametrize("use_git", [False])
+async def test_source_failure_preserves_displaced_copy(
+    repo: Path, tracker: MutationTracker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = repo / "current/link"
+    symlink_or_skip(source, Path("config"))
+    saved = repo / "saved"
+    displaced = repo / "displaced"
+    # Vacate the destination first. Failure to restore the source now
+    # prevents us from restoring either original to its previous name.
+    await _run(tracker, repo, "mv saved displaced", lambda: saved.rename(displaced), "vacate")
+    await _run(tracker, repo, "mv current/link saved", lambda: source.rename(saved), "move")
+
+    def deny_link(*args: object, **kwargs: object) -> None:
+        raise PermissionError("source directory is now read-only")
+
+    monkeypatch.setattr(os, "symlink", deny_link)
+    results = _resume(tracker).rollback_turns({1})
+    assert saved.is_symlink() and os.readlink(saved) == "config"
+    assert displaced.read_bytes() == b"prior"
+    assert {result.path for result in results if not result.ok} == {str(source), str(saved), str(displaced)}
+
+
+@pytest.mark.parametrize("use_git", [False])
 async def test_long_link_restore(repo: Path, tracker: MutationTracker) -> None:
     source = repo / "current" / ("a" * 230)
     symlink_or_skip(source, Path("config"))

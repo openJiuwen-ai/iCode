@@ -1698,6 +1698,11 @@ class MutationTracker:
         selected = dict(plan)
         results: dict[str, RestoreResult] = {}
         blocked: set[str] = set()
+        dependents: dict[str, list[int]] = {}
+        for index, move in enumerate(rollback.moves):
+            for source in move.sources:
+                dependents.setdefault(source, []).append(index)
+        blocked_moves: set[int] = set()
         for path in _restore_order(plan, rollback.moves):
             if path not in selected:
                 continue
@@ -1724,12 +1729,18 @@ class MutationTracker:
                 logger.exception("Rollback: unexpected error restoring %s", snapshot.path)
                 results[path] = RestoreResult(path, RestoreOutcome.FAILED, str(exc))
             if not results[path].ok:
-                # A preflight cannot predict a failed write or link creation.
-                # Leave every downstream copy in place on actual failure.
-                blocked.add(path)
-                for move in rollback.moves:
-                    if not move.sources.isdisjoint(blocked):
-                        blocked.update(move.destinations)
+                # A path may have been vacated before another file moved
+                # into it. Follow dependencies in either command order.
+                pending = [path]
+                while pending:
+                    failed = pending.pop()
+                    if failed in blocked:
+                        continue
+                    blocked.add(failed)
+                    for index in dependents.get(failed, ()):
+                        if index not in blocked_moves:
+                            blocked_moves.add(index)
+                            pending.extend(rollback.moves[index].destinations)
         return [results[path] for path, _ in plan]
 
     # -- Cleanup --
