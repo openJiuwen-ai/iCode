@@ -430,6 +430,8 @@ class WorkflowAgentShell:
         await self._flush_progress()
         try:
             if self._loop_session is None:
+                if isinstance(self._parts, KernelNodeParts):
+                    self._parts.approval.end_turn()
                 await self._prepared.aclose()
             if self._checkpoint is not None:
                 await self._checkpoint.close()

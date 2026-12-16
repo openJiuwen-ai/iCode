@@ -229,6 +229,27 @@ def test_grant_lifetimes(tmp_path: Path) -> None:
     assert GrantStore(tmp_path).list_persisted() == []
 
 
+def test_grant_store_end_turn_scopes_by_owner_when_given(tmp_path: Path) -> None:
+    store = GrantStore(tmp_path)
+    a_call = store.add("s1", "call", str(tmp_path / "a_call"), owner="owner-a")
+    a_turn = store.add("s1", "turn", str(tmp_path / "a_turn"), owner="owner-a")
+    a_once = store.add("s1", "once", str(tmp_path / "a_once"), owner="owner-a")
+    b_call = store.add("s1", "call", str(tmp_path / "b_call"), owner="owner-b")
+    b_turn = store.add("s1", "turn", str(tmp_path / "b_turn"), owner="owner-b")
+    unowned = store.add("s1", "turn", str(tmp_path / "unowned"))
+    session = store.add("s1", "session", str(tmp_path / "session"), owner="owner-a")
+
+    ended_a = store.end_turn("s1", owner="owner-a")
+    assert {g.id for g in ended_a} == {a_call.id, a_turn.id, a_once.id}
+    remaining = {g.id for g in store.entries("s1")}
+    assert remaining == {b_call.id, b_turn.id, unowned.id, session.id}
+
+    # Unscoped end_turn (e.g. final release_scope) still clears all remaining temporary grants.
+    ended_rest = store.end_turn("s1")
+    assert {g.id for g in ended_rest} == {b_call.id, b_turn.id, unowned.id}
+    assert {g.id for g in store.entries("s1")} == {session.id}
+
+
 @pytest.mark.parametrize("kind", ["session", "workdir"])
 @pytest.mark.parametrize("action", ["add", "revoke"])
 def test_failed_grant_write_leaves_live_and_persisted_state_unchanged(tmp_path, monkeypatch, kind, action):

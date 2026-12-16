@@ -37,6 +37,7 @@ from chrys.foundation.util.lock import FileLock
 GrantKind = Literal["once", "call", "turn", "session", "workdir"]
 GrantAccess = Literal["read", "write"]
 _PERSISTED: tuple[GrantKind, ...] = ("session", "workdir")
+_TEMPORARY: tuple[GrantKind, ...] = ("call", "turn", "once")
 _FileSig = tuple[int, int, int, int] | None
 _UNSET = object()
 
@@ -83,6 +84,7 @@ class GrantStore:
         # Reentrant: persisting a grant opens files, and open hooks may ask back.
         self._lock = threading.RLock()
         self._grants: dict[str, Grant] = {}
+        self._turn_owners: dict[str, str] = {}
         self._dir = state_dir
         self._session_sigs: dict[str, _FileSig] = {}
         self._workdir_sig: _FileSig | object = _UNSET
@@ -255,6 +257,8 @@ class GrantStore:
         workdir_root: str = "",
         source: str = "user",
         access: GrantAccess = "read",
+        *,
+        owner: str = "",
     ) -> Grant:
         grant = Grant(
             id=uuid.uuid4().hex[:12],
@@ -272,6 +276,8 @@ class GrantStore:
             else:
                 self._ensure_loaded(scope_key)
                 self._grants[grant.id] = grant
+                if owner and kind in _TEMPORARY:
+                    self._turn_owners[grant.id] = owner
         return grant
 
     def paths(self, scope_key: str, workdir_root: str = "", access: GrantAccess | None = None) -> list[str]:
@@ -307,16 +313,22 @@ class GrantStore:
             for grant in list(self._grants.values()):
                 if grant.kind == "once" and grant.scope_key == scope_key and grant.path == resolved:
                     del self._grants[grant.id]
+                    self._turn_owners.pop(grant.id, None)
                     return grant
         return None
 
-    def end_turn(self, scope_key: str) -> list[Grant]:
+    def end_turn(self, scope_key: str, *, owner: str | None = None) -> list[Grant]:
         with self._lock:
             ended = [
-                g for g in self._grants.values() if g.scope_key == scope_key and g.kind in ("call", "turn", "once")
+                g
+                for g in self._grants.values()
+                if g.scope_key == scope_key
+                and g.kind in _TEMPORARY
+                and (owner is None or self._turn_owners.get(g.id) == owner)
             ]
             for grant in ended:
                 del self._grants[grant.id]
+                self._turn_owners.pop(grant.id, None)
         return ended
 
     def revoke(self, grant_id: str) -> Grant | None:
@@ -328,6 +340,7 @@ class GrantStore:
                 self._persist_remove(grant)
             else:
                 del self._grants[grant_id]
+                self._turn_owners.pop(grant_id, None)
             return grant
 
     @staticmethod

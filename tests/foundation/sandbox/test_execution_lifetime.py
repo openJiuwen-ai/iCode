@@ -302,3 +302,82 @@ async def test_mentions_refresh_once_per_batch_and_keep_existing_grants(
         assert rt.grants.entries("lifetime") == []
     finally:
         await mw.close()
+
+
+async def test_parallel_siblings_only_revoke_their_own_turn_grants(
+    rt: client.Runtime, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(client, "_runtime", rt)
+    monkeypatch.setattr(guard, "_current", GUARD)
+    bus = EventBus()
+
+    def _make_sibling() -> ApprovalMiddleware:
+        mw = ApprovalMiddleware(
+            ApprovalPolicy(ApprovalConfig(default="skip")),
+            bus,
+            session_id="shared-session",
+            workspace_roots=[str(home / "ws")],
+            workspace_cwd=str(home / "ws"),
+        )
+        latch = ExecutionValidityLatch()
+        mw.bind_pass(PassExecutionBinding(validity=latch.validity, pass_handle=latch.pass_handle))
+        return mw
+
+    dir_a = home / "other" / "a"
+    dir_b = home / "other" / "b"
+    dir_a.mkdir(parents=True)
+    dir_b.mkdir(parents=True)
+    file_a = dir_a / "a.txt"
+    file_b = dir_b / "b.txt"
+    file_a.write_text("A", encoding="utf-8")
+    file_b.write_text("B", encoding="utf-8")
+
+    asked: list[str] = []
+    approve_next = True
+
+    async def reply(request: ApprovalRequest) -> None:
+        asked.append(request.tool_name)
+        await bus.publish(
+            ApprovalResponse(
+                request_id=request.request_id,
+                approved=approve_next,
+                remember_choice="EXACT_TURN" if approve_next else "",
+            )
+        )
+
+    await bus.subscribe(ApprovalRequest, reply)
+    mw_a = _make_sibling()
+    mw_b = _make_sibling()
+    ran: list[str] = []
+
+    async def _run_tag(tag: str) -> None:
+        ran.append(tag)
+
+    try:
+        await mw_b.process(_ctx("read_file", "filesystem.read", {"path": str(file_b)}), lambda: _run_tag("b1"))
+        await mw_a.process(_ctx("read_file", "filesystem.read", {"path": str(file_a)}), lambda: _run_tag("a1"))
+        assert len(asked) == 2
+        assert ran == ["b1", "a1"]
+
+        # Ending sibling A revokes only A's turn grant; B keeps its turn grant without re-prompting.
+        mw_a.end_turn()
+        remaining_paths = {g.path for g in rt.grants.entries("shared-session") if g.kind == "turn"}
+        assert str(dir_a) not in remaining_paths
+        assert str(dir_b) in remaining_paths
+
+        approve_next = False
+        await mw_b.process(_ctx("read_file", "filesystem.read", {"path": str(file_b)}), lambda: _run_tag("b2"))
+        assert len(asked) == 2
+        assert ran == ["b1", "a1", "b2"]
+
+        # Ending sibling B expires B's own turn grant, so a subsequent access prompts and is declined.
+        mw_b.end_turn()
+        assert [g for g in rt.grants.entries("shared-session") if g.kind == "turn"] == []
+        declined_ctx = _ctx("read_file", "filesystem.read", {"path": str(file_b)})
+        await mw_b.process(declined_ctx, lambda: _run_tag("b3"))
+        assert len(asked) == 3
+        assert ran == ["b1", "a1", "b2"]
+        assert str(declined_ctx.result).startswith("Error: sandbox:")
+    finally:
+        await mw_a.close()
+        await mw_b.close()

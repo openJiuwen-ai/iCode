@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import uuid
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.events.types import SandboxAccessDenied
@@ -41,6 +42,9 @@ class SandboxToolCalls:
         self._rt = rt
         self._host: ToolCallHost | None = host
         self._key = host.session_id or "default"
+        # Tag temporary grants with this owner so concurrent siblings sharing a
+        # session scope (such as parallel workflow nodes) only expire their own.
+        self._owner_id = uuid.uuid4().hex
         rt.hold_scope(self._key)
         self._closed = False
 
@@ -51,7 +55,11 @@ class SandboxToolCalls:
         roots = host.workspace_roots or ([host.workspace_cwd] if host.workspace_cwd else [])
         scope = sandbox_reads.scope_for(host.session_id, roots, host.workspace_cwd)
         call_id = host.tool_call_id(context)
-        with sandbox_client.scoped(scope), sandbox_client.collect_tool_denials(scope.key, call_id) as denials:
+        owner_id = self._owner_id
+        with (
+            sandbox_client.scoped(scope, owner=owner_id),
+            sandbox_client.collect_tool_denials(scope.key, call_id) as denials,
+        ):
             tool_name = context.function.name
             tool_kind = host.tool_kind(context)
             paths = await asyncio.to_thread(
@@ -108,7 +116,8 @@ class SandboxToolCalls:
 
     def end_turn(self) -> None:
         if self._host is not None and self._host.can_request:
-            self._rt.end_turn(self._key)
+            owner_id, self._owner_id = self._owner_id, uuid.uuid4().hex
+            self._rt.end_turn(self._key, owner=owner_id)
 
     def close(self) -> None:
         if not self._closed:

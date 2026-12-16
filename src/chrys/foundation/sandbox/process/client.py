@@ -60,6 +60,9 @@ _raw_os_open = os.open
 current_scope: contextvars.ContextVar[policy.Scope | None] = contextvars.ContextVar("sandbox_scope", default=None)
 """The scope whose read set applies to model-directed work in this context."""
 
+_current_grant_owner: contextvars.ContextVar[str] = contextvars.ContextVar("sandbox_grant_owner", default="")
+"""Active tool-call owner id used to isolate per-activation temporary grants."""
+
 user_reading: contextvars.ContextVar[bool] = contextvars.ContextVar("sandbox_user_reading", default=False)
 """Set while iCode reads a file the *person* chose (an attached image): such a
 read goes through a one-shot helper for exactly that file, floor still applied."""
@@ -763,7 +766,9 @@ class Runtime:
         return grant
 
     def _add_grant(self, scope: policy.Scope, kind: GrantKind, path: str, source: str, access: GrantAccess) -> Grant:
-        grant = self.grants.add(scope.key, kind, path, scope.workdir_root, source, access)
+        grant = self.grants.add(
+            scope.key, kind, path, scope.workdir_root, source, access, owner=_current_grant_owner.get()
+        )
         self.audit("grant", scope=scope.key, path=grant.path, kind=kind, id=grant.id, access=access)
         return grant
 
@@ -774,8 +779,8 @@ class Runtime:
             self._refresh_scope(grant.scope_key)
         return grant
 
-    def end_turn(self, scope_key: str) -> None:
-        ended = self.grants.end_turn(scope_key)
+    def end_turn(self, scope_key: str, *, owner: str | None = None) -> None:
+        ended = self.grants.end_turn(scope_key, owner=owner)
         if ended:
             self.audit("turn_end", scope=scope_key, revoked=[g.path for g in ended])
             self._refresh_scope(scope_key)
@@ -1183,15 +1188,20 @@ def is_workdir_config_path(path: str) -> bool:
 
 
 @contextlib.contextmanager
-def scoped(scope: policy.Scope | None) -> Generator[None]:
+def scoped(scope: policy.Scope | None, *, owner: str = "") -> Generator[None]:
     """Run model-directed work under *scope* (binds it to the runtime first)."""
     rt = _runtime
-    if rt is None or scope is None:
-        yield
-        return
-    rt.bind_scope(scope)
-    token = current_scope.set(scope)
+    owner_token = _current_grant_owner.set(owner) if owner else None
     try:
-        yield
+        if rt is None or scope is None:
+            yield
+            return
+        rt.bind_scope(scope)
+        token = current_scope.set(scope)
+        try:
+            yield
+        finally:
+            current_scope.reset(token)
     finally:
-        current_scope.reset(token)
+        if owner_token is not None:
+            _current_grant_owner.reset(owner_token)
