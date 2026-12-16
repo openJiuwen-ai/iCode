@@ -1256,11 +1256,20 @@ class MutationTracker:
         vacated: set[str] = set()
         last_after: dict[str, SnapshotSkipReason | None] = {}
         for turn in periods:
+            # A shell move can be split into DELETE and CREATE in either
+            # order. Index destinations first, then propagate exclusions
+            # through later moves in chronological order.
+            destinations: dict[str, set[str]] = {}
+            for m in turn.mutations:
+                if m.operation is not MutationOp.DELETE:
+                    destinations.setdefault(m.tool_call_id, set()).add(aliases.get(m.path, m.path))
             for m in turn.mutations:
                 path = aliases.get(m.path, m.path)
                 if m.operation is MutationOp.DELETE or m.after_skip is SnapshotSkipReason.UNREADABLE:
                     # An unreadable endpoint may be a vacated move source.
                     vacated.add(path)
+                    if path in poisoned or not is_physical_route(os.path.dirname(path)):
+                        poisoned.update(destinations.pop(m.tool_call_id, ()))
                 last_after[path] = m.after_skip
                 if m.old_path:
                     old = aliases.get(m.old_path, m.old_path)
@@ -1534,6 +1543,12 @@ class MutationTracker:
     ) -> list[RestoreResult]:
         """Restore each snapshot in a rollback plan best-effort."""
         from chrys.service.mutations.types import RestoreOutcome
+
+        # Validate the selection before deleting any move destinations.
+        # A stale preview can list a destination before the redirected source.
+        parents = {os.path.dirname(snapshot.path) for _, snapshot in plan}
+        if any(not is_physical_route(parent) for parent in parents):
+            return [RestoreResult(path, RestoreOutcome.FAILED, "rollback parent directory changed") for path, _ in plan]
 
         results: list[RestoreResult] = []
         for _path, snapshot in plan:

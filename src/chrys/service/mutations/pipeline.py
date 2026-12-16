@@ -139,13 +139,14 @@ class _ShellScanBefore:
     directories: set[str]
     scan: dict[str, FileStat] | None
     probes: dict[str, FileProbe]
+    children_skipped: bool = False
 
 
 @dataclass
 class _ShellScanResult:
     observations: list[_ShellObservation] = field(default_factory=list)
     truncated: bool = False
-    redirected: bool = False
+    unsafe_move: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -257,6 +258,9 @@ def _track_shell_scan_before(
     # before execution. Unlinking/retargeting the alias does not delete them.
     directory_targets = {path: os.path.realpath(path) for path in target_paths if os.path.isdir(path)}
     scan_targets = [directory_targets.get(path, path) for path in target_paths]
+    # Observe the link itself separately from the original directory's children.
+    aliases = {path for path in directory_targets if os.path.islink(path)}
+    scan_targets.extend(aliases)
     directories = set(directory_targets.values())
     scanner = WorkspaceScanner(cwd)
     try:
@@ -269,13 +273,13 @@ def _track_shell_scan_before(
     # Explicit file/missing/link targets refresh the hash chain independently
     # of the child budget. save() validates their existence; directory links
     # need their own entry backup as well as their children's stable scan.
-    probe_targets = dict.fromkeys(path for path in target_paths if path not in directory_targets)
-    pre_snapshot_targets = dict.fromkeys(path for path in target_paths if path in probe_targets or os.path.islink(path))
-    children = {path: entry for path, entry in scan.items() if path not in pre_snapshot_targets}
-    if (
+    probe_targets = dict.fromkeys(path for path in target_paths if path not in directory_targets or path in aliases)
+    children = {path: entry for path, entry in scan.items() if path not in probe_targets}
+    children_skipped = (
         len(children) > _MAX_SHELL_CHILD_SNAPSHOT_FILES
         or sum(entry.size for entry in children.values()) > _MAX_SHELL_CHILD_SNAPSHOT_BYTES
-    ):
+    )
+    if children_skipped:
         # Never replace a skipped before backup with a post-command read.
         # Drop directory observations at both endpoints; Git calibration can
         # still supply independently verified changes within its own limits.
@@ -283,7 +287,7 @@ def _track_shell_scan_before(
         scan_targets = [path for path in scan_targets if path in probe_targets]
         scan = {path: entry for path, entry in scan.items() if path in scan_targets}
     if capture is not None:
-        tracker.pre_snapshot(list(dict.fromkeys([*pre_snapshot_targets, *scan])), capture=capture)
+        tracker.pre_snapshot(list(dict.fromkeys([*probe_targets, *scan])), capture=capture)
     # Same-size rewrites can leave mtime_ns untouched on filesystems with
     # coarse timestamps, so a stat-only diff misses them. Keep bounded content
     # probes for explicit file targets (never directories) to catch that case;
@@ -291,7 +295,7 @@ def _track_shell_scan_before(
     probes = {path: tracker.store.probe(path) for path in probe_targets}
     if any(probe.skip_reason is SnapshotSkipReason.UNREADABLE for probe in probes.values()):
         tracker.note_shell_detection_truncated(capture)
-    return _ShellScanBefore(cwd, scan_targets, directories, scan, probes)
+    return _ShellScanBefore(cwd, scan_targets, directories, scan, probes, children_skipped)
 
 
 def _track_shell_scan_after(before_info: _ShellScanBefore, tracker: MutationTracker) -> _ShellScanResult:
@@ -304,10 +308,14 @@ def _track_shell_scan_after(before_info: _ShellScanBefore, tracker: MutationTrac
     # Target parents were resolved before execution. A replacement link
     # redirects both child reads and any eventual rollback through that path.
     redirected_parents = {path for path in target_paths if not is_physical_route(os.path.dirname(path))}
-    redirected = bool(redirected_parents) or any(not is_physical_route(path) for path in before_info.directories)
+    unsafe_move = bool(redirected_parents) or any(
+        not is_physical_route(path)
+        or ((before_info.children_skipped or before_scan is None) and not os.path.isdir(path))
+        for path in before_info.directories
+    )
     if before_scan is None:
-        return _ShellScanResult(truncated=True, redirected=redirected)
-    if redirected:
+        return _ShellScanResult(truncated=True, unsafe_move=unsafe_move)
+    if unsafe_move:
         # An apparent creation elsewhere can be the only remaining copy of
         # a moved child. Keep only independently backed-up explicit edits.
         probes = {path: probe for path, probe in probes.items() if probe.existed and path not in redirected_parents}
@@ -315,10 +323,12 @@ def _track_shell_scan_after(before_info: _ShellScanBefore, tracker: MutationTrac
         before_scan = {path: entry for path, entry in before_scan.items() if path in probes}
     scanner = WorkspaceScanner(before_info.cwd)
     try:
-        after_scan = scanner.scan_paths(target_paths, shallow_depth=0 if redirected else 1, capture_links=True)
+        # A missing explicit destination may now be a whole moved directory.
+        depth = 0 if unsafe_move or before_info.children_skipped else 1
+        after_scan = scanner.scan_paths(target_paths, shallow_depth=depth, capture_links=True)
     except OSError:
         logger.debug("Shell after-scan failed", exc_info=True)
-        return _ShellScanResult(truncated=True, redirected=redirected)
+        return _ShellScanResult(truncated=True, unsafe_move=unsafe_move)
     changes = WorkspaceScanner.diff(before_scan, after_scan)
 
     # A stat diff cannot see an in-place rewrite that keeps both size and
@@ -327,7 +337,7 @@ def _track_shell_scan_after(before_info: _ShellScanBefore, tracker: MutationTrac
     # rewrites into MODIFY observations. Unreadable endpoints make detection
     # incomplete; policy-skipped endpoints stay unclaimed without a warning.
     changed_paths = {path for path, _ in changes}
-    truncated = redirected
+    truncated = unsafe_move or before_info.children_skipped
     for path, before_probe in probes.items():
         if path in changed_paths or not before_probe.content_hash:
             continue
@@ -337,7 +347,7 @@ def _track_shell_scan_after(before_info: _ShellScanBefore, tracker: MutationTrac
         if after_probe.content_hash and after_probe.content_hash != before_probe.content_hash:
             changes.append((path, MutationOp.MODIFY))
 
-    return _ShellScanResult([_ShellObservation(path, op) for path, op in changes], truncated, redirected)
+    return _ShellScanResult([_ShellObservation(path, op) for path, op in changes], truncated, unsafe_move)
 
 
 def _git_calibration_scope_paths(cwd: str, workspace_cwd: str | None) -> list[str]:
@@ -372,8 +382,8 @@ async def _track_git_capture_before(
         if repo_root is None:
             return None
         cal = GitDiffCalibrator(
-            repo_root,
-            scope_paths=_git_calibration_scope_paths(cwd, workspace_cwd),
+            os.path.realpath(repo_root),
+            scope_paths=[os.path.realpath(path) for path in _git_calibration_scope_paths(cwd, workspace_cwd)],
             max_snapshot_file_bytes=tracker.store.policy.max_file_bytes,
             backup_dir=str(tracker.store.mutations_dir),
         )
@@ -859,7 +869,7 @@ async def _record_completed_shell(
 
     # Git also reports the old child paths through the replaced directory.
     observations, truncated = result.observations, result.truncated
-    if ctx.git_calibrator is not None and not result.redirected:
+    if ctx.git_calibrator is not None and not result.unsafe_move:
         same_call_paths = {observation.path for observation in observations}
         observations.extend(await _track_git_calibrate_after(ctx, ctx.git_calibrator, same_call_paths))
         truncated |= ctx.git_calibrator.detection_truncated
@@ -882,6 +892,12 @@ def _settle_shell_observations(
     truncated: bool,
 ) -> tuple[list[FileMutation], list[FileMutation]]:
     capture = ctx.shell_capture
+    # An opaque command may expose the move only through Git. Validate
+    # parents before merging aliases, while the original spelling is intact.
+    parents = {os.path.dirname(row.path) for row in observations}
+    if any(not is_physical_route(parent) for parent in parents):
+        observations = []
+        truncated = True
     observations = _merge_shell_observations(observations)
     backups: dict[str, ShellBackup] | None = None
     try:

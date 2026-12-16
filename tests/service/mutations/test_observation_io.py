@@ -16,6 +16,7 @@ import pytest
 
 from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.platform import get_platform
+from chrys.service.mutations import pipeline
 from chrys.service.mutations.git_state import canonical_path
 from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
 from chrys.service.mutations.scanner import WorkspaceScanner
@@ -485,6 +486,81 @@ async def test_shell_directory_swap_restores_link_entry(
         assert (original / "keep").read_bytes() == b"untouched"
     elif link_kind == "file":
         assert original.read_bytes() == b"untouched"
+
+
+@pytest.mark.parametrize("case", ["single", "stale", "chained"])
+async def test_redirected_move_source_preserves_copy(tmp_path: Path, case: str) -> None:
+    repo = tmp_path / "repo"
+    current = repo / "current"
+    current.mkdir(parents=True)
+    (repo / "release").mkdir()
+    source = current / "a"
+    source.write_bytes(b"only copy")
+    destination = repo / "copy"
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    context = await prepare_mutation_tracking(tracker, "shell", {"command": "mv current/a copy"}, "mv", True, str(repo))
+    source.rename(destination)
+    await finalize_mutation_tracking(tracker, context, "mv")
+    if case == "chained":
+        context = await prepare_mutation_tracking(tracker, "shell", {"command": "mv copy next"}, "mv2", True, str(repo))
+        destination = destination.rename(repo / "next")
+        await finalize_mutation_tracking(tracker, context, "mv2")
+    plan = tracker.get_rollback_plan()
+    assert str(destination) in dict(plan.entries)
+    current.rename(repo / "saved")
+    symlink_or_skip(current, Path("release"), target_is_directory=True)
+    if case != "stale":
+        plan = tracker.get_rollback_plan()
+        assert dict(plan.exclusions)[str(destination)] is RollbackExclusionReason.MOVE_POISONED
+    tracker.rollback_turns({1}, plan=plan)
+    assert destination.read_bytes() == b"only copy"
+    assert not (repo / "release" / "a").exists()
+
+
+async def test_git_only_move_cannot_restore_through_replaced_directory(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path]
+) -> None:
+    repo = git_repo_factory(tmp_path / "repo")
+    current = repo / "current"
+    current.mkdir()
+    (current / "a").write_bytes(b"only copy")
+    (repo / "release").mkdir()
+    _commit_tree(repo)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    context = await prepare_mutation_tracking(tracker, "shell", {"command": "switch-release"}, "mv", True, str(repo))
+    current.rename(repo / "previous")
+    symlink_or_skip(current, Path("release"), target_is_directory=True)
+    await finalize_mutation_tracking(tracker, context, "mv")
+    tracker.rollback_turns({1})
+    assert (repo / "previous" / "a").read_bytes() == b"only copy"
+    assert not (repo / "release" / "a").exists()
+
+
+@pytest.mark.parametrize("budget", ["files", "bytes"])
+async def test_over_budget_directory_move_keeps_unbacked_children(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: str
+) -> None:
+    repo = tmp_path / "repo"
+    source = repo / "current"
+    source.mkdir(parents=True)
+    (source / "a").write_bytes(b"only copy")
+    (source / "b").write_bytes(b"another")
+    monkeypatch.setattr(
+        pipeline, "_MAX_SHELL_CHILD_SNAPSHOT_FILES" if budget == "files" else "_MAX_SHELL_CHILD_SNAPSHOT_BYTES", 1
+    )
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    context = await prepare_mutation_tracking(
+        tracker, "shell", {"command": "mv current previous"}, "mv", True, str(repo)
+    )
+    source.rename(repo / "previous")
+    await finalize_mutation_tracking(tracker, context, "mv")
+    assert tracker.current_turn is not None and tracker.current_turn.detection_truncated
+    tracker.rollback_turns({1})
+    assert (repo / "previous" / "a").read_bytes() == b"only copy"
+    assert (repo / "previous" / "b").read_bytes() == b"another"
 
 
 @pytest.mark.parametrize("created", [True, False])

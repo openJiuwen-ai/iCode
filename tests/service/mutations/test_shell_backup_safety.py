@@ -67,19 +67,21 @@ async def test_unreadable_moved_source_keeps_destination_out_of_rollback(
 
 
 @pytest.mark.skipif(get_platform().is_windows, reason="symlinks require privileges on Windows")
+@pytest.mark.parametrize("use_git", [True, False])
 @pytest.mark.parametrize("action", ["unlink", "edit_child", "remove_both", "retarget"])
 async def test_directory_alias_children_keep_physical_identity_across_shell(
-    tmp_path: Path, git_repo_factory: Callable[[Path], Path], action: str
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], action: str, use_git: bool
 ) -> None:
-    repo = git_repo_factory(tmp_path / "repo")
+    repo = git_repo_factory(tmp_path / "repo") if use_git else tmp_path / "repo"
     real = repo / "real"
-    real.mkdir()
+    real.mkdir(parents=True)
     child = real / "file.txt"
     child.write_bytes(b"original child")
     alias = repo / "alias"
     alias.symlink_to("real", target_is_directory=True)
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "directory alias")
+    if use_git:
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "directory alias")
     tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
     tracker.start_turn(1)
     command = "rm alias/file.txt alias" if action == "remove_both" else "rm alias"
