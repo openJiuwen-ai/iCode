@@ -36,10 +36,13 @@ jobs:
             pytest_args: >-
               tests --ignore=tests/architecture
               --ignore=tests/app/tui/screens/main --ignore=tests/app/tui/widgets
+              --ignore=tests/app/tui/screens/themes --ignore=tests/app/tui/behaviors
           - label: linux/main-widgets/tui
             artifact: linux-tui
             workers: 4
-            pytest_args: tests/app/tui/screens/main tests/app/tui/widgets
+            pytest_args: >-
+              tests/app/tui/screens/main tests/app/tui/widgets
+              tests/app/tui/screens/themes tests/app/tui/behaviors
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -107,19 +110,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Main screen and chat replay are the two heaviest macOS TUI groups.
+          # Keep chat replay in a smaller collection to limit full GC pauses.
+          # File and state tests can use four workers on these runners without
+          # competing with sandbox subprocesses on the core runner.
           - label: macos/1/tui
             artifact: macos-tui-1
             workers: 4
-            pytest_args: tests/app/tui/screens/main tests/app/tui/terminal
+            pytest_args: >-
+              tests/app/tui/screens/main tests/app/tui/widgets/chat
+              tests/service/state tests/service/mutations
           - label: macos/2/tui
             artifact: macos-tui-2
             workers: 4
-            # File and state tests can use this runner's four workers without
-            # competing with sandbox subprocesses on the core runner.
             pytest_args: >-
-              tests/app/tui --ignore=tests/app/tui/screens/main --ignore=tests/app/tui/terminal
-              tests/foundation/patches tests/service/state tests/service/mutations
+              tests/app/tui --ignore=tests/app/tui/screens/main --ignore=tests/app/tui/widgets/chat
+              tests/foundation/patches
     steps: &macos_steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -231,7 +236,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Use the same TUI split as macOS.
+          # Windows keeps terminal tests with the main screen and chat.
           - label: windows/1/tui
             artifact: windows-tui-1
             workers: 4
