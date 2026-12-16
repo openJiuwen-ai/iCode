@@ -5399,10 +5399,16 @@
         ["sync_primitive", "async with self._lock", "unresolved"],
         ["wrapper", "await self._close_untracked_tools(stale_tools)", "unresolved", "chrys.service.mcp.cache.MCPConnectionCache._close_untracked_tools"],
         ["sync_primitive", "async with self._lock", "unresolved"],
-        ["shield", "await asyncio.shield(attempt)", "unresolved"],
-        ["sync_primitive", "async with self._lock", "unresolved"],
-        ["shield", "await asyncio.shield(task)", "unresolved"],
+        ["wrapper", "await self._await_connection(selected, effective.config)", "unresolved", "chrys.service.mcp.cache.MCPConnectionCache._await_connection"],
         ["sync_primitive", "async with self._lock", "unresolved"]
+      ],
+      "MCPConnectionCache._await_connection": [
+        ["shield", "await asyncio.shield(task)", "unresolved"]
+      ],
+      "MCPConnectionCache._close_all": [
+        ["sync_primitive", "async with self._lock", "unresolved"],
+        ["gather", "await asyncio.gather(*self._detached, return_exceptions=True)", "unresolved"],
+        ["wrapper", "await self._close_tools([entry.mcp_tool for entry in entries if entry.mcp_tool is not None])", "unresolved", "chrys.service.mcp.cache.MCPConnectionCache._close_tools"]
       ],
       "MCPConnectionCache._close_tool": [
         ["awaitable", "await tool.__aexit__(None, None, None)", "unresolved"]
@@ -5411,8 +5417,7 @@
         ["gather", "await asyncio.gather(*(self._close_tool(getattr(tool, 'name', '<unknown>'), tool) for tool in tools if tool is not None), return_exceptions=True)", "unresolved"]
       ],
       "MCPConnectionCache._close_untracked_tools": [
-        ["shield", "await asyncio.shield(close_task)", "unresolved"],
-        ["future", "await close_task", "unresolved"]
+        ["wrapper", "await finish_close(task)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "MCPConnectionCache._connect_and_store": [
         ["wrapper", "await self._open_marked_tool(effective)", "unresolved", "chrys.service.mcp.cache.MCPConnectionCache._open_marked_tool"],
@@ -5425,13 +5430,17 @@
       ],
       "MCPConnectionCache._open_mcp_tool": [
         ["awaitable", "await mcp_tool.__aenter__()", "unresolved"],
-        ["awaitable", "await mcp_tool.__aexit__(None, None, None)", "unresolved"],
-        ["awaitable", "await mcp_tool.__aexit__(None, None, None)", "unresolved"],
-        ["awaitable", "await mcp_tool.__aexit__(None, None, None)", "unresolved"]
+        ["wrapper", "await self._close_untracked_tools((mcp_tool,))", "unresolved", "chrys.service.mcp.cache.MCPConnectionCache._close_untracked_tools"],
+        ["wrapper", "await self._close_untracked_tools((mcp_tool,))", "unresolved", "chrys.service.mcp.cache.MCPConnectionCache._close_untracked_tools"]
       ],
       "MCPConnectionCache._refresh_connection": [
         ["wrapper", "await self._open_marked_tool(effective)", "unresolved", "chrys.service.mcp.cache.MCPConnectionCache._open_marked_tool"],
-        ["awaitable", "await entry.mcp_tool.probe_session(timeout=SESSION_PROBE_TIMEOUT_SECONDS)", "unresolved"]
+        ["awaitable", "await entry.mcp_tool.probe_session(timeout=SESSION_PROBE_TIMEOUT_SECONDS)", "unresolved"],
+        ["wrapper", "await self._close_untracked_tools((mcp_tool,))", "unresolved", "chrys.service.mcp.cache.MCPConnectionCache._close_untracked_tools"]
+      ],
+      "MCPConnectionCache._run_attempt": [
+        ["wrapper", "await self._refresh_connection(round_, entry, effective)", "unresolved", "chrys.service.mcp.cache.MCPConnectionCache._refresh_connection"],
+        ["wrapper", "await self._connect_and_store(effective.key, effective)", "unresolved", "chrys.service.mcp.cache.MCPConnectionCache._connect_and_store"]
       ],
       "MCPConnectionCache.abort_refresh": [
         ["sync_primitive", "async with self._lock", "unresolved"],
@@ -5442,9 +5451,7 @@
         ["wrapper", "await self._acquire_effective(effective)", "unresolved", "chrys.service.mcp.cache.MCPConnectionCache._acquire_effective"]
       ],
       "MCPConnectionCache.close_all": [
-        ["sync_primitive", "async with self._lock", "unresolved"],
-        ["gather", "await asyncio.gather(*tasks, return_exceptions=True)", "unresolved"],
-        ["wrapper", "await self._close_untracked_tools(tools)", "unresolved", "chrys.service.mcp.cache.MCPConnectionCache._close_untracked_tools"]
+        ["awaitable", "await self._close()", "unresolved"]
       ],
       "MCPConnectionCache.commit_refresh": [
         ["sync_primitive", "async with self._lock", "unresolved"],

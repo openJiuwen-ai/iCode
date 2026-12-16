@@ -900,6 +900,7 @@ class MCPAdapter:
             nonlocal connected, failed
             if progress is not None:
                 await progress(config, "starting", connected, total, failed)
+            record_failure = self._cache.failure_recorder(config, acquisition_scope)
             try:
                 tools = (
                     await self.connect(config)
@@ -911,7 +912,6 @@ class MCPAdapter:
             except MCPToolConfigurationError:
                 raise
             except MCPConnectionError as exc:
-                self._cache.note_connect_failure(config, exc)
                 await self._publish_failure(exc, acquisition_scope=acquisition_scope)
                 failed += 1
                 if progress is not None:
@@ -923,7 +923,7 @@ class MCPAdapter:
                     # An invalid config fails the same way for every consumer of this build.
                     err = acquisition_scope.shared_config_failure(config, self._stdio_cwd, err)
                 self._failures[config.name] = err
-                self._cache.note_connect_failure(config, err)
+                record_failure(err)
                 await self._publish_failure(err, acquisition_scope=acquisition_scope)
                 failed += 1
                 if progress is not None:
@@ -1083,8 +1083,7 @@ class MCPAdapter:
                 )
         else:
             logger.debug("MCP server '%s' is unavailable; reusing this build's failure", err.server_name)
-        # A refresh's own report names this failure, without the server's stderr.
-        if self._bus is None or self._cache.refreshing:
+        if self._bus is None or self._cache.reported_by_refresh(err):
             return
         if acquisition_scope is not None and not acquisition_scope.publish_failure_once(
             err, self._bus, self._session_id
