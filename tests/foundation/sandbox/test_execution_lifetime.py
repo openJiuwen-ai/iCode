@@ -381,3 +381,87 @@ async def test_parallel_siblings_only_revoke_their_own_turn_grants(
     finally:
         await mw_a.close()
         await mw_b.close()
+
+
+@pytest.mark.parametrize("layout", ["same_dir", "parent_child"])
+async def test_parallel_siblings_reuse_shared_and_nested_turn_grants_until_all_finish(
+    rt: client.Runtime, home: Path, monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    monkeypatch.setattr(client, "_runtime", rt)
+    monkeypatch.setattr(guard, "_current", GUARD)
+    bus = EventBus()
+
+    def _make_sibling(*, can_request: bool = True) -> ApprovalMiddleware:
+        mw = ApprovalMiddleware(
+            ApprovalPolicy(ApprovalConfig(default="skip")),
+            bus,
+            session_id="shared-dir-session",
+            workspace_roots=[str(home / "ws")],
+            workspace_cwd=str(home / "ws"),
+            sandbox_can_request=can_request,
+        )
+        latch = ExecutionValidityLatch()
+        mw.bind_pass(PassExecutionBinding(validity=latch.validity, pass_handle=latch.pass_handle))
+        return mw
+
+    shared = home / "other" / "shared"
+    nested = shared / "sub"
+    nested.mkdir(parents=True)
+    file_a = shared / "a.txt"
+    file_b = (shared / "b.txt") if layout == "same_dir" else (nested / "b.txt")
+    file_a.write_text("A", encoding="utf-8")
+    file_b.write_text("B", encoding="utf-8")
+
+    asked: list[str] = []
+    approve_next = True
+
+    async def reply(request: ApprovalRequest) -> None:
+        asked.append(request.tool_name)
+        await bus.publish(
+            ApprovalResponse(
+                request_id=request.request_id,
+                approved=approve_next,
+                remember_choice="EXACT_TURN" if approve_next else "",
+            )
+        )
+
+    await bus.subscribe(ApprovalRequest, reply)
+    mw_a = _make_sibling()
+    mw_b = _make_sibling()
+    sub = _make_sibling(can_request=False)
+    ran: list[str] = []
+
+    async def _run_tag(tag: str) -> None:
+        ran.append(tag)
+
+    try:
+        # A grants the shared folder for this turn.
+        await mw_a.process(_ctx("read_file", "filesystem.read", {"path": str(file_a)}), lambda: _run_tag("a1"))
+        assert len(asked) == 1
+
+        # B and a sub-agent reuse the shared folder without prompting; B claims co-ownership, sub-agent does not.
+        approve_next = False
+        await mw_b.process(_ctx("read_file", "filesystem.read", {"path": str(file_b)}), lambda: _run_tag("b1"))
+        await sub.process(_ctx("read_file", "filesystem.read", {"path": str(file_b)}), lambda: _run_tag("sub1"))
+        assert len(asked) == 1
+        assert ran == ["a1", "b1", "sub1"]
+
+        # Ending A must keep the shared turn grant alive for B.
+        mw_a.end_turn()
+        assert len([g for g in rt.grants.entries("shared-dir-session") if g.kind == "turn"]) == 1
+        await mw_b.process(_ctx("read_file", "filesystem.read", {"path": str(file_b)}), lambda: _run_tag("b2"))
+        assert len(asked) == 1
+        assert ran == ["a1", "b1", "sub1", "b2"]
+
+        # Ending B releases the last live owner (sub-agent must not pin it), so the next read prompts and fails.
+        mw_b.end_turn()
+        assert [g for g in rt.grants.entries("shared-dir-session") if g.kind == "turn"] == []
+        declined_ctx = _ctx("read_file", "filesystem.read", {"path": str(file_b)})
+        await mw_b.process(declined_ctx, lambda: _run_tag("b3"))
+        assert len(asked) == 2
+        assert ran == ["a1", "b1", "sub1", "b2"]
+        assert str(declined_ctx.result).startswith("Error: sandbox:")
+    finally:
+        await sub.close()
+        await mw_a.close()
+        await mw_b.close()

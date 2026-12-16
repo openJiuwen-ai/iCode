@@ -250,6 +250,39 @@ def test_grant_store_end_turn_scopes_by_owner_when_given(tmp_path: Path) -> None
     assert {g.id for g in store.entries("s1")} == {session.id}
 
 
+def test_grant_store_claim_turn_grants_shares_lifecycle_across_same_and_nested_dirs(tmp_path: Path) -> None:
+    store = GrantStore(tmp_path)
+    shared = tmp_path / "shared"
+    nested = shared / "sub"
+    nested.mkdir(parents=True)
+
+    read_grant = store.add("s1", "turn", str(shared), owner="owner-a", access="read")
+    write_grant = store.add("s1", "turn", str(shared), owner="owner-a", access="write")
+    call_grant = store.add("s1", "call", str(shared / "single.txt"), owner="owner-a", access="read")
+
+    # Same-dir read claims both read and write turn grants (write covers read), never the call grant.
+    store.claim_turn_grants("s1", str(shared / "b.txt"), owner="owner-b", access="read")
+    # Nested child write claims only the write turn grant, not the read-only turn grant.
+    store.claim_turn_grants("s1", str(nested / "c.txt"), owner="owner-c", access="write")
+    # Claiming a path matching a call grant must never extend that call grant.
+    store.claim_turn_grants("s1", str(shared / "single.txt"), owner="owner-b", access="read")
+
+    # Ending owner-a revokes only owner-a's unshared call grant; shared turn grants remain alive.
+    ended_a = store.end_turn("s1", owner="owner-a")
+    assert {g.id for g in ended_a} == {call_grant.id}
+    assert {g.id for g in store.entries("s1")} == {read_grant.id, write_grant.id}
+
+    # Ending owner-b revokes the read grant (only owner-a and owner-b held it), keeping the write grant for owner-c.
+    ended_b = store.end_turn("s1", owner="owner-b")
+    assert {g.id for g in ended_b} == {read_grant.id}
+    assert {g.id for g in store.entries("s1")} == {write_grant.id}
+
+    # Ending owner-c releases the last live owner of the write grant.
+    ended_c = store.end_turn("s1", owner="owner-c")
+    assert {g.id for g in ended_c} == {write_grant.id}
+    assert store.entries("s1") == []
+
+
 @pytest.mark.parametrize("kind", ["session", "workdir"])
 @pytest.mark.parametrize("action", ["add", "revoke"])
 def test_failed_grant_write_leaves_live_and_persisted_state_unchanged(tmp_path, monkeypatch, kind, action):

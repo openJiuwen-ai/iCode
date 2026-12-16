@@ -148,10 +148,13 @@ def blocked_writes(scope: policy.Scope, paths: list[str]) -> Generator[Blocked]:
     if rt is None:
         return
     allowed = None
+    workspace_roots = tuple(confine.real(root) for root in scope.roots)
     for path in paths:
         if allowed is None:
             allowed = rt.write_set(scope)
         if any(confine.is_within(path, root) for root in allowed):
+            if not any(confine.is_within(path, root) for root in workspace_roots):
+                rt.claim_turn_grants(scope.key, path, access="write")
             continue
         target = grant_target(path)
         protected = (
@@ -182,6 +185,8 @@ def blocked_paths(scope: policy.Scope, paths: list[str]) -> Generator[Blocked]:
         if access is None:
             access = rt.access_set(scope)
         if access.covers(path):
+            if not any(confine.is_within(path, root) for root in access.roots):
+                rt.claim_turn_grants(scope.key, path, access="read")
             continue
         if any(confine.is_within(path, p) for p in _session_internal(rt)):
             continue

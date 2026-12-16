@@ -84,7 +84,7 @@ class GrantStore:
         # Reentrant: persisting a grant opens files, and open hooks may ask back.
         self._lock = threading.RLock()
         self._grants: dict[str, Grant] = {}
-        self._turn_owners: dict[str, str] = {}
+        self._turn_owners: dict[str, set[str]] = {}
         self._dir = state_dir
         self._session_sigs: dict[str, _FileSig] = {}
         self._workdir_sig: _FileSig | object = _UNSET
@@ -277,8 +277,29 @@ class GrantStore:
                 self._ensure_loaded(scope_key)
                 self._grants[grant.id] = grant
                 if owner and kind in _TEMPORARY:
-                    self._turn_owners[grant.id] = owner
+                    self._turn_owners[grant.id] = {owner}
         return grant
+
+    def claim_turn_grants(self, scope_key: str, path: str, *, owner: str, access: GrantAccess = "read") -> None:
+        """Record *owner* as a live user of any active ``turn`` grant in *scope_key* covering *path*."""
+        if not owner:
+            return
+        with self._lock:
+            if not self._turn_owners:
+                return
+        resolved = confine.real(path)
+        with self._lock:
+            for grant_id, owners in self._turn_owners.items():
+                grant = self._grants.get(grant_id)
+                if (
+                    grant is None
+                    or grant.scope_key != scope_key
+                    or grant.kind != "turn"
+                    or (access == "write" and grant.access != "write")
+                ):
+                    continue
+                if confine.is_within(resolved, grant.path):
+                    owners.add(owner)
 
     def paths(self, scope_key: str, workdir_root: str = "", access: GrantAccess | None = None) -> list[str]:
         """Directory/file grants (``turn``, ``session``, ``workdir``) of a scope, optionally of one access."""
@@ -319,17 +340,25 @@ class GrantStore:
 
     def end_turn(self, scope_key: str, *, owner: str | None = None) -> list[Grant]:
         with self._lock:
-            ended = [
-                g
-                for g in self._grants.values()
-                if g.scope_key == scope_key
-                and g.kind in _TEMPORARY
-                and (owner is None or self._turn_owners.get(g.id) == owner)
-            ]
-            for grant in ended:
-                del self._grants[grant.id]
-                self._turn_owners.pop(grant.id, None)
-        return ended
+            if owner is None:
+                ended = [g for g in self._grants.values() if g.scope_key == scope_key and g.kind in _TEMPORARY]
+                for grant in ended:
+                    del self._grants[grant.id]
+                    self._turn_owners.pop(grant.id, None)
+                return ended
+            ended = []
+            for grant in list(self._grants.values()):
+                if grant.scope_key != scope_key or grant.kind not in _TEMPORARY:
+                    continue
+                owners = self._turn_owners.get(grant.id)
+                if owners is None or owner not in owners:
+                    continue
+                owners.discard(owner)
+                if not owners:
+                    ended.append(grant)
+                    del self._grants[grant.id]
+                    self._turn_owners.pop(grant.id, None)
+            return ended
 
     def revoke(self, grant_id: str) -> Grant | None:
         with self._lock:

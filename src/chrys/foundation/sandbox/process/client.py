@@ -737,6 +737,7 @@ class Runtime:
             for path in paths:
                 # Check ancestors, not every previous mention in a large batch.
                 if path in covered or any(str(parent) in covered for parent in Path(path).parents):
+                    self.claim_turn_grants(scope.key, path, access="read")
                     continue
                 if not self.is_private(path) or confine.real(path) != path or not allowed(path):
                     continue
@@ -778,6 +779,12 @@ class Runtime:
             self.audit("revoke", scope=grant.scope_key, path=grant.path, kind=grant.kind, id=grant.id)
             self._refresh_scope(grant.scope_key)
         return grant
+
+    def claim_turn_grants(self, scope_key: str, path: str, *, access: GrantAccess = "read") -> None:
+        """Bind the active owner to any ``turn`` grant in *scope_key* that covers *path*."""
+        owner = _current_grant_owner.get()
+        if owner:
+            self.grants.claim_turn_grants(scope_key, path, owner=owner, access=access)
 
     def end_turn(self, scope_key: str, *, owner: str | None = None) -> None:
         ended = self.grants.end_turn(scope_key, owner=owner)
@@ -836,10 +843,12 @@ class Runtime:
             self.audit("once_used", scope=scope.key, path=resolved)
             return fd
         try:
-            return self._with_retry(pick, {"op": "open", "path": resolved, "flags": flags, "mode": mode})
+            fd = self._with_retry(pick, {"op": "open", "path": resolved, "flags": flags, "mode": mode})
         except PermissionError as exc:
             self.record_denial(resolved, scope.key, tool, "denied", access="write" if flags & _WRITE_FLAGS else "read")
             raise SandboxDenied(resolved, writing=bool(flags & _WRITE_FLAGS)) from exc
+        self.claim_turn_grants(scope.key, resolved, access="write" if flags & _WRITE_FLAGS else "read")
+        return fd
 
     def change_scoped(self, scope: policy.Scope, message: dict[str, Any]) -> None:
         """Make a file tool's change through the scope's helper, so the kernel decides where it lands."""
@@ -848,6 +857,7 @@ class Runtime:
         except PermissionError as exc:
             self.record_denial(str(message["path"]), scope.key, "", "denied", access="write")
             raise SandboxDenied(str(message["path"]), writing=True) from exc
+        self.claim_turn_grants(scope.key, str(message["path"]), access="write")
 
     def _on_way_to_config(self, path: str) -> bool:
         return path == str(self.config_dir) or confine.is_within(str(self.config_dir), path)
@@ -858,10 +868,12 @@ class Runtime:
             raise SandboxDenied(resolved)
         pick = self._checked_reader(scope, resolved, tool)
         try:
-            return self._with_retry(pick, {"op": "list", "path": resolved})
+            fd = self._with_retry(pick, {"op": "list", "path": resolved})
         except PermissionError as exc:
             self.record_denial(resolved, scope.key, tool, "denied")
             raise SandboxDenied(resolved) from exc
+        self.claim_turn_grants(scope.key, resolved, access="read")
+        return fd
 
     def _open_once(self, path: str, flags: int) -> int:
         # A helper that dies before it is ready is replaced, as for a scope's helper (``_with_retry``).

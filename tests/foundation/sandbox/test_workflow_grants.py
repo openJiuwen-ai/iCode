@@ -182,6 +182,7 @@ from chrys.foundation.events.types import (
     WorkflowNodeRetryRequest,
     WorkflowNodeStateChanged,
 )
+from chrys.foundation.sandbox.process.runtime import confine
 from chrys.orchestration.engine.build import builder as builder_module
 from chrys.orchestration.workflows import agent_node_build as agent_node_module
 from chrys.service.llm.mock import MockChatClient, MockResponse
@@ -194,13 +195,22 @@ from tests.orchestration.workflows._hosting import (
 async def scenario():
     patch = pytest.MonkeyPatch()
     project = make_workdir(Path(WS))
-    dir_a = Path(GRANT) / "a_dir"
-    dir_b = Path(GRANT) / "b_dir"
+    if LAYOUT == "disjoint":
+        dir_a = Path(GRANT) / "a_dir"
+        file_a = str(dir_a / "a.txt")
+        file_b = str(Path(GRANT) / "b_dir" / "b.txt")
+    elif LAYOUT == "shared_dir":
+        dir_a = Path(GRANT) / "shared"
+        file_a = str(dir_a / "a.txt")
+        file_b = str(dir_a / "b.txt")
+    else:
+        dir_a = Path(GRANT) / "shared"
+        file_a = str(dir_a / "a.txt")
+        file_b = str(dir_a / "sub" / "b.txt")
     dir_a_real = str(dir_a.resolve())
-    dir_b_real = str(dir_b.resolve())
-    file_a = str(dir_a / "a.txt")
-    file_b = str(dir_b / "b.txt")
+    file_b_real = str(Path(file_b).resolve())
 
+    a_first_read_done = asyncio.Event()
     b_first_read_done = asyncio.Event()
     a_turn_ended = asyncio.Event()
     b_iter2_started = asyncio.Event()
@@ -213,10 +223,10 @@ async def scenario():
         orig_end_turn(scope_key, owner=owner)
         after = {g.path for g in RT.grants.entries(scope_key) if g.kind == "turn"}
         revoked = before - after
-        if dir_a_real in revoked:
+        if b_first_read_done.is_set() and not a_turn_ended.is_set() and before:
             turn_end_observations.append({
-                "revoked_a": True,
-                "b_still_present": dir_b_real in after,
+                "revoked_a": dir_a_real in revoked,
+                "b_still_covered": any(confine.is_within(file_b_real, p) for p in after),
             })
             a_turn_ended.set()
 
@@ -238,8 +248,13 @@ async def scenario():
             inner = super()._inner_get_response(messages=messages, stream=stream, options=options, **kwargs)
 
             async def _gated():
-                if call_no == 0:
-                    await b_first_read_done.wait()
+                if LAYOUT == "disjoint":
+                    if call_no == 0:
+                        await b_first_read_done.wait()
+                else:
+                    if call_no == 1:
+                        a_first_read_done.set()
+                        await b_first_read_done.wait()
                 return await inner
 
             return _gated()
@@ -259,7 +274,9 @@ async def scenario():
             inner = super()._inner_get_response(messages=messages, stream=stream, options=options, **kwargs)
 
             async def _gated():
-                if call_no == 1:
+                if LAYOUT != "disjoint" and call_no == 0:
+                    await a_first_read_done.wait()
+                elif call_no == 1:
                     b_first_read_done.set()
                     await a_turn_ended.wait()
                 elif call_no == 3:
@@ -411,30 +428,46 @@ run(scenario)
 """
 
 
+@pytest.mark.parametrize("layout", ["disjoint", "shared_dir", "parent_child"])
 @pytest.mark.parametrize("a_outcome", ["commit", "outgoing_rollback"])
-def test_parallel_loop_node_end_turn_keeps_sibling_turn_grant(sandbox: Sandbox, a_outcome: str) -> None:
-    dir_a = sandbox.granted / "a_dir"
-    dir_b = sandbox.granted / "b_dir"
-    dir_a.mkdir()
-    dir_b.mkdir()
-    (dir_a / "a.txt").write_text("GRANTED-A", encoding="utf-8")
-    (dir_b / "b.txt").write_text("GRANTED-B", encoding="utf-8")
+def test_parallel_loop_node_end_turn_keeps_sibling_turn_grant(sandbox: Sandbox, layout: str, a_outcome: str) -> None:
+    if layout == "disjoint":
+        dir_a = sandbox.granted / "a_dir"
+        dir_b = sandbox.granted / "b_dir"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        (dir_a / "a.txt").write_text("GRANTED-A", encoding="utf-8")
+        (dir_b / "b.txt").write_text("GRANTED-B", encoding="utf-8")
+    elif layout == "shared_dir":
+        shared = sandbox.granted / "shared"
+        shared.mkdir()
+        (shared / "a.txt").write_text("GRANTED-A", encoding="utf-8")
+        (shared / "b.txt").write_text("GRANTED-B", encoding="utf-8")
+    else:
+        shared = sandbox.granted / "shared"
+        nested = shared / "sub"
+        nested.mkdir(parents=True)
+        (shared / "a.txt").write_text("GRANTED-A", encoding="utf-8")
+        (nested / "b.txt").write_text("GRANTED-B", encoding="utf-8")
 
     result = sandbox.run(
-        TOOLS + f"\nA_OUTCOME={a_outcome!r}\n" + _PARALLEL_LOOP_WORKFLOW,
+        TOOLS + f"\nLAYOUT={layout!r}\nA_OUTCOME={a_outcome!r}\n" + _PARALLEL_LOOP_WORKFLOW,
         env={"PYTHONPATH": str(Path(__file__).resolve().parents[3])},
     )
     assert result["__status__"]["value"] == "active", result
     assert result["outcome"] == "completed", result
     assert result["retried_a"] is (a_outcome == "outgoing_rollback"), result
-    assert result["turn_end_observations"] == [{"revoked_a": True, "b_still_present": True}], result
+    assert result["turn_end_observations"] == [{"revoked_a": layout == "disjoint", "b_still_covered": True}], result
     tool_results = result["tool_results"]
     assert len(tool_results) == 4, tool_results
     assert sum("GRANTED-A" in item for item in tool_results) == 1, tool_results
     assert sum("GRANTED-B" in item for item in tool_results) == 2, tool_results
     assert tool_results[-1].startswith("Error: sandbox:"), tool_results
-    # Exactly 3 prompts: iter 1 B grant, iter 1 A grant, and iter 2 B re-prompt after B's own turn ended.
     prompts = result["prompts"]
-    assert len(prompts) == 3, prompts
-    assert [p["approved"] for p in prompts] == [True, True, False], prompts
+    if layout == "disjoint":
+        # Iter 1 B grant, iter 1 A grant, and iter 2 B re-prompt after B's own turn ended.
+        assert [p["approved"] for p in prompts] == [True, True, False], prompts
+    else:
+        # Iter 1 A grants the shared folder once; B reuses it before and after A ends; iter 2 B must re-prompt.
+        assert [p["approved"] for p in prompts] == [True, False], prompts
     assert result["remaining_turn_grants"] == [], result

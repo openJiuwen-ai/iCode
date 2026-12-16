@@ -55,7 +55,9 @@ class SandboxToolCalls:
         roots = host.workspace_roots or ([host.workspace_cwd] if host.workspace_cwd else [])
         scope = sandbox_reads.scope_for(host.session_id, roots, host.workspace_cwd)
         call_id = host.tool_call_id(context)
-        owner_id = self._owner_id
+        # Sub-agents (can_request=False) share their parent's grants and do not
+        # revoke them on end_turn(), so never attach them as independent owners.
+        owner_id = self._owner_id if host.can_request else ""
         with (
             sandbox_client.scoped(scope, owner=owner_id),
             sandbox_client.collect_tool_denials(scope.key, call_id) as denials,
