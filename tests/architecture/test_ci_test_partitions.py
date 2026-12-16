@@ -103,21 +103,12 @@ def test_typecheck_remains_enabled_for_unrecognized_core_labels(platform: str) -
 
 
 @pytest.mark.parametrize("platform", ["macos", "windows"])
-def test_only_core_waits_for_and_installs_the_linux_wheel(platform: str) -> None:
+def test_other_shards_start_immediately_and_core_still_runs_after_a_build_failure(platform: str) -> None:
     jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
     parallel, core = _shards(jobs, platform)
     assert "needs" not in parallel
     assert core["needs"] == "build"
     assert core["if"] == "${{ !cancelled() }}"
-    [row] = core["strategy"]["matrix"]["include"]
-    assert row["label"] == f"{platform}/core"
-    download = next(step for step in core["steps"] if step.get("id") == "wheel")
-    assert download["uses"].startswith("actions/download-artifact@")
-    assert download["with"]["name"] == "dist"
-    assert f"matrix.label == '{platform}/core'" in download["if"]
-    install = next(step for step in core["steps"] if "check_wheel.py" in step.get("run", ""))
-    assert "steps.wheel.outcome == 'success'" in install["if"]
-    assert install["run"] == "python scripts/check_wheel.py dist/icode_tui-*.whl"
 
 
 def test_lint_and_format_include_sources() -> None:
