@@ -13,9 +13,14 @@ from rich.cells import cell_len
 from textual.widgets import DataTable, Input
 
 from chrys.app.tui.i18n import LocaleController
-from chrys.app.tui.screens.sessions.presenter import WORKFLOW_COLUMNS, ChatSessionPick, column_by_key
-from chrys.app.tui.screens.sessions.screen import SessionsScreen, _elide_middle_whole, _SessionTable
-from chrys.app.tui.util.formatting import elide_end
+from chrys.app.tui.screens.sessions.presenter import (
+    WORKFLOW_COLUMNS,
+    ChatSessionPick,
+    column_by_key,
+    directory_display,
+)
+from chrys.app.tui.screens.sessions.screen import SessionsScreen, _SessionTable
+from chrys.app.tui.util.formatting import _cell_width, elide_end, elide_middle
 from chrys.app.tui.util.rich_style import rich_style_from_textual_color
 from chrys.foundation.config.settings import Settings
 from chrys.service.state.store import WorkflowSessionMeta
@@ -38,6 +43,9 @@ from tests.support.workspace_registry import registry as registry
 
 _WIDE = (160, 40)
 """A screen where the table leaves the Workspace column its whole 16-cell cap."""
+
+ELLIPSIS = "…"
+"""The mark ``elide_middle`` puts where it removed text."""
 
 
 def _assigned(registry: WorkspaceRegistry, store: FakeSessionStore, index: int, workspace_id: str | None) -> None:
@@ -586,14 +594,20 @@ async def test_opening_starts_listing_before_the_registry_read_finishes(registry
         ("ab👨\u200d👩\u200d👧-👨\u200d👩\u200d👧cd", 7, "ab…cd"),
     ],
 )
-def test_a_narrowed_directory_keeps_whole_graphemes_within_its_cells(text, width, middle):
-    assert _elide_middle_whole(text, width) == middle
+def test_a_narrowed_directory_stays_within_its_cells_without_showing_half_a_glyph(text, width, middle):
+    """A narrowed directory cell never overruns its cells and never shows half a visible glyph.
+
+    "Half a glyph" is about what a person sees: an emoji sequence or a flag pair is
+    kept or dropped whole. A joiner left hanging on the cut is stripped instead of
+    printed, because it draws nothing on its own.
+    """
+    assert elide_middle(text, width) == middle
     for budget in range(cell_len(text) + 1):
-        assert cell_len(_elide_middle_whole(text, budget)) <= budget
+        assert cell_len(elide_middle(text, budget)) <= budget
 
 
 async def test_a_narrowed_directory_cuts_the_whole_folder_name(registry, tmp_path):
-    """The 24-cell search text can end in half a flag; the narrowed cell starts from the folder name."""
+    """The 24-cell directory keeps its flag whole; the narrowed cell starts from the folder name."""
     registry.create("Team", str(tmp_path))
     store = FakeSessionStore(1)
     store.sessions[0].primary_cwd = "/work/workbench-data-🇨🇳-build2026"
@@ -602,17 +616,17 @@ async def test_a_narrowed_directory_cuts_the_whole_folder_name(registry, tmp_pat
         await pilot.app.push_screen(screen)
         await wait_for_load_idle(screen, pilot)
         row = screen._rows[0]
-        assert row.cells["directory"].count("🇨") != row.cells["directory"].count("🇳")
+        directory = row.cells["directory"]
+        # A flag is one visible glyph, so the text holds it whole or not at all.
+        assert cell_len(directory) <= 24
+        assert directory.count("🇨") == directory.count("🇳"), f"{directory!r} kept half a flag"
         screen._column_widths["directory"] = 23
         cell = screen._cell_text(row, column_by_key("directory"), "", screen._match_style()).plain
         assert cell == "workbench-d…-build2026"
 
 
-@pytest.mark.parametrize("with_workspace", [False, True])
-async def test_a_directory_fragment_still_finds_its_session(registry, tmp_path, with_workspace):
-    """Narrowing the shown Directory cell must not change which sessions a query finds."""
-    if with_workspace:
-        registry.create("Team", str(tmp_path))
+async def test_a_directory_fragment_still_finds_its_session_after_narrowing(registry):
+    """The Directory cell holds the 24-cell text the search reads, with no half flag in it."""
     store = FakeSessionStore(2)
     store.sessions[0].primary_cwd = "/work/workbench-☀️x-build-output"
     screen = SessionsScreen(store, workspaces=registry)
@@ -620,6 +634,92 @@ async def test_a_directory_fragment_still_finds_its_session(registry, tmp_path, 
         await pilot.app.push_screen(screen)
         table = screen.query_one("#sessions", _SessionTable)
         await wait_for_row_count(table, pilot, 2)
-        screen.query_one("#search", Input).value = "☀️x"
+        search = screen.query_one("#search", Input)
+        directory = screen._rows[0].cells["directory"]
+        assert cell_len(directory) <= 24
+        # The 24-cell text is what both the grid and the query read, so a fragment the
+        # narrowing kept is still findable. Take one the cut cannot have moved.
+        assert "build-output" not in directory, f"{directory!r} was not narrowed at all"
+        fragment = "uild-output"
+        assert fragment in directory, f"{directory!r} no longer holds {fragment!r}"
+        search.value = fragment
+        await wait_for_row_count(table, pilot, 1)
+        assert list(table.rows) == ["session-0"]
+
+
+@pytest.mark.parametrize(
+    "cwd",
+    [
+        # A flag whose second indicator carries VS16: Rich reports the pair as two
+        # clusters of one cell each, so a cut between them shows half a flag.
+        "/work/" + "🇨🇳\ufe0f" * 13,
+        # A ZWJ chain before a flag.  ``elide_middle`` drops the dangling joiner and
+        # the flag with it, so the chain never reaches either end here.
+        "/work/abcdefghija\u200d🇨🇳yyyyyyyyyyyy",
+        # A ZWJ run glued to a wide glyph, inside the head: Rich charges the cluster
+        # one cell where the terminal spends three, so a budget measured Rich's way
+        # returns a 26-cell text against the 24-cell cap.
+        "/work/" + "a" + "\u200d" * 3 + "中" + "x" * 40,
+        # The same under-count on a name Rich already measures as fitting: 10 letters,
+        # joiners and wide glyphs are 20 cells to Rich and 40 to the terminal, so only
+        # the fit check can catch it -- the truncation path never runs.
+        "/work/" + "a\u200d中" * 10,
+    ],
+    ids=["vs16-flags", "zwj-chain", "zwj-chain-in-head", "zwj-head-fits-rich"],
+)
+async def test_the_stored_directory_text_fits_its_cells_with_whole_flags(registry, cwd):
+    """The 24-cell text the search reads spends at most its budget and holds no half flag.
+
+    Behaviour, not implementation: the flag here straddles the cut, so a cut that
+    split the pair would leave a lone regional indicator — a visible half flag —
+    and the parity check catches it. The budget is an upper bound because a
+    two-cell cluster cannot always be made to end exactly on the cap, and it is
+    checked on both width measures because they disagree on a ZWJ chain the way
+    the terminal does not.
+    """
+    store = FakeSessionStore(1)
+    store.sessions[0].primary_cwd = cwd
+    screen = SessionsScreen(store, workspaces=registry)
+    async with SessionsHostApp().run_test(size=(130, 40)) as pilot:
+        await pilot.app.push_screen(screen)
+        table = screen.query_one("#sessions", _SessionTable)
+        await wait_for_row_count(table, pilot, 1)
+        name = directory_display(cwd)
+        directory = screen._rows[0].cells["directory"]
+        assert cell_len(directory) <= 24, f"{directory!r} spends {cell_len(directory)} of its 24 cells"
+        assert _cell_width(directory) <= 24, f"{directory!r} is really {_cell_width(directory)} cells"
+        assert directory.count("🇨") == directory.count("🇳"), f"{directory!r} kept half a flag"
+        assert ELLIPSIS in directory and directory != name, f"{directory!r} was not elided"
+
+
+async def test_a_squeezed_directory_column_still_finds_its_session(registry, tmp_path):
+    """A Directory column the layout squeezes still finds what its narrow cell cannot show.
+
+    The search reads the row's 24-cell text, not the cell: the two only coincide
+    while the column has its 24 cells, so this window's narrower column is what
+    makes the difference observable at all.
+    """
+    registry.create("Team", str(tmp_path))
+    store = FakeSessionStore(2)
+    store.sessions[0].primary_cwd = "/work/workbench-☀️x-build-output"
+    store.sessions[1].primary_cwd = "/work/other-project"
+    screen = SessionsScreen(store, workspaces=registry)
+    async with SessionsHostApp().run_test(size=(130, 40)) as pilot:
+        await pilot.app.push_screen(screen)
+        table = screen.query_one("#sessions", _SessionTable)
+        await wait_for_row_count(table, pilot, 2)
+        shown_width = screen._column_widths["directory"]
+        assert shown_width is not None and shown_width < 24, (
+            "the layout has to squeeze the column for this test to mean anything"
+        )
+        fragment = "☀️"
+        directory = screen._rows[0].cells["directory"]
+        assert fragment in directory, f"{directory!r} lost {fragment!r} before the search read it"
+        shown = screen._cell_text(screen._rows[0], column_by_key("directory"), "", screen._match_style()).plain
+        # One fragment the narrower cut keeps on screen, then the one it hides.
+        assert "workben" in shown and "output" in shown, f"{shown!r} lost a fragment the cut keeps"
+        assert fragment not in shown, f"{shown!r} still shows the fragment this test searches for"
+        search = screen.query_one("#search", Input)
+        search.value = fragment
         await wait_for_row_count(table, pilot, 1)
         assert list(table.rows) == ["session-0"]

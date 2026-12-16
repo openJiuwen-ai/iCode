@@ -11,6 +11,7 @@ from pathlib import Path
 
 from rich.cells import cell_len
 
+from chrys.app.tui.screens.sessions import presenter
 from chrys.app.tui.screens.sessions.presenter import (
     COLUMNS,
     DEFAULT_SORT_COLUMN,
@@ -139,6 +140,14 @@ class TestElideMiddle:
         long_dir = "Lazy-Theta-with-optimization-any-angle-pathfinding-master"
         cells = row_cells(_meta("abc", cwd=f"/repos/{long_dir}"), now=_BASE)
         assert cells["directory"] == "Lazy-Theta-w…ding-master"
+
+    def test_an_emoji_directory_does_not_overflow_the_column(self) -> None:
+        """The column is 24 cells wide whatever the name is made of; the emoji must not spill."""
+        family = "👨\u200d👩\u200d👧\u200d👦"
+        long_dir = family * 13
+        cells = row_cells(_meta("abc", cwd=f"/repos/{long_dir}"), now=_BASE)
+        assert cells["directory"] == f"{family * 6}…{family * 5}"
+        assert cell_len(cells["directory"]) <= 24
 
 
 class TestFormatTokens:
@@ -577,3 +586,61 @@ class TestRankSearchMatches:
         rows = build_workflow_rows(sessions, query="parser")
         assert [(row.meta.session_id, row.prompt_only) for row in rows] == [("wf-1", True)]
         assert set(rows[0].cells) == {column.key for column in WORKFLOW_COLUMNS}
+
+    def test_shared_directory_is_elided_once_per_ranking(self, monkeypatch) -> None:
+        sessions = [
+            _meta("aaa", title="project first", cwd="/work/shared-directory-name-that-is-very-long"),
+            _meta("bbb", minutes_old=1, title="project second", cwd="/work/shared-directory-name-that-is-very-long"),
+            _meta("ccc", minutes_old=2, title="project third", cwd="/work/shared-directory-name-that-is-very-long"),
+            _meta("ddd", minutes_old=3, title="project fourth", cwd="/work/another-long-directory-name-here"),
+        ]
+        calls = 0
+        real_elide = presenter.elide_middle
+
+        def counting(text: str, width: int) -> str:
+            nonlocal calls
+            calls += 1
+            return real_elide(text, width)
+
+        monkeypatch.setattr(presenter, "elide_middle", counting)
+        assert _ranked(sessions, "project") == ["aaa", "bbb", "ccc", "ddd"]
+        assert calls == 2
+        assert _ranked(sessions, "project") == ["aaa", "bbb", "ccc", "ddd"]
+        assert calls == 4
+
+    def test_the_directory_cache_does_not_change_the_ranking(self, monkeypatch) -> None:
+        sessions = [
+            _meta("aaa", title="alpha 项目", cwd="/work/一个非常非常长的中文目录名称用来测试截断"),
+            _meta("bbb", minutes_old=1, title="alpha 🇨🇳", cwd="/work/🇨🇳🇨🇳🇨🇳🇨🇳🇨🇳🇨🇳🇨🇳"),
+            _meta("ccc", minutes_old=2, title="alpha other", cwd="/other/一个非常非常长的中文目录名称用来测试截断"),
+        ]
+        direct = _ranked(sessions, "alpha")
+        calls = 0
+        real_elide = presenter.elide_middle
+
+        def counting(text: str, width: int) -> str:
+            nonlocal calls
+            calls += 1
+            return real_elide(text, width)
+
+        monkeypatch.setattr(presenter, "elide_middle", counting)
+        assert _ranked(sessions, "alpha") == direct == ["aaa", "bbb", "ccc"]
+        # The same directory name under a different parent reuses the same cut.
+        assert calls == 2
+
+    def test_shared_directory_is_elided_once_across_chat_and_workflow(self, monkeypatch) -> None:
+        chat = _meta("chat-a", title="alpha chat", cwd="/work/a-directory-name-longer-than-the-cap")
+        workflow = _workflow("wf-a", title="alpha wf", input_text="alpha")
+        workflow.primary_cwd = "/other/a-directory-name-longer-than-the-cap"
+        calls = 0
+        real_elide = presenter.elide_middle
+
+        def counting(text: str, width: int) -> str:
+            nonlocal calls
+            calls += 1
+            return real_elide(text, width)
+
+        monkeypatch.setattr(presenter, "elide_middle", counting)
+        sessions: list[SessionMeta] = [chat, workflow]
+        assert _ranked(sessions, "alpha") == ["chat-a", "wf-a"]
+        assert calls == 1

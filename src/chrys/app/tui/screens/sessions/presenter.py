@@ -218,20 +218,34 @@ def column_by_key(key: str, *, workflow: bool = False) -> SessionColumn:
     return columns.get(key, columns[DEFAULT_SORT_COLUMN])
 
 
-def _identity_cells(meta: SessionMeta, cwd: str) -> dict[str, str]:
+def _identity_cells(meta: SessionMeta, cwd: str, *, directory_cache: dict[str, str] | None = None) -> dict[str, str]:
+    name = directory_display(cwd)
+    if directory_cache is None:
+        directory = elide_middle(name, _DIRECTORY_MAX_WIDTH)
+    else:
+        # The cut depends only on the name and the fixed width, so every session
+        # sharing a directory name can reuse one result.
+        directory = directory_cache.get(name)
+        if directory is None:
+            directory = directory_cache[name] = elide_middle(name, _DIRECTORY_MAX_WIDTH)
     return {
         "id": session_short_id(meta.session_id),
-        "directory": elide_middle(directory_display(cwd), _DIRECTORY_MAX_WIDTH),
+        "directory": directory,
     }
 
 
-def _chat_search_cells(meta: ChatSessionMeta, workspace_names: WorkspaceNames = _NO_WORKSPACE_NAMES) -> dict[str, str]:
+def _chat_search_cells(
+    meta: ChatSessionMeta,
+    workspace_names: WorkspaceNames = _NO_WORKSPACE_NAMES,
+    *,
+    directory_cache: dict[str, str] | None = None,
+) -> dict[str, str]:
     """The searched cells of a Chat row: every column but Last Active and Size.
 
     The Workspace cell holds the whole name, like Title: the column shows at
     most 16 cells of it, so the search must not depend on what it shows.
     """
-    cells = _identity_cells(meta, listed_cwd(meta, workspace_names)) | {
+    cells = _identity_cells(meta, listed_cwd(meta, workspace_names), directory_cache=directory_cache) | {
         "title": title_display(meta),
         "turns": str(meta.turn_count),
     }
@@ -241,10 +255,14 @@ def _chat_search_cells(meta: ChatSessionMeta, workspace_names: WorkspaceNames = 
 
 
 def _workflow_search_cells(
-    meta: WorkflowSessionMeta, run: WorkflowRunMeta, status_labels: Mapping[str, str]
+    meta: WorkflowSessionMeta,
+    run: WorkflowRunMeta,
+    status_labels: Mapping[str, str],
+    *,
+    directory_cache: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """The searched cells of a Workflow row: every column but Last Active and Size."""
-    return _identity_cells(meta, meta.primary_cwd) | {
+    return _identity_cells(meta, meta.primary_cwd, directory_cache=directory_cache) | {
         "workflow": run.title,
         "runs": str(meta.run_count),
         "status": status_labels[run.status],
@@ -272,8 +290,12 @@ def _searchable_haystack(cells: dict[str, str]) -> str:
 
     These are the cells before the table fits them to the window: the full
     title and workspace name, and the directory name already capped at
-    ``_DIRECTORY_MAX_WIDTH``. Text the window then hides is still found; the
-    row tooltip shows it whole, with the match highlighted.
+    ``_DIRECTORY_MAX_WIDTH`` cells. Text the window then hides is still found;
+    the row tooltip shows it whole, with the match highlighted.
+
+    The directory cap is a budget, not a guarantee: it is cut at grapheme
+    clusters, so a two-cell flag is kept whole or dropped whole and the result
+    can come out one cell short of 24 rather than split a cluster on the cut.
 
     Deliberately NOT the full session UUID or full cwd path — matching text
     the table doesn't display reads as a false positive (a row appears with
@@ -305,18 +327,29 @@ def normalize_query(query: str) -> str:
 
 
 def chat_match(
-    meta: ChatSessionMeta, query_norm: str, workspace_names: WorkspaceNames = _NO_WORKSPACE_NAMES
+    meta: ChatSessionMeta,
+    query_norm: str,
+    workspace_names: WorkspaceNames = _NO_WORKSPACE_NAMES,
+    *,
+    directory_cache: dict[str, str] | None = None,
 ) -> SearchMatch:
     """Match a Chat session against a normalized query: searched cells, then indexed prompt excerpts."""
     if not query_norm:
         return SearchMatch(cells=True, prompt=False)
     return SearchMatch(
-        cells=query_norm in _searchable_haystack(_chat_search_cells(meta, workspace_names)),
+        cells=query_norm
+        in _searchable_haystack(_chat_search_cells(meta, workspace_names, directory_cache=directory_cache)),
         prompt=query_norm in _prompt_haystack(meta).lower(),
     )
 
 
-def workflow_match(meta: WorkflowSessionMeta, query_norm: str, status_labels: Mapping[str, str]) -> SearchMatch:
+def workflow_match(
+    meta: WorkflowSessionMeta,
+    query_norm: str,
+    status_labels: Mapping[str, str],
+    *,
+    directory_cache: dict[str, str] | None = None,
+) -> SearchMatch:
     """Match a Workflow session by its latest run; one without a run summary has no row to match."""
     run = meta.latest_run
     if run is None:
@@ -324,7 +357,8 @@ def workflow_match(meta: WorkflowSessionMeta, query_norm: str, status_labels: Ma
     if not query_norm:
         return SearchMatch(cells=True, prompt=False)
     return SearchMatch(
-        cells=query_norm in _searchable_haystack(_workflow_search_cells(meta, run, status_labels)),
+        cells=query_norm
+        in _searchable_haystack(_workflow_search_cells(meta, run, status_labels, directory_cache=directory_cache)),
         prompt=query_norm in run.input_text.lower(),
     )
 
@@ -347,12 +381,13 @@ def rank_search_matches(
     query_norm = normalize_query(query)
     visible: list[SessionListingEntry] = []
     prompt_only: list[SessionListingEntry] = []
+    directory_cache: dict[str, str] = {}
     for entry in entries:
         meta = entry.meta
         match = (
-            chat_match(meta, query_norm, workspace_names)
+            chat_match(meta, query_norm, workspace_names, directory_cache=directory_cache)
             if meta.kind == "chat"
-            else workflow_match(meta, query_norm, status_labels)
+            else workflow_match(meta, query_norm, status_labels, directory_cache=directory_cache)
         )
         if match.cells:
             visible.append(entry)
