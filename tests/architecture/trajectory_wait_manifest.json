@@ -3659,7 +3659,7 @@
       ],
       "WorkflowRunner._retry_after_rollback": [
         ["wrapper", "await self._await_loop_rollback(activation_id)", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._await_loop_rollback"],
-        ["wrapper", "await self._feed(lambda: self._scheduler.manual_retry(node_id, activation_id, request_id, expected_failed_attempt))", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._feed"]
+        ["wrapper", "await self._feed(_produce)", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._feed"]
       ],
       "WorkflowRunner._run_agent": [
         ["wrapper", "await self._write_input(ref, record)", "workflow-blocking", "chrys.orchestration.workflows.runner.WorkflowRunner._write_input"],

@@ -4,9 +4,7 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-from pathlib import Path
 from unittest.mock import create_autospec
 
 import pytest
@@ -65,25 +63,20 @@ from chrys.service.workflows.store import NODE_RECORD_SESSION, RunSpec, Workflow
 from chrys.service.workflows.transcript import read_node_transcript, read_node_usage
 from tests.orchestration.workflows._hosting import (
     PROFILE,
-    confirm,
-    make_host,
     make_profile,
-    make_workdir,
     patch_runtime,
-    run,
-    write_workflow,
 )
+from tests.orchestration.workflows._loop_support import LoopWorkflowHarness
 from tests.service.workflows.test_store import header
 from tests.support.tool_packs import install_tools
 from tests.support.waiting import ENGINE_TURN_TIMEOUT
 
 
 async def test_loop_agent_fifteen_iterations_reusing_call_id_keeps_o1_archives_and_live_replay_parity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    loop_harness: LoopWorkflowHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """TC-PERSIST-01 & TC-PERSIST-02 (E-E1 / E-E2): 15-iteration loop with reused provider call_id has O(1) archives and live/replay parity."""
     iterations = 15
-    project = make_workdir(tmp_path)
     profile = make_profile(builtins=[])
 
     async def _step_tool(step_no: int) -> str:
@@ -100,8 +93,7 @@ async def test_loop_agent_fifteen_iterations_reusing_call_id_keeps_o1_archives_a
     patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client], builtin_tools=True)
     install_tools(monkeypatch, [step_tool])
 
-    write_workflow(
-        project,
+    loop_harness.write(
         "fifteen_iters",
         (
             "from chrys.workflows import WorkflowBuilder\n"
@@ -118,10 +110,10 @@ async def test_loop_agent_fifteen_iterations_reusing_call_id_keeps_o1_archives_a
             "    return coder, adv\n"
             f"loop = wf.loop('L', body=body, until=lambda _v: step >= {iterations}, max_iterations={iterations})\n"
             "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
-        ).encode(),
+        ),
     )
 
-    host = make_host(tmp_path, project=project, profiles=[profile])
+    host = loop_harness.open_host(profiles=[profile])
     projector = WorkflowProjector()
     workflow_events: list[Event] = []
     activation_to_invocation: dict[str, str] = {}
@@ -161,9 +153,8 @@ async def test_loop_agent_fifteen_iterations_reusing_call_id_keeps_o1_archives_a
         await host.event_bus.subscribe(ev_type, _feed_projector)
 
     try:
-        await confirm(host, "fifteen_iters")
-        result, _events = await asyncio.wait_for(
-            run(host, "fifteen_iters", input_text="prompt-1:seed"), timeout=ENGINE_TURN_TIMEOUT * 2
+        result, _events = await loop_harness.run_workflow(
+            host, "fifteen_iters", input_text="prompt-1:seed", timeout=ENGINE_TURN_TIMEOUT * 2
         )
         assert host.workflow_session_dir is not None
         session_dir = host.workflow_session_dir
@@ -179,7 +170,6 @@ async def test_loop_agent_fifteen_iterations_reusing_call_id_keeps_o1_archives_a
             InvocationMessage,
         ):
             await host.event_bus.unsubscribe(ev_type, _feed_projector)
-        await host.shutdown()
 
     assert result.outcome is RunOutcome.COMPLETED
     directory = run_dir(session_dir, result.run_id)
@@ -243,11 +233,13 @@ async def test_loop_agent_fifteen_iterations_reusing_call_id_keeps_o1_archives_a
 
 
 async def test_archive_persists_window_context_tokens_separately_from_billed_usage_and_reflects_compaction_drop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    loop_harness: LoopWorkflowHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """TC-PERSIST-03 (P2-B): Archive context_tokens records window occupancy (not billed total) and drops after folding."""
     # Part 1: Real archive read-back when use_local_context_estimate=True (billed=42, window=91+11=102).
     import chrys.orchestration.workflows.agent_node_build as agent_node_build_module
+
+    tmp_path = loop_harness.tmp_path
 
     bus = EventBus()
     session = ActiveSession(
@@ -331,7 +323,6 @@ async def test_archive_persists_window_context_tokens_separately_from_billed_usa
     assert persisted_usage.usage_tokens == 42
 
     # Part 2: Real 3-iteration loop with compress_context drop reflected in archived context_tokens.
-    project = make_workdir(tmp_path)
     profile = make_profile(builtins=[])
     node_client = MockChatClient(
         responses=[
@@ -347,8 +338,7 @@ async def test_archive_persists_window_context_tokens_separately_from_billed_usa
         ]
     )
     patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
-    write_workflow(
-        project,
+    loop_harness.write(
         "usage_drop",
         (
             "from chrys.workflows import WorkflowBuilder\n"
@@ -363,16 +353,12 @@ async def test_archive_persists_window_context_tokens_separately_from_billed_usa
             "    return coder, coder\n"
             "loop = wf.loop('L', body=body, until=stop, max_iterations=3)\n"
             "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
-        ).encode(),
+        ),
     )
-    host = make_host(tmp_path, project=project, profiles=[profile])
-    try:
-        await confirm(host, "usage_drop")
-        res, _ = await asyncio.wait_for(run(host, "usage_drop", input_text="go"), timeout=ENGINE_TURN_TIMEOUT)
-        assert host.workflow_session_dir is not None
-        wf_dir = run_dir(host.workflow_session_dir, res.run_id)
-    finally:
-        await host.shutdown()
+    host = loop_harness.open_host(profiles=[profile])
+    res, _ = await loop_harness.run_workflow(host, "usage_drop", input_text="go")
+    assert host.workflow_session_dir is not None
+    wf_dir = run_dir(host.workflow_session_dir, res.run_id)
 
     assert res.outcome is RunOutcome.COMPLETED
     # Verify compress_context actually succeeded and rewrote visible history on the next model call!
@@ -401,9 +387,10 @@ async def test_archive_persists_window_context_tokens_separately_from_billed_usa
 
 
 async def test_legacy_archive_compat_file_rollback_and_session_fork_isolation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    loop_harness: LoopWorkflowHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """TC-PERSIST-04 (E-E4 / E-E5 / E-E6): Legacy archive compat, file rollback on loop edits, and session fork isolation."""
+    tmp_path = loop_harness.tmp_path
     # 1. Legacy archive JSON lacking context_mode / turn_index / inherited_from_activation reads cleanly with defaults.
     legacy_dir = tmp_path / "legacy-run"
     legacy_path = node_value_path(legacy_dir, "old@iter#1", 1, NODE_RECORD_SESSION)
@@ -435,8 +422,7 @@ async def test_legacy_archive_compat_file_rollback_and_session_fork_isolation(
     assert loaded_legacy.context_tokens == 55
 
     # 2. File rollback on a workflow run where a context_mode='loop' node writes a file across 2 iterations.
-    project = make_workdir(tmp_path)
-    target = project / "workspace_file.txt"
+    target = loop_harness.project / "workspace_file.txt"
     target.write_text("original-content", encoding="utf-8")
     loop_writer = MockChatClient(
         responses=[
@@ -451,8 +437,7 @@ async def test_legacy_archive_compat_file_rollback_and_session_fork_isolation(
         ]
     )
     patch_runtime(monkeypatch, [MockChatClient(responses=[]), loop_writer], builtin_tools=True)
-    write_workflow(
-        project,
+    loop_harness.write(
         "loop_write",
         (
             "from chrys.workflows import WorkflowBuilder\n"
@@ -467,9 +452,9 @@ async def test_legacy_archive_compat_file_rollback_and_session_fork_isolation(
             "    return writer, writer\n"
             "loop = wf.loop('L', body=body, until=stop, max_iterations=2)\n"
             "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
-        ).encode(),
+        ),
     )
-    host = make_host(tmp_path, project=project, profiles=[make_profile(builtins=["filesystem.write"])])
+    host = loop_harness.open_host(profiles=[make_profile(builtins=["filesystem.write"])])
     rb_results: list[WorkflowRollbackResult] = []
 
     async def _on_rb(event: WorkflowRollbackResult) -> None:
@@ -477,8 +462,7 @@ async def test_legacy_archive_compat_file_rollback_and_session_fork_isolation(
 
     await host.event_bus.subscribe(WorkflowRollbackResult, _on_rb)
     try:
-        await confirm(host, "loop_write")
-        run_res, _ = await asyncio.wait_for(run(host, "loop_write", input_text="edit"), timeout=ENGINE_TURN_TIMEOUT)
+        run_res, _ = await loop_harness.run_workflow(host, "loop_write", input_text="edit")
         assert run_res.outcome is RunOutcome.COMPLETED
         assert target.read_text(encoding="utf-8") == "iter2-edit"
         wf_session_id = host.workflow_session_id
@@ -503,7 +487,6 @@ async def test_legacy_archive_compat_file_rollback_and_session_fork_isolation(
             store.fork_session(wf_session_id)
     finally:
         await host.event_bus.unsubscribe(WorkflowRollbackResult, _on_rb)
-        await host.shutdown()
 
     # 3b. Forking a chat session carrying a compactions/workflows/ spill subtree copies it independently and retargets pointers.
     fork_store = JsonFileStateStore(tmp_path / "fork-sessions")

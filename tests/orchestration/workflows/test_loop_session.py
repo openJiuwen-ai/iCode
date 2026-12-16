@@ -30,7 +30,9 @@ from chrys.orchestration.workflows.loop_session import (
     _ActivePassRouter,
 )
 from chrys.service.llm.mock import MockChatClient, MockResponse
+from chrys.service.workflows.layout import run_dir
 from chrys.service.workflows.outcomes import RunOutcome
+from chrys.service.workflows.store import RunRecord, read_run_events
 from tests.orchestration.workflows._hosting import PROFILE, make_profile, patch_runtime
 from tests.orchestration.workflows._loop_support import LoopWorkflowHarness
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
@@ -483,3 +485,101 @@ async def test_cancel_during_blocked_loop_no_value_rollback_waits_for_cleanup_an
     assert result.outcome is RunOutcome.CANCELLED
     assert "cancel rollback boom" in result.error
     assert timeline.index("rollback_start") < timeline.index("rollback_failed") < timeline.index("session_closed")
+
+
+async def test_inline_retry_subscriber_yielding_during_awaiting_retry_cannot_bypass_loop_rollback(
+    loop_harness: LoopWorkflowHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-1: An inline awaiting_retry subscriber that publishes retry and yields must still wait for rollback."""
+    rollback_entered = asyncio.Event()
+    release_failure = asyncio.Event()
+
+    async def _blocked_failing_rollback(self: StagedLoopCommit) -> None:
+        rollback_entered.set()
+        await release_failure.wait()
+        self.discard()
+        raise RuntimeError("inline race rollback boom")
+
+    monkeypatch.setattr(StagedLoopCommit, "rollback", _blocked_failing_rollback)
+
+    node_client = MockChatClient(responses=[MockResponse(text="iter1-skipped"), MockResponse(text="must-not-run")])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
+
+    loop_harness.write(
+        "inline_retry_race",
+        (
+            "from chrys.workflows import WorkflowBuilder\n"
+            "wf = WorkflowBuilder('inline retry race')\n"
+            "def body(scope):\n"
+            f"    coder = scope.agent('coder', profile={PROFILE!r}, context_mode='loop')\n"
+            "    sink = scope.python('sink', lambda v: v.text)\n"
+            "    scope.edge(coder, sink, when=lambda _v: False)\n"
+            "    return coder, sink\n"
+            "loop = wf.loop('L', body=body, until=lambda _v: True, max_iterations=2)\n"
+            "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
+        ),
+    )
+
+    host = loop_harness.open_host(
+        profiles=[make_profile()],
+        settings=Settings(model_profile="mock", max_transient_retries=0),
+        allow_user_interaction=True,
+    )
+    retry_sent = asyncio.Event()
+
+    async def _inline_retry_and_yield(event: WorkflowNodeStateChanged) -> None:
+        if event.node_id == "L" and event.state == "awaiting_retry" and not retry_sent.is_set():
+            retry_sent.set()
+            # Publish retry inline AND yield the loop while _on_state is still publishing
+            # awaiting_retry: rollback_task must ALREADY be bound so retry cannot bypass it.
+            await host.event_bus.publish(
+                WorkflowNodeRetryRequest(
+                    run_id=event.run_id,
+                    node_id=event.node_id,
+                    activation_id=event.activation_id,
+                    request_id="inline-race-retry",
+                    expected_failed_attempt=event.attempt,
+                    session_id=event.session_id,
+                )
+            )
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+    await host.event_bus.subscribe(WorkflowNodeStateChanged, _inline_retry_and_yield)
+    try:
+        run_task = asyncio.create_task(loop_harness.run_workflow(host, "inline_retry_race", input_text="go"))
+        await wait_for(
+            lambda: (rollback_entered.is_set() and retry_sent.is_set()) or run_task.done(),
+            timeout=ENGINE_TURN_TIMEOUT,
+            description="rollback entered and inline retry published",
+        )
+        assert not run_task.done(), run_task.exception()
+        # Give any queued _retry_after_rollback task several ticks while rollback is blocked.
+        for _ in range(5):
+            await asyncio.sleep(0.01)
+        assert len(node_client.call_history) == 1
+
+        release_failure.set()
+        result, _ = await asyncio.wait_for(run_task, timeout=ENGINE_TURN_TIMEOUT)
+        assert host.workflow_session_dir is not None
+        session_dir = host.workflow_session_dir
+    finally:
+        release_failure.set()
+        await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _inline_retry_and_yield)
+
+    assert result.outcome is RunOutcome.CANCELLED
+    assert result.reason == "internal_error"
+    assert "inline race rollback boom" in result.error
+    assert len(node_client.call_history) == 1
+
+    # Verify manual_retry never ran: no retry_key persisted and L never entered a second running attempt.
+    records = read_run_events(run_dir(session_dir, result.run_id)).events
+    assert not any(record.event_type == RunRecord.RETRY_KEY for record in records)
+    loop_running_attempts = [
+        record.payload.get("attempt")
+        for record in records
+        if record.event_type == RunRecord.NODE_STATE
+        and record.payload.get("node") == "L"
+        and record.payload.get("state") == "running"
+    ]
+    assert loop_running_attempts == [1]
