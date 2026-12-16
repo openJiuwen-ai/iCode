@@ -170,13 +170,13 @@ _LEADING_REDIRECTIONS_RE = re.compile(
     rf"{_POSIX_PREFIX_WORD_PART}++(?=[ \t<>]|&>|$))+"
 )
 _HEREDOC_DELIMITER = r"""[^\s'"\\$`\r\n;|&<>()]+"""
-_LITERAL_HEREDOC = (
+LITERAL_HEREDOC_PATTERN = (
     rf"""<<(?P<tabs>-?)[ \t]*(?P<token>(?P<quote>['"])(?P<qdelim>{_HEREDOC_DELIMITER})(?P=quote)"""
     rf"""|\\(?P<edelim>{_HEREDOC_DELIMITER}))"""
 )
-_LITERAL_HEREDOC_RE = re.compile(_LITERAL_HEREDOC + r"(?=[ \t\r\n;|&<>]|$)")
+_LITERAL_HEREDOC_RE = re.compile(LITERAL_HEREDOC_PATTERN + r"(?=[ \t\r\n;|&<>]|$)")
 _LITERAL_HEREDOC_HEADER_RE = re.compile(
-    rf"[ \t]*(?:[\w./:=+%-]+[ \t]+)*{_LITERAL_HEREDOC}(?:[ \t]+[\w./:=+%-]+)*[ \t]*"
+    rf"[ \t]*(?:[\w./:=+%-]+[ \t]+)*{LITERAL_HEREDOC_PATTERN}(?:[ \t]+[\w./:=+%-]+)*[ \t]*"
 )
 _COMPOUND_PREFIX_RE = re.compile(r"(?:[(!{][ \t]*|(?:if|elif|then|else|do|while|until)[ \t]+)*")
 _XARGS_OPTIONAL_LONG = frozenset({"--eof", "--replace", "--max-lines"})

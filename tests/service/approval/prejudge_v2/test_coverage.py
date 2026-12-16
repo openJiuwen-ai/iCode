@@ -55,6 +55,16 @@ def test_partial_ast_keeps_verified_heredoc_boundaries():
     ] == [("3<<-'ONE'", "\tfixture one\n\tONE"), ('<<"TWO"', "fixture two\nTWO")]
 
 
+def test_dotted_heredoc_preserves_descriptor_and_matches_the_exact_closing_line():
+    source = 'cat 3<<-"file.txt"\n\tfileXtxt\n\tfile.txt\nprintf last'
+    analysis = analyze(source)
+    assert analysis.coverage is SourceCoverage.PARTIAL
+    (heredoc,) = analysis.literal_heredocs
+    assert source[slice(*heredoc.redirect_span)] == '3<<-"file.txt"'
+    assert source[slice(*heredoc.body_span)] == "\tfileXtxt\n\tfile.txt"
+    assert analysis.executable_nodes[-1].argv == ("printf", "last")
+
+
 @pytest.mark.parametrize(
     "source",
     ["cat <<TAG\nfixture\nTAG\n", "cat <<'TAG'\nfixture\nTAG # trailing text\n"],

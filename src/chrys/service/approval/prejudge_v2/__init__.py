@@ -21,6 +21,7 @@ from yaml.resolver import BaseResolver
 
 from chrys.service.approval.safety_classifier import (
     BUSYBOX_SOURCE_CARRIER_APPLETS,
+    LITERAL_HEREDOC_PATTERN,
     PREJUDGE_SHELL_NAMES,
     busybox_applet_name,
     normalize_executable_name,
@@ -187,7 +188,8 @@ _HORIZONTAL = b" \t"
 _LAYOUT = b" \t\n"
 _CONTROL = re.compile(rb"[^\x20-\x7e\t\n]")
 _ESCAPED_LAYOUT = re.compile(rb"\\[ \t\n]")
-_QUOTED_HEREDOC = re.compile(rb"""[0-9]*(<<-?)[ \t]*(['"])([A-Za-z_][A-Za-z0-9_]*)\2""")
+# The AST redirect span includes an optional file descriptor before the opener.
+_QUOTED_HEREDOC = re.compile(rb"[0-9]*" + LITERAL_HEREDOC_PATTERN.encode("ascii"))
 _CONTAINER_PUNCTUATION = {
     "program": {b";"},
     "list": {b"&&", b"||"},
@@ -435,8 +437,8 @@ def _literal_heredoc(node: Any, data: bytes) -> LiteralHeredoc | None:
         return None
     body_start = header_end + 1
     *lines, closing = data[body_start : end.end_byte].split(b"\n")
-    delimiter = match[3]
-    if match[1] == b"<<-":
+    delimiter = match["qdelim"] or match["edelim"]
+    if match["tabs"]:
         lines = [line.lstrip(b"\t") for line in lines]
         closing = closing.lstrip(b"\t")
     if closing != delimiter or delimiter in lines:

@@ -876,15 +876,23 @@ async def test_partial_ast_heredoc_approval(monkeypatch, caplog, mode, command, 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
 @pytest.mark.parametrize(
-    ("command", "head", "reason"),
+    "command",
     [
-        pytest.param("cat >out.txt <<'EOF'\nfixture\nEOF", "cat", "redirected_statement", id="file-then-heredoc"),
-        pytest.param("cat 2>/dev/null <<'EOF' | wc\nfixture\nEOF", "cat", "redirected_statement", id="heredoc-pipe"),
+        pytest.param("cat >out.txt <<'EOF'\nfixture\nEOF", id="file-then-heredoc"),
+        pytest.param("cat 2>/dev/null <<'EOF' | wc\nfixture\nEOF", id="heredoc-pipe"),
+        pytest.param("cat >out.txt <<'END-OF-FILE'\nfixture\nEND-OF-FILE", id="redirect-hyphenated"),
+        pytest.param("cat >out.txt <<'123'\nfixture\n123", id="redirect-numeric"),
+        pytest.param("cat >out.txt <<'file.txt'\nfixture\nfile.txt", id="redirect-dotted"),
+        pytest.param("cat >out.txt <<\\EOF\nfixture\nEOF", id="redirect-backslash"),
+        pytest.param("cat <<'END-OF-FILE' | wc -l\nfixture\nEND-OF-FILE", id="pipe-hyphenated"),
+        pytest.param("cat <<'END-OF-FILE'\nfixture\nEND-OF-FILE", id="plain-hyphenated"),
     ],
 )
-async def test_partial_ast_preserves_auto_approval(monkeypatch, caplog, mode, command, head, reason):
+async def test_partial_ast_preserves_auto_approval(monkeypatch, caplog, mode, command):
     assert shell_command_review_reason(command, shell_name="bash") is None
-    await _assert_carrier_sensitivity(monkeypatch, caplog, mode, False, command, head, "clear", clear_reason=reason)
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, "cat", "clear", clear_reason="redirected_statement"
+    )
 
 
 @pytest.mark.parametrize(
@@ -922,6 +930,13 @@ async def test_partial_ast_defers_compounds_to_ordinary_review(
     ("command", "head", "ordinary_review"),
     [
         pytest.param("cat >out.txt <<EOF\nfixture\nEOF", "cat", None, id="expanding-after-file"),
+        pytest.param("cat >out.txt <<file.txt\nfixture\nfile.txt", "cat", None, id="unquoted-dotted"),
+        pytest.param(
+            "cat >out.txt <<'END-OF-FILE'\nfixture\nEND-OF-FILE # trailing text\n",
+            "cat",
+            None,
+            id="inexact-terminator",
+        ),
         pytest.param("cat >out.txt <<'EOF' | bash\nfixture\nEOF", "cat", None, id="heredoc-stdin-shell"),
         pytest.param("(bash -s) >build.log", "bash", ShellReviewReason.UNRESOLVED_SYNTAX, id="subshell-stdin"),
         pytest.param(
