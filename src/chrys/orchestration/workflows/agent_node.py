@@ -981,11 +981,7 @@ class WorkflowAgentShell:
         if not isinstance(before, CompactionRetrySnapshot):
             return
         after = self._parts.compaction.snapshot_retry_state()
-        if (
-            after.published_fold_count > before.published_fold_count
-            or len(after.anchors) > len(before.anchors)
-            or after.phase4 != before.phase4
-        ):
+        if after.published_fold_count > before.published_fold_count or after.phase4 != before.phase4:
             self._parts.backend.service_session_id = ""
 
     def _format_failure_message(self, outcome: Failed) -> str:

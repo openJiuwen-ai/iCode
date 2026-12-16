@@ -1072,3 +1072,157 @@ async def test_loop_agent_responses_store_true_rollback_and_compaction_invalidat
     iter4_msgs = _call_messages(node_client.call_history[5])
     assert any("Folded iter 1 summary." in m.text for m in iter4_msgs)
     assert "iter1-stored" not in _assistant_texts(node_client.call_history[5])
+
+
+async def test_loop_agent_high_usage_warning_survives_whole_rollback_and_does_not_duplicate_on_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3: Whole-activation rollback restores context-warning arming; mid-activation resume does not duplicate it."""
+    from chrys.service.agent_middleware.reminders.context_usage import CONTEXT_USAGE_WARNING_MANUAL
+
+    project = make_workdir(tmp_path)
+    profile = AgentProfile(
+        name=PROFILE,
+        instructions="You are a test assistant.",
+        tools=ToolsConfig(builtins=[]),
+        approval=ApprovalConfig(default="require", overrides={}),
+        compaction=CompactionConfig(enabled=False),
+    )
+    model = ModelProfile(
+        id="manual-4k-rollback",
+        name="manual-4k-rollback",
+        provider="mock",
+        model_id="mock",
+        stream=False,
+        max_context_tokens=4000,
+        max_output_tokens=256,
+    )
+
+    work_calls = 0
+
+    async def _work() -> str:
+        nonlocal work_calls
+        work_calls += 1
+        return f"work-ok-{work_calls}"
+
+    work_tool = FunctionTool(name="work_tool", description="Do work", func=_work)
+
+    class _WarningRollbackClient(MockChatClient):
+        def __init__(self) -> None:
+            super().__init__(
+                responses=[
+                    # Call 0 (Iter 1): ends at 85% usage (3400/4000 >= 70%).
+                    MockResponse(
+                        text="iter1-high-usage",
+                        usage_details=UsageDetails(input_token_count=3300, output_token_count=100),
+                    ),
+                    # Call 1 (Iter 2 attempt 1): receives manual warning, completes body, then outgoing edge fails!
+                    MockResponse(
+                        text="iter2-edge-fail",
+                        usage_details=UsageDetails(input_token_count=3450, output_token_count=50),
+                    ),
+                    # Call 2 (Iter 2 attempt 2 after whole-activation rollback): must receive warning again, runs tool.
+                    MockResponse(
+                        tool_calls=[("work_tool", "c-work", {})],
+                        usage_details=UsageDetails(input_token_count=3450, output_token_count=30),
+                    ),
+                    # Call 3 (Iter 2 attempt 3 mid-activation resume): keeps original input, must NOT duplicate warning.
+                    MockResponse(
+                        text="iter2-recovered-ok",
+                        usage_details=UsageDetails(input_token_count=3500, output_token_count=40),
+                    ),
+                ]
+            )
+            self._failed_after_tool = False
+
+        def _call_model(self, messages: Any, **kwargs: Any) -> Any:
+            if self._call_index == 3 and not self._failed_after_tool:
+                self._failed_after_tool = True
+                raise ConnectionError("mid-activation drop after work_tool")
+            return super()._call_model(messages, **kwargs)
+
+    node_client = _WarningRollbackClient()
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client], builtin_tools=True)
+    install_tools(monkeypatch, [work_tool])
+
+    write_workflow(
+        project,
+        "manual_warn_rollback",
+        (
+            "from chrys.workflows import Retry, WorkflowBuilder\n"
+            "edge_calls = 0\n"
+            "rounds = 0\n"
+            "def check_edge(value):\n"
+            "    global edge_calls\n"
+            "    edge_calls += 1\n"
+            "    if edge_calls == 2:\n"
+            "        raise RuntimeError('iter2 outgoing boom')\n"
+            "    return True\n"
+            "def stop(value):\n"
+            "    global rounds\n"
+            "    rounds += 1\n"
+            "    return rounds >= 2\n"
+            "wf = WorkflowBuilder('manual warn rollback')\n"
+            "def body(scope):\n"
+            f"    coder = scope.agent('coder', profile={PROFILE!r}, context_mode='loop', "
+            "retry=Retry(max_attempts=3, backoff=0))\n"
+            "    sink = scope.python('sink', lambda v: v.text)\n"
+            "    scope.edge(coder, sink, when=check_edge)\n"
+            "    return coder, sink\n"
+            "loop = wf.loop('L', body=body, until=stop, max_iterations=2)\n"
+            "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
+        ).encode(),
+    )
+
+    host = make_host(
+        tmp_path,
+        project=project,
+        profiles=[profile],
+        models=[model],
+        settings=Settings(model_profile="manual-4k-rollback", warn_threshold_pct=0.70, max_transient_retries=0),
+        allow_user_interaction=True,
+    )
+    retried_edges = 0
+
+    async def _retry_on_awaiting(event: WorkflowNodeStateChanged) -> None:
+        nonlocal retried_edges
+        if event.state == "awaiting_retry" and event.node_id == "coder":
+            retried_edges += 1
+            await host.event_bus.publish(
+                WorkflowNodeRetryRequest(
+                    run_id=event.run_id,
+                    node_id=event.node_id,
+                    activation_id=event.activation_id,
+                    request_id=f"retry-warn-{retried_edges}",
+                    expected_failed_attempt=event.attempt,
+                    session_id=event.session_id,
+                )
+            )
+
+    await host.event_bus.subscribe(WorkflowNodeStateChanged, _retry_on_awaiting)
+    try:
+        await confirm(host, "manual_warn_rollback")
+        result, _events = await asyncio.wait_for(
+            run(host, "manual_warn_rollback", input_text="go"), timeout=ENGINE_TURN_TIMEOUT
+        )
+    finally:
+        await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _retry_on_awaiting)
+        await host.shutdown()
+
+    assert result.outcome is RunOutcome.COMPLETED
+    assert result.outputs[0].value.text == "iter2-recovered-ok"
+    assert retried_edges == 1
+    assert work_calls == 1
+    assert len(node_client.call_history) == 4
+
+    def _warning_count(call_idx: int) -> int:
+        return sum(text.count(CONTEXT_USAGE_WARNING_MANUAL) for text in _user_texts(node_client.call_history[call_idx]))
+
+    # Call 0 (Iter 1): no warning yet.
+    assert _warning_count(0) == 0
+    # Call 1 (Iter 2 attempt 1 before outgoing failure): warning shown once.
+    assert _warning_count(1) == 1
+    # Call 2 (Iter 2 attempt 2 fresh rerun after whole-activation rollback): warning restored and shown once!
+    assert _warning_count(2) == 1
+    # Call 3 (Iter 2 attempt 3 mid-activation resume keeping original input): warning still appears once, not duplicated!
+    assert _warning_count(3) == 1

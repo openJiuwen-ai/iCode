@@ -224,6 +224,7 @@ class LoopActivationCheckpoint:
     resources: AgentNodeResources
     history_snapshot: HistorySnapshot
     spill_record_ids: frozenset[str] | None
+    warning_armed: bool = True
     _active: bool = True
     _rollback_task: asyncio.Task[Any] | None = None
 
@@ -241,6 +242,7 @@ class LoopActivationCheckpoint:
         """Restore history, discard failed folds, roll back Phase-4 spills cancel-safely, and invalidate extensions."""
         self.parts.backend.restore(self.history_snapshot, discard_published_folds=True)
         self.parts.history.recorder.reset()
+        self.parts.reminder.sources.context_warning.restore_armed(self.warning_armed)
         self.parts.approval.end_turn()
         if (
             self.resources.spill_quota is not None
@@ -465,6 +467,7 @@ class LoopNodeSession:
                 resources=self._resources,
                 history_snapshot=history_snapshot,
                 spill_record_ids=spill_record_ids,
+                warning_armed=parts.reminder.sources.context_warning.armed,
             )
             conversation_unbind = conversation.bind_operation(host)
         except BaseException:
