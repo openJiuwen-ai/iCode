@@ -578,19 +578,78 @@ def test_scan_excludes_default_dirs(tmp_path: Path) -> None:
     assert paths[0].endswith("main.py")
 
 
-def test_scan_respects_max_depth(root: Path) -> None:
-    """Files beyond max_depth are not discovered."""
+def test_scan_respects_max_depth(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Files up to and including max_depth are discovered; deeper directories are never descended."""
     (root / "top.txt").write_text("x")
-    deep = root / "a" / "b" / "c"
-    deep.mkdir(parents=True)
+    child_dir = root / "a"
+    child_dir.mkdir()
+    (child_dir / "child.txt").write_text("x")
+    grandchild_dir = child_dir / "b"
+    grandchild_dir.mkdir()
+    (grandchild_dir / "grandchild.txt").write_text("x")
+    deep = grandchild_dir / "c"
+    deep.mkdir()
     (deep / "deep.txt").write_text("x")
 
+    # max_depth=0 scans root directory files only.
+    root_only = WorkspaceScanner(str(root), max_depth=0).scan()
+    root_rel = {os.path.relpath(p, str(root)) for p in root_only}
+    assert root_rel == {"top.txt"}
+
+    # Track directories passed to os.scandir so pruning at depth == max_depth is verified.
+    visited_dirs: list[str] = []
+    real_scandir = os.scandir
+
+    def spy_scandir(path: os.PathLike[str] | str = "."):
+        visited_dirs.append(os.path.normpath(os.fspath(path)))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", spy_scandir)
+
+    # max_depth=1 includes depth-0 and depth-1 files only, never descending into a/b.
     scanner = WorkspaceScanner(str(root), max_depth=1)
     result = scanner.scan()
 
     rel_paths = {os.path.relpath(p, str(root)) for p in result}
-    assert "top.txt" in rel_paths
-    assert not any("deep.txt" in p for p in rel_paths)
+    assert rel_paths == {"top.txt", os.path.join("a", "child.txt")}
+    assert os.path.normpath(str(grandchild_dir)) not in visited_dirs
+
+
+def test_scan_respects_max_depth_at_filesystem_root(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Depth calculation must remain accurate when scan root ends with os.sep (e.g. '/' or 'C:\\')."""
+    (root / "top.txt").write_text("x")
+    (root / "a").mkdir()
+    (root / "a" / "child.txt").write_text("x")
+    (root / "a" / "b").mkdir()
+    (root / "a" / "b" / "grandchild.txt").write_text("x")
+
+    fs_root = os.path.abspath(os.sep)
+    assert fs_root.endswith(os.sep)
+
+    # Map virtual paths under fs_root back to real files in tmp_path so os.walk + os.lstat run unmodified.
+    real_root = os.path.normpath(str(root))
+    real_walk = os.walk
+    real_lstat = os.lstat
+
+    def virtual_walk(top: str, **kwargs: object):
+        assert top == fs_root
+        for dirpath, dirnames, filenames in real_walk(real_root, **kwargs):
+            rel = os.path.relpath(dirpath, real_root)
+            virtual_dir = fs_root if rel == "." else os.path.join(fs_root, rel)
+            yield virtual_dir, dirnames, filenames
+
+    def virtual_lstat(path: str):
+        assert path.startswith(fs_root)
+        return real_lstat(os.path.join(real_root, path[len(fs_root) :]))
+
+    monkeypatch.setattr(os, "walk", virtual_walk)
+    monkeypatch.setattr(os, "lstat", virtual_lstat)
+
+    result = WorkspaceScanner(fs_root, max_depth=1).scan()
+    assert set(result.keys()) == {
+        os.path.join(fs_root, "top.txt"),
+        os.path.join(fs_root, "a", "child.txt"),
+    }
 
 
 def test_scan_respects_gitignore(root: Path) -> None:
