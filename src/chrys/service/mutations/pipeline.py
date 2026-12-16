@@ -273,9 +273,12 @@ def _track_shell_scan_before(
     # Keep a directory alias's children attached to the directory observed
     # before execution. Unlinking/retargeting the alias does not delete them.
     directory_targets = {path: os.path.realpath(path) for path in target_paths if os.path.isdir(path)}
-    # For moves into existing directories the detector supplies the
-    # actual child target. Siblings do not belong to that move.
-    move_destinations.difference_update(directory_targets.keys() - removed)
+    # Only drop a container for which the detector supplied a child.
+    # The child itself can be an empty directory replaced by the move.
+    containers = {os.path.dirname(path) for path in move_destinations}
+    move_destinations = {
+        path for path in move_destinations if path in removed or directory_targets.get(path) not in containers
+    }
     scan_targets = [directory_targets.get(path, path) for path in target_paths]
     # Observe the link itself separately from the original directory's children.
     aliases = {path for path in directory_targets if os.path.islink(path)}

@@ -586,6 +586,38 @@ async def test_earlier_child_snapshot_cannot_overwrite_moved_directory(
 
 
 @pytest.mark.parametrize("use_git", [False, True])
+async def test_move_into_existing_empty_child_directory(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], use_git: bool
+) -> None:
+    repo = git_repo_factory(tmp_path / "repo") if use_git else tmp_path / "repo"
+    current, dest = repo / "current", repo / "dest"
+    source, saved = current / "sub" / "config", dest / "sub" / "config"
+    source.parent.mkdir(parents=True)
+    saved.parent.mkdir(parents=True)
+    (repo / "release").mkdir()
+    source.write_bytes(b"only copy")
+    saved.write_bytes(b"old")
+    if use_git:
+        _commit_tree(repo)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    context = await prepare_mutation_tracking(
+        tracker, "shell", {"command": "rm dest/sub/config"}, "rm", True, str(repo)
+    )
+    saved.unlink()
+    await finalize_mutation_tracking(tracker, context, "rm")
+    command = "mv current/sub dest && mv current previous && ln -s release current"
+    context = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "mv", True, str(repo))
+    saved.parent.rmdir()
+    source.parent.rename(saved.parent)
+    current.rename(repo / "previous")
+    symlink_or_skip(current, Path("release"), target_is_directory=True)
+    await finalize_mutation_tracking(tracker, context, "mv")
+    tracker.rollback_turns({1})
+    assert saved.read_bytes() == b"only copy"
+
+
+@pytest.mark.parametrize("use_git", [False, True])
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.parametrize("blocked_by", ["redirect", "policy"])
 async def test_recreated_move_source_unrestorable(
