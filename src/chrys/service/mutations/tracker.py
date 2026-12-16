@@ -1392,7 +1392,6 @@ class MutationTracker:
         moves: list[RollbackMove] = []
         blocked_entries = {path for path in earliest if not is_physical_route(os.path.dirname(path))}
         poisoned: set[str] = set()
-        unavailable_copies: set[str] = set()
         vacated: set[str] = set()
         last_after: dict[str, SnapshotSkipReason | None] = {}
         for turn in periods:
@@ -1429,7 +1428,6 @@ class MutationTracker:
                         unavailable = True
                 if unavailable:
                     poisoned.update(move.destinations)
-                    unavailable_copies.update(move.destinations)
             poisoned.update(protected)
             for m in turn.mutations:
                 path = aliases.get(m.path, m.path)
@@ -1439,10 +1437,6 @@ class MutationTracker:
                 if m.old_path:
                     vacated.add(aliases.get(m.old_path, m.old_path))
 
-        if unavailable_copies:
-            # If B was moved to C to make room for A, failing to restore
-            # A means B must stay put and C still holds B's original.
-            poisoned.update(_MoveDependencies(moves).follow(unavailable_copies))
         unrecoverable_policy_escape = any(
             (snap := earliest.get(path)) is not None and not snap.restorable for path in vacated
         )
@@ -1451,6 +1445,10 @@ class MutationTracker:
                 after_skip = last_after.get(path)
                 if after_skip is not None:
                     poisoned.add(path)
+        if poisoned:
+            # If B was moved to C to make room for A, preserving B also
+            # requires keeping C. Include directory moves and policy skips.
+            poisoned.update(_MoveDependencies(moves).follow(poisoned))
         # Another session's changes are excluded even if their backups are intact.
         # The availability of those backups cannot determine whether ours are recoverable.
         owned_paths = changed - foreign_touched

@@ -214,6 +214,29 @@ async def test_displaced_copy_requires_restorable_source(repo: Path, tracker: Mu
     assert displaced.read_bytes() == b"prior"
 
 
+@pytest.mark.parametrize(("use_git", "reason"), [(False, "switch"), (False, "binary"), (True, "opaque")])
+async def test_displaced_copy_of_protected_destination(repo: Path, tracker: MutationTracker, reason: str) -> None:
+    saved, displaced = repo / "saved", repo / "displaced"
+    source = repo / "current/config"
+    if reason == "binary":
+        source.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x01\x00")
+    payload = source.read_bytes()
+    await _run(tracker, repo, "mv saved displaced", lambda: saved.rename(displaced), "vacate")
+
+    def move() -> None:
+        source.rename(saved)
+        if reason != "binary":
+            _switch(repo)
+
+    command = "mv current/config saved" + (" && " + _SWITCH if reason == "switch" else "")
+    if reason == "opaque":
+        command = "./switch"
+    await _run(tracker, repo, command, move, "move")
+    _resume(tracker).rollback_turns({1})
+    assert saved.read_bytes() == payload
+    assert displaced.read_bytes() == b"prior"
+
+
 @pytest.mark.parametrize("use_git", [False])
 async def test_long_link_restore(repo: Path, tracker: MutationTracker) -> None:
     source = repo / "current" / ("a" * 230)
