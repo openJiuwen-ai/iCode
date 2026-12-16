@@ -530,6 +530,54 @@ async def test_move_over_existing_file_with_redirected_source(
 
 
 @pytest.mark.parametrize("use_git", [False, True])
+@pytest.mark.parametrize("existing_dir", [False, True])
+async def test_earlier_child_snapshot_cannot_overwrite_moved_directory(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], use_git: bool, existing_dir: bool
+) -> None:
+    repo = git_repo_factory(tmp_path / "repo") if use_git else tmp_path / "repo"
+    current, dest = repo / "current", repo / "dest"
+    current.mkdir(parents=True)
+    dest.mkdir()
+    (repo / "release").mkdir()
+    (current / "config").write_bytes(b"only copy")
+    saved = dest / "config"
+    saved.write_bytes(b"old")
+    sibling = dest / "note" if existing_dir else repo / "dest-other"
+    sibling.write_bytes(b"before")
+    if use_git:
+        _commit_tree(repo)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    first = (
+        "echo touched > dest/config && echo edited > dest/note"
+        if existing_dir
+        else "rm -rf dest && echo edited > dest-other"
+    )
+    context = await prepare_mutation_tracking(tracker, "shell", {"command": first}, "edit", True, str(repo))
+    sibling.write_bytes(b"edited")
+    if existing_dir:
+        saved.write_bytes(b"touched")
+    else:
+        saved.unlink()
+        dest.rmdir()
+    await finalize_mutation_tracking(tracker, context, "edit")
+    move = "mv current/config dest && mv current previous" if existing_dir else "mv current dest"
+    command = move + " && ln -s release current"
+    context = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "mv", True, str(repo))
+    if existing_dir:
+        (current / "config").replace(saved)
+        current.rename(repo / "previous")
+    else:
+        current.rename(dest)
+    symlink_or_skip(current, Path("release"), target_is_directory=True)
+    await finalize_mutation_tracking(tracker, context, "mv")
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    tracker.rollback_turns({1})
+    assert saved.read_bytes() == b"only copy"
+    assert sibling.read_bytes() == b"before"
+
+
+@pytest.mark.parametrize("use_git", [False, True])
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.parametrize("blocked_by", ["redirect", "policy"])
 async def test_recreated_move_source_unrestorable(

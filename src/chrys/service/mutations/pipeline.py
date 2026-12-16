@@ -254,6 +254,7 @@ def _track_shell_scan_before(
     target_paths = []
     move_paths = set()
     move_destinations = set()
+    removed = set()
     for path, operation in targets:
         if _is_background_task_file(tracker, path):
             continue
@@ -263,6 +264,8 @@ def _track_shell_scan_before(
             move_paths.add(fold_case(path))
         if operation is MutationOp.MOVE:
             move_destinations.add(path)
+        elif operation is MutationOp.DELETE:
+            removed.add(path)
 
     if not target_paths:
         return None
@@ -270,6 +273,9 @@ def _track_shell_scan_before(
     # Keep a directory alias's children attached to the directory observed
     # before execution. Unlinking/retargeting the alias does not delete them.
     directory_targets = {path: os.path.realpath(path) for path in target_paths if os.path.isdir(path)}
+    # For moves into existing directories the detector supplies the
+    # actual child target. Siblings do not belong to that move.
+    move_destinations.difference_update(directory_targets.keys() - removed)
     scan_targets = [directory_targets.get(path, path) for path in target_paths]
     # Observe the link itself separately from the original directory's children.
     aliases = {path for path in directory_targets if os.path.islink(path)}
@@ -976,7 +982,8 @@ def _settle_shell_observations(
             # Dropping an unsafe observation alone would still let an
             # earlier write roll back over the only copy of a moved file.
             if protected and (period := tracker.current_period) is not None:
-                period.protected_move_destinations.update(protected)
+                for path in sorted(protected):
+                    period.protected_move_destinations.setdefault(path, len(period.mutations))
             if before is not None and before.move_destinations:
                 for mutation in mutations:
                     mutation.independent_edit = mutation.path in before.independent_edits

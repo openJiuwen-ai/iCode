@@ -101,16 +101,16 @@ def _rollback_aliases(periods: list[MutationPeriod]) -> dict[str, str]:
     return aliases
 
 
-def _rollback_moves(period: MutationPeriod, aliases: dict[str, str]) -> Iterator[RollbackMove]:
+def _rollback_moves(period: MutationPeriod, aliases: dict[str, str]) -> Iterator[tuple[int, RollbackMove]]:
     """Group decomposed moves in execution order, regardless of scan order."""
-    calls: dict[tuple[str, str | None], RollbackMove] = {}
-    for m in period.mutations:
+    calls: dict[tuple[str, str | None], tuple[int, RollbackMove]] = {}
+    for index, m in enumerate(period.mutations):
         if m.independent_edit:
             continue
         call = (m.tool_call_id, m.tool_operation_id)
         if call not in calls:
-            calls[call] = RollbackMove()
-        move = calls[call]
+            calls[call] = index, RollbackMove()
+        _, move = calls[call]
         path = aliases.get(m.path, m.path)
         if m.operation is not MutationOp.DELETE:
             move.destinations.add(path)
@@ -119,13 +119,35 @@ def _rollback_moves(period: MutationPeriod, aliases: dict[str, str]) -> Iterator
         elif m.operation is not MutationOp.CREATE or m.after_skip is SnapshotSkipReason.UNREADABLE:
             # Moving then recreating the source looks like a MODIFY.
             move.sources.add(path)
-    for move in calls.values():
+    for index, move in calls.values():
         if not move.destinations:
             continue
         if len(move.destinations) == 1:
             move.sources.difference_update(move.destinations)
         if move.sources:
-            yield move
+            yield index, move
+
+
+def _protected_move_paths(period: MutationPeriod, earliest: dict[str, FileSnapshot]) -> dict[str, int]:
+    """A moved directory can replace any earlier snapshot under its new name."""
+    roots = period.protected_move_destinations
+    if not roots:
+        return {}
+    candidates: dict[str, list[str]] = {}
+    for root in roots:
+        candidates.setdefault(spelling_key(root), []).append(root)
+    protected: dict[str, int] = {}
+    for path in earliest:
+        entry = path
+        while entry:
+            for root in candidates.get(spelling_key(entry), ()):
+                if root == entry or same_directory_entry(root, entry):
+                    protected[path] = min(protected.get(path, roots[root]), roots[root])
+            parent = os.path.dirname(entry)
+            if parent == entry:
+                break
+            entry = parent
+    return protected
 
 
 class _ProvenanceBadges:
@@ -1290,9 +1312,9 @@ class MutationTracker:
         vacated: set[str] = set()
         last_after: dict[str, SnapshotSkipReason | None] = {}
         for turn in periods:
-            poisoned.update(aliases.get(path, path) for path in turn.protected_move_destinations)
+            protected = _protected_move_paths(turn, earliest)
             paired = {aliases.get(m.old_path, m.old_path) for m in turn.mutations if m.old_path}
-            for move in _rollback_moves(turn, aliases):
+            for index, move in _rollback_moves(turn, aliases):
                 moves.append(move)
                 unavailable = False
                 for path in move.sources:
@@ -1312,10 +1334,12 @@ class MutationTracker:
                         # Only explicit moves carry that reason across paths.
                         or (path in paired and (not src.restorable or self._snapshot_blob_missing(src, blob_cache)))
                         or path in poisoned
+                        or (path in protected and protected[path] <= index)
                     ):
                         unavailable = True
                 if unavailable:
                     poisoned.update(move.destinations)
+            poisoned.update(protected)
             for m in turn.mutations:
                 path = aliases.get(m.path, m.path)
                 if m.operation is MutationOp.DELETE or m.after_skip is SnapshotSkipReason.UNREADABLE:

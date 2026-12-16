@@ -714,7 +714,7 @@ class TurnMutations:
     turn_id: int
     mutations: list[FileMutation] = field(default_factory=list)
     detection_truncated: bool = False
-    protected_move_destinations: set[str] = field(default_factory=set)
+    protected_move_destinations: dict[str, int] = field(default_factory=dict)
 
     @property
     def period_index(self) -> int:
@@ -737,7 +737,7 @@ class TurnMutations:
     def from_dict(cls, d: dict[str, Any]) -> TurnMutations:
         return cls(
             turn_id=d["turn_id"],
-            protected_move_destinations=set(d.get("protected_move_destinations", ())),
+            protected_move_destinations=_read_protected_moves(d),
             mutations=[FileMutation.from_dict(m) for m in d.get("mutations", [])],
             detection_truncated=bool(d.get("detection_truncated", False)),
         )
@@ -755,7 +755,7 @@ class RunMutations:
     period_index: int
     mutations: list[FileMutation] = field(default_factory=list)
     detection_truncated: bool = False
-    protected_move_destinations: set[str] = field(default_factory=set)
+    protected_move_destinations: dict[str, int] = field(default_factory=dict)
 
     @property
     def scope(self) -> WorkflowRunScope:
@@ -778,7 +778,7 @@ class RunMutations:
         return cls(
             run_id=run_id,
             period_index=index,
-            protected_move_destinations=set(data.get("protected_move_destinations", ())),
+            protected_move_destinations=_read_protected_moves(data),
             mutations=[FileMutation.from_dict(item) for item in data.get("mutations", [])],
             detection_truncated=bool(data.get("detection_truncated", False)),
         )
@@ -787,9 +787,16 @@ class RunMutations:
 type MutationPeriod = TurnMutations | RunMutations
 
 
-def _protected_moves(paths: set[str]) -> dict[str, list[str]]:
-    """Unpaired destinations can still have earlier snapshots in a rollback window."""
-    return {"protected_move_destinations": sorted(paths)} if paths else {}
+def _protected_moves(paths: dict[str, int]) -> dict[str, dict[str, int]]:
+    """Each unpaired destination starts protecting later moves at a row boundary."""
+    return {"protected_move_destinations": paths.copy()} if paths else {}
+
+
+def _read_protected_moves(data: dict[str, Any]) -> dict[str, int]:
+    paths = data.get("protected_move_destinations", {})
+    if isinstance(paths, list):
+        return dict.fromkeys(paths, 0)
+    return dict(paths)
 
 
 @dataclass
