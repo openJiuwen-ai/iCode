@@ -204,12 +204,19 @@ def _walk(root: str, max_depth: int) -> Iterator[tuple[str, str, list[str], list
 
 
 class _ScanResult(dict[str, FileStat]):
-    """Keep evidence of presence separate from the files selected by since_ns."""
+    """Keep older file stats available for comparison without returning them as matches."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.filtered_out: set[str] = set()
+        self.filtered_out: dict[str, FileStat] = {}
         self.complete = True
+
+    def copy(self) -> _ScanResult:
+        snapshot = _ScanResult()
+        snapshot.update(self)
+        snapshot.filtered_out = self.filtered_out.copy()
+        snapshot.complete = self.complete
+        return snapshot
 
 
 def _confirmed_absent(scan: dict[str, FileStat], path: str) -> bool:
@@ -268,8 +275,8 @@ class WorkspaceScanner:
                 :data:`DEFAULT_EXCLUDES`.
             gitignore: Optional gitignore filter for additional exclusion.
             max_depth: Maximum directory depth to walk (0 = root only).
-            max_files: Safety cap on the number of files to stat.  If
-                exceeded, the scan stops early and logs a warning.
+            max_files: Limit on matching files. The same limit separately
+                bounds older file stats retained for comparisons.
                 Set to 0 for unlimited (not recommended for unknown repos).
         """
         self._root = os.path.normpath(os.path.abspath(root))
@@ -295,8 +302,8 @@ class WorkspaceScanner:
 
         Args:
             since_ns: Only include files with ``mtime_ns >= since_ns`` when
-                nonzero. Pass the result directly to ``diff()`` as the after
-                scan so it can distinguish filtered files from deletions.
+                nonzero. Older stats are retained for ``diff()`` even when
+                both snapshots use a cutoff.
         """
         result = _ScanResult()
         cap = self._max_files
@@ -318,7 +325,22 @@ class WorkspaceScanner:
                 if self._deadline is not None and time.monotonic() >= self._deadline:
                     result.complete = False
                     return result
-                # Budget check
+                if fname in self._excludes:
+                    continue
+                if self._gitignore and self._gitignore.is_ignored(rel_dir + os.sep + fname if rel_dir else fname):
+                    continue
+                fpath = os.path.join(dirpath, fname)
+                entry = self._stat_file(fpath)
+                if entry is None:
+                    continue
+                if since_ns and entry.mtime_ns < since_ns:
+                    if cap and len(result.filtered_out) >= cap:
+                        result.complete = False
+                    else:
+                        result.filtered_out[fpath] = entry
+                    continue
+
+                # Only another eligible file proves the result limit truncated the scan.
                 if cap and len(result) >= cap:
                     logger.warning(
                         "WorkspaceScanner: hit max_files cap (%d) — scan truncated. "
@@ -327,35 +349,7 @@ class WorkspaceScanner:
                     )
                     result.complete = False
                     return result
-
-                fpath = os.path.join(dirpath, fname)
-
-                # Check gitignore
-                if self._gitignore and self._gitignore.is_ignored(rel_dir + os.sep + fname if rel_dir else fname):
-                    continue
-
-                # Check filename against excludes (e.g. .DS_Store, Thumbs.db)
-                if fname in self._excludes:
-                    continue
-
-                try:
-                    st = os.lstat(fpath)
-                    if not stat.S_ISREG(st.st_mode):
-                        continue
-                    if since_ns and st.st_mtime_ns < since_ns:
-                        # Bound presence tracking without consuming the budget for recent files.
-                        if cap and len(result.filtered_out) >= cap:
-                            result.complete = False
-                        else:
-                            result.filtered_out.add(fpath)
-                        continue
-                    result[fpath] = FileStat(
-                        mtime_ns=st.st_mtime_ns,
-                        size=st.st_size,
-                        mode=stat.S_IMODE(st.st_mode),
-                    )
-                except OSError as exc:
-                    _raise_scan_error(exc)
+                result[fpath] = entry
 
         return result
 
@@ -462,21 +456,25 @@ class WorkspaceScanner:
 
         - Files in *after* confirmed absent from *before* -> ``CREATE``
         - Files in *before* confirmed absent from *after* -> ``DELETE``
-        - Files in both but with changed mtime or size -> ``MODIFY``
+        - Files in both with changed mtime, size or mode -> ``MODIFY``
 
-        Filtered paths are still present. A scan that ran out of time or
-        space for results or filtered paths cannot establish absence.
-        Pass snapshots directly, as converting to plain dicts drops this
-        information. Plain dicts are treated as complete snapshots.
+        The before scan includes older stats for comparison. The after
+        cutoff selects which present files can produce CREATE or MODIFY.
+        A scan that ran out of time or space cannot establish absence.
+        Use the original snapshots or their ``.copy()`` results. Converting
+        to plain dicts discards metadata and implies complete coverage.
 
         Note: MOVE is not directly detectable from stat comparison.
         A move appears as ``DELETE`` + ``CREATE``.  Higher-level logic
         can correlate these using content hashes if needed.
         """
         changes: list[tuple[str, MutationOp]] = []
+        baseline = before
+        if isinstance(before, _ScanResult) and before.filtered_out:
+            baseline = before.filtered_out | before
 
         for path, after_stat in after.items():
-            before_stat = before.get(path)
+            before_stat = baseline.get(path)
             if before_stat is None:
                 if _confirmed_absent(before, path):
                     changes.append((path, MutationOp.CREATE))
@@ -487,6 +485,6 @@ class WorkspaceScanner:
             ):
                 changes.append((path, MutationOp.MODIFY))
 
-        changes.extend((path, MutationOp.DELETE) for path in before if _confirmed_absent(after, path))
+        changes.extend((path, MutationOp.DELETE) for path in baseline if _confirmed_absent(after, path))
 
         return changes

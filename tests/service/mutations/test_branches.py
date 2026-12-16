@@ -24,7 +24,7 @@ from chrys.service.mutations.scanner import (
     WorkspaceScanner,
 )
 from chrys.service.mutations.store import SnapshotStore
-from chrys.service.mutations.types import FileSnapshot, RestoreOutcome, SnapshotSkipReason
+from chrys.service.mutations.types import FileSnapshot, MutationOp, RestoreOutcome, SnapshotSkipReason
 from tests.support.symlinks import symlink_or_skip
 
 # ════════════════════════════ SnapshotStore ════════════════════════════
@@ -728,8 +728,6 @@ def test_scan_lstat_oserror_invalidates_scan(root: Path, monkeypatch: pytest.Mon
 
 
 def test_diff_filtered_scan_distinguishes_older_files_from_deletions(root: Path) -> None:
-    from chrys.service.mutations.types import MutationOp
-
     old, gone, edited, added = (root / name for name in ("old", "gone", "edited", "added"))
     for path in (old, gone, edited):
         path.write_bytes(b"before")
@@ -762,6 +760,59 @@ def test_diff_empty_filtered_scan_keeps_old_files(root: Path) -> None:
     assert after == {}
     assert scanner.diff(before, after) == []
     assert scanner.diff(after, before) == []
+    assert scanner.diff(before, after.copy()) == []
+    assert scanner.diff(after.copy(), before) == []
+
+
+@pytest.mark.parametrize("copy_snapshots", [False, True])
+def test_diff_two_filtered_scans_detects_changes_to_old_files(root: Path, copy_snapshots: bool) -> None:
+    edited, gone, kept, added = (root / name for name in ("edited", "gone", "kept", "added"))
+    for path in (edited, gone, kept):
+        path.write_bytes(b"old")
+        os.utime(path, (1_000_000_000, 1_000_000_000))
+    scanner = WorkspaceScanner(str(root))
+    cutoff = 2_000_000_000_000_000_000
+    before = scanner.scan(since_ns=cutoff)
+    assert before == {}
+    gone.unlink()
+    for path in (edited, added):
+        path.write_bytes(b"new")
+        os.utime(path, ns=(cutoff, cutoff))
+    after = scanner.scan(since_ns=cutoff)
+    assert set(after) == {str(edited), str(added)}
+    if copy_snapshots:
+        before, after = before.copy(), after.copy()
+    assert dict(scanner.diff(before, after)) == {
+        str(edited): MutationOp.MODIFY,
+        str(gone): MutationOp.DELETE,
+        str(added): MutationOp.CREATE,
+    }
+
+
+@pytest.mark.parametrize("trailing", ["excluded", "gitignore", "link", "old"])
+def test_diff_at_exact_file_cap_ignores_ineligible_tail(root: Path, trailing: str) -> None:
+    # os.walk visits the root file before any entries in the subdirectory.
+    first = root / "first"
+    first.write_bytes(b"visible")
+    sub = root / "sub"
+    sub.mkdir()
+    cutoff = 0
+    if trailing == "excluded":
+        (sub / ".DS_Store").touch()
+    elif trailing == "gitignore":
+        (sub / "ignored.log").touch()
+    elif trailing == "link":
+        symlink_or_skip(sub / "link", first)
+    else:
+        old = sub / "old"
+        old.touch()
+        os.utime(old, (1_000_000_000, 1_000_000_000))
+        cutoff = first.stat().st_mtime_ns
+    scanner = WorkspaceScanner(str(root), max_files=1, gitignore=GitignoreFilter(["*.log"]))
+    before = scanner.scan(since_ns=cutoff)
+    second = first.rename(root / "second")
+    after = scanner.scan(since_ns=cutoff)
+    assert dict(scanner.diff(before, after)) == {str(first): MutationOp.DELETE, str(second): MutationOp.CREATE}
 
 
 @pytest.mark.parametrize("limit", ["files", "time", "filtered"])
@@ -769,12 +820,27 @@ def test_diff_does_not_infer_absence_from_partial_scan(root: Path, limit: str) -
     for name in ("one", "two", "three"):
         (root / name).write_bytes(b"old")
     full = WorkspaceScanner(str(root)).scan()
-    scanner = WorkspaceScanner(str(root), max_files=1, deadline=0 if limit == "time" else None)
+    scanner = WorkspaceScanner(str(root), max_files=1, deadline=float("-inf") if limit == "time" else None)
     cutoff = max(entry.mtime_ns for entry in full.values()) + 1 if limit == "filtered" else 0
     partial = scanner.scan(since_ns=cutoff)
     assert len(partial) == (1 if limit == "files" else 0)
     assert scanner.diff(full, partial) == []
     assert scanner.diff(partial, full) == []
+    assert scanner.diff(full, partial.copy()) == []
+    assert scanner.diff(partial.copy(), full) == []
+
+
+def test_diff_partial_copy_retains_changes_to_observed_files(root: Path) -> None:
+    edited = root / "edited"
+    edited.write_bytes(b"before")
+    sub = root / "sub"
+    sub.mkdir()
+    (sub / "unseen").touch()
+    scanner = WorkspaceScanner(str(root), max_files=1)
+    before = scanner.scan().copy()
+    edited.write_bytes(b"changed")
+    after = scanner.scan().copy()
+    assert dict(scanner.diff(before, after)) == {str(edited): MutationOp.MODIFY}
 
 
 def test_scan_max_files_cap_warns_and_returns_partial(root: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -922,8 +988,6 @@ def test_stat_file_helper_oserror_returns_none() -> None:
 
 
 def test_diff_detects_all_three_ops() -> None:
-    from chrys.service.mutations.types import MutationOp
-
     before = {"a": FileStat(100, 10), "b": FileStat(100, 10)}
     after = {"a": FileStat(100, 10), "b": FileStat(200, 20), "c": FileStat(100, 5)}
     changes = dict(WorkspaceScanner.diff(before, after))
@@ -934,8 +998,6 @@ def test_diff_detects_all_three_ops() -> None:
 
 
 def test_diff_detects_delete() -> None:
-    from chrys.service.mutations.types import MutationOp
-
     before = {"gone.txt": FileStat(1, 1)}
     after: dict[str, FileStat] = {}
     changes = dict(WorkspaceScanner.diff(before, after))
