@@ -177,6 +177,7 @@ class FileStat:
     mtime_ns: int
     size: int
     mode: int = 0
+    link_target: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -190,7 +191,7 @@ class FileStat:
 _DEFAULT_MAX_FILES = 50_000
 
 
-def _walk(root: str, max_depth: int) -> Iterator[tuple[str, str, list[str], list[str]]]:
+def _walk(root: str, max_depth: int, *, capture_links: bool = False) -> Iterator[tuple[str, str, list[str], list[str]]]:
     """Yield directories through max_depth, pruning before os.walk opens the next level."""
     if max_depth < 0:
         return
@@ -198,6 +199,10 @@ def _walk(root: str, max_depth: int) -> Iterator[tuple[str, str, list[str], list
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_raise_scan_error):
         rel_dir = dirpath[prefix_len:]
         depth = rel_dir.count(os.sep) + 1 if rel_dir else 0
+        if capture_links:
+            # Directory links are in dirnames. Let the same lstat filter
+            # distinguish them from real directories and surface I/O errors.
+            filenames.extend(dirnames)
         if depth >= max_depth:
             dirnames.clear()
         yield dirpath, rel_dir, dirnames, filenames
@@ -361,7 +366,9 @@ class WorkspaceScanner:
 
         return result
 
-    def scan_paths(self, paths: list[str], *, shallow_depth: int = 1) -> dict[str, FileStat]:
+    def scan_paths(
+        self, paths: list[str], *, shallow_depth: int = 1, capture_links: bool = False
+    ) -> dict[str, FileStat]:
         """Stat specific files or shallow-scan specific directories.
 
         Unlike :meth:`scan`, this does NOT walk the full workspace tree.
@@ -379,9 +386,11 @@ class WorkspaceScanner:
             shallow_depth: When a path is a directory, how many levels
                 deep to walk (1 = immediate children only, 0 skips
                 directory contents). Explicit files are always checked.
+            capture_links: Record link entries themselves for shell backups.
+                The caller resolves any initial directory aliases before scanning.
 
         Returns:
-            ``{abs_path: stat}`` for all discovered regular files.
+            ``{abs_path: stat}`` for regular files and any requested link entries.
         """
         result: dict[str, FileStat] = {}
 
@@ -396,7 +405,7 @@ class WorkspaceScanner:
             except OSError as exc:
                 _raise_scan_error(exc)
                 continue
-            if stat.S_ISLNK(entry.st_mode):
+            if stat.S_ISLNK(entry.st_mode) and not capture_links:
                 # Preserve explicit directory aliases as scan roots. A file
                 # link is still excluded by _stat_file; nested directory
                 # links remain excluded by walk(followlinks=False).
@@ -405,20 +414,20 @@ class WorkspaceScanner:
                 except OSError as exc:
                     _raise_scan_error(exc)
                     continue
-            if stat.S_ISREG(entry.st_mode):
-                fs = self._stat_file(abs_path)
+            if stat.S_ISREG(entry.st_mode) or (capture_links and stat.S_ISLNK(entry.st_mode)):
+                fs = self._stat_file(abs_path, capture_links=capture_links)
                 if fs is not None:
                     result[abs_path] = fs
 
             elif stat.S_ISDIR(entry.st_mode):
-                for dirpath, _, dirnames, filenames in _walk(abs_path, shallow_depth - 1):
+                for dirpath, _, dirnames, filenames in _walk(abs_path, shallow_depth - 1, capture_links=capture_links):
                     # Still respect excludes within the shallow walk
                     dirnames[:] = [d for d in dirnames if d not in self._excludes]
                     for fname in filenames:
                         if fname in self._excludes:
                             continue
                         fpath = os.path.join(dirpath, fname)
-                        fs = self._stat_file(fpath)
+                        fs = self._stat_file(fpath, capture_links=capture_links)
                         if fs is not None:
                             result[fpath] = fs
 
@@ -427,16 +436,18 @@ class WorkspaceScanner:
         return result
 
     @staticmethod
-    def _stat_file(fpath: str) -> FileStat | None:
-        """Stat a regular file; return None only for absent or excluded entries."""
+    def _stat_file(fpath: str, *, capture_links: bool = False) -> FileStat | None:
+        """Stat a regular file or an opted-in link without following it."""
         try:
             st = os.lstat(fpath)
-            if not stat.S_ISREG(st.st_mode):
+            link = capture_links and stat.S_ISLNK(st.st_mode)
+            if not link and not stat.S_ISREG(st.st_mode):
                 return None
             return FileStat(
                 mtime_ns=st.st_mtime_ns,
                 size=st.st_size,
                 mode=stat.S_IMODE(st.st_mode),
+                link_target=os.readlink(fpath) if link else None,
             )
         except OSError as exc:
             _raise_scan_error(exc)
@@ -490,6 +501,7 @@ class WorkspaceScanner:
                 before_stat.mtime_ns != after_stat.mtime_ns
                 or before_stat.size != after_stat.size
                 or before_stat.mode != after_stat.mode
+                or before_stat.link_target != after_stat.link_target
             ):
                 changes.append((path, MutationOp.MODIFY))
 

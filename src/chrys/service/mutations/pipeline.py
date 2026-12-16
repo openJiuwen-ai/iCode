@@ -47,6 +47,8 @@ if TYPE_CHECKING:
 
     from chrys.service.mutations.coordination import MutationCoordinator
     from chrys.service.mutations.git_calibrator import GitDiffCalibrator
+    from chrys.service.mutations.scanner import FileStat
+    from chrys.service.mutations.store import FileProbe
     from chrys.service.mutations.tracker import MutationTracker, ShellBackup, ShellCapture
     from chrys.service.mutations.types import FileMutation
 
@@ -77,7 +79,7 @@ class MutationContext:
     implicit_detection: bool = False
     shell_capture: ShellCapture | None = None
     shell_recorded: bool = False
-    shell_scan_before: dict | None = None
+    shell_scan_before: _ShellScanBefore | None = None
     git_calibrator: GitDiffCalibrator | None = None
     # Cross-session coordination: the observation window advertised for
     # this call (shell/implicit only) and when it was opened.  The open
@@ -127,6 +129,22 @@ class _ShellObservation:
     # the old tree (None = unprovable).
     before_symlink: bool = False
     before_symlink_dir: bool | None = None
+
+
+@dataclass(frozen=True)
+class _ShellScanBefore:
+    cwd: str
+    targets: list[str]
+    directories: set[str]
+    scan: dict[str, FileStat] | None
+    probes: dict[str, FileProbe]
+
+
+@dataclass
+class _ShellScanResult:
+    observations: list[_ShellObservation] = field(default_factory=list)
+    truncated: bool = False
+    redirected: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -218,7 +236,7 @@ def observe_file_writes(
 
 def _track_shell_scan_before(
     tracker: MutationTracker, args: dict, workspace_cwd: str | None, capture: ShellCapture | None
-) -> dict | None:
+) -> _ShellScanBefore | None:
     """Pre-snapshot likely mutation targets before shell command execution."""
     from chrys.service.mutations.detector import ShellMutationDetector
     from chrys.service.mutations.git_state import entry_display_path
@@ -236,15 +254,17 @@ def _track_shell_scan_before(
 
     # Keep a directory alias's children attached to the directory observed
     # before execution. Unlinking/retargeting the alias does not delete them.
-    directory_targets = {path for path in target_paths if os.path.isdir(path)}
-    scan_targets = [os.path.realpath(path) if path in directory_targets else path for path in target_paths]
+    directory_targets = {path: os.path.realpath(path) for path in target_paths if os.path.isdir(path)}
+    scan_targets = [directory_targets.get(path, path) for path in target_paths]
+    directories = set(directory_targets.values())
     scanner = WorkspaceScanner(cwd)
     try:
-        scan = scanner.scan_paths(scan_targets)
+        scan = scanner.scan_paths(scan_targets, capture_links=True)
     except OSError:
         logger.debug("Shell before-scan failed", exc_info=True)
         tracker.note_shell_detection_truncated(capture)
-        return None
+        # Retain the physical routes even when only Git can supply candidates.
+        return _ShellScanBefore(cwd, scan_targets, directories, None, {})
     # Explicit file/missing/link targets refresh the hash chain independently
     # of the child budget. save() validates their existence; directory links
     # need their own entry backup as well as their children's stable scan.
@@ -270,19 +290,41 @@ def _track_shell_scan_before(
     probes = {path: tracker.store.probe(path) for path in probe_targets}
     if any(probe.skip_reason is SnapshotSkipReason.UNREADABLE for probe in probes.values()):
         tracker.note_shell_detection_truncated(capture)
-    return {"scan": scan, "targets": scan_targets, "cwd": cwd, "probes": probes}
+    return _ShellScanBefore(cwd, scan_targets, directories, scan, probes)
 
 
-def _track_shell_scan_after(before_info: dict, tracker: MutationTracker) -> tuple[list[_ShellObservation], bool]:
+def _track_shell_scan_after(before_info: _ShellScanBefore, tracker: MutationTracker) -> _ShellScanResult:
     """Collect targeted file changes after shell command execution."""
+    from chrys.service.mutations.git_state import entry_display_path
     from chrys.service.mutations.scanner import WorkspaceScanner
 
-    target_paths = before_info["targets"]
-    cwd = before_info["cwd"]
-
-    scanner = WorkspaceScanner(cwd)
-    after_scan = scanner.scan_paths(target_paths)
-    changes = WorkspaceScanner.diff(before_info["scan"], after_scan)
+    target_paths = before_info.targets
+    before_scan = before_info.scan
+    probes = before_info.probes
+    # Target parents were resolved before execution. A replacement link
+    # redirects both child reads and any eventual rollback through that path.
+    redirected_parents = {
+        path for path in target_paths if os.path.normcase(entry_display_path(path)) != os.path.normcase(path)
+    }
+    redirected = bool(redirected_parents) or any(
+        os.path.islink(path) or os.path.normcase(os.path.realpath(path)) != os.path.normcase(path)
+        for path in before_info.directories
+    )
+    if before_scan is None:
+        return _ShellScanResult(truncated=True, redirected=redirected)
+    if redirected:
+        # An apparent creation elsewhere can be the only remaining copy of
+        # a moved child. Keep only independently backed-up explicit edits.
+        probes = {path: probe for path, probe in probes.items() if probe.existed and path not in redirected_parents}
+        target_paths = list(probes)
+        before_scan = {path: entry for path, entry in before_scan.items() if path in probes}
+    scanner = WorkspaceScanner(before_info.cwd)
+    try:
+        after_scan = scanner.scan_paths(target_paths, shallow_depth=0 if redirected else 1, capture_links=True)
+    except OSError:
+        logger.debug("Shell after-scan failed", exc_info=True)
+        return _ShellScanResult(truncated=True, redirected=redirected)
+    changes = WorkspaceScanner.diff(before_scan, after_scan)
 
     # A stat diff cannot see an in-place rewrite that keeps both size and
     # mtime_ns (coarse-timestamp filesystems reuse the previous tick). Compare
@@ -290,8 +332,8 @@ def _track_shell_scan_after(before_info: dict, tracker: MutationTracker) -> tupl
     # rewrites into MODIFY observations. Unreadable endpoints make detection
     # incomplete; policy-skipped endpoints stay unclaimed without a warning.
     changed_paths = {path for path, _ in changes}
-    truncated = False
-    for path, before_probe in before_info["probes"].items():
+    truncated = redirected
+    for path, before_probe in probes.items():
         if path in changed_paths or not before_probe.content_hash:
             continue
         after_probe = tracker.store.probe(path)
@@ -300,7 +342,7 @@ def _track_shell_scan_after(before_info: dict, tracker: MutationTracker) -> tupl
         if after_probe.content_hash and after_probe.content_hash != before_probe.content_hash:
             changes.append((path, MutationOp.MODIFY))
 
-    return [_ShellObservation(path=path, operation=operation) for path, operation in changes], truncated
+    return _ShellScanResult([_ShellObservation(path, op) for path, op in changes], truncated, redirected)
 
 
 def _git_calibration_scope_paths(cwd: str, workspace_cwd: str | None) -> list[str]:
@@ -816,18 +858,13 @@ async def _record_completed_shell(
     loop = asyncio.get_running_loop()
     # Collect per-command observations before recording. Targeted scan rows
     # own the worktree endpoint; Git fills only paths that scan did not see.
-    observations: list[_ShellObservation] = []
-    truncated = False
+    result = _ShellScanResult()
     if ctx.shell_scan_before is not None:
-        try:
-            observations, truncated = await loop.run_in_executor(
-                None, ctx.observe(_track_shell_scan_after), ctx.shell_scan_before, tracker
-            )
-        except OSError:
-            logger.debug("Shell after-scan failed", exc_info=True)
-            truncated = True
+        result = await loop.run_in_executor(None, ctx.observe(_track_shell_scan_after), ctx.shell_scan_before, tracker)
 
-    if ctx.git_calibrator is not None:
+    # Git also reports the old child paths through the replaced directory.
+    observations, truncated = result.observations, result.truncated
+    if ctx.git_calibrator is not None and not result.redirected:
         same_call_paths = {observation.path for observation in observations}
         observations.extend(await _track_git_calibrate_after(ctx, ctx.git_calibrator, same_call_paths))
         truncated |= ctx.git_calibrator.detection_truncated
