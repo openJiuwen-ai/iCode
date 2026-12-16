@@ -516,6 +516,16 @@ def _shell_filter_preset(raw: object) -> str:
     raise AgentProfileLoadError(msg, field="tools.shell_filter.preset")
 
 
+def _shell_filter_mode(raw: object) -> Literal["whitelist", "blacklist"]:
+    """Validate ``tools.shell_filter.mode`` so ``null`` or typos cannot silently disable filtering."""
+    if raw is None or raw == "":
+        return "whitelist"
+    if isinstance(raw, str) and raw in ("whitelist", "blacklist"):
+        return raw
+    msg = f"Agent profile field 'tools.shell_filter.mode' must be 'whitelist' or 'blacklist'; got {raw!r}"
+    raise AgentProfileLoadError(msg, field="tools.shell_filter.mode")
+
+
 def _parse_shell_filter(raw: object) -> ShellFilterConfig | None:
     if raw is None:
         return None
@@ -525,10 +535,10 @@ def _parse_shell_filter(raw: object) -> ShellFilterConfig | None:
     raw_map = _mapping_section(raw, "tools.shell_filter")
     return ShellFilterConfig(
         preset=_shell_filter_preset(raw_map.get("preset", "")),
-        mode=raw_map.get("mode", "whitelist"),
-        commands=raw_map.get("commands", []),
-        allow_redirections=raw_map.get("allow_redirections", True),
-        allow_subshells=raw_map.get("allow_subshells", True),
+        mode=_shell_filter_mode(raw_map.get("mode", "whitelist")),
+        commands=_string_list_field(raw_map.get("commands"), "tools.shell_filter.commands"),
+        allow_redirections=coerce_bool(raw_map.get("allow_redirections"), default=True),
+        allow_subshells=coerce_bool(raw_map.get("allow_subshells"), default=True),
     )
 
 
