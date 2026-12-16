@@ -22,7 +22,7 @@ from chrys.foundation.trajectory.envelope import ActorRole
 from chrys.foundation.trajectory.event_types import EventType, ExchangeOutcome
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory_timing import TRAJECTORY_TIMING_KEY, build_trajectory_timing
-from chrys.foundation.util.chrys_headers import PARENT_SESSION_ID_HEADER, SESSION_ID_HEADER
+from chrys.foundation.util.chrys_headers import MODEL_ID_HEADER, PARENT_SESSION_ID_HEADER, SESSION_ID_HEADER
 from chrys.kernel import (
     AgentResponse,
     AgentSession,
@@ -732,6 +732,16 @@ def test_the_header_charset_gate_judges_a_model_id_before_the_body_is_repaired()
     # A model id is a choice, not display text: rewriting it would hide the local error and 404 later.
     with pytest.raises(ValueError, match="Model ID contains"):
         _ScriptedWireClient(request_headers=RequestHeaders(session_id="s"))._finalize_request(request)
+
+
+def test_a_non_ascii_model_id_stays_verbatim_in_the_body_and_is_encoded_in_the_header() -> None:
+    """The JSON body carries the gateway's model name as-is; only the metadata header is encoded."""
+    request: dict[str, Any] = {"model": "opus55-中文-012"}
+
+    _ScriptedWireClient(request_headers=RequestHeaders(session_id="s"))._finalize_request(request)
+
+    assert request["model"] == "opus55-中文-012"
+    assert request["extra_headers"][MODEL_ID_HEADER] == "opus55-%E4%B8%AD%E6%96%87-012"
 
 
 def test_the_header_charset_gate_judges_a_caller_header_before_the_body_is_repaired() -> None:

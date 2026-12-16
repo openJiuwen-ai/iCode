@@ -191,15 +191,25 @@ def test_openai_build_request_rejects_non_ascii_extra_header_value() -> None:
     assert "秘密" not in message
 
 
-def test_openai_build_request_rejects_non_ascii_model_override() -> None:
+def test_openai_build_request_keeps_a_non_ascii_model_override_in_the_body() -> None:
+    """A gateway model name rides the body verbatim; only the metadata header is encoded."""
+    chat_client = make_chat_client(session_id="sess-123")
+
+    prepared = chat_client._build_request([Message("user", ["hi"])], {"model": "opus55-中文-012"})
+
+    assert prepared["model"] == "opus55-中文-012"
+    assert prepared["extra_headers"][MODEL_ID_HEADER] == "opus55-%E4%B8%AD%E6%96%87-012"
+
+
+def test_openai_build_request_rejects_a_model_override_with_a_control_character() -> None:
     chat_client = make_chat_client(session_id="sess-123")
 
     with pytest.raises(ValueError) as info:
-        chat_client._build_request([Message("user", ["hi"])], {"model": "模型"})
+        chat_client._build_request([Message("user", ["hi"])], {"model": "模型\x00"})
 
     message = str(info.value)
     assert "Model ID" in message
-    assert "U+6A21" in message
+    assert "U+0000" in message
 
 
 def test_openai_build_request_rejects_outer_space_header_value() -> None:

@@ -57,6 +57,7 @@ from chrys.foundation.util.header_charset import (
     header_name_charset_error,
     header_value_charset_error,
     model_id_charset_error,
+    model_id_header_value,
 )
 from chrys.foundation.util.httpx_helpers import BYPASS_PROXY_MOUNTS
 from chrys.foundation.util.imports import import_off_loop
@@ -143,7 +144,7 @@ def _build_default_headers(
     if parent_session_id:
         headers[X_PARENT_SESSION_ID_HEADER] = parent_session_id
         headers[PARENT_SESSION_ID_HEADER] = parent_session_id
-    headers[MODEL_ID_HEADER] = profile.model_id
+    headers[MODEL_ID_HEADER] = model_id_header_value(profile.model_id)
     return headers
 
 

@@ -40,6 +40,7 @@ from chrys.foundation.util.header_charset import (
     header_name_charset_error,
     header_value_charset_error,
     model_id_charset_error,
+    model_id_header_value,
 )
 from chrys.kernel import BaseChatClient, ChatTelemetryLayer
 from chrys.kernel.context_delivery import ContextMessages
@@ -139,7 +140,7 @@ class RequestHeaders:
         # reaches the wire) and before Chrys' own metadata joins the dict.
         _reject_wire_unsafe_request_values(model_id, headers)
         if model_id:
-            headers[MODEL_ID_HEADER] = str(model_id)
+            headers[MODEL_ID_HEADER] = model_id_header_value(str(model_id))
         if session_id:
             headers[X_SESSION_ID_HEADER] = session_id
             headers[SESSION_ID_HEADER] = session_id
