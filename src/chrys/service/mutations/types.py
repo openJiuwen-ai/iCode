@@ -472,6 +472,7 @@ class RollbackPlan:
     blocked_by_missing_backup: bool = False
     required_blobs: tuple[str, ...] = ()
     aliases: dict[str, str] = field(default_factory=dict)
+    move_sources: set[str] = field(default_factory=set)
 
     def path_for(self, path: str) -> str:
         """The spelling shared by preview, peer checks and restoration in this window."""
@@ -610,6 +611,7 @@ class FileMutation:
     t_end: float | None = None  # write-interval upper bound
     tool_operation_id: str | None = None  # stable tool occurrence, distinct from provider call_id
     settled: bool = False  # after endpoint is final (see docstring)
+    independent_edit: bool = False  # backed-up explicit edit outside the command's move operands
 
     def __post_init__(self) -> None:
         if self.provenance is None:
@@ -665,6 +667,8 @@ class FileMutation:
             d["t_end"] = self.t_end
         if self.settled:
             d["settled"] = True
+        if self.independent_edit:
+            d["independent_edit"] = True
         return d
 
     @classmethod
@@ -687,6 +691,7 @@ class FileMutation:
             t_start=d.get("t_start"),
             t_end=d.get("t_end"),
             settled=d.get("settled") is True,
+            independent_edit=d.get("independent_edit") is True,
         )
 
 
@@ -701,6 +706,7 @@ class TurnMutations:
     turn_id: int
     mutations: list[FileMutation] = field(default_factory=list)
     detection_truncated: bool = False
+    protected_move_destinations: set[str] = field(default_factory=set)
 
     @property
     def period_index(self) -> int:
@@ -714,6 +720,7 @@ class TurnMutations:
     def to_dict(self) -> dict[str, Any]:
         return {
             "turn_id": self.turn_id,
+            **_protected_moves(self.protected_move_destinations),
             "mutations": [m.to_dict() for m in self.mutations],
             "detection_truncated": self.detection_truncated,
         }
@@ -722,6 +729,7 @@ class TurnMutations:
     def from_dict(cls, d: dict[str, Any]) -> TurnMutations:
         return cls(
             turn_id=d["turn_id"],
+            protected_move_destinations=set(d.get("protected_move_destinations", ())),
             mutations=[FileMutation.from_dict(m) for m in d.get("mutations", [])],
             detection_truncated=bool(d.get("detection_truncated", False)),
         )
@@ -739,6 +747,7 @@ class RunMutations:
     period_index: int
     mutations: list[FileMutation] = field(default_factory=list)
     detection_truncated: bool = False
+    protected_move_destinations: set[str] = field(default_factory=set)
 
     @property
     def scope(self) -> WorkflowRunScope:
@@ -748,6 +757,7 @@ class RunMutations:
         return {
             "run_id": self.run_id,
             "period_index": self.period_index,
+            **_protected_moves(self.protected_move_destinations),
             "mutations": [mutation.to_dict() for mutation in self.mutations],
             "detection_truncated": self.detection_truncated,
         }
@@ -760,12 +770,18 @@ class RunMutations:
         return cls(
             run_id=run_id,
             period_index=index,
+            protected_move_destinations=set(data.get("protected_move_destinations", ())),
             mutations=[FileMutation.from_dict(item) for item in data.get("mutations", [])],
             detection_truncated=bool(data.get("detection_truncated", False)),
         )
 
 
 type MutationPeriod = TurnMutations | RunMutations
+
+
+def _protected_moves(paths: set[str]) -> dict[str, list[str]]:
+    """Unpaired destinations can still have earlier snapshots in a rollback window."""
+    return {"protected_move_destinations": sorted(paths)} if paths else {}
 
 
 @dataclass

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import unicodedata
 
 from chrys.foundation.platform.files import directory_ignores_case, directory_normalizes_unicode
@@ -17,6 +18,17 @@ def is_physical_route(path: str) -> bool:
     except OSError, ValueError:
         return False
     return os.path.normcase(resolved) == os.path.normcase(path)
+
+
+def is_restorable_leaf(path: str) -> bool:
+    """A file restore can replace a final link, never a real directory."""
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return True
+    except OSError, ValueError:
+        return False
+    return stat.S_ISREG(mode) or stat.S_ISLNK(mode)
 
 
 def spelling_key(path: str) -> str:

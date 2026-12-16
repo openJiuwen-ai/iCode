@@ -33,7 +33,7 @@ import logging
 import os
 import time
 from collections import deque
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from threading import RLock
@@ -41,7 +41,12 @@ from typing import Any, TypeVar
 
 from chrys.foundation.models.mutation_scope import MutationScope, WorkflowRunScope
 from chrys.service.mutations.git_state import entry_display_path
-from chrys.service.mutations.path_identity import is_physical_route, same_directory_entry, spelling_key
+from chrys.service.mutations.path_identity import (
+    is_physical_route,
+    is_restorable_leaf,
+    same_directory_entry,
+    spelling_key,
+)
 from chrys.service.mutations.store import BlobSaveResult, SnapshotStore
 from chrys.service.mutations.types import (
     FileEditSnapshotRef,
@@ -66,25 +71,32 @@ logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 
+def _rollback_paths(period: MutationPeriod) -> Iterator[str]:
+    for mutation in period.mutations:
+        if mutation.old_path:
+            yield mutation.old_path
+        yield mutation.path
+    yield from sorted(period.protected_move_destinations)
+
+
 def _rollback_aliases(periods: list[MutationPeriod]) -> dict[str, str]:
     """Use the first spelling in this window. Only probe the filesystem on collisions."""
     aliases: dict[str, str] = {}
     candidates: dict[str, list[str]] = {}
     for period in periods:
-        for mutation in period.mutations:
-            for path in (mutation.old_path, mutation.path):
-                if not path or path in aliases:
-                    continue
-                key = spelling_key(path)
-                names = candidates.setdefault(key, [])
-                if path in names:
-                    continue
-                for name in names:
-                    if same_directory_entry(name, path):
-                        aliases[path] = name
-                        break
-                else:
-                    names.append(path)
+        for path in _rollback_paths(period):
+            if not path or path in aliases:
+                continue
+            key = spelling_key(path)
+            names = candidates.setdefault(key, [])
+            if path in names:
+                continue
+            for name in names:
+                if same_directory_entry(name, path):
+                    aliases[path] = name
+                    break
+            else:
+                names.append(path)
     return aliases
 
 
@@ -1171,16 +1183,6 @@ class MutationTracker:
             return cached
         return self._store.blob_exists(content_hash)
 
-    def _snapshot_is_restorable(self, snap: FileSnapshot, blob_cache: dict[str, bool] | None = None) -> bool:
-        """Return whether *snap* is restorable from metadata and on-disk blob availability."""
-        return not self._snapshot_policy_blocked(snap) and not self._snapshot_blob_missing(snap, blob_cache)
-
-    @staticmethod
-    def _snapshot_policy_blocked(snap: FileSnapshot) -> bool:
-        # Earlier writes in this window can predate a directory replacement.
-        # The last component may itself be a link being restored.
-        return not snap.restorable or not is_physical_route(os.path.dirname(snap.path))
-
     def _snapshot_blob_missing(self, snap: FileSnapshot, blob_cache: dict[str, bool] | None = None) -> bool:
         return (
             snap.restorable
@@ -1252,6 +1254,10 @@ class MutationTracker:
                         continue
                     earliest[path] = snap if snap.path == path else replace(snap, path=path)
 
+        # Ordinary edits still report individual restore failures. Only
+        # preflight a leaf when a move could put another entry at risk.
+        move_sources: set[str] = set()
+        blocked_entries = {path for path in earliest if not is_physical_route(os.path.dirname(path))}
         poisoned: set[str] = set()
         vacated: set[str] = set()
         last_after: dict[str, SnapshotSkipReason | None] = {}
@@ -1259,23 +1265,48 @@ class MutationTracker:
             # A shell move can be split into DELETE and CREATE in either
             # order. Index destinations first, then propagate exclusions
             # through later moves in chronological order.
-            destinations: dict[str, set[str]] = {}
+            poisoned.update(aliases.get(path, path) for path in turn.protected_move_destinations)
+            destinations: dict[tuple[str, str | None], set[str]] = {}
             for m in turn.mutations:
-                if m.operation is not MutationOp.DELETE:
-                    destinations.setdefault(m.tool_call_id, set()).add(aliases.get(m.path, m.path))
+                if m.operation is not MutationOp.DELETE and not m.independent_edit:
+                    destinations.setdefault((m.tool_call_id, m.tool_operation_id), set()).add(
+                        aliases.get(m.path, m.path)
+                    )
             for m in turn.mutations:
                 path = aliases.get(m.path, m.path)
                 if m.operation is MutationOp.DELETE or m.after_skip is SnapshotSkipReason.UNREADABLE:
                     # An unreadable endpoint may be a vacated move source.
                     vacated.add(path)
-                    if path in poisoned or not is_physical_route(os.path.dirname(path)):
-                        poisoned.update(destinations.pop(m.tool_call_id, ()))
+                # Recreating the source in the same command turns its DELETE
+                # into a MODIFY. The old bytes can still be at the destination.
+                call = (m.tool_call_id, m.tool_operation_id)
+                targets = destinations.get(call)
+                if (
+                    targets
+                    and (len(targets) > 1 or path not in targets)
+                    and not m.independent_edit
+                    and (m.operation is not MutationOp.CREATE or m.after_skip is SnapshotSkipReason.UNREADABLE)
+                ):
+                    move_sources.add(path)
+                    if path not in blocked_entries and not is_restorable_leaf(path):
+                        blocked_entries.add(path)
+                    if path in poisoned or path in blocked_entries:
+                        poisoned.update(destinations.pop(call))
                 last_after[path] = m.after_skip
                 if m.old_path:
                     old = aliases.get(m.old_path, m.old_path)
                     vacated.add(old)
+                    move_sources.add(old)
+                    if old not in blocked_entries and not is_restorable_leaf(old):
+                        blocked_entries.add(old)
                     src = earliest.get(old)
-                    if src is None or not self._snapshot_is_restorable(src, blob_cache) or old in poisoned:
+                    if (
+                        src is None
+                        or not src.restorable
+                        or old in blocked_entries
+                        or self._snapshot_blob_missing(src, blob_cache)
+                        or old in poisoned
+                    ):
                         poisoned.add(path)
 
         unrecoverable_policy_escape = any(
@@ -1325,7 +1356,7 @@ class MutationTracker:
                 exclusions.append((path, RollbackExclusionReason.FOREIGN))
             elif path in contested:
                 exclusions.append((path, RollbackExclusionReason.CONTESTED))
-            elif self._snapshot_policy_blocked(snap):
+            elif not snap.restorable or path in blocked_entries:
                 exclusions.append((path, RollbackExclusionReason.UNRESTORABLE))
             elif path in missing_paths and (snap.existed or path not in poisoned):
                 exclusions.append((path, RollbackExclusionReason.BACKUP_REMOVED))
@@ -1340,6 +1371,7 @@ class MutationTracker:
             blocked_by_missing_backup=window_has_missing_blob,
             required_blobs=tuple(sorted(required_blobs)),
             aliases=aliases,
+            move_sources=move_sources,
         )
 
     def get_rollback_plan_for_periods(self, scopes: set[MutationScope]) -> RollbackPlan:
@@ -1406,8 +1438,7 @@ class MutationTracker:
                 raise ValueError(
                     "Rollback window contains missing or unreadable backups (possibly removed by idle cleanup); file rollback refused."
                 )
-            entries = plan.selected_entries(only_paths)
-            return self._restore_plan(entries, blob_contents=blob_contents)
+            return self._restore_plan(plan, only_paths, blob_contents=blob_contents)
 
     def get_rollback_plan(self, num_turns: int = 1) -> RollbackPlan:
         """Compute which files to restore for rolling back the last N turns.
@@ -1487,9 +1518,7 @@ class MutationTracker:
                 raise ValueError(
                     "Rollback window contains missing or unreadable backups (possibly removed by idle cleanup); file rollback refused."
                 )
-            entries = plan.selected_entries(only_paths)
-
-            results = self._restore_plan(entries, blob_contents=blob_contents)
+            results = self._restore_plan(plan, only_paths, blob_contents=blob_contents)
 
             # Remove rolled-back turns from the log + clean up
             self._remove_last_turns(min(num_turns, len(self._log.periods)))
@@ -1529,15 +1558,14 @@ class MutationTracker:
                 raise ValueError(
                     "Rollback window contains missing or unreadable backups (possibly removed by idle cleanup); file rollback refused."
                 )
-            entries = plan.selected_entries(only_paths)
-
-            results = self._restore_plan(entries, blob_contents=blob_contents)
+            results = self._restore_plan(plan, only_paths, blob_contents=blob_contents)
             self._remove_turn_ids(turn_ids)
             return results
 
     def _restore_plan(
         self,
-        plan: list[tuple[str, FileSnapshot]],
+        rollback: RollbackPlan,
+        only_paths: set[str] | None,
         *,
         blob_contents: dict[str, bytes] | None = None,
     ) -> list[RestoreResult]:
@@ -1546,17 +1574,29 @@ class MutationTracker:
 
         # Validate the selection before deleting any move destinations.
         # A stale preview can list a destination before the redirected source.
-        parents = {os.path.dirname(snapshot.path) for _, snapshot in plan}
-        if any(not is_physical_route(parent) for parent in parents):
-            return [RestoreResult(path, RestoreOutcome.FAILED, "rollback parent directory changed") for path, _ in plan]
+        plan = rollback.selected_entries(only_paths)
+        # A source unchecked in the preview can still be paired with a
+        # selected destination. Validate those sources too.
+        check = {path for path, _ in plan}
+        check.update(path for path, _ in rollback.entries if path in rollback.move_sources)
+
+        def can_restore(path: str) -> bool:
+            return is_physical_route(os.path.dirname(path)) and (
+                path not in rollback.move_sources or is_restorable_leaf(path)
+            )
+
+        if any(not can_restore(path) for path in check):
+            return [
+                RestoreResult(path, RestoreOutcome.FAILED, "rollback path is no longer restorable") for path, _ in plan
+            ]
 
         results: list[RestoreResult] = []
         for _path, snapshot in plan:
             try:
                 # A preview or an earlier restore may have changed the route.
-                if not is_physical_route(os.path.dirname(snapshot.path)):
+                if not can_restore(snapshot.path):
                     results.append(
-                        RestoreResult(snapshot.path, RestoreOutcome.FAILED, "cannot verify original parent directory")
+                        RestoreResult(snapshot.path, RestoreOutcome.FAILED, "rollback path is no longer restorable")
                     )
                     continue
                 content = (

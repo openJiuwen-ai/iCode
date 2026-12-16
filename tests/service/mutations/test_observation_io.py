@@ -488,6 +488,124 @@ async def test_shell_directory_swap_restores_link_entry(
         assert original.read_bytes() == b"untouched"
 
 
+@pytest.mark.parametrize("use_git", [False, True])
+@pytest.mark.parametrize("earlier_edit", [False, True])
+async def test_move_over_existing_file_with_redirected_source(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], use_git: bool, earlier_edit: bool
+) -> None:
+    repo = git_repo_factory(tmp_path / "repo") if use_git else tmp_path / "repo"
+    current = repo / "current"
+    current.mkdir(parents=True)
+    (repo / "release").mkdir()
+    source = current / "config"
+    source.write_bytes(b"only copy")
+    saved = repo / "saved"
+    saved.write_bytes(b"old destination")
+    note = repo / "note"
+    note.write_bytes(b"before")
+    if use_git:
+        _commit_tree(repo)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    if earlier_edit:
+        command = "echo touched > saved"
+        context = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "edit", True, str(repo))
+        saved.write_bytes(b"touched\n")
+        await finalize_mutation_tracking(tracker, context, "edit")
+    command = "mv current/config saved && mv current previous && ln -s release current && echo edited > note"
+    context = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "mv", True, str(repo))
+    source.replace(saved)
+    current.rename(repo / "previous")
+    symlink_or_skip(current, Path("release"), target_is_directory=True)
+    note.write_bytes(b"edited\n")
+    await finalize_mutation_tracking(tracker, context, "mv")
+    assert tracker.current_turn is not None and tracker.current_turn.detection_truncated
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    if earlier_edit:
+        assert dict(tracker.get_rollback_plan().exclusions)[str(saved)] is RollbackExclusionReason.MOVE_POISONED
+    tracker.rollback_turns({1})
+    assert saved.read_bytes() == b"only copy"
+    assert note.read_bytes() == b"before"
+    assert not (repo / "release" / "config").exists()
+
+
+@pytest.mark.parametrize("use_git", [False, True])
+@pytest.mark.parametrize("existing", [False, True])
+async def test_recreated_move_source_later_redirected(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], use_git: bool, existing: bool
+) -> None:
+    repo = git_repo_factory(tmp_path / "repo") if use_git else tmp_path / "repo"
+    current = repo / "current"
+    current.mkdir(parents=True)
+    (repo / "release").mkdir()
+    source = current / "config"
+    source.write_bytes(b"only copy")
+    saved = repo / "saved"
+    if existing:
+        saved.write_bytes(b"old destination")
+    note = repo / "note"
+    note.write_bytes(b"before")
+    if use_git:
+        _commit_tree(repo)
+    store = SnapshotStore(tmp_path / "session")
+    tracker = MutationTracker(store)
+    tracker.start_turn(1)
+    command = "mv current/config saved && echo new > current/config && echo edited > note"
+    context = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "mv", True, str(repo))
+    source.replace(saved)
+    source.write_bytes(b"new\n")
+    note.write_bytes(b"edited\n")
+    await finalize_mutation_tracking(tracker, context, "mv")
+    assert str(saved) in dict(tracker.get_rollback_plan().entries)
+    command = "mv current previous && ln -s release current"
+    context = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "swap", True, str(repo))
+    current.rename(repo / "previous")
+    symlink_or_skip(current, Path("release"), target_is_directory=True)
+    await finalize_mutation_tracking(tracker, context, "swap")
+    tracker = MutationTracker.deserialize(tracker.serialize(), store)
+    plan = tracker.get_rollback_plan()
+    assert dict(plan.exclusions)[str(saved)] is RollbackExclusionReason.MOVE_POISONED
+    tracker.rollback_turns({1}, plan=plan)
+    assert saved.read_bytes() == b"only copy"
+    assert note.read_bytes() == b"before"
+    assert not (repo / "release" / "config").exists()
+
+
+@pytest.mark.parametrize("use_git", [False, True])
+@pytest.mark.parametrize("preview", ["fresh", "stale", "destination_only"])
+async def test_moved_link_survives_directory_at_original_path(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], use_git: bool, preview: str
+) -> None:
+    repo = git_repo_factory(tmp_path / "repo") if use_git else tmp_path / "repo"
+    (repo / "release").mkdir(parents=True)
+    current, saved = repo / "current", repo / "saved"
+    symlink_or_skip(current, Path("release"), target_is_directory=True)
+    target = os.readlink(current)
+    if use_git:
+        _commit_tree(repo)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    stale = preview != "fresh"
+    command = "mv current saved" if stale else "mv current saved && mkdir current"
+    context = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "mv", True, str(repo))
+    current.rename(saved)
+    if not stale:
+        current.mkdir()
+    await finalize_mutation_tracking(tracker, context, "mv")
+    plan = tracker.get_rollback_plan()
+    if stale:
+        assert str(saved) in dict(plan.entries)
+        current.mkdir()
+    else:
+        assert dict(plan.exclusions)[str(current)] is RollbackExclusionReason.UNRESTORABLE
+        assert dict(plan.exclusions)[str(saved)] is RollbackExclusionReason.MOVE_POISONED
+    (current / "keep").write_bytes(b"unrelated")
+    selected = {str(saved)} if preview == "destination_only" else None
+    tracker.rollback_turns({1}, only_paths=selected, plan=plan)
+    assert saved.is_symlink() and os.readlink(saved) == target
+    assert (current / "keep").read_bytes() == b"unrelated"
+
+
 @pytest.mark.parametrize("case", ["single", "stale", "chained"])
 async def test_redirected_move_source_preserves_copy(tmp_path: Path, case: str) -> None:
     repo = tmp_path / "repo"
@@ -518,22 +636,31 @@ async def test_redirected_move_source_preserves_copy(tmp_path: Path, case: str) 
     assert not (repo / "release" / "a").exists()
 
 
+@pytest.mark.parametrize("explicit", [False, True])
 async def test_git_only_move_cannot_restore_through_replaced_directory(
-    tmp_path: Path, git_repo_factory: Callable[[Path], Path]
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], explicit: bool
 ) -> None:
     repo = git_repo_factory(tmp_path / "repo")
     current = repo / "current"
     current.mkdir()
     (current / "a").write_bytes(b"only copy")
     (repo / "release").mkdir()
+    note = repo / "note"
+    note.write_bytes(b"before")
     _commit_tree(repo)
     tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
     tracker.start_turn(1)
-    context = await prepare_mutation_tracking(tracker, "shell", {"command": "switch-release"}, "mv", True, str(repo))
+    command = "switch-release && echo edited > note" if explicit else "switch-release"
+    context = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "mv", True, str(repo))
     current.rename(repo / "previous")
     symlink_or_skip(current, Path("release"), target_is_directory=True)
+    if explicit:
+        note.write_bytes(b"edited\n")
     await finalize_mutation_tracking(tracker, context, "mv")
+    assert tracker.current_turn is not None and tracker.current_turn.detection_truncated
+    assert set(tracker.get_turn_file_summary(1)) == ({str(note)} if explicit else set())
     tracker.rollback_turns({1})
+    assert note.read_bytes() == b"before"
     assert (repo / "previous" / "a").read_bytes() == b"only copy"
     assert not (repo / "release" / "a").exists()
 

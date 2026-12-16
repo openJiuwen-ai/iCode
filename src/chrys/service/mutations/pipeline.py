@@ -139,6 +139,8 @@ class _ShellScanBefore:
     directories: set[str]
     scan: dict[str, FileStat] | None
     probes: dict[str, FileProbe]
+    move_destinations: set[str]
+    independent_edits: set[str] = field(default_factory=set)
     children_skipped: bool = False
 
 
@@ -249,7 +251,18 @@ def _track_shell_scan_before(
     cwd = resolve_workspace_path(raw_cwd, base_cwd=workspace_cwd) if raw_cwd else resolve_workspace_path(".")
 
     targets = ShellMutationDetector.detect_targets(command, cwd)
-    target_paths = [entry_display_path(path) for path, _ in targets if not _is_background_task_file(tracker, path)]
+    target_paths = []
+    move_paths = set()
+    move_destinations = set()
+    for path, operation in targets:
+        if _is_background_task_file(tracker, path):
+            continue
+        path = entry_display_path(path)
+        target_paths.append(path)
+        if operation in (MutationOp.MOVE, MutationOp.DELETE):
+            move_paths.add(fold_case(path))
+        if operation is MutationOp.MOVE:
+            move_destinations.add(path)
 
     if not target_paths:
         return None
@@ -269,7 +282,7 @@ def _track_shell_scan_before(
         logger.debug("Shell before-scan failed", exc_info=True)
         tracker.note_shell_detection_truncated(capture)
         # Retain the physical routes even when only Git can supply candidates.
-        return _ShellScanBefore(cwd, scan_targets, directories, None, {})
+        return _ShellScanBefore(cwd, scan_targets, directories, None, {}, move_destinations)
     # Explicit file/missing/link targets refresh the hash chain independently
     # of the child budget. save() validates their existence; directory links
     # need their own entry backup as well as their children's stable scan.
@@ -295,7 +308,14 @@ def _track_shell_scan_before(
     probes = {path: tracker.store.probe(path) for path in probe_targets}
     if any(probe.skip_reason is SnapshotSkipReason.UNREADABLE for probe in probes.values()):
         tracker.note_shell_detection_truncated(capture)
-    return _ShellScanBefore(cwd, scan_targets, directories, scan, probes, children_skipped)
+    # A destination which already existed can hold the only surviving
+    # copy of a moved file. Its own before-image cannot restore the source.
+    independent_edits = {
+        path for path, probe in probes.items() if probe.content_hash is not None and fold_case(path) not in move_paths
+    }
+    return _ShellScanBefore(
+        cwd, scan_targets, directories, scan, probes, move_destinations, independent_edits, children_skipped
+    )
 
 
 def _track_shell_scan_after(before_info: _ShellScanBefore, tracker: MutationTracker) -> _ShellScanResult:
@@ -318,7 +338,8 @@ def _track_shell_scan_after(before_info: _ShellScanBefore, tracker: MutationTrac
     if unsafe_move:
         # An apparent creation elsewhere can be the only remaining copy of
         # a moved child. Keep only independently backed-up explicit edits.
-        probes = {path: probe for path, probe in probes.items() if probe.existed and path not in redirected_parents}
+        safe_paths = before_info.independent_edits - redirected_parents
+        probes = {path: probe for path, probe in probes.items() if path in safe_paths}
         target_paths = list(probes)
         before_scan = {path: entry for path, entry in before_scan.items() if path in probes}
     scanner = WorkspaceScanner(before_info.cwd)
@@ -868,14 +889,13 @@ async def _record_completed_shell(
         result = await loop.run_in_executor(None, ctx.observe(_track_shell_scan_after), ctx.shell_scan_before, tracker)
 
     # Git also reports the old child paths through the replaced directory.
-    observations, truncated = result.observations, result.truncated
     if ctx.git_calibrator is not None and not result.unsafe_move:
-        same_call_paths = {observation.path for observation in observations}
-        observations.extend(await _track_git_calibrate_after(ctx, ctx.git_calibrator, same_call_paths))
-        truncated |= ctx.git_calibrator.detection_truncated
+        same_call_paths = {observation.path for observation in result.observations}
+        result.observations.extend(await _track_git_calibrate_after(ctx, ctx.git_calibrator, same_call_paths))
+        result.truncated |= ctx.git_calibrator.detection_truncated
 
     mutations, proven = await loop.run_in_executor(
-        None, ctx.observe(_settle_shell_observations), tracker, ctx, observations, call_id, truncated
+        None, ctx.observe(_settle_shell_observations), tracker, ctx, result, call_id
     )
     if coordinator is not None:
         await loop.run_in_executor(
@@ -887,17 +907,27 @@ async def _record_completed_shell(
 def _settle_shell_observations(
     tracker: MutationTracker,
     ctx: MutationContext,
-    observations: list[_ShellObservation],
+    result: _ShellScanResult,
     call_id: str,
-    truncated: bool,
 ) -> tuple[list[FileMutation], list[FileMutation]]:
     capture = ctx.shell_capture
+    observations = result.observations
     # An opaque command may expose the move only through Git. Validate
     # parents before merging aliases, while the original spelling is intact.
     parents = {os.path.dirname(row.path) for row in observations}
-    if any(not is_physical_route(parent) for parent in parents):
-        observations = []
-        truncated = True
+    redirected = {parent for parent in parents if not is_physical_route(parent)}
+    before = ctx.shell_scan_before
+    if redirected:
+        # Git may have observed both sides of an opaque directory move.
+        # Retain only edits with independent evidence from the targeted scan.
+        observations = [
+            row
+            for row in observations
+            if before is not None
+            and not row.calibrated
+            and row.path in before.independent_edits
+            and os.path.dirname(row.path) not in redirected
+        ]
     observations = _merge_shell_observations(observations)
     backups: dict[str, ShellBackup] | None = None
     try:
@@ -930,11 +960,18 @@ def _settle_shell_observations(
             if not owns_period:
                 tracker.note_shell_detection_truncated(capture)
                 return [], []
-            if truncated:
+            if result.truncated or redirected:
                 tracker.mark_detection_truncated()
             mutations = _record_shell_observations(
                 tracker, observations, call_id, ctx.tool_operation_id, backups=backups
             )
+            if before is not None and before.move_destinations:
+                # Dropping an unsafe observation alone would still let an
+                # earlier write roll back over the only copy of a moved file.
+                if (result.unsafe_move or redirected) and (period := tracker.current_period) is not None:
+                    period.protected_move_destinations.update(before.move_destinations)
+                for mutation in mutations:
+                    mutation.independent_edit = mutation.path in before.independent_edits
             if mutations:
                 logger.debug("Mutation detection: %d file changes from shell command", len(mutations))
             if ctx.window_opened_at is not None:
