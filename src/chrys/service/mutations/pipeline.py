@@ -917,17 +917,25 @@ def _settle_shell_observations(
     parents = {os.path.dirname(row.path) for row in observations}
     redirected = {parent for parent in parents if not is_physical_route(parent)}
     before = ctx.shell_scan_before
+    protected: set[str] = set()
+    if before is not None and (result.unsafe_move or redirected):
+        protected.update(before.move_destinations)
     if redirected:
         # Git may have observed both sides of an opaque directory move.
         # Retain only edits with independent evidence from the targeted scan.
-        observations = [
-            row
-            for row in observations
-            if before is not None
-            and not row.calibrated
-            and row.path in before.independent_edits
-            and os.path.dirname(row.path) not in redirected
-        ]
+        retained = []
+        for row in observations:
+            if (
+                before is not None
+                and not row.calibrated
+                and row.path in before.independent_edits
+                and os.path.dirname(row.path) not in redirected
+            ):
+                retained.append(row)
+            elif row.operation is not MutationOp.DELETE:
+                # An opaque command can expose the destination only through Git.
+                protected.add(row.path)
+        observations = retained
     observations = _merge_shell_observations(observations)
     backups: dict[str, ShellBackup] | None = None
     try:
@@ -965,11 +973,11 @@ def _settle_shell_observations(
             mutations = _record_shell_observations(
                 tracker, observations, call_id, ctx.tool_operation_id, backups=backups
             )
+            # Dropping an unsafe observation alone would still let an
+            # earlier write roll back over the only copy of a moved file.
+            if protected and (period := tracker.current_period) is not None:
+                period.protected_move_destinations.update(protected)
             if before is not None and before.move_destinations:
-                # Dropping an unsafe observation alone would still let an
-                # earlier write roll back over the only copy of a moved file.
-                if (result.unsafe_move or redirected) and (period := tracker.current_period) is not None:
-                    period.protected_move_destinations.update(before.move_destinations)
                 for mutation in mutations:
                     mutation.independent_edit = mutation.path in before.independent_edits
             if mutations:

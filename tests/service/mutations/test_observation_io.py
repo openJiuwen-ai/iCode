@@ -649,9 +649,33 @@ async def test_redirected_move_source_preserves_copy(tmp_path: Path, case: str) 
     assert not (repo / "release" / "a").exists()
 
 
+@pytest.mark.parametrize("use_git", [False, True])
+async def test_multi_file_write_with_skipped_before_image(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], use_git: bool
+) -> None:
+    repo = git_repo_factory(tmp_path / "repo") if use_git else tmp_path / "repo"
+    repo.mkdir(exist_ok=True)
+    big, note = repo / "big", repo / "note"
+    big.write_bytes(b"x" * 128)
+    note.write_bytes(b"before")
+    if use_git:
+        _commit_tree(repo)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session", policy=SnapshotPolicy(max_file_bytes=64)))
+    tracker.start_turn(1)
+    command = "echo small > big && echo edited > note"
+    context = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "write", True, str(repo))
+    big.write_bytes(b"small")
+    note.write_bytes(b"edited")
+    await finalize_mutation_tracking(tracker, context, "write")
+    tracker.rollback_turns({1})
+    assert big.read_bytes() == b"small"
+    assert note.read_bytes() == b"before"
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
 @pytest.mark.parametrize("explicit", [False, True])
 async def test_git_only_move_cannot_restore_through_replaced_directory(
-    tmp_path: Path, git_repo_factory: Callable[[Path], Path], explicit: bool
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], explicit: bool, overwrite: bool
 ) -> None:
     repo = git_repo_factory(tmp_path / "repo")
     current = repo / "current"
@@ -660,21 +684,37 @@ async def test_git_only_move_cannot_restore_through_replaced_directory(
     (repo / "release").mkdir()
     note = repo / "note"
     note.write_bytes(b"before")
+    saved = repo / "saved"
+    if overwrite:
+        saved.write_bytes(b"prior destination")
     _commit_tree(repo)
     tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
     tracker.start_turn(1)
+    if overwrite:
+        context = await prepare_mutation_tracking(
+            tracker, "shell", {"command": "echo touched > saved"}, "edit", True, str(repo)
+        )
+        saved.write_bytes(b"touched")
+        await finalize_mutation_tracking(tracker, context, "edit")
     command = "switch-release && echo edited > note" if explicit else "switch-release"
     context = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "mv", True, str(repo))
+    if overwrite:
+        (current / "a").replace(saved)
     current.rename(repo / "previous")
     symlink_or_skip(current, Path("release"), target_is_directory=True)
     if explicit:
         note.write_bytes(b"edited\n")
     await finalize_mutation_tracking(tracker, context, "mv")
     assert tracker.current_turn is not None and tracker.current_turn.detection_truncated
-    assert set(tracker.get_turn_file_summary(1)) == ({str(note)} if explicit else set())
+    expected = {str(note)} if explicit else set()
+    if overwrite:
+        expected.add(str(saved))
+    assert set(tracker.get_turn_file_summary(1)) == expected
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
     tracker.rollback_turns({1})
     assert note.read_bytes() == b"before"
-    assert (repo / "previous" / "a").read_bytes() == b"only copy"
+    survivor = saved if overwrite else repo / "previous" / "a"
+    assert survivor.read_bytes() == b"only copy"
     assert not (repo / "release" / "a").exists()
 
 

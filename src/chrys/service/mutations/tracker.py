@@ -1299,13 +1299,18 @@ class MutationTracker:
                     if path not in blocked_entries and not is_restorable_leaf(path):
                         blocked_entries.add(path)
                     src = earliest.get(path)
+                    # A size/binary policy follows the bytes. For ambiguous
+                    # shell edits, apply the skip-marked escape rule below
+                    # without excluding unrelated, fully backed-up files.
+                    if src is not None and src.skip_reason in (SnapshotSkipReason.TOO_LARGE, SnapshotSkipReason.BINARY):
+                        vacated.add(path)
                     if (
                         src is None
-                        or not src.restorable
+                        or src.skip_reason is SnapshotSkipReason.UNREADABLE
                         or path in blocked_entries
                         # Missing blobs already block the entire window.
                         # Only explicit moves carry that reason across paths.
-                        or (path in paired and self._snapshot_blob_missing(src, blob_cache))
+                        or (path in paired and (not src.restorable or self._snapshot_blob_missing(src, blob_cache)))
                         or path in poisoned
                     ):
                         unavailable = True
