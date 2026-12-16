@@ -43,7 +43,45 @@ class ShellTargets:
     targets: list[tuple[str, MutationOp]] = field(default_factory=list)
     overwrites: set[str] = field(default_factory=set)
     deletions: set[str] = field(default_factory=set)
-    move_sources: set[str] = field(default_factory=set)
+    moves: list[tuple[str, str]] = field(default_factory=list)
+    # A path from before execution, True for a new directory, False for
+    # an entry vacated by a preceding move or deletion.
+    entry_state: dict[str, str | bool] = field(default_factory=dict)
+    uncertain_overwrites: set[str] = field(default_factory=set)
+
+    def _origin(self, path: str) -> str | bool:
+        """Resolve either operand through prior moves without walking the directory."""
+        ancestor = path
+        while True:
+            if ancestor in self.entry_state:
+                origin = self.entry_state[ancestor]
+                if isinstance(origin, str):
+                    return origin + path[len(ancestor) :]
+                return origin and path == ancestor
+            parent = os.path.dirname(ancestor)
+            if parent == ancestor:
+                return path
+            ancestor = parent
+
+    def is_directory(self, path: str) -> bool:
+        origin = self._origin(path)
+        return os.path.isdir(origin) if isinstance(origin, str) else origin
+
+    def add_move(self, source: str, destination: str, *, into_directory: bool) -> None:
+        """Keep each operand paired with its own destination, even in compound commands."""
+        self.targets.append((source, MutationOp.DELETE))
+        if into_directory:
+            destination = os.path.join(destination, os.path.basename(source))
+            self.targets.append((destination, MutationOp.MOVE))
+        self.moves.append((source, destination))
+        # A child moved out of or into a previously renamed directory
+        # needs a backup under its original spelling, before the shell runs.
+        origin = self._origin(source)
+        for path, original in ((source, origin), (destination, self._origin(destination))):
+            if isinstance(original, str) and original != path:
+                self.targets.append((original, MutationOp.MODIFY))
+        self.entry_state[destination] = origin
+        self.entry_state[source] = False
 
 
 class ShellMutationDetector:
@@ -133,7 +171,8 @@ class ShellMutationDetector:
                 continue
 
             # Check for output redirections: ... > file or ... >> file
-            effects.targets.extend(cls._detect_redirections(segment, resolve_cwd, effects.overwrites))
+            redirects: set[str] = set()
+            effects.targets.extend(cls._detect_redirections(segment, resolve_cwd, redirects))
 
             # Parse tokens. PowerShell uses backslash as a path separator,
             # so keep a non-POSIX parse alongside the normal POSIX one for
@@ -161,24 +200,34 @@ class ShellMutationDetector:
             # Strip path prefix (e.g. /usr/bin/rm -> rm)
             cmd_base = os.path.basename(cmd_name).lower()
 
-            powershell_targets = cls._detect_from_powershell(powershell_tokens, resolve_cwd)
+            powershell_targets = cls._detect_from_powershell(powershell_tokens, resolve_cwd, effects)
             targets = (
                 powershell_targets
                 if powershell_targets is not None
-                else cls._detect_from_command(cmd_base, args, resolve_cwd)
+                else cls._detect_from_command(cmd_base, args, resolve_cwd, effects)
             )
+            # Preserve segment order. An opaque command after a redirect
+            # can move another entry over its target. An explicit in-place
+            # editor (sed -i) may itself replace the inode legitimately.
+            if not targets and cmd_base not in cls._MOVE_CMDS | {"echo", "printf", "mkdir", "ln", "cat", "ls", "pwd"}:
+                effects.uncertain_overwrites.update(effects.overwrites)
+            effects.overwrites.update(redirects)
             effects.targets.extend(targets)
-            if any(op is MutationOp.MOVE for _, op in targets):
-                effects.move_sources.update(path for path, op in targets if op is MutationOp.DELETE)
-            else:
-                effects.deletions.update(path for path, op in targets if op is MutationOp.DELETE)
-                if cmd_base in {"set-content", "out-file"}:
-                    effects.overwrites.update(path for path, _ in targets)
+            for path, op in targets:
+                if op is MutationOp.DELETE:
+                    effects.deletions.add(path)
+                    effects.entry_state[path] = False
+            if cmd_base in {"set-content", "out-file"} and not any(
+                cls._powershell_param(arg)[0] == "-append" for arg in args
+            ):
+                effects.overwrites.update(path for path, _ in targets)
 
         return effects
 
     @classmethod
-    def _detect_from_powershell(cls, tokens: list[str], cwd: str) -> list[tuple[str, MutationOp]] | None:
+    def _detect_from_powershell(
+        cls, tokens: list[str], cwd: str, effects: ShellTargets
+    ) -> list[tuple[str, MutationOp]] | None:
         """Extract targets from PowerShell file-writing cmdlets.
 
         The generic POSIX token parse corrupts unquoted Windows paths such
@@ -206,7 +255,8 @@ class ShellMutationDetector:
                 paths = cls._powershell_positional_args(args, cls._POWERSHELL_VALUE_PARAMS)
             return cls._powershell_path_targets(paths, cwd, MutationOp.DELETE)
         if cmd in cls._POWERSHELL_MOVE_CMDS:
-            return cls._detect_powershell_move_targets(args, cwd)
+            cls._detect_powershell_move_targets(args, cwd, effects)
+            return []
         if cmd in cls._POWERSHELL_COPY_CMDS:
             return cls._detect_powershell_copy_targets(args, cwd)
         if cmd in cls._POWERSHELL_CREATE_CMDS:
@@ -232,22 +282,18 @@ class ShellMutationDetector:
         return cls._powershell_path_targets(paths, cwd, MutationOp.MODIFY)
 
     @classmethod
-    def _detect_powershell_move_targets(cls, args: list[str], cwd: str) -> list[tuple[str, MutationOp]]:
+    def _detect_powershell_move_targets(cls, args: list[str], cwd: str, effects: ShellTargets) -> None:
         """Extract src/dst targets from Move-Item."""
         src_paths = cls._powershell_named_values(args, cls._POWERSHELL_PATH_PARAMS)
         dst_paths = cls._powershell_named_values(args, cls._POWERSHELL_DESTINATION_PARAMS)
         positionals = cls._powershell_positional_args(args, cls._POWERSHELL_VALUE_PARAMS)
         src_raw, dst_raw = cls._powershell_source_destination(src_paths, dst_paths, positionals)
         if not src_raw or not dst_raw:
-            return []
-
+            return
         src = cls._resolve_shell_path(cwd, src_raw)
         dst = cls._resolve_shell_path(cwd, dst_raw)
-        results = [(dst, MutationOp.MOVE), (src, MutationOp.DELETE)]
-        synth = cls._synth_dir_target(src, dst, dst_raw)
-        if synth is not None:
-            results.append((synth, MutationOp.MOVE))
-        return results
+        effects.targets.append((dst, MutationOp.MOVE))
+        effects.add_move(src, dst, into_directory=dst_raw.endswith(("/", os.sep)) or effects.is_directory(dst))
 
     @classmethod
     def _detect_powershell_copy_targets(cls, args: list[str], cwd: str) -> list[tuple[str, MutationOp]]:
@@ -378,28 +424,33 @@ class ShellMutationDetector:
         cmd: str,
         args: list[str],
         cwd: str,
+        effects: ShellTargets,
     ) -> list[tuple[str, MutationOp]]:
         """Extract mutation targets from a parsed command + args."""
         results: list[tuple[str, MutationOp]] = []
         # Filter out flags (tokens starting with -)
         file_args = [a for a in args if not a.startswith("-")]
 
-        if cmd in cls._DELETE_CMDS:
+        if cmd == "mkdir":
+            for arg in file_args:
+                path = cls._resolve_shell_path(cwd, arg)
+                if not effects.is_directory(path):
+                    effects.entry_state[path] = True
+
+        elif cmd in cls._DELETE_CMDS:
             results.extend((os.path.normpath(os.path.join(cwd, f)), MutationOp.DELETE) for f in file_args)
 
         elif cmd in cls._MOVE_CMDS:
             if len(file_args) >= 2:
                 dst = os.path.normpath(os.path.join(cwd, file_args[-1]))
-                results.append((dst, MutationOp.MOVE))
-                # Each operand of `mv a b dir` may overwrite a different
-                # existing child. Keep the directory itself as a scan root.
-                sources = file_args[:-1] if cmd == "mv" and os.path.isdir(dst) else file_args[-2:-1]
+                effects.targets.append((dst, MutationOp.MOVE))
+                # A previous segment may create the directory. Multiple
+                # source operands already imply a directory destination.
+                sources = file_args[:-1] if cmd == "mv" else file_args[-2:-1]
+                into_directory = len(sources) > 1 or file_args[-1].endswith(("/", os.sep)) or effects.is_directory(dst)
                 for source in sources:
                     src = os.path.normpath(os.path.join(cwd, source))
-                    results.append((src, MutationOp.DELETE))
-                    synth = cls._synth_dir_target(src, dst, file_args[-1])
-                    if synth is not None:
-                        results.append((synth, MutationOp.MOVE))
+                    effects.add_move(src, dst, into_directory=into_directory)
 
         elif cmd in cls._COPY_CMDS:
             if len(file_args) >= 2:

@@ -43,6 +43,8 @@ When a task is stopped or fails, any partial reply stays visible. Click **Contin
 
 When you revert several turns, iCode groups different spellings of the same file when it can verify they refer to one directory entry. The preview shows the last edit and reverting restores the version from before the first selected turn.
 
+When a shell command moves a file, iCode tries to restore the original before removing the moved copy. If the original cannot be restored or another session has edited its path, iCode may leave the copy in place. Check both paths if the rollback reports skipped files or incomplete detection.
+
 A Shell command or skill script that is cancelled or denied before it runs cannot change which file version a later edit restores when the turn is reverted, even if you edit the file outside iCode during approval.
 
 If you press Stop after a shell command or skill script has already finished running, iCode still finishes recording the file changes it detected from that command before ending the turn, so you can still discard turns and restore files.

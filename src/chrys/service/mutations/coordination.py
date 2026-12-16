@@ -68,6 +68,7 @@ from chrys.foundation.platform.files import atomic_write_text
 from chrys.service.mutations.path_identity import normalized_spelling, same_directory_entry, spelling_key
 from chrys.service.mutations.types import (
     FileMutation,
+    MoveDependencies,
     MutationProvenance,
     RollbackExclusionReason,
     RollbackPlan,
@@ -881,15 +882,17 @@ class MutationCoordinator:
             if alias in claims_by_path:
                 claims_by_path.setdefault(path, []).extend(claims_by_path[alias])
 
-        kept: list[tuple[str, Any]] = []
-        added_exclusions: list[tuple[str, RollbackExclusionReason]] = []
-        for path, snap in plan.entries:
-            claims = claims_by_path.get(path, ())
-            threshold = last_write.get(path, float("-inf"))
-            if any(c.t0 > threshold for c in claims):
-                added_exclusions.append((path, RollbackExclusionReason.PEER_MODIFIED_SINCE))
-            else:
-                kept.append((path, snap))
+        # A peer can recreate a move source after the shell observation
+        # closed. Never remove its copy when we cannot restore that source.
+        newer = {
+            path
+            for path in entry_paths
+            if any(c.t0 > last_write.get(path, float("-inf")) for c in claims_by_path.get(path, ()))
+        }
+        dependents = MoveDependencies(plan.moves).follow(newer) if newer else set()
+        kept = [(path, snap) for path, snap in plan.entries if path not in newer and path not in dependents]
+        added_exclusions = [(path, RollbackExclusionReason.PEER_MODIFIED_SINCE) for path in newer]
+        added_exclusions.extend((path, RollbackExclusionReason.MOVE_POISONED) for path in (dependents & wanted) - newer)
 
         warnings = list(plan.warnings)
         our_scope = [_scope_key(p) for p in reference_paths]

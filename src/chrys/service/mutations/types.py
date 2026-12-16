@@ -18,6 +18,8 @@ from chrys.foundation.models.mutation_scope import ChatTurnScope, WorkflowRunSco
 from chrys.foundation.platform.paths import display_relpath
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from chrys.foundation.events.types import RollbackResult
 
 ROLLBACK_DETECTION_INCOMPLETE = msg(
@@ -464,6 +466,29 @@ class RollbackMove:
     destinations: set[str] = field(default_factory=set)
 
 
+class MoveDependencies:
+    """Follow each move once, even when a destination was vacated first."""
+
+    def __init__(self, moves: list[RollbackMove], *, reverse: bool = False) -> None:
+        self._by_path: dict[str, list[int]] = {}
+        self._targets: dict[int, set[str]] = {}
+        for index, move in enumerate(moves):
+            self._targets[index] = move.sources if reverse else move.destinations
+            for path in move.destinations if reverse else move.sources:
+                self._by_path.setdefault(path, []).append(index)
+
+    def follow(self, paths: Iterable[str]) -> set[str]:
+        """Consume reachable edges and return the newly reached endpoints."""
+        reached: set[str] = set()
+        pending = list(paths)
+        while pending:
+            for index in self._by_path.pop(pending.pop(), ()):
+                if targets := self._targets.pop(index, None):
+                    pending.extend(targets - reached)
+                    reached.update(targets)
+        return reached
+
+
 @dataclass(frozen=True)
 class RollbackPlan:
     """Result of rollback-plan construction: actionable entries plus
@@ -619,7 +644,10 @@ class FileMutation:
     t_end: float | None = None  # write-interval upper bound
     tool_operation_id: str | None = None  # stable tool occurrence, distinct from provider call_id
     settled: bool = False  # after endpoint is final (see docstring)
-    independent_edit: bool = False  # backed-up explicit edit outside the command's move operands
+    independent_edit: bool = False  # explicit edit outside the command's move operands
+    # A scanner MOVE has separate rows for both endpoints. Unlike old_path,
+    # this link is only for rollback and never attributes both rows to one writer.
+    move_origin: str | None = None
 
     def __post_init__(self) -> None:
         if self.provenance is None:
@@ -677,6 +705,8 @@ class FileMutation:
             d["settled"] = True
         if self.independent_edit:
             d["independent_edit"] = True
+        if self.move_origin is not None:
+            d["move_origin"] = self.move_origin
         return d
 
     @classmethod
@@ -700,6 +730,7 @@ class FileMutation:
             t_end=d.get("t_end"),
             settled=d.get("settled") is True,
             independent_edit=d.get("independent_edit") is True,
+            move_origin=d.get("move_origin"),
         )
 
 

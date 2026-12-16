@@ -136,12 +136,14 @@ class _ShellObservation:
 class _ShellScanBefore:
     cwd: str
     targets: list[str]
-    directories: set[str]
+    directories: dict[str, tuple[int, int] | None]
     scan: dict[str, FileStat] | None
     probes: dict[str, FileProbe]
     move_destinations: set[str]
-    independent_edits: set[str] = field(default_factory=set)
+    directory_moves: dict[str, str]
+    overwrites: set[str] = field(default_factory=set)
     explicit_deletions: set[str] = field(default_factory=set)
+    uncertain_overwrites: set[str] = field(default_factory=set)
     children_skipped: bool = False
 
     def independent(self, row: _ShellObservation) -> bool:
@@ -149,7 +151,7 @@ class _ShellScanBefore:
             return False
         if row.operation is MutationOp.DELETE:
             return row.path in self.explicit_deletions
-        return row.path in self.independent_edits
+        return row.path in self.overwrites
 
 
 @dataclass
@@ -157,6 +159,8 @@ class _ShellScanResult:
     observations: list[_ShellObservation] = field(default_factory=list)
     truncated: bool = False
     unsafe_move: bool = False
+    protected: set[str] = field(default_factory=set)
+    origins: dict[str, str] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -246,6 +250,24 @@ def observe_file_writes(
         yield
 
 
+def _directory_identity(path: str) -> tuple[int, int] | None:
+    try:
+        info = os.lstat(path)
+    except OSError, ValueError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _moved_parent(path: str, moves: dict[str, str]) -> str | None:
+    """Find the closest directory moved into an ancestor of path."""
+    parent = os.path.dirname(path)
+    while parent != path:
+        if parent in moves:
+            return parent
+        path, parent = parent, os.path.dirname(parent)
+    return None
+
+
 def _track_shell_scan_before(
     tracker: MutationTracker, args: dict, workspace_cwd: str | None, capture: ShellCapture | None
 ) -> _ShellScanBefore | None:
@@ -259,45 +281,44 @@ def _track_shell_scan_before(
     cwd = resolve_workspace_path(raw_cwd, base_cwd=workspace_cwd) if raw_cwd else resolve_workspace_path(".")
 
     effects = ShellMutationDetector.detect_effects(command, cwd)
-    target_paths = []
-    move_paths = set()
-    move_destinations = set()
-    removed = set()
-    overwrites = set()
-    deletions = set()
-    for raw, operation in effects.targets:
-        if _is_background_task_file(tracker, raw):
-            continue
-        path = entry_display_path(raw)
-        target_paths.append(path)
-        if raw in effects.overwrites:
-            overwrites.add(path)
-        if raw in effects.deletions:
-            deletions.add(path)
-        if operation is MutationOp.MOVE or raw in effects.move_sources:
-            move_paths.add(fold_case(path))
-        if operation is MutationOp.MOVE:
-            move_destinations.add(path)
-        elif operation is MutationOp.DELETE:
-            removed.add(path)
-
-    if not target_paths:
+    resolved = {
+        raw: entry_display_path(raw) for raw, _ in effects.targets if not _is_background_task_file(tracker, raw)
+    }
+    if not resolved:
         return None
+
+    target_paths = list(dict.fromkeys(resolved.values()))
+    overwrites = {resolved[path] for path in effects.overwrites if path in resolved}
+    deletions = {resolved[path] for path in effects.deletions if path in resolved}
+    moves = [(resolved[src], resolved[dst]) for src, dst in effects.moves if src in resolved and dst in resolved]
+    move_paths = {fold_case(path) for pair in moves for path in pair}
+    # A container in one segment can itself be the destination of another.
+    # A directory removed earlier in the command may no longer be a container.
+    removed = deletions | {src for src, _ in moves}
+    move_destinations = {dst for _, dst in moves}
+    move_destinations.update(
+        resolved[path]
+        for path, op in effects.targets
+        if op is MutationOp.MOVE and path in resolved and resolved[path] in removed
+    )
 
     # Keep a directory alias's children attached to the directory observed
     # before execution. Unlinking/retargeting the alias does not delete them.
     directory_targets = {path: os.path.realpath(path) for path in target_paths if os.path.isdir(path)}
-    # Only drop a container for which the detector supplied a child.
-    # The child itself can be an empty directory replaced by the move.
-    containers = {os.path.dirname(path) for path in move_destinations}
-    move_destinations = {
-        path for path in move_destinations if path in removed or directory_targets.get(path) not in containers
+    directory_moves = {
+        resolved[dst]: resolved[src]
+        for dst, src in effects.entry_state.items()
+        if isinstance(src, str)
+        and dst in resolved
+        and src in resolved
+        and resolved[src] in directory_targets
+        and not os.path.islink(resolved[src])
     }
     scan_targets = [directory_targets.get(path, path) for path in target_paths]
     # Observe the link itself separately from the original directory's children.
     aliases = {path for path in directory_targets if os.path.islink(path)}
     scan_targets.extend(aliases)
-    directories = set(directory_targets.values())
+    directories = {path: _directory_identity(path) for path in set(directory_targets.values())}
     scanner = WorkspaceScanner(cwd)
     try:
         scan = scanner.scan_paths(scan_targets, capture_links=True)
@@ -305,7 +326,7 @@ def _track_shell_scan_before(
         logger.debug("Shell before-scan failed", exc_info=True)
         tracker.note_shell_detection_truncated(capture)
         # Retain the physical routes even when only Git can supply candidates.
-        return _ShellScanBefore(cwd, scan_targets, directories, None, {}, move_destinations)
+        return _ShellScanBefore(cwd, scan_targets, directories, None, {}, move_destinations, directory_moves)
     # Explicit file/missing/link targets refresh the hash chain independently
     # of the child budget. save() validates their existence; directory links
     # need their own entry backup as well as their children's stable scan.
@@ -333,8 +354,10 @@ def _track_shell_scan_before(
         tracker.note_shell_detection_truncated(capture)
     # A prior snapshot alone does not prove an independent write. In
     # particular, touch/chmod can name the sole copy left by a script.
-    backed_up = {
-        path for path, probe in probes.items() if probe.content_hash is not None and fold_case(path) not in move_paths
+    separate = {
+        path
+        for path in probes
+        if fold_case(path) not in move_paths and fold_case(os.path.dirname(path)) not in move_paths
     }
     return _ShellScanBefore(
         cwd,
@@ -343,8 +366,10 @@ def _track_shell_scan_before(
         scan,
         probes,
         move_destinations,
-        independent_edits=backed_up & overwrites,
-        explicit_deletions=backed_up & deletions,
+        directory_moves,
+        overwrites=separate & overwrites,
+        uncertain_overwrites={resolved[path] for path in effects.uncertain_overwrites if path in resolved},
+        explicit_deletions={path for path in separate & deletions if probes[path].content_hash is not None},
         children_skipped=children_skipped,
     )
 
@@ -361,16 +386,21 @@ def _track_shell_scan_after(before_info: _ShellScanBefore, tracker: MutationTrac
     redirected_parents = {path for path in target_paths if not is_physical_route(os.path.dirname(path))}
     unsafe_move = bool(redirected_parents) or any(
         not is_physical_route(path)
-        or ((before_info.children_skipped or before_scan is None) and not os.path.isdir(path))
-        for path in before_info.directories
+        or (
+            (before_info.children_skipped or before_scan is None)
+            and (identity is None or _directory_identity(path) != identity)
+        )
+        for path, identity in before_info.directories.items()
     )
     if before_scan is None:
         return _ShellScanResult(truncated=True, unsafe_move=unsafe_move)
     if unsafe_move:
         # An apparent creation elsewhere can be the only remaining copy of
         # a moved child. Keep only independently backed-up explicit edits.
-        safe_paths = (before_info.independent_edits | before_info.explicit_deletions) - redirected_parents
-        probes = {path: probe for path, probe in probes.items() if path in safe_paths}
+        safe_paths = (before_info.overwrites | before_info.explicit_deletions) - redirected_parents
+        probes = {
+            path: probe for path, probe in probes.items() if path in safe_paths and probe.content_hash is not None
+        }
         target_paths = list(probes)
         before_scan = {path: entry for path, entry in before_scan.items() if path in probes}
     scanner = WorkspaceScanner(before_info.cwd)
@@ -380,7 +410,7 @@ def _track_shell_scan_after(before_info: _ShellScanBefore, tracker: MutationTrac
         after_scan = scanner.scan_paths(target_paths, shallow_depth=depth, capture_links=True)
     except OSError:
         logger.debug("Shell after-scan failed", exc_info=True)
-        return _ShellScanResult(truncated=True, unsafe_move=unsafe_move)
+        return _ShellScanResult(truncated=True, unsafe_move=unsafe_move or bool(before_info.move_destinations))
     changes = WorkspaceScanner.diff(before_scan, after_scan)
 
     # A stat diff cannot see an in-place rewrite that keeps both size and
@@ -399,7 +429,30 @@ def _track_shell_scan_after(before_info: _ShellScanBefore, tracker: MutationTrac
         if after_probe.content_hash and after_probe.content_hash != before_probe.content_hash:
             changes.append((path, MutationOp.MODIFY))
 
-    return _ShellScanResult([_ShellObservation(path, op) for path, op in changes], truncated, unsafe_move)
+    # Pair observed entries, not just command tokens. A chain of renames
+    # can displace several existing files, and later edits can change their
+    # hashes. Do not persist filesystem identifiers or guess among hard links.
+    departed: dict[tuple[int, int], str | None] = {}
+    for path, entry in before_scan.items():
+        identity = entry.identity
+        if identity and identity[1] and (path not in after_scan or after_scan[path].identity != identity):
+            departed[identity] = path if identity not in departed else None
+    result = _ShellScanResult([_ShellObservation(path, op) for path, op in changes], truncated, unsafe_move)
+    for path, entry in after_scan.items():
+        if entry.identity and (source := departed.get(entry.identity)):
+            result.origins[path] = source
+        elif (
+            path in before_info.overwrites
+            and (unsafe_move or path in before_info.uncertain_overwrites)
+            and (path not in before_scan or before_scan[path].identity != entry.identity)
+        ):
+            # A redirect truncates its open file. A replacement could be
+            # another file moved over it by a later opaque command.
+            result.protected.add(path)
+    # Recreating a source in place is expected when its original entry
+    # was observed at another path. Keep both rows for ordered recovery.
+    result.protected.difference_update(result.origins.values())
+    return result
 
 
 def _git_calibration_scope_paths(cwd: str, workspace_cwd: str | None) -> list[str]:
@@ -936,6 +989,40 @@ async def _record_completed_shell(
     return mutations
 
 
+def _unpaired_children(before: _ShellScanBefore, result: _ShellScanResult, tracker: MutationTracker) -> set[str]:
+    """Protect moved children outside the source scan, including earlier rollback targets."""
+    from chrys.service.mutations.scanner import DEFAULT_EXCLUDES
+
+    # A previous segment may have vacated a directory that looked like
+    # a container to the command parser. Check the actual directory now.
+    moved = dict(before.directory_moves)
+    originals = {identity: path for path, identity in before.directories.items() if identity is not None}
+    for dest in before.move_destinations:
+        if is_physical_route(dest) and (identity := _directory_identity(dest)) is not None:
+            source = originals.get(identity)
+            if source is not None and source != dest:
+                moved[dest] = source
+    sources = {row.path for row in result.observations if row.operation is not MutationOp.CREATE}
+    present = {row.path for row in result.observations if row.operation is not MutationOp.DELETE}
+    protected: set[str] = set()
+    for path in present.union(tracker.get_changed_files()):
+        if parent := _moved_parent(path, moved):
+            origin = result.origins.get(path, moved[parent] + path[len(parent) :])
+            # The shallow source scan proves absence only for included
+            # direct children. A genuinely new child can be removed.
+            if (
+                before.scan is not None
+                and not before.children_skipped
+                and os.path.dirname(origin) == moved[parent]
+                and os.path.basename(origin) not in DEFAULT_EXCLUDES
+                and origin not in before.scan
+            ):
+                continue
+            if (path in present and origin not in sources) or (path not in present and os.path.lexists(path)):
+                protected.add(path)
+    return protected
+
+
 def _settle_shell_observations(
     tracker: MutationTracker,
     ctx: MutationContext,
@@ -949,7 +1036,12 @@ def _settle_shell_observations(
     parents = {os.path.dirname(row.path) for row in observations}
     redirected = {parent for parent in parents if not is_physical_route(parent)}
     before = ctx.shell_scan_before
-    protected: set[str] = set()
+    protected = result.protected
+    if before is not None and before.directory_moves and not (result.unsafe_move or redirected):
+        protected.update(_unpaired_children(before, result, tracker))
+    if protected:
+        result.truncated = True
+        observations = [row for row in observations if row.path not in protected]
     if before is not None and (result.unsafe_move or redirected):
         protected.update(before.move_destinations)
     if result.unsafe_move or redirected:
@@ -964,7 +1056,13 @@ def _settle_shell_observations(
                 protected.add(row.path)
         observations = retained
     observations = _merge_shell_observations(observations)
-    independent = {row.path for row in observations if before is not None and before.independent(row)}
+    # Without a before-image a redirect may have created a file that was
+    # later replaced by a script. Retain the move fallback for such rows.
+    independent = {
+        row.path
+        for row in observations
+        if before is not None and before.independent(row) and row.operation is not MutationOp.CREATE
+    }
     backups: dict[str, ShellBackup] | None = None
     try:
         if capture is not None:
@@ -1006,7 +1104,11 @@ def _settle_shell_observations(
             if protected:
                 tracker.protect_move_destinations(protected)
             for mutation in mutations:
-                mutation.independent_edit = mutation.path in independent
+                origin = result.origins.get(mutation.path)
+                if origin is not None:
+                    mutation.move_origin = origin
+                else:
+                    mutation.independent_edit = mutation.path in independent
             if mutations:
                 logger.debug("Mutation detection: %d file changes from shell command", len(mutations))
             if ctx.window_opened_at is not None:

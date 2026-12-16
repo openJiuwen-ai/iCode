@@ -178,6 +178,7 @@ class FileStat:
     size: int
     mode: int = 0
     link_target: str | None = None
+    identity: tuple[int, int] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -448,6 +449,7 @@ class WorkspaceScanner:
                 size=st.st_size,
                 mode=stat.S_IMODE(st.st_mode),
                 link_target=os.readlink(fpath) if link else None,
+                identity=(st.st_dev, st.st_ino) if capture_links else None,
             )
         except OSError as exc:
             _raise_scan_error(exc)
@@ -502,6 +504,7 @@ class WorkspaceScanner:
                 or before_stat.size != after_stat.size
                 or before_stat.mode != after_stat.mode
                 or before_stat.link_target != after_stat.link_target
+                or before_stat.identity != after_stat.identity
             ):
                 changes.append((path, MutationOp.MODIFY))
 

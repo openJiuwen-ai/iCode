@@ -54,6 +54,7 @@ from chrys.service.mutations.types import (
     FileHashDiff,
     FileMutation,
     FileSnapshot,
+    MoveDependencies,
     MutationLog,
     MutationOp,
     MutationPeriod,
@@ -117,11 +118,15 @@ def _rollback_moves(period: MutationPeriod, aliases: dict[str, str]) -> Iterator
         departed = {m.before_hash for _, m in rows if m.before_hash is not None}
         for _, m in rows:
             path = aliases.get(m.path, m.path)
+            if m.move_origin:
+                origin = aliases.get(m.move_origin, m.move_origin)
+                if origin != path:
+                    yield index, RollbackMove({origin}, {path})
             # With both a recreated source and an overwritten destination
             # the scanner reports two MODIFYs. The original content tells
             # us which path must be recovered first.
             recreated = m.operation is MutationOp.MODIFY and m.before_hash in arrived and m.after_hash not in departed
-            if m.operation is not MutationOp.DELETE and not recreated:
+            if not m.move_origin and m.operation is not MutationOp.DELETE and not recreated:
                 move.destinations.add(path)
             if m.old_path:
                 move.sources.add(aliases.get(m.old_path, m.old_path))
@@ -131,31 +136,26 @@ def _rollback_moves(period: MutationPeriod, aliases: dict[str, str]) -> Iterator
             continue
         if len(move.destinations) == 1:
             move.sources.difference_update(move.destinations)
-        if move.sources:
-            yield index, move
+        if not move.sources:
+            continue
+        yield index, move
 
-
-class _MoveDependencies:
-    """Follow each move once, even when a destination was vacated first."""
-
-    def __init__(self, moves: list[RollbackMove], *, reverse: bool = False) -> None:
-        self._by_path: dict[str, list[int]] = {}
-        self._targets: dict[int, set[str]] = {}
-        for index, move in enumerate(moves):
-            self._targets[index] = move.sources if reverse else move.destinations
-            for path in move.destinations if reverse else move.sources:
-                self._by_path.setdefault(path, []).append(index)
-
-    def follow(self, paths: Iterable[str]) -> set[str]:
-        """Consume reachable edges and return the newly reached endpoints."""
-        reached: set[str] = set()
-        pending = list(paths)
-        while pending:
-            for index in self._by_path.pop(pending.pop(), ()):
-                if targets := self._targets.pop(index, None):
-                    pending.extend(targets - reached)
-                    reached.update(targets)
-        return reached
+        # In "mv b c && mv a b", b is both a source and a destination.
+        # The call-wide constraint puts a before both b and c but gives
+        # no order between them. Preserve the displaced bytes' own edge
+        # even when c was also an existing file.
+        middle = move.sources & move.destinations
+        if middle:
+            by_hash: dict[str, RollbackMove] = {}
+            for _, m in rows:
+                path = aliases.get(m.path, m.path)
+                if path in middle and m.before_hash is not None and m.before_hash != m.after_hash:
+                    by_hash.setdefault(m.before_hash, RollbackMove()).sources.add(path)
+                if path in move.destinations and m.after_hash is not None and m.before_hash != m.after_hash:
+                    by_hash.setdefault(m.after_hash, RollbackMove()).destinations.add(path)
+            for displaced in by_hash.values():
+                if displaced.sources and displaced.destinations:
+                    yield index, displaced
 
 
 def _restore_order(plan: list[tuple[str, FileSnapshot]], moves: list[RollbackMove]) -> list[str]:
@@ -167,11 +167,19 @@ def _restore_order(plan: list[tuple[str, FileSnapshot]], moves: list[RollbackMov
         # An overwritten destination is also a MODIFY candidate. Prefer
         # definite sources when present; never make a path wait on itself.
         sources = move.sources - move.destinations or move.sources
-        # One intermediate node per call avoids a quadratic number of
-        # edges for a command moving many files.
+        # Intermediate nodes avoid a quadratic number of edges for a
+        # command moving many files.
         order.add(index, *sources)
         for path in move.destinations - sources:
             order.add(path, index)
+        # Even if a later edit changed the moved bytes, finish restoring
+        # overwritten names before removing any newly-created copies.
+        middle = move.destinations & move.sources
+        if middle:
+            barrier = -index - 1
+            order.add(barrier, *middle)
+            for path in move.destinations - middle:
+                order.add(path, barrier)
     # A round trip can put a path on both sides of a chain. Other
     # components still have a valid restore order.
     with suppress(CycleError):
@@ -1344,14 +1352,10 @@ class MutationTracker:
            source's pre-window content is unrecoverable, deleting (or
            overwriting) the destination would destroy the only surviving
            copy, so the destination is excluded too.  Applied through
-           the explicit ``old_path`` pairing (with chronological
-           propagation across chained moves), plus a conservative
-           fallback for scanner-decomposed moves (``mv`` observed as
-           independent CREATE + DELETE): if any unrecoverable-origin
-           file was vacated in-window (or its after endpoint is unreadable
-           and may have been vacated), every plan entry whose current
-           on-disk content is skip-marked is left untouched — it may be
-           that escaped content.
+           explicit pairing and observed file identities, with conservative
+           grouping for ambiguous shell changes. An unbacked source may
+           have moved and then changed size or format. Also preserve any
+           skip-marked endpoint in the window when such a source escaped.
         """
         periods = sorted(rolled_back, key=lambda t: t.period_index)
         aliases = _rollback_aliases(periods)
@@ -1391,7 +1395,7 @@ class MutationTracker:
         # preflight a leaf when a move could put another entry at risk.
         moves: list[RollbackMove] = []
         blocked_entries = {path for path in earliest if not is_physical_route(os.path.dirname(path))}
-        poisoned: set[str] = set()
+        poisoned = foreign_touched | contested
         vacated: set[str] = set()
         last_after: dict[str, SnapshotSkipReason | None] = {}
         for turn in periods:
@@ -1410,18 +1414,17 @@ class MutationTracker:
                     if path not in blocked_entries and not is_restorable_leaf(path):
                         blocked_entries.add(path)
                     src = earliest.get(path)
-                    # A size/binary policy follows the bytes. For ambiguous
-                    # shell edits, apply the skip-marked escape rule below
-                    # without excluding unrelated, fully backed-up files.
+                    # A moved file can be shortened or converted before the
+                    # after-scan. Its final size cannot vouch for its source.
                     if src is not None and src.skip_reason in (SnapshotSkipReason.TOO_LARGE, SnapshotSkipReason.BINARY):
                         vacated.add(path)
                     if (
                         src is None
-                        or src.skip_reason is SnapshotSkipReason.UNREADABLE
+                        or not src.restorable
                         or path in blocked_entries
                         # Missing blobs already block the entire window.
                         # Only explicit moves carry that reason across paths.
-                        or (path in paired and (not src.restorable or self._snapshot_blob_missing(src, blob_cache)))
+                        or (path in paired and self._snapshot_blob_missing(src, blob_cache))
                         or path in poisoned
                         or (path in protected and protected[path] <= index)
                     ):
@@ -1448,7 +1451,7 @@ class MutationTracker:
         if poisoned:
             # If B was moved to C to make room for A, preserving B also
             # requires keeping C. Include directory moves and policy skips.
-            poisoned.update(_MoveDependencies(moves).follow(poisoned))
+            poisoned.update(MoveDependencies(moves).follow(poisoned))
         # Another session's changes are excluded even if their backups are intact.
         # The availability of those backups cannot determine whether ours are recoverable.
         owned_paths = changed - foreign_touched
@@ -1710,23 +1713,24 @@ class MutationTracker:
         # A source unchecked in the preview can still be paired with a
         # selected destination. Validate those sources too.
         check = {path for path, _ in plan}
-        move_sources = _MoveDependencies(rollback.moves, reverse=True).follow(check)
+        move_sources = MoveDependencies(rollback.moves, reverse=True).follow(check)
         check.update(move_sources)
 
         def can_restore(path: str) -> bool:
             return is_physical_route(os.path.dirname(path)) and (path not in move_sources or is_restorable_leaf(path))
 
-        if any(not can_restore(path) for path in check):
-            return [
-                RestoreResult(path, RestoreOutcome.FAILED, "rollback path is no longer restorable") for path, _ in plan
-            ]
-
+        # Preflight the complete selection, but a stale path only prevents
+        # restoration of that path and the copies that depend on it.
+        invalid = {path for path in check if not can_restore(path)}
+        dependents = MoveDependencies(rollback.moves)
+        blocked = dependents.follow(invalid)
         selected = dict(plan)
         results: dict[str, RestoreResult] = {}
-        blocked: set[str] = set()
-        dependents = _MoveDependencies(rollback.moves)
         for path in _restore_order(plan, rollback.moves):
             if path not in selected:
+                continue
+            if path in invalid:
+                results[path] = RestoreResult(path, RestoreOutcome.FAILED, "rollback path is no longer restorable")
                 continue
             if path in blocked:
                 results[path] = RestoreResult(path, RestoreOutcome.FAILED, "move source could not be restored")
