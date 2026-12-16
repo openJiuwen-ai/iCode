@@ -573,3 +573,92 @@ def test_workflow_dropped_turn_relative_path_bounds_long_unicode_node_names(tmp_
     )
     assert len(result.entries) == 1
     assert (tmp_path / result.entries[0].relative_path).is_file()
+
+
+def test_spill_quota_catalog_root_index_matches_full_scan_across_writes_reclaims_reconcile_and_exclusions(
+    tmp_path: Path,
+) -> None:
+    """Catalog-root index stays exact across writes, exclusions, sub-directory queries, rollback, reconcile, and disable."""
+    quota = SpillQuota()
+    root_dir = dropped_turn_relative_path(1).parent
+    node_a_dir = workflow_dropped_turn_relative_path("run-idx", "node_a", 1, scope_id="s1").parent
+    node_b_dir = workflow_dropped_turn_relative_path("run-idx", "node_b", 1, scope_id="s2").parent
+
+    res_main = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("m1", [("m1", "read_file", {"path": "m1.txt"}, "M" * 300, None)])],
+        record_dir=dropped_turn_relative_path(1),
+        absolute_turn=1,
+        round_number=1,
+        session_id="s-idx",
+    )
+    res_a1 = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("a1", [("a1", "read_file", {"path": "a1.txt"}, "A" * 300, None)])],
+        record_dir=workflow_dropped_turn_relative_path("run-idx", "node_a", 1, scope_id="s1"),
+        absolute_turn=1,
+        round_number=1,
+        session_id="s-idx",
+    )
+    res_b1 = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("b1", [("b1", "read_file", {"path": "b1.txt"}, "B" * 300, None)])],
+        record_dir=workflow_dropped_turn_relative_path("run-idx", "node_b", 1, scope_id="s2"),
+        absolute_turn=1,
+        round_number=1,
+        session_id="s-idx",
+    )
+    res_a2 = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("a2", [("a2", "read_file", {"path": "a2.txt"}, "A" * 320, None)])],
+        record_dir=workflow_dropped_turn_relative_path("run-idx", "node_a", 2, scope_id="s1"),
+        absolute_turn=2,
+        round_number=1,
+        session_id="s-idx",
+    )
+
+    main_path = res_main.entries[0].relative_path
+    a1_path = res_a1.entries[0].relative_path
+    a2_path = res_a2.entries[0].relative_path
+    b1_path = res_b1.entries[0].relative_path
+
+    # Indexed catalog-root queries preserve exact per-node order without scanning unrelated nodes.
+    assert [r.relative_path for r in quota.catalog_records_under(node_a_dir)] == [a1_path, a2_path]
+    assert [r.relative_path for r in quota.catalog_records_under(node_b_dir)] == [b1_path]
+    assert [r.relative_path for r in quota.catalog_records_under(root_dir)] == [main_path]
+    # Deeper turn-level prefix still works via fallback.
+    assert [
+        r.relative_path
+        for r in quota.catalog_records_under(workflow_dropped_turn_relative_path("run-idx", "node_a", 2, scope_id="s1"))
+    ] == [a2_path]
+    # Global FIFO order across root + workflow catalogs is preserved verbatim.
+    assert [r.relative_path for r in quota.live_catalog_records()] == [main_path, a1_path, b1_path, a2_path]
+
+    # live_record_count respects exclusions for indexed catalog roots and ignores exclusions from other roots.
+    assert quota.live_record_count(directory_prefix=node_a_dir) == 2
+    assert quota.live_record_count(directory_prefix=node_a_dir, excluded_relative_paths=(a2_path, b1_path)) == 1
+    assert quota.live_record_count(directory_prefix=node_b_dir, excluded_relative_paths=(a2_path,)) == 1
+    assert quota.live_record_count(directory_prefix=root_dir, excluded_relative_paths=(main_path,)) == 0
+
+    # Rollback removes only the rolled-back record from both the catalog-root index and global mirror.
+    keep_ids = frozenset({quota.catalog_records_under(node_a_dir)[0].record_id})
+    rollback_spill_records(tmp_path, quota, directory_prefix=node_a_dir, keep_record_ids=keep_ids)
+    assert [r.relative_path for r in quota.catalog_records_under(node_a_dir)] == [a1_path]
+    assert quota.live_record_count(directory_prefix=node_a_dir) == 1
+    assert [r.relative_path for r in quota.live_catalog_records()] == [main_path, a1_path, b1_path]
+
+    # Reconciling into a fresh SpillQuota rebuilds the catalog-root index identically.
+    reloaded = SpillQuota()
+    reconcile_spill_storage(tmp_path, reloaded)
+    assert [r.relative_path for r in reloaded.catalog_records_under(node_a_dir)] == [a1_path]
+    assert [r.relative_path for r in reloaded.catalog_records_under(node_b_dir)] == [b1_path]
+    assert reloaded.live_record_count(directory_prefix=node_a_dir) == 1
+    assert reloaded.live_record_count(directory_prefix=node_b_dir) == 1
+
+    reloaded.disable_storage()
+    assert reloaded.catalog_records_under(node_a_dir) == ()
+    assert reloaded.live_record_count(directory_prefix=node_a_dir) == 0

@@ -187,6 +187,8 @@ class _LoopState:
     latch: ExecutionValidityLatch
     sessions: dict[str, LoopNodeSession] = field(default_factory=dict)
     pending_commits: list[StagedLoopCommit] = field(default_factory=list)
+    rollback_task: asyncio.Task[None] | None = None
+    rollback_failed: bool = False
     close_task: asyncio.Task[None] | None = None
 
     def stage_commit(self, staged: StagedLoopCommit) -> None:
@@ -198,15 +200,10 @@ class _LoopState:
         for staged in pending:
             staged.commit()
 
-    async def rollback_iteration(self) -> None:
+    def take_pending_for_rollback(self) -> list[StagedLoopCommit]:
         pending = list(reversed(self.pending_commits))
         self.pending_commits = []
-        try:
-            for staged in pending:
-                await staged.rollback()
-        finally:
-            for staged in pending:
-                staged.discard()
+        return pending
 
     def discard_iteration(self) -> None:
         pending = self.pending_commits
@@ -298,6 +295,7 @@ class WorkflowRunner:
             task is self._lock_holder
             or task in self._tasks
             or task in self._aborts
+            or any(state.rollback_task is task for state in self._loops.values())
             or self._journal.holds(task)
             or any(shell.holds(task) for shell in self._shells.values())
         )
@@ -398,10 +396,17 @@ class WorkflowRunner:
         """A manual retry request, queued like :meth:`cancel`; rejections are logged (replays are harmless)."""
         if self._terminal is not None:
             return
-        self._spawn(
-            self._feed(
-                lambda: self._scheduler.manual_retry(node_id, activation_id, request_id, expected_failed_attempt)
-            )
+        self._spawn(self._retry_after_rollback(node_id, activation_id, request_id, expected_failed_attempt))
+
+    async def _retry_after_rollback(
+        self, node_id: str, activation_id: str, request_id: str, expected_failed_attempt: int
+    ) -> None:
+        if not await self._await_loop_rollback(activation_id):
+            return
+        if self._terminal is not None:
+            return
+        await self._feed(
+            lambda: self._scheduler.manual_retry(node_id, activation_id, request_id, expected_failed_attempt)
         )
 
     def answer(self, node_id: str, activation_id: str, request_id: str, answers: tuple[AskUserAnswer, ...]) -> bool:
@@ -556,13 +561,13 @@ class WorkflowRunner:
             and failure.error_class is ErrorClass.LOOP_NO_VALUE
             and decision.state in (ActivationState.AWAITING_RETRY, ActivationState.RETRYING)
         ):
-            await self._rollback_loop_iteration(ref.activation_id)
+            self._start_loop_rollback(ref.activation_id)
         if kind == KIND_LOOP and decision.state in _DURABLE_STATES:
             state = self._loops.get(ref.activation_id)
             if state is not None:
                 state.discard_iteration()
                 state.latch.invalidate(f"loop_{decision.state.value}")
-                if state.sessions:
+                if state.sessions or state.rollback_task is not None:
                     close_task = self._spawn(self._close_loop_sessions(ref.activation_id, state))
                     state.close_task = close_task
                     close_task.add_done_callback(
@@ -631,6 +636,9 @@ class WorkflowRunner:
         ref = decision.ref
         try:
             await self._await_predecessor_loop_closes(ref.node_id)
+            parent_loop = self._graph.nodes[ref.node_id].parent_loop
+            if parent_loop is not None and not await self._await_loop_rollback(make_activation_id(parent_loop, 1)):
+                return
             if decision.kind == KIND_PYTHON:
                 if decision.value is None:
                     raise RuntimeError("Activating a Python or agent node requires an input value.")
@@ -814,6 +822,8 @@ class WorkflowRunner:
 
     async def _backoff(self, decision: ScheduleRetry) -> None:
         await asyncio.sleep(decision.backoff)
+        if not await self._await_loop_rollback(decision.ref.activation_id):
+            return
         await self._feed(lambda: self._scheduler.backoff_elapsed(decision.ref))
 
     async def _deadline(self, timeout: float) -> None:
@@ -953,7 +963,13 @@ class WorkflowRunner:
     def _on_loop_close_done(self, loop_activation_id: str, state: _LoopState, task: asyncio.Task[None]) -> None:
         if state.close_task is task:
             state.close_task = None
-        if not state.sessions and not state.pending_commits and self._loops.get(loop_activation_id) is state:
+        if (
+            not state.sessions
+            and not state.pending_commits
+            and state.rollback_task is None
+            and not state.rollback_failed
+            and self._loops.get(loop_activation_id) is state
+        ):
             self._loops.pop(loop_activation_id, None)
 
     def _loop_session_for(self, ref: AttemptRef) -> LoopNodeSession | None:
@@ -1010,13 +1026,85 @@ class WorkflowRunner:
         if (state := self._loops.get(loop_activation_id)) is not None:
             state.commit_iteration()
 
-    async def _rollback_loop_iteration(self, loop_activation_id: str) -> None:
-        if (state := self._loops.get(loop_activation_id)) is not None:
-            await state.rollback_iteration()
+    def _start_loop_rollback(self, loop_activation_id: str) -> None:
+        """Detach staged iteration commits under the scheduler lock and run slow rollback off-lock per loop."""
+        state = self._loops.get(loop_activation_id)
+        if state is None:
+            return
+        pending = state.take_pending_for_rollback()
+        if not pending:
+            return
+        prior = state.rollback_task
+        task = asyncio.create_task(
+            self._run_loop_rollback(pending, prior),
+            name=f"chrys.workflow.loop_rollback.{loop_activation_id}",
+        )
+        state.rollback_task = task
+        task.add_done_callback(
+            lambda done_task, act_id=loop_activation_id, loop_state=state: self._on_loop_rollback_done(
+                act_id, loop_state, done_task
+            )
+        )
+
+    async def _run_loop_rollback(
+        self,
+        pending: list[StagedLoopCommit],
+        prior: asyncio.Task[None] | None,
+    ) -> None:
+        if prior is not None and not prior.done():
+            await finish_close(prior)
+        try:
+            for staged in pending:
+                await staged.rollback()
+        finally:
+            for staged in pending:
+                staged.discard()
+
+    def _on_loop_rollback_done(self, loop_activation_id: str, state: _LoopState, task: asyncio.Task[None]) -> None:
+        if state.rollback_task is task:
+            state.rollback_task = None
+        if task.cancelled():
+            state.rollback_failed = True
+            if self._terminal is None:
+                self._unexpected_failure("loop rollback task was unexpectedly cancelled")
+            return
+        exc = task.exception()
+        if isinstance(exc, WorkflowStorageFailed):
+            state.rollback_failed = True
+            self._storage_failed(str(exc))
+        elif exc is not None:
+            state.rollback_failed = True
+            summary = self._log_exception(
+                logging.ERROR, "workflow run %s: loop %s rollback failed", self._run_id, loop_activation_id, exc=exc
+            )
+            self._unexpected_failure(summary)
+
+    async def _await_loop_rollback(self, loop_activation_id: str) -> bool:
+        """Wait for an in-flight iteration rollback on *loop_activation_id* before retrying it.
+
+        Returns ``True`` only when rollback succeeded; a failed rollback has
+        already reported its fault to the runner and blocks any retry of that loop.
+        """
+        state = self._loops.get(loop_activation_id)
+        if state is None:
+            return True
+        task = state.rollback_task
+        if task is None:
+            return not state.rollback_failed
+        try:
+            await finish_close(task)
+        except Exception:
+            return False
+        return not state.rollback_failed
 
     async def _close_loop_sessions(self, loop_activation_id: str, state: _LoopState) -> None:
-        del loop_activation_id
         first_error: Exception | None = None
+        rollback_task = state.rollback_task
+        if rollback_task is not None:
+            try:
+                await finish_close(rollback_task)
+            except Exception as exc:
+                first_error = exc
         for node_id, loop_session in list(state.sessions.items()):
             if state.sessions.get(node_id) is not loop_session:
                 continue
@@ -1121,7 +1209,22 @@ class WorkflowRunner:
                 )
                 self._unexpected_failure(summary)
         self._shells.clear()
-        for state in list(self._loops.values()):
+        for loop_act_id, state in list(self._loops.items()):
+            rollback_task = state.rollback_task
+            if rollback_task is not None:
+                try:
+                    await finish_close(rollback_task)
+                except WorkflowStorageFailed as exc:
+                    self._storage_failed(str(exc))
+                except Exception as exc:
+                    summary = self._log_exception(
+                        logging.WARNING,
+                        "workflow run %s: loop %s rollback did not finish cleanly",
+                        self._run_id,
+                        loop_act_id,
+                        exc=exc,
+                    )
+                    self._unexpected_failure(summary)
             state.discard_iteration()
             state.latch.invalidate(AbortCause.OWNER_CLOSE.value)
             for node_id, loop_session in list(state.sessions.items()):
@@ -1212,6 +1315,8 @@ class WorkflowRunner:
             error = self._internal_error or error
             if outcome is RunOutcome.COMPLETED:
                 outcome = RunOutcome.CANCELLED
+        elif self._internal_error and not error:
+            error = self._internal_error
         if self._record_error is not None:
             # A node record that failed to write after (or in the very batch of) the terminal: the run
             # is not the completed one its outputs claim, so the record, the event and the result all say so.

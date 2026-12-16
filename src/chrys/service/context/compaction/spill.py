@@ -173,9 +173,11 @@ class SpillQuota:
         self._available_relative_paths: set[str] = set()
         self._committed_bytes_by_path: dict[str, int] = {}
         self._live_record_counts_by_path: dict[str, int] = {}
+        self._live_record_counts_by_catalog_root: dict[str, int] = {}
         self._live_catalog_records_by_id: dict[str, CatalogRecord] = {}
         self._catalog_record_id_by_path: dict[str, str] = {}
         self._live_catalog_records_by_directory: dict[str, dict[str, CatalogRecord]] = {}
+        self._live_catalog_records_by_catalog_root: dict[str, dict[str, CatalogRecord]] = {}
         self._live_record_count = 0
         self._root_catalog_live_record_count = 0
         self._pending_unlink_bytes_by_path: dict[str, int] = {}
@@ -235,13 +237,24 @@ class SpillQuota:
             self._available_relative_paths = available
             self._committed_bytes_by_path = committed
             self._live_record_counts_by_path = live_counts
+            counts_by_catalog_root: dict[str, int] = {}
+            for relative_path, path_count in live_counts.items():
+                catalog_root = _catalog_root_key_for_record_path(relative_path)
+                if catalog_root is not None:
+                    counts_by_catalog_root[catalog_root] = counts_by_catalog_root.get(catalog_root, 0) + path_count
+            self._live_record_counts_by_catalog_root = counts_by_catalog_root
             self._live_catalog_records_by_id = {record.record_id: record for record in catalog_records}
             self._catalog_record_id_by_path = {record.relative_path: record.record_id for record in catalog_records}
             records_by_directory: dict[str, dict[str, CatalogRecord]] = {}
+            records_by_catalog_root: dict[str, dict[str, CatalogRecord]] = {}
             for record in catalog_records:
                 directory = Path(record.relative_path).parent.as_posix()
                 records_by_directory.setdefault(directory, {})[record.record_id] = record
+                catalog_root = _catalog_root_key_for_record_path(record.relative_path)
+                if catalog_root is not None:
+                    records_by_catalog_root.setdefault(catalog_root, {})[record.record_id] = record
             self._live_catalog_records_by_directory = records_by_directory
+            self._live_catalog_records_by_catalog_root = records_by_catalog_root
             self._live_record_count = sum(live_counts.values())
             self._root_catalog_live_record_count = sum(
                 count
@@ -260,9 +273,11 @@ class SpillQuota:
             self._available_relative_paths.clear()
             self._committed_bytes_by_path.clear()
             self._live_record_counts_by_path.clear()
+            self._live_record_counts_by_catalog_root.clear()
             self._live_catalog_records_by_id.clear()
             self._catalog_record_id_by_path.clear()
             self._live_catalog_records_by_directory.clear()
+            self._live_catalog_records_by_catalog_root.clear()
             self._live_record_count = 0
             self._root_catalog_live_record_count = 0
             self._pending_unlink_bytes_by_path.clear()
@@ -315,6 +330,11 @@ class SpillQuota:
                 self._live_record_counts_by_path[relative_path] = (
                     self._live_record_counts_by_path.get(relative_path, 0) + 1
                 )
+                catalog_root = _catalog_root_key_for_record_path(relative_path)
+                if catalog_root is not None:
+                    self._live_record_counts_by_catalog_root[catalog_root] = (
+                        self._live_record_counts_by_catalog_root.get(catalog_root, 0) + 1
+                    )
                 self._live_record_count += 1
                 if not _is_isolated_workflow_record_path(relative_path):
                     self._root_catalog_live_record_count += 1
@@ -325,6 +345,11 @@ class SpillQuota:
                 self._live_catalog_records_by_directory.setdefault(directory, {})[catalog_record.record_id] = (
                     catalog_record
                 )
+                catalog_root = _catalog_root_key_for_record_path(catalog_record.relative_path)
+                if catalog_root is not None:
+                    self._live_catalog_records_by_catalog_root.setdefault(catalog_root, {})[
+                        catalog_record.record_id
+                    ] = catalog_record
 
     def reclaim(self, byte_count: int, *, relative_path: str | None = None) -> None:
         """Return committed quota after live spill records are evicted."""
@@ -398,14 +423,26 @@ class SpillQuota:
         isolated from the main session and sibling nodes.
         """
         excluded = set(excluded_relative_paths)
-        prefix = f"{directory_prefix.as_posix().rstrip('/')}/" if directory_prefix is not None else None
-        with self._lock:
-            if prefix is None:
+        if directory_prefix is None:
+            with self._lock:
                 return self._root_catalog_live_record_count - sum(
                     self._live_record_counts_by_path.get(relative_path, 0)
                     for relative_path in excluded
                     if not _is_isolated_workflow_record_path(relative_path)
                 )
+        root_key = directory_prefix.as_posix().rstrip("/")
+        prefix = f"{root_key}/"
+        if _is_indexed_catalog_root(directory_prefix):
+            with self._lock:
+                total = self._live_record_counts_by_catalog_root.get(root_key, 0)
+                if not total or not excluded:
+                    return total
+                return total - sum(
+                    self._live_record_counts_by_path.get(relative_path, 0)
+                    for relative_path in excluded
+                    if relative_path.startswith(prefix)
+                )
+        with self._lock:
             return sum(
                 count
                 for relative_path, count in self._live_record_counts_by_path.items()
@@ -419,7 +456,11 @@ class SpillQuota:
 
     def catalog_records_under(self, directory_prefix: Path) -> tuple[CatalogRecord, ...]:
         """Return ordered live catalog records stored beneath *directory_prefix*."""
-        prefix = f"{directory_prefix.as_posix().rstrip('/')}/"
+        root_key = directory_prefix.as_posix().rstrip("/")
+        if _is_indexed_catalog_root(directory_prefix):
+            with self._lock:
+                return tuple(self._live_catalog_records_by_catalog_root.get(root_key, {}).values())
+        prefix = f"{root_key}/"
         with self._lock:
             return tuple(
                 record
@@ -457,6 +498,13 @@ class SpillQuota:
             self._live_record_counts_by_path.pop(relative_path, None)
         else:
             self._live_record_counts_by_path[relative_path] = count - 1
+        catalog_root = _catalog_root_key_for_record_path(relative_path)
+        if catalog_root is not None:
+            root_count = self._live_record_counts_by_catalog_root.get(catalog_root, 0)
+            if root_count <= 1:
+                self._live_record_counts_by_catalog_root.pop(catalog_root, None)
+            else:
+                self._live_record_counts_by_catalog_root[catalog_root] = root_count - 1
         record_id = self._catalog_record_id_by_path.pop(relative_path, None)
         if record_id is not None:
             record = self._live_catalog_records_by_id.pop(record_id, None)
@@ -467,6 +515,12 @@ class SpillQuota:
                     directory_records.pop(record_id, None)
                     if not directory_records:
                         self._live_catalog_records_by_directory.pop(directory, None)
+                if catalog_root is not None:
+                    root_records = self._live_catalog_records_by_catalog_root.get(catalog_root)
+                    if root_records is not None:
+                        root_records.pop(record_id, None)
+                        if not root_records:
+                            self._live_catalog_records_by_catalog_root.pop(catalog_root, None)
 
 
 def turn_directory_name(absolute_turn: int) -> str:
@@ -1550,6 +1604,28 @@ def _is_workflow_dropped_root(path: Path) -> bool:
         and bool(parts[3])
         and parts[4] == DROPPED_DIR_NAME
     )
+
+
+def _is_indexed_catalog_root(path: Path) -> bool:
+    """Return whether *path* has a dedicated O(1) catalog-root bucket in :class:`SpillQuota`."""
+    return _is_workflow_dropped_root(path) or path.parts == (COMPACTIONS_DIR_NAME, DROPPED_DIR_NAME)
+
+
+def _catalog_root_key_for_record_path(relative_path: str) -> str | None:
+    """Return the indexed catalog-root key for *relative_path*, if it lives beneath one."""
+    parts = Path(relative_path).parts
+    if (
+        len(parts) > 5
+        and parts[0] == COMPACTIONS_DIR_NAME
+        and parts[1] == WORKFLOWS_DIR_NAME
+        and bool(parts[2])
+        and bool(parts[3])
+        and parts[4] == DROPPED_DIR_NAME
+    ):
+        return f"{parts[0]}/{parts[1]}/{parts[2]}/{parts[3]}/{parts[4]}"
+    if len(parts) > 2 and parts[0] == COMPACTIONS_DIR_NAME and parts[1] == DROPPED_DIR_NAME:
+        return f"{parts[0]}/{parts[1]}"
+    return None
 
 
 def _catalog_relative_path_for_record_path(relative_path: str | Path) -> Path:
