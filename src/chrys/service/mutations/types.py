@@ -457,6 +457,14 @@ class RollbackWarning:
 
 
 @dataclass(frozen=True)
+class RollbackMove:
+    """Possible move endpoints within one tool operation."""
+
+    sources: set[str] = field(default_factory=set)
+    destinations: set[str] = field(default_factory=set)
+
+
+@dataclass(frozen=True)
 class RollbackPlan:
     """Result of rollback-plan construction: actionable entries plus
     everything that was dropped and why.
@@ -472,7 +480,7 @@ class RollbackPlan:
     blocked_by_missing_backup: bool = False
     required_blobs: tuple[str, ...] = ()
     aliases: dict[str, str] = field(default_factory=dict)
-    move_sources: set[str] = field(default_factory=set)
+    moves: list[RollbackMove] = field(default_factory=list)
 
     def path_for(self, path: str) -> str:
         """The spelling shared by preview, peer checks and restoration in this window."""

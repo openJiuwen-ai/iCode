@@ -60,6 +60,7 @@ from chrys.service.mutations.types import (
     MutationSource,
     RestoreResult,
     RollbackExclusionReason,
+    RollbackMove,
     RollbackPlan,
     RunMutations,
     SnapshotSkipReason,
@@ -98,6 +99,33 @@ def _rollback_aliases(periods: list[MutationPeriod]) -> dict[str, str]:
             else:
                 names.append(path)
     return aliases
+
+
+def _rollback_moves(period: MutationPeriod, aliases: dict[str, str]) -> Iterator[RollbackMove]:
+    """Group decomposed moves in execution order, regardless of scan order."""
+    calls: dict[tuple[str, str | None], RollbackMove] = {}
+    for m in period.mutations:
+        if m.independent_edit:
+            continue
+        call = (m.tool_call_id, m.tool_operation_id)
+        if call not in calls:
+            calls[call] = RollbackMove()
+        move = calls[call]
+        path = aliases.get(m.path, m.path)
+        if m.operation is not MutationOp.DELETE:
+            move.destinations.add(path)
+        if m.old_path:
+            move.sources.add(aliases.get(m.old_path, m.old_path))
+        elif m.operation is not MutationOp.CREATE or m.after_skip is SnapshotSkipReason.UNREADABLE:
+            # Moving then recreating the source looks like a MODIFY.
+            move.sources.add(path)
+    for move in calls.values():
+        if not move.destinations:
+            continue
+        if len(move.destinations) == 1:
+            move.sources.difference_update(move.destinations)
+        if move.sources:
+            yield move
 
 
 class _ProvenanceBadges:
@@ -1256,58 +1284,40 @@ class MutationTracker:
 
         # Ordinary edits still report individual restore failures. Only
         # preflight a leaf when a move could put another entry at risk.
-        move_sources: set[str] = set()
+        moves: list[RollbackMove] = []
         blocked_entries = {path for path in earliest if not is_physical_route(os.path.dirname(path))}
         poisoned: set[str] = set()
         vacated: set[str] = set()
         last_after: dict[str, SnapshotSkipReason | None] = {}
         for turn in periods:
-            # A shell move can be split into DELETE and CREATE in either
-            # order. Index destinations first, then propagate exclusions
-            # through later moves in chronological order.
             poisoned.update(aliases.get(path, path) for path in turn.protected_move_destinations)
-            destinations: dict[tuple[str, str | None], set[str]] = {}
-            for m in turn.mutations:
-                if m.operation is not MutationOp.DELETE and not m.independent_edit:
-                    destinations.setdefault((m.tool_call_id, m.tool_operation_id), set()).add(
-                        aliases.get(m.path, m.path)
-                    )
-            for m in turn.mutations:
-                path = aliases.get(m.path, m.path)
-                if m.operation is MutationOp.DELETE or m.after_skip is SnapshotSkipReason.UNREADABLE:
-                    # An unreadable endpoint may be a vacated move source.
-                    vacated.add(path)
-                # Recreating the source in the same command turns its DELETE
-                # into a MODIFY. The old bytes can still be at the destination.
-                call = (m.tool_call_id, m.tool_operation_id)
-                targets = destinations.get(call)
-                if (
-                    targets
-                    and (len(targets) > 1 or path not in targets)
-                    and not m.independent_edit
-                    and (m.operation is not MutationOp.CREATE or m.after_skip is SnapshotSkipReason.UNREADABLE)
-                ):
-                    move_sources.add(path)
+            paired = {aliases.get(m.old_path, m.old_path) for m in turn.mutations if m.old_path}
+            for move in _rollback_moves(turn, aliases):
+                moves.append(move)
+                unavailable = False
+                for path in move.sources:
                     if path not in blocked_entries and not is_restorable_leaf(path):
                         blocked_entries.add(path)
-                    if path in poisoned or path in blocked_entries:
-                        poisoned.update(destinations.pop(call))
-                last_after[path] = m.after_skip
-                if m.old_path:
-                    old = aliases.get(m.old_path, m.old_path)
-                    vacated.add(old)
-                    move_sources.add(old)
-                    if old not in blocked_entries and not is_restorable_leaf(old):
-                        blocked_entries.add(old)
-                    src = earliest.get(old)
+                    src = earliest.get(path)
                     if (
                         src is None
                         or not src.restorable
-                        or old in blocked_entries
-                        or self._snapshot_blob_missing(src, blob_cache)
-                        or old in poisoned
+                        or path in blocked_entries
+                        # Missing blobs already block the entire window.
+                        # Only explicit moves carry that reason across paths.
+                        or (path in paired and self._snapshot_blob_missing(src, blob_cache))
+                        or path in poisoned
                     ):
-                        poisoned.add(path)
+                        unavailable = True
+                if unavailable:
+                    poisoned.update(move.destinations)
+            for m in turn.mutations:
+                path = aliases.get(m.path, m.path)
+                if m.operation is MutationOp.DELETE or m.after_skip is SnapshotSkipReason.UNREADABLE:
+                    vacated.add(path)
+                last_after[path] = m.after_skip
+                if m.old_path:
+                    vacated.add(aliases.get(m.old_path, m.old_path))
 
         unrecoverable_policy_escape = any(
             (snap := earliest.get(path)) is not None and not snap.restorable for path in vacated
@@ -1371,7 +1381,7 @@ class MutationTracker:
             blocked_by_missing_backup=window_has_missing_blob,
             required_blobs=tuple(sorted(required_blobs)),
             aliases=aliases,
-            move_sources=move_sources,
+            moves=moves,
         )
 
     def get_rollback_plan_for_periods(self, scopes: set[MutationScope]) -> RollbackPlan:
@@ -1578,12 +1588,14 @@ class MutationTracker:
         # A source unchecked in the preview can still be paired with a
         # selected destination. Validate those sources too.
         check = {path for path, _ in plan}
-        check.update(path for path, _ in rollback.entries if path in rollback.move_sources)
+        move_sources: set[str] = set()
+        for move in reversed(rollback.moves):
+            if not move.destinations.isdisjoint(check):
+                check.update(move.sources)
+                move_sources.update(move.sources)
 
         def can_restore(path: str) -> bool:
-            return is_physical_route(os.path.dirname(path)) and (
-                path not in rollback.move_sources or is_restorable_leaf(path)
-            )
+            return is_physical_route(os.path.dirname(path)) and (path not in move_sources or is_restorable_leaf(path))
 
         if any(not can_restore(path) for path in check):
             return [

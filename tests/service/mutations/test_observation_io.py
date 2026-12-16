@@ -20,7 +20,7 @@ from chrys.service.mutations import pipeline
 from chrys.service.mutations.git_state import canonical_path
 from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
 from chrys.service.mutations.scanner import WorkspaceScanner
-from chrys.service.mutations.store import SnapshotStore
+from chrys.service.mutations.store import SnapshotPolicy, SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource, RollbackExclusionReason, SnapshotSkipReason
 from chrys.service.mutations.workspace_changes import (
@@ -531,15 +531,17 @@ async def test_move_over_existing_file_with_redirected_source(
 
 @pytest.mark.parametrize("use_git", [False, True])
 @pytest.mark.parametrize("existing", [False, True])
-async def test_recreated_move_source_later_redirected(
-    tmp_path: Path, git_repo_factory: Callable[[Path], Path], use_git: bool, existing: bool
+@pytest.mark.parametrize("blocked_by", ["redirect", "policy"])
+async def test_recreated_move_source_unrestorable(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], use_git: bool, existing: bool, blocked_by: str
 ) -> None:
     repo = git_repo_factory(tmp_path / "repo") if use_git else tmp_path / "repo"
     current = repo / "current"
     current.mkdir(parents=True)
     (repo / "release").mkdir()
     source = current / "config"
-    source.write_bytes(b"only copy")
+    payload = b"only copy" * 16
+    source.write_bytes(payload)
     saved = repo / "saved"
     if existing:
         saved.write_bytes(b"old destination")
@@ -547,7 +549,9 @@ async def test_recreated_move_source_later_redirected(
     note.write_bytes(b"before")
     if use_git:
         _commit_tree(repo)
-    store = SnapshotStore(tmp_path / "session")
+    store = SnapshotStore(
+        tmp_path / "session", policy=SnapshotPolicy(max_file_bytes=64 if blocked_by == "policy" else 256)
+    )
     tracker = MutationTracker(store)
     tracker.start_turn(1)
     command = "mv current/config saved && echo new > current/config && echo edited > note"
@@ -556,23 +560,24 @@ async def test_recreated_move_source_later_redirected(
     source.write_bytes(b"new\n")
     note.write_bytes(b"edited\n")
     await finalize_mutation_tracking(tracker, context, "mv")
-    assert str(saved) in dict(tracker.get_rollback_plan().entries)
-    command = "mv current previous && ln -s release current"
-    context = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "swap", True, str(repo))
-    current.rename(repo / "previous")
-    symlink_or_skip(current, Path("release"), target_is_directory=True)
-    await finalize_mutation_tracking(tracker, context, "swap")
+    if blocked_by == "redirect":
+        assert str(saved) in dict(tracker.get_rollback_plan().entries)
+        command = "mv current previous && ln -s release current"
+        context = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "swap", True, str(repo))
+        current.rename(repo / "previous")
+        symlink_or_skip(current, Path("release"), target_is_directory=True)
+        await finalize_mutation_tracking(tracker, context, "swap")
     tracker = MutationTracker.deserialize(tracker.serialize(), store)
     plan = tracker.get_rollback_plan()
     assert dict(plan.exclusions)[str(saved)] is RollbackExclusionReason.MOVE_POISONED
     tracker.rollback_turns({1}, plan=plan)
-    assert saved.read_bytes() == b"only copy"
+    assert saved.read_bytes() == payload
     assert note.read_bytes() == b"before"
     assert not (repo / "release" / "config").exists()
 
 
 @pytest.mark.parametrize("use_git", [False, True])
-@pytest.mark.parametrize("preview", ["fresh", "stale", "destination_only"])
+@pytest.mark.parametrize("preview", ["fresh", "stale", "destination_only", "unrelated_only"])
 async def test_moved_link_survives_directory_at_original_path(
     tmp_path: Path, git_repo_factory: Callable[[Path], Path], use_git: bool, preview: str
 ) -> None:
@@ -581,6 +586,8 @@ async def test_moved_link_survives_directory_at_original_path(
     current, saved = repo / "current", repo / "saved"
     symlink_or_skip(current, Path("release"), target_is_directory=True)
     target = os.readlink(current)
+    note = repo / "note"
+    note.write_bytes(b"before")
     if use_git:
         _commit_tree(repo)
     tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
@@ -592,6 +599,11 @@ async def test_moved_link_survives_directory_at_original_path(
     if not stale:
         current.mkdir()
     await finalize_mutation_tracking(tracker, context, "mv")
+    if preview == "unrelated_only":
+        command = "echo edited > note"
+        context = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "edit", True, str(repo))
+        note.write_bytes(b"edited")
+        await finalize_mutation_tracking(tracker, context, "edit")
     plan = tracker.get_rollback_plan()
     if stale:
         assert str(saved) in dict(plan.entries)
@@ -600,8 +612,9 @@ async def test_moved_link_survives_directory_at_original_path(
         assert dict(plan.exclusions)[str(current)] is RollbackExclusionReason.UNRESTORABLE
         assert dict(plan.exclusions)[str(saved)] is RollbackExclusionReason.MOVE_POISONED
     (current / "keep").write_bytes(b"unrelated")
-    selected = {str(saved)} if preview == "destination_only" else None
+    selected = {"destination_only": {str(saved)}, "unrelated_only": {str(note)}}.get(preview)
     tracker.rollback_turns({1}, only_paths=selected, plan=plan)
+    assert note.read_bytes() == b"before"
     assert saved.is_symlink() and os.readlink(saved) == target
     assert (current / "keep").read_bytes() == b"unrelated"
 
