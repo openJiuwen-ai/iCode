@@ -1,0 +1,543 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Tests for workflow-scoped Phase-4 spill catalogs and cross-catalog quota eviction."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from chrys.kernel import Content, Message
+from chrys.service.agent_middleware.reminders.archive_pointer import ArchivePointerSource
+from chrys.service.context.compaction.scoped import ScopedGroup
+from chrys.service.context.compaction.spill import (
+    CATALOG_FILE_NAME,
+    CATALOG_RELATIVE_PATH,
+    SpillQuota,
+    catalog_path_for_read,
+    dropped_turn_relative_path,
+    reconcile_spill_storage,
+    rollback_spill_records,
+    sub_agent_dropped_turn_relative_path,
+    workflow_dropped_turn_relative_path,
+    write_spill_batch,
+)
+
+
+def _tool_group(
+    group_id: str,
+    calls: list[tuple[str, str, dict[str, object], object, dict[str, object] | None]],
+) -> ScopedGroup:
+    call_contents = [
+        Content.from_function_call(call_id, tool, arguments=arguments)
+        for call_id, tool, arguments, _result, _metadata in calls
+    ]
+    result_contents = [
+        Content.from_function_result(call_id, result=result, additional_properties=metadata)
+        for call_id, _tool, _arguments, result, metadata in calls
+    ]
+    return ScopedGroup(
+        group_id,
+        "tool_call",
+        (Message("assistant", call_contents), Message("tool", result_contents)),
+        True,
+    )
+
+
+def test_scoped_catalog_projections_and_archive_pointer_isolate_loop_nodes(tmp_path: Path) -> None:
+    """TC-CTX-01: main session, workflow loop node A, and node B each see only their own 1 record while sharing quota."""
+    quota = SpillQuota()
+    node_a_dir = workflow_dropped_turn_relative_path("run-1", "coder_a", 1)
+    node_b_dir = workflow_dropped_turn_relative_path("run-1", "reviewer_b", 1)
+
+    res_main = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("main", [("m1", "read_file", {"path": "main.py"}, "main-out", None)])],
+        record_dir=dropped_turn_relative_path(1),
+        absolute_turn=1,
+        round_number=1,
+        session_id="s",
+    )
+    res_a = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("a1", [("a1", "read_file", {"path": "a.py"}, "a-out", None)])],
+        record_dir=node_a_dir,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s",
+    )
+    res_b = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("b1", [("b1", "read_file", {"path": "b.py"}, "b-out", None)])],
+        record_dir=node_b_dir,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s",
+    )
+
+    main_catalog = catalog_path_for_read(tmp_path, relative_path=CATALOG_RELATIVE_PATH)
+    a_catalog_rel = node_a_dir.parent / CATALOG_FILE_NAME
+    b_catalog_rel = node_b_dir.parent / CATALOG_FILE_NAME
+    a_catalog = catalog_path_for_read(tmp_path, relative_path=a_catalog_rel)
+    b_catalog = catalog_path_for_read(tmp_path, relative_path=b_catalog_rel)
+    assert main_catalog is not None and main_catalog.is_file()
+    assert a_catalog is not None and a_catalog.is_file()
+    assert b_catalog is not None and b_catalog.is_file()
+
+    # Each catalog file on disk contains ONLY its own owner's record.
+    main_lines = [json.loads(line) for line in main_catalog.read_text(encoding="utf-8").splitlines() if line]
+    a_lines = [json.loads(line) for line in a_catalog.read_text(encoding="utf-8").splitlines() if line]
+    b_lines = [json.loads(line) for line in b_catalog.read_text(encoding="utf-8").splitlines() if line]
+    assert len(main_lines) == 1 and main_lines[0]["relative_path"] == res_main.entries[0].relative_path
+    assert len(a_lines) == 1 and a_lines[0]["relative_path"] == res_a.entries[0].relative_path
+    assert len(b_lines) == 1 and b_lines[0]["relative_path"] == res_b.entries[0].relative_path
+
+    # Shared SpillQuota accounts for the exact sum of all three records.
+    expected_bytes = sum((tmp_path / res.entries[0].relative_path).stat().st_size for res in (res_main, res_a, res_b))
+    assert quota.spent_bytes == expected_bytes
+
+    # All three ArchivePointerSources count ONLY their own 1 record and point ONLY to their own catalog.
+    pointer_main = ArchivePointerSource(
+        session_root=tmp_path,
+        file_read_available=True,
+        spill_quota=quota,
+        enabled=True,
+    )
+    pointer_a = ArchivePointerSource(
+        session_root=tmp_path,
+        file_read_available=True,
+        spill_quota=quota,
+        enabled=True,
+        catalog_relative_path=a_catalog_rel,
+    )
+    pointer_b = ArchivePointerSource(
+        session_root=tmp_path,
+        file_read_available=True,
+        spill_quota=quota,
+        enabled=True,
+        catalog_relative_path=b_catalog_rel,
+    )
+    pointer_main.capture_live()
+    pointer_a.capture_live()
+    pointer_b.capture_live()
+    text_main = pointer_main.current_text()
+    text_a = pointer_a.current_text()
+    text_b = pointer_b.current_text()
+    assert text_main is not None and "archived 1 record " in text_main and CATALOG_RELATIVE_PATH.as_posix() in text_main
+    assert a_catalog_rel.as_posix() not in text_main and b_catalog_rel.as_posix() not in text_main
+    assert text_a is not None and "archived 1 record " in text_a and a_catalog_rel.as_posix() in text_a
+    assert CATALOG_RELATIVE_PATH.as_posix() not in text_a and b_catalog_rel.as_posix() not in text_a
+    assert text_b is not None and "archived 1 record " in text_b and b_catalog_rel.as_posix() in text_b
+    assert CATALOG_RELATIVE_PATH.as_posix() not in text_b and a_catalog_rel.as_posix() not in text_b
+
+    # Reconciling into a fresh quota restores all 3 records and preserves 3-way isolation.
+    fresh_quota = SpillQuota()
+    reconciled = reconcile_spill_storage(tmp_path, fresh_quota)
+    assert reconciled.live_record_count == 3
+    assert fresh_quota.spent_bytes == expected_bytes
+    assert fresh_quota.live_record_count() == 1
+    assert fresh_quota.live_record_count(directory_prefix=node_a_dir.parent) == 1
+    assert fresh_quota.live_record_count(directory_prefix=node_b_dir.parent) == 1
+
+
+def test_workflow_spill_small_quota_eviction_and_safe_degradation(tmp_path: Path) -> None:
+    """TC-CTX-02: tight SpillQuota evicts older workflow records cleanly and degrades without crashing."""
+    quota = SpillQuota(limit_bytes=1_100)
+    node_a_turn1 = workflow_dropped_turn_relative_path("run-q", "coder_a", 1)
+    node_a_turn2 = workflow_dropped_turn_relative_path("run-q", "coder_a", 2)
+
+    first = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("g1", [("c1", "execute", {"command": "one"}, "x" * 350, None)])],
+        record_dir=node_a_turn1,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s",
+    )
+    assert first.entries[0].relative_path
+    first_path = tmp_path / first.entries[0].relative_path
+    assert first_path.is_file()
+
+    # Second write exceeds 1,100 bytes total -> evicts first record via tombstone in workflow catalog.
+    second = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("g2", [("c2", "execute", {"command": "two"}, "y" * 350, None)])],
+        record_dir=node_a_turn2,
+        absolute_turn=2,
+        round_number=1,
+        session_id="s",
+    )
+    assert not second.unexpected_io_failure
+    assert first.entries[0].relative_path in second.evicted_relative_paths
+    assert not first_path.exists()
+    assert second.entries[0].relative_path
+    assert quota.live_record_count(directory_prefix=node_a_turn1.parent) == 1
+    assert quota.live_record_count() == 0
+
+    # A single record larger than the entire session quota degrades cleanly with no_record_reason='quota'.
+    oversized = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("g3", [("c3", "execute", {"command": "big"}, "z" * 2_000, None)])],
+        record_dir=workflow_dropped_turn_relative_path("run-q", "coder_a", 3),
+        absolute_turn=3,
+        round_number=1,
+        session_id="s",
+    )
+    assert not oversized.unexpected_io_failure
+    assert oversized.entries[0].no_record_reason == "quota"
+    # Workflow catalog stays readable for surviving records and main root catalog was never touched.
+    assert not (tmp_path / CATALOG_RELATIVE_PATH).exists()
+    wf_catalog_rel = node_a_turn1.parent / CATALOG_FILE_NAME
+    assert (
+        catalog_path_for_read(tmp_path, relative_path=wf_catalog_rel) is not None
+        or quota.live_record_count(directory_prefix=node_a_turn1.parent) == 0
+    )
+
+
+def test_reconcile_spill_storage_rebuilds_and_cleans_scoped_catalog_projections(tmp_path: Path) -> None:
+    """Reconcile rebuilds missing/stale scoped catalog.jsonl and unlinks emptied ones."""
+    quota = SpillQuota()
+    scoped_dir = sub_agent_dropped_turn_relative_path("coder", "scope-reconcile", 1)
+    result = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("r1", [("r1", "read_file", {"path": "x.py"}, "content", None)])],
+        record_dir=scoped_dir,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s",
+    )
+    assert len(result.entries) == 1
+    scoped_catalog_rel = scoped_dir.parent / CATALOG_FILE_NAME
+    scoped_catalog = tmp_path / scoped_catalog_rel
+    assert scoped_catalog.is_file()
+
+    # Delete the scoped catalog projection and reconcile into a fresh quota: it must be rebuilt.
+    scoped_catalog.unlink()
+    assert catalog_path_for_read(tmp_path, relative_path=scoped_catalog_rel) is None
+    reconcile_spill_storage(tmp_path, SpillQuota())
+    rebuilt = catalog_path_for_read(tmp_path, relative_path=scoped_catalog_rel)
+    assert rebuilt is not None and rebuilt.is_file()
+    lines = [json.loads(line) for line in rebuilt.read_text(encoding="utf-8").splitlines() if line]
+    assert len(lines) == 1 and lines[0]["relative_path"] == result.entries[0].relative_path
+
+    # Remove the live record from the authoritative root catalog and reconcile: empty scoped catalog is removed.
+    root_catalog = tmp_path / CATALOG_RELATIVE_PATH
+    root_catalog.write_text("", encoding="utf-8")
+    reconcile_spill_storage(tmp_path, SpillQuota())
+    assert not scoped_catalog.exists()
+    assert catalog_path_for_read(tmp_path, relative_path=scoped_catalog_rel) is None
+
+
+def test_reconcile_restores_global_chronological_eviction_order_across_catalogs(tmp_path: Path) -> None:
+    """TC-CTX-02: Reloading main + workflow catalogs restores global chronological FIFO eviction order."""
+
+    def _rec(call_id: str, body: str) -> ScopedGroup:
+        return _tool_group(call_id, [(call_id, "read_file", {"path": f"{call_id}.txt"}, body, None)])
+
+    # Scenario A: Workflow record written BEFORE Main session record -> reload -> eviction must drop older Workflow record!
+    root_a = tmp_path / "scenario_a"
+    root_a.mkdir()
+    q_a = SpillQuota()
+    wf_dir = workflow_dropped_turn_relative_path("run-1", "coder_scope", 1)
+    wf_res = write_spill_batch(
+        root_a,
+        q_a,
+        [_rec("wf-old", "W" * 600)],
+        record_dir=wf_dir,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s",
+    )
+    main_res = write_spill_batch(
+        root_a,
+        q_a,
+        [_rec("main-new", "M" * 600)],
+        record_dir=dropped_turn_relative_path(1),
+        absolute_turn=1,
+        round_number=1,
+        session_id="s",
+    )
+    assert len(wf_res.entries) == 1 and len(main_res.entries) == 1
+    wf_path = wf_res.entries[0].relative_path
+    main_path = main_res.entries[0].relative_path
+    wf_size = (root_a / wf_path).stat().st_size
+    main_size = (root_a / main_path).stat().st_size
+
+    # Reload into a tight quota that fits ~2 records so writing a 3rd record evicts strictly the oldest (wf-old)!
+    reloaded_a = SpillQuota(limit_bytes=wf_size + main_size + 100)
+    reconcile_spill_storage(root_a, reloaded_a)
+    ordered_a = [r.relative_path for r in reloaded_a.live_catalog_records()]
+    assert ordered_a == [wf_path, main_path]
+
+    third_res = write_spill_batch(
+        root_a,
+        reloaded_a,
+        [_rec("main-third", "T" * 600)],
+        record_dir=dropped_turn_relative_path(2),
+        absolute_turn=2,
+        round_number=1,
+        session_id="s",
+    )
+    assert len(third_res.entries) == 1
+    assert wf_path in third_res.evicted_relative_paths
+    assert main_path not in third_res.evicted_relative_paths
+    assert not (root_a / wf_path).exists()
+    assert (root_a / main_path).is_file()
+
+    # Scenario B: Lexicographically later workflow path 'zz_older' written BEFORE 'aa_newer' across runs -> reload -> evicts 'zz_older'!
+    root_b = tmp_path / "scenario_b"
+    root_b.mkdir()
+    q_b = SpillQuota()
+    zz_dir = workflow_dropped_turn_relative_path("run-zz", "zz_older", 1)
+    aa_dir = workflow_dropped_turn_relative_path("run-aa", "aa_newer", 1)
+    zz_res = write_spill_batch(
+        root_b,
+        q_b,
+        [_rec("zz-old", "Z" * 600)],
+        record_dir=zz_dir,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s",
+    )
+    aa_res = write_spill_batch(
+        root_b,
+        q_b,
+        [_rec("aa-new", "A" * 600)],
+        record_dir=aa_dir,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s",
+    )
+    zz_path = zz_res.entries[0].relative_path
+    aa_path = aa_res.entries[0].relative_path
+    zz_size = (root_b / zz_path).stat().st_size
+    aa_size = (root_b / aa_path).stat().st_size
+
+    reloaded_b = SpillQuota(limit_bytes=zz_size + aa_size + 100)
+    reconcile_spill_storage(root_b, reloaded_b)
+    ordered_b = [r.relative_path for r in reloaded_b.live_catalog_records()]
+    assert ordered_b == [zz_path, aa_path]
+
+    bb_res = write_spill_batch(
+        root_b,
+        reloaded_b,
+        [_rec("bb-third", "B" * 600)],
+        record_dir=workflow_dropped_turn_relative_path("run-bb", "bb_newest", 1),
+        absolute_turn=1,
+        round_number=1,
+        session_id="s",
+    )
+    assert len(bb_res.entries) == 1
+    assert zz_path in bb_res.evicted_relative_paths
+    assert aa_path not in bb_res.evicted_relative_paths
+    assert not (root_b / zz_path).exists()
+    assert (root_b / aa_path).is_file()
+
+
+def test_rollback_spill_records_keeps_quota_charged_until_failed_unlink_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3-1: A failed unlink hides the rolled-back record from live views without releasing its quota until deleted."""
+    quota = SpillQuota()
+    wf_dir = workflow_dropped_turn_relative_path("run-rb", "coder_rb", 1)
+    res = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("rb1", [("rb1", "read_file", {"path": "x.py"}, "X" * 400, None)])],
+        record_dir=wf_dir,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s",
+    )
+    rel_path = res.entries[0].relative_path
+    file_path = tmp_path / rel_path
+    size_on_disk = file_path.stat().st_size
+    assert quota.spent_bytes == size_on_disk
+
+    orig_unlink = Path.unlink
+    fail_target = True
+
+    def _flaky_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        if fail_target and self.resolve(strict=False) == file_path.resolve(strict=False):
+            raise PermissionError("file temporarily locked")
+        orig_unlink(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "unlink", _flaky_unlink)
+    removed = rollback_spill_records(
+        tmp_path,
+        quota,
+        directory_prefix=wf_dir.parent,
+        keep_record_ids=(),
+    )
+    # Failed unlink: record is hidden from live catalog/pointers, NOT reported removed, and bytes stay charged!
+    assert removed == ()
+    assert file_path.is_file()
+    assert quota.live_record_count(directory_prefix=wf_dir.parent) == 0
+    assert quota.catalog_records_under(wf_dir.parent) == ()
+    assert not quota.is_record_available(rel_path)
+    assert quota.spent_bytes == size_on_disk
+    assert quota.pending_unlink_paths() == (rel_path,)
+
+    # Once the file lock clears, a subsequent rollback/eviction drains pending unlinks and reclaims bytes!
+    fail_target = False
+    rollback_spill_records(
+        tmp_path,
+        quota,
+        directory_prefix=wf_dir.parent,
+        keep_record_ids=(),
+    )
+    assert not file_path.exists()
+    assert quota.spent_bytes == 0
+    assert quota.pending_unlink_paths() == ()
+
+
+def test_write_spill_batch_drains_pending_unlinks_without_double_reserving_tight_quota(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2: Draining pending unlinks inside _evict_until_reservable releases its probe reservation before write_spill_batch reserves."""
+    wf_dir_1 = workflow_dropped_turn_relative_path("run-tight", "coder_tight", 1)
+    wf_dir_2 = workflow_dropped_turn_relative_path("run-tight", "coder_tight", 2)
+
+    # First measure one record's exact size so we can configure a tight quota that fits ONLY ONE copy (not two!).
+    probe_dir = tmp_path / "probe"
+    probe_dir.mkdir()
+    probe_res = write_spill_batch(
+        probe_dir,
+        SpillQuota(),
+        [_tool_group("p1", [("p1", "read_file", {"path": "a.py"}, "A" * 400, None)])],
+        record_dir=wf_dir_1,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s",
+    )
+    one_record_size = (probe_dir / probe_res.entries[0].relative_path).stat().st_size
+
+    # Tight quota: fits 1 record with tiny headroom (+32 bytes), strictly < 2 * one_record_size.
+    root = tmp_path / "run"
+    root.mkdir()
+    limit_bytes = one_record_size + 32
+    quota = SpillQuota(limit_bytes=limit_bytes)
+
+    first = write_spill_batch(
+        root,
+        quota,
+        [_tool_group("r1", [("r1", "read_file", {"path": "a.py"}, "A" * 400, None)])],
+        record_dir=wf_dir_1,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s",
+    )
+    first_path = root / first.entries[0].relative_path
+    assert first_path.is_file()
+    assert quota.spent_bytes == first_path.stat().st_size
+
+    orig_unlink = Path.unlink
+    fail_target = True
+
+    def _flaky_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        if fail_target and self.resolve(strict=False) == first_path.resolve(strict=False):
+            raise PermissionError("locked during rollback")
+        orig_unlink(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "unlink", _flaky_unlink)
+    removed = rollback_spill_records(
+        root,
+        quota,
+        directory_prefix=wf_dir_1.parent,
+        keep_record_ids=(),
+    )
+    assert removed == ()
+    assert quota.pending_unlink_paths() == (first.entries[0].relative_path,)
+    assert quota.spent_bytes == first_path.stat().st_size
+
+    # Unlock the file and write a new same-sized record directly via write_spill_batch (NOT another rollback!).
+    # _evict_until_reservable must drain the pending unlink and leave zero leaked reservation so the tight
+    # quota accommodates the new record cleanly.
+    fail_target = False
+    second = write_spill_batch(
+        root,
+        quota,
+        [_tool_group("r2", [("r2", "read_file", {"path": "b.py"}, "B" * 400, None)])],
+        record_dir=wf_dir_2,
+        absolute_turn=2,
+        round_number=1,
+        session_id="s",
+    )
+    assert not second.unexpected_io_failure
+    assert second.entries[0].no_record_reason == ""
+    assert second.entries[0].relative_path
+    second_path = root / second.entries[0].relative_path
+    assert second_path.is_file()
+    assert not first_path.exists()
+    assert quota.pending_unlink_paths() == ()
+    second_size = second_path.stat().st_size
+    assert quota.spent_bytes == second_size
+    # Verify zero leaked reservation: the entire remaining headroom is still reservable and disable_storage succeeds.
+    remaining = limit_bytes - second_size
+    assert remaining >= 0
+    assert quota.try_reserve(remaining) is True
+    quota.release(remaining)
+    quota.disable_storage()
+
+
+def test_reconcile_preserves_per_catalog_fifo_replay_order_when_reappended_record_has_older_timestamp(
+    tmp_path: Path,
+) -> None:
+    """P3-2: K-way merge never inverts within-catalog FIFO order when a re-appended record retains an older created_at."""
+    quota = SpillQuota()
+    res_a = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("a", [("a", "read_file", {"path": "a.txt"}, "A" * 500, None)])],
+        record_dir=dropped_turn_relative_path(1),
+        absolute_turn=1,
+        round_number=1,
+        session_id="s",
+    )
+    res_b = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("b", [("b", "read_file", {"path": "b.txt"}, "B" * 500, None)])],
+        record_dir=dropped_turn_relative_path(2),
+        absolute_turn=2,
+        round_number=1,
+        session_id="s",
+    )
+    wf_res = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("c", [("c", "read_file", {"path": "c.txt"}, "C" * 500, None)])],
+        record_dir=workflow_dropped_turn_relative_path("run-fifo", "coder_fifo", 1),
+        absolute_turn=1,
+        round_number=1,
+        session_id="s",
+    )
+    a_path = res_a.entries[0].relative_path
+    b_path = res_b.entries[0].relative_path
+    wf_path = wf_res.entries[0].relative_path
+
+    # Simulate A being tombstoned and re-appended with its original (older) created_at after unlink failure.
+    root_catalog = tmp_path / CATALOG_RELATIVE_PATH
+    lines = [line for line in root_catalog.read_text(encoding="utf-8").splitlines() if line]
+    rec_a_line = json.loads(lines[0])
+    tombstone = {"record_id": rec_a_line["record_id"], "tombstone": True, "created_at": "2099-01-01T00:00:00+00:00"}
+    lines.append(json.dumps(tombstone, sort_keys=True))
+    lines.append(json.dumps(rec_a_line, sort_keys=True))
+    root_catalog.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    reloaded = SpillQuota()
+    reconcile_spill_storage(tmp_path, reloaded)
+    ordered_paths = [r.relative_path for r in reloaded.live_catalog_records()]
+    # Within root catalog, B MUST remain before A (matching single-catalog replay FIFO order),
+    # and workflow record C (written after B) stays after B.
+    assert ordered_paths.index(b_path) < ordered_paths.index(a_path)
+    assert ordered_paths == [b_path, a_path, wf_path]

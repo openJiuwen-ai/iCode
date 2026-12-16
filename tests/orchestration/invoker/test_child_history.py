@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
-from chrys.foundation.models.history_markers import ANSWER_SEGMENT_KEY
+from chrys.foundation.models.history_markers import ANSWER_SEGMENT_KEY, HistoryMarkerKind
+from chrys.foundation.trajectory.ids import new_analytics_id
+from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
 from chrys.kernel import AgentSession, Content, LoopRecorder, Message
-from chrys.orchestration.invoker.child_history import ChildHistory
+from chrys.orchestration.invoker.child_history import ChildHistory, anchor_index
 
 
 def _history(*messages: Message) -> ChildHistory:
@@ -52,3 +54,73 @@ def test_a_retry_names_the_segments_of_the_answer_it_asks_for_again() -> None:
     history = _history(Message("user", ["review"]), call, result, Message("assistant", [shown]))
 
     assert history.retry_input(lambda: [Message("user", ["unused"])]) == ([], ("segment-1",))
+
+
+def _stamped_user(text: str, item_id: str | None = None) -> tuple[Message, str]:
+    msg = Message("user", [text])
+    stamped = ensure_analytics_item_id(msg.additional_properties, item_id=item_id or new_analytics_id())
+    return msg, stamped
+
+
+def test_multi_turn_first_request_failure_preserves_prior_turn_and_replays_seed() -> None:
+    turn0_user, _ = _stamped_user("iter 1")
+    turn0_answer = Message("assistant", ["iter 1 done"])
+    turn0_marker = Message("user", ["[turn 1]"], additional_properties={HistoryMarkerKind.KEY: HistoryMarkerKind.TURN})
+    history = _history(turn0_user, turn0_answer, turn0_marker)
+    seeded, turn1_id = _stamped_user("iter 2")
+
+    assert history.retry_input(lambda: [seeded], activation_anchor_id=turn1_id) == ([seeded], ())
+    assert history.messages() == [turn0_user, turn0_answer, turn0_marker]
+
+
+async def test_multi_turn_repair_inserts_current_anchor_and_withdraws_only_current_answer() -> None:
+    turn0_user, _ = _stamped_user("iter 1")
+    turn0_answer = Message(
+        "assistant",
+        [Content.from_text("iter 1 answer", additional_properties={ANSWER_SEGMENT_KEY: "seg-0"})],
+    )
+    history = _history(turn0_user, turn0_answer)
+    turn1_prompt, turn1_id = _stamped_user("iter 2")
+    call = Message("assistant", [Content.from_function_call(call_id="c1", name="read_file", arguments="{}")])
+    result = Message("tool", [Content.from_function_result(call_id="c1", result="ok")])
+    await history.recorder.record_pre_call([turn0_user, turn0_answer, turn1_prompt])
+    await history.recorder.record_pre_call([turn0_user, turn0_answer, turn1_prompt, call, result])
+    partial = (Content.from_text("iter 2 partial", additional_properties={ANSWER_SEGMENT_KEY: "seg-1"}),)
+
+    history.repair_after_failure([turn1_prompt], 2, partial, activation_anchor_id=turn1_id)
+
+    assert anchor_index(history.messages(), turn1_id) == 2
+    assert [(m.role, m.text) for m in history.messages()[:3]] == [
+        ("user", "iter 1"),
+        ("assistant", "iter 1 answer"),
+        ("user", "iter 2"),
+    ]
+    assert history.retry_input(lambda: [_stamped_user("unused", turn1_id)[0]], activation_anchor_id=turn1_id) == (
+        [],
+        ("seg-1",),
+    )
+    assert history.messages()[1].text == "iter 1 answer"
+
+
+def test_multi_turn_anchor_survives_prior_turn_folding_index_shift() -> None:
+    summary = Message(
+        "user", ["[summary of iter 1-2]"], additional_properties={HistoryMarkerKind.KEY: HistoryMarkerKind.SUMMARY}
+    )
+    turn2_user, turn2_id = _stamped_user("iter 3")
+    call = Message("assistant", [Content.from_function_call(call_id="c2", name="read_file", arguments="{}")])
+    result = Message("tool", [Content.from_function_result(call_id="c2", result="ok")])
+    history = _history(summary, turn2_user, call, result)
+
+    # Even when pass_start_index was 10 before folding, anchor locates index 1.
+    history.repair_after_failure(
+        [turn2_user],
+        10,
+        (Content.from_text("halfway", additional_properties={ANSWER_SEGMENT_KEY: "seg-2"}),),
+        activation_anchor_id=turn2_id,
+    )
+    assert anchor_index(history.messages(), turn2_id) == 1
+    assert history.retry_input(lambda: [_stamped_user("unused", turn2_id)[0]], activation_anchor_id=turn2_id) == (
+        [],
+        ("seg-2",),
+    )
+    assert history.messages()[0] is summary

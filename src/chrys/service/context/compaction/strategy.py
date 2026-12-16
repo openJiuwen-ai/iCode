@@ -693,19 +693,28 @@ class UnifiedContextStrategy:
             boundary_suspended=self._boundary_suspended,
         )
 
-    def restore_retry_state(self, snapshot: CompactionRetrySnapshot) -> None:
+    def restore_retry_state(
+        self,
+        snapshot: CompactionRetrySnapshot,
+        *,
+        discard_published_folds: bool = False,
+    ) -> None:
         """Restore the anchors captured by :meth:`snapshot_retry_state`.
 
         Discards anchors created by the rolled-back attempt while keeping
         ones that predate it (anchors surviving an interrupted prior run
         still get their one after_run persist).  Phase-4 content is restored
         before published completed-turn folds are silently replayed onto the
-        executor-restored provider state.
+        executor-restored provider state, unless *discard_published_folds* is
+        true (whole-activation rollback of a workflow loop iteration).
         """
         self._exclusions.restore_retry_state(snapshot.anchors)
         if self._last_words_state is not None and snapshot.phase4 is not None:
             self._last_words_state.restore_phase4_retry_state(snapshot.phase4)
-        self._compression.replay_published_folds(snapshot.published_fold_count)
+        if discard_published_folds:
+            self._compression.discard_published_folds_after(snapshot.published_fold_count)
+        else:
+            self._compression.replay_published_folds(snapshot.published_fold_count)
         if self._state is not None:
             self._exclusions.discard_unreferenced_summaries(self._state.get("messages", []))
         self._set_boundary_schedule(

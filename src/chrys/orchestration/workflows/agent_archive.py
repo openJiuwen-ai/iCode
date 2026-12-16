@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -57,6 +57,7 @@ class AgentNodeArchive:
         state: dict[str, Any] | None,
         acp_state: dict[str, Any] | None,
         stats: SubAgentLogStats,
+        extra_meta: Mapping[str, Any] | None = None,
     ) -> None:
         """Snapshot state before handing it to the atomic, owner-only writer.
 
@@ -77,6 +78,7 @@ class AgentNodeArchive:
                 "agent_display_name": self._profile_name,
                 "status": status,
                 "last_error": error,
+                **(dict(extra_meta) if extra_meta is not None else {}),
                 **asdict(stats),
             }
             try:

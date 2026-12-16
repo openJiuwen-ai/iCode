@@ -128,6 +128,45 @@ class ExtensionEvents:
         self._interrupted_reply: str | None = None
         self._attempt: list[str] = []
         self._invalid: list[str] = []
+        self._activation_events: dict[str, None] | None = None
+        self._activation_inputs: dict[str, None] | None = None
+
+    def begin_activation(self) -> None:
+        """Start tracking live events for a workflow loop activation that may roll back whole."""
+        self._activation_events = {}
+        self._activation_inputs = {}
+
+    def end_activation(self) -> None:
+        """Stop tracking activation-scoped events after commit or teardown."""
+        self._activation_events = None
+        self._activation_inputs = None
+
+    def rollback_activation(self, *, inputs: tuple[str, ...] = ()) -> None:
+        """Queue invalidation for every still-live event emitted during this activation.
+
+        Covers all passes within the activation (including mid-activation retries) while
+        leaving earlier committed iterations intact. Tracking remains active so a restarted
+        fresh attempt of the same activation can also be rolled back if needed.
+        """
+        tracked_inputs = tuple(self._activation_inputs) if self._activation_inputs is not None else ()
+        all_inputs = tuple(dict.fromkeys((*tracked_inputs, *inputs)))
+        if all_inputs:
+            self.history.withdraw((), inputs=all_inputs)
+        if self._activation_inputs is not None:
+            self._activation_inputs.clear()
+        live: list[str] = []
+        if self._activation_events is not None:
+            live.extend(self._activation_events)
+            self._activation_events.clear()
+        for event_id in self._attempt:
+            if event_id not in live:
+                live.append(event_id)
+        if live:
+            existing = set(self._invalid)
+            self._invalid.extend(event_id for event_id in live if event_id not in existing)
+        self._attempt.clear()
+        self._pending.clear()
+        self._interrupted_reply = None
 
     async def _emit(self, kind: type[Observation], *, event_id: str | None = None, **fields: Any) -> str:
         origin = current_invocation_origin.get()
@@ -138,6 +177,10 @@ class ExtensionEvents:
             self.version = new_analytics_id()
             if kind in (ModelReply, ObservedResult):
                 self._attempt.append(identity)
+                if self._activation_events is not None:
+                    self._activation_events[identity] = None
+            elif kind is UserInput and self._activation_inputs is not None:
+                self._activation_inputs[identity] = None
             for bound, instance in self._instances.items():
                 for callback in bound.observers:
                     if callback.event is kind:
@@ -269,9 +312,18 @@ class ExtensionEvents:
 
     async def _flush_changes(self, withdrawn: tuple[str, ...]) -> None:
         if withdrawn:
+            if self._activation_events is not None:
+                for event_id in withdrawn:
+                    self._activation_events.pop(event_id, None)
+            if self._activation_inputs is not None:
+                for event_id in withdrawn:
+                    self._activation_inputs.pop(event_id, None)
             await self.change("withdraw", withdrawn)
         if self._invalid:
             ids, self._invalid = tuple(self._invalid), []
+            if self._activation_events is not None:
+                for event_id in ids:
+                    self._activation_events.pop(event_id, None)
             self.history.invalidate_answers(ids)
             await self.change("retry", ids)
 
@@ -281,6 +333,10 @@ class ExtensionEvents:
         self._awaiting_reply = False
         if reset:
             self.history.reset()
+            if self._activation_events is not None:
+                self._activation_events.clear()
+            if self._activation_inputs is not None:
+                self._activation_inputs.clear()
         await self._emit(HistoryChange, reason=reason, invalidated_ids=ids, reset=reset)
 
     async def reply(

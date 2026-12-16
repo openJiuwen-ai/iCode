@@ -75,6 +75,7 @@ def build_sources(
     file_read_available: bool,
     spill_quota: SpillQuota | None,
     catalog_pointer_enabled: bool,
+    catalog_relative_path: Path | None = None,
     extension_contexts: Sequence[BoundContext],
 ) -> ReminderSources:
     """The sources for one middleware, from its constructor inputs."""
@@ -100,6 +101,7 @@ def build_sources(
             file_read_available=file_read_available,
             spill_quota=spill_quota,
             enabled=catalog_pointer_enabled,
+            catalog_relative_path=catalog_relative_path,
         ),
         extension_context=ExtensionContextSource(extension_contexts),
     )

@@ -37,7 +37,7 @@ from chrys.app.tui.widgets.markdown.diagram.viewer import DiagramViewport
 from chrys.app.tui.widgets.workflow import text
 from chrys.app.tui.widgets.workflow.edges import EdgeCell, connection_state, edge_cells, ink_spans, pulse_strength
 from chrys.app.tui.widgets.workflow.node_view import NodeView, RetryTarget
-from chrys.service.workflows.graph import AgentSpec
+from chrys.service.workflows.graph import CONTEXT_MODE_LOOP, AgentSpec
 from chrys.service.workflows.transcript import NodeUsage
 
 if TYPE_CHECKING:
@@ -78,7 +78,10 @@ def node_detail(
         agent = AgentSpec.from_manifest(node["agent"])
         profile = resolved["agent_display_name"] if resolved else agent.profile
         model = resolved["model_id"] if resolved else agent.model
-        return f"{profile} · {model or text.render(text.DEFAULT_MODEL.bind(), locale)}"
+        detail = f"{profile} · {model or text.render(text.DEFAULT_MODEL.bind(), locale)}"
+        if agent.context_mode == CONTEXT_MODE_LOOP:
+            detail = f"{detail} · {text.render(text.CONTEXT_MODE_LOOP.bind(), locale)}"
+        return detail
     if kind in {"python", "join"}:
         function = (node.get("callable") or {}).get("name", "")
         return f"py · {function}" if kind == "python" else function

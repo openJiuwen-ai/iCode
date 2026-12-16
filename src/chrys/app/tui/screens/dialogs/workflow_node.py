@@ -39,7 +39,7 @@ from chrys.app.tui.widgets.workflow.values import (
     shown_value,
 )
 from chrys.service.workflows.artifacts import latest_node_output, read_node_records
-from chrys.service.workflows.graph import AgentSpec
+from chrys.service.workflows.graph import CONTEXT_MODE_LOOP, AgentSpec
 from chrys.service.workflows.store import DATA_DROPPED_KEY
 from chrys.service.workflows.transcript import read_node_transcript
 
@@ -93,9 +93,15 @@ class WorkflowNodeDialog(BaseDialog[None]):
         self._previous_lock = Lock()
         self._previous_result: tuple[ShownValue | None, str] | None = None
 
+    def _title_text(self) -> str:
+        title = self.node["id"]
+        if self.agent_spec is not None and self.agent_spec.context_mode == CONTEXT_MODE_LOOP:
+            title = f"{title} · {text.render(text.CONTEXT_MODE_LOOP.bind(), self.locale_controller)}"
+        return title
+
     def compose(self) -> ComposeResult:
         with Vertical(id="workflow-node") as container:
-            container.border_title = Text(self.node["id"])
+            container.border_title = Text(self._title_text())
             container.border_subtitle = Text(text.state_label("pending", self.locale_controller))
             yield OverflowTabs(id="workflow-iteration-tabs")
             yield OverflowTabs(id="workflow-attempt-tabs")
@@ -136,7 +142,21 @@ class WorkflowNodeDialog(BaseDialog[None]):
             )
 
     def on_mount(self) -> None:
+        if self.locale_controller is not None:
+            self.locale_controller.register_surface(self)
         self.call_after_refresh(self.refresh_run)
+
+    def on_unmount(self) -> None:
+        if self.locale_controller is not None:
+            self.locale_controller.unregister_surface(self)
+
+    def refresh_localization(self) -> None:
+        if not self.is_mounted or self._torn_down():
+            return
+        container = self.query_one("#workflow-node")
+        container.border_title = Text(self._title_text())
+        state = self.selected.state if self.selected else "pending"
+        container.border_subtitle = Text(text.state_label(state, self.locale_controller))
 
     def refresh_run(self) -> None:
         if not self.is_mounted or self._torn_down() or self.app.screen is not self:

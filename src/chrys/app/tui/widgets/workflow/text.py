@@ -93,6 +93,7 @@ TURN_BUSY = msg(
 )
 COMMAND = msg("tui.workflow.command", fallback="Open Workflow mode and select a workflow")
 DEFAULT_MODEL = msg("tui.workflow.default_model", fallback="default model")
+CONTEXT_MODE_LOOP = msg("tui.workflow.context_mode.loop", fallback="loop context")
 NODE_FAILED = msg("tui.workflow.state.node_failed", fallback="node failed")
 LOOP_EXHAUSTED = msg("tui.workflow.state.loop_exhausted", fallback="loop exhausted")
 WORKER_LOST = msg("tui.workflow.state.worker_lost", fallback="worker lost")
