@@ -4,9 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any
-
-import pytest
+from typing import TYPE_CHECKING, Annotated, Any
 
 import chrys.orchestration.engine.build.builder as builder_module
 from chrys.foundation.config.settings import Settings
@@ -22,6 +20,9 @@ from chrys.service.profiles.agents.schema import (
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile
 from tests.support.tool_packs import install_tools
+
+if TYPE_CHECKING:
+    import pytest
 
 
 def _echo(message: Annotated[str, "Message to echo"]) -> str:
