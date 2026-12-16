@@ -645,11 +645,12 @@ def test_scan_respects_max_depth_at_filesystem_root(root: Path, monkeypatch: pyt
     monkeypatch.setattr(os, "walk", virtual_walk)
     monkeypatch.setattr(os, "lstat", virtual_lstat)
 
-    result = WorkspaceScanner(fs_root, max_depth=1).scan()
-    assert set(result.keys()) == {
-        os.path.join(fs_root, "top.txt"),
-        os.path.join(fs_root, "a", "child.txt"),
-    }
+    scanner = WorkspaceScanner(fs_root, max_depth=1)
+    top = os.path.join(fs_root, "top.txt")
+    child = os.path.join(fs_root, "a", "child.txt")
+    assert set(scanner.scan()) == {top, child}
+    assert set(scanner.scan_paths([fs_root])) == {top}
+    assert set(scanner.scan_paths([fs_root], shallow_depth=2)) == {top, child}
 
 
 def test_scan_respects_gitignore(root: Path) -> None:
@@ -724,6 +725,56 @@ def test_scan_lstat_oserror_invalidates_scan(root: Path, monkeypatch: pytest.Mon
     scanner = WorkspaceScanner(str(root))
     with pytest.raises(OSError, match="cannot stat"):
         scanner.scan()
+
+
+def test_diff_filtered_scan_distinguishes_older_files_from_deletions(root: Path) -> None:
+    from chrys.service.mutations.types import MutationOp
+
+    old, gone, edited, added = (root / name for name in ("old", "gone", "edited", "added"))
+    for path in (old, gone, edited):
+        path.write_bytes(b"before")
+        os.utime(path, (1_000_000_000, 1_000_000_000))
+    scanner = WorkspaceScanner(str(root))
+    before = scanner.scan()
+    gone.unlink()
+    cutoff = 2_000_000_000_000_000_000
+    for path in (edited, added):
+        path.write_bytes(b"new")
+        os.utime(path, ns=(cutoff, cutoff))
+    after = scanner.scan(since_ns=cutoff)
+    assert set(after) == {str(edited), str(added)}
+
+    # Compare the captured observations even if the filesystem changes again.
+    old.unlink()
+    gone.write_bytes(b"recreated")
+    assert dict(scanner.diff(before, after)) == {
+        str(gone): MutationOp.DELETE,
+        str(edited): MutationOp.MODIFY,
+        str(added): MutationOp.CREATE,
+    }
+
+
+def test_diff_empty_filtered_scan_keeps_old_files(root: Path) -> None:
+    (root / "old").write_bytes(b"old")
+    scanner = WorkspaceScanner(str(root))
+    before = scanner.scan()
+    after = scanner.scan(since_ns=before[str(root / "old")].mtime_ns + 1)
+    assert after == {}
+    assert scanner.diff(before, after) == []
+    assert scanner.diff(after, before) == []
+
+
+@pytest.mark.parametrize("limit", ["files", "time", "filtered"])
+def test_diff_does_not_infer_absence_from_partial_scan(root: Path, limit: str) -> None:
+    for name in ("one", "two", "three"):
+        (root / name).write_bytes(b"old")
+    full = WorkspaceScanner(str(root)).scan()
+    scanner = WorkspaceScanner(str(root), max_files=1, deadline=0 if limit == "time" else None)
+    cutoff = max(entry.mtime_ns for entry in full.values()) + 1 if limit == "filtered" else 0
+    partial = scanner.scan(since_ns=cutoff)
+    assert len(partial) == (1 if limit == "files" else 0)
+    assert scanner.diff(full, partial) == []
+    assert scanner.diff(partial, full) == []
 
 
 def test_scan_max_files_cap_warns_and_returns_partial(root: Path, caplog: pytest.LogCaptureFixture) -> None:

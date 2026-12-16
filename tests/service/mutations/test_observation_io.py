@@ -317,11 +317,42 @@ def test_delete_candidates_always_observe_the_after_endpoint(
     assert summary.content_unavailable is (after == "unreadable")
 
 
-async def test_directory_scan_snapshots_child_before_actual_edit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("depth", [0, 1, 2])
+def test_targeted_walk_stops_before_unreadable_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int
+) -> None:
+    directory = tmp_path / "directory"
+    directory.mkdir()
+    direct = tmp_path / "direct"
+    direct.write_bytes(b"explicit")
+    expected = {str(direct)}
+    boundary = directory
+    for _ in range(depth):
+        child = boundary / "child"
+        child.write_bytes(b"child")
+        expected.add(str(child))
+        boundary = boundary / "nested"
+        boundary.mkdir()
+
+    _block_scandir(monkeypatch, boundary)
+    scanner = WorkspaceScanner(str(tmp_path))
+    assert set(scanner.scan_paths(["directory", "direct"], shallow_depth=depth)) == expected
+    with pytest.raises(PermissionError, match="injected directory failure"):
+        scanner.scan_paths(["directory"], shallow_depth=depth + 1)
+
+
+@pytest.mark.parametrize("unreadable_child", [False, True])
+async def test_directory_scan_snapshots_child_before_actual_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unreadable_child: bool
+) -> None:
     repo = tmp_path / "workspace"
     repo.mkdir()
     target = repo / "file.txt"
     target.write_bytes(b"before")
+    if unreadable_child:
+        nested = repo / "nested"
+        nested.mkdir()
+        _block_scandir(monkeypatch, nested)
     tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
     tracker.start_turn(1)
     context = await prepare_mutation_tracking(

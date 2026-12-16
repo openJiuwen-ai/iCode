@@ -24,6 +24,7 @@ import logging
 import os
 import stat
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import PurePath
 
@@ -189,6 +190,35 @@ class FileStat:
 _DEFAULT_MAX_FILES = 50_000
 
 
+def _walk(root: str, max_depth: int) -> Iterator[tuple[str, str, list[str], list[str]]]:
+    """Yield directories through max_depth, pruning before os.walk opens the next level."""
+    if max_depth < 0:
+        return
+    prefix_len = len(root) if root.endswith(os.sep) else len(root) + 1
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_raise_scan_error):
+        rel_dir = dirpath[prefix_len:]
+        depth = rel_dir.count(os.sep) + 1 if rel_dir else 0
+        if depth >= max_depth:
+            dirnames.clear()
+        yield dirpath, rel_dir, dirnames, filenames
+
+
+class _ScanResult(dict[str, FileStat]):
+    """Keep evidence of presence separate from the files selected by since_ns."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.filtered_out: set[str] = set()
+        self.complete = True
+
+
+def _confirmed_absent(scan: dict[str, FileStat], path: str) -> bool:
+    # Use only the captured observations. The filesystem may already have changed.
+    if isinstance(scan, _ScanResult) and (not scan.complete or path in scan.filtered_out):
+        return False
+    return path not in scan
+
+
 class WorkspaceScanner:
     """Detects file changes by comparing directory state before/after execution.
 
@@ -264,30 +294,17 @@ class WorkspaceScanner:
         scanning when this happens.
 
         Args:
-            since_ns: If nonzero, only include files whose ``mtime_ns``
-                is >= this value.  Useful for "after" scans where only
-                recently-touched files matter.  Files from the "before"
-                scan that were NOT modified will be absent from the
-                result — ``diff()`` treats these as unchanged (they
-                appear in both ``before`` and ``after`` as-is via the
-                ``before`` dict passed to ``diff()``).
+            since_ns: Only include files with ``mtime_ns >= since_ns`` when
+                nonzero. Pass the result directly to ``diff()`` as the after
+                scan so it can distinguish filtered files from deletions.
         """
-        result: dict[str, FileStat] = {}
-        root = self._root
-        root_len = len(root) if root.endswith(os.sep) else len(root) + 1
+        result = _ScanResult()
         cap = self._max_files
 
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_raise_scan_error):
+        for dirpath, rel_dir, dirnames, filenames in _walk(self._root, self._max_depth):
             if self._deadline is not None and time.monotonic() >= self._deadline:
+                result.complete = False
                 return result
-            # Enforce max depth (0 = root only)
-            rel_dir = "" if dirpath == root else dirpath[root_len:]
-            depth = 0 if not rel_dir else rel_dir.count(os.sep) + 1
-            if depth > self._max_depth:
-                dirnames.clear()
-                continue
-            if depth == self._max_depth:
-                dirnames.clear()
 
             # Prune excluded directories (in-place to prevent os.walk descent)
             dirnames[:] = [
@@ -299,7 +316,7 @@ class WorkspaceScanner:
 
             for fname in filenames:
                 if self._deadline is not None and time.monotonic() >= self._deadline:
-                    dirnames.clear()
+                    result.complete = False
                     return result
                 # Budget check
                 if cap and len(result) >= cap:
@@ -308,15 +325,13 @@ class WorkspaceScanner:
                         "Use scan_paths() for targeted scanning on large repos.",
                         cap,
                     )
-                    # Stop the entire walk
-                    dirnames.clear()
+                    result.complete = False
                     return result
 
                 fpath = os.path.join(dirpath, fname)
-                rel = fpath[root_len:] if len(fpath) > root_len else fname
 
                 # Check gitignore
-                if self._gitignore and self._gitignore.is_ignored(rel, is_dir=False):
+                if self._gitignore and self._gitignore.is_ignored(rel_dir + os.sep + fname if rel_dir else fname):
                     continue
 
                 # Check filename against excludes (e.g. .DS_Store, Thumbs.db)
@@ -328,6 +343,11 @@ class WorkspaceScanner:
                     if not stat.S_ISREG(st.st_mode):
                         continue
                     if since_ns and st.st_mtime_ns < since_ns:
+                        # Bound presence tracking without consuming the budget for recent files.
+                        if cap and len(result.filtered_out) >= cap:
+                            result.complete = False
+                        else:
+                            result.filtered_out.add(fpath)
                         continue
                     result[fpath] = FileStat(
                         mtime_ns=st.st_mtime_ns,
@@ -355,7 +375,8 @@ class WorkspaceScanner:
             paths: Absolute or relative paths to scan. Relative paths
                 are resolved against the scanner's root.
             shallow_depth: When a path is a directory, how many levels
-                deep to walk (default 1 = immediate children only).
+                deep to walk (1 = immediate children only, 0 skips
+                directory contents). Explicit files are always checked.
 
         Returns:
             ``{abs_path: stat}`` for all discovered regular files.
@@ -388,11 +409,7 @@ class WorkspaceScanner:
                     result[abs_path] = fs
 
             elif stat.S_ISDIR(entry.st_mode):
-                for dirpath, dirnames, filenames in os.walk(abs_path, followlinks=False, onerror=_raise_scan_error):
-                    depth = dirpath[len(abs_path) :].count(os.sep)
-                    if depth >= shallow_depth:
-                        dirnames.clear()
-                        continue
+                for dirpath, _, dirnames, filenames in _walk(abs_path, shallow_depth - 1):
                     # Still respect excludes within the shallow walk
                     dirnames[:] = [d for d in dirnames if d not in self._excludes]
                     for fname in filenames:
@@ -443,9 +460,14 @@ class WorkspaceScanner:
 
         Returns a list of ``(abs_path, operation)`` tuples:
 
-        - Files in *after* but not *before* -> ``CREATE``
-        - Files in *before* but not *after* -> ``DELETE``
+        - Files in *after* confirmed absent from *before* -> ``CREATE``
+        - Files in *before* confirmed absent from *after* -> ``DELETE``
         - Files in both but with changed mtime or size -> ``MODIFY``
+
+        Filtered paths are still present. A scan that ran out of time or
+        space for results or filtered paths cannot establish absence.
+        Pass snapshots directly, as converting to plain dicts drops this
+        information. Plain dicts are treated as complete snapshots.
 
         Note: MOVE is not directly detectable from stat comparison.
         A move appears as ``DELETE`` + ``CREATE``.  Higher-level logic
@@ -456,7 +478,8 @@ class WorkspaceScanner:
         for path, after_stat in after.items():
             before_stat = before.get(path)
             if before_stat is None:
-                changes.append((path, MutationOp.CREATE))
+                if _confirmed_absent(before, path):
+                    changes.append((path, MutationOp.CREATE))
             elif (
                 before_stat.mtime_ns != after_stat.mtime_ns
                 or before_stat.size != after_stat.size
@@ -464,6 +487,6 @@ class WorkspaceScanner:
             ):
                 changes.append((path, MutationOp.MODIFY))
 
-        changes.extend((path, MutationOp.DELETE) for path in before if path not in after)
+        changes.extend((path, MutationOp.DELETE) for path in before if _confirmed_absent(after, path))
 
         return changes
