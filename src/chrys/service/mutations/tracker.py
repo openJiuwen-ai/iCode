@@ -33,9 +33,10 @@ import logging
 import os
 import time
 from collections import deque
-from collections.abc import Callable, Generator, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Iterable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
+from graphlib import CycleError, TopologicalSorter
 from threading import RLock
 from typing import Any, TypeVar
 
@@ -103,23 +104,27 @@ def _rollback_aliases(periods: list[MutationPeriod]) -> dict[str, str]:
 
 def _rollback_moves(period: MutationPeriod, aliases: dict[str, str]) -> Iterator[tuple[int, RollbackMove]]:
     """Group decomposed moves in execution order, regardless of scan order."""
-    calls: dict[tuple[str, str | None], tuple[int, RollbackMove]] = {}
+    calls: dict[tuple[str, str | None], list[tuple[int, FileMutation]]] = {}
     for index, m in enumerate(period.mutations):
-        if m.independent_edit:
-            continue
-        call = (m.tool_call_id, m.tool_operation_id)
-        if call not in calls:
-            calls[call] = index, RollbackMove()
-        _, move = calls[call]
-        path = aliases.get(m.path, m.path)
-        if m.operation is not MutationOp.DELETE:
-            move.destinations.add(path)
-        if m.old_path:
-            move.sources.add(aliases.get(m.old_path, m.old_path))
-        elif m.operation is not MutationOp.CREATE or m.after_skip is SnapshotSkipReason.UNREADABLE:
-            # Moving then recreating the source looks like a MODIFY.
-            move.sources.add(path)
-    for index, move in calls.values():
+        if not m.independent_edit:
+            calls.setdefault((m.tool_call_id, m.tool_operation_id), []).append((index, m))
+    for rows in calls.values():
+        index = rows[0][0]
+        move = RollbackMove()
+        arrived = {m.after_hash for _, m in rows if m.after_hash is not None}
+        departed = {m.before_hash for _, m in rows if m.before_hash is not None}
+        for _, m in rows:
+            path = aliases.get(m.path, m.path)
+            # With both a recreated source and an overwritten destination
+            # the scanner reports two MODIFYs. The original content tells
+            # us which path must be recovered first.
+            recreated = m.operation is MutationOp.MODIFY and m.before_hash in arrived and m.after_hash not in departed
+            if m.operation is not MutationOp.DELETE and not recreated:
+                move.destinations.add(path)
+            if m.old_path:
+                move.sources.add(aliases.get(m.old_path, m.old_path))
+            elif m.operation is not MutationOp.CREATE or m.after_skip is SnapshotSkipReason.UNREADABLE:
+                move.sources.add(path)
         if not move.destinations:
             continue
         if len(move.destinations) == 1:
@@ -128,21 +133,49 @@ def _rollback_moves(period: MutationPeriod, aliases: dict[str, str]) -> Iterator
             yield index, move
 
 
-def _protected_move_paths(period: MutationPeriod, earliest: dict[str, FileSnapshot]) -> dict[str, int]:
+def _restore_order(plan: list[tuple[str, FileSnapshot]], moves: list[RollbackMove]) -> list[str]:
+    """Restore sources before touching their copies, including through unselected intermediates."""
+    order = TopologicalSorter[str | int]()
+    for path, _ in plan:
+        order.add(path)
+    for index, move in enumerate(moves):
+        # An overwritten destination is also a MODIFY candidate. Prefer
+        # definite sources when present; never make a path wait on itself.
+        sources = move.sources - move.destinations or move.sources
+        # One intermediate node per call avoids a quadratic number of
+        # edges for a command moving many files.
+        order.add(index, *sources)
+        for path in move.destinations - sources:
+            order.add(path, index)
+    # A round trip can put a path on both sides of a chain. Other
+    # components still have a valid restore order.
+    with suppress(CycleError):
+        order.prepare()
+    paths: list[str] = []
+    while order.is_active():
+        ready = order.get_ready()
+        paths.extend(node for node in ready if isinstance(node, str))
+        order.done(*ready)
+    visited = set(paths)
+    cyclic = [(path, snap) for path, snap in plan if path not in visited]
+    paths.extend(path for path, _ in sorted(cyclic, key=lambda item: not item[1].existed))
+    return paths
+
+
+def _protected_move_paths(roots: dict[str, int], paths: Iterable[str]) -> dict[str, int]:
     """A moved directory can replace any earlier snapshot under its new name."""
-    roots = period.protected_move_destinations
     if not roots:
         return {}
     candidates: dict[str, list[str]] = {}
     for root in roots:
         candidates.setdefault(spelling_key(root), []).append(root)
     protected: dict[str, int] = {}
-    for path in earliest:
+    for path in paths:
         entry = path
         while entry:
             for root in candidates.get(spelling_key(entry), ()):
                 if root == entry or same_directory_entry(root, entry):
-                    protected[path] = min(protected.get(path, roots[root]), roots[root])
+                    protected[path] = max(protected.get(path, 0), roots[root])
             parent = os.path.dirname(entry)
             if parent == entry:
                 break
@@ -373,6 +406,29 @@ class MutationTracker:
         if path not in self._last_known_hash:
             return None
         return BlobSaveResult(self._last_known_hash[path], self._last_known_skip.get(path))
+
+    def protect_move_destinations(self, paths: set[str]) -> None:
+        """End the old snapshot chain at an unpaired move, under shell_recording."""
+        period = self._log.periods[-1]
+        roots = dict.fromkeys(sorted(paths), len(period.mutations))
+        period.protected_move_destinations.update(roots)
+        # A pre-scan may have cached the destination's old contents or
+        # absence without ever recording a row. A subsequent edit needs
+        # the bytes that arrived with the move as its before-image.
+        recorded = {path for m in period.mutations for path in (m.path, m.old_path) if path}
+        candidates = (
+            snap.path
+            for snap in self._log.snapshots.values()
+            if snap.period_index == period.period_index and snap.path not in recorded
+        )
+        for path in _protected_move_paths(roots, candidates):
+            key = MutationLog.snapshot_key(path, period.period_index)
+            snap = self._log.snapshots.pop(key)
+            self._snapshotted.discard(key)
+            self._last_known_hash.pop(path, None)
+            self._last_known_skip.pop(path, None)
+            if snap.content_hash is not None:
+                self._unclaimed_shell_hashes.add(snap.content_hash)
 
     def _save_shell_after(self, path: str, *, note_created: Callable[[str], None] | None = None) -> BlobSaveResult:
         try:
@@ -1275,12 +1331,13 @@ class MutationTracker:
         periods = sorted(rolled_back, key=lambda t: t.period_index)
         aliases = _rollback_aliases(periods)
         earliest: dict[str, FileSnapshot] = {}
+        first_row: dict[str, tuple[int, int]] = {}
         changed: set[str] = set()
         foreign_touched: set[str] = set()
         contested: set[str] = set()
         blob_cache: dict[str, bool] = {}
         for turn in periods:
-            for m in turn.mutations:
+            for index, m in enumerate(turn.mutations):
                 for raw in (m.old_path, m.path):
                     if not raw:
                         continue
@@ -1303,6 +1360,7 @@ class MutationTracker:
                     if m.proves_no_change and (not snap.existed or self._snapshot_blob_missing(snap, blob_cache)):
                         continue
                     earliest[path] = snap if snap.path == path else replace(snap, path=path)
+                    first_row[path] = (turn.period_index, index)
 
         # Ordinary edits still report individual restore failures. Only
         # preflight a leaf when a move could put another entry at risk.
@@ -1312,7 +1370,13 @@ class MutationTracker:
         vacated: set[str] = set()
         last_after: dict[str, SnapshotSkipReason | None] = {}
         for turn in periods:
-            protected = _protected_move_paths(turn, earliest)
+            # Only a snapshot from before the move can overwrite its
+            # destination. Later backups restore the moved contents.
+            protected = {
+                path: boundary
+                for path, boundary in _protected_move_paths(turn.protected_move_destinations, earliest).items()
+                if first_row[path] < (turn.period_index, boundary)
+            }
             paired = {aliases.get(m.old_path, m.old_path) for m in turn.mutations if m.old_path}
             for index, move in _rollback_moves(turn, aliases):
                 moves.append(move)
@@ -1631,29 +1695,42 @@ class MutationTracker:
                 RestoreResult(path, RestoreOutcome.FAILED, "rollback path is no longer restorable") for path, _ in plan
             ]
 
-        results: list[RestoreResult] = []
-        for _path, snapshot in plan:
+        selected = dict(plan)
+        results: dict[str, RestoreResult] = {}
+        blocked: set[str] = set()
+        for path in _restore_order(plan, rollback.moves):
+            if path not in selected:
+                continue
+            if path in blocked:
+                results[path] = RestoreResult(path, RestoreOutcome.FAILED, "move source could not be restored")
+                continue
+            snapshot = selected[path]
             try:
                 # A preview or an earlier restore may have changed the route.
                 if not can_restore(snapshot.path):
-                    results.append(
-                        RestoreResult(snapshot.path, RestoreOutcome.FAILED, "rollback path is no longer restorable")
+                    results[path] = RestoreResult(path, RestoreOutcome.FAILED, "rollback path is no longer restorable")
+                else:
+                    content = (
+                        blob_contents.get(snapshot.content_hash)
+                        if blob_contents is not None and snapshot.content_hash is not None
+                        else None
                     )
-                    continue
-                content = (
-                    blob_contents.get(snapshot.content_hash)
-                    if blob_contents is not None and snapshot.content_hash is not None
-                    else None
-                )
-                results.append(
-                    self._store.restore(snapshot) if content is None else self._store.restore(snapshot, content=content)
-                )
+                    results[path] = (
+                        self._store.restore(snapshot)
+                        if content is None
+                        else self._store.restore(snapshot, content=content)
+                    )
             except Exception as exc:
                 logger.exception("Rollback: unexpected error restoring %s", snapshot.path)
-                results.append(
-                    RestoreResult(path=snapshot.path, outcome=RestoreOutcome.FAILED, reason=str(exc)),
-                )
-        return results
+                results[path] = RestoreResult(path, RestoreOutcome.FAILED, str(exc))
+            if not results[path].ok:
+                # A preflight cannot predict a failed write or link creation.
+                # Leave every downstream copy in place on actual failure.
+                blocked.add(path)
+                for move in rollback.moves:
+                    if not move.sources.isdisjoint(blocked):
+                        blocked.update(move.destinations)
+        return [results[path] for path, _ in plan]
 
     # -- Cleanup --
 

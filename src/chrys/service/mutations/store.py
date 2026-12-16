@@ -473,7 +473,8 @@ class SnapshotStore:
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 for _ in range(10):
-                    candidate = target.parent / f".{target.name}.{uuid.uuid4().hex}.chrys-link-tmp"
+                    # The original name may already fill NAME_MAX.
+                    candidate = target.parent / f".{uuid.uuid4().hex}.chrys-link-tmp"
                     try:
                         os.symlink(target_text, candidate, target_is_directory=bool(recorded_kind))
                     except FileExistsError:

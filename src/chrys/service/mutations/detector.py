@@ -31,8 +31,19 @@ from __future__ import annotations
 
 import os
 import shlex
+from dataclasses import dataclass, field
 
 from chrys.service.mutations.types import MutationOp
+
+
+@dataclass
+class ShellTargets:
+    """Scan hints, with separate evidence for destructive operations."""
+
+    targets: list[tuple[str, MutationOp]] = field(default_factory=list)
+    overwrites: set[str] = field(default_factory=set)
+    deletions: set[str] = field(default_factory=set)
+    move_sources: set[str] = field(default_factory=set)
 
 
 class ShellMutationDetector:
@@ -105,10 +116,15 @@ class ShellMutationDetector:
         Returns:
             List of ``(absolute_path, expected_operation)`` tuples.
         """
+        return cls.detect_effects(command, cwd).targets
+
+    @classmethod
+    def detect_effects(cls, command: str, cwd: str | None = None) -> ShellTargets:
+        """Keep move operands distinct from removals, redirects and metadata hints."""
         from chrys.foundation.util.shell_tokens import split_on_operators
 
         resolve_cwd = cwd or os.getcwd()
-        targets: list[tuple[str, MutationOp]] = []
+        effects = ShellTargets()
 
         segments = split_on_operators(command)
         for segment in segments:
@@ -117,7 +133,7 @@ class ShellMutationDetector:
                 continue
 
             # Check for output redirections: ... > file or ... >> file
-            targets.extend(cls._detect_redirections(segment, resolve_cwd))
+            effects.targets.extend(cls._detect_redirections(segment, resolve_cwd, effects.overwrites))
 
             # Parse tokens. PowerShell uses backslash as a path separator,
             # so keep a non-POSIX parse alongside the normal POSIX one for
@@ -146,12 +162,20 @@ class ShellMutationDetector:
             cmd_base = os.path.basename(cmd_name).lower()
 
             powershell_targets = cls._detect_from_powershell(powershell_tokens, resolve_cwd)
-            if powershell_targets is not None:
-                targets.extend(powershell_targets)
-                continue
-            targets.extend(cls._detect_from_command(cmd_base, args, resolve_cwd))
+            targets = (
+                powershell_targets
+                if powershell_targets is not None
+                else cls._detect_from_command(cmd_base, args, resolve_cwd)
+            )
+            effects.targets.extend(targets)
+            if any(op is MutationOp.MOVE for _, op in targets):
+                effects.move_sources.update(path for path, op in targets if op is MutationOp.DELETE)
+            else:
+                effects.deletions.update(path for path, op in targets if op is MutationOp.DELETE)
+                if cmd_base in {"set-content", "out-file"}:
+                    effects.overwrites.update(path for path, _ in targets)
 
-        return targets
+        return effects
 
     @classmethod
     def _detect_from_powershell(cls, tokens: list[str], cwd: str) -> list[tuple[str, MutationOp]] | None:
@@ -417,6 +441,7 @@ class ShellMutationDetector:
         cls,
         segment: str,
         cwd: str,
+        overwrites: set[str],
     ) -> list[tuple[str, MutationOp]]:
         """Detect output redirections (> file, >> file) in a command segment."""
         results: list[tuple[str, MutationOp]] = []
@@ -453,7 +478,10 @@ class ShellMutationDetector:
                     j += 1
                 if fname_chars:
                     fname = "".join(fname_chars)
-                    results.append((os.path.normpath(os.path.join(cwd, fname)), MutationOp.MODIFY))
+                    path = os.path.normpath(os.path.join(cwd, fname))
+                    results.append((path, MutationOp.MODIFY))
+                    if not segment.startswith(">>", i):
+                        overwrites.add(path)
                 i = j
                 continue
 
