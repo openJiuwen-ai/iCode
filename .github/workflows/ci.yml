@@ -31,13 +31,15 @@ jobs:
           - label: linux/core
             artifact: linux
             workers: 4
-            # Screen tests account for about half the Linux JUnit time.
-            # All other regular tests, including new directories, run here.
-            pytest_args: tests --ignore=tests/architecture --ignore=tests/app/tui/screens
-          - label: linux/screens/tui
+            # Keep chat replay and widget rendering out of the large core
+            # collection. Other screens balance the non-UI tests here.
+            pytest_args: >-
+              tests --ignore=tests/architecture
+              --ignore=tests/app/tui/screens/main --ignore=tests/app/tui/widgets
+          - label: linux/main-widgets/tui
             artifact: linux-tui
             workers: 4
-            pytest_args: tests/app/tui/screens
+            pytest_args: tests/app/tui/screens/main tests/app/tui/widgets
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -105,17 +107,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Keep chat history separate from the other screens, as on Windows.
+          # Main screen and chat replay are the two heaviest macOS TUI groups.
           - label: macos/1/tui
             artifact: macos-tui-1
             workers: 4
-            pytest_args: tests/app/tui/screens/main tests/app/tui/terminal tests/app/tui/widgets/chat
+            pytest_args: tests/app/tui/screens/main tests/app/tui/terminal
           - label: macos/2/tui
             artifact: macos-tui-2
             workers: 4
+            # File and state tests can use this runner's four workers without
+            # competing with sandbox subprocesses on the core runner.
             pytest_args: >-
-              tests/app/tui --ignore=tests/app/tui/screens/main
-              --ignore=tests/app/tui/terminal --ignore=tests/app/tui/widgets/chat
+              tests/app/tui --ignore=tests/app/tui/screens/main --ignore=tests/app/tui/terminal
+              tests/foundation/patches tests/service/state tests/service/mutations
     steps: &macos_steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -213,7 +217,7 @@ jobs:
             # The Shell backend and seccomp run on Linux. Keep both refusal
             # checks here so an unsupported host never starts or contacts it.
             sandbox_args: >-
-              tests/foundation tests/service/state tests/service/mutations
+              tests/foundation --ignore=tests/foundation/patches
               --ignore=tests/foundation/sandbox/test_syscall_filter.py
               tests/service/sandbox/test_backend.py::test_non_linux_does_not_open_a_connection
               tests/service/sandbox/test_supervisor.py::test_non_linux_does_not_spawn_the_launcher

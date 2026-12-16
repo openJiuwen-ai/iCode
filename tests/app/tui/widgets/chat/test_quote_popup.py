@@ -771,7 +771,7 @@ async def test_copy_from_chat_into_input_leaves_unselected_history_cold(
         screen = app.main_screen
         panel = screen.query_one(ChatPanel)
         await wait_for(lambda: bool(panel.size), pilot=pilot, description="chat panel has a viewport")
-        await panel.replay_history(_turns(120, with_tools=True))
+        await panel.replay_history(_turns(80, with_tools=True))
         await wait_for(
             lambda: (
                 not panel._history_scroll.restoring_tail
@@ -781,9 +781,9 @@ async def test_copy_from_chat_into_input_leaves_unselected_history_cold(
             pilot=pilot,
             description="indexed tail has settled",
         )
-        first = await _open_history_turn(pilot, panel, 72)
+        first = await _open_history_turn(pilot, panel, 32)
         assert not panel.query("#turn-1")
-        assert not panel.query("#turn-90")
+        assert not panel.query("#turn-50")
 
         editor = screen.query_one("#chat-input", TextArea)
         start = (first.content_region.x, first.content_region.y)
@@ -806,10 +806,10 @@ async def test_copy_from_chat_into_input_leaves_unselected_history_cold(
         screen.action_copy_text()
         await wait_for(lambda: bool(copied), pilot=pilot, description="the selected range is copied")
         copied_lines = copied[0].splitlines()
-        assert "question 71" in copied_lines
-        assert "question 89" in copied_lines
-        assert "answer 119" in copied_lines
-        assert "question 70" not in copied_lines
+        assert "question 31" in copied_lines
+        assert "question 49" in copied_lines
+        assert "answer 79" in copied_lines
+        assert "question 30" not in copied_lines
         assert not panel.query("#turn-1")
 
 
@@ -819,14 +819,14 @@ async def test_copy_is_complete_while_other_replay_batches_are_pending(monkeypat
         screen = app.main_screen
         panel = screen.query_one(ChatPanel)
         await wait_for(lambda: bool(panel.size), pilot=pilot)
-        await panel.replay_history(_turns(120, with_tools=True))
+        await panel.replay_history(_turns(80, with_tools=True))
         await wait_for(
             lambda: not panel._history_scroll.restoring_tail and panel.scroll_y == panel.max_scroll_y, pilot=pilot
         )
-        first = await _open_history_turn(pilot, panel, 72)
-        page_start = panel.transcript_seq(panel.query_one("#turn-69"))
+        first = await _open_history_turn(pilot, panel, 32)
+        page_start = panel.transcript_seq(panel.query_one("#turn-29"))
         assert page_start is not None
-        assert not panel.query("#turn-90")
+        assert not panel.query("#turn-50")
 
         selection_entered, selection_release = Event(), Event()
         drain_started, drain_entered, drain_release = Event(), Event(), Event()
@@ -868,8 +868,8 @@ async def test_copy_is_complete_while_other_replay_batches_are_pending(monkeypat
             await wait_for(lambda: not panel._history_selection_needs_layout, pilot=pilot)
             screen.action_copy_text()
             await wait_for(lambda: bool(copied), pilot=pilot)
-            assert "question 89" in copied[0].splitlines()
-            assert "answer 119" in copied[0].splitlines()
+            assert "question 49" in copied[0].splitlines()
+            assert "answer 79" in copied[0].splitlines()
             assert not panel.query("#turn-1")
         finally:
             selection_release.set()
