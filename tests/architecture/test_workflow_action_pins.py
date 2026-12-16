@@ -71,14 +71,20 @@ def parsed_uses(text: str) -> list[str]:
 
     found: list[str] = []
     pending: list[Any] = [yaml.safe_load(text)]
+    # A YAML alias points at the same steps. Count each source mapping once
+    # so the comparison with physical lines still catches unscanned actions.
+    visited: set[int] = set()
     while pending:
         node = pending.pop()
+        if not isinstance(node, (dict, list)) or id(node) in visited:
+            continue
+        visited.add(id(node))
         if isinstance(node, dict):
             for key, value in node.items():
                 if key == "uses" and isinstance(value, str):
                     found.append(value)
                 pending.append(value)
-        elif isinstance(node, list):
+        else:
             pending.extend(node)
     return found
 
@@ -178,6 +184,16 @@ def test_guard_detects_the_violations_it_claims_to(tmp_path: Path, step: str, ex
         assert problems == []
     else:
         assert len(problems) == 1 and expected in problems[0]
+
+
+def test_shared_steps_do_not_hide_unpinned_actions(tmp_path: Path) -> None:
+    workflow = tmp_path / "probe.yml"
+    workflow.write_text(
+        "jobs:\n  a:\n    steps: &shared\n      - uses: owner/action@main\n  b:\n    steps: *shared\n",
+        encoding="utf-8",
+    )
+    [problem] = unpinned(workflow)
+    assert "not pinned" in problem
 
 
 def test_guard_scans_both_workflow_extensions(tmp_path: Path) -> None:
