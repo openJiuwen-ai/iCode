@@ -184,6 +184,7 @@ def _backend_source(backend: str) -> bytes:
     ).encode()
 
 
+@pytest.mark.usefixtures("settled_pointer_steps")
 async def test_default_model_only_for_kernel_nodes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     project = make_workdir(tmp_path)
     monkeypatch.chdir(project)
