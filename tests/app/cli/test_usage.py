@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import date
 
 import pytest
@@ -178,7 +179,7 @@ def test_usage_human_table_and_empty_state(monkeypatch, capsys) -> None:
     assert "No model calls recorded" in capsys.readouterr().out
 
 
-def test_usage_sanitizes_control_chars_and_surrogates(monkeypatch, capsys) -> None:
+def test_usage_preserves_json_keys_and_sanitizes_labels(monkeypatch, capsys) -> None:
     dirty = UsageReport(
         calls=(
             UsageCall(
@@ -207,12 +208,12 @@ def test_usage_sanitizes_control_chars_and_surrogates(monkeypatch, capsys) -> No
     parsed = json.loads(capsys.readouterr().out)
     assert "\x1b" not in parsed["rows"][0]["label"]
     assert "\n" not in parsed["rows"][0]["label"]
-    assert "\x1b" not in parsed["rows"][0]["workdir"]
+    assert parsed["rows"][0]["workdir"] == dirty.calls[0].workdir
 
     assert cli_usage.main(["--group", "model", "--json"]) == 0
     model_parsed = json.loads(capsys.readouterr().out)
-    assert "\x1b" not in model_parsed["rows"][0]["model"]
-    assert "\n" not in model_parsed["rows"][0]["model"]
+    assert model_parsed["rows"][0]["model"] == dirty.calls[0].model
+    assert "\x1b" not in model_parsed["rows"][0]["label"]
 
 
 @pytest.mark.parametrize(
@@ -221,6 +222,8 @@ def test_usage_sanitizes_control_chars_and_surrogates(monkeypatch, capsys) -> No
         ["--range", "today", "--since", "2026-04-01"],
         ["--range", "week", "--until", "2026-04-15"],
         ["--since", "not-a-date"],
+        ["--since", "20260401"],
+        ["--until", "2026-W15-3"],
         ["--until", "2026-99-99"],
         ["--since", "2026-04-20", "--until", "2026-04-10"],
     ],
@@ -229,3 +232,13 @@ def test_usage_rejects_invalid_date_arguments(bad_argv: list[str]) -> None:
     with pytest.raises(SystemExit) as exc_info:
         cli_usage.main(bad_argv)
     assert exc_info.value.code == 2
+
+
+def test_usage_all_range_with_only_future_records(monkeypatch, capsys) -> None:
+    report = _sample_report()
+    future = replace(report.calls[0], day=date(2026, 4, 16))
+    report = UsageReport(calls=(future,), today=report.today, new_tokens_by_day={future.day: 1})
+    monkeypatch.setattr(cli_usage, "_load_report", lambda: report)
+
+    assert cli_usage.main(["--range", "all", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["range"] == {"start": "2026-04-15", "end": "2026-04-15"}

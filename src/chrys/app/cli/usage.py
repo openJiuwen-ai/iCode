@@ -13,7 +13,7 @@ from typing import Any, Final, Literal
 from rich.table import Table
 from rich.text import Text
 
-from chrys.app.cli import display
+from chrys.app.cli import display, headless
 from chrys.app.parsing import SanitizingArgumentParser
 from chrys.app.tui.util.formatting import format_compact_count
 from chrys.foundation.branding import APP_COMMAND, APP_DISPLAY_NAME
@@ -102,7 +102,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _parse_iso_date(raw: str, flag: str, parser: argparse.ArgumentParser) -> date:
     try:
-        return date.fromisoformat(raw.strip())
+        parsed = date.fromisoformat(raw)
+        if parsed.isoformat() != raw:
+            raise ValueError(raw)
+        return parsed
     except ValueError:
         parser.error(f"{flag} expects an ISO date in YYYY-MM-DD format, got {raw!r}")
 
@@ -132,7 +135,7 @@ def _resolve_date_bounds(
         return today.replace(day=1), today
     if preset == "30d":
         return today - timedelta(days=29), today
-    return report.first_day or today, today
+    return min(report.first_day or today, today), today
 
 
 def _profile_label(profile_id: str, report: UsageReport) -> str:
@@ -170,7 +173,7 @@ def _row_entries(
                 _model_label(key, report),
                 {
                     "label": _model_label(key, report),
-                    "model": display.one_line(key.model),
+                    "model": key.model,
                     **(
                         {
                             "profile_id": key.profile,
@@ -212,7 +215,7 @@ def _row_entries(
     return [
         (
             _workdir_label(workdir),
-            {"label": _workdir_label(workdir), "workdir": display.one_line(workdir)},
+            {"label": _workdir_label(workdir), "workdir": workdir},
             totals,
         )
         for workdir, totals in ranked
@@ -317,6 +320,7 @@ def main(argv: list[str] | None = None) -> int:
     if since is not None and until is not None and since > until:
         parser.error(f"--since ({since.isoformat()}) must be on or before --until ({until.isoformat()})")
 
+    headless.configure_logging()
     report = _load_report()
     start, end = _resolve_date_bounds(
         report,
