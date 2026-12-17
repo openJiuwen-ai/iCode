@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -53,12 +53,21 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True, slots=True)
+class _ActivationMetering:
+    """Activation-scoped side-call metering that outlives pass detach until commit/discard."""
+
+    side_call_usage: Callable[[Mapping[str, Any]], None]
+    recall_usage: Callable[[Mapping[str, Any]], None]
+
+
 class _ActivePassRouter:
     """Dynamic callback router forwarding persistent-session hooks to the active iteration callbacks."""
 
     def __init__(self, validity: ExecutionValidity) -> None:
         self._validity = validity
         self._callbacks: KernelNodeCallbacks | None = None
+        self._metering: _ActivationMetering | None = None
         self._fallback_emitter: BoundEmitter | None = None
         self._inflight = 0
         self._idle = asyncio.Event()
@@ -73,18 +82,30 @@ class _ActivePassRouter:
             self._fallback_emitter = callbacks.emitter()
             self._callbacks = None
 
+    def attach_metering(self, metering: _ActivationMetering) -> None:
+        self._metering = metering
+
+    def detach_metering(self, metering: _ActivationMetering) -> None:
+        if self._metering is metering:
+            self._metering = None
+
+    def clear_metering(self) -> None:
+        self._metering = None
+
     async def drain(self) -> None:
         """Wait for any in-flight forwarded router call to finish."""
         await self._idle.wait()
 
-    def _enter_call(self) -> None:
+    @contextlib.contextmanager
+    def _track_call(self) -> Generator[None]:
         self._inflight += 1
         self._idle.clear()
-
-    def _leave_call(self) -> None:
-        self._inflight -= 1
-        if self._inflight == 0:
-            self._idle.set()
+        try:
+            yield
+        finally:
+            self._inflight -= 1
+            if self._inflight == 0:
+                self._idle.set()
 
     def _require_callbacks(self) -> KernelNodeCallbacks:
         if self._callbacks is None:
@@ -111,45 +132,29 @@ class _ActivePassRouter:
 
     async def begin(self, request: RunRequest, resources: PassResources) -> None:
         callbacks = self._require_callbacks()
-        self._enter_call()
-        try:
+        with self._track_call():
             await callbacks.observer.begin(request, resources)
-        finally:
-            self._leave_call()
 
     async def succeeded(self, response: AgentResponse[Any], /) -> None:
         callbacks = self._require_callbacks()
-        self._enter_call()
-        try:
+        with self._track_call():
             await callbacks.observer.succeeded(response)
-        finally:
-            self._leave_call()
 
     async def failed(self, error: Exception, /) -> None:
         callbacks = self._require_callbacks()
-        self._enter_call()
-        try:
+        with self._track_call():
             await callbacks.observer.failed(error)
-        finally:
-            self._leave_call()
 
     async def finished(self) -> None:
         callbacks = self._require_callbacks()
-        self._enter_call()
-        try:
+        with self._track_call():
             await callbacks.observer.finished()
-        finally:
-            self._leave_call()
 
     async def interrupt(self) -> None:
-        callbacks = self._callbacks
-        if callbacks is None:
+        if (callbacks := self._callbacks) is None:
             return
-        self._enter_call()
-        try:
+        with self._track_call():
             await callbacks.observer.interrupt()
-        finally:
-            self._leave_call()
 
     def cancelled(self) -> None:
         if self._callbacks is not None:
@@ -168,24 +173,16 @@ class _ActivePassRouter:
         return self._callbacks.content() if self._callbacks is not None else None
 
     async def response_ready(self, response: ChatResponse, final: bool) -> None:
-        callbacks = self._callbacks
-        if callbacks is None:
+        if (callbacks := self._callbacks) is None:
             return
-        self._enter_call()
-        try:
+        with self._track_call():
             await callbacks.response_ready(response, final)
-        finally:
-            self._leave_call()
 
     async def checkpoint(self) -> None:
-        callbacks = self._callbacks
-        if callbacks is None:
+        if (callbacks := self._callbacks) is None:
             return
-        self._enter_call()
-        try:
+        with self._track_call():
             await callbacks.checkpoint()
-        finally:
-            self._leave_call()
 
     def usage(self, *args: Any, **kwargs: Any) -> None:
         if self._callbacks is not None:
@@ -194,45 +191,37 @@ class _ActivePassRouter:
     def side_call_usage(self, usage_details: Mapping[str, Any]) -> None:
         if self._callbacks is not None:
             self._callbacks.side_call_usage(usage_details)
+        elif self._metering is not None:
+            self._metering.side_call_usage(usage_details)
 
     def recall_usage(self, usage_details: Mapping[str, Any]) -> None:
         if self._callbacks is not None:
             target = self._callbacks.recall_usage or self._callbacks.side_call_usage
             target(usage_details)
+        elif self._metering is not None:
+            self._metering.recall_usage(usage_details)
 
     async def wire_retry(
         self, message: str, attempt: int, max_attempts: int, delay_seconds: int, exc: BaseException
     ) -> None:
-        callbacks = self._callbacks
-        if callbacks is None:
+        if (callbacks := self._callbacks) is None:
             return
-        self._enter_call()
-        try:
+        with self._track_call():
             await callbacks.wire_retry(message, attempt, max_attempts, delay_seconds, exc)
-        finally:
-            self._leave_call()
 
     async def service_retry(
         self, message: str, attempt: int, max_attempts: int, delay_seconds: int, exc: BaseException
     ) -> None:
-        callbacks = self._callbacks
-        if callbacks is None:
+        if (callbacks := self._callbacks) is None:
             return
-        self._enter_call()
-        try:
+        with self._track_call():
             await callbacks.service_retry(message, attempt, max_attempts, delay_seconds, exc)
-        finally:
-            self._leave_call()
 
     async def interruptible_sleep(self, seconds: int) -> bool:
-        callbacks = self._callbacks
-        if callbacks is None:
+        if (callbacks := self._callbacks) is None:
             return not self._validity.is_valid
-        self._enter_call()
-        try:
+        with self._track_call():
             return await callbacks.interruptible_sleep(seconds)
-        finally:
-            self._leave_call()
 
     def emitter(self) -> BoundEmitter:
         callbacks = self._callbacks
@@ -261,10 +250,10 @@ class LoopActivationCheckpoint:
     history_snapshot: HistorySnapshot
     spill_record_keys: frozenset[tuple[str, str]] | None
     warning_armed: bool = True
+    detach_metering: Callable[[], None] | None = None
     _active: bool = True
     _turn_open: bool = True
-    _rollback_task: asyncio.Task[Any] | None = None
-    _rollback_done: asyncio.Event | None = None
+    _rollback_task: asyncio.Task[None] | None = None
 
     @property
     def is_active(self) -> bool:
@@ -272,15 +261,10 @@ class LoopActivationCheckpoint:
 
     @property
     def rollback_in_flight(self) -> bool:
-        return (self._rollback_task is not None and not self._rollback_task.done()) or (
-            self._rollback_done is not None and not self._rollback_done.is_set()
-        )
+        return self._rollback_task is not None and not self._rollback_task.done()
 
     async def drain_rollback(self) -> None:
         """Wait for any in-flight spill or extension rollback to settle before releasing the session."""
-        done = self._rollback_done
-        if done is not None and not done.is_set():
-            await done.wait()
         task = self._rollback_task
         if task is not None and not task.done():
             with contextlib.suppress(Exception):
@@ -292,6 +276,46 @@ class LoopActivationCheckpoint:
             return
         self._turn_open = False
         self.parts.approval.end_turn()
+
+    async def _run_async_rollback(self, origin: InvocationOrigin, *, seed_item_id: str) -> None:
+        spill_error: Exception | None = None
+        if (
+            self.resources.spill_quota is not None
+            and self.parts.spill_record_dir is not None
+            and self.spill_record_keys is not None
+        ):
+            try:
+                await asyncio.to_thread(
+                    rollback_spill_records,
+                    self.resources.session_dir,
+                    self.resources.spill_quota,
+                    directory_prefix=self.parts.spill_record_dir,
+                    keep_record_keys=self.spill_record_keys,
+                )
+            except Exception as exc:
+                spill_error = exc
+        if (scope := self.parts.backend.owner.extension_scope) is not None:
+            try:
+                await scope.rollback_activation(origin, inputs=(seed_item_id,))
+            except Exception as exc:
+                if spill_error is None:
+                    raise
+                summary = format_exception_log_summary(exc)
+                logger.warning(
+                    "workflow loop node %s: extension rollback failed after spill rollback error: %s",
+                    self.session.node_id,
+                    summary,
+                )
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "workflow loop node %s: extension rollback traceback:\n%s",
+                        self.session.node_id,
+                        format_exception_traceback_for_log(exc, summary=summary),
+                    )
+            finally:
+                await self.resources.usage_publisher.drain()
+        if spill_error is not None:
+            raise spill_error
 
     async def rollback(self, origin: InvocationOrigin, *, seed_item_id: str, reopen_attempt: bool = False) -> None:
         """Restore history, discard failed folds, roll back Phase-4 spills cancel-safely, and invalidate extensions.
@@ -306,66 +330,18 @@ class LoopActivationCheckpoint:
         self.parts.backend.restore(self.history_snapshot, discard_published_folds=True)
         self.parts.history.recorder.reset()
         self.parts.reminder.sources.context_warning.restore_armed(self.warning_armed)
-        done = asyncio.Event()
-        self._rollback_done = done
-        spill_error: BaseException | None = None
+        task = asyncio.create_task(
+            self._run_async_rollback(origin, seed_item_id=seed_item_id),
+            name=f"chrys.workflow.activation_rollback.{self.session.node_id}",
+        )
+        self._rollback_task = task
         try:
-            if (
-                self.resources.spill_quota is not None
-                and self.parts.spill_record_dir is not None
-                and self.spill_record_keys is not None
-            ):
-                rollback_task = asyncio.create_task(
-                    asyncio.to_thread(
-                        rollback_spill_records,
-                        self.resources.session_dir,
-                        self.resources.spill_quota,
-                        directory_prefix=self.parts.spill_record_dir,
-                        keep_record_keys=self.spill_record_keys,
-                    ),
-                    name=f"chrys.workflow.spill_rollback.{self.session.node_id}",
-                )
-                self._rollback_task = rollback_task
-                try:
-                    await finish_close(rollback_task)
-                except BaseException as exc:
-                    spill_error = exc
-                finally:
-                    if self._rollback_task is rollback_task:
-                        self._rollback_task = None
-            if (scope := self.parts.backend.owner.extension_scope) is not None:
-                ext_task = asyncio.create_task(
-                    scope.rollback_activation(origin, inputs=(seed_item_id,)),
-                    name=f"chrys.workflow.extension_rollback.{self.session.node_id}",
-                )
-                try:
-                    await finish_close(ext_task)
-                except asyncio.CancelledError as exc:
-                    if spill_error is None:
-                        spill_error = exc
-                except Exception as exc:
-                    if spill_error is None:
-                        raise
-                    summary = format_exception_log_summary(exc)
-                    logger.warning(
-                        "workflow loop node %s: extension rollback failed after spill rollback error: %s",
-                        self.session.node_id,
-                        summary,
-                    )
-                    if logger.isEnabledFor(logging.DEBUG):
-                        logger.debug(
-                            "workflow loop node %s: extension rollback traceback:\n%s",
-                            self.session.node_id,
-                            format_exception_traceback_for_log(exc, summary=summary),
-                        )
-            if spill_error is not None:
-                raise spill_error
-            if reopen_attempt and self._active:
-                self._turn_open = True
+            await finish_close(task)
         finally:
-            done.set()
-            if self._rollback_done is done:
-                self._rollback_done = None
+            if self._rollback_task is task:
+                self._rollback_task = None
+        if reopen_attempt and self._active:
+            self._turn_open = True
 
     def stage(
         self,
@@ -386,13 +362,17 @@ class LoopActivationCheckpoint:
         )
 
     def _finish_activation(self) -> bool:
-        """Close the activation boundary once, revoking any open grants and ending extension scope."""
+        """Close the activation boundary once, revoking grants, ending extension scope, and detaching metering."""
         if not self._active:
             return False
         self._active = False
         self.end_turn()
-        if (scope := self.parts.backend.owner.extension_scope) is not None:
-            scope.end_activation()
+        try:
+            if (scope := self.parts.backend.owner.extension_scope) is not None:
+                scope.end_activation()
+        finally:
+            if self.detach_metering is not None:
+                self.detach_metering()
         return True
 
     def commit(self, *, activation_id: str, usage: Mapping[str, Any]) -> None:
@@ -524,6 +504,25 @@ class LoopNodeSession:
             if history_state.get("messages"):
                 CompressibleHistoryProvider.insert_marker(history_state, self._turn_index)
 
+    def _make_activation_metering(self, invocation_id: str) -> _ActivationMetering:
+        """Build activation-scoped side-call metering that stays live through post-detach rollback."""
+        agent_profile = self._binding.agent.name
+        max_context_tokens = self._binding.model.max_context_tokens if self._binding.model is not None else None
+        usage_publisher = self._resources.usage_publisher
+
+        def _record(usage_details: Mapping[str, Any], *, source_kind: str) -> None:
+            usage_publisher.accumulate_side_call_usage(
+                usage_details,
+                agent_profile=agent_profile,
+                usage_source_id=f"{invocation_id}:{source_kind}",
+                max_context_tokens=max_context_tokens,
+            )
+
+        return _ActivationMetering(
+            side_call_usage=lambda usage: _record(usage, source_kind="last_words"),
+            recall_usage=lambda usage: _record(usage, source_kind="context_recall"),
+        )
+
     async def acquire(
         self,
         operation: OperationBinding,
@@ -534,7 +533,9 @@ class LoopNodeSession:
         archive_log_dir: Path,
     ) -> tuple[KernelNodeParts, LoopActivationCheckpoint, Unbind]:
         """Open the shared kernel runtime on first use and bind *operation* and *callbacks* for the active iteration."""
+        metering = self._make_activation_metering(invocation_id)
         self._router.attach(callbacks)
+        self._router.attach_metering(metering)
         activation_started = False
         try:
             if self._parts is None or self._conversation is None:
@@ -573,6 +574,7 @@ class LoopNodeSession:
                 history_snapshot=history_snapshot,
                 spill_record_keys=spill_record_keys,
                 warning_armed=parts.reminder.sources.context_warning.armed,
+                detach_metering=lambda: self._router.detach_metering(metering),
             )
             conversation_unbind = conversation.bind_operation(operation)
         except BaseException:
@@ -582,6 +584,7 @@ class LoopNodeSession:
                 and (scope := self._parts.backend.owner.extension_scope) is not None
             ):
                 scope.end_activation()
+            self._router.detach_metering(metering)
             self._router.detach(callbacks)
             raise
 
@@ -657,6 +660,7 @@ class LoopNodeSession:
             await self._prepared.aclose()
         finally:
             await self._router.drain()
+            self._router.clear_metering()
             if self._parts is not None:
                 try:
                     await self._parts.events.flush_progress()

@@ -168,10 +168,14 @@ async def test_loop_activation_checkpoint_cleanup_is_idempotent_and_reopens_afte
                 spill_record_dir=None,
             ),
         )
+
+        async def _noop_drain() -> None:
+            return None
+
         return LoopActivationCheckpoint(
             session=cast(Any, _FakeSession()),
             parts=parts,
-            resources=cast(Any, SimpleNamespace(spill_quota=None)),
+            resources=cast(Any, SimpleNamespace(spill_quota=None, usage_publisher=SimpleNamespace(drain=_noop_drain))),
             history_snapshot=cast(Any, object()),
             spill_record_keys=None,
             warning_armed=True,
@@ -994,10 +998,14 @@ async def test_loop_activation_checkpoint_drain_rollback_waits_for_extension_rol
             spill_record_dir=None,
         ),
     )
+
+    async def _noop_drain() -> None:
+        return None
+
     cp = LoopActivationCheckpoint(
         session=cast(Any, SimpleNamespace(node_id="coder")),
         parts=parts,
-        resources=cast(Any, SimpleNamespace(spill_quota=None)),
+        resources=cast(Any, SimpleNamespace(spill_quota=None, usage_publisher=SimpleNamespace(drain=_noop_drain))),
         history_snapshot=cast(Any, object()),
         spill_record_keys=None,
         warning_armed=True,
@@ -1417,10 +1425,21 @@ async def test_cancel_during_spill_rollback_still_delivers_extension_invalidatio
             spill_record_dir=tmp_path / "dropped",
         ),
     )
+
+    async def _noop_drain() -> None:
+        return None
+
     cp = LoopActivationCheckpoint(
         session=cast(Any, SimpleNamespace(node_id="coder")),
         parts=parts,
-        resources=cast(Any, SimpleNamespace(session_dir=tmp_path, spill_quota=object())),
+        resources=cast(
+            Any,
+            SimpleNamespace(
+                session_dir=tmp_path,
+                spill_quota=object(),
+                usage_publisher=SimpleNamespace(drain=_noop_drain),
+            ),
+        ),
         history_snapshot=cast(Any, object()),
         spill_record_keys=frozenset(),
         warning_armed=True,
@@ -1494,10 +1513,21 @@ async def test_drain_rollback_waits_for_extension_rollback_without_raising_spill
             spill_record_dir=tmp_path / "dropped",
         ),
     )
+
+    async def _noop_drain() -> None:
+        return None
+
     cp = LoopActivationCheckpoint(
         session=cast(Any, SimpleNamespace(node_id="coder")),
         parts=parts,
-        resources=cast(Any, SimpleNamespace(session_dir=tmp_path, spill_quota=object())),
+        resources=cast(
+            Any,
+            SimpleNamespace(
+                session_dir=tmp_path,
+                spill_quota=object(),
+                usage_publisher=SimpleNamespace(drain=_noop_drain),
+            ),
+        ),
         history_snapshot=cast(Any, object()),
         spill_record_keys=frozenset(),
         warning_armed=True,
@@ -1534,3 +1564,135 @@ async def test_drain_rollback_waits_for_extension_rollback_without_raising_spill
 
     assert cp.rollback_in_flight is False
     assert cp._turn_open is False
+
+
+async def test_loop_no_value_extension_model_complete_charges_rolled_back_activation_only(
+    loop_harness: LoopWorkflowHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2: Extension model.complete() during LOOP_NO_VALUE rollback meters to the rolled-back activation once."""
+    import sys
+
+    from chrys.foundation.events.types import UsageUpdate
+    from tests.support.extensions import install_file_extension
+
+    install_file_extension(
+        monkeypatch,
+        "loop_rollback_meter",
+        """
+from chrys.extensions import Extension, ModelMessage
+
+extension = Extension()
+cleanup_texts = []
+
+@extension.on_history_change
+async def on_change(event):
+    if cleanup_texts:
+        return
+    answer = await event.context.model.complete([ModelMessage("user", "rollback cleanup")])
+    cleanup_texts.append(answer.text)
+""",
+    )
+
+    profile = make_profile(builtins=[])
+    profile.extensions = ["loop_rollback_meter"]
+    node_client = MockChatClient(
+        responses=[
+            MockResponse(
+                text="iter1-drop",
+                usage_details={"input_token_count": 100, "output_token_count": 20, "total_token_count": 120},
+            ),
+            MockResponse(
+                text="cleaned",
+                usage_details={"input_token_count": 11, "output_token_count": 7, "total_token_count": 18},
+            ),
+            MockResponse(
+                text="iter1-ok",
+                usage_details={"input_token_count": 200, "output_token_count": 30, "total_token_count": 230},
+            ),
+        ]
+    )
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
+
+    loop_harness.write(
+        "rollback_ext_metering",
+        (
+            "from chrys.workflows import WorkflowBuilder\n"
+            "wf = WorkflowBuilder('rollback ext metering')\n"
+            "def body(scope):\n"
+            f"    coder = scope.agent('coder', profile={PROFILE!r}, context_mode='loop')\n"
+            "    sink = scope.python('sink', lambda v: v.text)\n"
+            "    scope.edge(coder, sink, when=lambda v: v.text != 'iter1-drop')\n"
+            "    return coder, sink\n"
+            "loop = wf.loop('L', body=body, until=lambda _v: True, max_iterations=2)\n"
+            "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
+        ),
+    )
+
+    recorded_turn_usages: list[dict[str, Any]] = []
+    orig_record_turn_completed = LoopNodeSession.record_turn_completed
+
+    def _spy_record_turn_completed(self: LoopNodeSession, *, activation_id: str, usage: Any) -> None:
+        recorded_turn_usages.append(dict(usage))
+        orig_record_turn_completed(self, activation_id=activation_id, usage=usage)
+
+    monkeypatch.setattr(LoopNodeSession, "record_turn_completed", _spy_record_turn_completed)
+
+    host = loop_harness.open_host(
+        profiles=[profile],
+        settings=Settings(model_profile="mock", max_transient_retries=0),
+        allow_user_interaction=True,
+    )
+    usage_events: list[UsageUpdate] = []
+
+    async def _collect_usage(event: UsageUpdate) -> None:
+        usage_events.append(event)
+
+    await host.event_bus.subscribe(UsageUpdate, _collect_usage)
+    try:
+        async with loop_harness.auto_retry(host, "L", request_prefix="retry-ext-meter"):
+            result, _ = await asyncio.wait_for(
+                loop_harness.run_workflow(host, "rollback_ext_metering", input_text="go"),
+                timeout=ENGINE_TURN_TIMEOUT,
+            )
+    finally:
+        await host.event_bus.unsubscribe(UsageUpdate, _collect_usage)
+
+    assert result.outcome is RunOutcome.COMPLETED
+    ext_mod = sys.modules["_chrys_extension_loop_rollback_meter"]
+    assert ext_mod.cleanup_texts == ["cleaned"]
+
+    # Workflow session state records the extension rollback call exactly once under its extension source.
+    assert host.workflow_session_id
+    wf_state = await host._state_store.load_workflow_session(host.workflow_session_id)
+    assert wf_state is not None and wf_state.runtime is not None
+    runtime_meta = wf_state.runtime
+    ext_usage = runtime_meta.extension_usage
+    assert len(ext_usage) == 1
+    (ext_key, ext_counts) = next(iter(ext_usage.items()))
+    assert ext_key.startswith("loop_rollback_meter:")
+    assert ext_counts == {"input": 11, "output": 7, "total": 18, "calls": 1}
+
+    # Distinguish the two main node activations (first rolled back, second retried) from the rollback extension call.
+    main_events = [e for e in usage_events if e.usage_source_id and ":" not in e.usage_source_id]
+    ext_events = [e for e in usage_events if f":{ext_key}" in e.usage_source_id]
+    assert len(main_events) == 2
+    assert len(ext_events) == 1
+
+    rolled_back_inv = main_events[0].usage_source_id
+    retried_inv = main_events[1].usage_source_id
+    assert rolled_back_inv != retried_inv
+
+    # Rollback extension spend charges to the rolled-back activation only, never the retried activation or context window.
+    rollback_event = ext_events[0]
+    assert rollback_event.usage_source_id == f"{rolled_back_inv}:{ext_key}"
+    assert (rollback_event.input_tokens, rollback_event.output_tokens, rollback_event.total_tokens) == (11, 7, 18)
+    assert (main_events[1].input_tokens, main_events[1].output_tokens, main_events[1].total_tokens) == (200, 30, 230)
+    assert runtime_meta.total_session_tokens == 120 + 18 + 230
+    assert runtime_meta.total_session_input_tokens == 100 + 11 + 200
+    assert runtime_meta.total_session_output_tokens == 20 + 7 + 30
+    # Committed loop node context window reflects only the retried main turn, never the 18-token rollback side call.
+    assert len(recorded_turn_usages) == 1
+    assert recorded_turn_usages[0]["input_token_count"] == 200
+    assert recorded_turn_usages[0]["output_token_count"] == 30
+    assert recorded_turn_usages[0]["total_token_count"] == 230
+    assert main_events[1].total_session_tokens == 120 + 18 + 230
