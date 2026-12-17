@@ -111,6 +111,11 @@ class AnthropicMessagesClient(WireClient):
         """The endpoint this client's thinking comes from, and the only one it replays to."""
         return ReasoningOrigin.of(REASONING_PROTOCOL, self.sdk_client.base_url)
 
+    @override
+    def _request_model(self, options: Mapping[str, Any], client_kwargs: Mapping[str, Any]) -> str | None:
+        # Messages overlays call fields on the options before the SDK merges extra_body.
+        return super()._request_model({**options, **client_kwargs}, client_kwargs)
+
     def _build_request(
         self,
         messages: Sequence[Message],

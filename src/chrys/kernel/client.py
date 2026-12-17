@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeGuard, T
 from chrys.foundation.errors import ProviderResponseError
 from chrys.foundation.trajectory.context import TRAJECTORY_EXCHANGE_KWARG, ExchangeTrace, side_call_scope
 from chrys.foundation.trajectory.envelope import ActorRole
+from chrys.foundation.util.header_charset import model_id_charset_error
 from chrys.foundation.util.once_close import close_after_failure
 
 from ._content import normalize_stream_usage
@@ -162,24 +163,24 @@ class StorageModeResolution:
     client_kwargs_without_handles: dict[str, Any]
 
 
-def _copy_without_conversation_handles(
-    payload: Mapping[str, Any] | None,
+def clear_conversation_handles(
+    options: dict[str, Any],
     *,
     force_stateless: bool = False,
-) -> tuple[dict[str, Any], bool]:
-    copied = dict(payload or {})
+) -> bool:
+    """Strip handles from a run-local mapping without editing its caller-owned extra body."""
     stripped_keys = _FORCED_STATELESS_OPTION_KEYS if force_stateless else CONVERSATION_HANDLE_KEYS
-    handles_present = any(key in copied for key in stripped_keys)
+    handles_present = any(key in options for key in stripped_keys)
     for key in stripped_keys:
-        copied.pop(key, None)
-    extra_body = copied.get("extra_body")
+        options.pop(key, None)
+    extra_body = options.get("extra_body")
     if isinstance(extra_body, Mapping):
         clean_extra_body = dict(extra_body)
         handles_present = handles_present or any(key in clean_extra_body for key in stripped_keys)
         for key in stripped_keys:
             clean_extra_body.pop(key, None)
-        copied["extra_body"] = clean_extra_body
-    return copied, handles_present
+        options["extra_body"] = clean_extra_body
+    return handles_present
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,6 +258,29 @@ def resolve_effective_conversation_handle(
     if len(live_handles) == 1:
         return EffectiveConversationHandle(handle=live_handles[0], is_continuation=True, ambiguous=False)
     return EffectiveConversationHandle(handle=None, is_continuation=True, ambiguous=True)
+
+
+def apply_conversation_model(options: dict[str, Any], handle: str | None, model: str | None) -> None:
+    """Keep a stored conversation on its original upstream, only while its handle is in use.
+
+    The caller owns the options copy, but the nested extra body may still be shared.
+    A poll has its own token, and an explicit replacement handle starts a separate chain.
+    """
+    if not handle or not model or options.get("continuation_token") is not None:
+        return
+    if resolve_effective_conversation_handle(options).handle != handle:
+        return
+    extra = options.get("extra_body")
+    nested = isinstance(extra, Mapping) and "model" in extra
+    value = extra["model"] if nested else options.get("model")
+    # Leave invalid overrides for the normal request validation and telemetry paths.
+    if (nested or value not in (None, "")) and (
+        not isinstance(value, str) or model_id_charset_error(value) is not None
+    ):
+        return
+    if nested:
+        options["extra_body"] = {**extra, "model": model}
+    options["model"] = model
 
 
 def continuation_token_response_id(value: Any) -> str | None:
@@ -382,14 +406,9 @@ def resolve_storage_mode_and_handles(
     kwargs_escalation = bool(
         (kwargs_extra.get("store") if isinstance(kwargs_extra, Mapping) else None) or effective_kwargs.get("store")
     )
-    clean_options, option_handles = _copy_without_conversation_handles(
-        effective_options,
-        force_stateless=force_stateless,
-    )
-    clean_kwargs, kwargs_handles = _copy_without_conversation_handles(
-        effective_kwargs,
-        force_stateless=force_stateless,
-    )
+    clean_options, clean_kwargs = dict(effective_options), dict(effective_kwargs)
+    option_handles = clear_conversation_handles(clean_options, force_stateless=force_stateless)
+    kwargs_handles = clear_conversation_handles(clean_kwargs, force_stateless=force_stateless)
     return StorageModeResolution(
         service_side=False
         if force_stateless
@@ -523,16 +542,23 @@ def _estimate_fixed_request_overhead_tokens(
     return total
 
 
-def _snapshot_thinking(fields: dict[str, Any]) -> None:
-    """Freeze both spellings before the first await, without modifying caller mappings."""
-    thinking = fields.get("thinking")
-    if isinstance(thinking, Mapping):
-        fields["thinking"] = dict(thinking)
-    extra = fields.get("extra_body")
-    if isinstance(extra, Mapping):
-        fields["extra_body"] = copied = dict(extra)
-        if isinstance(nested := copied.get("thinking"), Mapping):
-            copied["thinking"] = dict(nested)
+def snapshot_request_fields(fields: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Capture routing and admission fields before returning a lazy call.
+
+    Session objects, tools and observers are shared deliberately. Copy the
+    mutable dictionaries that can change the target, including token IDs
+    and SDK overrides, before telemetry or middleware can defer dispatch.
+    """
+    snapshot = dict(fields) if fields is not None else {}
+    for name in ("thinking", "conversation", "continuation_token"):
+        if isinstance(value := snapshot.get(name), Mapping):
+            snapshot[name] = dict(value)
+    if isinstance(extra := snapshot.get("extra_body"), Mapping):
+        snapshot["extra_body"] = body = dict(extra)
+        for name in ("thinking", "conversation"):
+            if isinstance(value := body.get(name), Mapping):
+                body[name] = dict(value)
+    return snapshot
 
 
 def _thinking_budget_tokens(options: Mapping[str, Any], client_kwargs: Mapping[str, Any]) -> int:
@@ -1117,18 +1143,16 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         if options is None:
             options_snapshot: Any = {}
         elif isinstance(options, Mapping):
-            options_snapshot = dict(options)
+            options_snapshot = snapshot_request_fields(options)
             tools = options_snapshot.get("tools")
             if isinstance(tools, list | tuple):
                 options_snapshot["tools"] = list(tools)
             elif isinstance(tools, Mapping):
                 options_snapshot["tools"] = dict(tools)
-            _snapshot_thinking(options_snapshot)
         else:
             return options, dict(client_kwargs), None
 
-        sanitized_client_kwargs = dict(client_kwargs)
-        _snapshot_thinking(sanitized_client_kwargs)
+        sanitized_client_kwargs = snapshot_request_fields(client_kwargs)
         kwargs_caps: dict[str, Any] = {}
         for alias in OUTPUT_CAP_OPTION_ALIASES:
             if alias in sanitized_client_kwargs:
