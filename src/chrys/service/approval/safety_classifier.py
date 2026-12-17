@@ -169,11 +169,19 @@ _LEADING_REDIRECTIONS_RE = re.compile(
     r"[ \t]*(?:&>>?|[0-9]*(?:<<<|<<-?|<>|>>|>\||[<>]&|[<>](?![<>])))[ \t]*"
     rf"{_POSIX_PREFIX_WORD_PART}++(?=[ \t<>]|&>|$))+"
 )
-_HEREDOC_DELIMITER = r"""[^\s'"\\$`\r\n;|&<>()]+"""
-LITERAL_HEREDOC_PATTERN = (
-    rf"""<<(?P<tabs>-?)[ \t]*(?P<token>(?P<quote>['"])(?P<qdelim>{_HEREDOC_DELIMITER})(?P=quote)"""
-    rf"""|\\(?P<edelim>{_HEREDOC_DELIMITER}))"""
-)
+_HEREDOC_WORD = r"""[^\s'"\\$`\r\n;|&<>()]+"""
+
+
+def _literal_heredoc_pattern(quoted: str) -> str:
+    return (
+        rf"""<<(?P<tabs>-?)[ \t]*(?P<token>(?P<quote>['"])(?P<qdelim>{quoted})(?P=quote)"""
+        rf"""|\\(?P<edelim>{_HEREDOC_WORD}))"""
+    )
+
+
+# Only the AST path independently verifies the complete token and closing line.
+AST_LITERAL_HEREDOC_PATTERN = _literal_heredoc_pattern(r"""[^'"\\$`\r\n]+""")
+LITERAL_HEREDOC_PATTERN = _literal_heredoc_pattern(_HEREDOC_WORD)
 _LITERAL_HEREDOC_RE = re.compile(LITERAL_HEREDOC_PATTERN + r"(?=[ \t\r\n;|&<>]|$)")
 _LITERAL_HEREDOC_HEADER_RE = re.compile(
     rf"[ \t]*(?:[\w./:=+%-]+[ \t]+)*{LITERAL_HEREDOC_PATTERN}(?:[ \t]+[\w./:=+%-]+)*[ \t]*"

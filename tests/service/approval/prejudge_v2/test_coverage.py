@@ -77,6 +77,14 @@ def test_dotted_heredoc_preserves_descriptor_and_matches_the_exact_closing_line(
     assert analysis.executable_nodes[-1].argv == ("printf", "last")
 
 
+def test_escaped_heredoc_delimiter_stops_at_the_next_word():
+    source = "cat <<\\END OF TEXT\nfixture\nEND"
+    analysis = analyze(source)
+    (heredoc,) = analysis.literal_heredocs
+    assert source[slice(*heredoc.redirect_span)] == "<<\\END"
+    assert analysis.executable_nodes[0].argv == ("cat", "OF", "TEXT")
+
+
 @pytest.mark.parametrize(
     "source",
     ["cat <<TAG\nfixture\nTAG\n", "cat <<'TAG'\nfixture\nTAG # trailing text\n"],

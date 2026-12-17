@@ -896,6 +896,17 @@ async def test_partial_ast_preserves_auto_approval(monkeypatch, caplog, mode, co
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("delimiter", ["END OF TEXT", "END;TEXT", "END|TEXT", "END&TEXT", "END-OF-TEXT"])
+async def test_fully_quoted_heredoc_delimiters(monkeypatch, caplog, mode, quote, delimiter):
+    command = f"cat <<{quote}{delimiter}{quote}\nfixture\n{delimiter}"
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, "cat", "clear", clear_reason="redirected_statement"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
 @pytest.mark.parametrize(
     ("command", "head"),
     [
@@ -1007,6 +1018,8 @@ async def test_partial_ast_defers_compounds_to_ordinary_review(
         ),
         pytest.param("cat >out.txt <<EOF\nfixture\nEOF", "cat", None, id="expanding-after-file"),
         pytest.param("cat >out.txt <<file.txt\nfixture\nfile.txt", "cat", None, id="unquoted-dotted"),
+        pytest.param("cat <<\\END OF TEXT\nfixture\nEND OF TEXT", "cat", None, id="escaped-word-with-spaces"),
+        pytest.param("cat <<'END|TEXT'\nfixture\nEND|TEXT # extra", "cat", None, id="quoted-inexact-end"),
         pytest.param(
             "cat >out.txt <<'END-OF-FILE'\nfixture\nEND-OF-FILE # trailing text\n",
             "cat",

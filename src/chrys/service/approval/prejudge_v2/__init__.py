@@ -20,8 +20,8 @@ import yaml
 from yaml.resolver import BaseResolver
 
 from chrys.service.approval.safety_classifier import (
+    AST_LITERAL_HEREDOC_PATTERN,
     BUSYBOX_SOURCE_CARRIER_APPLETS,
-    LITERAL_HEREDOC_PATTERN,
     PREJUDGE_SHELL_NAMES,
     busybox_applet_name,
     normalize_executable_name,
@@ -189,7 +189,7 @@ _LAYOUT = b" \t\n"
 _CONTROL = re.compile(rb"[^\x20-\x7e\t\n]")
 _ESCAPED_LAYOUT = re.compile(rb"\\[ \t\n]")
 # The AST redirect span includes an optional file descriptor before the opener.
-_QUOTED_HEREDOC = re.compile(rb"[0-9]*" + LITERAL_HEREDOC_PATTERN.encode("ascii"))
+_QUOTED_HEREDOC = re.compile(rb"[0-9]*" + AST_LITERAL_HEREDOC_PATTERN.encode("ascii"))
 _CONTAINER_PUNCTUATION = {
     "program": {b";"},
     "list": {b"&&", b"||"},
