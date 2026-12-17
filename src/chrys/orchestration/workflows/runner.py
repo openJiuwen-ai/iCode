@@ -635,7 +635,7 @@ class WorkflowRunner:
         return loops
 
     async def _await_predecessor_loop_closes(self, node_id: str) -> None:
-        if not self._loops:
+        if not any(state.close_task is not None and not state.close_task.done() for state in self._loops.values()):
             return
         predecessor_loops = self._ancestor_loop_activations(node_id)
         pending = [
@@ -1052,7 +1052,7 @@ class WorkflowRunner:
             return
         prior = state.rollback_task
         task = asyncio.create_task(
-            self._run_loop_rollback(pending, prior),
+            self._run_loop_rollback(loop_activation_id, pending, prior),
             name=f"chrys.workflow.loop_rollback.{loop_activation_id}",
         )
         state.rollback_task = task
@@ -1064,17 +1064,55 @@ class WorkflowRunner:
 
     async def _run_loop_rollback(
         self,
+        loop_activation_id: str,
         pending: list[StagedLoopCommit],
         prior: asyncio.Task[None] | None,
     ) -> None:
+        first_error: Exception | None = None
+        first_error_label = ""
+
+        def _capture(exc: Exception, label: str) -> None:
+            nonlocal first_error, first_error_label
+            if first_error is None:
+                first_error = exc
+                first_error_label = label
+            elif isinstance(exc, WorkflowStorageFailed) and not isinstance(first_error, WorkflowStorageFailed):
+                self._log_exception(
+                    logging.WARNING,
+                    "workflow run %s: loop %s secondary rollback error (%s)",
+                    self._run_id,
+                    loop_activation_id,
+                    first_error_label,
+                    exc=first_error,
+                )
+                first_error = exc
+                first_error_label = label
+            else:
+                self._log_exception(
+                    logging.WARNING,
+                    "workflow run %s: loop %s secondary rollback error (%s)",
+                    self._run_id,
+                    loop_activation_id,
+                    label,
+                    exc=exc,
+                )
+
         try:
             if prior is not None and not prior.done():
-                await finish_close(prior)
+                try:
+                    await finish_close(prior)
+                except Exception as exc:
+                    _capture(exc, "prior")
             for staged in pending:
-                await staged.rollback()
+                try:
+                    await staged.rollback()
+                except Exception as exc:
+                    _capture(exc, staged.activation_id)
         finally:
             for staged in pending:
                 staged.discard()
+        if first_error is not None:
+            raise first_error
 
     def _record_loop_rollback_error(self, loop_activation_id: str, state: _LoopState, exc: BaseException) -> None:
         if state.rollback_failed:
@@ -1114,8 +1152,14 @@ class WorkflowRunner:
             try:
                 await finish_close(task)
             except Exception as exc:
+                if state.rollback_task is task:
+                    state.rollback_task = None
                 self._record_loop_rollback_error(loop_activation_id, state, exc)
                 return False
+            # Clear a completed rollback reference synchronously so a waiter scheduled
+            # ahead of the task's done callback never busy-spins on finish_close(task).
+            if state.rollback_task is task:
+                state.rollback_task = None
         return not state.rollback_failed
 
     async def _close_loop_sessions(self, loop_activation_id: str, state: _LoopState) -> None:

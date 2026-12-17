@@ -11,6 +11,7 @@ from typing import Any, cast
 import pytest
 
 import chrys.orchestration.workflows.loop_session as loop_session_module
+import chrys.orchestration.workflows.runner as runner_module
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
@@ -583,3 +584,379 @@ async def test_inline_retry_subscriber_yielding_during_awaiting_retry_cannot_byp
         and record.payload.get("state") == "running"
     ]
     assert loop_running_attempts == [1]
+
+
+async def test_retry_after_completed_rollback_before_done_callback_does_not_spin(
+    loop_harness: LoopWorkflowHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1: Retrying after rollback finishes—before its done callback clears rollback_task—must not busy-spin."""
+    rollback_ready_to_finish = asyncio.Event()
+    finish_now = asyncio.Event()
+    captured_runners: list[runner_module.WorkflowRunner] = []
+
+    orig_start_rollback = runner_module.WorkflowRunner._start_loop_rollback
+    orig_done_cb = runner_module.WorkflowRunner._on_loop_rollback_done
+    orig_finish_close = runner_module.finish_close
+    orig_rollback = StagedLoopCommit.rollback
+
+    done_cb_ran = False
+    rollback_finish_close_calls = 0
+    saw_done_task_before_callback = False
+
+    def _capture_runner(self: runner_module.WorkflowRunner, loop_activation_id: str) -> None:
+        captured_runners.append(self)
+        orig_start_rollback(self, loop_activation_id)
+
+    def _track_done_cb(
+        self: runner_module.WorkflowRunner,
+        loop_activation_id: str,
+        state: runner_module._LoopState,
+        task: asyncio.Task[None],
+    ) -> None:
+        nonlocal done_cb_ran
+        done_cb_ran = True
+        orig_done_cb(self, loop_activation_id, state, task)
+
+    async def _counted_finish_close(work: asyncio.Future[Any]) -> Any:
+        nonlocal rollback_finish_close_calls, saw_done_task_before_callback
+        if isinstance(work, asyncio.Task) and work.get_name().startswith("chrys.workflow.loop_rollback."):
+            rollback_finish_close_calls += 1
+            # Fail fast on regression instead of hanging the event loop forever.
+            assert rollback_finish_close_calls <= 5, "busy-spin detected in _await_loop_rollback"
+            if work.done() and not done_cb_ran:
+                saw_done_task_before_callback = True
+        return await orig_finish_close(work)
+
+    async def _gated_rollback(self: StagedLoopCommit) -> None:
+        await orig_rollback(self)
+        rollback_ready_to_finish.set()
+        await finish_now.wait()
+
+    monkeypatch.setattr(runner_module.WorkflowRunner, "_start_loop_rollback", _capture_runner)
+    monkeypatch.setattr(runner_module.WorkflowRunner, "_on_loop_rollback_done", _track_done_cb)
+    monkeypatch.setattr(runner_module, "finish_close", _counted_finish_close)
+    monkeypatch.setattr(StagedLoopCommit, "rollback", _gated_rollback)
+
+    node_client = MockChatClient(
+        responses=[
+            MockResponse(text="iter1-skipped"),
+            MockResponse(text="iter1-retried-ok"),
+        ]
+    )
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
+
+    loop_harness.write(
+        "retry_before_done_cb",
+        (
+            "from chrys.workflows import WorkflowBuilder\n"
+            "edge_calls = 0\n"
+            "def allow_exit(_v):\n"
+            "    global edge_calls\n"
+            "    edge_calls += 1\n"
+            "    return edge_calls != 1\n"
+            "wf = WorkflowBuilder('retry before done callback')\n"
+            "def body(scope):\n"
+            f"    coder = scope.agent('coder', profile={PROFILE!r}, context_mode='loop')\n"
+            "    sink = scope.python('sink', lambda v: v.text)\n"
+            "    scope.edge(coder, sink, when=allow_exit)\n"
+            "    return coder, sink\n"
+            "loop = wf.loop('L', body=body, until=lambda _v: True, max_iterations=2)\n"
+            "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
+        ),
+    )
+
+    host = loop_harness.open_host(
+        profiles=[make_profile()],
+        settings=Settings(model_profile="mock", max_transient_retries=0),
+        allow_user_interaction=True,
+    )
+    paused: list[WorkflowNodeStateChanged] = []
+
+    async def _on_state(event: WorkflowNodeStateChanged) -> None:
+        if event.node_id == "L" and event.state == "awaiting_retry":
+            paused.append(event)
+
+    await host.event_bus.subscribe(WorkflowNodeStateChanged, _on_state)
+    other_task_ran = asyncio.Event()
+
+    async def _other_task() -> None:
+        other_task_ran.set()
+
+    try:
+        run_task = asyncio.create_task(loop_harness.run_workflow(host, "retry_before_done_cb", input_text="go"))
+        await wait_for(
+            lambda: (rollback_ready_to_finish.is_set() and bool(paused)) or run_task.done(),
+            timeout=ENGINE_TURN_TIMEOUT,
+            description="rollback paused right before completion and awaiting_retry published",
+        )
+        assert not run_task.done(), run_task.exception()
+        assert len(captured_runners) == 1
+        pause = paused[0]
+
+        # Queue rollback completion FIRST, then synchronously queue retry and a sibling task
+        # in the same tick so _retry_after_rollback runs after rollback_task completes but
+        # BEFORE rollback_task's add_done_callback runs.
+        finish_now.set()
+        captured_runners[0].retry(pause.node_id, pause.activation_id, "retry-before-cb", pause.attempt)
+        sibling_task = asyncio.create_task(_other_task())
+
+        await asyncio.wait_for(sibling_task, timeout=ENGINE_TURN_TIMEOUT)
+        result, _ = await asyncio.wait_for(run_task, timeout=ENGINE_TURN_TIMEOUT)
+        assert host.workflow_session_dir is not None
+        session_dir = host.workflow_session_dir
+    finally:
+        finish_now.set()
+        await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _on_state)
+
+    assert saw_done_task_before_callback is True
+    assert rollback_finish_close_calls == 1
+    assert other_task_ran.is_set()
+    assert done_cb_ran is True
+    assert result.outcome is RunOutcome.COMPLETED
+    assert result.outputs[0].value.text == "iter1-retried-ok"
+    assert len(node_client.call_history) == 2
+
+    records = read_run_events(run_dir(session_dir, result.run_id)).events
+    loop_running_attempts = [
+        record.payload.get("attempt")
+        for record in records
+        if record.event_type == RunRecord.NODE_STATE
+        and record.payload.get("node") == "L"
+        and record.payload.get("state") == "running"
+    ]
+    assert loop_running_attempts == [1, 2]
+
+
+async def test_loop_no_value_rollback_continues_remaining_nodes_when_first_node_fails(
+    loop_harness: LoopWorkflowHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2: A rollback failure in one staged node must still roll back remaining staged nodes and report once."""
+    orig_checkpoint_rollback = LoopActivationCheckpoint.rollback
+    orig_unexpected_failure = runner_module.WorkflowRunner._unexpected_failure
+
+    rollback_started: list[str] = []
+    rollback_succeeded: list[str] = []
+    restored_nodes: list[str] = []
+    unexpected_failures: list[str] = []
+
+    async def _fail_first_node_rollback(
+        self: LoopActivationCheckpoint,
+        origin: InvocationOrigin,
+        *,
+        seed_item_id: str,
+        reopen_attempt: bool = False,
+    ) -> None:
+        node_id = self.session.node_id
+        rollback_started.append(node_id)
+        if len(rollback_started) == 1:
+            raise RuntimeError(f"{node_id} rollback disk failure")
+        orig_restore = self.parts.backend.restore
+
+        def _tracked_restore(snapshot: Any, *, discard_published_folds: bool = False) -> None:
+            restored_nodes.append(node_id)
+            orig_restore(snapshot, discard_published_folds=discard_published_folds)
+
+        monkeypatch.setattr(self.parts.backend, "restore", _tracked_restore)
+        await orig_checkpoint_rollback(self, origin, seed_item_id=seed_item_id, reopen_attempt=reopen_attempt)
+        rollback_succeeded.append(node_id)
+
+    def _track_unexpected_failure(self: runner_module.WorkflowRunner, message: str) -> None:
+        unexpected_failures.append(message)
+        orig_unexpected_failure(self, message)
+
+    monkeypatch.setattr(LoopActivationCheckpoint, "rollback", _fail_first_node_rollback)
+    monkeypatch.setattr(runner_module.WorkflowRunner, "_unexpected_failure", _track_unexpected_failure)
+
+    agent_a_client = MockChatClient(responses=[MockResponse(text="a-iter1"), MockResponse(text="a-must-not-run")])
+    agent_b_client = MockChatClient(responses=[MockResponse(text="b-iter1"), MockResponse(text="b-must-not-run")])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), agent_a_client, agent_b_client])
+
+    loop_harness.write(
+        "two_node_rollback_failure",
+        (
+            "from chrys.workflows import WorkflowBuilder\n"
+            "wf = WorkflowBuilder('two node rollback failure')\n"
+            "def body(scope):\n"
+            f"    agent_a = scope.agent('agent_a', profile={PROFILE!r}, context_mode='loop')\n"
+            f"    agent_b = scope.agent('agent_b', profile={PROFILE!r}, context_mode='loop')\n"
+            "    sink = scope.python('sink', lambda v: v.text)\n"
+            "    scope.edge(agent_a, agent_b)\n"
+            "    scope.edge(agent_b, sink, when=lambda _v: False)\n"
+            "    return agent_a, sink\n"
+            "loop = wf.loop('L', body=body, until=lambda _v: True, max_iterations=2)\n"
+            "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
+        ),
+    )
+
+    host = loop_harness.open_host(
+        profiles=[make_profile()],
+        settings=Settings(model_profile="mock", max_transient_retries=0),
+        allow_user_interaction=True,
+    )
+    async with loop_harness.auto_retry(host, "L", request_prefix="retry-two-node"):
+        result, _ = await asyncio.wait_for(
+            loop_harness.run_workflow(host, "two_node_rollback_failure", input_text="go"),
+            timeout=ENGINE_TURN_TIMEOUT,
+        )
+    assert host.workflow_session_dir is not None
+    session_dir = host.workflow_session_dir
+
+    # Pending commits roll back in reverse completion order: agent_b fails, agent_a still rolls back cleanly.
+    assert rollback_started == ["agent_b", "agent_a"]
+    assert rollback_succeeded == ["agent_a"]
+    assert restored_nodes == ["agent_a"]
+    assert len(unexpected_failures) == 1
+    assert "agent_b rollback disk failure" in unexpected_failures[0]
+
+    assert result.outcome is RunOutcome.CANCELLED
+    assert result.reason == "internal_error"
+    assert "agent_b rollback disk failure" in result.error
+    assert len(agent_a_client.call_history) == 1
+    assert len(agent_b_client.call_history) == 1
+
+    records = read_run_events(run_dir(session_dir, result.run_id)).events
+    assert not any(record.event_type == RunRecord.RETRY_KEY for record in records)
+    loop_running_attempts = [
+        record.payload.get("attempt")
+        for record in records
+        if record.event_type == RunRecord.NODE_STATE
+        and record.payload.get("node") == "L"
+        and record.payload.get("state") == "running"
+    ]
+    assert loop_running_attempts == [1]
+
+
+async def test_normal_loop_execution_skips_ancestor_loop_traversal(
+    loop_harness: LoopWorkflowHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3: Active persistent loops without an in-flight close_task must not trigger ancestor graph walks."""
+    orig_ancestors = runner_module.WorkflowRunner._ancestor_loop_activations
+    ancestor_calls: list[str] = []
+
+    def _spy_ancestors(self: runner_module.WorkflowRunner, node_id: str) -> set[str]:
+        ancestor_calls.append(node_id)
+        return orig_ancestors(self, node_id)
+
+    monkeypatch.setattr(runner_module.WorkflowRunner, "_ancestor_loop_activations", _spy_ancestors)
+
+    node_client = MockChatClient(
+        responses=[
+            MockResponse(text="iter-1"),
+            MockResponse(text="iter-2"),
+            MockResponse(text="iter-3"),
+        ]
+    )
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
+
+    loop_harness.write(
+        "normal_loop_no_ancestor_walk",
+        (
+            "from chrys.workflows import WorkflowBuilder\n"
+            "wf = WorkflowBuilder('normal loop no ancestor walk')\n"
+            "def body(scope):\n"
+            f"    coder = scope.agent('coder', profile={PROFILE!r}, context_mode='loop')\n"
+            "    step = scope.python('step', lambda v: v.text)\n"
+            "    scope.edge(coder, step)\n"
+            "    return coder, step\n"
+            "loop = wf.loop('L', body=body, until=lambda v: v.text == 'iter-3', max_iterations=4)\n"
+            "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
+        ),
+    )
+
+    host = loop_harness.open_host(
+        profiles=[make_profile()],
+        settings=Settings(model_profile="mock", max_transient_retries=0),
+    )
+    result, _ = await asyncio.wait_for(
+        loop_harness.run_workflow(host, "normal_loop_no_ancestor_walk", input_text="go"),
+        timeout=ENGINE_TURN_TIMEOUT,
+    )
+
+    assert result.outcome is RunOutcome.COMPLETED
+    assert result.outputs[0].value.text == "iter-3"
+    assert len(node_client.call_history) == 3
+    assert ancestor_calls == []
+
+
+async def test_downstream_node_waits_for_predecessor_loop_close(
+    loop_harness: LoopWorkflowHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3: When a predecessor loop has an unfinished close_task, downstream activation still queries and waits."""
+    close_entered = asyncio.Event()
+    release_close = asyncio.Event()
+    timeline: list[str] = []
+    ancestor_calls: list[str] = []
+
+    orig_session_close = LoopNodeSession.close
+    orig_ancestors = runner_module.WorkflowRunner._ancestor_loop_activations
+    orig_run_python = runner_module.WorkflowRunner._run_python
+
+    async def _blocking_close(self: LoopNodeSession) -> None:
+        timeline.append("loop_close_start")
+        close_entered.set()
+        await release_close.wait()
+        await orig_session_close(self)
+        timeline.append("loop_close_done")
+
+    def _spy_ancestors(self: runner_module.WorkflowRunner, node_id: str) -> set[str]:
+        ancestor_calls.append(node_id)
+        return orig_ancestors(self, node_id)
+
+    async def _spy_run_python(self: runner_module.WorkflowRunner, ref: Any, value: Any) -> None:
+        if ref.node_id == "downstream":
+            timeline.append("downstream_exec")
+        await orig_run_python(self, ref, value)
+
+    monkeypatch.setattr(loop_session_module.LoopNodeSession, "close", _blocking_close)
+    monkeypatch.setattr(runner_module.WorkflowRunner, "_ancestor_loop_activations", _spy_ancestors)
+    monkeypatch.setattr(runner_module.WorkflowRunner, "_run_python", _spy_run_python)
+
+    node_client = MockChatClient(responses=[MockResponse(text="loop-done")])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
+
+    loop_harness.write(
+        "downstream_waits_for_loop_close",
+        (
+            "from chrys.workflows import WorkflowBuilder\n"
+            "wf = WorkflowBuilder('downstream waits for loop close')\n"
+            "def body(scope):\n"
+            f"    coder = scope.agent('coder', profile={PROFILE!r}, context_mode='loop')\n"
+            "    return coder, coder\n"
+            "loop = wf.loop('L1', body=body, until=lambda _v: True, max_iterations=1)\n"
+            "downstream = wf.python('downstream', lambda v: f'after:{v.text}')\n"
+            "wf.start(loop)\n"
+            "wf.edge(loop, downstream)\n"
+            "wf.output(downstream)\n"
+            "workflow = wf.build()\n"
+        ),
+    )
+
+    host = loop_harness.open_host(
+        profiles=[make_profile()],
+        settings=Settings(model_profile="mock", max_transient_retries=0),
+    )
+    try:
+        run_task = asyncio.create_task(
+            loop_harness.run_workflow(host, "downstream_waits_for_loop_close", input_text="go")
+        )
+        await wait_for(
+            lambda: (close_entered.is_set() and "downstream" in ancestor_calls) or run_task.done(),
+            timeout=ENGINE_TURN_TIMEOUT,
+            description="loop close entered and downstream queried predecessor loops",
+        )
+        assert not run_task.done(), run_task.exception()
+        # Give the loop a couple ticks to confirm downstream stays gated while close_task is pending.
+        for _ in range(3):
+            await asyncio.sleep(0.01)
+        assert "downstream_exec" not in timeline
+
+        release_close.set()
+        result, _ = await asyncio.wait_for(run_task, timeout=ENGINE_TURN_TIMEOUT)
+    finally:
+        release_close.set()
+
+    assert result.outcome is RunOutcome.COMPLETED
+    assert result.outputs[0].value.text == "after:loop-done"
+    # coder inside L1 never walked ancestors; only downstream did while L1's close_task was pending.
+    assert ancestor_calls == ["downstream"]
+    assert timeline.index("loop_close_start") < timeline.index("loop_close_done") < timeline.index("downstream_exec")
