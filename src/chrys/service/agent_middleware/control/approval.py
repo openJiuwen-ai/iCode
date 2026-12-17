@@ -66,7 +66,7 @@ from chrys.service.agent_middleware._metadata_keys import (
     _SHORT_ID_LEN,
 )
 from chrys.service.agent_middleware.control.approval_hooks import await_approval_with_hooks
-from chrys.service.agent_middleware.control.hook_commit import commit_tool_execution
+from chrys.service.agent_middleware.control.hook_commit import prepare_and_commit_tool_execution
 from chrys.service.agent_middleware.events.hook_dispatch import (
     apply_before_tool_hooks,
     get_call_id,
@@ -1324,7 +1324,12 @@ class ApprovalMiddleware(FunctionMiddleware):
                 if not has_hook_commit_gate:
                     # Standalone middleware chain without HookCommitMiddleware:
                     # commit execution synchronously right before call_next.
-                    if commit_tool_execution(context, validity=validity, require_hook_operation=False) is not None:
+                    if (
+                        await prepare_and_commit_tool_execution(
+                            context, validity=validity, require_hook_operation=False
+                        )
+                        is not None
+                    ):
                         return
                 else:
                     validity.require_valid()

@@ -112,6 +112,14 @@ def fold_case(text: str) -> str:
     return folded
 
 
+def landing_key(path: str) -> str:
+    """Group possible aliases for protection only, never as proof of a source backup."""
+    folded = fold_case(path)
+    if not folded.isascii() and get_platform().is_macos:
+        return unicodedata.normalize("NFC", folded)
+    return folded
+
+
 def canonical_key(path: str) -> str:
     """Canonical matching key: ``realpath`` + case folding.
 
@@ -918,7 +926,7 @@ class MutationCoordinator:
             entries=kept,
             exclusions=sorted([*plan.exclusions, *added_exclusions], key=lambda item: item[0]),
             warnings=warnings,
-        )
+        ).exclude_blocked_moves()
 
     @staticmethod
     def _scopes_overlap(peer_scope: list[str], our_scope_keys: list[str]) -> bool:

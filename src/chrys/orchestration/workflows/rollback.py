@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from time import time
 from typing import TYPE_CHECKING, Any
@@ -19,7 +19,13 @@ from chrys.foundation.util.once_close import finish_close
 from chrys.service.mutations.coordination import ATTRIBUTION_DIR_NAME, MutationCoordinator
 from chrys.service.mutations.store import SnapshotPolicy, SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
-from chrys.service.mutations.types import FileMutation, MutationOp, MutationProvenance, MutationSource
+from chrys.service.mutations.types import (
+    FileMutation,
+    MutationOp,
+    MutationProvenance,
+    MutationSource,
+    recovery_notices,
+)
 
 if TYPE_CHECKING:
     from chrys.foundation.config.settings import Settings
@@ -81,7 +87,10 @@ async def rollback_files(
             json.dumps(
                 {
                     "ledger": tracker.serialize(),
-                    "plan": asdict(plan),
+                    # The ledger already binds every input version. Repeating
+                    # each shared set per output makes the token quadratic.
+                    "plan": asdict(replace(plan, live_copies={})),
+                    "checked_outputs": sorted(plan.live_copies),
                     "run": request.run_id,
                     "files": revisions,
                 },
@@ -112,7 +121,12 @@ async def rollback_files(
                         raise ValueError(
                             "Files changed while preparing rollback. Review the updated plan before confirming."
                         )
-                    restored = tracker.restore_files(plan, blob_contents=blob_contents)
+                    recovery_paths: list[str] = []
+                    restored = tracker.restore_files(plan, blob_contents=blob_contents, recovery_paths=recovery_paths)
+                    # A late failure can report the same export both for the batch and for a file.
+                    recovery_paths.extend(item.recovery_path for item in restored if item.recovery_path)
+                    for path in dict.fromkeys(recovery_paths):
+                        result.warnings += tuple(recovery_notices([], path))
                 finished = time()
                 restored_paths = {item.path for item in restored if item.changed}
                 coordinator.publish_claims(
@@ -146,7 +160,12 @@ async def rollback_files(
                 coordinator.close_window(window)
             result.applied = True
             result.changed = sum(item.changed for item in restored)
-            result.error = "\n".join(f"{item.path}: {item.reason}" for item in restored if not item.ok)
+            result.error = "\n".join(
+                [
+                    *(f"{item.path}: {item.reason}" for item in restored if not item.ok),
+                    *recovery_notices([item for item in restored if item.recovery_error]),
+                ]
+            )
         return result, tracker.serialize() if reclassified or result.applied else None
 
     result: WorkflowRollbackResult | None = None

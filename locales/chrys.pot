@@ -1077,6 +1077,12 @@ msgstr ""
 msgid "rollback.detection_incomplete"
 msgstr ""
 
+#. English: over backup limit, partial scan/revert
+#. chrys-meta={"fingerprint":"2f5f524c2a0c8b0734401d484b264f82ff91d3f23d8f1268a8ad1407e0ce801e","multiline":false,"placeholders":[]}
+#: src/chrys/service/mutations/types.py
+msgid "rollback.exclusion.backup_limit"
+msgstr ""
+
 #. English: backup missing or unreadable
 #. chrys-meta={"fingerprint":"8ef6089c079c092e2dab5e7efe19c8f62384f03a0d16fb17dddce8bb7d4c802e","multiline":false,"placeholders":[]}
 #: src/chrys/service/mutations/types.py
@@ -1117,6 +1123,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"c574ca2824f6a9e79147950803628134f6b466fd7e82b06930fbe5783b21d3cd","multiline":false,"placeholders":[]}
 #: src/chrys/service/mutations/types.py
 msgid "rollback.exclusion.unrestorable"
+msgstr ""
+
+#. English: kept as is, safe revert unverified
+#. chrys-meta={"fingerprint":"150a84f41a140c0c09009bef32e1287aca6df3265a605065c229e64abaef3be5","multiline":false,"placeholders":[]}
+#: src/chrys/service/mutations/types.py
+msgid "rollback.exclusion.unverified_content"
 msgstr ""
 
 #. English: File restoration results: {detail}
@@ -1179,6 +1191,12 @@ msgstr ""
 msgid "rollback.result.already_matched"
 msgstr ""
 
+#. English: File was edited later, keeping current content
+#. chrys-meta={"fingerprint":"553a720d3c9358bcef258371057b1d9e691d04b7220ed78fb790b1b9be1ae43f","multiline":false,"placeholders":[]}
+#: src/chrys/service/mutations/types.py
+msgid "rollback.result.edited_later"
+msgstr ""
+
 #. English: error
 #. chrys-meta={"fingerprint":"ef063f36525f2aee40bd79716475b9f33e4e3193143fd168e277f29d606e40ad","multiline":false,"placeholders":[]}
 #: src/chrys/service/mutations/types.py
@@ -1219,6 +1237,27 @@ msgstr[1] ""
 #. chrys-meta={"fingerprint":"73ab0b602d9031c557b7c6df327a75f38a401aada3feeb3966c35e83334b8615","multiline":false,"placeholders":["extra_count"]}
 #: src/chrys/service/mutations/types.py
 msgid "rollback.result.more_suffix"
+msgstr ""
+
+#. English: Could not create or verify recovery copies; these files were not
+#. modified: {error}
+#. chrys-meta={"fingerprint":"37f12ba5c6f06b8f1f6bcba35950f8a03ef6a66d974e9dae0d4bd6be48596ad1","multiline":false,"placeholders":["error"]}
+#: src/chrys/service/mutations/types.py
+msgid "rollback.result.recovery_failed"
+msgstr ""
+
+#. English: Rollback recovery files remain in {path}, so check index.json
+#. against the original paths.
+#. chrys-meta={"fingerprint":"40c77f84b4ec78c78be56871222ce159a4cf8446c969dc1e16075243604853fc","multiline":false,"placeholders":["path"]}
+#: src/chrys/service/mutations/types.py
+msgid "rollback.result.recovery_retained"
+msgstr ""
+
+#. English: Kept to avoid deleting the only copy because the original was not
+#. restored
+#. chrys-meta={"fingerprint":"cb1ce16bf1a6c9194ff1aa195d6000f2cbfd80b729584f21bf8b866de79a711e","multiline":false,"placeholders":[]}
+#: src/chrys/service/mutations/types.py
+msgid "rollback.result.source_not_restored"
 msgstr ""
 
 #. English: Discard cancelled because the workspace or runtime changed after
@@ -11406,6 +11445,18 @@ msgid_plural "tui.rollback.files_excluded_note#plural"
 msgstr[0] ""
 msgstr[1] ""
 
+#. English: Keep file backups
+#. chrys-meta={"fingerprint":"28e1887543daf8f3dfb52f65d1f0bc9a1cf4c613ae54fda0ff59006ce1c96b4d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.keep_backups"
+msgstr ""
+
+#. English: Target files are kept if you don't restore move sources
+#. chrys-meta={"fingerprint":"3194662d4bf47055afa61663766754192306c889a595d51454bb74ca978f1337","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.move_note"
+msgstr ""
+
 #. English: No files to restore.
 #. chrys-meta={"fingerprint":"3f1c158faaa61962323492e471d1d8723aa5f4ec5acbb82c929fa2cb9de03c4c","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
@@ -11470,6 +11521,13 @@ msgstr ""
 #. chrys-meta={"fingerprint":"c42dbd68e2a99aa3308650f1593163e8dfd488481e8ad506e4704b7f8db36ef5","multiline":false,"placeholders":["range","turn"]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.range.restore"
+msgstr ""
+
+#. English: File rollback saves backups and post-command versions as needed,
+#. showing the path afterward, while conversation-only discard saves nothing.
+#. chrys-meta={"fingerprint":"815dc6c0b4491c41291df0886bffa550dacf0ab7fa5050dcb4a97a5a28741129","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.recovery_note"
 msgstr ""
 
 #. English: {count} file reverted

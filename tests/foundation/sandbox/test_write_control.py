@@ -1220,6 +1220,36 @@ with session_scope("sess-rb", [WS], WS):
     assert '"access": "write"' in events and str(sandbox.other.resolve()) in events
 
 
+def test_swap_recovery_uses_host_storage_inside_session_scope(sandbox: Sandbox, home: Path) -> None:
+    for name in ("a", "b"):
+        (sandbox.ws / name).write_bytes(name.encode())
+    r = _rollback(
+        sandbox,
+        home,
+        r"""
+import asyncio
+from chrys.service.mutations.pipeline import prepare_mutation_tracking, finalize_mutation_tracking
+
+async def swap():
+    cmd = "mv a t && mv b a && mv t b"
+    ctx = await prepare_mutation_tracking(tracker, "shell", {"command": cmd}, "swap", True, WS)
+    for src, dst in (("a", "t"), ("b", "a"), ("t", "b")):
+        os.rename(os.path.join(WS, src), os.path.join(WS, dst))
+    await finalize_mutation_tracking(tracker, ctx, "swap")
+
+asyncio.run(swap())
+with session_scope("sess-rb", [WS], WS):
+    results["out"] = {"ok": True, "value": outcome(tracker.rollback_turns({1}))}
+    check("outside", lambda: pathlib.Path(OTHER, "f.txt").write_bytes(b"outside"))
+""",
+    )
+    assert r["outside"]["ok"] is False
+    assert r["out"]["value"] == {"a": ["applied", ""], "b": ["applied", ""]}
+    for name in ("a", "b"):
+        assert (sandbox.ws / name).read_bytes() == name.encode()
+    assert not list((sandbox.root / "config/rollback-recovery").glob("*"))
+
+
 def test_a_normal_rollback_still_restores_everything(sandbox: Sandbox, home: Path) -> None:
     (sandbox.ws / "d").mkdir()
     (sandbox.ws / "d" / "f.txt").write_text("BEFORE", encoding="utf-8")

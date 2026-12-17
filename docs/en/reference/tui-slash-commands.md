@@ -72,6 +72,14 @@ Notation:
 | `/help` | — | Open the "iCode User Guide" dialog. Also available via **F8** or `f8 Help` in the footer. | — |
 | `/man [command]` | — | Show help for built-in slash commands. | No argument: press **Space** or **Enter** to list commands.<br>`command`: command name or alias to display usage, description, aliases, and options. |
 
+> `/rollback` · When iCode cannot confirm the origin of file contents after a shell command, cannot restore a moved source file, or detects later edits before rolling back, it may keep the current file and save the available previous version under `rollback-recovery/` in your config directory. Use the original path mapping in `index.json` to recover it manually, and delete the saved copy once you no longer need it. When rolling back from an older session that lacks command-origin proof, current file content is preserved and any available prior versions can be recovered from `rollback-recovery/`.
+>
+> Before file rollback, iCode exports recorded non-empty shell outputs that may be overwritten or deleted. It skips any output with another available copy. In `index.json`, `shell_output` set to `true` marks the post-command version. If export fails, iCode blocks file rollback.
+>
+> If a directory exceeds the backup limit for file count or byte size, iCode can only partially detect or restore it and lists it as excluded. When you select only some hard-linked files to restore, restoring them may break their hard links to other names, while unselected ones remain unchanged. If iCode cannot confirm all names of a hard-linked file (for example, across directories), it warns that detection is incomplete even if you select all, and may restore only the identified paths while breaking the link, leaving other names modified.
+>
+> On POSIX systems, missing parent directories recreated during rollback use `0700` permissions while existing directories keep their permissions. If a directory was previously shared, you may need to manually restore its shared permissions.
+
 ## Prompt shortcuts
 
 Prompt shortcuts are Markdown prompts stored in `~/.chrys/shortcuts` (Windows: `%APPDATA%\chrys\shortcuts`) or `.chrys/shortcuts` in the working directory. Typing `/` lists them under "Prompt Shortcuts"; selecting one, or typing `/name arguments` and pressing **Tab** or **Enter**, fills the prompt into the input field for editing before you send it. See [Write and use shortcuts](../guides/extensions/shortcuts.md).

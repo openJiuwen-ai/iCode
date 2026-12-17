@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, ClassVar, Protocol
 from rich.text import Text
 from textual import events, on
 from textual.binding import Binding
-from textual.containers import HorizontalGroup, VerticalGroup
+from textual.containers import HorizontalGroup, VerticalGroup, VerticalScroll
 from textual.content import Content
 from textual.strip import Strip
 from textual.visual import Visual
@@ -35,11 +35,14 @@ from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.platform.paths import display_relpath
 from chrys.service.mutations.types import (
     EXCLUSION_PREVIEW_ITEM,
+    ROLLBACK_DETECTION_INCOMPLETE,
     ROLLBACK_WARNING_NOTE,
+    EntryTypeChange,
     FileHashDiff,
     MutationOp,
     MutationProvenance,
     RollbackExclusionReason,
+    RollbackFileWarning,
     exclusion_reason_label,
 )
 
@@ -68,6 +71,12 @@ _FILES_EXCLUDED_NOTE = msg(
     "tui.rollback.files_excluded_note",
     fallback="{count} file excluded from revert: {preview}",
     plural_fallback="{count} files excluded from revert: {preview}",
+)
+_KEEP_BACKUPS = msg("tui.rollback.keep_backups", fallback="Keep file backups")
+_MOVE_NOTE = msg("tui.rollback.move_note", fallback="Target files are kept if you don't restore move sources")
+_RECOVERY_NOTE = msg(
+    "tui.rollback.recovery_note",
+    fallback="File rollback saves backups and post-command versions as needed, showing the path afterward, while conversation-only discard saves nothing.",
 )
 _REVERT_FILE_CHANGES = msg(
     "tui.rollback.revert_file_changes",
@@ -264,7 +273,12 @@ def _build_cumulative_entries(
                 if m.provenance is MutationProvenance.ASSUMED:
                     inferred_paths.add(entry)
                 sources[entry] = _merge_source(sources.get(entry, ""), m.source.value)
-                result[entry] = FileHashDiff(
+                diff_type = (
+                    EntryTypeChange
+                    if m.after_symlink is not None and snap.is_symlink != (entry == path and m.after_symlink)
+                    else FileHashDiff
+                )
+                result[entry] = diff_type(
                     before=snap.content_hash if snap.existed else None,
                     before_skip=snap.skip_reason,
                     after=m.after_hash if entry == path else None,
@@ -400,7 +414,12 @@ def _warning_note_text(
     active peers yield two identical strings — one line suffices.
     """
     unique = dict.fromkeys(w.message for w in warnings)
-    references = (ROLLBACK_WARNING_NOTE.bind(message=message) for message in unique)
+    references = (
+        ROLLBACK_DETECTION_INCOMPLETE.bind()
+        if message is RollbackFileWarning.DETECTION_INCOMPLETE
+        else ROLLBACK_WARNING_NOTE.bind(message=str(message))
+        for message in unique
+    )
     if locale_controller is None:
         return "\n".join(format_message(reference) for reference in references)
     return "\n".join(render_str(locale_controller.localizer, reference) for reference in references)
@@ -706,6 +725,9 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         """
         super().__init__()
         self._tracker = tracker
+        self._has_recovery = False
+        self._move_plan: RollbackPlan | None = None
+        self._move_note: Static | None = None
         self._blocked_by_missing_backup = False
         self._available_turns = sorted(available_turns)
         self._cwd = cwd
@@ -755,7 +777,7 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         self._fit_small_window()
 
     def _fit_small_window(self) -> None:
-        self.set_class(self.size.width < 80 or self.size.height < 20, "compact")
+        self.set_class(self.size.width < 90 or self.size.height < 20, "compact")
 
     def _start_initial_load(self) -> None:
         self.run_worker(self._load_and_mount_content(), exclusive=True, group="rollback-modal-content")
@@ -892,16 +914,15 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         latest = self._current_turn if self._current_turn is not None else max(self._available_turns, default=0) + 1
         return self._selected_turn + 1, latest
 
-    def _refresh_range_note(self) -> None:
+    def _refresh_range_note(self, effective: int) -> None:
         first, last = self._undo_range()
         label = self._render_message(
             _DISCARD_TURN.bind(turn=first) if first == last else _DISCARD_AFTER_TURN.bind(first=first, last=last)
         )
         full = label
         if self._pane is not None:
-            checkbox = self.query_one("#revert-checkbox", Checkbox)
             reference = (
-                _RANGE_RESTORE.bind(range=label, turn=first) if checkbox.value else _RANGE_KEEP_FILES.bind(range=label)
+                _RANGE_RESTORE.bind(range=label, turn=first) if effective else _RANGE_KEEP_FILES.bind(range=label)
             )
             full = self._render_message(reference)
         self.query_one("#rollback-range-note", _RangeNote).show_note(full, short=label)
@@ -1012,6 +1033,8 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
     async def _show_preview_error(self, exc: Exception) -> None:
         """Replace any prior projection with a non-destructive error state."""
         self._pane = None
+        self._has_recovery = False
+        self._move_plan = None
         self._blocked_by_missing_backup = False
         self._set_revert_checkbox_visible(False)
         self._set_empty_layout(True)
@@ -1042,10 +1065,11 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         has_changes = bool(entries) and not self._blocked_by_missing_backup
         exclusions = plan.exclusions if plan is not None else []
         warnings = plan.warnings if plan is not None else []
-        # The revert checkbox has nothing to gate when there are no
-        # file changes at all.  Hide it (rather than disable it) so
-        # the footer collapses to a "Discard / Cancel" pair.
-        self._set_revert_checkbox_visible(has_changes)
+        recovery = bool(plan and plan.recovery_snapshots and not self._blocked_by_missing_backup)
+        self._move_plan = plan if plan and plan.move_sources and has_changes else None
+        self._move_note = None
+        self._has_recovery = recovery
+        self._set_revert_checkbox_visible(has_changes or recovery)
         # Collapse the modal to content height when there is no diff
         # to show — the big 90% overlay feels empty otherwise.  A CSS
         # class on the container drives the layout swap (see
@@ -1057,7 +1081,10 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
             widgets: list[Static] = [
                 Static(Text(self._render_message(_BACKUP_REMOVED_NOTE.bind())), id="rollback-backup-removed-note")
                 if self._blocked_by_missing_backup
-                else Static(Text(self._render_message(_NO_FILE_CHANGES.bind())), id="rollback-diff-placeholder")
+                else Static(
+                    Text(self._render_message((_RECOVERY_NOTE if recovery else _NO_FILE_CHANGES).bind())),
+                    id="rollback-diff-placeholder",
+                )
             ]
             if warnings:
                 widgets.append(
@@ -1088,6 +1115,14 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
             column_titles=(self._render_message(_NOW.bind()), self._render_message(_AFTER_UNDO.bind())),
         )
         widgets_with_pane: list[Static | DiffPeriodPane] = [pane]
+        if self._move_plan:
+            self._move_note = Static(Text(self._render_message(_MOVE_NOTE.bind())), id="rollback-move-note")
+            self._move_note.display = False
+            widgets_with_pane.append(self._move_note)
+        if recovery or (plan and plan.displaced_outputs(None)):
+            widgets_with_pane.append(
+                Static(Text(self._render_message(_RECOVERY_NOTE.bind())), id="rollback-recovery-note")
+            )
         if warnings:
             # The destructive confirm must not be the first place the
             # user learns a peer is mid-command — surface the advisory
@@ -1102,7 +1137,10 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
                     id="rollback-exclusions-note",
                 )
             )
-        await wrapper.mount(*widgets_with_pane)
+        if len(widgets_with_pane) > 1:
+            await wrapper.mount(pane, VerticalScroll(*widgets_with_pane[1:], id="rollback-notices"))
+        else:
+            await wrapper.mount(pane)
         await pane.ensure_initialized()
         self._pane = pane
         # Fresh pane → every entry starts checked.
@@ -1147,8 +1185,8 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         Also auto-flips ``value`` at the edges so the visible state
         matches what the confirmation button will actually do:
 
-        - ``selected == 0`` → uncheck (nothing to revert, revert=False).
-        - ``selected == total`` → check (every file included).
+        With no files selected, the footer controls backup export if
+        recovery copies are available. Otherwise it is unchecked.
 
         Programmatic value changes suppress ``Checkbox.Changed`` at the
         source so they cannot cascade back onto the tree after this method
@@ -1158,16 +1196,25 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
             cb = self.query_one("#revert-checkbox", Checkbox)
         except Exception:
             return
-        cb.label = self._render_message(_REVERT_FILE_CHANGES.bind(count=selected))
+        effective = selected
+        blocked: set[str] = set()
+        if self._move_plan and self._move_note and self._pane:
+            blocked = self._move_plan.blocked_selection(set(self._pane.selected_paths()))
+            self._move_note.display = bool(blocked)
+            effective -= len(blocked)
+        if self._pane and (self._has_recovery or self._move_plan):
+            self._pane.set_blocked_previews(blocked, hide_all=not selected)
+        has_backup = self._has_recovery or bool(
+            self._move_plan and any(s.content_hash for p, s in self._move_plan.entries if p in blocked)
+        )
+        cb.label = self._render_message(
+            _KEEP_BACKUPS.bind() if not effective and has_backup else _REVERT_FILE_CHANGES.bind(count=effective)
+        )
         with cb.prevent(Checkbox.Changed):
-            if selected == 0 and cb.value:
-                cb.value = False
-            # On turn change (total changed) force-reset value to True so
-            # the user doesn't inherit the previous turn's toggle state.
-            # Heuristic: a new turn always starts with selected == total.
-            if selected == total and total > 0 and not cb.value:
-                cb.value = True
-        self._refresh_range_note()
+            # Clearing the tree keeps the backup option. Clearing the
+            # footer itself must also turn that option off in one click.
+            cb.value = bool(effective or (has_backup and (selected or not total or cb.value)))
+        self._refresh_range_note(effective)
 
     def _refresh_button_labels(self) -> None:
         first, last = self._undo_range()
@@ -1210,11 +1257,8 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         """Confirm handler — decide whether to revert files based on
         the footer checkbox **and** the tree selection.
 
-        The rule the user asked for: revert iff the checkbox is
-        checked *and* at least one file is selected in the tree.
-        Otherwise fall through to a history-only rollback with no
-        file restoration — matches what the user sees in the
-        checkbox state.
+        With no actionable tree, the checkbox can still request
+        recovery copies without writing any workspace files.
         """
         if not self._content_ready or self._preview_refreshing or self._preview_failed:
             return
@@ -1224,7 +1268,7 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
             want_revert = bool(cb.value)
         except Exception:
             want_revert = False
-        if want_revert and paths and not self._blocked_by_missing_backup:
+        if want_revert and (paths or self._has_recovery) and not self._blocked_by_missing_backup:
             self.dismiss((self._selected_turn, True, paths))
         else:
             # No revert — selected_paths is moot, pass ``None`` so the
@@ -1247,12 +1291,14 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
 
         Clicking the "Revert N file changes" checkbox off should clear
         the tree selection; clicking it back on should re-select
-        everything. Programmatic writes from ``_sync_revert_checkbox``
+        everything unless the label has switched to keeping backups.
+        In that state only the tree can select files for restoration.
+        Programmatic writes from ``_sync_revert_checkbox``
         prevent this message at the source because they already reflect the
         tree state.
         """
         event.stop()
-        if self._pane is None:
+        if self._pane is None or (self._has_recovery and not self._pane.selected_paths()):
             return
         self._pane.set_all_checked(bool(event.value))
         selected, total = self._pane.selection_counts()

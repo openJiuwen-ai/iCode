@@ -1650,7 +1650,7 @@ class TestRollbackSwap:
         assert engine.session_generation == 0
 
     async def test_rollback_reverts_workspace_files_after_successful_swap(
-        self, tmp_path: Path, *, engine_services
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, engine_services
     ) -> None:
         """A successful target-turn swap still applies requested file restores."""
         engine = _make_engine(tmp_path, engine_services=engine_services)
@@ -1681,7 +1681,17 @@ class TestRollbackSwap:
 
         engine.lifecycle.on_session_restore = _fake_restore  # type: ignore[assignment]
 
+        owner = threading.get_ident()
+        workers = []
+        restore = tracker.store.restore
+
+        def observed_restore(snapshot, *, content=None, before_write=None):
+            workers.append(threading.get_ident())
+            return restore(snapshot, content=content, before_write=before_write)
+
+        monkeypatch.setattr(tracker.store, "restore", observed_restore)
         await engine._on_user_rollback(UserRollback(target_turn=1, revert_changes=True))
+        assert len(workers) == 1 and owner not in workers
 
         assert workspace_file.read_text(encoding="utf-8") == "original"
         assert [turn.turn_id for turn in tracker.get_all_turns()] == []
