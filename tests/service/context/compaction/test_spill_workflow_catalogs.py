@@ -891,3 +891,63 @@ def test_rollback_spill_records_removes_reused_record_id_at_new_path_after_evict
     assert (root / path_k).is_file()
     assert [r.relative_path for r in quota.catalog_records_under(node_dir)] == [path_k]
     assert quota.spent_bytes == (root / path_k).stat().st_size
+
+
+def test_rollback_spill_records_rebuilds_projections_and_fsyncs_when_later_tombstone_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3: A mid-loop tombstone OSError must still rebuild projections and fsync already-deleted directories."""
+    import chrys.service.context.compaction.spill as spill_module
+
+    quota = SpillQuota()
+    turn_dir = workflow_dropped_turn_relative_path("run-partial-rb", "coder", 1, scope_id="s1")
+    node_dir = turn_dir.parent
+    res1 = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("r1", [("r1", "read_file", {"path": "a.txt"}, "A" * 300, None)])],
+        record_dir=turn_dir,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s-partial-rb",
+    )
+    res2 = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("r2", [("r2", "read_file", {"path": "b.txt"}, "B" * 300, None)])],
+        record_dir=turn_dir,
+        absolute_turn=1,
+        round_number=2,
+        session_id="s-partial-rb",
+    )
+    path1 = res1.entries[0].relative_path
+    path2 = res2.entries[0].relative_path
+
+    orig_append = spill_module._append_catalog_line_for
+    tombstone_calls = 0
+    fsynced: list[set[Path]] = []
+
+    def _fail_second_tombstone(root: Path, payload: dict[str, object], relative_path: str) -> None:
+        nonlocal tombstone_calls
+        if payload.get("tombstone") is True:
+            tombstone_calls += 1
+            if tombstone_calls == 2:
+                raise OSError("disk full on second tombstone")
+        orig_append(root, payload, relative_path)
+
+    def _spy_fsync(_root: Path, directories: object) -> None:
+        fsynced.append(set(directories))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(spill_module, "_append_catalog_line_for", _fail_second_tombstone)
+    monkeypatch.setattr(spill_module, "_fsync_directory_chains", _spy_fsync)
+
+    with pytest.raises(OSError, match="disk full on second tombstone"):
+        rollback_spill_records(tmp_path, quota, directory_prefix=node_dir, keep_record_keys=frozenset())
+
+    # First record was deleted; its projection and directory durability must still be flushed in finally.
+    assert not (tmp_path / path1).exists()
+    assert (tmp_path / path2).is_file()
+    manifest_text = (tmp_path / turn_dir / "manifest.md").read_text(encoding="utf-8")
+    assert Path(path1).name not in manifest_text
+    assert Path(path2).name in manifest_text
+    assert fsynced and (tmp_path / turn_dir) in fsynced[0] and (tmp_path / node_dir) in fsynced[0]

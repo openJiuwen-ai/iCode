@@ -549,6 +549,7 @@ class LoopNodeSession:
             if parts is None or conversation is None:
                 raise RuntimeError("LoopNodeSession failed to initialize its kernel runtime.")
             parts.trace.reset()
+            parts.approval.drain_decisions()
             parts.events.rebind_activation(
                 origin=callbacks.emitter().origin,
                 invocation_id=invocation_id,

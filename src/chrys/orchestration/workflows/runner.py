@@ -1155,27 +1155,20 @@ class WorkflowRunner:
         state = self._loops.get(loop_activation_id)
         if state is None:
             return True
-        while (task := state.rollback_task) is not None:
-            try:
-                await finish_close(task)
-            except Exception as exc:
-                if state.rollback_task is task:
-                    state.rollback_task = None
-                self._record_loop_rollback_error(loop_activation_id, state, exc)
-                return False
-            # Clear a completed rollback reference synchronously so a waiter scheduled
-            # ahead of the task's done callback never busy-spins on finish_close(task).
-            if state.rollback_task is task:
-                state.rollback_task = None
+        await self._drain_loop_rollback(loop_activation_id, state)
         return not state.rollback_failed
 
     async def _drain_loop_rollback(self, loop_activation_id: str, state: _LoopState) -> None:
-        rollback_task = state.rollback_task
-        if rollback_task is not None:
+        while (rollback_task := state.rollback_task) is not None:
             try:
                 await finish_close(rollback_task)
             except Exception as exc:
                 self._record_loop_rollback_error(loop_activation_id, state, exc)
+            finally:
+                # Clear a completed rollback reference synchronously so a waiter scheduled
+                # ahead of the task's done callback never busy-spins on finish_close(task).
+                if state.rollback_task is rollback_task:
+                    state.rollback_task = None
 
     def _report_loop_session_close_error(self, node_id: str, exc: Exception) -> None:
         if isinstance(exc, WorkflowStorageFailed):

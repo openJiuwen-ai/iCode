@@ -1550,53 +1550,58 @@ def rollback_spill_records(
         ]
         if not targets:
             return ()
-        for record in targets:
-            path_is_safe = _record_path_within_root(root, record.relative_path)
-            _append_catalog_line_for(
-                root,
-                {
-                    "record_id": record.record_id,
-                    "tombstone": True,
-                    "created_at": datetime.now(UTC).isoformat(),
-                },
-                record.relative_path,
-            )
-            unlinked = True
-            if path_is_safe:
+        try:
+            for record in targets:
+                path_is_safe = _record_path_within_root(root, record.relative_path)
+                _append_catalog_line_for(
+                    root,
+                    {
+                        "record_id": record.record_id,
+                        "tombstone": True,
+                        "created_at": datetime.now(UTC).isoformat(),
+                    },
+                    record.relative_path,
+                )
+                unlinked = True
+                if path_is_safe:
+                    try:
+                        (root / record.relative_path).unlink(missing_ok=True)
+                    except OSError:
+                        unlinked = False
+                        logger.warning(
+                            "Failed to unlink rolled-back spill file %s; keeping quota charged until deletion succeeds",
+                            record.relative_path,
+                            exc_info=True,
+                        )
+                if unlinked:
+                    quota.reclaim_record(record.relative_path)
+                    removed_paths.append(record.relative_path)
+                else:
+                    quota.retire_record_pending_unlink(record.relative_path)
+                affected_dirs.add(Path(record.relative_path).parent)
+        finally:
+            if affected_dirs:
                 try:
-                    (root / record.relative_path).unlink(missing_ok=True)
-                except OSError:
-                    unlinked = False
-                    logger.warning(
-                        "Failed to unlink rolled-back spill file %s; keeping quota charged until deletion succeeds",
-                        record.relative_path,
-                        exc_info=True,
+                    _rebuild_manifest_projections(
+                        root,
+                        live_records=quota.catalog_records_for_directories(affected_dirs),
+                        relative_dirs=affected_dirs,
                     )
-            if unlinked:
-                quota.reclaim_record(record.relative_path)
-                removed_paths.append(record.relative_path)
-            else:
-                quota.retire_record_pending_unlink(record.relative_path)
-            affected_dirs.add(Path(record.relative_path).parent)
-        try:
-            _rebuild_manifest_projections(
-                root,
-                live_records=quota.catalog_records_for_directories(affected_dirs),
-                relative_dirs=affected_dirs,
-            )
-            _rebuild_scoped_catalog_projections(root, quota=quota, relative_dirs=affected_dirs)
-        except OSError, RuntimeError:
-            # Authoritative tombstones and quota updates already landed; convenience
-            # projection I/O failures must not abort activation rollback.
-            logger.warning("Unable to rebuild spill projections after rollback under %s", root, exc_info=True)
-        durable_directories = {root / relative_dir for relative_dir in affected_dirs}
-        durable_directories.update(
-            root / relative_dir.parent for relative_dir in affected_dirs if _is_scoped_dropped_root(relative_dir.parent)
-        )
-        try:
-            _fsync_directory_chains(root, durable_directories)
-        except OSError:
-            logger.warning("Unable to fsync spill directories after rollback under %s", root, exc_info=True)
+                    _rebuild_scoped_catalog_projections(root, quota=quota, relative_dirs=affected_dirs)
+                except OSError, RuntimeError:
+                    # Authoritative tombstones and quota updates already landed; convenience
+                    # projection I/O failures must not abort activation rollback.
+                    logger.warning("Unable to rebuild spill projections after rollback under %s", root, exc_info=True)
+                durable_directories = {root / relative_dir for relative_dir in affected_dirs}
+                durable_directories.update(
+                    root / relative_dir.parent
+                    for relative_dir in affected_dirs
+                    if _is_scoped_dropped_root(relative_dir.parent)
+                )
+                try:
+                    _fsync_directory_chains(root, durable_directories)
+                except OSError:
+                    logger.warning("Unable to fsync spill directories after rollback under %s", root, exc_info=True)
     return tuple(removed_paths)
 
 

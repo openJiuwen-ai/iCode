@@ -3590,7 +3590,7 @@
         ["wrapper", "await self._settle_loop(decision.ref, decision.value)", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._settle_loop"]
       ],
       "WorkflowRunner._await_loop_rollback": [
-        ["wrapper", "await finish_close(task)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
+        ["wrapper", "await self._drain_loop_rollback(loop_activation_id, state)", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._drain_loop_rollback"]
       ],
       "WorkflowRunner._await_predecessor_loop_closes": [
         ["gather", "await asyncio.gather(*pending, return_exceptions=True)", "unresolved"]
