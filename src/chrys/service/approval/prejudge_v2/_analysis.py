@@ -57,7 +57,7 @@ class Analysis:
     executable_nodes: tuple[CommandNode, ...]
     unsupported: tuple[str, ...]
     literal_heredocs: tuple[LiteralHeredoc, ...] = ()
-    subshell_suffixes: tuple[tuple[int, int], ...] = ()
+    command_suffixes: tuple[tuple[int, int], ...] = ()
     arithmetic_shift_spans: tuple[tuple[int, int], ...] = ()
 
     @property
