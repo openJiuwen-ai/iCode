@@ -49,8 +49,8 @@ In any mode, malformed YAML syntax raises an error naming the file at ordinary a
 | Installation | Command |
 | --- | --- |
 | Source checkout | `uv sync --locked`, then run `uv run icode` |
-| uv tool | `uv tool install --reinstall --python 3.14 --with tree-sitter==0.25.1 --with tree-sitter-bash==0.25.1 iCode-TUI` |
-| pipx (with `iCode-TUI` installed) | `pipx inject iCode-TUI "tree-sitter==0.25.1" "tree-sitter-bash==0.25.1"` |
+| uv tool | `uv tool install --reinstall --python 3.14 --with tree-sitter==0.25.2 --with tree-sitter-bash==0.25.1 iCode-TUI` |
+| pipx (with `iCode-TUI` installed) | `pipx inject iCode-TUI "tree-sitter==0.25.2" "tree-sitter-bash==0.25.1"` |
 
 Verify the installed versions in that environment with `python -c "from importlib.metadata import version; print(version('tree-sitter'), version('tree-sitter-bash'))"`.
 

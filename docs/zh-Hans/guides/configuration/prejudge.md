@@ -49,8 +49,8 @@ rules:
 | 安装方式 | 命令 |
 | --- | --- |
 | 源码检出 | `uv sync --locked`，再运行 `uv run icode` |
-| uv tool | `uv tool install --reinstall --python 3.14 --with tree-sitter==0.25.1 --with tree-sitter-bash==0.25.1 iCode-TUI` |
-| pipx（已安装 `iCode-TUI`） | `pipx inject iCode-TUI "tree-sitter==0.25.1" "tree-sitter-bash==0.25.1"` |
+| uv tool | `uv tool install --reinstall --python 3.14 --with tree-sitter==0.25.2 --with tree-sitter-bash==0.25.1 iCode-TUI` |
+| pipx（已安装 `iCode-TUI`） | `pipx inject iCode-TUI "tree-sitter==0.25.2" "tree-sitter-bash==0.25.1"` |
 
 可在对应环境中运行 `python -c "from importlib.metadata import version; print(version('tree-sitter'), version('tree-sitter-bash'))"` 确认版本。
 

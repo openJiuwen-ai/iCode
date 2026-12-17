@@ -14,6 +14,8 @@ uv tool install iCode-TUI
 - **Remove**: Run `uv tool uninstall iCode-TUI`.
 - **Prerequisites**: Windows (x64) and Linux (x86-64 / ARM64, glibc 2.27+) need no extra setup. On Apple silicon Macs, run `xcode-select --install` first so uv can build a native dependency.
 
+If you added `--with markdown-it-py==4.2.0` to work around the `SCHEME_RE` error, uv keeps that pin and may report `Nothing to upgrade`. Run `uv tool install --reinstall --python 3.14 iCode-TUI` once to clear it. Repeat any other `--with` options you still need.
+
 If you previously installed an iCode offline package (or uv reports that `icode` already exists), uninstall the offline version first with `icode uninstall` (see [Uninstall iCode](#uninstall-icode)), then run the uv install again.
 
 ### Offline packages

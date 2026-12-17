@@ -14,6 +14,8 @@ uv tool install iCode-TUI
 - **卸载**：运行 `uv tool uninstall iCode-TUI`。
 - **系统要求**：Windows（x64）与 Linux（x86-64 / ARM64，glibc 2.27+）开箱即用；Apple 芯片 Mac 需先运行 `xcode-select --install` 安装 Xcode 命令行工具，以便 uv 编译依赖。
 
+如果你曾用 `--with markdown-it-py==4.2.0` 临时解决 `SCHEME_RE` 报错，uv 会保留这个版本限制，升级时可能提示 `Nothing to upgrade`。运行一次 `uv tool install --reinstall --python 3.14 iCode-TUI` 即可解除限制。如果还需要其他 `--with` 选项，请在重新安装时一并加上。
+
 如果之前通过离线安装包安装过 iCode（或 uv 提示 `icode` 命令已存在），请先运行 `icode uninstall` 卸载旧版本（见[卸载 iCode](#卸载-icode)），再重新安装。
 
 ### 离线安装包

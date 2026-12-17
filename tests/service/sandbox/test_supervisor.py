@@ -1714,10 +1714,10 @@ def test_jiuwenbox_is_vendored_and_other_pins_stay_exact() -> None:
     # send pip to PyPI for a distribution that is not there.
     assert "jiuwenbox" not in parsed
     assert "jiuwenbox" not in project["tool"]["uv"].get("sources", {})
-    assert parsed["fastapi"] == "==0.162.0"
-    assert parsed["uvicorn"] == "==0.51.0"
+    assert parsed["fastapi"] == "==0.168.1"
+    assert parsed["uvicorn"] == "==0.58.0"
     # No [standard] extras: uvloop would take SIGCHLD from the engine's zombie reaper.
-    assert "uvicorn==0.51.0" in project["project"]["dependencies"]
+    assert "uvicorn==0.58.0" in project["project"]["dependencies"]
     loosened = sorted(name for name, specifier in parsed.items() if not _is_exact_pin(specifier))
     assert loosened == []
 
