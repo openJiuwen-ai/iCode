@@ -960,3 +960,230 @@ async def test_downstream_node_waits_for_predecessor_loop_close(
     # coder inside L1 never walked ancestors; only downstream did while L1's close_task was pending.
     assert ancestor_calls == ["downstream"]
     assert timeline.index("loop_close_start") < timeline.index("loop_close_done") < timeline.index("downstream_exec")
+
+
+async def test_loop_activation_checkpoint_drain_rollback_waits_for_extension_rollback() -> None:
+    """P1-3: rollback_in_flight and drain_rollback() must cover async extension_scope.rollback_activation()."""
+    ext_entered = asyncio.Event()
+    release_ext = asyncio.Event()
+    ext_finished = False
+
+    class _SlowExtensionScope:
+        async def rollback_activation(self, _origin: InvocationOrigin, *, inputs: tuple[str, ...]) -> None:
+            nonlocal ext_finished
+            assert inputs == ("seed-ext",)
+            ext_entered.set()
+            await release_ext.wait()
+            ext_finished = True
+
+        def end_activation(self) -> None:
+            return None
+
+    parts = cast(
+        Any,
+        SimpleNamespace(
+            backend=SimpleNamespace(
+                owner=SimpleNamespace(extension_scope=_SlowExtensionScope()),
+                restore=lambda *_a, **_kw: None,
+            ),
+            history=SimpleNamespace(recorder=SimpleNamespace(reset=lambda: None)),
+            reminder=SimpleNamespace(
+                sources=SimpleNamespace(context_warning=SimpleNamespace(restore_armed=lambda _a: None))
+            ),
+            approval=SimpleNamespace(end_turn=lambda: None),
+            spill_record_dir=None,
+        ),
+    )
+    cp = LoopActivationCheckpoint(
+        session=cast(Any, SimpleNamespace(node_id="coder")),
+        parts=parts,
+        resources=cast(Any, SimpleNamespace(spill_quota=None)),
+        history_snapshot=cast(Any, object()),
+        spill_record_ids=None,
+        warning_armed=True,
+    )
+    origin = InvocationOrigin(kind="workflow_node", invocation_id="inv-1", session_id="sess-1", parent=None, attempt=1)
+
+    rb_task = asyncio.create_task(cp.rollback(origin, seed_item_id="seed-ext", reopen_attempt=True))
+    try:
+        await asyncio.wait_for(ext_entered.wait(), timeout=ENGINE_TURN_TIMEOUT)
+        assert cp.rollback_in_flight is True
+
+        drain_task = asyncio.create_task(cp.drain_rollback())
+        await asyncio.sleep(0)
+        assert not drain_task.done()
+
+        release_ext.set()
+        await asyncio.wait_for(rb_task, timeout=ENGINE_TURN_TIMEOUT)
+        await asyncio.wait_for(drain_task, timeout=ENGINE_TURN_TIMEOUT)
+    finally:
+        release_ext.set()
+
+    assert ext_finished is True
+    assert cp.rollback_in_flight is False
+
+
+async def test_cancel_running_loop_body_aborts_shell_before_closing_loop_session(
+    loop_harness: LoopWorkflowHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-1: Cancelling a running loop must abort body shells with USER_CANCEL before tearing down LoopNodeSession."""
+    from chrys.orchestration.workflows.agent_node import WorkflowAgentShell
+
+    timeline: list[str] = []
+    abort_causes: list[AbortCause] = []
+    close_loop_sessions_calls = 0
+
+    orig_shell_abort = WorkflowAgentShell.abort
+    orig_session_close = LoopNodeSession.close
+    orig_close_loop_sessions = runner_module.WorkflowRunner._close_loop_sessions
+
+    async def _tracked_shell_abort(self: WorkflowAgentShell, cause: AbortCause) -> None:
+        timeline.append("shell_abort")
+        abort_causes.append(cause)
+        await orig_shell_abort(self, cause)
+
+    async def _tracked_session_close(self: LoopNodeSession) -> None:
+        timeline.append("loop_session_close")
+        await orig_session_close(self)
+
+    async def _tracked_close_loop_sessions(
+        self: runner_module.WorkflowRunner, loop_activation_id: str, state: runner_module._LoopState
+    ) -> None:
+        nonlocal close_loop_sessions_calls
+        close_loop_sessions_calls += 1
+        await orig_close_loop_sessions(self, loop_activation_id, state)
+
+    monkeypatch.setattr(WorkflowAgentShell, "abort", _tracked_shell_abort)
+    monkeypatch.setattr(loop_session_module.LoopNodeSession, "close", _tracked_session_close)
+    monkeypatch.setattr(runner_module.WorkflowRunner, "_close_loop_sessions", _tracked_close_loop_sessions)
+
+    node_client = MockChatClient(responses=[MockResponse(text="slow", delay=30.0)])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
+
+    loop_harness.write(
+        "cancel_running_loop_body",
+        (
+            "from chrys.workflows import WorkflowBuilder\n"
+            "wf = WorkflowBuilder('cancel running loop body')\n"
+            "def body(scope):\n"
+            f"    coder = scope.agent('coder', profile={PROFILE!r}, context_mode='loop')\n"
+            "    return coder, coder\n"
+            "loop = wf.loop('L', body=body, until=lambda _v: True, max_iterations=2)\n"
+            "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
+        ),
+    )
+
+    host = loop_harness.open_host(
+        profiles=[make_profile()],
+        settings=Settings(model_profile="mock", max_transient_retries=0),
+    )
+    coder_running: list[WorkflowNodeStateChanged] = []
+
+    async def _on_state(event: WorkflowNodeStateChanged) -> None:
+        if event.node_id == "coder" and event.state == "running":
+            coder_running.append(event)
+
+    await host.event_bus.subscribe(WorkflowNodeStateChanged, _on_state)
+    try:
+        run_task = asyncio.create_task(loop_harness.run_workflow(host, "cancel_running_loop_body", input_text="go"))
+        await wait_for(
+            lambda: (bool(coder_running) and len(node_client.call_history) >= 1) or run_task.done(),
+            timeout=ENGINE_TURN_TIMEOUT,
+            description="loop body coder entered model call",
+        )
+        assert not run_task.done(), run_task.exception()
+        ev = coder_running[0]
+        await host.event_bus.publish(WorkflowCancelRequest(session_id=ev.session_id, run_id=ev.run_id))
+        result, _ = await asyncio.wait_for(run_task, timeout=ENGINE_TURN_TIMEOUT)
+    finally:
+        await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _on_state)
+
+    assert result.outcome is RunOutcome.CANCELLED
+    assert close_loop_sessions_calls == 0
+    assert abort_causes == [AbortCause.USER_CANCEL]
+    assert timeline.index("shell_abort") < timeline.index("loop_session_close")
+
+
+async def test_close_loop_sessions_reports_first_error_when_cancelled_by_terminal(
+    loop_harness: LoopWorkflowHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-2: A loop session close error captured before terminal cancels close_task must not be swallowed."""
+    b_closing = asyncio.Event()
+    release_b = asyncio.Event()
+    orig_session_close = LoopNodeSession.close
+
+    async def _selective_close(self: LoopNodeSession) -> None:
+        if self.node_id == "agent_a":
+            await orig_session_close(self)
+            raise RuntimeError("agent_a close boom")
+        if self.node_id == "agent_b":
+            b_closing.set()
+            await release_b.wait()
+        await orig_session_close(self)
+
+    monkeypatch.setattr(loop_session_module.LoopNodeSession, "close", _selective_close)
+
+    agent_a_client = MockChatClient(responses=[MockResponse(text="a-ok")])
+    agent_b_client = MockChatClient(responses=[MockResponse(text="b-ok")])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), agent_a_client, agent_b_client])
+
+    sibling_gate = loop_harness.project / "release_terminal_sibling.flag"
+    loop_harness.write(
+        "close_error_cancelled_by_terminal",
+        (
+            "import asyncio\n"
+            "import time\n"
+            "from pathlib import Path\n"
+            "from chrys.workflows import WorkflowBuilder\n"
+            f"GATE = Path({str(sibling_gate)!r})\n"
+            "async def run_sibling(_v):\n"
+            "    deadline = time.monotonic() + 10.0\n"
+            "    while not GATE.exists() and time.monotonic() < deadline:\n"
+            "        await asyncio.sleep(0.01)\n"
+            "    return 'sibling-ok'\n"
+            "wf = WorkflowBuilder('close error cancelled by terminal')\n"
+            "entry = wf.python('entry', lambda v: v.text)\n"
+            "def body(scope):\n"
+            f"    agent_a = scope.agent('agent_a', profile={PROFILE!r}, context_mode='loop')\n"
+            f"    agent_b = scope.agent('agent_b', profile={PROFILE!r}, context_mode='loop')\n"
+            "    scope.edge(agent_a, agent_b)\n"
+            "    return agent_a, agent_b\n"
+            "loop = wf.loop('L', body=body, until=lambda _v: True, max_iterations=1)\n"
+            "sibling = wf.python('sibling', run_sibling)\n"
+            "wf.start(entry)\n"
+            "wf.edge(entry, loop)\n"
+            "wf.edge(entry, sibling)\n"
+            "wf.output(loop)\n"
+            "wf.output(sibling)\n"
+            "workflow = wf.build()\n"
+        ),
+    )
+
+    host = loop_harness.open_host(
+        profiles=[make_profile()],
+        settings=Settings(model_profile="mock", max_transient_retries=0),
+    )
+    try:
+        run_task = asyncio.create_task(
+            loop_harness.run_workflow(host, "close_error_cancelled_by_terminal", input_text="go")
+        )
+        await wait_for(
+            lambda: b_closing.is_set() or run_task.done(),
+            timeout=ENGINE_TURN_TIMEOUT,
+            description="agent_a close failed and agent_b close entered",
+        )
+        assert not run_task.done(), run_task.exception()
+        # Let sibling complete so RunFinished(COMPLETED) fires _on_terminal() and cancels close_task
+        # while agent_b.close() is still awaiting release_b.
+        sibling_gate.write_text("go", encoding="utf-8")
+        for _ in range(5):
+            await asyncio.sleep(0.02)
+        release_b.set()
+        result, _ = await asyncio.wait_for(run_task, timeout=ENGINE_TURN_TIMEOUT)
+    finally:
+        release_b.set()
+        sibling_gate.write_text("go", encoding="utf-8")
+
+    assert result.outcome is RunOutcome.CANCELLED
+    assert result.reason == "internal_error"
+    assert "agent_a close boom" in result.error

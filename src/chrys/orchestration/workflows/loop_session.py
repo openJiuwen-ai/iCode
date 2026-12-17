@@ -263,6 +263,7 @@ class LoopActivationCheckpoint:
     _active: bool = True
     _turn_open: bool = True
     _rollback_task: asyncio.Task[Any] | None = None
+    _rollback_done: asyncio.Event | None = None
 
     @property
     def is_active(self) -> bool:
@@ -270,13 +271,18 @@ class LoopActivationCheckpoint:
 
     @property
     def rollback_in_flight(self) -> bool:
-        return self._rollback_task is not None and not self._rollback_task.done()
+        return (self._rollback_task is not None and not self._rollback_task.done()) or (
+            self._rollback_done is not None and not self._rollback_done.is_set()
+        )
 
     async def drain_rollback(self) -> None:
-        """Wait for any in-flight spill rollback thread to settle before releasing the session."""
+        """Wait for any in-flight spill or extension rollback to settle before releasing the session."""
         task = self._rollback_task
         if task is not None and not task.done():
             await finish_close(task)
+        done = self._rollback_done
+        if done is not None and not done.is_set():
+            await done.wait()
 
     def end_turn(self) -> None:
         """End this activation's current temporary sandbox grants once per attempt; idempotent."""
@@ -298,31 +304,38 @@ class LoopActivationCheckpoint:
         self.parts.backend.restore(self.history_snapshot, discard_published_folds=True)
         self.parts.history.recorder.reset()
         self.parts.reminder.sources.context_warning.restore_armed(self.warning_armed)
-        if (
-            self.resources.spill_quota is not None
-            and self.parts.spill_record_dir is not None
-            and self.spill_record_ids is not None
-        ):
-            rollback_task = asyncio.create_task(
-                asyncio.to_thread(
-                    rollback_spill_records,
-                    self.resources.session_dir,
-                    self.resources.spill_quota,
-                    directory_prefix=self.parts.spill_record_dir,
-                    keep_record_ids=self.spill_record_ids,
-                ),
-                name=f"chrys.workflow.spill_rollback.{self.session.node_id}",
-            )
-            self._rollback_task = rollback_task
-            try:
-                await finish_close(rollback_task)
-            finally:
-                if self._rollback_task is rollback_task:
-                    self._rollback_task = None
-        if (scope := self.parts.backend.owner.extension_scope) is not None:
-            await scope.rollback_activation(origin, inputs=(seed_item_id,))
-        if reopen_attempt and self._active:
-            self._turn_open = True
+        done = asyncio.Event()
+        self._rollback_done = done
+        try:
+            if (
+                self.resources.spill_quota is not None
+                and self.parts.spill_record_dir is not None
+                and self.spill_record_ids is not None
+            ):
+                rollback_task = asyncio.create_task(
+                    asyncio.to_thread(
+                        rollback_spill_records,
+                        self.resources.session_dir,
+                        self.resources.spill_quota,
+                        directory_prefix=self.parts.spill_record_dir,
+                        keep_record_ids=self.spill_record_ids,
+                    ),
+                    name=f"chrys.workflow.spill_rollback.{self.session.node_id}",
+                )
+                self._rollback_task = rollback_task
+                try:
+                    await finish_close(rollback_task)
+                finally:
+                    if self._rollback_task is rollback_task:
+                        self._rollback_task = None
+            if (scope := self.parts.backend.owner.extension_scope) is not None:
+                await scope.rollback_activation(origin, inputs=(seed_item_id,))
+            if reopen_attempt and self._active:
+                self._turn_open = True
+        finally:
+            done.set()
+            if self._rollback_done is done:
+                self._rollback_done = None
 
     def stage(
         self,

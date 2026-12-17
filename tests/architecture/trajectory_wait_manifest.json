@@ -3449,7 +3449,8 @@
     },
     "chrys.orchestration.workflows.loop_session": {
       "LoopActivationCheckpoint.drain_rollback": [
-        ["wrapper", "await finish_close(task)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
+        ["wrapper", "await finish_close(task)", "unresolved", "chrys.foundation.util.once_close.finish_close"],
+        ["sync_primitive", "await done.wait()", "unresolved"]
       ],
       "LoopActivationCheckpoint.rollback": [
         ["thread_pool", "asyncio.to_thread(rollback_spill_records, self.resources.session_dir, self.resources.spill_quota, directory_prefix=self.parts.spill_record_dir, keep_record_ids=self.spill_record_ids)", "unresolved"],
