@@ -18,6 +18,8 @@ from rich.cells import cell_len
 from rich.text import Text
 from textual.containers import Horizontal
 from textual.css.query import NoMatches
+from textual.dom import NoScreen
+from textual.errors import NoWidget
 from textual.events import Click
 from textual.geometry import Region, Size
 from textual.message import Message
@@ -554,6 +556,22 @@ class UserMessage(Widget):
             if isinstance(node, Widget):
                 node._clear_arrangement_cache()
         resync_compositor_regions(button)
+        if not available:
+            button.post_message(MessageRollbackButton.PreviewChanged(button, False))
+        elif not button.disabled and self._rollback_button_under_pointer(button):
+            button.post_message(MessageRollbackButton.PreviewChanged(button, True))
+
+    def _rollback_button_under_pointer(self, button: MessageRollbackButton) -> bool:
+        """Whether the active screen still has the stationary pointer directly on *button*."""
+        if self.app.mouse_over is not button:
+            return False
+        try:
+            screen = self.screen
+            if not screen.is_active:
+                return False
+            return screen.get_widget_at(*self.app.mouse_position)[0] is button
+        except NoScreen, NoWidget:
+            return False
 
     def set_rollback_disabled(self, disabled: bool) -> None:
         """Prevent a second request until this one completes or is declined."""
