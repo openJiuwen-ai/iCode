@@ -332,6 +332,8 @@ def main() -> int:
     )
     parser.add_argument("--all-ripgrep", action="store_true", help="require every platform's bundled ripgrep")
     args = parser.parse_args()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.python):
+        parser.error("--python requires an exact version (X.Y.Z)")
     version = _wheel_version(args.wheel)
     check_archive(args.wheel, version)
     try:

@@ -18,8 +18,8 @@ permissions:
   contents: read
 
 env:
-  # Check the same wheel on a second interpreter. The build and offline
-  # distributions continue to use the release pin in .python-version.
+  # Only PRs check the wheel on a second interpreter. CD reuses this
+  # workflow for release refs that may predate check_wheel.py --python.
   WHEEL_COMPAT_PYTHON: "3.15.3"
 
 jobs:
@@ -207,7 +207,7 @@ jobs:
         shell: bash
         run: python scripts/check_wheel.py dist/icode_tui-*.whl
       - name: Check the wheel on Python ${{ env.WHEEL_COMPAT_PYTHON }}
-        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+        if: ${{ github.event_name == 'pull_request' && !cancelled() && steps.wheel.outcome == 'success' }}
         shell: bash
         run: python scripts/check_wheel.py --python "$WHEEL_COMPAT_PYTHON" dist/icode_tui-*.whl
 
@@ -353,7 +353,7 @@ jobs:
         shell: bash
         run: python scripts/check_wheel.py dist/icode_tui-*.whl
       - name: Check the wheel on Python ${{ env.WHEEL_COMPAT_PYTHON }}
-        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+        if: ${{ github.event_name == 'pull_request' && !cancelled() && steps.wheel.outcome == 'success' }}
         shell: bash
         run: python scripts/check_wheel.py --python "$WHEEL_COMPAT_PYTHON" dist/icode_tui-*.whl
 
@@ -490,6 +490,7 @@ jobs:
       - name: Install and run the wheel as a PyPI user would
         run: python scripts/check_wheel.py --all-ripgrep dist/icode_tui-*.whl
       - name: Check the wheel on Python ${{ env.WHEEL_COMPAT_PYTHON }}
+        if: ${{ github.event_name == 'pull_request' }}
         run: python scripts/check_wheel.py --python "$WHEEL_COMPAT_PYTHON" --all-ripgrep dist/icode_tui-*.whl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
