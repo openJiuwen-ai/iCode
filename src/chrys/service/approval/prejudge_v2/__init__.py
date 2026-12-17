@@ -406,6 +406,11 @@ def _simple_file_redirect(node: Any, data: bytes) -> bool:
     return _literal_word(data[destination.start_byte : destination.end_byte].decode("ascii")) is not None
 
 
+def _heredoc_file_redirects(node: Any) -> list[Any]:
+    """Collect sibling redirects before the opener and nested redirects after it."""
+    return node.parent.children[1:-1] + node.children_by_field_name("redirect")
+
+
 def _command_suffix(node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc]) -> tuple[int, int] | None:
     """Map a simple command's argv end to the end of its verified segment."""
     command_end = node.end_byte
@@ -424,10 +429,8 @@ def _command_suffix(node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc])
         return None
     redirects = parent.children[1:]
     if redirects and redirects[-1].id in heredocs:
-        # The fallback blanks the verified opener and body. File redirects after
-        # the opener are nested under it, while earlier ones are its siblings.
-        heredoc = redirects.pop()
-        redirects.extend(heredoc.children_by_field_name("redirect"))
+        # The fallback blanks the verified opener and body, leaving the file redirects.
+        redirects = _heredoc_file_redirects(redirects[-1])
     if not redirects or not all(_simple_file_redirect(redirect, data) for redirect in redirects):
         return None
     return command_end, redirects[-1].end_byte
@@ -471,7 +474,7 @@ def _heredoc_arguments(node: Any, literal: LiteralHeredoc, data: bytes) -> list[
     if (
         statement.children[-1].id != node.id
         or not covered(statement, data, _HORIZONTAL)
-        or not all(_simple_file_redirect(child, data) for child in statement.children[1:-1])
+        or not all(_simple_file_redirect(child, data) for child in _heredoc_file_redirects(node))
     ):
         return None
     offset = literal.redirect_span[1]
