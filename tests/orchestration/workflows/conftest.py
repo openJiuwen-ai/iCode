@@ -19,6 +19,7 @@ from chrys.service.workflows.environment import (
     parse_environment_request,
 )
 from chrys.service.workflows.sdk_artifact import SdkArtifact, materialize_sdk_artifact
+from tests.orchestration.workflows._loop_support import LoopWorkflowHarness
 from tests.support.gc_isolation import earlier_tests_heap_frozen
 from tests.support.workflow_workers import INTERPRETER_IDS, resolve_interpreter, share_worker_bytecode_cache
 
@@ -106,3 +107,13 @@ async def launch(sdk: SdkArtifact, workspace: Path, bytecode_cache: Path) -> Asy
     yield _launch
     for client in clients:
         await client.close()
+
+
+@pytest.fixture
+async def loop_harness(tmp_path: Path) -> AsyncIterator[LoopWorkflowHarness]:
+    """Prepared workflow workdir and host lifecycle manager shared across loop agent tests."""
+    harness = LoopWorkflowHarness(tmp_path)
+    try:
+        yield harness
+    finally:
+        await harness.aclose()

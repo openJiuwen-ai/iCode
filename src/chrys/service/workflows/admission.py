@@ -32,12 +32,13 @@ from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.resolver import resolve_for_agent, resolve_selectable_profile
 from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
 from chrys.service.session.sub_agent_logs import sanitize_base_url_origin
-from chrys.service.workflows.graph import KIND_AGENT, GraphSpec, ManifestError
+from chrys.service.workflows.graph import CONTEXT_MODE_ISOLATED, CONTEXT_MODE_LOOP, KIND_AGENT, GraphSpec, ManifestError
 from chrys.service.workflows.values import canonical_json
 
 REJECT_MANIFEST_INVALID: Final = "manifest_invalid"
 REJECT_AGENT_PROFILE_MISSING: Final = "agent_profile_missing"
 REJECT_MODEL_UNRESOLVABLE: Final = "model_unresolvable"
+REJECT_ACP_CONTEXT_CONTINUATION_UNSUPPORTED: Final = "acp_context_continuation_unsupported"
 
 
 class AdmissionError(Exception):
@@ -67,6 +68,7 @@ class AgentBinding:
     agent: AgentProfile
     model: ModelProfile | None
     instructions_suffix: str
+    context_mode: str = CONTEXT_MODE_ISOLATED
 
     def snapshot(self) -> dict[str, Any]:
         model = self.model
@@ -77,6 +79,7 @@ class AgentBinding:
             "agent_id": self.agent.id,
             "agent_display_name": self.agent.display_name or self.agent.name,
             "acp": self.agent.acp is not None,
+            "context_mode": self.context_mode,
             "model_profile_id": model.id if model is not None else "",
             "model_profile_name": model.name if model is not None else "",
             "provider": model.provider if model is not None else "",
@@ -149,9 +152,20 @@ def admit_manifest(
                 ),
                 node_id=node_id,
             )
+        if agent.context_mode == CONTEXT_MODE_LOOP and profile.acp is not None:
+            raise AdmissionError(
+                REJECT_ACP_CONTEXT_CONTINUATION_UNSUPPORTED,
+                (
+                    f"Node {node_id!r} enables cross-iteration context continuation (context_mode='loop'), "
+                    f"which is not supported for external ACP agent profile {profile.name!r}."
+                ),
+                node_id=node_id,
+            )
         model_selector = agent.model
         if profile.acp is not None and not model_selector:
-            bindings[node_id] = AgentBinding(node_id, profile, None, agent.instructions_suffix)
+            bindings[node_id] = AgentBinding(
+                node_id, profile, None, agent.instructions_suffix, context_mode=agent.context_mode
+            )
             continue
         if model_selector is not None:
             model = resolve_selectable_profile(model_registry, model_selector)
@@ -194,7 +208,9 @@ def admit_manifest(
                     ),
                     node_id=node_id,
                 )
-        bindings[node_id] = AgentBinding(node_id, profile, model, agent.instructions_suffix)
+        bindings[node_id] = AgentBinding(
+            node_id, profile, model, agent.instructions_suffix, context_mode=agent.context_mode
+        )
     return AdmittedManifest(graph, MappingProxyType(bindings))
 
 

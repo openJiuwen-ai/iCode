@@ -38,6 +38,7 @@ from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.diagnostics import selectable_model_labels
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.workflows.admission import (
+    REJECT_ACP_CONTEXT_CONTINUATION_UNSUPPORTED,
     REJECT_AGENT_PROFILE_MISSING,
     REJECT_MODEL_UNRESOLVABLE,
     AdmissionError,
@@ -625,6 +626,8 @@ async def _check_bindings(preview: WorkflowPreview, settings: Settings) -> None:
             hint = "agent profiles here: " + ", ".join(sorted(agents.list_names()))
         elif exc.code == REJECT_MODEL_UNRESOLVABLE:
             hint = _model_hint(models)
+        elif exc.code == REJECT_ACP_CONTEXT_CONTINUATION_UNSUPPORTED:
+            hint = "remove context_mode='loop' or use a non-ACP agent profile"
         file, line, text = _site(preview, exc.node_id)
         raise _StageFailed(
             _error(

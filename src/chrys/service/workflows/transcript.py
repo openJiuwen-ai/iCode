@@ -48,6 +48,9 @@ class NodeTranscript:
     error: str
     usage: NodeUsage
     context_tokens: int
+    context_mode: str = "isolated"
+    turn_index: int | None = None
+    inherited_from_activation: str = ""
 
 
 def read_node_transcript(run_dir: Path, activation_id: str, attempt: int) -> NodeTranscript | None:
@@ -87,6 +90,12 @@ def read_node_transcript(run_dir: Path, activation_id: str, attempt: int) -> Nod
                 replay,
                 messages=[{"role": "user", "contents": [{"type": "text", "text": prompt}]}, *replay.messages],
             )
+    raw_turn_index = meta.get("turn_index")
+    turn_index = raw_turn_index if type(raw_turn_index) is int and raw_turn_index >= 0 else None
+    raw_context_mode = meta.get("context_mode")
+    context_mode = raw_context_mode if isinstance(raw_context_mode, str) and raw_context_mode else "isolated"
+    raw_inherited = meta.get("inherited_from_activation")
+    inherited_from_activation = raw_inherited if isinstance(raw_inherited, str) else ""
     return NodeTranscript(
         replay=replay,
         status=str(meta.get("status", "")),
@@ -97,6 +106,9 @@ def read_node_transcript(run_dir: Path, activation_id: str, attempt: int) -> Nod
             _counter(meta, "usage_unreported_attempts"),
         ),
         context_tokens=_counter(meta, "total_tokens"),
+        context_mode=context_mode,
+        turn_index=turn_index,
+        inherited_from_activation=inherited_from_activation,
     )
 
 

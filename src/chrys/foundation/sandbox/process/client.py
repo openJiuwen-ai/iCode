@@ -34,7 +34,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -59,6 +59,9 @@ _raw_os_open = os.open
 
 current_scope: contextvars.ContextVar[policy.Scope | None] = contextvars.ContextVar("sandbox_scope", default=None)
 """The scope whose read set applies to model-directed work in this context."""
+
+_current_grant_owner: contextvars.ContextVar[str] = contextvars.ContextVar("sandbox_grant_owner", default="")
+"""Active tool-call owner id used to isolate per-activation temporary grants."""
 
 user_reading: contextvars.ContextVar[bool] = contextvars.ContextVar("sandbox_user_reading", default=False)
 """Set while iCode reads a file the *person* chose (an attached image): such a
@@ -734,6 +737,7 @@ class Runtime:
             for path in paths:
                 # Check ancestors, not every previous mention in a large batch.
                 if path in covered or any(str(parent) in covered for parent in Path(path).parents):
+                    self.claim_turn_grants(scope.key, path, access="read", workspace_roots=scope.roots)
                     continue
                 if not self.is_private(path) or confine.real(path) != path or not allowed(path):
                     continue
@@ -763,7 +767,9 @@ class Runtime:
         return grant
 
     def _add_grant(self, scope: policy.Scope, kind: GrantKind, path: str, source: str, access: GrantAccess) -> Grant:
-        grant = self.grants.add(scope.key, kind, path, scope.workdir_root, source, access)
+        grant = self.grants.add(
+            scope.key, kind, path, scope.workdir_root, source, access, owner=_current_grant_owner.get()
+        )
         self.audit("grant", scope=scope.key, path=grant.path, kind=kind, id=grant.id, access=access)
         return grant
 
@@ -774,8 +780,33 @@ class Runtime:
             self._refresh_scope(grant.scope_key)
         return grant
 
-    def end_turn(self, scope_key: str) -> None:
-        ended = self.grants.end_turn(scope_key)
+    def register_owner(self, scope_key: str, owner: str) -> None:
+        """Register an active temporary-grant owner for *scope_key*."""
+        self.grants.register_owner(scope_key, owner)
+
+    def deregister_owner(self, scope_key: str, owner: str) -> None:
+        """Deregister a closed owner without revoking grants still held for live siblings."""
+        self.grants.deregister_owner(scope_key, owner)
+
+    def claim_turn_grants(
+        self,
+        scope_key: str,
+        path: str,
+        *,
+        access: GrantAccess = "read",
+        workspace_roots: Sequence[str] = (),
+    ) -> None:
+        """Bind the active owner to any ``turn`` grant in *scope_key* covering *path* outside *workspace_roots*."""
+        owner = _current_grant_owner.get()
+        if not owner or not self.grants.has_turn_grants(scope_key):
+            return
+        resolved = confine.real(path)
+        if workspace_roots and any(confine.is_within(resolved, confine.real(root)) for root in workspace_roots):
+            return
+        self.grants.claim_turn_grants(scope_key, resolved, owner=owner, access=access)
+
+    def end_turn(self, scope_key: str, *, owner: str | None = None) -> None:
+        ended = self.grants.end_turn(scope_key, owner=owner)
         if ended:
             self.audit("turn_end", scope=scope_key, revoked=[g.path for g in ended])
             self._refresh_scope(scope_key)
@@ -831,10 +862,14 @@ class Runtime:
             self.audit("once_used", scope=scope.key, path=resolved)
             return fd
         try:
-            return self._with_retry(pick, {"op": "open", "path": resolved, "flags": flags, "mode": mode})
+            fd = self._with_retry(pick, {"op": "open", "path": resolved, "flags": flags, "mode": mode})
         except PermissionError as exc:
             self.record_denial(resolved, scope.key, tool, "denied", access="write" if flags & _WRITE_FLAGS else "read")
             raise SandboxDenied(resolved, writing=bool(flags & _WRITE_FLAGS)) from exc
+        self.claim_turn_grants(
+            scope.key, resolved, access="write" if flags & _WRITE_FLAGS else "read", workspace_roots=scope.roots
+        )
+        return fd
 
     def change_scoped(self, scope: policy.Scope, message: dict[str, Any]) -> None:
         """Make a file tool's change through the scope's helper, so the kernel decides where it lands."""
@@ -843,6 +878,16 @@ class Runtime:
         except PermissionError as exc:
             self.record_denial(str(message["path"]), scope.key, "", "denied", access="write")
             raise SandboxDenied(str(message["path"]), writing=True) from exc
+        op = str(message.get("op", ""))
+        raw_path = str(message["path"])
+        # Symlink creation writes an entry in the link's parent directory; resolving the newly
+        # created symlink itself would follow its target instead of the granted parent folder.
+        claim_path = (os.path.dirname(raw_path) or raw_path) if op == "symlink" else raw_path
+        self.claim_turn_grants(scope.key, claim_path, access="write", workspace_roots=scope.roots)
+        raw_dest = message.get("dest")
+        if isinstance(raw_dest, str) and raw_dest:
+            dest_claim = (os.path.dirname(raw_dest) or raw_dest) if os.path.islink(raw_dest) else raw_dest
+            self.claim_turn_grants(scope.key, dest_claim, access="write", workspace_roots=scope.roots)
 
     def _on_way_to_config(self, path: str) -> bool:
         return path == str(self.config_dir) or confine.is_within(str(self.config_dir), path)
@@ -853,10 +898,12 @@ class Runtime:
             raise SandboxDenied(resolved)
         pick = self._checked_reader(scope, resolved, tool)
         try:
-            return self._with_retry(pick, {"op": "list", "path": resolved})
+            fd = self._with_retry(pick, {"op": "list", "path": resolved})
         except PermissionError as exc:
             self.record_denial(resolved, scope.key, tool, "denied")
             raise SandboxDenied(resolved) from exc
+        self.claim_turn_grants(scope.key, resolved, access="read", workspace_roots=scope.roots)
+        return fd
 
     def _open_once(self, path: str, flags: int) -> int:
         # A helper that dies before it is ready is replaced, as for a scope's helper (``_with_retry``).
@@ -1183,15 +1230,20 @@ def is_workdir_config_path(path: str) -> bool:
 
 
 @contextlib.contextmanager
-def scoped(scope: policy.Scope | None) -> Generator[None]:
+def scoped(scope: policy.Scope | None, *, owner: str = "") -> Generator[None]:
     """Run model-directed work under *scope* (binds it to the runtime first)."""
     rt = _runtime
-    if rt is None or scope is None:
-        yield
-        return
-    rt.bind_scope(scope)
-    token = current_scope.set(scope)
+    owner_token = _current_grant_owner.set(owner) if owner else None
     try:
-        yield
+        if rt is None or scope is None:
+            yield
+            return
+        rt.bind_scope(scope)
+        token = current_scope.set(scope)
+        try:
+            yield
+        finally:
+            current_scope.reset(token)
     finally:
-        current_scope.reset(token)
+        if owner_token is not None:
+            _current_grant_owner.reset(owner_token)

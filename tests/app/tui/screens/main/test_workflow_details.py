@@ -1042,3 +1042,140 @@ async def test_corrupt_new_attempt_clears_previous_attempt_details(
             assert not dialog.query_one("#workflow-node-previous").display
         finally:
             await store.close()
+
+
+async def test_loop_context_agent_shows_loop_badge_and_sliced_per_iteration_transcripts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TC-UI-01: WorkflowInfo and WorkflowNodeDialog show loop-context badge and per-iteration sliced transcripts."""
+    from chrys.app.tui.widgets.workflow.info import WorkflowInfo, WorkflowInfoData
+    from chrys.kernel import Message
+    from chrys.orchestration.workflows.agent_archive import AgentNodeArchive
+    from chrys.service.session.sub_agent_logs import SubAgentLogStats
+    from chrys.service.workflows.store import RunSpec, WorkflowRunStore
+    from tests.service.workflows.test_store import header
+
+    run_directory = tmp_path / "run-loop-ui"
+    store = WorkflowRunStore.open(
+        spec=RunSpec(manifest={}, environment={}, resolved_nodes=()),
+        input_text="seed",
+        run_dir=run_directory,
+        header=header(),
+        source=b"",
+    )
+    try:
+        arch1 = AgentNodeArchive(store, activation_id="coder@iter#1", invocation_id="inv-1", profile_name="Code")
+        arch2 = AgentNodeArchive(store, activation_id="coder@iter#2", invocation_id="inv-2", profile_name="Code")
+        await arch1.write(
+            attempt=1,
+            status="completed",
+            error="",
+            state={"messages": [Message("user", ["iter1-prompt"]), Message("assistant", ["iter1-reply"])]},
+            acp_state=None,
+            stats=SubAgentLogStats(total_tokens=20, total_usage_tokens=20),
+            extra_meta={"context_mode": "loop", "turn_index": 0, "inherited_from_activation": ""},
+        )
+        await arch2.write(
+            attempt=1,
+            status="completed",
+            error="",
+            state={"messages": [Message("user", ["iter2-prompt"]), Message("assistant", ["iter2-reply"])]},
+            acp_state=None,
+            stats=SubAgentLogStats(total_tokens=45, total_usage_tokens=25),
+            extra_meta={"context_mode": "loop", "turn_index": 1, "inherited_from_activation": "coder@iter#1"},
+        )
+    finally:
+        await store.close()
+
+    node_spec = {
+        "id": "coder",
+        "kind": "agent",
+        "agent": {"profile": "Code", "model": "review-model", "context_mode": "loop"},
+    }
+    manifest = {"nodes": [node_spec], "edges": []}
+    projector = WorkflowProjector()
+    projector.record(events.WorkflowRunStarted(run_id="run-ui", manifest=manifest))
+    iter1 = events.WorkflowNodeStateChanged(
+        run_id="run-ui",
+        node_id="coder",
+        activation_id="coder@iter#1",
+        attempt=1,
+        state="completed",
+        invocation_id="inv-1",
+    )
+    iter2 = events.WorkflowNodeStateChanged(
+        run_id="run-ui",
+        node_id="coder",
+        activation_id="coder@iter#2",
+        attempt=1,
+        state="completed",
+        invocation_id="inv-2",
+    )
+    projector.record(iter1)
+    projector.record(iter2)
+    projector.record(events.WorkflowRunFinished(run_id="run-ui", outcome="completed"))
+    run_state = projector.current
+    assert run_state is not None
+    run_state.journals.clear()
+
+    app = make_chrys_app(tmp_path / "sessions", engine=WorkflowEngine())
+    async with app.run_test(size=(120, 45)) as pilot:
+        # 1. WorkflowInfo table renders the loop-context indicator for the node.
+        main = app._main_screen
+        assert main is not None
+        info = main._workflow_panel.query_one(WorkflowInfo)
+        info.data = WorkflowInfoData(
+            title="Loop UI",
+            source_kind="file",
+            canonical_path="loop_ui.py",
+            manifest=manifest,
+        )
+        await wait_for(lambda: "loop context" in "\n".join(shown_texts(info)), pilot=pilot)
+
+        # 2. WorkflowNodeDialog shows loop-context badge in title and switches cleanly between sliced iter 1 / iter 2 transcripts.
+        dialog = WorkflowNodeDialog(
+            node_spec,
+            run=run_state,
+            directory=run_directory,
+            history=list,
+            retry=lambda _: False,
+            retry_pending=lambda _: False,
+            locale_controller=app.locale_controller,
+        )
+        await app.push_screen(dialog)
+        dialog.attempts = [iter1, iter2]
+        assert "loop context" in str(dialog.query_one("#workflow-node").border_title)
+
+        container = dialog.query_one("#workflow-node-transcript", Vertical)
+        dialog.select_attempt(0)
+        await wait_for(
+            lambda: "iter1-reply" in "\n".join(shown_texts(container)),
+            pilot=pilot,
+            description="Iter 1 sliced archived transcript rendered",
+        )
+        iter1_rendered = "\n".join(shown_texts(container))
+        assert "iter1-prompt" in iter1_rendered and "iter1-reply" in iter1_rendered
+        assert "iter2-reply" not in iter1_rendered
+
+        dialog.select_attempt(1)
+        await wait_for(
+            lambda: "iter2-reply" in "\n".join(shown_texts(container)),
+            pilot=pilot,
+            description="Iter 2 sliced archived transcript rendered",
+        )
+        iter2_rendered = "\n".join(shown_texts(container))
+        assert "iter2-prompt" in iter2_rendered and "iter2-reply" in iter2_rendered
+        assert "iter1-reply" not in iter2_rendered
+
+        # 3. Dynamic locale switch to zh-Hans updates both WorkflowNodeDialog title and WorkflowInfo to '循环上下文'.
+        app.locale_controller.switch_locale("zh-Hans")
+        await wait_for(
+            lambda: "循环上下文" in str(dialog.query_one("#workflow-node").border_title),
+            pilot=pilot,
+            description="WorkflowNodeDialog title refreshed to zh-Hans",
+        )
+        await wait_for(
+            lambda: "循环上下文" in "\n".join(shown_texts(info)),
+            pilot=pilot,
+            description="WorkflowInfo refreshed to zh-Hans",
+        )

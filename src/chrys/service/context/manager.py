@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
     from typing import Any
 
+    from chrys.foundation.util.chrys_headers import RequestScope
     from chrys.service.context.compaction import CompactionInfo, CompressInfo, PreCompactInfo
     from chrys.service.context.compaction.last_words_state import DropRoundBreakerState
     from chrys.service.context.compaction.spill import SpillQuota
@@ -91,6 +92,8 @@ class ContextManager:
         skip_local_history_for_service_context: bool = False,
         service_context_default_options: Mapping[str, Any] | None = None,
         tool_result_ceiling_tokens: int | None = None,
+        request_scope: RequestScope | None = None,
+        on_side_call_usage: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> None:
         cfg = compaction_config or CompactionConfig()
         budgets = derive_compaction_budgets(profile)
@@ -148,6 +151,8 @@ class ContextManager:
                 parent_session_id=parent_session_id,
                 session_dir=session_dir,
                 tool_result_ceiling_tokens=tool_result_ceiling_tokens,
+                request_scope=request_scope,
+                on_side_call_usage=on_side_call_usage,
             )
             if include_context_management
             else None
