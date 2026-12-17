@@ -11,7 +11,8 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.errors import format_exception_log_summary
-from chrys.foundation.events.types import InvocationAnswerWithdrawn, RollbackSnapshotsChanged, TurnStarted
+from chrys.foundation.events.types import Error, InvocationAnswerWithdrawn, RollbackSnapshotsChanged, TurnStarted
+from chrys.foundation.models.approval_evidence import read_content_provenance, read_message_source
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.turns import current_turn_start, is_continuation_message
 from chrys.foundation.trajectory.context import trajectory_scope
@@ -25,6 +26,7 @@ from chrys.orchestration.engine.run.prompt_content import PromptContentPreparer
 from chrys.orchestration.engine.run.retry import RetryCoordinator
 from chrys.orchestration.engine.run.runtime_skills import RuntimeSkillRefresher
 from chrys.orchestration.engine.run.turn_hooks import TurnHookDispatcher
+from chrys.orchestration.engine.run.working_dir import publish_working_dir_missing
 from chrys.orchestration.engine.state.machine import EngineState, Trigger
 from chrys.orchestration.invoker.contracts import (
     AbortCause,
@@ -38,6 +40,7 @@ from chrys.orchestration.invoker.contracts import (
 from chrys.orchestration.invoker.runtime import prepare_extensions
 from chrys.service.extension_runtime import ExtensionActivationError
 from chrys.service.extension_state import HistoryEdit
+from chrys.service.session.history import shortcut_pin_from_contents
 from chrys.service.trajectory.preparation import PreparationOutcome, PreparationScope, PreparationTrace
 from chrys.service.trajectory.state import (
     TurnRecord,
@@ -69,7 +72,16 @@ logger = logging.getLogger(__name__)
 def _user_request_text(message: Message) -> str:
     """What the user asked in *message*: the text they typed when it was sent otherwise, else its text."""
     typed = message.additional_properties.get(HistoryMarkerKind.TYPED_TEXT_KEY)
-    return (typed if isinstance(typed, str) and typed else message.text or "").strip()
+    if isinstance(typed, str) and typed:
+        return typed.strip()
+    if read_message_source(message.additional_properties) == "system_generated" or any(
+        (provenance := read_content_provenance(content.additional_properties)) is not None
+        and provenance.source == "system_generated"
+        for content in message.contents
+        if content.type == "text"
+    ):
+        return ""
+    return (message.text or "").strip()
 
 
 def _resumed_turn(history_state: dict[str, Any], *, turn_number: int) -> TurnRecord | None:
@@ -209,7 +221,9 @@ class TurnRunner:
                 await asyncio.to_thread(write_rollback_snapshot)
                 await self._bus.publish(RollbackSnapshotsChanged(session_id=self._session.session_id))
             await self._refresh_runtime_skills(update_active_turn=False)
-            self._queue_skill_reference_reminder(typed, for_next_turn=True)
+            # A shortcut explicitly chosen from completion can share its alias with a skill.
+            if shortcut_pin_from_contents(contents) is None:
+                self._queue_skill_reference_reminder(typed, for_next_turn=True)
             if self._current.loaded is not None:
                 if run_scope is not None:
                     self._current.require_loaded().reminder_middleware.prepare_turn(
@@ -279,6 +293,7 @@ class TurnRunner:
         injection_window: CurrentRunInjectionWindow | None = None,
         admission_preparation: PreparationTrace | None = None,
         binding_failure: Exception | None = None,
+        managed_stale: bool = False,
     ) -> None:
         """Resume the agent from current state and finalize it."""
         _ = injection_window
@@ -292,7 +307,7 @@ class TurnRunner:
             await self.pre_run(
                 reset_batch_id=False,
                 is_retry=True,
-                has_opening_input=retry.guided,
+                has_opening_input=retry.guided and not managed_stale,
                 note_message_id=retry.note_message_id,
                 preparation_scope_operation_id=self._preparation_operation_id(admission_preparation),
             )
@@ -306,6 +321,18 @@ class TurnRunner:
             if admission_preparation is not None:
                 admission_preparation.finished_soon(outcome=PreparationOutcome.PREPARATION_FAILED)
             raise
+        if managed_stale:
+            # No backend pass begins to clear the prior interrupt or report a terminal
+            # error. TurnStarted already returned any unsent note to the frontend.
+            message = "Managed plugin content or authorization changed. Reload the agent before retrying."
+            self._current.require_loaded().bindings.state.was_interrupted = False
+            self._record_admission_failure(RuntimeError(message))
+            if run_scope is not None:
+                self._turn_state.lease.close_injection_admission(run_scope)
+            error = Error(code="plugin_build_stale", message=message, session_id=self._session.session_id)
+            await self.finalize_current_run()
+            await self._bus.publish(error)
+            return
         preamble = self._open_turn_preamble()
         try:
             if preamble is not None:
@@ -333,6 +360,12 @@ class TurnRunner:
                         preserve_last_words=True,
                         preserve_turn_reminders=True,
                     )
+                # A queued note can be dropped or refused at dispatch. Its reminders
+                # belong to the accepted retry, never to the pass still running.
+                if retry.hook_reminders:
+                    self._current.loaded.reminder_middleware.queue_hook_reminders(list(retry.hook_reminders))
+                if retry.guided:
+                    self._queue_skill_reference_reminder(additional_text, for_next_turn=False)
                 # What the turn's opener asked; a retry that kept the turn's reminders keeps their text.
                 binding_failure = binding_failure or await self._prepare_request_context(
                     next(iter(self._current_turn_user_messages()), ""), keep=True
@@ -446,12 +479,16 @@ class TurnRunner:
                 # before a queued retry/new turn can acquire the execution lease.
                 if loaded is not None:
                     loaded.bindings.approval.end_turn()
+            # Dispatch consumes the queued request, including the id of any unsent note.
+            note_id = self._turn_state.lease.pending_retry.retry.note_message_id
             dropped_retry_cwd = self._complete_finalized_run(outcome)
         except BaseException:
             self._clear_current_input()
             raise
         if dropped_retry_cwd is not None:
-            await self._retry_factory().report_retry_dropped_for_missing_cwd(dropped_retry_cwd)
+            await publish_working_dir_missing(
+                self._bus, self._session.session_id, dropped_retry_cwd, note_message_id=note_id
+            )
         return outcome
 
     async def pre_run(
@@ -862,4 +899,5 @@ class TurnRunner:
     def _clear_current_input(self) -> None:
         """Clear current-turn recovery input, and when its pass began, after run finalization."""
         self._turn_state.clear_current_input()
+        self._turn_state.active_shortcut_pin = None
         self._turn_state.pass_started_at = None

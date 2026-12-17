@@ -336,6 +336,7 @@ class TurnBindings:
         )
 
         self.inputs = TurnResumePolicy(self.backend, session_id, self.state)
+        self.pending_retry_note_id: Callable[[], str | None] = lambda: None
         self._invocation_publishers = invocation_publishers or InvocationPublishers(event_bus)
         self._bound_emitter: BoundEmitter | None = None
         self.tool_events = ToolEventMiddleware(
@@ -721,6 +722,8 @@ class TurnBindings:
         await self._emitter.publish(
             Error(
                 code="executor_error",
+                # RUN_FAILED drops a queued retry without a TurnStarted to settle its note.
+                note_message_id=self.pending_retry_note_id(),
                 message=err_msg,
                 recoverable=True,
                 session_id=self._session_id,

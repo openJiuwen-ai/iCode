@@ -12,10 +12,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.plugins import MANAGED_PLUGIN_HISTORY_KEY
 from chrys.foundation.models.turns import is_continuation_message
 from chrys.foundation.util.lock import FileLock
 from chrys.foundation.util.session_ids import same_session_id
-from chrys.service.session.history import SessionHistoryManager
+from chrys.service.session.history import SessionHistoryManager, shortcut_pin_from_contents
 from chrys.service.session.persistence import has_real_messages
 from chrys.service.state._session_files import (
     SESSION_WRITE_LOCK_TIMEOUT_SECONDS,
@@ -134,7 +135,12 @@ def rollback_snapshot_for_target(session_dir: Path, target_turn: int) -> Path | 
 
 
 def read_rollback_snapshot(
-    chosen: Path, target_turn: int, session_id: str, overlays: dict[str, str]
+    chosen: Path,
+    target_turn: int,
+    session_id: str,
+    overlays: dict[str, str],
+    *,
+    managed_plugin_influence: bool = False,
 ) -> RollbackSnapshot | None:
     """Verify and prepare the exact bytes read under the publication lock."""
     try:
@@ -165,8 +171,11 @@ def read_rollback_snapshot(
             or type(state.get("turn_counter")) is not int
             or state["turn_counter"] != target_turn
             or overlays
+            or managed_plugin_influence
         ):
             state["turn_counter"] = target_turn
+            if managed_plugin_influence:
+                state[MANAGED_PLUGIN_HISTORY_KEY] = True
             meta.update(overlays)
             payload = dump_session_envelope(envelope)
         else:
@@ -284,7 +293,7 @@ def _max_marker_turn(state: dict[str, object]) -> int | None:
     return max_turn
 
 
-def scan_turn_prompts(messages: Sequence[Message], out: dict[int, str]) -> None:
+def scan_turn_prompts(messages: Sequence[Message], out: dict[int, str], *, for_draft: bool = False) -> None:
     """Walk messages and fill ``out[turn] = first_user_prompt``.
 
     Synthetic ``continue`` nudges are skipped — a crash-leftover nudge
@@ -303,6 +312,11 @@ def scan_turn_prompts(messages: Sequence[Message], out: dict[int, str]) -> None:
         if kind is not None:
             continue
         if message.role == "user" and not is_continuation_message(message):
+            if shortcut_pin_from_contents(message.contents, ap) is not None:
+                # The plain-text draft cannot carry the shortcut pin. Keep its turn
+                # occupied so a later prompt cannot take its place on rollback.
+                pending.append("" if for_draft else ap.get(HistoryMarkerKind.TYPED_TEXT_KEY, ""))
+                continue
             text = (message.text or "").strip()
             if text:
                 pending.append(text)
@@ -311,13 +325,15 @@ def scan_turn_prompts(messages: Sequence[Message], out: dict[int, str]) -> None:
 def turn_prompt_previews(
     messages: Sequence[Message],
     compressed_blocks: Iterable[CompressedBlock],
+    *,
+    for_draft: bool = False,
 ) -> dict[int, str]:
     """Return ``{turn_number: first_user_prompt}`` from live and compressed history."""
     result: dict[int, str] = {}
     try:
-        scan_turn_prompts(messages, result)
+        scan_turn_prompts(messages, result, for_draft=for_draft)
         for block in compressed_blocks:
-            scan_turn_prompts(list(block.messages or []), result)
+            scan_turn_prompts(list(block.messages or []), result, for_draft=for_draft)
     except Exception:
         return {}
     return result

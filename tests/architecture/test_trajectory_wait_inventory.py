@@ -639,7 +639,9 @@ def test_pending_retry_clear_calls_declare_a_terminal_reason() -> None:
                 isinstance(outcome, ast.Attribute)
                 and isinstance(outcome.value, ast.Name)
                 and outcome.value.id == "PreparationOutcome"
-                and outcome.attr in {"DROPPED", "RETRY_TURN"}
+                and outcome.attr in {"DROPPED", "RETRY_TURN", "PREPARATION_FAILED"}
             ):
                 violations.append(f"{path.relative_to(SRC_ROOT)}:{node.lineno}")
-    assert violations == [], "clear_pending_retry calls without dropped/retry_turn reason:\n" + "\n".join(violations)
+    assert violations == [], "clear_pending_retry calls without a terminal preparation outcome:\n" + "\n".join(
+        violations
+    )

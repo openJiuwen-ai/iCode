@@ -195,6 +195,10 @@ async def test_burst_slash_input_filters_before_selecting(tmp_path: Path, monkey
 
         assert [row.split()[0] for row in _group(main, _SECTION_COMMANDS)] == ["/exit"]
         assert _has_shortcut_row(main, "explain")
+        # Opening the list starts a refresh. Tab can select a fuzzy match only after it finishes.
+        await wait_for(
+            lambda: main._suggestions._prompt_shortcuts_loading is None, pilot=pilot, description="shortcuts refreshed"
+        )
         await pilot.press("tab")
         await wait_for(lambda: chat.text == "/exit ", pilot=pilot, description="matching command selected")
         assert sent.texts == []

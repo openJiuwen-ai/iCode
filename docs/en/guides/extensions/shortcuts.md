@@ -12,7 +12,7 @@ iCode loads shortcuts from these locations:
 | Working directory shortcuts | `.chrys/shortcuts` in the working directory and parent directories up to the Git root | Same |
 | Workspace shortcuts | Each [reference folder's](../daily-use/workspaces.md#workspaces) own `.chrys/shortcuts` | Same |
 
-New or edited files take effect the next time you type `/` or run `/reload`.
+New or edited files take effect the next time you type `/` or run `/reload`. If only partial matches are available during a refresh, **Enter** and **Tab** show a loading notice. Check the selection after the refresh and press the key again.
 
 The file path becomes the shortcut name: `review.md` maps to `/review`, and `git/commit-msg.md` maps to `/git/commit-msg`. When the same name exists in multiple places, the first match wins in this order: personal directory, closest directory moving up from the working directory, then workspace reference folders in list order.
 
@@ -55,6 +55,8 @@ Everything after the frontmatter is the prompt body, which supports:
 2. Select one, or type its name with optional arguments (such as `/review error handling`) and press **Tab** or **Enter**.
 3. The prompt fills the input field with unfilled arguments highlighted. Press **Tab** to jump between them and fill them in; if any remain empty, pressing **Enter** prompts once before sending.
 4. Edit as needed and press **Enter** to send.
+
+An unavailable qualified plugin route at the start of a local text shortcut’s body stays literal, including in messages added during a turn and retry notes. Typing that same route directly still reports it as unavailable.
 
 ### Commands in the prompt
 

@@ -68,3 +68,50 @@ def default_to_list(argv: list[str]) -> list[str]:
     if not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help", "--")):
         return ["list", *argv]
     return argv
+
+
+_PLUGIN_HOST_COMMANDS = frozenset(
+    {
+        "list",
+        "show",
+        "scopes",
+        "validate",
+        "pack",
+        "inspect",
+        "plan",
+        "apply",
+        "install",
+        "enable",
+        "disable",
+        "update",
+        "uninstall",
+        "rollback",
+        "configure",
+        "recover",
+    }
+)
+
+
+def normalize_plugin_argv(argv: list[str]) -> tuple[list[str], str | None]:
+    """Normalize ``plugin`` sub-arguments and identify the target subcommand.
+
+    Applies ``default_to_list`` so empty or option-prefixed invocations resolve
+    to ``list``, keeps group-level ``-h``/``--help`` as ``None``, and reads the
+    positional subcommand after a leading ``--`` without treating a post-``--``
+    ``-h``/``--help`` as group help.
+    """
+    normalized = default_to_list(argv)
+    head = normalized[0]
+    if head in ("-h", "--help"):
+        return normalized, None
+    if head == "--":
+        return (normalized[1:], normalized[1]) if len(normalized) > 1 else (normalized, None)
+    return normalized, head
+
+
+def is_plugin_host_command(argv: list[str]) -> bool:
+    """Return True only when *argv* invokes an explicitly listed static ``plugin`` host command."""
+    if not argv or argv[0] not in ("plugin", "plugins"):
+        return False
+    _normalized, subcommand = normalize_plugin_argv(argv[1:])
+    return subcommand is not None and subcommand in _PLUGIN_HOST_COMMANDS

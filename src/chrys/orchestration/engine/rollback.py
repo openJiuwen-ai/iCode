@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.events.types import Error, RollbackResult, SessionRestore, UserRollback, Warning
 from chrys.foundation.i18n import DisplayBlock, DisplayJoined, DisplayPath, MessageRef, msg
+from chrys.foundation.models.plugins import MANAGED_PLUGIN_HISTORY_KEY
 from chrys.foundation.util.async_tasks import await_task_quiescence
 from chrys.foundation.util.lock import FileLock
 from chrys.orchestration.engine.session_lifecycle import SESSION_RESTART_FAILED
@@ -295,16 +296,16 @@ class RollbackController:
         """Copy the current ``session.json`` to ``snapshots/turn_N.json``."""
         capture_snapshot_writer(self._session, self._settings_handle)()
 
-    def turn_prompt_previews(self) -> dict[int, str]:
+    def turn_prompt_previews(self, *, for_draft: bool = False) -> dict[int, str]:
         """Return ``{turn_number: first_user_prompt}`` for every known turn."""
         if not self._history.is_bound:
             return {}
         blocks = self._history.state.get("compressed_msgs", []) or []
-        return collect_turn_prompt_previews(list(self._history.messages), blocks)
+        return collect_turn_prompt_previews(list(self._history.messages), blocks, for_draft=for_draft)
 
     def first_rolled_back_user_text(self, target_turn: int) -> str:
         """Return the first user prompt that rollback to ``target_turn`` discards."""
-        previews = self.turn_prompt_previews()
+        previews = self.turn_prompt_previews(for_draft=True)
         discarded_turns = [turn for turn in previews if turn > target_turn]
         return previews[min(discarded_turns)] if discarded_turns else ""
 
@@ -949,7 +950,14 @@ class RollbackController:
             raise OSError("session state store is unavailable")
         primary = session_dir / "session.json"
         with FileLock(lock_path, timeout=timeout):
-            snapshot = read_rollback_snapshot(chosen, target_turn, sid, _read_session_overlays(primary))
+            snapshot = read_rollback_snapshot(
+                chosen,
+                target_turn,
+                sid,
+                _read_session_overlays(primary),
+                managed_plugin_influence=self._history.is_bound
+                and bool(self._history.state.get(MANAGED_PLUGIN_HISTORY_KEY)),
+            )
             if snapshot is None:
                 return None
             write_checkpoint(primary, snapshot.payload)

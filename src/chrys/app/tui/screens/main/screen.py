@@ -1424,7 +1424,11 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         # popup adjacent to input and paints over the reserved status row
         # without changing transcript geometry while suggestions are filtered.
         yield PromptCard()
-        yield SuggestionList(locale_controller=self._locale_controller, before_open=self._hide_quote_popup)
+        yield SuggestionList(
+            locale_controller=self._locale_controller,
+            before_open=self._hide_quote_popup,
+            defer_command=self._defer_command_selection,
+        )
         input_bar = InputBar(locale_controller=self._locale_controller)
         input_bar.submit_router = self._route_submit
         input_bar.draft_place = self._input_flow.place
@@ -2013,7 +2017,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         draft = event.draft
 
         # Dispatch slash commands (the router already sent a shortcut's prompt with work here as a message).
-        if is_slash_command_candidate(text):
+        if not draft.is_managed_shortcut and is_slash_command_candidate(text):
             if self._state.transition_busy:
                 self.query_one(InputBar).restore_draft(draft)
                 return
@@ -2112,7 +2116,10 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def _on_chat_draft_changed(self, _event: InputBar.DraftChanged) -> None:
         # Its owner or text changed: the card follows (another owner, a new command count).
         self._prompt_card.on_draft_changed()
-        self._workspace_picker.draft_changed(str(self.query_one(InputBar).value))
+        bar = self.query_one(InputBar)
+        if self._suggestions.suggestion_mode in ("commands", "subcommands") and bar.draft().is_managed_shortcut:
+            self._suggestions.dismiss_suggestions()
+        self._workspace_picker.draft_changed(str(bar.value))
 
     def on_key(self, event: Key) -> None:
         """Tab in the chat input on a ``/name …`` draft acts on what *name* is, as Enter does.
@@ -2128,7 +2135,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if event.key != "tab" or self._workflow.workflow_mode:
             return
         input_bar = self.query_one(InputBar)
-        if input_bar.shell_mode or not input_bar.draft_has_focus:
+        if input_bar.shell_mode or not input_bar.draft_has_focus or input_bar.draft().is_managed_shortcut:
             return
         typed = self._suggestions.resolve_typed_name(str(input_bar.value))
         if typed.kind == "pending":
@@ -2433,7 +2440,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
 
     @on(InputBar.SlashQueryChanged)
     def _on_slash_query_changed(self, event: InputBar.SlashQueryChanged) -> None:
-        if self._workflow.workflow_mode:
+        if self._workflow.workflow_mode or self.query_one(InputBar).draft().is_managed_shortcut:
             return
         self._suggestions.on_slash_query_changed(event.text)
 
@@ -2480,12 +2487,22 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def _on_suggestion_navigate(self, event: InputBar.SuggestionNavigate) -> None:
         self._suggestions.on_suggestion_navigate(event.direction)
 
+    def _defer_command_selection(self, value: str, execute: bool) -> bool:
+        if not self._suggestions.waiting_for_exact_shortcut(value):
+            return False
+        notice = _SHORTCUTS_LOADING if execute else _SHORTCUTS_LOADING_TAB
+        self._warn_slash_command(notice.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
+        return True
+
     @on(InputBar.SuggestionSelect)
     def _on_suggestion_select(self, event: InputBar.SuggestionSelect) -> None:
         self._suggestions.on_suggestion_select(event.execute)
 
     @on(SuggestionList.Selected)
     def _on_suggestion_selected(self, event: SuggestionList.Selected) -> None:
+        # A selection posted before expansion can arrive after the draft changed.
+        if event.mode in ("commands", "subcommands") and self.query_one(InputBar).draft().is_managed_shortcut:
+            return
         self._suggestions.on_suggestion_selected(event.mode, event.text, event.execute, event.kind)
 
     @on(SuggestionList.RowWidthChanged)
@@ -2562,6 +2579,9 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             # Workflow mode handles no chat submit; the input bar sends it nowhere, as before.
             return default_submit_route(request)
         draft = request.draft
+        if draft.is_managed_shortcut:
+            route = self._prompt_card.route(draft, continue_button=request.continue_turn and not request.runs_commands)
+            return "message" if route == "send" else "taken"
         intent: SubmitRoute = "continue" if request.continue_turn else "message"
         text = draft.command_text()
         slash = parse_slash_draft(text)
@@ -2581,7 +2601,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             return "taken"
         if self._suggestions.expand_typed_name(typed):
             return "taken"
-        if typed.kind == "none" and draft.owner is not None:
+        if draft.owner is not None and (typed.kind == "none" or not request.runs_commands):
             route = self._prompt_card.route(draft, continue_button=request.continue_turn and not request.runs_commands)
             if route == "keep":
                 return "taken"

@@ -87,6 +87,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, get_args
 
 from chrys.foundation.models.approval_evidence import (
     EvidenceSource,
+    read_content_provenance,
     read_message_source,
     stamp_content_provenance,
 )
@@ -1017,6 +1018,10 @@ class SystemReminderMiddleware(ChatMiddleware):
                     self._record_on_delivery(target.additional_properties, tuple(new_items))
                 )
             state = self._turns.current()
+            # A visible target carries this catalog either in the existing context or as an update.
+            delivered = self._sources.skills.on_delivery
+            if delivered is not None and state is not None and state.skill_catalog:
+                context.request_message_observers.append(delivered)
             if state is not None and any(
                 item.kind == "event" and item.text == state.context_warning for item in new_items
             ):
@@ -1398,12 +1403,17 @@ class SystemReminderMiddleware(ChatMiddleware):
             if c.type == "text" and c.text is not None:
                 escaped = escape_system_reminder_tags(c.text)
                 transformed = escaped != c.text
+                provenance = read_content_provenance(c.additional_properties)
+                source = provenance.source if provenance is not None and base_source == "human_user" else base_source
+                original_text = provenance.original_text if provenance is not None else None
+                if original_text is None and transformed:
+                    original_text = c.text
                 original_items.append(
                     cls._stamped_text_content(
                         escaped,
-                        source=base_source,
-                        original_text=c.text if transformed else None,
-                        transformed=transformed,
+                        source=source,
+                        original_text=original_text,
+                        transformed=transformed or (provenance is not None and provenance.transformed),
                         item_id=read_analytics_item_id(c.additional_properties),
                     )
                 )

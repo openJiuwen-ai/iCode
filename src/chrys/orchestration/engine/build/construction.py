@@ -354,6 +354,7 @@ async def build_agent(
             allow_user_interaction=allow_user_interaction,
             # `icode run` holds a reply's text until it knows whether it is the final answer; the TUI and ACP stream it.
             shows_answer_text=session.surface is not SessionSurface.CLI,
+            include_managed_skills=session.surface in (SessionSurface.CLI, SessionSurface.TUI),
             # Only the TUI's chat cards show a sub-agent's answer text; `icode run` and ACP show none of it.
             sub_agent_shows_answer_text=session.surface not in (SessionSurface.CLI, SessionSurface.ACP),
             pause_failed_sub_agents=session.pause_failed_sub_agents,
@@ -365,6 +366,7 @@ async def build_agent(
         result.loop_recorder.on_pre_wire_barrier = checkpoints.persist_barrier
         result.loop_recorder.on_result_checkpoint = checkpoints.save_checkpoint
         result.bindings.inputs.recovery_input_recorder = turn_state.set_current_input
+        result.bindings.pending_retry_note_id = lambda: turn_state.lease.pending_retry.retry.note_message_id
         if preserved_history is not None:
             # Part of the commit, not of the post-commit cleanup below: once the
             # executor is reachable it can be saved, so the conversation must be

@@ -24,6 +24,7 @@ from weakref import WeakSet
 
 from chrys.foundation.events.types import Error, ExecutionChanged, UserRetry
 from chrys.foundation.models.execution import ExecutionSnapshot
+from chrys.foundation.models.plugins import ManagedComponentPin, same_pin_data
 from chrys.service.trajectory.preparation import PreparationOutcome, PreparationTrace
 from chrys.service.trajectory.waits import WaitOutcome, WaitTrace
 
@@ -94,14 +95,31 @@ class RetryInput:
     """The frontend's id for the note (``UserRetry.client_message_id``), echoed on the
     pass's ``TurnStarted``; None for a bare retry, which has no note."""
 
+    shortcut_pin: ManagedComponentPin | None = field(default=None, repr=False)
+    """The opener admitted with this request, even if history changes before dispatch."""
+
+    hook_reminders: tuple[str, ...] = field(default=(), repr=False)
+    """Only the pass that accepts this note may deliver its reminders."""
+
     @property
     def guided(self) -> bool:
         """Whether the retry carries a guidance note."""
         return bool(self.text)
 
     @classmethod
-    def of(cls, event: UserRetry) -> RetryInput:
-        return cls(event.text, event.timestamp, event.client_message_id if event.text else None)
+    def of(cls, event: UserRetry, *, shortcut_pin: object = None) -> RetryInput | None:
+        """Snapshot the opener once. A malformed stored pin must never become native input."""
+        pin = None
+        if shortcut_pin is not None:
+            if not isinstance(shortcut_pin, dict):
+                return None
+            try:
+                pin = ManagedComponentPin.from_dict(shortcut_pin)
+            except AttributeError, KeyError, TypeError, ValueError, OverflowError:
+                return None
+            if not same_pin_data(pin.to_dict(), shortcut_pin):
+                return None
+        return cls(event.text, event.timestamp, event.client_message_id if event.text else None, pin)
 
 
 BARE_RETRY = RetryInput()
@@ -433,16 +451,34 @@ class ExecutionLease:
 
     def open_injection_admission(self, scope: CurrentRunScope) -> CurrentRunInjectionWindow:
         """Open injection admission for the current executor pass."""
-        self.injection_window_generation += 1
+        window = self.reserve_injection_window(scope)
         self.injection_admission_open = self.current_run_scope == scope
+        return window
+
+    def reserve_injection_window(self, scope: CurrentRunScope) -> CurrentRunInjectionWindow:
+        """Retire the previous window without accepting input for an unverified retry."""
+        self.injection_window_generation += 1
+        self.injection_admission_open = False
         return CurrentRunInjectionWindow(
             run_generation=scope.run_generation,
             window_generation=self.injection_window_generation,
         )
 
+    def admit_retry_injections(self, window: CurrentRunInjectionWindow) -> None:
+        """Only the verified, uninterrupted retry may open its reserved window."""
+        task = self.run_task
+        if (
+            task is not None
+            and task is asyncio.current_task()
+            and task not in self._pre_executor_interrupt_tasks
+            and self._matches_injection_window(window)
+        ):
+            self.injection_admission_open = True
+
     def close_injection_admission(self, scope: CurrentRunScope) -> None:
         """Close injection admission for *scope* if it is current."""
         if self.current_run_scope == scope:
+            self.injection_window_generation += 1
             self.injection_admission_open = False
 
     def capture_current_injection_window(self, scope: CurrentRunScope) -> CurrentRunInjectionWindow | None:
@@ -456,10 +492,12 @@ class ExecutionLease:
 
     def is_injection_admission_current(self, window: CurrentRunInjectionWindow) -> bool:
         """Return whether *window* still admits active-turn injection."""
+        return self.injection_admission_open and self._matches_injection_window(window)
+
+    def _matches_injection_window(self, window: CurrentRunInjectionWindow) -> bool:
         scope = self.current_run_scope
         return (
-            self.injection_admission_open
-            and scope is not None
+            scope is not None
             and scope.run_generation == window.run_generation
             and self.injection_window_generation == window.window_generation
         )
@@ -513,7 +551,7 @@ class ExecutionLease:
         self,
         admission: PromptAdmissionScope,
         *,
-        reminder_scope: CurrentRunReminderScope,
+        make_reminder_scope: Callable[[], CurrentRunReminderScope],
         make_task: Callable[[CurrentRunScope, CurrentRunInjectionWindow], asyncio.Task[None]],
     ) -> RetryPromotionResult:
         """Promote an exact retry admission into a task."""
@@ -521,8 +559,8 @@ class ExecutionLease:
             return RetryPromotionResult(outcome="stale")
         if self.run_task is not None and not self.run_task.done():
             return RetryPromotionResult(outcome="invalid")
-        scope = self._retry_scope_for_admission(admission, reminder_scope=reminder_scope)
-        window = self.open_injection_admission(scope)
+        scope = self._retry_scope_for_admission(admission, make_reminder_scope=make_reminder_scope)
+        window = self.reserve_injection_window(scope)
         task = make_task(scope, window)
         self.run_task = task
         self.release_prompt_admission(admission)
@@ -552,7 +590,7 @@ class ExecutionLease:
             self.current_run_scope = None
             self.injection_admission_open = False
 
-    def clear_pending_retry(self, *, outcome: Literal["dropped", "retry_turn"]) -> PendingRetry:
+    def clear_pending_retry(self, *, outcome: Literal["dropped", "retry_turn", "preparation_failed"]) -> PendingRetry:
         """Clear pending retry state and terminalize its preparation scope."""
         pending = self.pending_retry
         if pending.preparation_trace is not None:
@@ -649,6 +687,7 @@ class ExecutionLease:
             self.close_prompt_admission_for_rebuild(prompt_admission_owner)
             self.clear_active_admissions(outcome=PreparationOutcome.OWNER_CHANGED)
         self.clear_pre_admission_preparations()
+        self.injection_window_generation += 1
         self.injection_admission_open = False
         self.disable_pending_retry_dispatch_for_session_transition(old_session_generation)
 
@@ -701,7 +740,7 @@ class ExecutionLease:
         self,
         admission: PromptAdmissionScope,
         *,
-        reminder_scope: CurrentRunReminderScope,
+        make_reminder_scope: Callable[[], CurrentRunReminderScope],
     ) -> CurrentRunScope:
         """Return the retry scope for *admission*, rebinding an existing logical retry scope."""
         current = self.current_run_scope
@@ -723,7 +762,7 @@ class ExecutionLease:
             owner_admission_id=admission.admission_id,
             session_generation=admission.session_generation,
             build_generation=admission.build_generation,
-            reminder_scope=reminder_scope,
+            reminder_scope=make_reminder_scope(),
         )
 
     async def observe_run_task_chain(self, *, propagate_inner_cancel: bool) -> RunTaskDrainOutcome:

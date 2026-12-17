@@ -44,6 +44,7 @@ from chrys.foundation.events.types import (
     Warning,
 )
 from chrys.foundation.i18n import DisplayBlock, msg
+from chrys.foundation.models.plugins import MANAGED_PLUGIN_HISTORY_KEY
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.retry import RetryAttemptInfo
@@ -317,6 +318,7 @@ async def build_agent(
     shows_answer_text: bool = True,
     sub_agent_shows_answer_text: bool = True,
     pause_failed_sub_agents: bool = True,
+    include_managed_skills: bool = False,
 ) -> AgentBuildResult:
     """Build an ``Agent``, ``TurnBindings``, and all supporting infrastructure.
 
@@ -836,6 +838,7 @@ async def build_agent(
             session_dir=effective_session_dir,
             workdir_skills_enabled=settings.workdir_skills_enabled,
             discovery_scope=initialization.skills,
+            include_managed=include_managed_skills,
         )
         if skills_provider is not None:
             context_providers.append(skills_provider)
@@ -1047,13 +1050,26 @@ async def build_agent(
                 workspace_roots=workspace_roots,
             )
         )
+        if any(skill.qualified_route for skill in skill_details):
+            # The request observer runs before tools can use approval reuse, even for a lazy stream.
+            def _mark_managed_catalog(_messages: Sequence[object]) -> None:
+                session.state.setdefault("chrys_history", {})[MANAGED_PLUGIN_HISTORY_KEY] = True
+
+            reminder_middleware.sources.skills.on_delivery = _mark_managed_catalog
+
         approval_policy = ApprovalPolicy(profile.approval, tools=tools)
 
         approval_middleware = await create_approval(
             conversation,
             ApprovalInputs(
                 reuse=ApprovalReuseBinding(
-                    runtime, tools, session_id=session_id, workspace_id=workspace.id if workspace else None
+                    runtime,
+                    tools,
+                    session_id=session_id,
+                    workspace_id=workspace.id if workspace else None,
+                    managed_history=lambda: bool(
+                        session.state.get("chrys_history", {}).get(MANAGED_PLUGIN_HISTORY_KEY)
+                    ),
                 )
                 if session_id or runtime.session_id
                 else None,

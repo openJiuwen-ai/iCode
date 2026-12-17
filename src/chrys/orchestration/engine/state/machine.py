@@ -43,6 +43,7 @@ class Trigger(Enum):
     SHUTDOWN = auto()
     SUB_AGENT_PAUSED = auto()
     SUB_AGENT_RESOLVED = auto()
+    RETRY_WITHDRAWN = auto()
 
 
 # (current_state, trigger) → next_state
@@ -59,6 +60,7 @@ TRANSITIONS: dict[tuple[EngineState, Trigger], EngineState] = {
     (EngineState.RUNNING, Trigger.RUN_FAILED): EngineState.FAILED,
     # Retry queued while still running
     (EngineState.RUNNING, Trigger.RETRY_REQUESTED): EngineState.PENDING_RETRY,
+    (EngineState.PENDING_RETRY, Trigger.RETRY_WITHDRAWN): EngineState.RUNNING,
     # New user message cancels pending retry and starts a new run
     (EngineState.PENDING_RETRY, Trigger.USER_MESSAGE): EngineState.RUNNING,
     # Pending retry auto-starts after current run completes or is interrupted.

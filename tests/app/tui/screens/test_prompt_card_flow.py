@@ -717,8 +717,9 @@ async def test_the_cards_own_agent_switch_does_not_cancel_its_send(
         await wait_for(lambda: sent.texts == ["Review this\n\nx"], pilot=pilot, description="sent after the switch")
         assert _agent_switches(switches) == [("QA", True)]
         assert main._state.runtime.profile_name == "QA"
-        # A switch alone carries no shortcut: there are no commands for the engine to run.
-        assert sent.refs == [None]
+        # Switching agents preserves the local shortcut's origin even without shell commands.
+        path = get_platform().config_dir / "shortcuts" / "zzqa.md"
+        assert sent.refs == [PromptShortcutRef(name="zzqa", path=str(path))]
 
 
 # -- one submit path: Enter and Retry/Continue route a typed shortcut alike ----

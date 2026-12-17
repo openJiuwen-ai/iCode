@@ -13,7 +13,9 @@ import logging
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
+
+    from chrys.kernel import Message
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +31,9 @@ class SkillsSource:
         "</available_skills>"
     )
     """Replaces the catalog once no runtime skill is available."""
+
+    on_delivery: Callable[[Sequence[Message]], None] | None = None
+    """Per-agent callback when a request delivers the catalog."""
 
     def __init__(self, provider: Callable[[], str | None] | None) -> None:
         self._provider = provider

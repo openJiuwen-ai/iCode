@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -289,6 +290,43 @@ def _prepare_skill_paths(
     return paths, warnings
 
 
+def _load_managed_text_skills(
+    config_dir: Path,
+    primary_cwd: str | None,
+) -> tuple[list[Skill], list[SkillProviderWarning]]:
+    """Load authorized text skills without executable scripts."""
+    from chrys.service.plugins.errors import PluginError
+    from chrys.service.plugins.resolver import resolve_effective_view
+
+    warnings: list[SkillProviderWarning] = []
+    try:
+        view = resolve_effective_view(config_dir, primary_cwd=primary_cwd, kind="skill")
+    except PluginError as exc:
+        logger.warning("Managed plugin skills unavailable: %s", exc)
+        warnings.append(SkillProviderWarning(code=exc.code, message=str(exc)))
+        return [], warnings
+
+    warnings.extend(
+        SkillProviderWarning(code=diag.code, message=diag.message)
+        for diag in view.diagnostics
+        if diag.severity == "error"
+    )
+
+    loaded: list[Skill] = []
+    for entry in view.skills:
+        resources = [SkillResource(name=name, content=data) for name, data in entry.resources]
+        loaded.append(
+            Skill(
+                name=entry.alias or entry.skill_name,
+                description=entry.description,
+                content=entry.content,
+                resources=resources,
+                plugin_pin=entry.pin,
+            )
+        )
+    return loaded, warnings
+
+
 async def create_skills_provider(
     config: SkillsConfig,
     runtime: SessionEnvironment | None = None,
@@ -296,6 +334,7 @@ async def create_skills_provider(
     *,
     workdir_skills_enabled: bool = False,
     discovery_scope: SkillDiscoveryScope | None = None,
+    include_managed: bool = False,
 ) -> tuple[ChrysSkillsProvider | None, list[SkillProviderWarning]]:
     """Create a ChrysSkillsProvider from chrys SkillsConfig.
 
@@ -335,6 +374,16 @@ async def create_skills_provider(
             inline_skills.append(skill)
             warnings.extend(inline_warnings)
 
+    managed_skills: list[Skill] = []
+    if include_managed:
+        from chrys.foundation.platform import get_platform
+
+        managed_config_dir = (runtime.platform if runtime else get_platform()).config_dir
+        managed_skills, managed_warnings = await run_abandonable(
+            "icode-managed-skills", _load_managed_text_skills, managed_config_dir, runtime.cwd if runtime else None
+        )
+        warnings.extend(managed_warnings)
+
     runner = SubprocessScriptRunner(timeout=config.script_timeout, runtime=runtime, session_dir=session_dir)
     script_ext = tuple(config.script_extensions)
     tracker = _FileSkillLoadTracker()
@@ -343,8 +392,13 @@ async def create_skills_provider(
         tracker.record(failures)
         merged: list[Skill] = []
         seen: set[str] = set()
-        for skill in (*file_skills, *inline_skills):
+        # Native file skills may refresh across turns; the fixed managed text skills set is
+        # preserved for the build and re-checked for name collisions on every merge.
+        for skill in (*file_skills, *inline_skills, *managed_skills):
             key = skill.name.casefold()
+            if key in seen and skill.plugin_pin:
+                skill = replace(skill, name=skill.model_name)
+                key = skill.name.casefold()
             if key in seen:
                 logger.warning(
                     "Duplicate skill name '%s': skill skipped in favor of existing skill",
@@ -375,6 +429,7 @@ async def create_skills_provider(
             instruction_template=SKILLS_STATIC_PROMPT,
             script_runner=runner,
             warning_drain=tracker.drain,
+            include_managed=include_managed,
         )
     except Exception as exc:
         msg = f"Failed to initialize skills provider: {exc}"
