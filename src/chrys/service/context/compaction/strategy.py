@@ -211,6 +211,8 @@ class CompactionRetrySnapshot:
     # the attempt, and the retry has to run it again.
     turn_boundary_pending: bool = False
     boundary_suspended: bool = False
+    removed_group_ids: frozenset[str] = frozenset()
+    prefix_rewrite_count: int = 0
 
 
 class UnifiedContextStrategy:
@@ -358,6 +360,7 @@ class UnifiedContextStrategy:
         self._detached_deliveries: set[asyncio.Future] = set()
         self._calibration = TokenCalibration(self)
         self._cache_telemetry = PromptCacheTelemetry()
+        self._prefix_rewrite_count = 0
         self._exclusions = ExclusionLedger()
         self._compression = CompressionEngine(self, self._exclusions)
         self._breaker = DropBreakerController(self)
@@ -691,6 +694,8 @@ class UnifiedContextStrategy:
             phase4=phase4,
             turn_boundary_pending=self._turn_boundary_pending,
             boundary_suspended=self._boundary_suspended,
+            removed_group_ids=self._exclusions.snapshot_removed_group_ids(),
+            prefix_rewrite_count=self._prefix_rewrite_count,
         )
 
     def restore_retry_state(
@@ -709,6 +714,8 @@ class UnifiedContextStrategy:
         true (whole-activation rollback of a workflow loop iteration).
         """
         self._exclusions.restore_retry_state(snapshot.anchors)
+        self._exclusions.restore_removed_group_ids(snapshot.removed_group_ids)
+        self._prefix_rewrite_count = snapshot.prefix_rewrite_count
         if self._last_words_state is not None and snapshot.phase4 is not None:
             self._last_words_state.restore_phase4_retry_state(snapshot.phase4)
         if discard_published_folds:
@@ -818,6 +825,7 @@ class UnifiedContextStrategy:
         thrash.  *before_next_request* is a rewrite made outside a request's
         preparation (a fold after the run).
         """
+        self._prefix_rewrite_count += 1
         turns = self._cache_telemetry.note_rewrite(
             head=head,
             turn=self._running_turn_number(),

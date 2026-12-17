@@ -1581,13 +1581,30 @@ def rollback_spill_records(
             else:
                 quota.retire_record_pending_unlink(record.relative_path)
             affected_dirs.add(Path(record.relative_path).parent)
-        _rebuild_manifest_projections(
-            root,
-            live_records=quota.catalog_records_for_directories(affected_dirs),
-            relative_dirs=affected_dirs,
+        try:
+            _rebuild_manifest_projections(
+                root,
+                live_records=quota.catalog_records_for_directories(affected_dirs),
+                relative_dirs=affected_dirs,
+            )
+            _rebuild_scoped_catalog_projections(root, quota=quota, relative_dirs=affected_dirs)
+        except OSError, RuntimeError:
+            # Authoritative tombstones and quota updates already landed; convenience
+            # projection I/O failures must not abort activation rollback.
+            logger.warning("Unable to rebuild spill projections after rollback under %s", root, exc_info=True)
+        durable_directories = {root / relative_dir for relative_dir in affected_dirs}
+        durable_directories.update(
+            root / relative_dir.parent for relative_dir in affected_dirs if _is_scoped_dropped_root(relative_dir.parent)
         )
-        _rebuild_scoped_catalog_projections(root, quota=quota, relative_dirs=affected_dirs)
+        try:
+            _fsync_directory_chains(root, durable_directories)
+        except OSError:
+            logger.warning("Unable to fsync spill directories after rollback under %s", root, exc_info=True)
     return tuple(removed_paths)
+
+
+def _is_safe_scope_segment(segment: str) -> bool:
+    return bool(segment) and segment not in (".", "..")
 
 
 def _is_isolated_workflow_record_path(relative_path: str) -> bool:
@@ -1600,15 +1617,15 @@ def _is_workflow_dropped_root(path: Path) -> bool:
         len(parts) == 5
         and parts[0] == COMPACTIONS_DIR_NAME
         and parts[1] == WORKFLOWS_DIR_NAME
-        and bool(parts[2])
-        and bool(parts[3])
+        and _is_safe_scope_segment(parts[2])
+        and _is_safe_scope_segment(parts[3])
         and parts[4] == DROPPED_DIR_NAME
     )
 
 
 def _is_indexed_catalog_root(path: Path) -> bool:
     """Return whether *path* has a dedicated O(1) catalog-root bucket in :class:`SpillQuota`."""
-    return _is_workflow_dropped_root(path) or path.parts == (COMPACTIONS_DIR_NAME, DROPPED_DIR_NAME)
+    return _safe_dropped_directory_relative_path(path)
 
 
 def _catalog_root_key_for_record_path(relative_path: str) -> str | None:
@@ -1617,9 +1634,9 @@ def _catalog_root_key_for_record_path(relative_path: str) -> str | None:
     if (
         len(parts) > 5
         and parts[0] == COMPACTIONS_DIR_NAME
-        and parts[1] == WORKFLOWS_DIR_NAME
-        and bool(parts[2])
-        and bool(parts[3])
+        and parts[1] in (SUB_AGENTS_DIR_NAME, WORKFLOWS_DIR_NAME)
+        and _is_safe_scope_segment(parts[2])
+        and _is_safe_scope_segment(parts[3])
         and parts[4] == DROPPED_DIR_NAME
     ):
         return f"{parts[0]}/{parts[1]}/{parts[2]}/{parts[3]}/{parts[4]}"
@@ -1651,7 +1668,12 @@ def _validated_catalog_path(root: Path, *, relative_path: Path = CATALOG_RELATIV
         resolved = catalog.resolve(strict=False)
     except (OSError, RuntimeError) as exc:
         raise _UnsafeCatalogPathError(f"Cannot validate spill catalog path: {catalog}") from exc
-    if has_link_component or not parent.is_relative_to(root) or not resolved.is_relative_to(root):
+    if (
+        has_link_component
+        or not parent.is_relative_to(root)
+        or not resolved.is_relative_to(root)
+        or not _safe_dropped_directory_relative_path(resolved.relative_to(root).parent)
+    ):
         raise _UnsafeCatalogPathError(f"Unsafe spill catalog path: {catalog}")
     return catalog
 
@@ -1711,8 +1733,8 @@ def _safe_record_directory_relative_path(path: Path) -> bool:
         len(parts) == 6
         and parts[0] == COMPACTIONS_DIR_NAME
         and parts[1] in (SUB_AGENTS_DIR_NAME, WORKFLOWS_DIR_NAME)
-        and bool(parts[2])
-        and bool(parts[3])
+        and _is_safe_scope_segment(parts[2])
+        and _is_safe_scope_segment(parts[3])
         and parts[4] == DROPPED_DIR_NAME
         and _TURN_DIRECTORY_RE.fullmatch(parts[5]) is not None
     )
@@ -1727,8 +1749,8 @@ def _safe_dropped_directory_relative_path(path: Path) -> bool:
         len(parts) == 5
         and parts[0] == COMPACTIONS_DIR_NAME
         and parts[1] in (SUB_AGENTS_DIR_NAME, WORKFLOWS_DIR_NAME)
-        and bool(parts[2])
-        and bool(parts[3])
+        and _is_safe_scope_segment(parts[2])
+        and _is_safe_scope_segment(parts[3])
         and parts[4] == DROPPED_DIR_NAME
     )
     return main_layout or scoped_layout
@@ -1892,18 +1914,19 @@ def _rebuild_scoped_catalog_projections(
     workflow roots own their own authoritative ``catalog.jsonl`` (kept live and
     unlinked when empty).
     """
+    records_by_root: dict[Path, list[CatalogRecord]] | None = None
     if relative_dirs is not None:
         scoped_roots = {
             relative_dir.parent for relative_dir in relative_dirs if _is_scoped_dropped_root(relative_dir.parent)
         }
         if not scoped_roots:
             return
-        source = quota.live_catalog_records() if live_records is None else live_records
-        records_by_root: dict[Path, list[CatalogRecord]] = {}
-        for record in source:
-            dropped_root = Path(record.relative_path).parent.parent
-            if dropped_root in scoped_roots:
-                records_by_root.setdefault(dropped_root, []).append(record)
+        if live_records is not None:
+            records_by_root = {}
+            for record in live_records:
+                dropped_root = Path(record.relative_path).parent.parent
+                if dropped_root in scoped_roots:
+                    records_by_root.setdefault(dropped_root, []).append(record)
     else:
         source = quota.live_catalog_records() if live_records is None else live_records
         records_by_root = {}
@@ -1928,7 +1951,19 @@ def _rebuild_scoped_catalog_projections(
             continue
         catalog_rel = dropped_root / CATALOG_FILE_NAME
         catalog_path = _validated_catalog_path(root, relative_path=catalog_rel)
-        records = records_by_root.get(dropped_root, ())
+        if records_by_root is None:
+            if (
+                _is_workflow_dropped_root(dropped_root)
+                and catalog_path.is_file()
+                and quota.live_record_count(directory_prefix=dropped_root) > 0
+            ):
+                # Authoritative workflow catalogs already received append-only lines
+                # and tombstones during write/eviction; leave live ones untouched on
+                # incremental batches in O(1) without scanning other catalog roots.
+                continue
+            records: Sequence[CatalogRecord] = quota.catalog_records_under(dropped_root)
+        else:
+            records = records_by_root.get(dropped_root, ())
         if not records:
             catalog_path.unlink(missing_ok=True)
             continue

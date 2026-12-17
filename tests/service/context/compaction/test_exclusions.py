@@ -690,3 +690,23 @@ def test_retry_state_restore_keeps_pre_attempt_anchors() -> None:
     strategy._excluded_anchors = []
     strategy.restore_retry_state(pre_attempt)
     assert tuple(strategy._excluded_anchors) == pre_attempt.anchors
+
+
+def test_retry_state_restore_reverts_removed_group_ids_and_prefix_rewrite_count() -> None:
+    """Whole-attempt rollback must revert _removed_group_ids and _prefix_rewrite_count."""
+    strategy = _make_strategy()
+    strategy._removed_group_ids.add("group_msg_0")
+    strategy._note_prefix_rewrite(head=True)
+    pre_attempt = strategy.snapshot_retry_state()
+    assert pre_attempt.removed_group_ids == frozenset({"group_msg_0"})
+    assert pre_attempt.prefix_rewrite_count == 1
+
+    # Simulate Phase 2/4 removing positional group_msg_2 and rewriting prefix during a rolled-back attempt.
+    strategy._removed_group_ids.add("group_msg_2")
+    strategy._note_prefix_rewrite(head=True)
+    assert "group_msg_2" in strategy._removed_group_ids
+    assert strategy.snapshot_retry_state().prefix_rewrite_count == 2
+
+    strategy.restore_retry_state(pre_attempt, discard_published_folds=True)
+    assert strategy._removed_group_ids == {"group_msg_0"}
+    assert strategy.snapshot_retry_state().prefix_rewrite_count == 1

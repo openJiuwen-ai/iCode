@@ -662,3 +662,116 @@ def test_spill_quota_catalog_root_index_matches_full_scan_across_writes_reclaims
     reloaded.disable_storage()
     assert reloaded.catalog_records_under(node_a_dir) == ()
     assert reloaded.live_record_count(directory_prefix=node_a_dir) == 0
+
+
+def test_rollback_spill_records_tolerates_projection_io_error_and_fsyncs_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-6: Projection rebuild OSError during rollback must not abort rollback; directories are fsynced."""
+    import chrys.service.context.compaction.spill as spill_module
+
+    quota = SpillQuota()
+    turn_dir = workflow_dropped_turn_relative_path("run-rb-err", "coder", 1, scope_id="s1")
+    node_dir = turn_dir.parent
+    result = write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("c1", [("c1", "read_file", {"path": "a.txt"}, "X" * 300, None)])],
+        record_dir=turn_dir,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s-rb-err",
+    )
+    record_rel = result.entries[0].relative_path
+    fsynced: list[set[Path]] = []
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise OSError("manifest locked")
+
+    def _spy_fsync(_root: Path, directories: object) -> None:
+        fsynced.append(set(directories))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(spill_module, "_rebuild_manifest_projections", _boom)
+    monkeypatch.setattr(spill_module, "_fsync_directory_chains", _spy_fsync)
+
+    removed = rollback_spill_records(tmp_path, quota, directory_prefix=node_dir, keep_record_ids=frozenset())
+    assert removed == (record_rel,)
+    assert not (tmp_path / record_rel).exists()
+    assert quota.live_record_count(directory_prefix=node_dir) == 0
+    assert fsynced and (tmp_path / turn_dir) in fsynced[0] and (tmp_path / node_dir) in fsynced[0]
+
+
+def test_incremental_scoped_catalog_projections_do_not_scan_full_session_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-7: Incremental workflow/sub-agent spill writes and rollbacks must use indexed buckets, not live_catalog_records()."""
+    quota = SpillQuota()
+    write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("m1", [("m1", "read_file", {"path": "m1.txt"}, "M" * 300, None)])],
+        record_dir=dropped_turn_relative_path(1),
+        absolute_turn=1,
+        round_number=1,
+        session_id="s-no-scan",
+    )
+
+    def _forbid_full_scan() -> tuple[object, ...]:
+        raise AssertionError("incremental scoped catalog projection must not call live_catalog_records()")
+
+    monkeypatch.setattr(quota, "live_catalog_records", _forbid_full_scan)
+
+    wf_dir = workflow_dropped_turn_relative_path("run-scan", "coder", 1, scope_id="s1")
+    write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("w1", [("w1", "read_file", {"path": "w1.txt"}, "W" * 300, None)])],
+        record_dir=wf_dir,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s-no-scan",
+    )
+    write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("w2", [("w2", "read_file", {"path": "w2.txt"}, "W" * 300, None)])],
+        record_dir=workflow_dropped_turn_relative_path("run-scan", "coder", 2, scope_id="s1"),
+        absolute_turn=2,
+        round_number=1,
+        session_id="s-no-scan",
+    )
+    sub_dir = sub_agent_dropped_turn_relative_path("helper", "inv-1", 1)
+    write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("sa1", [("sa1", "read_file", {"path": "s1.txt"}, "S" * 300, None)])],
+        record_dir=sub_dir,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s-no-scan",
+    )
+    assert (tmp_path / sub_dir.parent / "catalog.jsonl").is_file()
+
+    rollback_spill_records(tmp_path, quota, directory_prefix=wf_dir.parent, keep_record_ids=frozenset())
+    assert not (tmp_path / wf_dir.parent / "catalog.jsonl").exists()
+
+
+def test_validated_catalog_path_rejects_dotdot_segments_in_scoped_layout(tmp_path: Path) -> None:
+    """P2-2: Scoped catalog path validation must reject '.' and '..' scope segments."""
+    from chrys.service.context.compaction.spill import (
+        _safe_dropped_directory_relative_path,
+        _safe_record_directory_relative_path,
+        _UnsafeCatalogPathError,
+        _validated_catalog_path,
+    )
+
+    escaped_wf = Path("compactions/workflows/../../dropped/catalog.jsonl")
+    escaped_sa = Path("compactions/sub_agents/./../dropped/catalog.jsonl")
+    assert _safe_dropped_directory_relative_path(escaped_wf.parent) is False
+    assert _safe_dropped_directory_relative_path(escaped_sa.parent) is False
+    assert _safe_record_directory_relative_path(Path("compactions/workflows/../../dropped/turn001")) is False
+
+    with pytest.raises(_UnsafeCatalogPathError):
+        _validated_catalog_path(tmp_path.resolve(), relative_path=escaped_wf)
+    with pytest.raises(_UnsafeCatalogPathError):
+        _validated_catalog_path(tmp_path.resolve(), relative_path=escaped_sa)

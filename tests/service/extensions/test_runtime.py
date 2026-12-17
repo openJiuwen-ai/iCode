@@ -310,3 +310,64 @@ async def seen(event):
     assert sys.modules["_chrys_extension_resource"].events == [("rebuild", True), "a", "b", "c", ("retry", False), "d"]
     assert events._budget <= extension_events._STEP_SECONDS
     await scope.aclose()
+
+
+async def test_extension_events_activation_boundaries_and_withdraw_clear_attempt_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-1: Committed prior-iteration IDs and withdrawn IDs must not leak via _attempt into rollback_activation."""
+    from chrys.foundation.models.invocations import current_invocation_origin
+    from chrys.kernel import ChatResponse, Message
+
+    install_file_extension(
+        monkeypatch,
+        "resource",
+        _RESOURCE
+        + """
+changes = []
+@extension.on_history_change
+async def changed(event):
+    changes.append((event.reason, tuple(event.invalidated_ids)))
+""",
+    )
+    parts = await assemble_extensions(extension_build(tmp_path), ["resource"], taken=[])
+    scope = parts.new_scope(list(parts.tools))
+    origin = _child("loop-ext")
+    with current_invocation_origin.set(origin):
+        await scope.activate(origin)
+        events = scope.events
+        assert events is not None
+
+        # Iteration 1 emits a reply and commits (end_activation).
+        scope.begin_activation()
+        await events.begin([Message("user", ["iter-1"])])
+        await events.reply(ChatResponse(messages=[Message("assistant", ["ans-1"])]))
+        scope.end_activation()
+
+        # Iteration 2 begins and rolls back BEFORE events.begin(): Iteration 1's reply must NOT be invalidated.
+        scope.begin_activation()
+        await scope.rollback_activation(origin, inputs=("seed-2",))
+        assert sys.modules["_chrys_extension_resource"].changes == []
+
+        # Iteration 2 emits a reply, withdraws it, flushes, then rolls back: withdrawn ID must not be re-invalidated.
+        from chrys.kernel import Content
+        from chrys.service.extension_events import ANSWER_SEGMENT_KEY
+
+        await events.begin([Message("user", ["iter-2"])])
+        await events.reply(
+            ChatResponse(
+                messages=[
+                    Message(
+                        "assistant",
+                        [Content.from_text("ans-2", additional_properties={ANSWER_SEGMENT_KEY: "seg-2"})],
+                    )
+                ]
+            )
+        )
+        reply_ids = tuple(events._attempt)
+        assert len(reply_ids) == 1
+        events.withdraw(("seg-2",))
+        await events.flush_changes()
+        await scope.rollback_activation(origin, inputs=())
+        assert sys.modules["_chrys_extension_resource"].changes == [("withdraw", reply_ids)]
+    await scope.aclose()

@@ -1187,3 +1187,56 @@ async def test_close_loop_sessions_reports_first_error_when_cancelled_by_termina
     assert result.outcome is RunOutcome.CANCELLED
     assert result.reason == "internal_error"
     assert "agent_a close boom" in result.error
+
+
+def test_invalidate_service_session_preserves_handle_after_prior_phase4_and_drops_on_prefix_rewrite() -> None:
+    """P1-5: service_session_id survives clean iterations after prior Phase-4 and drops on any prefix rewrite."""
+    from chrys.foundation.retry import HistorySnapshot
+    from chrys.orchestration.workflows.agent_node import WorkflowAgentShell
+    from chrys.orchestration.workflows.agent_node_build import KernelNodeParts
+    from chrys.service.context.compaction.last_words_state import Phase4RetrySnapshot
+    from chrys.service.context.compaction.strategy import CompactionRetrySnapshot
+
+    class _FakeCompaction:
+        def __init__(self, snap: CompactionRetrySnapshot) -> None:
+            self._snap = snap
+
+        def snapshot_retry_state(self) -> CompactionRetrySnapshot:
+            return self._snap
+
+    # Case A: Iteration k+1 checkpoint captured Iteration k's non-empty phase4 before prepare_turn()
+    # cleared it; Iteration k+1 ran cleanly with no prefix rewrite -> MUST keep service_session_id.
+    prior_phase4 = Phase4RetrySnapshot(last_words="note-from-iter-k", last_words_todo=None, last_words_manifest=())
+    empty_phase4 = Phase4RetrySnapshot(last_words=None, last_words_todo=None, last_words_manifest=())
+    before = CompactionRetrySnapshot(anchors=(), published_fold_count=0, phase4=prior_phase4, prefix_rewrite_count=1)
+    after_clean = CompactionRetrySnapshot(
+        anchors=(), published_fold_count=0, phase4=empty_phase4, prefix_rewrite_count=1
+    )
+
+    backend = SimpleNamespace(service_session_id="resp-live-1")
+    parts = object.__new__(KernelNodeParts)
+    object.__setattr__(parts, "backend", cast(Any, backend))
+    object.__setattr__(parts, "compaction", cast(Any, _FakeCompaction(after_clean)))
+
+    shell = object.__new__(WorkflowAgentShell)
+    shell._loop_session = cast(Any, object())
+    shell._parts = parts
+    shell._activation_checkpoint = cast(
+        Any,
+        SimpleNamespace(
+            history_snapshot=HistorySnapshot(
+                messages=[], compressed_count=0, service_session_id="", caller_state=before
+            )
+        ),
+    )
+
+    shell._invalidate_service_session_if_prefix_rewritten()
+    assert backend.service_session_id == "resp-live-1"
+
+    # Case B: Phase 1/2/3/4 incremented prefix_rewrite_count -> MUST clear service_session_id.
+    after_rewritten = CompactionRetrySnapshot(
+        anchors=(), published_fold_count=0, phase4=empty_phase4, prefix_rewrite_count=2
+    )
+    object.__setattr__(parts, "compaction", cast(Any, _FakeCompaction(after_rewritten)))
+    shell._invalidate_service_session_if_prefix_rewritten()
+    assert backend.service_session_id == ""

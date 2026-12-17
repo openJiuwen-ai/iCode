@@ -133,11 +133,13 @@ class ExtensionEvents:
 
     def begin_activation(self) -> None:
         """Start tracking live events for a workflow loop activation that may roll back whole."""
+        self._attempt.clear()
         self._activation_events = {}
         self._activation_inputs = {}
 
     def end_activation(self) -> None:
         """Stop tracking activation-scoped events after commit or teardown."""
+        self._attempt.clear()
         self._activation_events = None
         self._activation_inputs = None
 
@@ -154,13 +156,10 @@ class ExtensionEvents:
             self.history.withdraw((), inputs=all_inputs)
         if self._activation_inputs is not None:
             self._activation_inputs.clear()
-        live: list[str] = []
+        tracked_events = tuple(self._activation_events) if self._activation_events is not None else ()
         if self._activation_events is not None:
-            live.extend(self._activation_events)
             self._activation_events.clear()
-        for event_id in self._attempt:
-            if event_id not in live:
-                live.append(event_id)
+        live = tuple(dict.fromkeys((*tracked_events, *self._attempt)))
         if live:
             existing = set(self._invalid)
             self._invalid.extend(event_id for event_id in live if event_id not in existing)
@@ -312,6 +311,8 @@ class ExtensionEvents:
 
     async def _flush_changes(self, withdrawn: tuple[str, ...]) -> None:
         if withdrawn:
+            withdrawn_set = set(withdrawn)
+            self._attempt = [event_id for event_id in self._attempt if event_id not in withdrawn_set]
             if self._activation_events is not None:
                 for event_id in withdrawn:
                     self._activation_events.pop(event_id, None)

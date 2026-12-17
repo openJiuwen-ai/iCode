@@ -817,6 +817,7 @@ class WorkflowAgentShell:
             if self._passes and self._activation_checkpoint is not None:
                 self._active_run_input = []
                 self._pass_start_index = 0
+                self._pass_anchor_offset = None
                 self._last_usage_details = {}
                 await self._activation_checkpoint.rollback(
                     self.origin, seed_item_id=self._seed_item_id, reopen_attempt=True
@@ -926,7 +927,10 @@ class WorkflowAgentShell:
         if not isinstance(before, CompactionRetrySnapshot):
             return
         after = self._parts.compaction.snapshot_retry_state()
-        if after.published_fold_count > before.published_fold_count or after.phase4 != before.phase4:
+        if (
+            after.prefix_rewrite_count > before.prefix_rewrite_count
+            or after.published_fold_count > before.published_fold_count
+        ):
             self._parts.backend.service_session_id = ""
 
     def _format_failure_message(self, outcome: Failed) -> str:
