@@ -13,6 +13,7 @@ slice) that temporarily binds to this session while its pass is active.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -277,12 +278,13 @@ class LoopActivationCheckpoint:
 
     async def drain_rollback(self) -> None:
         """Wait for any in-flight spill or extension rollback to settle before releasing the session."""
-        task = self._rollback_task
-        if task is not None and not task.done():
-            await finish_close(task)
         done = self._rollback_done
         if done is not None and not done.is_set():
             await done.wait()
+        task = self._rollback_task
+        if task is not None and not task.done():
+            with contextlib.suppress(Exception):
+                await finish_close(task)
 
     def end_turn(self) -> None:
         """End this activation's current temporary sandbox grants once per attempt; idempotent."""
@@ -306,6 +308,7 @@ class LoopActivationCheckpoint:
         self.parts.reminder.sources.context_warning.restore_armed(self.warning_armed)
         done = asyncio.Event()
         self._rollback_done = done
+        spill_error: BaseException | None = None
         try:
             if (
                 self.resources.spill_quota is not None
@@ -325,11 +328,38 @@ class LoopActivationCheckpoint:
                 self._rollback_task = rollback_task
                 try:
                     await finish_close(rollback_task)
+                except BaseException as exc:
+                    spill_error = exc
                 finally:
                     if self._rollback_task is rollback_task:
                         self._rollback_task = None
             if (scope := self.parts.backend.owner.extension_scope) is not None:
-                await scope.rollback_activation(origin, inputs=(seed_item_id,))
+                ext_task = asyncio.create_task(
+                    scope.rollback_activation(origin, inputs=(seed_item_id,)),
+                    name=f"chrys.workflow.extension_rollback.{self.session.node_id}",
+                )
+                try:
+                    await finish_close(ext_task)
+                except asyncio.CancelledError as exc:
+                    if spill_error is None:
+                        spill_error = exc
+                except Exception as exc:
+                    if spill_error is None:
+                        raise
+                    summary = format_exception_log_summary(exc)
+                    logger.warning(
+                        "workflow loop node %s: extension rollback failed after spill rollback error: %s",
+                        self.session.node_id,
+                        summary,
+                    )
+                    if logger.isEnabledFor(logging.DEBUG):
+                        logger.debug(
+                            "workflow loop node %s: extension rollback traceback:\n%s",
+                            self.session.node_id,
+                            format_exception_traceback_for_log(exc, summary=summary),
+                        )
+            if spill_error is not None:
+                raise spill_error
             if reopen_attempt and self._active:
                 self._turn_open = True
         finally:

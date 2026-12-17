@@ -1240,3 +1240,297 @@ def test_invalidate_service_session_preserves_handle_after_prior_phase4_and_drop
     object.__setattr__(parts, "compaction", cast(Any, _FakeCompaction(after_rewritten)))
     shell._invalidate_service_session_if_prefix_rewritten()
     assert backend.service_session_id == ""
+
+
+async def test_loop_no_value_spill_tombstone_failure_still_notifies_same_node_extension_once(
+    loop_harness: LoopWorkflowHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2: A tombstone OSError during LOOP_NO_VALUE spill rollback must still notify same-node extensions once."""
+    import sys
+    from pathlib import Path
+
+    import chrys.service.context.compaction.spill as spill_module
+    from chrys.kernel import Content, Message
+    from chrys.service.context.compaction.scoped import ScopedGroup
+    from chrys.service.context.compaction.spill import write_spill_batch
+    from tests.support.extensions import install_file_extension
+
+    install_file_extension(
+        monkeypatch,
+        "loop_spill_obs",
+        """
+from chrys.extensions import Extension
+
+extension = Extension()
+recorded_ids = []
+live_ids = set()
+invalidated_batches = []
+
+@extension.on_user_input
+async def on_input(event):
+    recorded_ids.append(event.event_id)
+    live_ids.add(event.event_id)
+
+@extension.after_model
+async def on_reply(event):
+    recorded_ids.append(event.event_id)
+    live_ids.add(event.event_id)
+
+@extension.on_history_change
+async def on_change(event):
+    invalidated_batches.append((event.reason, tuple(event.invalidated_ids)))
+    for eid in event.invalidated_ids:
+        live_ids.discard(eid)
+""",
+    )
+
+    orig_stage = LoopActivationCheckpoint.stage
+    orig_append_catalog = spill_module._append_catalog_line_for
+
+    def _stage_with_real_spill(
+        self: LoopActivationCheckpoint,
+        *,
+        activation_id: str,
+        usage: Any,
+        origin: InvocationOrigin,
+        seed_item_id: str,
+    ) -> StagedLoopCommit:
+        assert self.resources.spill_quota is not None and self.parts.spill_record_dir is not None
+        group = ScopedGroup(
+            "g1",
+            "tool_call",
+            (
+                Message("assistant", [Content.from_function_call("c1", "read_file", arguments={"path": "a.txt"})]),
+                Message("tool", [Content.from_function_result("c1", result="X" * 300)]),
+            ),
+            True,
+        )
+        write_spill_batch(
+            self.resources.session_dir,
+            self.resources.spill_quota,
+            [group],
+            record_dir=self.parts.spill_record_dir / "turn001",
+            absolute_turn=1,
+            round_number=1,
+            session_id="sess-tombstone",
+        )
+        return orig_stage(self, activation_id=activation_id, usage=usage, origin=origin, seed_item_id=seed_item_id)
+
+    def _fail_tombstone(root: Path, payload: dict[str, Any], relative_path: str) -> None:
+        if payload.get("tombstone") is True:
+            raise OSError("tombstone write failed")
+        orig_append_catalog(root, payload, relative_path)
+
+    monkeypatch.setattr(LoopActivationCheckpoint, "stage", _stage_with_real_spill)
+    monkeypatch.setattr(spill_module, "_append_catalog_line_for", _fail_tombstone)
+
+    profile = make_profile(builtins=[])
+    profile.extensions = ["loop_spill_obs"]
+    node_client = MockChatClient(responses=[MockResponse(text="iter1-doomed"), MockResponse(text="must-not-retry")])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
+
+    loop_harness.write(
+        "spill_tombstone_ext_notify",
+        (
+            "from chrys.workflows import WorkflowBuilder\n"
+            "wf = WorkflowBuilder('spill tombstone ext notify')\n"
+            "def body(scope):\n"
+            f"    coder = scope.agent('coder', profile={PROFILE!r}, context_mode='loop')\n"
+            "    sink = scope.python('sink', lambda v: v.text)\n"
+            "    scope.edge(coder, sink, when=lambda _v: False)\n"
+            "    return coder, sink\n"
+            "loop = wf.loop('L', body=body, until=lambda _v: True, max_iterations=2)\n"
+            "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
+        ),
+    )
+
+    host = loop_harness.open_host(
+        profiles=[profile],
+        settings=Settings(model_profile="mock", max_transient_retries=0),
+        allow_user_interaction=True,
+    )
+    async with loop_harness.auto_retry(host, "L", request_prefix="retry-tombstone"):
+        result, _ = await asyncio.wait_for(
+            loop_harness.run_workflow(host, "spill_tombstone_ext_notify", input_text="go"),
+            timeout=ENGINE_TURN_TIMEOUT,
+        )
+    assert host.workflow_session_dir is not None
+    session_dir = host.workflow_session_dir
+
+    ext_mod = sys.modules["_chrys_extension_loop_spill_obs"]
+    all_invalidated = [eid for _reason, batch in ext_mod.invalidated_batches for eid in batch]
+    assert len(ext_mod.recorded_ids) == 2
+    # Every event emitted during the rolled-back activation was invalidated exactly once.
+    assert set(all_invalidated) == set(ext_mod.recorded_ids)
+    assert len(all_invalidated) == len(set(all_invalidated))
+    assert ext_mod.live_ids == set()
+
+    # Original storage OSError still propagated and blocked retry.
+    assert result.outcome is RunOutcome.CANCELLED
+    assert result.reason == "internal_error"
+    assert "tombstone write failed" in result.error
+    assert len(node_client.call_history) == 1
+    records = read_run_events(run_dir(session_dir, result.run_id)).events
+    assert not any(record.event_type == RunRecord.RETRY_KEY for record in records)
+
+
+async def test_cancel_during_spill_rollback_still_delivers_extension_invalidation(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2: Cancelling while awaiting spill rollback must still finish extension invalidation before propagating."""
+    import threading
+
+    spill_entered = threading.Event()
+    release_spill = threading.Event()
+    spill_completed = False
+    ext_rollback_calls: list[tuple[str, ...]] = []
+
+    def _blocking_spill_rollback(*_args: Any, **_kwargs: Any) -> tuple[str, ...]:
+        nonlocal spill_completed
+        spill_entered.set()
+        assert release_spill.wait(timeout=ENGINE_TURN_TIMEOUT)
+        spill_completed = True
+        return ()
+
+    monkeypatch.setattr(loop_session_module, "rollback_spill_records", _blocking_spill_rollback)
+
+    class _TrackedExtensionScope:
+        async def rollback_activation(self, _origin: InvocationOrigin, *, inputs: tuple[str, ...]) -> None:
+            await asyncio.sleep(0)
+            ext_rollback_calls.append(inputs)
+
+        def end_activation(self) -> None:
+            return None
+
+    parts = cast(
+        Any,
+        SimpleNamespace(
+            backend=SimpleNamespace(
+                owner=SimpleNamespace(extension_scope=_TrackedExtensionScope()),
+                restore=lambda *_a, **_kw: None,
+            ),
+            history=SimpleNamespace(recorder=SimpleNamespace(reset=lambda: None)),
+            reminder=SimpleNamespace(
+                sources=SimpleNamespace(context_warning=SimpleNamespace(restore_armed=lambda _a: None))
+            ),
+            approval=SimpleNamespace(end_turn=lambda: None),
+            spill_record_dir=tmp_path / "dropped",
+        ),
+    )
+    cp = LoopActivationCheckpoint(
+        session=cast(Any, SimpleNamespace(node_id="coder")),
+        parts=parts,
+        resources=cast(Any, SimpleNamespace(session_dir=tmp_path, spill_quota=object())),
+        history_snapshot=cast(Any, object()),
+        spill_record_ids=frozenset(),
+        warning_armed=True,
+    )
+    origin = InvocationOrigin(kind="workflow_node", invocation_id="inv-1", session_id="sess-1", parent=None, attempt=1)
+
+    rb_task = asyncio.create_task(cp.rollback(origin, seed_item_id="seed-cancel", reopen_attempt=True))
+    try:
+        await wait_for(
+            lambda: spill_entered.is_set() or rb_task.done(),
+            timeout=ENGINE_TURN_TIMEOUT,
+            description="spill rollback worker thread entered",
+        )
+        assert not rb_task.done()
+        rb_task.cancel()
+        await asyncio.sleep(0)
+        release_spill.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(rb_task, timeout=ENGINE_TURN_TIMEOUT)
+    finally:
+        release_spill.set()
+
+    assert spill_completed is True
+    assert ext_rollback_calls == [("seed-cancel",)]
+    assert cp.rollback_in_flight is False
+    assert cp._turn_open is False
+
+
+async def test_drain_rollback_waits_for_extension_rollback_without_raising_spill_error(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """drain_rollback() must wait for extension invalidation and not re-raise spill OSError into shell._close()."""
+    import threading
+
+    spill_entered = threading.Event()
+    release_spill = threading.Event()
+    ext_entered = asyncio.Event()
+    release_ext = asyncio.Event()
+    ext_finished = False
+
+    def _failing_spill_rollback(*_args: Any, **_kwargs: Any) -> tuple[str, ...]:
+        spill_entered.set()
+        assert release_spill.wait(timeout=ENGINE_TURN_TIMEOUT)
+        raise OSError("tombstone disk error")
+
+    monkeypatch.setattr(loop_session_module, "rollback_spill_records", _failing_spill_rollback)
+
+    class _SlowExtensionScope:
+        async def rollback_activation(self, _origin: InvocationOrigin, *, inputs: tuple[str, ...]) -> None:
+            nonlocal ext_finished
+            assert inputs == ("seed-drain",)
+            ext_entered.set()
+            await release_ext.wait()
+            ext_finished = True
+
+        def end_activation(self) -> None:
+            return None
+
+    parts = cast(
+        Any,
+        SimpleNamespace(
+            backend=SimpleNamespace(
+                owner=SimpleNamespace(extension_scope=_SlowExtensionScope()),
+                restore=lambda *_a, **_kw: None,
+            ),
+            history=SimpleNamespace(recorder=SimpleNamespace(reset=lambda: None)),
+            reminder=SimpleNamespace(
+                sources=SimpleNamespace(context_warning=SimpleNamespace(restore_armed=lambda _a: None))
+            ),
+            approval=SimpleNamespace(end_turn=lambda: None),
+            spill_record_dir=tmp_path / "dropped",
+        ),
+    )
+    cp = LoopActivationCheckpoint(
+        session=cast(Any, SimpleNamespace(node_id="coder")),
+        parts=parts,
+        resources=cast(Any, SimpleNamespace(session_dir=tmp_path, spill_quota=object())),
+        history_snapshot=cast(Any, object()),
+        spill_record_ids=frozenset(),
+        warning_armed=True,
+    )
+    origin = InvocationOrigin(kind="workflow_node", invocation_id="inv-1", session_id="sess-1", parent=None, attempt=1)
+
+    rb_task = asyncio.create_task(cp.rollback(origin, seed_item_id="seed-drain", reopen_attempt=True))
+    try:
+        await wait_for(
+            lambda: spill_entered.is_set() or rb_task.done(),
+            timeout=ENGINE_TURN_TIMEOUT,
+            description="failing spill rollback entered",
+        )
+        drain_task = asyncio.create_task(cp.drain_rollback())
+        await asyncio.sleep(0)
+        assert not drain_task.done()
+
+        # Let spill rollback fail; drain_rollback() must NOT fail early and must stay blocked during ext rollback.
+        release_spill.set()
+        await asyncio.wait_for(ext_entered.wait(), timeout=ENGINE_TURN_TIMEOUT)
+        await asyncio.sleep(0)
+        assert not drain_task.done()
+
+        release_ext.set()
+        # drain_rollback() completes cleanly without re-raising spill's OSError.
+        await asyncio.wait_for(drain_task, timeout=ENGINE_TURN_TIMEOUT)
+        assert ext_finished is True
+        # Meanwhile rollback()'s real caller still receives the original OSError.
+        with pytest.raises(OSError, match="tombstone disk error"):
+            await asyncio.wait_for(rb_task, timeout=ENGINE_TURN_TIMEOUT)
+    finally:
+        release_spill.set()
+        release_ext.set()
+
+    assert cp.rollback_in_flight is False
+    assert cp._turn_open is False
