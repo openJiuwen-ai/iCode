@@ -607,6 +607,10 @@ class LoopNodeSession:
             self._parts.backend.invalidate_active(AbortCause.OWNER_CLOSE.value)
         self._prepared.invalidate_conversations(AbortCause.OWNER_CLOSE.value)
         try:
+            if self._parts is not None:
+                # Revoke this loop node's own temporary sandbox grants before ApprovalMiddleware.close()
+                # detaches its host while the parent chat session may still hold the shared scope.
+                self._parts.approval.end_turn()
             await self._prepared.aclose()
         finally:
             await self._router.drain()

@@ -46,6 +46,8 @@ class SandboxToolCalls:
         # session scope (such as parallel workflow nodes) only expire their own.
         self._owner_id = uuid.uuid4().hex
         rt.hold_scope(self._key)
+        if host.can_request:
+            rt.register_owner(self._key, self._owner_id)
         self._closed = False
 
     async def run(self, context: Any, proceed: Callable[[], Awaitable[None]]) -> None:
@@ -119,12 +121,15 @@ class SandboxToolCalls:
     def end_turn(self) -> None:
         if self._host is not None and self._host.can_request:
             owner_id, self._owner_id = self._owner_id, uuid.uuid4().hex
+            self._rt.register_owner(self._key, self._owner_id)
             self._rt.end_turn(self._key, owner=owner_id)
 
     def close(self) -> None:
         if not self._closed:
             self._closed = True
-            self._host = None
+            host, self._host = self._host, None
+            if host is not None and host.can_request:
+                self._rt.deregister_owner(self._key, self._owner_id)
             self._rt.release_scope(self._key)
 
     def _require_host(self) -> ToolCallHost:

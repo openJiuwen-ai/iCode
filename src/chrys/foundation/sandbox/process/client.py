@@ -34,7 +34,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -737,7 +737,7 @@ class Runtime:
             for path in paths:
                 # Check ancestors, not every previous mention in a large batch.
                 if path in covered or any(str(parent) in covered for parent in Path(path).parents):
-                    self.claim_turn_grants(scope.key, path, access="read")
+                    self.claim_turn_grants(scope.key, path, access="read", workspace_roots=scope.roots)
                     continue
                 if not self.is_private(path) or confine.real(path) != path or not allowed(path):
                     continue
@@ -780,11 +780,30 @@ class Runtime:
             self._refresh_scope(grant.scope_key)
         return grant
 
-    def claim_turn_grants(self, scope_key: str, path: str, *, access: GrantAccess = "read") -> None:
-        """Bind the active owner to any ``turn`` grant in *scope_key* that covers *path*."""
+    def register_owner(self, scope_key: str, owner: str) -> None:
+        """Register an active temporary-grant owner for *scope_key*."""
+        self.grants.register_owner(scope_key, owner)
+
+    def deregister_owner(self, scope_key: str, owner: str) -> None:
+        """Deregister a closed owner without revoking grants still held for live siblings."""
+        self.grants.deregister_owner(scope_key, owner)
+
+    def claim_turn_grants(
+        self,
+        scope_key: str,
+        path: str,
+        *,
+        access: GrantAccess = "read",
+        workspace_roots: Sequence[str] = (),
+    ) -> None:
+        """Bind the active owner to any ``turn`` grant in *scope_key* covering *path* outside *workspace_roots*."""
         owner = _current_grant_owner.get()
-        if owner:
-            self.grants.claim_turn_grants(scope_key, path, owner=owner, access=access)
+        if not owner or not self.grants.has_turn_grants(scope_key):
+            return
+        resolved = confine.real(path)
+        if workspace_roots and any(confine.is_within(resolved, confine.real(root)) for root in workspace_roots):
+            return
+        self.grants.claim_turn_grants(scope_key, resolved, owner=owner, access=access)
 
     def end_turn(self, scope_key: str, *, owner: str | None = None) -> None:
         ended = self.grants.end_turn(scope_key, owner=owner)
@@ -847,7 +866,9 @@ class Runtime:
         except PermissionError as exc:
             self.record_denial(resolved, scope.key, tool, "denied", access="write" if flags & _WRITE_FLAGS else "read")
             raise SandboxDenied(resolved, writing=bool(flags & _WRITE_FLAGS)) from exc
-        self.claim_turn_grants(scope.key, resolved, access="write" if flags & _WRITE_FLAGS else "read")
+        self.claim_turn_grants(
+            scope.key, resolved, access="write" if flags & _WRITE_FLAGS else "read", workspace_roots=scope.roots
+        )
         return fd
 
     def change_scoped(self, scope: policy.Scope, message: dict[str, Any]) -> None:
@@ -857,7 +878,16 @@ class Runtime:
         except PermissionError as exc:
             self.record_denial(str(message["path"]), scope.key, "", "denied", access="write")
             raise SandboxDenied(str(message["path"]), writing=True) from exc
-        self.claim_turn_grants(scope.key, str(message["path"]), access="write")
+        op = str(message.get("op", ""))
+        raw_path = str(message["path"])
+        # Symlink creation writes an entry in the link's parent directory; resolving the newly
+        # created symlink itself would follow its target instead of the granted parent folder.
+        claim_path = (os.path.dirname(raw_path) or raw_path) if op == "symlink" else raw_path
+        self.claim_turn_grants(scope.key, claim_path, access="write", workspace_roots=scope.roots)
+        raw_dest = message.get("dest")
+        if isinstance(raw_dest, str) and raw_dest:
+            dest_claim = (os.path.dirname(raw_dest) or raw_dest) if os.path.islink(raw_dest) else raw_dest
+            self.claim_turn_grants(scope.key, dest_claim, access="write", workspace_roots=scope.roots)
 
     def _on_way_to_config(self, path: str) -> bool:
         return path == str(self.config_dir) or confine.is_within(str(self.config_dir), path)
@@ -872,7 +902,7 @@ class Runtime:
         except PermissionError as exc:
             self.record_denial(resolved, scope.key, tool, "denied")
             raise SandboxDenied(resolved) from exc
-        self.claim_turn_grants(scope.key, resolved, access="read")
+        self.claim_turn_grants(scope.key, resolved, access="read", workspace_roots=scope.roots)
         return fd
 
     def _open_once(self, path: str, flags: int) -> int:

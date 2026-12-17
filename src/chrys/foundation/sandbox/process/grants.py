@@ -85,6 +85,7 @@ class GrantStore:
         self._lock = threading.RLock()
         self._grants: dict[str, Grant] = {}
         self._turn_owners: dict[str, set[str]] = {}
+        self._active_owners: dict[str, set[str]] = {}
         self._dir = state_dir
         self._session_sigs: dict[str, _FileSig] = {}
         self._workdir_sig: _FileSig | object = _UNSET
@@ -280,15 +281,49 @@ class GrantStore:
                     self._turn_owners[grant.id] = {owner}
         return grant
 
+    def register_owner(self, scope_key: str, owner: str) -> None:
+        """Mark *owner* active for *scope_key* so abandoned threads cannot re-claim grants after end_turn."""
+        if not owner:
+            return
+        with self._lock:
+            self._active_owners.setdefault(scope_key, set()).add(owner)
+
+    def deregister_owner(self, scope_key: str, owner: str) -> None:
+        """Mark *owner* inactive for *scope_key* without revoking grants shared with live siblings."""
+        if not owner:
+            return
+        with self._lock:
+            active = self._active_owners.get(scope_key)
+            if active is not None:
+                active.discard(owner)
+
+    def _owner_is_active(self, scope_key: str, owner: str) -> bool:
+        active = self._active_owners.get(scope_key)
+        return active is None or owner in active
+
+    def has_turn_grants(self, scope_key: str) -> bool:
+        """Return whether *scope_key* currently has any owner-tracked ``turn`` grant."""
+        with self._lock:
+            if not self._turn_owners:
+                return False
+            return any(
+                (grant := self._grants.get(grant_id)) is not None
+                and grant.scope_key == scope_key
+                and grant.kind == "turn"
+                for grant_id in self._turn_owners
+            )
+
     def claim_turn_grants(self, scope_key: str, path: str, *, owner: str, access: GrantAccess = "read") -> None:
         """Record *owner* as a live user of any active ``turn`` grant in *scope_key* covering *path*."""
         if not owner:
             return
         with self._lock:
-            if not self._turn_owners:
+            if not self._turn_owners or not self._owner_is_active(scope_key, owner):
                 return
         resolved = confine.real(path)
         with self._lock:
+            if not self._owner_is_active(scope_key, owner):
+                return
             for grant_id, owners in self._turn_owners.items():
                 grant = self._grants.get(grant_id)
                 if (
@@ -341,11 +376,15 @@ class GrantStore:
     def end_turn(self, scope_key: str, *, owner: str | None = None) -> list[Grant]:
         with self._lock:
             if owner is None:
+                self._active_owners.pop(scope_key, None)
                 ended = [g for g in self._grants.values() if g.scope_key == scope_key and g.kind in _TEMPORARY]
                 for grant in ended:
                     del self._grants[grant.id]
                     self._turn_owners.pop(grant.id, None)
                 return ended
+            active = self._active_owners.get(scope_key)
+            if active is not None:
+                active.discard(owner)
             ended = []
             for grant in list(self._grants.values()):
                 if grant.scope_key != scope_key or grant.kind not in _TEMPORARY:
