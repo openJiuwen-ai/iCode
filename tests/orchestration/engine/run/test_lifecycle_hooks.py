@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -19,6 +18,7 @@ from chrys.foundation.events.types import (
     AgentRuntimeDetails,
     AgentRuntimeUpdated,
     Error,
+    PromptShortcutRef,
     RuntimeModelDetails,
     RuntimeSkillDetails,
     UserInject,
@@ -29,6 +29,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.i18n import DisplayBlock, DisplayPath
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.plugins import BindingRef, ComponentRef, ConsumerPath, ManagedComponentPin
 from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.trajectory.context import TrajectoryContext
 from chrys.foundation.trajectory.event_types import EventType
@@ -47,7 +48,6 @@ from chrys.service.hooks.schema import HookConfig, HookDecision, HookExecution, 
 from chrys.service.session.history import FreshTurnCleanup
 from chrys.service.skills.model import SkillProviderWarning
 from chrys.service.trajectory.preparation import PreparationOutcome
-from chrys.service.trajectory.waits import WaitOutcome
 from tests.service.trajectory._fakes import FakeSink, make_context
 from tests.support.components import make_current, make_hooks, make_turn_state
 from tests.support.event_capture import assert_display_message
@@ -185,6 +185,9 @@ class _SkillsProvider:
         self._skills = skills
         self.refresh_calls = 0
 
+    def managed_pins(self) -> None:
+        return None
+
     async def refresh_context(self) -> list[Warning]:
         self.refresh_calls += 1
         return []
@@ -260,17 +263,22 @@ class _Fsm:
         self.transitions.append(trigger)
         if trigger == Trigger.RETRY_REQUESTED:
             self.state = EngineState.PENDING_RETRY
-        elif trigger == Trigger.RETRY_STARTED or trigger == Trigger.USER_MESSAGE:
+        elif trigger in (Trigger.RETRY_STARTED, Trigger.RETRY_WITHDRAWN, Trigger.USER_MESSAGE):
             self.state = EngineState.RUNNING
         elif trigger == Trigger.RUN_FAILED:
             self.state = EngineState.FAILED
 
 
 class _History:
+    is_bound = False
+
     def __init__(self) -> None:
         self.removed_trailing_markers = 0
         self.prepared_fresh_turns = 0
         self.messages: list[Message] = []
+
+    def retry_shortcut_pin(self) -> None:
+        return None
 
     def remove_trailing_markers(self) -> None:
         self.removed_trailing_markers += 1
@@ -384,6 +392,7 @@ class _Host:
         self.session.workspace = None
         self._trajectory_recorder = _TrajectoryRecorder()
         self.retry_texts: list[str] = []
+        self.retry_reminders: list[tuple[str, ...]] = []
         self.run_texts: list[str] = []
         self.run_started = asyncio.Event()
         self.finish_runs = asyncio.Event()
@@ -396,6 +405,7 @@ class _Host:
 
     async def retry_and_save(self, retry: RetryInput, **_kwargs: object) -> None:
         self.retry_texts.append(retry.text)
+        self.retry_reminders.append(retry.hook_reminders)
 
 
 class _TrajectoryRecorder:
@@ -815,7 +825,8 @@ async def test_user_retry_text_allowed_by_user_prompt_submit_hook() -> None:
     assert host.retry_texts == ["continue with note"]
     assert host._history.removed_trailing_markers == 1
     assert host._fsm.transitions == [Trigger.RETRY_STARTED]
-    assert host.current.loaded.reminder_middleware.queued == [(["remember this"], False)]
+    assert host.retry_reminders == [("remember this",)]
+    assert host.current.loaded.reminder_middleware.queued == []
     assert host.session.hook_manager.payloads[0]["injected"] is True
 
 
@@ -883,6 +894,26 @@ async def test_user_retry_text_refreshes_runtime_skills_without_active_target() 
 
 
 @pytest.mark.asyncio
+async def test_expired_retry_admission_preserves_terminal_state_and_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = _Host(decision=HookDecision())
+    lease = host._turn_state.lease
+
+    async def expire(_skills: RuntimeSkillRefresher, _pin: object = None) -> bool:
+        lease.clear_active_admissions(outcome=PreparationOutcome.OWNER_CHANGED)
+        return True
+
+    monkeypatch.setattr(RuntimeSkillRefresher, "verify_managed_pins", expire)
+    event = UserRetry()
+    await on_user_retry(host, event)
+
+    assert event.accepted is False
+    assert lease.run_task is None
+    assert host._fsm.state is EngineState.INTERRUPTED
+    assert host._history.removed_trailing_markers == 0
+    assert not host.current.loaded.reminder_middleware._scopes
+
+
+@pytest.mark.asyncio
 async def test_user_retry_discards_promoted_task_if_deferred_retry_note_commit_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -901,7 +932,7 @@ async def test_user_retry_discards_promoted_task_if_deferred_retry_note_commit_f
     await on_user_retry(host, UserRetry(text="continue with note"))
 
     assert host._turn_state.lease.run_task is None
-    assert host._turn_state.lease.run_task is None
+    assert host._history.removed_trailing_markers == 0
     assert host._turn_state.lease.current_run_scope is None
     assert host._fsm.state is EngineState.FAILED
     assert host._fsm.transitions == [Trigger.RETRY_STARTED, Trigger.RUN_FAILED]
@@ -909,6 +940,55 @@ async def test_user_retry_discards_promoted_task_if_deferred_retry_note_commit_f
     assert host.current.loaded.reminder_middleware.queued == []
     assert sink.only(EventType.PREPARATION_FINISHED).payload["outcome"] == PreparationOutcome.PREPARATION_FAILED
     sink.assert_operations_settled()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["immediate", "queued", "injection"])
+async def test_skill_commit_failure_withdraws_input(route: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    active = route != "immediate"
+    host = _Host(decision=HookDecision(), executor_running=active)
+    sink = FakeSink()
+    host._trajectory_recorder = _TrajectoryRecorder(make_context(sink))
+    provider = _StagedSkillsProvider([])
+    install_loaded_agent(host, skills_provider=provider)
+
+    def fail_commit(_staged: _StagedRefresh) -> None:
+        raise RuntimeError("provider commit failed")
+
+    def unexpected_catalog_update(_target: CurrentRunReminderTarget, _catalog: str | None) -> bool:
+        pytest.fail("A failed refresh must not replace the current skill catalog")
+
+    monkeypatch.setattr(provider, "commit_context_refresh", fail_commit)
+    host.current.loaded.reminder_middleware.set_skill_catalog_for_current_run = unexpected_catalog_update
+    if active:
+        _install_active_run(host)
+    lease = host._turn_state.lease
+    original = lease.run_task
+    try:
+        if route == "injection":
+            results: list[UserInjectResult] = []
+
+            async def record_result(event: UserInjectResult) -> None:
+                results.append(event)
+
+            await host._bus.subscribe(UserInjectResult, record_result)
+            await on_user_inject(host, UserInject(text="add context", injection_id="note"))
+            assert [(r.injection_id, r.consumed) for r in results] == [("note", False)]
+            assert host.current.loaded.bindings.injected == []
+            assert host.current.loaded.bindings.approval_context == []
+        else:
+            event = UserRetry(text="try again")
+            await on_user_retry(host, event)
+            assert event.accepted is False
+        assert provider.stage_calls == 1
+        assert lease.run_task is original
+        assert lease.pending_retry.owner_admission_id is None
+        assert host._history.removed_trailing_markers == 0
+        assert host._fsm.state is (EngineState.RUNNING if active else EngineState.FAILED)
+        assert sink.only(EventType.PREPARATION_FINISHED).payload["outcome"] == PreparationOutcome.PREPARATION_FAILED
+        sink.assert_operations_settled()
+    finally:
+        await _cancel_active_run(host)
 
 
 @pytest.mark.asyncio
@@ -942,7 +1022,7 @@ async def test_user_retry_text_aborts_when_ordinary_owner_changes_during_hook() 
 
 
 @pytest.mark.asyncio
-async def test_active_user_retry_text_uses_scoped_current_run_reminders() -> None:
+async def test_queued_retry_keeps_note_reminders_out_of_the_running_pass() -> None:
     host = _Host(decision=HookDecision(system_reminders=["remember this"]), executor_running=True)
     _install_active_run(host)
 
@@ -953,13 +1033,46 @@ async def test_active_user_retry_text_uses_scoped_current_run_reminders() -> Non
 
     assert host._turn_state.lease.pending_retry.retry.text == "continue with note"
     assert host._fsm.transitions == [Trigger.RETRY_REQUESTED]
-    assert host.current.loaded.reminder_middleware.queued == [(["remember this"], False)]
+    assert host._turn_state.lease.pending_retry.retry.hook_reminders == ("remember this",)
+    assert host.current.loaded.reminder_middleware.queued == []
     assert host.session.hook_manager.payloads[0]["injected"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_verification", [False, True])
+async def test_pending_retry_rejects_another_note_before_hooks_and_skill_refresh(
+    during_verification: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = _Host(decision=HookDecision(), executor_running=True)
+    provider = _StagedSkillsProvider([])
+    install_loaded_agent(host, skills_provider=provider)
+    _install_active_run(host)
+    queued, duplicate = UserRetry(text="queued"), UserRetry(text="duplicate")
+
+    async def verify(_skills: RuntimeSkillRefresher, _pin: object = None) -> bool:
+        if queued.accepted is None:
+            await on_user_retry(host, queued)
+        return True
+
+    try:
+        if during_verification:
+            monkeypatch.setattr(RuntimeSkillRefresher, "verify_managed_pins", verify)
+        else:
+            await on_user_retry(host, queued)
+        await on_user_retry(host, duplicate)
+        assert queued.accepted and duplicate.accepted is False
+        assert host._turn_state.lease.pending_retry.retry.text == "queued"
+        assert [payload["text"] for payload in host.session.hook_manager.payloads] == ["queued"]
+        assert provider.stage_calls == provider.commit_calls == 1
+    finally:
+        await _cancel_active_run(host)
 
 
 @pytest.mark.asyncio
 async def test_post_install_pending_retry_validation_keeps_specific_terminal_outcome() -> None:
     host = _Host(decision=HookDecision(system_reminders=["remember this"]), executor_running=True)
+    provider = _StagedSkillsProvider([])
+    install_loaded_agent(host, skills_provider=provider)
     sink = FakeSink()
     host._trajectory_recorder = _TrajectoryRecorder(make_context(sink))
     _install_active_run(host)
@@ -970,12 +1083,24 @@ async def test_post_install_pending_retry_validation_keeps_specific_terminal_out
         validity_checks += 1
         return validity_checks == 1
 
+    catalogs: list[str | None] = []
+
+    def record_catalog(_target: CurrentRunReminderTarget, catalog: str | None) -> bool:
+        catalogs.append(catalog)
+        return True
+
     host.current.loaded.reminder_middleware.is_current_run_target_valid = valid_once
+    host.current.loaded.reminder_middleware.set_skill_catalog_for_current_run = record_catalog
+    event = UserRetry(text="continue with note")
     try:
-        await on_user_retry(host, UserRetry(text="continue with note"))
+        await on_user_retry(host, event)
     finally:
         await _cancel_active_run(host)
 
+    assert not event.accepted
+    assert provider.stage_calls == 1 and provider.commit_calls == 0
+    assert catalogs == []
+    assert host._fsm.state is EngineState.RUNNING
     assert host._turn_state.lease.pending_retry == PendingRetry()
     assert sink.only(EventType.PREPARATION_FINISHED).payload["outcome"] == PreparationOutcome.PREPARATION_FAILED
     sink.assert_operations_settled()
@@ -1017,7 +1142,8 @@ async def test_user_retry_text_when_executor_finishes_during_hook_keeps_scoped_r
         host.session.hook_manager.release.set()
         await task
         assert host.retry_texts == ["continue after stale"]
-        assert host.current.loaded.reminder_middleware.queued == [(["stale retry note"], False)]
+        assert host.retry_reminders == [("stale retry note",)]
+        assert host.current.loaded.reminder_middleware.queued == []
     finally:
         host.session.hook_manager.release.set()
         await _cancel_active_run(host)
@@ -1053,7 +1179,8 @@ async def test_user_retry_text_after_finalization_expires_scope_keeps_retry_remi
         await host._turn_state.lease.run_task
 
         assert host.retry_texts == ["continue after finalized"]
-        assert host.current.loaded.reminder_middleware.queued == [(["finalized retry note"], False)]
+        assert host.retry_reminders == [("finalized retry note",)]
+        assert host.current.loaded.reminder_middleware.queued == []
         assert host._fsm.transitions == [Trigger.RETRY_STARTED]
     finally:
         release_run.set()
@@ -1244,6 +1371,96 @@ async def test_user_inject_allowed_by_user_prompt_submit_hook() -> None:
 
 
 @pytest.mark.asyncio
+async def test_managed_shortcut_arguments_keep_command_examples_literal(monkeypatch: pytest.MonkeyPatch) -> None:
+    host = _Host(decision=HookDecision())
+    pin = ManagedComponentPin(
+        execution_scope="user",
+        auth_scope="user",
+        component_ref=ComponentRef("demo/docs", "local", "shortcut/explain"),
+        binding_ref=BindingRef("user", ConsumerPath("discovery:demo/docs:shortcut/explain")),
+        revision="v1",
+        tree_sha256="a" * 64,
+        grant_id="gr_example",
+        activation_generation=1,
+        state_generation="generation",
+    )
+
+    async def verify(_skills: RuntimeSkillRefresher, candidate: ManagedComponentPin | None = None) -> bool:
+        return candidate == pin
+
+    monkeypatch.setattr(RuntimeSkillRefresher, "verify_managed_pins", verify)
+    ref = PromptShortcutRef("explain", "example.md", plugin_pin=pin, typed_text="/explain !`pwd`")
+    event = UserMessage(text="Explain !`pwd`", prompt_shortcut=ref)
+    host.finish_runs.set()
+    await on_user_message(host, event)
+
+    assert event.started_turn
+    assert host._turn_state.lease.run_task is not None
+    await host._turn_state.lease.run_task
+    assert host.run_texts == ["Explain !`pwd`"]
+    assert host._turn_state.active_shortcut_pin == pin
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["prompt", "guided", "bare"])
+async def test_stop_during_initial_plugin_check_prevents_submission(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    host = _Host(decision=HookDecision())
+    checked = False
+
+    async def interrupt(_skills: RuntimeSkillRefresher, _pin: object = None) -> bool:
+        nonlocal checked
+        checked = True
+        host._turn_state.input_operations.invalidate_all("interrupted")
+        return True
+
+    monkeypatch.setattr(RuntimeSkillRefresher, "verify_managed_pins", interrupt)
+    if kind == "prompt":
+        message = UserMessage(text="new request")
+        await on_user_message(host, message)
+        assert not message.started_turn
+    else:
+        retry = UserRetry(text="try again" if kind == "guided" else "")
+        await on_user_retry(host, retry)
+        assert retry.accepted is False
+
+    assert checked
+    assert not host.session.hook_manager.payloads
+    assert host._turn_state.lease.run_task is None
+    assert host._turn_state.lease.active_admission_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_injection_rechecks_plugin_grants_before_committing_staged_skills(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _Host(decision=HookDecision(system_reminders=["unsent note"]), executor_running=True)
+    sink = FakeSink()
+    host._trajectory_recorder = _TrajectoryRecorder(make_context(sink))
+    provider = _StagedSkillsProvider([])
+    install_loaded_agent(host, skills_provider=provider)
+    errors = await _collect_errors(host._bus)
+
+    async def revoked(_skills: RuntimeSkillRefresher, _pin: object = None) -> bool:
+        return provider.stage_calls == 0
+
+    monkeypatch.setattr(RuntimeSkillRefresher, "verify_managed_pins", revoked)
+    _install_active_run(host)
+    try:
+        await on_user_inject(host, UserInject(text="additional context"))
+        assert host._fsm.state is EngineState.RUNNING
+        assert [(error.code, error.refused_input) for error in errors] == [("plugin_build_stale", "injection")]
+        assert sink.only(EventType.PREPARATION_FINISHED).payload["outcome"] == PreparationOutcome.REJECTED
+        sink.assert_operations_settled()
+        assert provider.stage_calls == 1
+        assert provider.commit_calls == 0
+        assert host.current.loaded.bindings.injected == []
+        assert host.current.loaded.bindings.approval_context == []
+        assert host.current.loaded.reminder_middleware.queued == []
+    finally:
+        await _cancel_active_run(host)
+
+
+@pytest.mark.asyncio
 async def test_user_inject_abandoned_when_turn_ends_before_queue() -> None:
     # FSM not running by the time we reach the queue call (the turn finished during
     # the hook/skill awaits). The text must be dropped, not queued for the next turn.
@@ -1400,400 +1617,6 @@ async def test_user_message_fallback_injection_stale_owner_after_hook_suppresses
 
 
 @pytest.mark.asyncio
-async def test_fresh_user_message_waits_while_prompt_admission_closed() -> None:
-    host = _Host(decision=HookDecision())
-    host._fsm.state = EngineState.IDLE
-    host._turn_state.lease.close_prompt_admission_for_rebuild("rebuild")
-
-    task = asyncio.create_task(on_user_message(host, UserMessage(text="fresh after rebuild")))
-    try:
-        await asyncio.sleep(0)
-        assert not task.done()
-        assert host.run_texts == []
-        assert host.session.hook_manager.payloads == []
-
-        host._turn_state.lease.reopen_prompt_admission_after_rebuild("rebuild")
-        await asyncio.wait_for(task, timeout=5.0)
-        await asyncio.wait_for(host.run_started.wait(), timeout=5.0)
-
-        assert [payload["text"] for payload in host.session.hook_manager.payloads] == ["fresh after rebuild"]
-        assert host.run_texts == ["fresh after rebuild"]
-    finally:
-        host._turn_state.lease.reopen_prompt_admission_after_rebuild("rebuild")
-        host.finish_runs.set()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-        current_task = host._turn_state.lease.run_task
-        if current_task is not None and not current_task.done():
-            current_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await current_task
-
-
-@pytest.mark.asyncio
-async def test_fresh_user_message_reopens_preparation_in_new_session_after_transition_sweep() -> None:
-    host = _Host(decision=HookDecision(blocked=True, block_reason="hook 'guard' blocked: inspected after transition"))
-    host._fsm.state = EngineState.IDLE
-    host.session.hook_manager = _BlockingPromptHookManager(host.session.hook_manager.decision)
-    old_sink = FakeSink()
-    new_sink = FakeSink()
-    host._trajectory_recorder = _TrajectoryRecorder(make_context(old_sink))
-    owner = "session:test-resume:1"
-    host._turn_state.lease.close_prompt_admission_for_rebuild(owner)
-    gate_entered = asyncio.Event()
-    wait_for_prompt_admission_open = host._turn_state.lease.wait_for_prompt_admission_open
-
-    async def observed_prompt_gate() -> None:
-        gate_entered.set()
-        await wait_for_prompt_admission_open()
-
-    host._turn_state.lease.wait_for_prompt_admission_open = observed_prompt_gate  # type: ignore[method-assign]
-    task = asyncio.create_task(on_user_message(host, UserMessage(text="fresh in the new session")))
-    try:
-        await asyncio.wait_for(gate_entered.wait(), timeout=5.0)
-        old_entry = next(iter(host._turn_state.lease.pre_admission_preparations.values()))
-        old_preparation = old_entry.preparation
-        assert old_entry.current_wait is not None
-
-        host._turn_state.lease.invalidate_for_session_transition_pre_shutdown(
-            old_session_generation=host.permits.session_generation,
-            prompt_admission_owner=owner,
-        )
-        assert old_preparation.finished_state is True
-        assert old_sink.only(EventType.PREPARATION_FINISHED).payload["outcome"] == PreparationOutcome.OWNER_CHANGED
-        assert WaitOutcome.CANCELLED in [
-            draft.payload["outcome"] for draft in old_sink.of_type(EventType.WAIT_FINISHED)
-        ]
-        old_sink.assert_operations_settled()
-
-        host.permits.session_generation += 1
-        host.session.session_id = "s2"
-        host._trajectory_recorder._context = make_context(new_sink)
-        host._turn_state.lease.reopen_prompt_admission_after_rebuild(owner)
-        await asyncio.wait_for(host.session.hook_manager.entered.wait(), timeout=5.0)
-
-        admission = next(iter(host._turn_state.lease.active_admissions.values()))
-        new_preparation = admission.preparation_trace
-        assert new_preparation is not None
-        assert new_preparation is not old_preparation
-        assert new_preparation.finished_state is False
-        assert new_preparation.context.sink is new_sink
-        assert new_sink.only(EventType.PREPARATION_STARTED).operation_id == new_preparation.operation_id
-        assert old_preparation.operation_id not in {draft.operation_id for draft in new_sink.drafts}
-        assert admission.session_generation == host.permits.session_generation
-
-        host.session.hook_manager.release.set()
-        await asyncio.wait_for(task, timeout=5.0)
-        assert new_sink.only(EventType.PREPARATION_FINISHED).payload["outcome"] == PreparationOutcome.REJECTED
-        new_sink.assert_operations_settled()
-    finally:
-        host._turn_state.lease.reopen_prompt_admission_after_rebuild(owner)
-        host.session.hook_manager.release.set()
-        if not task.done():
-            task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-
-
-@pytest.mark.asyncio
-async def test_fresh_user_message_waits_while_prompt_admission_closed_before_executor_ready() -> None:
-    host = _Host(decision=HookDecision())
-    host._fsm.state = EngineState.IDLE
-    install_loaded_agent(host, loaded=None)
-    host._turn_state.lease.close_prompt_admission_for_rebuild("rebuild")
-    errors = await _collect_errors(host._bus)
-
-    task = asyncio.create_task(on_user_message(host, UserMessage(text="fresh after startup rebuild")))
-    try:
-        await asyncio.sleep(0)
-        assert not task.done()
-        assert errors == []
-        assert host.run_texts == []
-        assert host.session.hook_manager.payloads == []
-
-        install_loaded_agent(host, bindings=_Executor())
-        host._turn_state.lease.reopen_prompt_admission_after_rebuild("rebuild")
-        await asyncio.wait_for(task, timeout=5.0)
-        await asyncio.wait_for(host.run_started.wait(), timeout=5.0)
-
-        assert errors == []
-        assert [payload["text"] for payload in host.session.hook_manager.payloads] == ["fresh after startup rebuild"]
-        assert host.run_texts == ["fresh after startup rebuild"]
-    finally:
-        host._turn_state.lease.reopen_prompt_admission_after_rebuild("rebuild")
-        host.finish_runs.set()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-        current_task = host._turn_state.lease.run_task
-        if current_task is not None and not current_task.done():
-            current_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await current_task
-
-
-@pytest.mark.asyncio
-async def test_user_retry_waits_while_prompt_admission_closed() -> None:
-    host = _Host(decision=HookDecision())
-    host._turn_state.lease.close_prompt_admission_for_rebuild("rebuild")
-
-    task = asyncio.create_task(on_user_retry(host, UserRetry(text="retry after rebuild")))
-    try:
-        await asyncio.sleep(0)
-        assert not task.done()
-        assert host.retry_texts == []
-        assert host.session.hook_manager.payloads == []
-
-        host._turn_state.lease.reopen_prompt_admission_after_rebuild("rebuild")
-        await asyncio.wait_for(task, timeout=5.0)
-        current_task = host._turn_state.lease.run_task
-        if current_task is not None:
-            await asyncio.wait_for(current_task, timeout=5.0)
-
-        assert [payload["text"] for payload in host.session.hook_manager.payloads] == ["retry after rebuild"]
-        assert host.retry_texts == ["retry after rebuild"]
-    finally:
-        host._turn_state.lease.reopen_prompt_admission_after_rebuild("rebuild")
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-
-
-@pytest.mark.asyncio
-async def test_user_retry_waits_while_prompt_admission_closed_before_executor_ready() -> None:
-    host = _Host(decision=HookDecision())
-    install_loaded_agent(host, loaded=None)
-    host._turn_state.lease.close_prompt_admission_for_rebuild("rebuild")
-
-    task = asyncio.create_task(on_user_retry(host, UserRetry(text="retry after startup rebuild")))
-    try:
-        await asyncio.sleep(0)
-        assert not task.done()
-        assert host.retry_texts == []
-        assert host.session.hook_manager.payloads == []
-
-        install_loaded_agent(host, bindings=_Executor())
-        host._turn_state.lease.reopen_prompt_admission_after_rebuild("rebuild")
-        await asyncio.wait_for(task, timeout=5.0)
-        current_task = host._turn_state.lease.run_task
-        if current_task is not None:
-            await asyncio.wait_for(current_task, timeout=5.0)
-
-        assert [payload["text"] for payload in host.session.hook_manager.payloads] == ["retry after startup rebuild"]
-        assert host.retry_texts == ["retry after startup rebuild"]
-    finally:
-        host._turn_state.lease.reopen_prompt_admission_after_rebuild("rebuild")
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-
-
-@pytest.mark.asyncio
-async def test_prompt_admission_concurrent_fresh_user_message_waits_before_second_hook_then_routes_once() -> None:
-    host = _Host(decision=HookDecision())
-    host._fsm.state = EngineState.IDLE
-    host.session.hook_manager = _BlockingPromptHookManager(HookDecision())
-    first = asyncio.create_task(on_user_message(host, UserMessage(text="first fresh")))
-    try:
-        await asyncio.wait_for(host.session.hook_manager.entered.wait(), timeout=5.0)
-        second = asyncio.create_task(on_user_message(host, UserMessage(text="second fresh")))
-        try:
-            await asyncio.sleep(0)
-            assert [payload["text"] for payload in host.session.hook_manager.payloads] == ["first fresh"]
-        finally:
-            host.session.hook_manager.release.set()
-            await asyncio.wait_for(asyncio.gather(first, second), timeout=5.0)
-            host.finish_runs.set()
-
-        assert [payload["injected"] for payload in host.session.hook_manager.payloads] == [False, True]
-        # The prompt hook is shown the instructions the model will read, not just the message.
-        assert all("system_prompt" in payload for payload in host.session.hook_manager.payloads)
-        assert host.run_texts == ["first fresh"]
-        assert host.current.loaded.bindings.injected == ["second fresh"]
-        assert host._turn_state.lease.current_run_scope is not None
-        assert host._turn_state.lease.current_run_scope.owner_admission_id == 1
-    finally:
-        host.session.hook_manager.release.set()
-        host.finish_runs.set()
-        with contextlib.suppress(asyncio.CancelledError):
-            await first
-
-
-@pytest.mark.asyncio
-async def test_prompt_admission_post_hook_promotion_conflict_rejects_without_reroute() -> None:
-    host = _Host(decision=HookDecision())
-    host._fsm.state = EngineState.IDLE
-    host.session.hook_manager = _BlockingPromptHookManager(HookDecision())
-    errors = await _collect_errors(host._bus)
-
-    async def _never_finishes() -> None:
-        await asyncio.Event().wait()
-
-    message_task = asyncio.create_task(on_user_message(host, UserMessage(text="conflict fresh")))
-    conflict_task: asyncio.Task[None] | None = None
-    try:
-        await asyncio.wait_for(host.session.hook_manager.entered.wait(), timeout=5.0)
-        conflict_task = asyncio.create_task(_never_finishes())
-        host._turn_state.lease.run_task = conflict_task
-        host.session.hook_manager.release.set()
-        await message_task
-
-        assert host._turn_state.lease.run_task is conflict_task
-        assert host.run_texts == []
-        assert [error.code for error in errors] == ["prompt_admission_conflict"]
-        assert [payload["injected"] for payload in host.session.hook_manager.payloads] == [False]
-    finally:
-        host.session.hook_manager.release.set()
-        host.finish_runs.set()
-        if conflict_task is not None:
-            conflict_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await conflict_task
-        current_task = host._turn_state.lease.run_task
-        if current_task is not None and not current_task.done():
-            current_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await current_task
-        with contextlib.suppress(asyncio.CancelledError):
-            await message_task
-
-
-@pytest.mark.asyncio
-async def test_concurrent_user_retry_uses_latest_pending_retry_note_after_blocked_hook() -> None:
-    host = _Host(decision=HookDecision(), executor_running=True)
-    host.session.hook_manager = _BlockingPromptHookManager(HookDecision(), blocked_calls=1)
-    first_timestamp = datetime(2026, 1, 1, tzinfo=UTC)
-    second_timestamp = datetime(2026, 1, 2, tzinfo=UTC)
-
-    first = asyncio.create_task(on_user_retry(host, UserRetry(text="first note", timestamp=first_timestamp)))
-    await asyncio.wait_for(host.session.hook_manager.entered.wait(), timeout=5.0)
-
-    await on_user_retry(host, UserRetry(text="second note", timestamp=second_timestamp))
-    assert host._turn_state.lease.pending_retry.retry.text == "second note"
-    assert host._turn_state.lease.pending_retry.retry.created_at == second_timestamp
-
-    host.session.hook_manager.release.set()
-    await first
-
-    assert [payload["text"] for payload in host.session.hook_manager.payloads] == ["first note", "second note"]
-    assert host._turn_state.lease.pending_retry.retry.text == "second note"
-    assert host._turn_state.lease.pending_retry.retry.created_at == second_timestamp
-    assert host._turn_state.lease.pending_retry.owner_admission_id == 2
-    assert host._turn_state.lease.pending_retry.updated_by_admission_id == 2
-
-
-@pytest.mark.asyncio
-async def test_user_retry_waits_behind_active_fresh_admission_before_prompt_hook() -> None:
-    host = _Host(decision=HookDecision())
-    host._fsm.state = EngineState.IDLE
-    host.session.hook_manager = _BlockingPromptHookManager(HookDecision(), blocked_calls=1)
-
-    fresh = asyncio.create_task(on_user_message(host, UserMessage(text="fresh prompt")))
-    retry = None
-    try:
-        await asyncio.wait_for(host.session.hook_manager.entered.wait(), timeout=5.0)
-        retry = asyncio.create_task(on_user_retry(host, UserRetry(text="retry note")))
-        await asyncio.sleep(0)
-
-        assert [payload["text"] for payload in host.session.hook_manager.payloads] == ["fresh prompt"]
-
-        host.session.hook_manager.release.set()
-        await asyncio.wait_for(host.session.hook_manager.second_entered.wait(), timeout=5.0)
-
-        assert [payload["text"] for payload in host.session.hook_manager.payloads] == ["fresh prompt", "retry note"]
-        assert [payload["injected"] for payload in host.session.hook_manager.payloads] == [False, True]
-        assert host.run_texts == ["fresh prompt"]
-        assert retry.done() is False
-
-        host.finish_runs.set()
-        await asyncio.wait_for(asyncio.gather(fresh, retry), timeout=5.0)
-        current_task = host._turn_state.lease.run_task
-        if current_task is not None:
-            await asyncio.wait_for(current_task, timeout=5.0)
-
-        assert host.retry_texts == ["retry note"]
-    finally:
-        host.session.hook_manager.release.set()
-        host.finish_runs.set()
-        with contextlib.suppress(asyncio.CancelledError):
-            await fresh
-        if retry is not None:
-            with contextlib.suppress(asyncio.CancelledError):
-                await retry
-
-
-@pytest.mark.asyncio
-async def test_immediate_retry_reuses_existing_reminder_scope_without_allocating_unused_scope() -> None:
-    host = _Host(decision=HookDecision())
-    scope = host._turn_state.lease.begin_current_run_scope(
-        owner_admission_id=1,
-        session_generation=host.permits.session_generation,
-        build_generation=host.permits.build_generation,
-        reminder_scope=host.current.loaded.reminder_middleware.create_current_run_scope(),
-    )
-    scopes_before = set(host.current.loaded.reminder_middleware._scopes)
-
-    await on_user_retry(host, UserRetry(text="reuse scope"))
-    assert host._turn_state.lease.run_task is not None
-    await host._turn_state.lease.run_task
-
-    assert host.retry_texts == ["reuse scope"]
-    assert set(host.current.loaded.reminder_middleware._scopes) == scopes_before
-    assert host._turn_state.lease.current_run_scope is not None
-    assert host._turn_state.lease.current_run_scope.reminder_scope == scope.reminder_scope
-    assert host._turn_state.lease.current_run_scope.owner_admission_id == 1
-
-
-@pytest.mark.asyncio
-async def test_immediate_retry_stale_shutdown_state_does_not_install_task_after_hook() -> None:
-    host = _Host(decision=HookDecision())
-    host.session.hook_manager = _BlockingPromptHookManager(HookDecision())
-
-    task = asyncio.create_task(on_user_retry(host, UserRetry(text="retry during shutdown")))
-    try:
-        await asyncio.wait_for(host.session.hook_manager.entered.wait(), timeout=5.0)
-        host.session.shutting_down = True
-        host._fsm.state = EngineState.SHUTTING_DOWN
-        host.session.hook_manager.release.set()
-        await asyncio.wait_for(task, timeout=5.0)
-
-        assert host._turn_state.lease.run_task is None
-        assert host.retry_texts == []
-        assert host._fsm.transitions == []
-        assert host.current.loaded.reminder_middleware.queued == []
-    finally:
-        host.session.hook_manager.release.set()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-
-
-@pytest.mark.asyncio
-async def test_active_retry_stale_shutdown_after_hook_does_not_queue_pending_retry_or_reminders() -> None:
-    host = _Host(decision=HookDecision(), executor_running=True)
-    host.session.hook_manager = _BlockingPromptHookManager(HookDecision(system_reminders=["do not queue"]))
-    host._turn_state.lease.clear_pending_retry(outcome=PreparationOutcome.DROPPED)
-    host._turn_state.lease.clear_pending_retry(outcome=PreparationOutcome.DROPPED)
-    _install_active_run(host)
-
-    task = asyncio.create_task(on_user_retry(host, UserRetry(text="retry during shutdown")))
-    try:
-        await asyncio.wait_for(host.session.hook_manager.entered.wait(), timeout=5.0)
-        host.session.shutting_down = True
-        host._fsm.state = EngineState.SHUTTING_DOWN
-        host.session.hook_manager.release.set()
-        await asyncio.wait_for(task, timeout=5.0)
-
-        assert host._turn_state.lease.pending_retry.retry.text == ""
-        assert host._turn_state.lease.pending_retry.retry.created_at is None
-        assert host._turn_state.lease.pending_retry == PendingRetry()
-        assert host.current.loaded.reminder_middleware.queued == []
-        assert host._fsm.transitions == []
-        assert host.retry_texts == []
-    finally:
-        host.session.hook_manager.release.set()
-        await _cancel_active_run(host)
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-
-
-@pytest.mark.asyncio
 async def test_fresh_user_message_refused_before_prompt_hook_while_working_dir_missing(tmp_path: Path) -> None:
     host = _Host(decision=HookDecision())
     host._fsm.state = EngineState.IDLE
@@ -1854,6 +1677,37 @@ async def test_user_retry_refused_before_prompt_hook_while_working_dir_missing(t
     assert host._turn_state.lease.run_task is None
     assert sink.only(EventType.PREPARATION_FINISHED).payload["outcome"] == PreparationOutcome.REJECTED
     sink.assert_operations_settled()
+
+
+@pytest.mark.asyncio
+async def test_stop_while_retry_waits_for_cleanup_keeps_skill_refresh_uncommitted() -> None:
+    host = _Host(decision=HookDecision())
+    provider = _StagedSkillsProvider([])
+    install_loaded_agent(host, skills_provider=provider)
+    host._trajectory_recorder = _TrajectoryRecorder(make_context(FakeSink()))
+    finish = asyncio.Event()
+    lease = host._turn_state.lease
+    cleanup = lease.run_task = asyncio.create_task(finish.wait())
+    _install_active_run(host)
+    event = UserRetry(text="withdraw this")
+    task = asyncio.create_task(on_user_retry(host, event))
+    try:
+        await wait_for(
+            lambda: task.done() or (provider.stage_calls and lease.pre_admission_preparations),
+            description="retry waiting for the previous task to finish",
+        )
+        assert not task.done()
+        host._turn_state.input_operations.invalidate_all("interrupted")
+    finally:
+        finish.set()
+        await task
+        await cleanup
+
+    assert event.accepted is False
+    assert provider.commit_calls == 0
+    assert lease.run_task is cleanup
+    assert host._fsm.state is EngineState.INTERRUPTED
+    assert host._history.removed_trailing_markers == 0
 
 
 @pytest.mark.asyncio

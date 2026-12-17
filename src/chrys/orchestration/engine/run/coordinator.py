@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -33,9 +34,19 @@ from chrys.foundation.events.types import (
     Warning,
 )
 from chrys.foundation.i18n import msg
+from chrys.foundation.models.approval_evidence import stamp_content_provenance
 from chrys.foundation.models.execution import ExecutionSnapshot
+from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.plugins import (
+    MANAGED_PLUGIN_HISTORY_KEY,
+    MANAGED_SHORTCUT_RETRY_PIN_KEY,
+    ManagedComponentPin,
+    same_pin_data,
+)
+from chrys.foundation.text.mentions import iter_mention_tokens
 from chrys.foundation.trajectory.context import trajectory_scope
 from chrys.foundation.util.once_close import finish_close
+from chrys.kernel import Content
 from chrys.orchestration.engine.execution import (
     BARE_RETRY,
     CurrentRunInjectionWindow,
@@ -104,7 +115,7 @@ _COORDINATOR_INTERRUPT_IGNORED_LOADING = msg(
 )
 _COORDINATOR_PROMPT_SHORTCUT_BUSY = msg(
     "coordinator.prompt_shortcut_busy",
-    fallback="A shortcut's prompt that runs commands is not added to a running task. Send it when the task ends.",
+    fallback="This shortcut starts a new turn. Send it when the current task ends.",
 )
 _COORDINATOR_PROMPT_ADMISSION_CONFLICT = msg(
     "coordinator.prompt_admission_conflict",
@@ -119,6 +130,17 @@ class _FreshTurnCleanup:
     retired_previous_turn: bool
     retired_turn: TurnRecord | None
     removed_item_ids: tuple[str, ...]
+
+
+def _shortcut_attachment_text(invocation: str, draft: str) -> str:
+    """Only attach user-supplied mentions still present when the edited shortcut is sent."""
+    remaining = Counter(token.value for token in iter_mention_tokens(draft))
+    retained = []
+    for token in iter_mention_tokens(invocation):
+        if remaining[token.value]:
+            remaining[token.value] -= 1
+            retained.append(token.mention)
+    return "\n".join(retained)
 
 
 class TurnCoordinator:
@@ -341,12 +363,21 @@ class TurnCoordinator:
     ) -> None:
         """Execute a retry/resume pass against the current engine state."""
 
+        expected = retry.shortcut_pin.to_dict() if retry.shortcut_pin is not None else None
+        managed_stale = not await self._skills.verify_managed_pins(retry.shortcut_pin) or not same_pin_data(
+            self._turn_state.retry_shortcut_pin(self._history), expected
+        )
+        if not managed_stale:
+            self._turn_state.active_shortcut_pin = retry.shortcut_pin
+            if injection_window is not None:
+                self._turn_state.lease.admit_retry_injections(injection_window)
         await self._runner().run_retry(
             retry,
             run_scope=run_scope,
             injection_window=injection_window,
             admission_preparation=admission_preparation,
             binding_failure=binding_failure,
+            managed_stale=managed_stale,
         )
 
     async def finalize_current_run(self) -> None:
@@ -524,8 +555,20 @@ class TurnCoordinator:
                     await preparation.finished(outcome=PreparationOutcome.CANCELLED)
                 return False
             admission_session_id = self._session.session_id
-            operation = self._gate.new_operation(event.text)
+            shortcut = event.prompt_shortcut
+            shortcut_pin = shortcut.plugin_pin if shortcut is not None else None
+            typed_text = event.text
+            if shortcut is not None and shortcut_pin is not None:
+                typed_text = shortcut.typed_text or f"/{shortcut.name}"
+            elif error := self._skills.unavailable_route_error(event.text, refused_input="prompt"):
+                await self._bus.publish(error)
+                if preparation is not None:
+                    await preparation.finished(outcome=PreparationOutcome.REJECTED)
+                return False
+            operation = self._gate.new_operation(typed_text)
             self._turn_state.input_operations.add(operation, injection_id=event.injection_id)
+            if not await self._check_managed_input(event, admission, shortcut_pin, preparation, operation=operation):
+                return False
             decision = await self._evaluate_user_prompt_submit(
                 operation,
                 injected=False,
@@ -546,10 +589,10 @@ class TurnCoordinator:
                     await preparation.finished(outcome=PreparationOutcome.REJECTED)
                 return False
 
-            if event.prepared_contents is not None:
+            if event.prepared_contents is not None and shortcut_pin is None:
                 contents = list(event.prepared_contents)
                 if await self.reject_text_only_prepared_contents(
-                    event.text,
+                    typed_text,
                     contents,
                     admission=admission,
                     event_session_id=admission_session_id,
@@ -558,8 +601,9 @@ class TurnCoordinator:
                         await preparation.finished(outcome=PreparationOutcome.IMAGE_REJECTED)
                     return False
             else:
+                attachment_text = _shortcut_attachment_text(typed_text, event.text) if shortcut_pin else typed_text
                 contents = await self.prepare_user_contents(
-                    event.text,
+                    attachment_text,
                     admission=admission,
                     event_session_id=admission_session_id,
                 )
@@ -590,16 +634,14 @@ class TurnCoordinator:
                 # Only a message whose commands ran says something else; the rest keep their contents.
                 contents = with_message_text(contents, send_text)
                 event.prepared_contents = contents
-            if not self._admission_owner_is_current(admission):
-                if preparation is not None:
-                    await preparation.finished(outcome=PreparationOutcome.OWNER_CHANGED)
-                return False
-
-            # Final cancel check after all awaited preparation; task creation
-            # below is synchronous, so a cancel can no longer interleave.
-            if await self._abandon_cancelled_injection_submit(event):
-                if preparation is not None:
-                    await preparation.finished(outcome=PreparationOutcome.CANCELLED)
+            if shortcut_pin is not None:
+                generated = Content.from_text(send_text)
+                generated.additional_properties[MANAGED_SHORTCUT_RETRY_PIN_KEY] = shortcut_pin.to_dict()
+                generated.additional_properties[HistoryMarkerKind.TYPED_TEXT_KEY] = typed_text
+                stamp_content_provenance(generated.additional_properties, source="system_generated", transformed=True)
+                contents = [generated, *contents[1:]]
+                event.prepared_contents = contents
+            if not await self._check_managed_input(event, admission, shortcut_pin, preparation, operation=operation):
                 return False
             if not self._fresh_prompt_fsm_accepts():
                 await self._publish_prompt_admission_conflict()
@@ -613,7 +655,7 @@ class TurnCoordinator:
                 return False
             # The submit point: nothing below awaits before the run task exists, so the input
             # the hooks checked is the one this turn takes.
-            if operation.commit_input(event.text) is not None:
+            if operation.commit_input(typed_text) is not None:
                 if preparation is not None:
                     await preparation.finished(outcome=PreparationOutcome.CANCELLED)
                 return False
@@ -638,10 +680,11 @@ class TurnCoordinator:
                         contents=contents,
                         admission_preparation=preparation,
                         user_message_id=event.client_message_id,
-                        typed_text=event.text,
+                        typed_text=typed_text,
                         cleanup_required=cleanup_required,
                     )
                 )
+                self._record_managed_shortcut(shortcut_pin)
                 # Record the opener synchronously with its task: a Stop followed by
                 # Retry must find it even before preparation has populated history.
                 self._turn_state.set_current_input(send_text, contents, event.timestamp)
@@ -662,7 +705,7 @@ class TurnCoordinator:
                         injection_window=window,
                         admission_preparation=preparation,
                         user_message_id=event.client_message_id,
-                        typed_text=event.text,
+                        typed_text=typed_text,
                         cleanup_required=cleanup_required,
                     )
                 ),
@@ -677,6 +720,7 @@ class TurnCoordinator:
                     )
                 return False
             admission_released = True
+            self._record_managed_shortcut(shortcut_pin)
             # Record the opener synchronously with its task: a Stop followed by
             # Retry must find it even before preparation has populated history.
             self._turn_state.set_current_input(send_text, contents, event.timestamp)
@@ -692,6 +736,43 @@ class TurnCoordinator:
                 # After the turn started (or the message was refused): the execution
                 # goes from the commands straight to the turn, never through idle.
                 self._turn_state.lease.end_prompt_commands(admission)
+
+    async def _check_managed_input(
+        self,
+        event: UserMessage,
+        admission: PromptAdmissionScope,
+        shortcut_pin: ManagedComponentPin | None,
+        preparation: PreparationTrace | None,
+        *,
+        operation: HookOperation,
+    ) -> bool:
+        active = await self._skills.verify_managed_pins(shortcut_pin)
+        if not self._admission_owner_is_current(admission):
+            if preparation is not None:
+                await preparation.finished(outcome=PreparationOutcome.OWNER_CHANGED)
+            return False
+        if await self._abandon_cancelled_injection_submit(event) or not operation.pending:
+            if preparation is not None:
+                await preparation.finished(outcome=PreparationOutcome.CANCELLED)
+            return False
+        if active:
+            return True
+        await self._bus.publish(
+            Error(
+                code="plugin_build_stale",
+                message="Managed plugin content or authorization changed. Reload the agent and try again.",
+                session_id=self._session.session_id,
+            )
+        )
+        if preparation is not None:
+            await preparation.finished(outcome=PreparationOutcome.REJECTED)
+        return False
+
+    def _record_managed_shortcut(self, shortcut_pin: ManagedComponentPin | None) -> None:
+        self._turn_state.active_shortcut_pin = shortcut_pin
+        # Even an interrupted opener can persist its expanded text for Retry.
+        if shortcut_pin is not None and self._history.is_bound:
+            self._history.state[MANAGED_PLUGIN_HISTORY_KEY] = True
 
     async def on_user_interrupt(self, _event: UserInterrupt) -> None:
         """Handle user interrupt.
@@ -853,16 +934,15 @@ class TurnCoordinator:
     async def _refuse_shortcut_injection(self, event: UserMessage, preparation: PreparationTrace | None) -> bool:
         """Refuse a message carrying a prompt shortcut that would join the running turn; False for any other.
 
-        Its commands run before a turn of its own, never into one that is
-        already running (the frontend keeps such a draft; this covers a turn that
-        started while the message was on its way).
+        A managed shortcut or a native shortcut with commands needs its own turn.
+        This covers a turn that started while the draft was on its way.
         """
         if event.prompt_shortcut is None:
             return False
         await self._bus.publish(
             Error(
                 code="prompt_shortcut_busy",
-                message="A message running prompt shortcut commands cannot join a running turn",
+                message="This shortcut requires a new turn. Send it when the current task ends.",
                 display_message=_COORDINATOR_PROMPT_SHORTCUT_BUSY.bind(),
                 session_id=self._session.session_id,
             )

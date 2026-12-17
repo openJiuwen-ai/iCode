@@ -292,12 +292,17 @@ async def test_late_workspace_shortcut_read_keeps_the_current_cache(
         load = suggestion_module.load_prompt_shortcuts
         entered, release = Event(), Event()
 
-        def held_read(*, config_dir, workspace, workspace_folders=()):
+        def held_read(*, config_dir, workspace, workspace_folders=(), include_managed=False):
             if workspace_folders:
                 entered.set()
                 if not release.wait(ENGINE_TURN_TIMEOUT):
                     raise TimeoutError("test did not release the shortcut read")
-            return load(config_dir=config_dir, workspace=workspace, workspace_folders=workspace_folders)
+            return load(
+                config_dir=config_dir,
+                workspace=workspace,
+                workspace_folders=workspace_folders,
+                include_managed=include_managed,
+            )
 
         monkeypatch.setattr(suggestion_module, "load_prompt_shortcuts", create_autospec(load, side_effect=held_read))
         try:

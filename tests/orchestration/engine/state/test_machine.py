@@ -107,6 +107,16 @@ class TestEngineStateMachine:
         fsm.transition(Trigger.RETRY_REQUESTED)
         assert fsm.state is EngineState.PENDING_RETRY
 
+    def test_withdrawn_retry_lets_the_original_run_finish_normally(self) -> None:
+        fsm = EngineStateMachine()
+        fsm.transition(Trigger.START)
+        fsm.transition(Trigger.USER_MESSAGE)
+        fsm.transition(Trigger.RETRY_REQUESTED)
+        fsm.transition(Trigger.RETRY_WITHDRAWN)
+        assert fsm.state is EngineState.RUNNING
+        fsm.transition(Trigger.RUN_COMPLETED)
+        assert fsm.state is EngineState.IDLE
+
     def test_pending_retry_auto_starts_on_completed(self) -> None:
         fsm = EngineStateMachine()
         fsm.transition(Trigger.START)

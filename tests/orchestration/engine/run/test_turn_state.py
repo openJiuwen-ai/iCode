@@ -170,6 +170,35 @@ async def test_injection_window_and_commit_validation() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("during_check", ["unchanged", "interrupted", "replaced", "closed", "session_changed"])
+async def test_retry_injection_window_waits_for_current_pass_verification(during_check: str) -> None:
+    lease = make_turn_state().lease
+    scope = lease.begin_current_run_scope(
+        owner_admission_id=1,
+        session_generation=7,
+        build_generation=1,
+        reminder_scope=CurrentRunReminderScope(1),
+    )
+    lease.run_task = asyncio.current_task()
+    previous = lease.open_injection_admission(scope)
+    reserved = lease.reserve_injection_window(scope)
+    assert not lease.is_injection_admission_current(previous)
+    assert lease.capture_current_injection_window(scope) is None
+
+    if during_check == "interrupted":
+        lease.request_pre_executor_interrupt(lease.run_task)
+    elif during_check == "replaced":
+        lease.reserve_injection_window(scope)
+    elif during_check == "closed":
+        lease.close_injection_admission(scope)
+    elif during_check == "session_changed":
+        lease.invalidate_for_session_transition_pre_shutdown(old_session_generation=7)
+
+    lease.admit_retry_injections(reserved)
+    assert lease.capture_current_injection_window(scope) == (reserved if during_check == "unchanged" else None)
+
+
+@pytest.mark.asyncio
 async def test_session_transition_invalidation_preserves_task_until_reset() -> None:
     state = make_turn_state()
     admission = state.lease.reserve_prompt_admission(kind="fresh", session_generation=7, build_generation=1)

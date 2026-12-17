@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 
-from chrys.foundation.events.types import UserInjectResult
+from chrys.foundation.events.types import Error, UserInjectResult
 from chrys.orchestration.engine.run.prompt_content import PromptContentPreparer
 from chrys.orchestration.engine.run.runtime_skills import (
     CommittedSkillRefresh,
@@ -151,6 +151,12 @@ class ActiveTurnInjector:
                 await preparation.finished(outcome=PreparationOutcome.ABANDONED_NO_TARGET)
             return False
 
+        if error := self._skills.unavailable_route_error(text, refused_input="injection"):
+            await self._bus.publish(error)
+            if preparation is not None:
+                await preparation.finished(outcome=PreparationOutcome.REJECTED)
+            return False
+
         operation = self._gate.new_operation(text)
         self._turn_state.input_operations.add(operation, injection_id=injection_id)
 
@@ -221,7 +227,7 @@ class ActiveTurnInjector:
             if preparation is not None:
                 await preparation.finished(outcome=PreparationOutcome.IMAGE_REJECTED)
             return False
-        queued = await self._commit_side_effects(
+        result = await self._commit_side_effects(
             target,
             text,
             decision,
@@ -232,16 +238,15 @@ class ActiveTurnInjector:
             ownership=ownership,
             steer=steer,
         )
-        committed = queued is not None
-        if queued is not None and steer:
-            await self._steer(target, queued)
+        if isinstance(result, _Queued):
+            if steer:
+                await self._steer(target, result)
+            return ownership.handed_off
         if preparation is not None:
-            if committed:
-                return ownership.handed_off
             if self._is_cancelled(injection_id):
                 await preparation.finished(outcome=PreparationOutcome.CANCELLED)
             else:
-                await preparation.finished(outcome=PreparationOutcome.TARGET_STALE)
+                await preparation.finished(outcome=result)
         return False
 
     async def steer_pending(self, injection_id: str) -> bool:
@@ -363,16 +368,6 @@ class ActiveTurnInjector:
             return self._fsm.is_running()
         return target.bindings.state.running
 
-    def target_owner_invalid(self, target: ActiveInjectionTarget) -> bool:
-        """Return whether a captured current-run owner changed beyond executor completion."""
-        return (
-            self._session.session_id != target.session_id
-            or self._permits.session_generation != target.session_generation
-            or self._permits.build_generation != target.build_generation
-            or (self._current.loaded is None or self._current.loaded.bindings.backend is not target.conversation)
-            or self._current.loaded.reminder_middleware is not target.reminder_middleware
-        )
-
     async def abandon_if_target_stale(
         self,
         target: ActiveInjectionTarget | None,
@@ -420,12 +415,13 @@ class ActiveTurnInjector:
         injection_id: str | None = None,
         ownership: _PreparationOwnership,
         steer: bool = False,
-    ) -> _Queued | None:
-        """Commit scoped active-turn side effects and inject only for the captured owner; None when abandoned."""
+    ) -> _Queued | str:
+        """Return the queued input or the preparation outcome that prevented admission."""
 
-        async def _abandon() -> None:
+        async def _abandon(outcome: str = PreparationOutcome.TARGET_STALE) -> str:
             if publish_abandoned:
                 await self.publish_abandoned(target, text, created_at, injection_id=injection_id)
+            return outcome
 
         if not self.target_is_current(target) or self._is_cancelled(injection_id):
             return await _abandon()
@@ -439,11 +435,23 @@ class ActiveTurnInjector:
         if skill_reference is not None:
             reminders.append(skill_reference)
 
-        # Re-check after the staging await; from here to ``executor.inject``
+        # The running pass may finish under its original grant. New input must still be authorized.
+        authorized = await self._skills.verify_managed_pins(self._turn_state.active_shortcut_pin)
+        # Re-check after the authorization await; from here to ``executor.inject``
         # everything is synchronous, so a cancel cannot interleave past this
         # point before the text is queued.
-        if not self.target_is_current(target) or self._is_cancelled(injection_id):
+        if not self.target_is_current(target) or self._is_cancelled(injection_id) or not operation.pending:
             return await _abandon()
+        if not authorized:
+            await self._bus.publish(
+                Error(
+                    code="plugin_build_stale",
+                    message="Managed plugin content or authorization changed. Reload the agent and try again.",
+                    session_id=target.session_id,
+                    refused_input="injection",
+                )
+            )
+            return PreparationOutcome.REJECTED
         # The submit point, in the same synchronous stretch as the inject: the text the
         # hooks checked, still wanted, is the one queued.
         if operation.commit_input(text) is not None:
@@ -453,12 +461,11 @@ class ActiveTurnInjector:
         try:
             if not target.reminder_middleware.is_current_run_target_valid(target.reminder_target):
                 return await _abandon()
-            if staged is not None and not target.reminder_middleware.set_skill_catalog_for_current_run(
-                target.reminder_target,
-                staged.skill_catalog,
-            ):
-                return await _abandon()
-            committed = self._commit_staged_runtime_skills(staged)
+            committed = None
+            if staged is not None:
+                committed = self._skills.commit_for_input(staged, target.reminder_middleware, target.reminder_target)
+                if committed is None:
+                    return await _abandon(PreparationOutcome.PREPARATION_FAILED)
             # The reminders travel with the injection and join the turn's
             # reminders only when a model call drains it, so they land on the
             # injected message and a cancelled injection leaves none behind.
@@ -504,13 +511,6 @@ class ActiveTurnInjector:
     async def _stage_runtime_skills(self) -> StagedRuntimeSkillRefresh | None:
         """Discover runtime skills without mutating live provider or host runtime state."""
         return await self._skills.stage_refresh()
-
-    def _commit_staged_runtime_skills(
-        self,
-        staged: StagedRuntimeSkillRefresh | None,
-    ) -> CommittedSkillRefresh | None:
-        """Commit a staged runtime skill refresh synchronously to the captured owner."""
-        return self._skills.commit_staged_refresh(staged)
 
     async def _publish_staged_runtime_skill_refresh(
         self,

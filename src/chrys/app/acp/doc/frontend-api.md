@@ -720,6 +720,10 @@ turn it was sent into ends as it would have, and the request that started that
 turn answers with that turn's own outcome. Any other failed turn is still a
 JSON-RPC error.
 
+An unavailable qualified plugin route (such as `/acme/review:skill/check`)
+uses the same refusal flow with code `plugin_route_unavailable`. A rejected
+`session/inject` leaves the active turn running.
+
 A sandbox grant request (`toolCall._meta.chrys.toolKind` is `sandbox.read` or
 `sandbox.write`: reading or changing a path outside the workspace) offers a third
 option, `allow_session`, of kind `allow_always`: ACP has no session-scoped kind,

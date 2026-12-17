@@ -46,6 +46,7 @@ from chrys.foundation.events.types import (
     UserRetry,
 )
 from chrys.foundation.i18n import msg
+from chrys.foundation.text.slash import parse_slash_draft
 from chrys.service.prompt_shortcuts.shell import shell_commands
 
 if TYPE_CHECKING:
@@ -187,7 +188,7 @@ class InputFlowController:
 
     def _begin_claim(self, text: str, *, kind: SubmitKind, draft: ChatDraft | None = None) -> None:
         """Claim the submit in flight with what it hands back if it does not go out: *draft*, else plain *text*."""
-        # Where a shortcut's draft was taken, read only for one: it goes back without its owner elsewhere.
+        # Native shortcuts lose their owner outside the original session and folder.
         generation, cwd = self.place() if draft is not None and draft.owner is not None else (0, "")
         self._state.submit.begin(text, kind=kind, draft=draft, session_generation=generation, cwd=cwd)
 
@@ -299,15 +300,21 @@ class InputFlowController:
         then find the turn live and wait for the bubble.
         """
         text = event.text
+        history_text = text
+        shortcut = event.prompt_shortcut
+        if shortcut is not None and shortcut.plugin_pin is not None:
+            invocation = parse_slash_draft(shortcut.typed_text)
+            route = shortcut.plugin_pin.component_ref.qualified_route
+            history_text = f"/{route} {invocation.arguments}".rstrip() if invocation is not None else f"/{route}"
         # What the model receives (a prompt shortcut's command output included), as a
         # restored session shows it; the title and the input history keep what was typed.
         shown = contents_text(event.prepared_contents) if event.prepared_contents is not None else text
         self._state.run.started_at = event.timestamp
-        self._view.set_terminal_title_for_user_message(text)
+        self._view.set_terminal_title_for_user_message(history_text)
         self._set_agent_running(True)
         self._set_has_messages(True)
         self._clear_workspace_marker()
-        self._view.add_input_history(text, session_id=self._view.current_chat_session_id() or None)
+        self._view.add_input_history(history_text, session_id=self._view.current_chat_session_id() or None)
         self._view.set_retry_mode(False)
         self._view.start_run_status(STATUS_THINKING.bind())
         self._commit_profile_switch_marker()
@@ -334,6 +341,9 @@ class InputFlowController:
 
     def _begin_injection(self, text: str, draft: ChatDraft | None) -> _QueuedSubmit | None:
         """Reserve the draft synchronously before another Enter or action can arrive."""
+        if draft is not None and draft.is_managed_shortcut:
+            self._view.restore_input_draft(draft)
+            return None
         if not self._claim_submit(text, kind="injection", draft=draft):
             return None
         injection_id = uuid4().hex[:12]
@@ -501,6 +511,8 @@ class InputFlowController:
         """Reserve admission before scheduling, including same-tick clicks."""
         if self._state.run.agent_running or self._state.submit.active or self._state.transition_busy:
             return None
+        if draft is not None and draft.is_managed_shortcut:
+            return None
 
         # Guidance shows as a note the retry's TurnStarted names by this id.
         event = UserRetry(text=text, client_message_id=uuid4().hex[:12] if text else None)
@@ -517,9 +529,17 @@ class InputFlowController:
         text = event.text
         try:
             try:
-                if await self._publish_submit(event):
+                blocked = await self._publish_submit(event)
+                if blocked or event.accepted is False:
+                    if not blocked and text:
+                        self._give_back_draft()
                     await self._finish_unrendered()
                     return
+                self._state.run.pending_retry_note = (
+                    (event.client_message_id, self._state.submit.draft or ChatDraft(text))
+                    if event.client_message_id
+                    else None
+                )
             finally:
                 self._state.submit.clear()
             self._view.hide_trailing_status_action()
@@ -533,8 +553,6 @@ class InputFlowController:
             self._view.set_retry_pending(False)
 
         if text:
-            self._view.set_terminal_title_for_user_message(text)
-            self._view.add_input_history(text, session_id=self._view.current_chat_session_id() or None)
             rendered = False
             try:
                 await self._view.render_user_retry_note(
@@ -553,8 +571,14 @@ class InputFlowController:
 
 
 def _shortcut_ref(draft: ChatDraft | None, text: str) -> PromptShortcutRef | None:
-    """The shortcut a message carries: only a shortcut's draft whose text holds commands for the engine to run."""
+    """The shortcut a message carries: commands-bearing native shortcuts, or any managed plugin shortcut."""
     owner = draft.owner if draft is not None else None
-    if owner is None or not shell_commands(text):
+    if owner is None:
+        return None
+    if owner.plugin_pin is not None:
+        return PromptShortcutRef(
+            name=owner.name, path=owner.path, plugin_pin=owner.plugin_pin, typed_text=owner.typed_text
+        )
+    if not shell_commands(text):
         return None
     return PromptShortcutRef(name=owner.name, path=owner.path)

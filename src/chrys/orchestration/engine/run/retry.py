@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol
 
 from chrys.foundation.events.types import Error, UserRetry, Warning
@@ -31,9 +31,8 @@ from chrys.orchestration.engine.run.runtime_skills import (
 )
 from chrys.orchestration.engine.run.turn_hooks import PromptSubmitGate
 from chrys.orchestration.engine.run.turn_state import ActiveInjectionTarget
-from chrys.orchestration.engine.run.working_dir import publish_working_dir_missing, refuse_while_working_dir_missing
+from chrys.orchestration.engine.run.working_dir import refuse_while_working_dir_missing
 from chrys.orchestration.engine.state.machine import EngineState, Trigger
-from chrys.service.hooks.schema import HookDecision
 from chrys.service.trajectory.preparation import (
     PreparationOutcome,
     PreparationScope,
@@ -52,7 +51,6 @@ if TYPE_CHECKING:
     from chrys.orchestration.engine.trajectory import TrajectoryRecorder
     from chrys.orchestration.invoker.kernel import KernelConversation
     from chrys.service.agent_middleware.system_reminder import (
-        CurrentRunReminderScope,
         CurrentRunReminderTarget,
         SystemReminderMiddleware,
     )
@@ -78,7 +76,6 @@ class _CurrentRunSideEffectTarget:
     session_generation: int
     build_generation: int
     current_run_scope: CurrentRunScope
-    bindings: TurnBindings
     conversation: KernelConversation
     reminder_middleware: SystemReminderMiddleware
     reminder_target: CurrentRunReminderTarget
@@ -92,6 +89,7 @@ class _RetryNoteOwner:
     session_generation: int
     build_generation: int
     current_run_scope: CurrentRunScope | None
+    run_task: asyncio.Task[None] | None
     bindings: TurnBindings
     conversation: KernelConversation
     reminder_middleware: SystemReminderMiddleware | None
@@ -99,9 +97,8 @@ class _RetryNoteOwner:
 
 @dataclass(frozen=True)
 class _PreparedRetryNoteSideEffects:
-    """Retry-note reminders and staged skill refresh ready for a concrete run scope."""
+    """Staged skill refresh and input commit for a concrete run scope."""
 
-    reminders: list[str]
     staged: StagedRuntimeSkillRefresh | None
     operation: HookOperation | None = None
     """The note's input operation, committed where the note's side effects are."""
@@ -197,6 +194,7 @@ class RetryCoordinator:
 
     async def handle_user_retry(self, event: UserRetry) -> None:
         """Handle retry requests and route them to immediate or pending execution."""
+        event.accepted = False
         if await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id):
             return
         preparation_tracker = PreAdmissionPreparationTracker()
@@ -307,6 +305,9 @@ class RetryCoordinator:
             break
 
         try:
+            if self._fsm.state is EngineState.PENDING_RETRY:
+                await self._finish_preparation(preparation, PreparationOutcome.CONFLICT)
+                return
             if self._fsm.is_awaiting_sub_agents():
                 await self._bus.publish(
                     Warning(
@@ -320,39 +321,53 @@ class RetryCoordinator:
                 )
                 await self._finish_preparation(preparation, PreparationOutcome.CONFLICT)
                 return
-            decision: HookDecision | None = None
+            if error := self._skills.unavailable_route_error(event.text, refused_input="retry_note"):
+                await self._bus.publish(error)
+                await self._finish_preparation(preparation, PreparationOutcome.REJECTED)
+                return
+            # Stop must reach even a bare retry while plugin verification waits on disk.
+            operation = self._gate.new_operation(event.text)
+            self._turn_state.input_operations.add(operation)
+            requested_pass = self._turn_state.lease.run_task
+            retry = RetryInput.of(event, shortcut_pin=self._turn_state.retry_shortcut_pin(self._history))
+            if retry is not None and not await self._skills.verify_managed_pins(retry.shortcut_pin):
+                retry = None
+            if not self._admission_owner_is_current(admission, requested_pass):
+                await self._finish_preparation(preparation, PreparationOutcome.OWNER_CHANGED)
+                return
+            if not operation.pending:
+                await self._finish_preparation(preparation, PreparationOutcome.CANCELLED)
+                return
+            if self._fsm.state is EngineState.PENDING_RETRY:
+                await self._finish_preparation(preparation, PreparationOutcome.CONFLICT)
+                return
+            if retry is None:
+                await self._bus.publish(
+                    Error(
+                        code="plugin_build_stale",
+                        message="Managed plugin content or authorization changed. Reload the agent before retrying.",
+                        session_id=self._session.session_id,
+                    )
+                )
+                await self._finish_preparation(preparation, PreparationOutcome.REJECTED)
+                return
             retry_note_owner = self._capture_retry_note_owner() if event.text else None
             active_retry_target = (
-                self._capture_retry_note_active_target()
+                self._injector.capture_target(route="fsm_active")
                 if event.text and self._current.loaded is not None and self._current.loaded.bindings.state.running
                 else None
             )
-            pending_retry_installed = False
 
-            def _install_pending_retry_before_commit() -> None:
-                nonlocal admission_released, pending_retry_installed
-                if active_retry_target is None:
-                    return
-                if (
-                    self._turn_state.lease.run_task is not active_retry_target.run_task
-                    or active_retry_target.run_task.done()
-                ):
-                    return
-                if not self._pending_retry_request_still_accepted():
-                    return
-                if not self._admission_owner_is_current(admission):
-                    return
-                self._turn_state.lease.upsert_pending_retry_from_admission(admission, RetryInput.of(event))
+            def _queue_retry() -> None:
+                """Transfer admission before publishing any refresh that might yield to finalization."""
+                nonlocal admission_released
+                self._turn_state.lease.upsert_pending_retry_from_admission(admission, retry)
                 preparation_tracker.preparation_handed_off = True
                 self._turn_state.lease.release_prompt_admission(admission)
                 admission_released = True
-                transition = self._fsm.try_transition(Trigger.RETRY_REQUESTED)
-                pending_retry_installed = transition is not None or self._fsm.state == EngineState.PENDING_RETRY
+                self._fsm.try_transition(Trigger.RETRY_REQUESTED)
 
             if event.text:
-                operation = self._gate.new_operation(event.text)
-                # Tracked until the note is submitted (or the retry ends): the same lifetimes end it.
-                self._turn_state.input_operations.add(operation)
                 decision = await self._gate.evaluate(
                     operation,
                     injected=True,
@@ -361,13 +376,14 @@ class RetryCoordinator:
                 )
                 if (
                     decision.invalidated
-                    or (not self._admission_owner_is_current(admission))
-                    or self._retry_note_owner_stale_after_hook(retry_note_owner, active_retry_target)
+                    or not self._admission_owner_is_current(admission, requested_pass)
+                    or retry_note_owner is None
+                    or self._retry_note_owner_invalid(retry_note_owner)
                 ):
                     await self._finish_preparation(preparation, PreparationOutcome.OWNER_CHANGED)
                     self._clear_pending_retry_for_admission_or_unowned(admission)
                     return
-                retry_note_session_id = retry_note_owner.session_id if retry_note_owner is not None else None
+                retry_note_session_id = retry_note_owner.session_id
                 if await self._gate.handle_decision(
                     decision,
                     refused_input="retry_note",
@@ -380,7 +396,8 @@ class RetryCoordinator:
                     await self._finish_preparation(preparation, PreparationOutcome.IMAGE_REJECTED)
                     self._clear_pending_retry_for_admission_or_unowned(admission)
                     return
-            if not self._admission_owner_is_current(admission):
+                retry = replace(retry, hook_reminders=tuple(PromptSubmitGate.reminder_texts(decision)))
+            if not self._admission_owner_is_current(admission, requested_pass):
                 await self._finish_preparation(preparation, PreparationOutcome.OWNER_CHANGED)
                 return
             if await self._reject_text_only_active_history():
@@ -390,18 +407,21 @@ class RetryCoordinator:
             deferred_retry_note: _PreparedRetryNoteSideEffects | None = None
             if event.text:
                 accepted, deferred_retry_note = await self._commit_retry_note_side_effects(
-                    event.text,
-                    decision,
                     retry_note_owner,
                     active_retry_target,
-                    before_commit=_install_pending_retry_before_commit,
+                    before_commit=_queue_retry,
                     operation=operation,
                 )
                 if not accepted:
+                    # The previous pass can finish during trace settlement. Withdraw
+                    # our failed reservation before it can dispatch the note.
+                    if self._turn_state.lease.pending_retry.updated_by_admission_id == admission.admission_id:
+                        self._turn_state.lease.clear_pending_retry(outcome=PreparationOutcome.PREPARATION_FAILED)
+                        self._fsm.try_transition(Trigger.RETRY_WITHDRAWN)
                     await self._finish_preparation(preparation, PreparationOutcome.PREPARATION_FAILED)
-                    self._clear_pending_retry_for_admission_or_unowned(admission)
                     return
-            if pending_retry_installed:
+            if admission_released:
+                event.accepted = True
                 return
             if (
                 self._current.loaded is not None
@@ -412,18 +432,16 @@ class RetryCoordinator:
                 await self._finish_preparation(preparation, PreparationOutcome.CONFLICT)
                 return
             if self._current.loaded is not None and self._current.loaded.bindings.state.running:
-                if self._admission_owner_is_current(admission) and self._pending_retry_request_still_accepted():
-                    self._turn_state.lease.upsert_pending_retry_from_admission(admission, RetryInput.of(event))
-                    preparation_tracker.preparation_handed_off = True
-                    self._turn_state.lease.release_prompt_admission(admission)
-                    admission_released = True
-                    self._fsm.try_transition(Trigger.RETRY_REQUESTED)
+                owner_current = self._admission_owner_is_current(admission, requested_pass)
+                if (
+                    owner_current
+                    and self._pending_retry_request_still_accepted()
+                    and (deferred_retry_note is None or _commit_note(deferred_retry_note))
+                ):
+                    _queue_retry()
+                    event.accepted = True
                 else:
-                    outcome = (
-                        PreparationOutcome.CONFLICT
-                        if self._admission_owner_is_current(admission)
-                        else PreparationOutcome.OWNER_CHANGED
-                    )
+                    outcome = PreparationOutcome.CONFLICT if owner_current else PreparationOutcome.OWNER_CHANGED
                     await self._finish_preparation(preparation, outcome)
                     self._clear_pending_retry_for_admission_or_unowned(admission)
                 return
@@ -434,7 +452,7 @@ class RetryCoordinator:
                 await input_admission_wait(self._wait_for_existing_run_task, preparation, wait_entry)
             finally:
                 self._turn_state.lease.deregister_pre_admission_preparation(wait_entry)
-            if not self._admission_owner_is_current(admission):
+            if not self._admission_owner_is_current(admission, requested_pass):
                 await self._finish_preparation(preparation, PreparationOutcome.OWNER_CHANGED)
                 return
             if self._turn_state.lease.run_task is not None and not self._turn_state.lease.run_task.done():
@@ -444,30 +462,18 @@ class RetryCoordinator:
             if await refuse_while_working_dir_missing(self._bus, self._session):
                 await self._finish_preparation(preparation, PreparationOutcome.REJECTED)
                 return
-            if not self._claim_immediate_retry_start():
+            if not operation.pending:
+                await self._finish_preparation(preparation, PreparationOutcome.CANCELLED)
+                return
+            if not self.can_retry():
                 await self._finish_preparation(preparation, PreparationOutcome.CONFLICT)
                 return
-            if self._current.loaded is None:
-                # No run scope takes the note's side effects here, so this start is its submit point.
-                if deferred_retry_note is not None and not _commit_note(deferred_retry_note):
-                    await self._finish_preparation(preparation, PreparationOutcome.CANCELLED)
-                    return
-                self._turn_state.lease.release_prompt_admission(admission)
-                admission_released = True
-                self._history.remove_trailing_markers()
-                self._turn_state.lease.run_task = asyncio.create_task(
-                    self._retry_and_save(RetryInput.of(event), admission_preparation=preparation)
-                )
-                preparation_tracker.preparation_handed_off = True
-                return
-
-            self._history.remove_trailing_markers()
             promotion = self._turn_state.lease.promote_retry_admission(
                 admission,
-                reminder_scope=self._retry_reminder_scope_for_admission(admission),
+                make_reminder_scope=self._current.require_loaded().reminder_middleware.create_current_run_scope,
                 make_task=lambda scope, window: asyncio.create_task(
                     self._retry_and_save(
-                        RetryInput.of(event),
+                        retry,
                         run_scope=scope,
                         injection_window=window,
                         admission_preparation=preparation,
@@ -477,7 +483,12 @@ class RetryCoordinator:
             if promotion.outcome == "task":
                 admission_released = True
                 preparation_tracker.preparation_handed_off = True
-                if deferred_retry_note is not None:
+                # A guided retry can still be refused until its note commits.
+                if self._fsm.state in (EngineState.INTERRUPTED, EngineState.FAILED):
+                    self._fsm.try_transition(Trigger.RETRY_STARTED)
+                if deferred_retry_note is None:
+                    self._history.remove_trailing_markers()
+                else:
                     scope = self._turn_state.lease.current_run_scope
                     if scope is None or scope.owner_admission_id != admission.admission_id:
                         self._discard_promoted_retry_task(promotion.task, scope)
@@ -488,6 +499,8 @@ class RetryCoordinator:
                         self._discard_promoted_retry_task(promotion.task, scope)
                         await self._finish_preparation(preparation, PreparationOutcome.PREPARATION_FAILED)
                         self._clear_pending_retry_for_admission_or_unowned(admission)
+                        return
+                event.accepted = True
             else:
                 await self._finish_preparation(
                     preparation,
@@ -504,8 +517,7 @@ class RetryCoordinator:
         Return the working directory only when a due retry was dropped because
         that directory is gone, else None. The finished pass left the FSM
         RUNNING for that retry, so the caller settles it to the pass's own
-        terminal state and then reports the drop
-        (:meth:`report_retry_dropped_for_missing_cwd`).
+        terminal state and then reports the drop with its note id.
         """
         if self._session.shutting_down:
             self._turn_state.lease.clear_pending_retry(outcome=PreparationOutcome.DROPPED)
@@ -545,36 +557,21 @@ class RetryCoordinator:
         )
         return None
 
-    async def report_retry_dropped_for_missing_cwd(self, path: str) -> None:
-        """Tell frontends a queued retry will not run because *path* is gone.
-
-        A frontend shows an accepted retry as running until a run ends it; no
-        run will, so this error does.
-        """
-        await publish_working_dir_missing(self._bus, self._session.session_id, path)
-
     async def _wait_for_existing_run_task(self) -> None:
         """Wait for current run-task cleanup, if any."""
         task = self._turn_state.lease.run_task
         if task is not None and not task.done():
             await task
 
-    def _reuse_or_create_retry_scope(self) -> CurrentRunScope | None:
-        """Return a retry scope, preserving the current logical scope when valid."""
+    def _reuse_or_create_retry_scope_and_window(self) -> tuple[CurrentRunScope, CurrentRunInjectionWindow] | None:
+        """Reserve a retry injection window, preserving the current logical scope when valid."""
         scope = self._turn_state.lease.current_run_scope
         if (
             scope is not None
             and scope.session_generation == self._permits.session_generation
             and scope.build_generation == self._permits.build_generation
         ):
-            return scope
-        return None
-
-    def _reuse_or_create_retry_scope_and_window(self) -> tuple[CurrentRunScope, CurrentRunInjectionWindow] | None:
-        """Open a retry injection window, preserving the current logical scope when valid."""
-        scope = self._reuse_or_create_retry_scope()
-        if scope is not None:
-            return scope, self._turn_state.lease.open_injection_admission(scope)
+            return scope, self._turn_state.lease.reserve_injection_window(scope)
         return None
 
     def _create_retry_run_task(
@@ -607,12 +604,19 @@ class RetryCoordinator:
                 self._current.loaded.reminder_middleware.expire_current_run_scope(scope.reminder_scope)
         self._fsm.try_transition(Trigger.RUN_FAILED)
 
-    def _admission_owner_is_current(self, admission: PromptAdmissionScope) -> bool:
-        """Return whether *admission* still belongs to the live session/build owner."""
+    def _admission_owner_is_current(
+        self, admission: PromptAdmissionScope, requested_pass: asyncio.Task[None] | None
+    ) -> bool:
+        """The requested pass may finish, but another retry can reuse its scope with a new task."""
         return (
             self._permits.session_generation == admission.session_generation
             and self._permits.build_generation == admission.build_generation
+            and not self._pass_replaced(requested_pass)
         )
+
+    def _pass_replaced(self, requested_pass: asyncio.Task[None] | None) -> bool:
+        task = self._turn_state.lease.run_task
+        return task is not None and task is not requested_pass
 
     def _has_real_user_anchor(self) -> bool:
         """Return whether the marker-ignoring current logical turn has user input."""
@@ -637,12 +641,9 @@ class RetryCoordinator:
     def can_retry(self) -> bool:
         """Return whether the current state may start an immediate retry.
 
-        Read-only: a querying frontend must not move the FSM. Admission at
-        :meth:`_claim_immediate_retry_start` re-reads it, and the state a
-        reader saw can have moved on by then — a retry still ends up refused
-        when it is no longer valid.
+        Admission rechecks this read-only predicate just before installing the task.
         """
-        if self._session.shutting_down:
+        if self._session.shutting_down or self._current.loaded is None:
             return False
         if self._fsm.state in (EngineState.INTERRUPTED, EngineState.FAILED):
             return True
@@ -650,27 +651,16 @@ class RetryCoordinator:
             self._fsm.state is EngineState.RUNNING
             and self._turn_state.lease.run_task is not None
             and self._turn_state.lease.run_task.done()
-            and self._current.loaded is not None
             and not self._current.loaded.bindings.state.running
         )
 
-    def _claim_immediate_retry_start(self) -> bool:
-        """Validate and transition the FSM for an immediate retry before task install."""
-        if not self.can_retry():
+    def _retry_request_still_accepted(self, *, queued: bool = False) -> bool:
+        """Only the request that installed a pending retry may finish its commit."""
+        if self._session.shutting_down:
             return False
-        if self._fsm.state in (EngineState.INTERRUPTED, EngineState.FAILED):
-            self._fsm.try_transition(Trigger.RETRY_STARTED)
-            return self._fsm.state is EngineState.RUNNING
-        return True
-
-    def _retry_request_still_accepted(self) -> bool:
-        """Return whether retry-note side effects may still be committed."""
-        return not self._session.shutting_down and self._fsm.state in (
-            EngineState.RUNNING,
-            EngineState.PENDING_RETRY,
-            EngineState.INTERRUPTED,
-            EngineState.FAILED,
-        )
+        if self._fsm.state is EngineState.PENDING_RETRY:
+            return queued
+        return self._fsm.state in (EngineState.RUNNING, EngineState.INTERRUPTED, EngineState.FAILED)
 
     def _pending_retry_request_still_accepted(self) -> bool:
         """Return whether a retry request may be queued for the active executor."""
@@ -682,28 +672,6 @@ class RetryCoordinator:
         if pending.owner_admission_id is None or pending.updated_by_admission_id == admission.admission_id:
             self._turn_state.lease.clear_pending_retry(outcome=PreparationOutcome.DROPPED)
 
-    def _retry_reminder_scope_for_admission(self, admission: PromptAdmissionScope) -> CurrentRunReminderScope:
-        """Return the existing logical retry reminder scope, or allocate a new one."""
-        current_scope = self._turn_state.lease.current_run_scope
-        if (
-            current_scope is not None
-            and current_scope.session_generation == admission.session_generation
-            and current_scope.build_generation == admission.build_generation
-        ):
-            return current_scope.reminder_scope
-        reminder_middleware = self._current.loaded.reminder_middleware if self._current.loaded is not None else None
-        if reminder_middleware is None:
-            raise RuntimeError("Cannot promote retry without reminder middleware")
-        return reminder_middleware.create_current_run_scope()
-
-    def _capture_retry_note_active_target(self) -> ActiveInjectionTarget | None:
-        """Capture the active current-run owner used by retry-note side effects."""
-        return self._injector.capture_target(route="fsm_active")
-
-    def _retry_note_active_target_owner_invalid(self, target: ActiveInjectionTarget) -> bool:
-        """Return whether a captured retry-note owner changed beyond executor completion."""
-        return self._injector.target_owner_invalid(target)
-
     def _capture_retry_note_owner(self) -> _RetryNoteOwner | None:
         """Capture the retry-note owner before awaited prompt-submit hooks run."""
         executor = self._current.loaded.bindings if self._current.loaded is not None else None
@@ -714,6 +682,7 @@ class RetryCoordinator:
             session_generation=self._permits.session_generation,
             build_generation=self._permits.build_generation,
             current_run_scope=self._turn_state.lease.current_run_scope,
+            run_task=self._turn_state.lease.run_task,
             bindings=executor,
             conversation=executor.backend,
             reminder_middleware=self._current.loaded.reminder_middleware if self._current.loaded is not None else None,
@@ -721,18 +690,16 @@ class RetryCoordinator:
 
     def _retry_note_owner_invalid(self, owner: _RetryNoteOwner) -> bool:
         """Return whether the pre-hook retry-note owner changed."""
+        scope = self._turn_state.lease.current_run_scope
         return (
             self._session.session_id != owner.session_id
             or self._permits.session_generation != owner.session_generation
             or self._permits.build_generation != owner.build_generation
+            or self._pass_replaced(owner.run_task)
+            or (scope is not None and scope != owner.current_run_scope)
             or (self._current.loaded is None or self._current.loaded.bindings.backend is not owner.conversation)
             or self._current.loaded.reminder_middleware is not owner.reminder_middleware
         )
-
-    def _retry_note_owner_scope_conflicted(self, owner: _RetryNoteOwner) -> bool:
-        """Return whether a different live current-run scope replaced the pre-hook owner."""
-        current_scope = self._turn_state.lease.current_run_scope
-        return current_scope is not None and current_scope != owner.current_run_scope
 
     def _capture_current_run_side_effect_target(self, scope: CurrentRunScope) -> _CurrentRunSideEffectTarget | None:
         """Capture a current-run reminder target for scoped retry-note side effects."""
@@ -755,14 +722,17 @@ class RetryCoordinator:
             session_generation=self._permits.session_generation,
             build_generation=self._permits.build_generation,
             current_run_scope=scope,
-            bindings=executor,
             conversation=executor.backend,
             reminder_middleware=reminder_middleware,
             reminder_target=reminder_target,
         )
 
-    def _current_run_side_effect_target_is_current(self, target: _CurrentRunSideEffectTarget) -> bool:
+    def _current_run_side_effect_target_is_current(
+        self, target: _CurrentRunSideEffectTarget | ActiveInjectionTarget
+    ) -> bool:
         """Return whether a scoped retry-note side-effect owner remains current."""
+        if isinstance(target, ActiveInjectionTarget):
+            return self._injector.target_is_current(target)
         return (
             self._session.session_id == target.session_id
             and self._permits.session_generation == target.session_generation
@@ -773,20 +743,8 @@ class RetryCoordinator:
             and self._current.loaded.reminder_middleware is target.reminder_middleware
         )
 
-    def _retry_note_owner_stale_after_hook(
-        self,
-        owner: _RetryNoteOwner | None,
-        active_retry_target: ActiveInjectionTarget | None,
-    ) -> bool:
-        """Return whether a retry note owner became stale while hooks awaited."""
-        if owner is None or self._retry_note_owner_invalid(owner) or self._retry_note_owner_scope_conflicted(owner):
-            return True
-        return active_retry_target is not None and self._retry_note_active_target_owner_invalid(active_retry_target)
-
     async def _commit_retry_note_side_effects(
         self,
-        text: str,
-        decision: HookDecision | None,
         owner: _RetryNoteOwner | None,
         active_retry_target: ActiveInjectionTarget | None,
         *,
@@ -794,79 +752,34 @@ class RetryCoordinator:
         operation: HookOperation | None = None,
     ) -> tuple[bool, _PreparedRetryNoteSideEffects | None]:
         """Commit retry-note side effects, or defer them until retry promotion creates a scope."""
-        if not text:
-            return True, None
-        if not self._retry_request_still_accepted():
-            return False, None
-        if owner is None or self._retry_note_owner_invalid(owner) or self._retry_note_owner_scope_conflicted(owner):
+        if owner is None or self._retry_note_owner_invalid(owner) or not self._retry_request_still_accepted():
             return False, None
 
         staged = await self._stage_runtime_skills()
-        if (
-            not self._retry_request_still_accepted()
-            or self._retry_note_owner_invalid(owner)
-            or self._retry_note_owner_scope_conflicted(owner)
-        ):
+        if self._retry_note_owner_invalid(owner) or not self._retry_request_still_accepted():
             return False, None
 
-        side_effects = self._prepare_retry_note_side_effects(text, decision, staged, operation)
+        side_effects = _PreparedRetryNoteSideEffects(staged=staged, operation=operation)
 
-        target: _CurrentRunSideEffectTarget | None = None
-        if active_retry_target is not None:
-            if self._retry_note_active_target_owner_invalid(active_retry_target):
-                return False, None
-            current_scope = self._turn_state.lease.current_run_scope
-            if current_scope == active_retry_target.current_run_scope:
-                target = _CurrentRunSideEffectTarget(
-                    session_id=active_retry_target.session_id,
-                    session_generation=active_retry_target.session_generation,
-                    build_generation=active_retry_target.build_generation,
-                    current_run_scope=active_retry_target.current_run_scope,
-                    bindings=active_retry_target.bindings,
-                    conversation=active_retry_target.conversation,
-                    reminder_middleware=active_retry_target.reminder_middleware,
-                    reminder_target=active_retry_target.reminder_target,
-                )
-            elif current_scope is not None:
-                return False, None
-
-        if target is None:
-            scope = self._reuse_or_create_retry_scope()
-            if scope is None:
-                return True, side_effects
-            target = self._capture_current_run_side_effect_target(scope)
-            if target is None:
-                return False, None
+        # A finished pass may retain its reminder scope. Its successor must still
+        # wait for cleanup, and Stop can withdraw the note until promotion.
+        if active_retry_target is None or not owner.bindings.state.running:
+            return True, side_effects
+        if not self._pending_retry_request_still_accepted():
+            return False, None
 
         if not await self._commit_retry_note_side_effects_to_target(
             side_effects,
-            target,
+            active_retry_target,
             before_commit=before_commit,
         ):
             return False, None
         return True, None
 
-    def _prepare_retry_note_side_effects(
-        self,
-        text: str,
-        decision: HookDecision | None,
-        staged: StagedRuntimeSkillRefresh | None,
-        operation: HookOperation | None,
-    ) -> _PreparedRetryNoteSideEffects:
-        """Build retry-note side effects after hooks and skill refresh have settled."""
-        reminders = PromptSubmitGate.reminder_texts(decision)
-        skill_reference = self._skills.reference_reminder(
-            text,
-            skill_details=staged.skill_details if staged is not None else None,
-        )
-        if skill_reference is not None:
-            reminders.append(skill_reference)
-        return _PreparedRetryNoteSideEffects(reminders=reminders, staged=staged, operation=operation)
-
     async def _commit_retry_note_side_effects_to_target(
         self,
         side_effects: _PreparedRetryNoteSideEffects,
-        target: _CurrentRunSideEffectTarget,
+        target: _CurrentRunSideEffectTarget | ActiveInjectionTarget,
         *,
         before_commit: Callable[[], None] | None = None,
     ) -> bool:
@@ -875,29 +788,32 @@ class RetryCoordinator:
             return False
         if not target.reminder_middleware.is_current_run_target_valid(target.reminder_target):
             return False
-        # The submit point, synchronous with what follows: the note its hooks checked, still wanted.
-        if not _commit_note(side_effects):
-            return False
-
-        staged = side_effects.staged
-        if staged is not None and not target.reminder_middleware.set_skill_catalog_for_current_run(
-            target.reminder_target,
-            staged.skill_catalog,
-        ):
-            return False
-        if not target.reminder_middleware.queue_hook_reminders_for_current_run(
-            target.reminder_target,
-            side_effects.reminders,
-        ):
+        if side_effects.operation is not None and not side_effects.operation.pending:
             return False
         if before_commit is not None:
             before_commit()
-            if not self._retry_request_still_accepted() or not self._current_run_side_effect_target_is_current(target):
+            if not (
+                self._retry_request_still_accepted(queued=True)
+                and self._current_run_side_effect_target_is_current(target)
+            ):
                 return False
             if not target.reminder_middleware.is_current_run_target_valid(target.reminder_target):
                 return False
 
-        committed = self._commit_staged_runtime_skills(staged)
+        # The reservation passed its final checks. Commit the note and catalog
+        # together before yielding to the running pass.
+        if not _commit_note(side_effects):
+            return False
+        staged = side_effects.staged
+        committed = None
+        if staged is not None:
+            committed = self._skills.commit_for_input(staged, target.reminder_middleware, target.reminder_target)
+            if committed is None:
+                return False
+        if isinstance(target, _CurrentRunSideEffectTarget):
+            # Only an immediate retry owns history here. A queued one edits it at
+            # dispatch. Publishing the refresh can already yield to the new task.
+            self._history.remove_trailing_markers()
         await self._publish_staged_runtime_skill_refresh(
             committed,
             session_id=target.session_id,
@@ -926,10 +842,6 @@ class RetryCoordinator:
     async def _stage_runtime_skills(self) -> StagedRuntimeSkillRefresh | None:
         """Discover runtime skills without mutating live provider or host runtime state."""
         return await self._skills.stage_refresh()
-
-    def _commit_staged_runtime_skills(self, staged: StagedRuntimeSkillRefresh | None) -> CommittedSkillRefresh | None:
-        """Commit a staged runtime skill refresh synchronously to the captured owner."""
-        return self._skills.commit_staged_refresh(staged)
 
     async def _publish_staged_runtime_skill_refresh(
         self,

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from chrys.foundation.text.draft_references import (
     EMPTY_REFERENCES,
@@ -20,6 +21,9 @@ from chrys.foundation.text.draft_references import (
     reference_replacement,
 )
 from chrys.foundation.text.slash import parse_slash_draft
+
+if TYPE_CHECKING:
+    from chrys.foundation.models.plugins import ManagedComponentPin
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +46,8 @@ class ShortcutIntent:
     """✕, or the user's own agent or model pick: the session keeps its agent and model."""
     path: str = ""
     """The shortcut file the draft was expanded from (``PromptShortcut.path``): the engine checks it still loads it."""
+    plugin_pin: ManagedComponentPin | None = None
+    typed_text: str = ""
 
 
 type PromptField = tuple[int, int]
@@ -83,6 +89,10 @@ class ChatDraft:
     owner: ShortcutIntent | None = None
     references: DraftReferences = EMPTY_REFERENCES
 
+    @property
+    def is_managed_shortcut(self) -> bool:
+        return self.owner is not None and self.owner.plugin_pin is not None
+
     def sent_text(self) -> str:
         """The text this draft sends: stripped, its labels expanded (``expand_references``)."""
         return expand_references(self.text.strip(), self.references)
@@ -95,6 +105,9 @@ class ChatDraft:
         is read as it sends: a long paste folds by its size, so a command it
         holds is the command that goes out.
         """
+        # A managed expansion is always message text, even after editing.
+        if self.is_managed_shortcut:
+            return ""
         text = self.text.strip()
         if parse_slash_draft(text) is not None or not self.references or not text.startswith("["):
             return text

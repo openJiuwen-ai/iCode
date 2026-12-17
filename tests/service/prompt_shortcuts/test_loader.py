@@ -576,7 +576,9 @@ def test_a_shortcut_carries_no_scope_or_root() -> None:
         "description",
         "agent",
         "model",
+        "plugin_pin",
     ]
+    assert PromptShortcut("example", "test", "example.md").plugin_pin is None
 
 
 # -- caps --------------------------------------------------------------------------

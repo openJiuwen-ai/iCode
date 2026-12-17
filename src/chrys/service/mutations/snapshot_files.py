@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.plugins import MANAGED_PLUGIN_HISTORY_KEY
 from chrys.foundation.models.turns import is_continuation_message
 from chrys.foundation.util.lock import FileLock
 from chrys.foundation.util.session_ids import same_session_id
@@ -134,7 +135,12 @@ def rollback_snapshot_for_target(session_dir: Path, target_turn: int) -> Path | 
 
 
 def read_rollback_snapshot(
-    chosen: Path, target_turn: int, session_id: str, overlays: dict[str, str]
+    chosen: Path,
+    target_turn: int,
+    session_id: str,
+    overlays: dict[str, str],
+    *,
+    managed_plugin_influence: bool = False,
 ) -> RollbackSnapshot | None:
     """Verify and prepare the exact bytes read under the publication lock."""
     try:
@@ -165,8 +171,11 @@ def read_rollback_snapshot(
             or type(state.get("turn_counter")) is not int
             or state["turn_counter"] != target_turn
             or overlays
+            or managed_plugin_influence
         ):
             state["turn_counter"] = target_turn
+            if managed_plugin_influence:
+                state[MANAGED_PLUGIN_HISTORY_KEY] = True
             meta.update(overlays)
             payload = dump_session_envelope(envelope)
         else:

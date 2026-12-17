@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
 
+from chrys.foundation.models.plugins import MANAGED_PLUGIN_HISTORY_KEY
 from chrys.kernel import HistoryProvider, Message
 from chrys.kernel.context_delivery import STATE_KEY
 from chrys.service.agent_middleware.reminders.archive_pointer import CATALOG_POINTER_RECORD_COUNT_STATE_KEY
@@ -39,6 +40,7 @@ _COPY_AS_DICT_KEYS = (
 )
 _COPY_AS_LIST_KEYS = ("agent_profile_switches",)
 _PASS_THROUGH_OPTIONAL_KEYS = (
+    MANAGED_PLUGIN_HISTORY_KEY,
     BASELINE_REPLY_COUNT_KEY,
     HistoryProvider.MISSING_PREFIX_KEY,
     "chrys_mutations",

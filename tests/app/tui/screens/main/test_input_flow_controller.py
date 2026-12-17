@@ -363,6 +363,28 @@ async def test_a_guided_retry_shows_its_note_under_the_id_it_publishes(text: str
         assert view.retry_note_ids == []
 
 
+@pytest.mark.parametrize("text", ["Use the other file", ""], ids=["guided", "bare"])
+async def test_silent_retry_refusal_never_starts_a_phantom_run(text: str) -> None:
+    bus = EventBus()
+    scheduled: list[Callable[[], Awaitable[object]]] = []
+    controller, state, view = _make_input_flow_controller(bus, start_worker=scheduled.append)
+
+    async def cancel(event: UserRetry) -> None:
+        event.accepted = False
+
+    await bus.subscribe(UserRetry, cancel)
+    draft = ChatDraft(text, fields=((4, 7),)) if text else None
+    controller.request_retry(text, draft)
+    await _run_started(scheduled)
+
+    assert not state.run.agent_running
+    assert not state.submit.active
+    assert state.run.pending_retry_note is None
+    assert view.retry_note_ids == []
+    if draft is not None:
+        assert view.calls.count(("restore", draft)) == 1
+
+
 @pytest.mark.parametrize("outcome", ["accepted", "rejected", "cancelled"])
 async def test_retry_reserves_before_worker_start_and_releases_after_admission(outcome: str) -> None:
     bus = EventBus()

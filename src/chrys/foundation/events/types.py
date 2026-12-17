@@ -25,6 +25,7 @@ from chrys.foundation.models.hook_confirmations import (
 )
 from chrys.foundation.models.hook_executions import HookExecutionView
 from chrys.foundation.models.invocations import ContentChannel, ContentStatus, InvocationOrigin
+from chrys.foundation.models.plugins import ManagedComponentPin
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.side_questions import SideQuestionEntry
 from chrys.foundation.models.todos import TodoItem
@@ -130,6 +131,10 @@ class PromptShortcutRef:
     """The name typed after ``/``."""
     path: str
     """``PromptShortcut.path``: the file it was read from."""
+    plugin_pin: ManagedComponentPin | None = None
+    """Pinned plugin authorization for managed plugin shortcuts (verified even for pure text)."""
+    typed_text: str = ""
+    """The user's invocation and arguments before a managed shortcut expanded."""
 
 
 @dataclass
@@ -155,10 +160,8 @@ class UserMessage(Event):
     # the replay of this exact message. ``None`` for every frontend that has no
     # id of its own; the backend mints one before the turn starts.
     client_message_id: str | None = None
-    # The shortcut this message's draft was expanded from, set only when its
-    # text holds ``!`command``` placeholders: the engine runs them for that
-    # shortcut, if it still loads it, once the prompt hooks have passed, and
-    # sends their output in their place. Never joins a running turn.
+    # Managed drafts always carry their pin for admission, including plain text.
+    # Native drafts name their shortcut only for command expansion. Neither joins a running turn.
     prompt_shortcut: PromptShortcutRef | None = None
     # How a message that joins a running turn reaches the model: False (the
     # default) delivers it before the turn's next model call; True steers,
@@ -246,6 +249,8 @@ class UserRetry(Event):
     client_message_id: str | None = None
     """The frontend's own id for the guidance note in ``text``, echoed back as the
     retry pass's ``TurnStarted.note_message_id``; ignored for a bare retry."""
+    accepted: bool | None = field(default=None, compare=False)
+    """Set by the engine before publish returns. True for a queued or started retry."""
 
 
 @dataclass
@@ -583,7 +588,8 @@ class TurnStarted(Event):
     a fresh turn's prompt or a retry's guidance; ``None`` for a bare retry."""
     note_message_id: str | None = None
     """A guided retry pass's echo of ``UserRetry.client_message_id``, naming the
-    frontend's note that ``opening_item_id`` stores; ``None`` on every other pass."""
+    frontend's note. When admission rejects a queued note, the id is echoed
+    without an opening item so the frontend can return that draft."""
 
 
 @dataclass
@@ -1411,6 +1417,8 @@ class Error(Event):
     request that brought them; ``injection`` (a message sent into a running turn) refuses
     only itself, and the turn it was sent into goes on.
     """
+    note_message_id: str | None = None
+    """Echo a queued retry note's client id when the retry is dropped before TurnStarted."""
 
 
 @dataclass
@@ -1451,6 +1459,7 @@ class RuntimeSkillDetails:
     name: str = ""
     description: str = ""
     source: str = ""
+    qualified_route: str = ""
 
 
 @dataclass

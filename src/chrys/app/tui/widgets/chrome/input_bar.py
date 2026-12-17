@@ -251,7 +251,9 @@ type SubmitRouter = Callable[[SubmitRequest], SubmitRoute]
 
 
 def default_submit_route(request: SubmitRequest) -> SubmitRoute:
-    """The route without a screen's router: a command-shaped draft runs as a command."""
+    """Keep managed expansions on their own turn even without a screen router."""
+    if request.draft.is_managed_shortcut:
+        return "taken" if request.continue_turn and not request.runs_commands else "message"
     if request.runs_commands and is_slash_command_candidate(request.draft.text.strip()):
         return "command"
     return "continue" if request.continue_turn else "message"
@@ -1179,7 +1181,8 @@ class InputBar(Widget):
         ta = self.query_one("#chat-input", _ChatTextArea)
         btn = self.query_one("#send-btn", Button)
         self.query_one("#editor-btn", Button).disabled = self.locked or self.shell_mode
-        slash = parse_slash_draft(ta.chat_draft().command_text())
+        draft = ta.chat_draft()
+        slash = parse_slash_draft(draft.command_text())
         side_question = slash is not None and slash.name == "btw"
         open_history = side_question and slash is not None and not slash.arguments.strip()
 
@@ -1524,8 +1527,9 @@ class InputBar(Widget):
             self.submit_input()
 
     def _is_side_question(self) -> bool:
-        draft = parse_slash_draft(self.query_one("#chat-input", _ChatTextArea).chat_draft().command_text())
-        return draft is not None and draft.name == "btw"
+        draft = self.query_one("#chat-input", _ChatTextArea).chat_draft()
+        slash = parse_slash_draft(draft.command_text())
+        return slash is not None and slash.name == "btw"
 
     def _confirm_no_quote_in_command(self, draft: ChatDraft) -> bool:
         """Return whether no command *draft* runs holds a quote; warn and keep the draft when one does.

@@ -227,7 +227,7 @@ async def test_staged_refresh_is_abandoned_when_its_build_changes(refresh_compon
         )
     else:
         owner = retry._capture_retry_note_owner()
-        task = asyncio.create_task(retry._commit_retry_note_side_effects("use captured", None, owner, None))
+        task = asyncio.create_task(retry._commit_retry_note_side_effects(owner, None))
     try:
         await wait_for(provider.entered.is_set, description="staged refresh pauses")
         manifest = _replace_build(current)
@@ -245,7 +245,7 @@ async def test_staged_refresh_is_abandoned_when_its_build_changes(refresh_compon
 
 @pytest.mark.parametrize("deferred", [False, True], ids=["immediate", "promotion"])
 async def test_retry_revalidates_owner_changed_by_before_commit(refresh_components, monkeypatch, deferred) -> None:
-    current, state, _session, permits, _skills, _injector, retry, provider, _bus, updates = refresh_components
+    current, state, _session, permits, _skills, injector, retry, provider, _bus, updates = refresh_components
     provider.release.set()
     changed = []
 
@@ -254,7 +254,7 @@ async def test_retry_revalidates_owner_changed_by_before_commit(refresh_componen
 
     if deferred:
         owner = retry._capture_retry_note_owner()
-        accepted, pending = await retry._commit_retry_note_side_effects("use captured", None, owner, None)
+        accepted, pending = await retry._commit_retry_note_side_effects(owner, None)
         assert accepted is True
         assert pending is not None
         assert provider.commit_calls == 0
@@ -270,14 +270,19 @@ async def test_retry_revalidates_owner_changed_by_before_commit(refresh_componen
         assert await retry._commit_deferred_retry_note_side_effects(pending, scope) is False
     else:
         _open_scope(current, state, permits)
-        owner = retry._capture_retry_note_owner()
-        assert await retry._commit_retry_note_side_effects(
-            "use captured",
-            None,
-            owner,
-            None,
-            before_commit=before_commit,
-        ) == (False, None)
+        state.lease.run_task = asyncio.current_task()
+        current.loaded.bindings.state.running = True
+        try:
+            owner = retry._capture_retry_note_owner()
+            target = injector.capture_target(route="fsm_active")
+            assert target is not None
+            assert await retry._commit_retry_note_side_effects(
+                owner,
+                target,
+                before_commit=before_commit,
+            ) == (False, None)
+        finally:
+            state.lease.release_run_task()
     assert len(changed) == 1
     assert current.manifest is changed[0]
     assert provider.commit_calls == 0

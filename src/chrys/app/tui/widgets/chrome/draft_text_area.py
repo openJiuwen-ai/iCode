@@ -131,7 +131,7 @@ class _DraftLeft(Edit):
     """The edit that empties the composer as its draft leaves it (:meth:`DraftTextArea.leave_draft`).
 
     Undoing it brings *draft* back whole: its labels live, its fields, and
-    its owner only while the composer is still in the *place* it left from.
+    its owner. Only native owners are dropped on a change of *place*.
     *table_after* is the table the composer holds once it is empty again: the empty
     one the draft left, or the next draft's, which an undo across this step
     keeps for the redo that comes back to it.
@@ -146,7 +146,7 @@ class _DraftLeft(Edit):
 class _DraftReplaced(Edit):
     """An editor save, with the labels and fields on each side of its single replacement.
 
-    The owner follows ordinary editing and is never replayed. The table kept
+    Managed provenance follows the text just as in ordinary editing. The table kept
     on undo includes labels registered by later edits, for their subsequent redo.
     """
 
@@ -200,7 +200,7 @@ class DraftTextArea(_DraftTextAreaBase):
         self._paste_cwd: str = safe_getcwd()
         self._clipboard_image_dir: Path | None = None
         self.draft_place: Callable[[], object] = _nowhere
-        """Where a prompt shortcut's owner holds (the host's session and folder): one undone in another place loses it."""
+        """The session and folder in which a native shortcut owner can be restored."""
         super().__init__(*args, **kwargs)
         # A snapshot of the initial setting: prompt fields turn the line highlight
         # off while they show and restore this value, not one set later.
@@ -310,9 +310,22 @@ class DraftTextArea(_DraftTextAreaBase):
         self.set_prompt_fields(draft.fields, select=select_field)
         self.set_draft_owner(draft.owner if draft.text else None)
 
-    def _end_owner_if_emptied(self) -> None:
-        # An edit that empties the draft ends what it belonged to; a whole write states its own.
-        if not self._writing_draft and not self.text:
+    def _sync_owner(self, edit: Edit | None) -> None:
+        """Keep managed provenance on the step that crosses an empty draft in either direction."""
+        if self.document.end != (0, 0):
+            if (owner := getattr(edit, "_managed_owner", None)) is not None:
+                self.set_draft_owner(owner)
+            return
+        # A sent draft already holds its own metadata. A whole write sets its new owner at the end.
+        if (
+            edit is not None
+            and not isinstance(edit, _DraftLeft)
+            and self._draft_owner is not None
+            and self._draft_owner.plugin_pin is not None
+        ):
+            edit.__dict__["_managed_owner"] = self._draft_owner
+            self.history.checkpoint()
+        if not self._writing_draft:
             self._forget_cursor_placement()
             self._drop_prompt_fields()
             self.set_draft_owner(None)
@@ -528,26 +541,23 @@ class DraftTextArea(_DraftTextAreaBase):
     def edit(self, edit: Edit) -> EditResult:
         self._cursor_intent_epoch += 1
         self._keep_units_whole(edit)
-        if not self._prompt_fields:
-            result = super().edit(edit)
-            self._end_owner_if_emptied()
-            return result
-        document = self.document
-        # Move the fields before the base edit validates the selection, posts Changed and
-        # repaints. Offsets count the document's own line breaks, so the new text is compared
-        # as the document will store it: its lines joined by the document's newline.
-        self._prompt_fields, removed = _fields_after_edit(
-            self._prompt_fields,
-            document.get_index_from_location(edit.top),
-            document.get_text_range(edit.top, edit.bottom),
-            document.newline.join(Document(edit.text).lines),
-        )
-        # Textual's recorded Edit owns the fields its replacement removes, relative to its start.
-        edit.__dict__["_removed_prompt_fields"] = removed
-        if not self._prompt_fields:
-            self.highlight_cursor_line = self._highlights_cursor_line
+        if self._prompt_fields:
+            document = self.document
+            # Move the fields before the base edit validates the selection, posts Changed and
+            # repaints. Offsets count the document's own line breaks, so the new text is compared
+            # as the document will store it: its lines joined by the document's newline.
+            self._prompt_fields, removed = _fields_after_edit(
+                self._prompt_fields,
+                document.get_index_from_location(edit.top),
+                document.get_text_range(edit.top, edit.bottom),
+                document.newline.join(Document(edit.text).lines),
+            )
+            # Textual's recorded Edit owns the fields its replacement removes, relative to its start.
+            edit.__dict__["_removed_prompt_fields"] = removed
+            if not self._prompt_fields:
+                self.highlight_cursor_line = self._highlights_cursor_line
         result = super().edit(edit)
-        self._end_owner_if_emptied()
+        self._sync_owner(edit)
         return result
 
     # Undo and redo replay a batch of recorded edits straight on the document,
@@ -596,8 +606,10 @@ class DraftTextArea(_DraftTextAreaBase):
             self._adopt_references(draft.references)
             self.set_prompt_fields(draft.fields, select=False)
             owner = draft.owner
-            self.set_draft_owner(owner if owner is not None and self.draft_place() == left.place else None)
-        self._end_owner_if_emptied()
+            if owner is not None and not draft.is_managed_shortcut and self.draft_place() != left.place:
+                owner = None
+            self.set_draft_owner(owner)
+        self._sync_owner(edits[-1] if edits else None)
 
     def _redo_batch(self, edits: Sequence[Edit]) -> None:
         self._cursor_intent_epoch += 1
@@ -616,7 +628,7 @@ class DraftTextArea(_DraftTextAreaBase):
             self.set_prompt_fields(replacement.fields_after, select=False)
         elif left is not None:
             self._adopt_references(left.table_after)
-        self._end_owner_if_emptied()
+        self._sync_owner(edits[-1] if edits else None)
 
     def _replay_prompt_fields(
         self, steps: Sequence[tuple[Location, Location, str, tuple[PromptField, ...]] | None]

@@ -51,6 +51,7 @@ from chrys.service.tools.result_metadata import tool_error
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
+    from chrys.foundation.models.plugins import ManagedComponentPin
     from chrys.service.skills.model import SkillProviderWarning, SkillScriptRunner
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,12 @@ def _catalog_skill_dir(skill: Skill) -> str | None:
     return resolve_cross_platform_path(skill.path)
 
 
+def _skill_source(skill: Skill) -> str:
+    if skill.plugin_pin is not None:
+        return skill.plugin_pin.component_ref.plugin_id
+    return _catalog_skill_dir(skill) or "Inline profile skills"
+
+
 @dataclass(frozen=True)
 class StagedSkillRefresh:
     """Discovered skill state that has not yet been committed to the provider cache."""
@@ -102,7 +109,7 @@ class StagedSkillRefresh:
         """Return staged skill names grouped by source directory."""
         sources: dict[str, list[str]] = {}
         for skill in self.skills:
-            source = _catalog_skill_dir(skill) or "Inline profile skills"
+            source = _skill_source(skill)
             sources.setdefault(source, []).append(skill.name)
         return sources
 
@@ -121,7 +128,8 @@ def _runtime_skill_details(skills: Sequence[Skill]) -> list[RuntimeSkillDetails]
         RuntimeSkillDetails(
             name=skill.name,
             description=surrogate_safe_text(skill.description or ""),
-            source=surrogate_safe_text(_catalog_skill_dir(skill) or "Inline profile skills"),
+            source=surrogate_safe_text(_skill_source(skill)),
+            qualified_route=skill.model_name if skill.plugin_pin else "",
         )
         for skill in skills
     ]
@@ -181,11 +189,13 @@ def _skill_revision(skill: Skill) -> str:
         digest.update(str(value).encode("utf-8", "surrogatepass"))
         digest.update(b"\0")
 
-    add(skill.name)
+    add(skill.model_name)
     add(skill.description or "")
     add(skill.content)
     skill_dir = _catalog_skill_dir(skill)
-    if skill_dir is not None:
+    if skill.plugin_pin is not None:
+        add(skill.plugin_pin.tree_sha256)
+    elif skill_dir is not None:
         add(_file_signature(str(Path(skill_dir) / "SKILL.md")))
     for resource in sorted(skill.resources, key=lambda r: r.name):
         add(resource.name)
@@ -219,10 +229,10 @@ def _render_catalog_block(skills: Sequence[Skill]) -> str:
         lines.append("  <none>No runtime skills are available for the current agent and workspace.</none>")
         lines.append("</available_skills>")
         return "\n".join(lines)
-    for skill in sorted(skills, key=lambda s: s.name):
+    for skill in sorted(skills, key=lambda s: s.model_name):
         skill_dir = _catalog_skill_dir(skill)
         lines.append("  <skill>")
-        lines.append(f"    <name>{xml_escape(skill.name)}</name>")
+        lines.append(f"    <name>{xml_escape(skill.model_name)}</name>")
         lines.append(f"    <description>{xml_escape(skill.description or '')}</description>")
         lines.append(_skill_revision_element(skill, indent="    "))
         if skill_dir is not None:
@@ -261,9 +271,9 @@ def _metadata_block(tag_name: str, lines: list[str]) -> str:
     return f"<{tag_name}>\n" + "\n".join(lines) + f"\n</{tag_name}>"
 
 
-def _file_skill_metadata(skill: Skill, skill_dir: str) -> str:
-    """Return load-time metadata for file-based skills, including exact script names."""
-    lines = [f"<skill_dir>{xml_escape(skill_dir)}</skill_dir>"]
+def _file_skill_metadata(skill: Skill, skill_dir: str | None) -> str:
+    """List package resources by name. Only native file skills expose a directory."""
+    lines = [f"<skill_dir>{xml_escape(skill_dir)}</skill_dir>"] if skill_dir else []
 
     resource_lines = [_resource_element(resource) for resource in sorted(skill.resources, key=lambda r: r.name)]
     lines.append(_metadata_block("resources", resource_lines))
@@ -352,6 +362,7 @@ class ChrysSkillsProvider(ContextProvider):
         source_id: str | None = None,
         script_runner: SkillScriptRunner | None = None,
         warning_drain: Callable[[], list[SkillProviderWarning]] | None = None,
+        include_managed: bool = False,
     ) -> None:
         """Initialize the chrys provider.
 
@@ -371,6 +382,7 @@ class ChrysSkillsProvider(ContextProvider):
                 signature for file-based scripts.
             warning_drain: Optional callback that returns newly accumulated
                 non-fatal discovery warnings after a refresh.
+            include_managed: Track the managed selection even when discovery returned no skills.
         """
         super().__init__(source_id or self.DEFAULT_SOURCE_ID)
         self._load_skills = load_skills
@@ -378,6 +390,7 @@ class ChrysSkillsProvider(ContextProvider):
         self._disable_caching = disable_caching
         self._chrys_runner = script_runner
         self._warning_drain = warning_drain
+        self._include_managed = include_managed
         self._skills: list[Skill] = []
         self._loaded = False
         self._static_instructions = _create_static_instructions(prompt_template=instruction_template)
@@ -421,11 +434,17 @@ class ChrysSkillsProvider(ContextProvider):
         """Return loaded skill names in source order."""
         return [s.name for s in self._skills]
 
+    def managed_pins(self) -> tuple[ManagedComponentPin, ...] | None:
+        """Return this build's selection, or None when managed discovery is disabled."""
+        if not self._include_managed:
+            return None
+        return tuple(skill.plugin_pin for skill in self._skills if skill.plugin_pin is not None)
+
     def skill_sources(self) -> dict[str, list[str]]:
         """Return loaded skill names grouped by their source directory."""
         sources: dict[str, list[str]] = {}
         for skill in self._skills:
-            source = _catalog_skill_dir(skill) or "Inline profile skills"
+            source = _skill_source(skill)
             sources.setdefault(source, []).append(skill.name)
         return sources
 
@@ -493,9 +512,9 @@ class ChrysSkillsProvider(ContextProvider):
 
     @staticmethod
     def _find_skill(skills: Sequence[Skill], name: str) -> Skill | None:
-        """Find a skill by name (case-insensitive linear scan)."""
-        name_lower = name.lower()
-        return next((s for s in skills if s.name.lower() == name_lower), None)
+        """Find a skill by its qualified route or its available short name."""
+        key = name.casefold()
+        return next((s for s in skills if key in (s.name.casefold(), s.model_name.casefold())), None)
 
     async def _load_skill(self, skills: Sequence[Skill], skill_name: str) -> str:
         """Return skill content, appending the revision and exact file-based metadata."""
@@ -510,7 +529,7 @@ class ChrysSkillsProvider(ContextProvider):
 
         metadata = [_skill_revision_element(skill)]
         skill_dir = _catalog_skill_dir(skill)
-        if skill_dir is not None:
+        if skill_dir is not None or skill.plugin_pin is not None:
             metadata.append(_file_skill_metadata(skill, skill_dir))
 
         suffix = "\n".join(metadata)
@@ -543,6 +562,8 @@ class ChrysSkillsProvider(ContextProvider):
             )
 
         checked = None
+        if skill.plugin_pin is not None and resource.full_path:
+            return tool_error("resource_read_failed", "Managed skills require a verified resource snapshot.")
         if resource.full_path and skill.path:
             checked = await asyncio.to_thread(checked_skill_resource_path, resource.full_path, skill.path)
             if checked is None:
@@ -597,7 +618,7 @@ class ChrysSkillsProvider(ContextProvider):
         skill = self._find_skill(self._skills, requested)
         if skill is None:
             return None, {"skill_name": requested}
-        return skill, {"skill_name": skill.name, "skill_revision": _skill_revision(skill)}
+        return skill, {"skill_name": skill.model_name, "skill_revision": _skill_revision(skill)}
 
     def _load_skill_call_context(self, args: Mapping[str, Any]) -> dict[str, Any] | None:
         _, context = self._skill_provenance(args)

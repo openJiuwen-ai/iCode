@@ -28,12 +28,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from chrys.foundation.models.plugins import looks_like_qualified_plugin_route
 from chrys.foundation.platform import get_platform
 from chrys.foundation.text.encoding import decode_bytes
 from chrys.service.skills.loader import FRONTMATTER_RE, parse_frontmatter
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from chrys.foundation.models.plugins import ManagedComponentPin
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +91,7 @@ class PromptShortcut:
     description: str = ""
     agent: str = ""
     model: str = ""
+    plugin_pin: ManagedComponentPin | None = None
 
 
 def global_shortcuts_dir(config_dir: Path) -> Path:
@@ -115,12 +119,16 @@ def shortcut_search_dirs(workspace: str) -> list[Path]:
     return [start]
 
 
-def prompt_shortcut_folders(cwd: str | None, workspace_folders: Sequence[str] = ()) -> dict[str, Any]:
+def prompt_shortcut_folders(
+    cwd: str | None, workspace_folders: Sequence[str] = (), *, include_managed: bool = False
+) -> dict[str, Any]:
     """Share the shortcut search arguments between TUI discovery and engine validation.
 
     Read the user folder, working-directory chain and committed workspace folders.
     """
     folders: dict[str, Any] = {"config_dir": get_platform().config_dir, "workspace": cwd}
+    if include_managed:
+        folders["include_managed"] = True
     if workspace_folders:
         folders["workspace_folders"] = tuple(workspace_folders)
     return folders
@@ -131,6 +139,7 @@ def load_prompt_shortcuts(
     config_dir: Path,
     workspace: str | None,
     workspace_folders: Sequence[str] = (),
+    include_managed: bool = False,
 ) -> list[PromptShortcut]:
     """Load prompt shortcuts, each name once, sorted by name (case-insensitively).
 
@@ -140,7 +149,10 @@ def load_prompt_shortcuts(
     commands = [
         command
         for _folder, found in prompt_shortcut_sources(
-            config_dir=config_dir, workspace=workspace, workspace_folders=workspace_folders
+            config_dir=config_dir,
+            workspace=workspace,
+            workspace_folders=workspace_folders,
+            include_managed=include_managed,
         )
         for command in found
     ]
@@ -153,6 +165,7 @@ def prompt_shortcut_sources(
     config_dir: Path,
     workspace: str | None,
     workspace_folders: Sequence[str] = (),
+    include_managed: bool = False,
 ) -> list[tuple[Path, list[PromptShortcut]]]:
     """Load prompt shortcuts by the folder they came from, folders in reading order.
 
@@ -196,6 +209,9 @@ def prompt_shortcut_sources(
             continue
         seen_dirs.append(directory)
         for command in _load_directory(directory, scope, read, inside):
+            if include_managed and looks_like_qualified_plugin_route(command.name):
+                # Reserved routes must never fall through to a native file.
+                continue
             key = command.name.casefold()
             if key in kept:
                 # The list reloads each time it opens: say so once per pair, not on every open.
@@ -214,6 +230,33 @@ def prompt_shortcut_sources(
                 continue
             kept[key] = command
             by_folder.setdefault(directory, []).append(command)
+    if include_managed:
+        # Append authorized text shortcuts after native shortcuts.
+        from chrys.service.plugins.errors import PluginError
+        from chrys.service.plugins.resolver import resolve_effective_view
+
+        try:
+            managed = resolve_effective_view(config_dir, primary_cwd=workspace, kind="shortcut").shortcuts
+        except PluginError as exc:
+            logger.warning("Managed plugin shortcuts unavailable: %s", exc)
+            managed = ()
+
+        for entry in managed:
+            route = entry.pin.component_ref.qualified_route
+            for name in (route, entry.alias):
+                key = name.casefold()
+                if not name or key in kept:
+                    continue
+                command = PromptShortcut(
+                    name=name,
+                    template=entry.content,
+                    path=str(entry.shortcut_path),
+                    description=entry.description or f"Plugin {route}",
+                    plugin_pin=entry.pin,
+                )
+                kept[key] = command
+                by_folder.setdefault(entry.shortcut_path.parent, []).append(command)
+
     # Keep only what this load read, so files and folders left behind are not held for the whole run.
     with _CACHE_LOCK:
         for stale in [key for key in _PARSED if key not in read]:

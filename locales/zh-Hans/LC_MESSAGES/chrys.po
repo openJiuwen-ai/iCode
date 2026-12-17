@@ -491,12 +491,12 @@ msgstr "命令 {command} 已被停止，消息未发送。"
 msgid "coordinator.prompt_command_timed_out"
 msgstr "命令 {command} 未在 {seconds} 秒内结束，消息未发送。"
 
-#. English: A shortcut's prompt that runs commands is not added to a running
-#. task. Send it when the task ends.
-#. chrys-meta={"fingerprint":"a4bdba6881e2e4eb7237c33c9eb92ecbef013ffc6e130505364fbc2a298cb2cc","multiline":false,"placeholders":[]}
+#. English: This shortcut starts a new turn. Send it when the current task
+#. ends.
+#. chrys-meta={"fingerprint":"e9fca8667820c4f1dc611b4c50e11b44f4ab55d2ede5c7681b5e9b04b49b3bb8","multiline":false,"placeholders":[]}
 #: src/chrys/orchestration/engine/run/coordinator.py
 msgid "coordinator.prompt_shortcut_busy"
-msgstr "会运行命令的快捷指令提示词不会加入正在运行的任务，请等任务结束后再发送。"
+msgstr "这条快捷指令会开启新一轮对话。请等当前任务结束后再发送。"
 
 #. English: /{name} is not a shortcut in this working folder any more, so its
 #. commands did not run. Nothing was sent.
@@ -11383,12 +11383,12 @@ msgstr "没有找到配置的智能体 {name}，改用当前的智能体 {curren
 msgid "tui.prompt_card.busy"
 msgstr "请等当前任务结束后再发送，或点“✕ 不切换”，作为普通消息插入当前任务。"
 
-#. English: This prompt runs commands when sent: send it when the current task
+#. English: This shortcut starts a new turn. Send it when the current task
 #. ends.
-#. chrys-meta={"fingerprint":"07e0ae826c7e76fd10c897e05f307cda2da8e20868f68bac4802edb567cb58ac","multiline":false,"placeholders":[]}
+#. chrys-meta={"fingerprint":"e9fca8667820c4f1dc611b4c50e11b44f4ab55d2ede5c7681b5e9b04b49b3bb8","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/prompt_card.py
 msgid "tui.prompt_card.busy_commands"
-msgstr "这条提示词发送时会运行命令，请等当前任务结束后再发送。"
+msgstr "这条快捷指令会开启新一轮对话。请等当前任务结束后再发送。"
 
 #. English: {count} command in the input runs when sent
 #. English-plural: {count} commands in the input run when sent

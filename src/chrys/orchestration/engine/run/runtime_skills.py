@@ -8,7 +8,11 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from chrys.foundation.events.types import Warning
+from chrys.foundation.events.types import Error, Warning
+from chrys.foundation.models.hook_confirmations import RefusedInput
+from chrys.foundation.models.plugins import ManagedComponentPin, looks_like_qualified_plugin_route
+from chrys.foundation.text.slash import parse_slash_draft
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.orchestration.engine.run.input_refs import format_skill_reference_reminder, parse_skill_reference
 
 if TYPE_CHECKING:
@@ -18,6 +22,7 @@ if TYPE_CHECKING:
     from chrys.orchestration.engine.loader import AgentLoader
     from chrys.orchestration.engine.state.active_session import ActiveSession
     from chrys.orchestration.engine.state.current_agent import CurrentAgent
+    from chrys.service.agent_middleware.system_reminder import CurrentRunReminderTarget, SystemReminderMiddleware
     from chrys.service.skills.model import SkillProviderWarning
     from chrys.service.skills.provider import ChrysSkillsProvider, StagedSkillRefresh
 
@@ -62,6 +67,20 @@ class RuntimeSkillRefresher:
         self._session = session
         self._bus = bus
 
+    def unavailable_route_error(self, text: str, *, refused_input: RefusedInput) -> Error | None:
+        """A qualified user invocation must resolve to a loaded skill. Never parse expanded shortcut bodies here."""
+        draft = parse_slash_draft(text)
+        if draft is None or not looks_like_qualified_plugin_route(draft.name):
+            return None
+        if any(skill.qualified_route == draft.name for skill in self._current.manifest.runtime_details.skill_details):
+            return None
+        return Error(
+            code="plugin_route_unavailable",
+            message=f"Managed plugin route /{draft.name} is unavailable in this session.",
+            session_id=self._session.session_id,
+            refused_input=refused_input,
+        )
+
     def reference_reminder(
         self,
         text: str,
@@ -78,6 +97,28 @@ class RuntimeSkillRefresher:
             reserved_names=self._session.reserved_slash_names,
         )
         return format_skill_reference_reminder(reference) if reference is not None else None
+
+    async def verify_managed_pins(self, shortcut_pin: ManagedComponentPin | None = None) -> bool:
+        """Refuse a new root if the installed build's managed skills are stale."""
+        from chrys.service.plugins.resolver import verify_managed_admission
+
+        loaded = self._current.loaded
+        if loaded is None:
+            return False
+        provider = loaded.skills_provider
+        pins = provider.managed_pins() if provider is not None else None
+        if pins is None and shortcut_pin is None:
+            return True
+
+        verified = await run_abandonable(
+            "icode-plugin-authorization",
+            verify_managed_admission,
+            loaded.runtime.platform.config_dir,
+            loaded.runtime.cwd,
+            skill_pins=pins,
+            shortcut_pin=shortcut_pin,
+        )
+        return verified and self._current.loaded is loaded
 
     async def refresh(self, *, update_active_turn: bool = False) -> None:
         """Refresh runtime skills and optionally update the active reminder snapshot."""
@@ -134,6 +175,22 @@ class RuntimeSkillRefresher:
             skill_details=list(staged.skill_details),
         )
         return CommittedSkillRefresh(warnings=warnings, manifest=manifest)
+
+    def commit_for_input(
+        self,
+        staged: StagedRuntimeSkillRefresh,
+        middleware: SystemReminderMiddleware,
+        target: CurrentRunReminderTarget,
+    ) -> CommittedSkillRefresh | None:
+        """Update a validated run's catalog only after its skill refresh succeeds."""
+        try:
+            committed = self.commit_staged_refresh(staged)
+        except Exception:
+            logger.exception("Failed to commit runtime skills for pending input")
+            return None
+        if committed is None or not middleware.set_skill_catalog_for_current_run(target, staged.skill_catalog):
+            return None
+        return committed
 
     async def publish_committed_refresh(
         self,

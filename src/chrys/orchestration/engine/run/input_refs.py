@@ -35,7 +35,7 @@ def parse_skill_reference(
         return None
     token = draft.name
     for skill in skills:
-        if skill.name == token:
+        if token in (skill.name, skill.qualified_route):
             return SkillReference(skill=skill, token=token)
     return None
 
@@ -43,12 +43,13 @@ def parse_skill_reference(
 def format_skill_reference_reminder(reference: SkillReference) -> str:
     """Format the short system reminder for a resolved skill reference."""
     skill = reference.skill
+    name = skill.qualified_route or skill.name
     description = _compact_description(skill.description)
     description_text = f" ({description})" if description else ""
     return (
-        f"[Skill Reference] User explicitly invoked a skill: {skill.name}{description_text}. "
+        f"[Skill Reference] User explicitly invoked a skill: {name}{description_text}. "
         "Apply this skill to the user's message; call load_skill with "
-        f'skill_name="{skill.name}" if its full instructions are not yet loaded.'
+        f'skill_name="{name}" if its full instructions are not yet loaded.'
     )
 
 

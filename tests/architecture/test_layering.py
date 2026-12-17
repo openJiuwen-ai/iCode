@@ -1824,7 +1824,7 @@ def test_background_tasks_have_declared_owners() -> None:
             1,
             "the execution lease run task owns one fresh cleanup; finish_close drains its trajectory, save and result before pre_run, cancellation finalization or replacement",
         ),
-        ("run/retry", "RetryCoordinator", "_handle_user_retry"): (2, "execution lease run task"),
+        ("run/retry", "RetryCoordinator", "_handle_user_retry"): (1, "execution lease run task"),
         ("run/retry", "RetryCoordinator", "_create_retry_run_task"): (
             2,
             "execution lease successor dispatches with the validated retry scope when available",

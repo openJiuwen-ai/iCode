@@ -656,8 +656,11 @@ async def send_plain(session: Session, text: str, *, typed: bool = True) -> ev.U
     return session.seen.of(ev.UserMessage)[-1]
 
 
-async def turn_finished(session: Session) -> None:
+async def turn_finished(session: Session, *, opener: ev.UserMessage | None = None) -> None:
     """The turn's run, unwinding and save are done, and the screen shows it ended."""
+    # Command completion can precede admission and installation of the turn task.
+    if opener is not None:
+        await wait_for(lambda: opener.started_turn, pilot=session.pilot, description="shortcut opened a turn")
     await await_run_task_chain(session.engine, turn_state=session.engine.turns.turn_state)
     await wait_for(lambda: not session.bar.agent_running, pilot=session.pilot, description="the turn's end shown")
 
@@ -735,7 +738,7 @@ async def test_enter_sends_the_draft_with_its_shortcut_and_shows_its_commands_ru
 
         ended = await await_commands_ended(session, sent)
         assert ended.outcome == "completed"
-        await turn_finished(session)
+        await turn_finished(session, opener=sent)
         assert sent.started_turn
         assert "Running 1 command" not in status_line(main)
         # The model, the transcript and history read what was sent: the typed text with the command's output.
@@ -1198,7 +1201,7 @@ async def test_agent_model_and_new_session_are_refused_while_commands_run(
             release_command("go")
 
         assert (await await_commands_ended(session, sent)).outcome == "completed"
-        await turn_finished(session)
+        await turn_finished(session, opener=sent)
         assert session.seen.of(ev.SessionNew) == []
         assert session.session_id() == first_session
 
@@ -1276,7 +1279,7 @@ async def test_a_config_dialog_opened_while_a_send_is_in_flight_is_read_only(
         finally:
             release_command("go")
         assert (await await_commands_ended(session, sent)).outcome == "completed"
-        await turn_finished(session)
+        await turn_finished(session, opener=sent)
         await wait_for(lambda: chat.text == "", pilot=pilot, description="composer empty")
 
 

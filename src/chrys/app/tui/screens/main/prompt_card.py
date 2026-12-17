@@ -40,9 +40,9 @@ _BUSY = msg(
     "tui.prompt_card.busy",
     fallback="Send it when the current task ends, or press “✕ Don't switch” to add it to the task as is.",
 )
-_BUSY_COMMANDS = msg(
+_BUSY_NEW_TURN = msg(
     "tui.prompt_card.busy_commands",
-    fallback="This prompt runs commands when sent: send it when the current task ends.",
+    fallback="This shortcut starts a new turn. Send it when the current task ends.",
 )
 _CONTINUE_IS_A_NOTE = msg(
     "tui.prompt_card.continue_is_a_note",
@@ -195,7 +195,7 @@ class PromptCardController:
 
     def _view(self, intent: ShortcutIntent, text: str) -> CardState:
         """What the card says for *intent* and its draft *text*, measured against the session now."""
-        commands = len(shell_commands(text))
+        commands = 0 if intent.plugin_pin is not None else len(shell_commands(text))
         if intent.switch_dropped:
             return CardState(name=intent.name, commands=commands)
         agent = self._agent_choice(intent.agent)
@@ -207,16 +207,15 @@ class PromptCardController:
     def route(self, draft: ChatDraft, *, continue_button: bool) -> ShortcutRoute:
         """Where a submit gesture sends *draft*: as any text, now as a new message, or nowhere yet.
 
-        A shortcut's prompt with work to do (commands, a switch) opens a turn of
-        its own: never a note to the task being continued, nor text added to a
-        running one.
+        A shortcut that requires authorization, commands, or a target switch
+        opens a turn of its own.
         """
         owner = draft.owner
         if owner is None:
             return "plain"
         view = self._view(owner, draft.sent_text())
         switching = any(choice is not None and choice.value is not None for choice in (view.agent, view.model))
-        if not switching and not view.commands:
+        if owner.plugin_pin is None and not switching and not view.commands:
             return "plain"
         if self._callbacks.agent_loading():
             # Nothing happens until the agent is ready; the draft stays where it is.
@@ -225,7 +224,7 @@ class PromptCardController:
             self._callbacks.notify(_CONTINUE_IS_A_NOTE.bind(), PROMPT_SHORTCUT_TITLE.bind(), "warning")
             return "keep"
         if self._callbacks.agent_running():
-            busy = _BUSY_COMMANDS if view.commands else _BUSY
+            busy = _BUSY_NEW_TURN if owner.plugin_pin is not None or view.commands else _BUSY
             self._callbacks.notify(busy.bind(), PROMPT_SHORTCUT_TITLE.bind(), "warning")
             return "keep"
         return "send"
