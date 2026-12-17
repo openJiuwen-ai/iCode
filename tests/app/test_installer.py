@@ -1042,6 +1042,10 @@ def test_windows_install_to_path_passes_install_dir_via_env_without_substring_ma
             True,
             r'"C:\Tools;;Beta";"C:\Users\Alice Smith\AppData\Local\chrys\bin"',
         ),
+        ("", r"C:\Apps;Beta\chrys\bin", False, r'"C:\Apps;Beta\chrys\bin"'),
+        (r"D:\Other", r"C:\Apps;Beta\chrys\bin", False, r'"C:\Apps;Beta\chrys\bin";D:\Other'),
+        (r'"C:\Apps;Beta\chrys\bin";D:\Other', r"C:\Apps;Beta\chrys\bin", True, r'"C:\Apps;Beta\chrys\bin";D:\Other'),
+        ("C:\\Café", "C:\\Cafe\u0301", False, "C:\\Cafe\u0301;C:\\Café"),
     ],
 )
 def test_windows_path_update_powershell_logic(
@@ -1060,6 +1064,7 @@ def test_windows_path_update_powershell_logic(
 
     harness = (
         '$ErrorActionPreference = "Stop"; '
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
         '$p = [Environment]::GetEnvironmentVariable("ICODE_TEST_PATH", "Process"); '
         + installer._WINDOWS_COMPUTE_PATH_UPDATE_PS
         + "$wrote = $false; "

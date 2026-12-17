@@ -584,10 +584,11 @@ _WINDOWS_COMPUTE_PATH_UPDATE_PS = (
     "if ($e.Length -ge 2 -and $e.StartsWith('\"') -and $e.EndsWith('\"')) { "
     "$e = $e.Substring(1, $e.Length - 2) "
     "} "
-    'if ($e -and $e.TrimEnd("\\") -eq $dir) { $found = $true; break } '
+    'if ($e -and [string]::Equals($e.TrimEnd("\\"), $dir, [StringComparison]::OrdinalIgnoreCase)) { $found = $true; break } '
     "} "
     "} "
-    '$updated = if ($found) { $p } elseif ($p) { $dir + ";" + $p } else { $dir }; '
+    '$pathEntry = if ($dir.Contains(";")) { [string][char]34 + $dir + [char]34 } else { $dir }; '
+    '$updated = if ($found) { $p } elseif ($p) { $pathEntry + ";" + $p } else { $pathEntry }; '
 )
 
 _WINDOWS_ADD_USER_PATH_SCRIPT = (
