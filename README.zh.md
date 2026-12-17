@@ -92,7 +92,7 @@ uv run icode               # 启动 iCode；包名沿用我们的代号 `chrys`
 
 ### 用 uv 安装
 
-[uv](https://docs.astral.sh/uv/getting-started/installation/) 会从 PyPI 安装 iCode，并自动准备 Python 3.14：
+通过 [uv](https://docs.astral.sh/uv/getting-started/installation/) 从 PyPI 安装时，iCode 支持 Python 3.14 和 3.15。要指定 3.15，可运行 `uv tool install --python 3.15 iCode-TUI`。离线安装包内置 Python 3.14。
 
 ```bash
 uv tool install iCode-TUI   # 以后用 `uv tool upgrade iCode-TUI` 升级

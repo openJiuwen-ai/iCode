@@ -44,13 +44,15 @@ rules:
 
 ## 安装可选解析器
 
-`shadow` 和 `enforce` 模式需要在运行 iCode 的同一 Python 3.14 环境中安装固定版本解析器（标准 wheel 和离线二进制包未内置；`off` 模式无需安装）：
+`shadow` 和 `enforce` 模式需要在运行 iCode 的同一 Python 环境中安装固定版本解析器。标准 wheel 和离线二进制包未内置这些解析器，`off` 模式无需安装。
+
+以下示例使用 Python 3.14。如果 iCode 运行在 Python 3.15 上，请在 uv 命令中使用 `--python 3.15`。当前固定版本的 tree-sitter 在 3.15 上需要使用 C 编译器从源码构建。
 
 | 安装方式 | 命令 |
 | --- | --- |
 | 源码检出 | `uv sync --locked`，再运行 `uv run icode` |
-| uv tool | `uv tool install --reinstall --python 3.14 --with tree-sitter==0.25.1 --with tree-sitter-bash==0.25.1 iCode-TUI` |
-| pipx（已安装 `iCode-TUI`） | `pipx inject iCode-TUI "tree-sitter==0.25.1" "tree-sitter-bash==0.25.1"` |
+| uv tool | `uv tool install --reinstall --python 3.14 --with tree-sitter==0.25.2 --with tree-sitter-bash==0.25.1 iCode-TUI` |
+| pipx（已安装 `iCode-TUI`） | `pipx inject iCode-TUI "tree-sitter==0.25.2" "tree-sitter-bash==0.25.1"` |
 
 可在对应环境中运行 `python -c "from importlib.metadata import version; print(version('tree-sitter'), version('tree-sitter-bash'))"` 确认版本。
 

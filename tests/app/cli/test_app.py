@@ -578,9 +578,10 @@ def test_offline_source_builds_use_the_build_requirements_pinned_by_hash() -> No
         match = re.fullmatch(r"([A-Za-z0-9._-]+)==(\S+) --hash=sha256:[0-9a-f]{64}", line)
         assert match is not None, line
         pins[match.group(1)] = match.group(2)
-    # setuptools 84 bypasses grpcio's filter of MSVC's C and C++ standard flags,
-    # so its Windows on Arm source build fails.
+    # Keep the Windows on Arm build on the existing MSVC spawn() path.
     assert int(pins["setuptools"].split(".")[0]) < 84
+    # grpcio 1.86.1 leaves the generator version open within Cython~=3.2.
+    assert "cython" in pins
     for script in ("build_offline_dist.sh", "build_offline_dist.ps1"):
         text = (scripts / script).read_text(encoding="utf-8")
         assert "--build-constraints" in text and "offline_build_constraints.txt" in text, script
@@ -589,15 +590,25 @@ def test_offline_source_builds_use_the_build_requirements_pinned_by_hash() -> No
 def test_released_wheels_are_installed_and_run_as_pypi_users_get_them() -> None:
     """CD's release wheel and CI's identical build pass scripts/check_wheel.py, CI's on Linux, macOS and Windows."""
     workflows = REPO_ROOT / ".github" / "workflows"
-    ci_jobs = yaml.safe_load((workflows / "ci.yml").read_text(encoding="utf-8"))["jobs"]
+    ci = yaml.safe_load((workflows / "ci.yml").read_text(encoding="utf-8"))
+    ci_jobs = ci["jobs"]
     cd_jobs = yaml.safe_load((workflows / "cd.yml").read_text(encoding="utf-8"))["jobs"]
 
     def commands(job: dict) -> list[str]:
         return [step["run"] for step in job["steps"] if "run" in step]
 
     check_all = "python scripts/check_wheel.py --all-ripgrep dist/icode_tui-*.whl"
+    assert re.fullmatch(r"3\.15\.\d+", ci["env"]["WHEEL_COMPAT_PYTHON"])
+    compat = 'python scripts/check_wheel.py --python "$WHEEL_COMPAT_PYTHON"'
+    # CD calls CI for arbitrary release refs, including ones without --python.
+    compat_all = f"{compat} --all-ripgrep dist/icode_tui-*.whl"
+    [compat_build] = [step for step in ci_jobs["build"]["steps"] if step.get("run") == compat_all]
+    assert compat_build["if"] == "${{ github.event_name == 'pull_request' }}"
+    assert not compat_build.get("continue-on-error", False)
+    assert not any(command.startswith(compat) for command in commands(cd_jobs["build-wheel"]))
     for job in (ci_jobs["build"], cd_jobs["build-wheel"]):
         steps = commands(job)
+        assert all("if" not in step for step in job["steps"] if step.get("run") == check_all)
         build = next(i for i, command in enumerate(steps) if command.startswith("uv build"))
         # Every platform's ripgrep goes into the wheel before it is built, and the check follows the build.
         assert steps.index("./scripts/fetch_rg.sh --all") < build < steps.index(check_all)
@@ -614,8 +625,14 @@ def test_released_wheels_are_installed_and_run_as_pypi_users_get_them() -> None:
         assert f"matrix.label == '{platform}/core'" in download["if"]
         install = next(step for step in core["steps"] if "check_wheel.py" in step.get("run", ""))
         assert core["steps"].index(download) < core["steps"].index(install)
-        assert "steps.wheel.outcome == 'success'" in install["if"]
+        assert install["if"] == "${{ !cancelled() && steps.wheel.outcome == 'success' }}"
         assert install["run"] == "python scripts/check_wheel.py dist/icode_tui-*.whl"
+        compat_install = next(step for step in core["steps"] if step.get("run") == f"{compat} dist/icode_tui-*.whl")
+        assert core["steps"].index(download) < core["steps"].index(compat_install)
+        assert compat_install["if"] == (
+            "${{ github.event_name == 'pull_request' && !cancelled() && steps.wheel.outcome == 'success' }}"
+        )
+        assert not compat_install.get("continue-on-error", False)
 
 
 def test_releases_upload_the_checked_wheel_to_pypi_without_a_stored_secret() -> None:

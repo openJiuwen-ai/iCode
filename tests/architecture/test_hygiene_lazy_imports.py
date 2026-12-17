@@ -177,8 +177,6 @@ _DISTRIBUTION_IMPORT_ROOTS: Mapping[str, frozenset[str]] = {
     "pywinpty": frozenset({"winpty"}),
     "pyyaml": frozenset({"yaml"}),
     "rpds-py": frozenset({"rpds"}),
-    "tqdm": frozenset({"images", "tqdm"}),
-    "uc-micro-py": frozenset({"uc_micro"}),
 }
 
 

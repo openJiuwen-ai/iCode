@@ -4,11 +4,13 @@ This tutorial walks through installing iCode, configuring a model, and using age
 
 ## 1. Install iCode
 
-Install iCode with [uv](https://docs.astral.sh/uv/getting-started/installation/). If Python 3.14 is not installed, uv downloads it automatically:
+Install iCode with [uv](https://docs.astral.sh/uv/getting-started/installation/). The PyPI package supports Python 3.14 and 3.15. uv downloads Python if needed.
 
 ```shell
 uv tool install iCode-TUI
 ```
+
+To select Python 3.15, use `uv tool install --python 3.15 iCode-TUI`. Offline packages bundle Python 3.14.
 
 - **Upgrade**: Run `uv tool upgrade iCode-TUI` (the welcome screen also alerts you when a newer version is available).
 - **Remove**: Run `uv tool uninstall iCode-TUI`.
