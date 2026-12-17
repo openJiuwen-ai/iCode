@@ -48,6 +48,10 @@ def test_rule_matches_are_grouped_by_command_node():
         ("cat 2>log >out.txt <<'TAG' file # comment", ("cat", "file")),
         ("cat >out.txt extra <<'TAG' file", None),
         ("cat >out.txt <<'TAG' file $other # comment", None),
+        ("cat <<'TAG' >out.txt file", None),
+        ("cat 2>log <<'TAG' >out.txt file # comment", None),
+        ("cat <<'TAG' >out.txt 2>log file", None),
+        ("cat <<'TAG' >out.txt", ("cat",)),
     ],
 )
 def test_shadow_heredoc_matches_only_complete_argv(header, expected_argv):
@@ -62,6 +66,8 @@ def test_shadow_heredoc_matches_only_complete_argv(header, expected_argv):
     assert result.route is result.policy_candidate is Route.DEFER
     if expected_argv is None:
         assert not result.matches
+    elif expected_argv == ("cat",):
+        assert result.matches == (CommandMatch((0, 3), ("short",)),)
     else:
         end = len(header.split(" #")[0])
         assert result.matches == (CommandMatch((0, end), ("full",)),)
