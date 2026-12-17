@@ -20,12 +20,13 @@ import yaml
 from yaml.resolver import BaseResolver
 
 from chrys.service.approval.safety_classifier import (
+    AST_LITERAL_HEREDOC_PATTERN,
     BUSYBOX_SOURCE_CARRIER_APPLETS,
-    LITERAL_HEREDOC_PATTERN,
     PREJUDGE_SHELL_NAMES,
     busybox_applet_name,
     normalize_executable_name,
     prejudge_source_may_access_sensitive_data,
+    scan_heredoc_header_end,
     shell_argv_may_access_sensitive_data,
 )
 
@@ -189,7 +190,7 @@ _LAYOUT = b" \t\n"
 _CONTROL = re.compile(rb"[^\x20-\x7e\t\n]")
 _ESCAPED_LAYOUT = re.compile(rb"\\[ \t\n]")
 # The AST redirect span includes an optional file descriptor before the opener.
-_QUOTED_HEREDOC = re.compile(rb"[0-9]*" + LITERAL_HEREDOC_PATTERN.encode("ascii"))
+_QUOTED_HEREDOC = re.compile(rb"[0-9]*" + AST_LITERAL_HEREDOC_PATTERN.encode("ascii"))
 _CONTAINER_PUNCTUATION = {
     "program": {b";"},
     "list": {b"&&", b"||"},
@@ -356,13 +357,34 @@ def _bash_word_shape(node: Any, data: bytes) -> bool:
     return True
 
 
+def _end_before_fd_close(node: Any, data: bytes) -> int:
+    """Tree-sitter can attach the zero in 0<&- or 0>&- to the previous command or redirect."""
+    end = node.end_byte
+    if data[end - 1 : end + 3] not in {b"0<&-", b"0>&-"} or node.child_count < 2:
+        return end
+    previous, zero = node.children[-2:]
+    following = node.next_sibling
+    if (
+        zero.type == "number"
+        and zero.start_byte == end - 1
+        and previous.end_byte < zero.start_byte
+        and following is not None
+        and following.type == "file_redirect"
+        and following.start_byte == end
+        and following.end_byte == end + 3
+    ):
+        return previous.end_byte
+    return end
+
+
 def _parse_command(node: Any, data: bytes, heredoc_arguments: list[Any] | None) -> CommandNode:
-    end = heredoc_arguments[-1].end_byte if heredoc_arguments else node.end_byte
+    command_end = _end_before_fd_close(node, data)
+    end = heredoc_arguments[-1].end_byte if heredoc_arguments else command_end
     text = data[node.start_byte : end].decode("utf-8")
     head = node.child_by_field_name("name")
     if head is None:
         return CommandNode((node.start_byte, node.end_byte), None, (), text)
-    argv_children = node.children
+    argv_children = node.children if command_end == node.end_byte else node.children[:-1]
     children = argv_children + (heredoc_arguments or [])
     complete = bool(children and children[0].id == head.id and covered(node, data, _HORIZONTAL))
     prefix: list[str] = []
@@ -398,8 +420,13 @@ def _parse_command(node: Any, data: bytes, heredoc_arguments: list[Any] | None) 
 def _simple_file_redirect(node: Any, data: bytes) -> bool:
     if node.type != "file_redirect" or not covered(node, data, _HORIZONTAL):
         return False
+    end = _end_before_fd_close(node, data)
+    if any(child.type in {">&-", "<&-"} for child in node.children):
+        return re.fullmatch(rb"[0-9]*[<>]&-", data[node.start_byte : end]) is not None
     # The grammar also labels arguments after a redirect as destinations.
     destinations = node.children_by_field_name("destination")
+    if end != node.end_byte:
+        destinations = destinations[:-1]
     if len(destinations) != 1 or not _bash_word_shape(destinations[0], data):
         return False
     destination = destinations[0]
@@ -413,7 +440,7 @@ def _heredoc_file_redirects(node: Any) -> list[Any]:
 
 def _command_suffix(node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc]) -> tuple[int, int] | None:
     """Map a simple command's argv end to the end of its verified segment."""
-    command_end = node.end_byte
+    command_end = _end_before_fd_close(node, data)
     parent = node.parent
     if parent is not None and parent.type in {"subshell", "negated_command"}:
         expected = ["(", "command", ")"] if parent.type == "subshell" else ["!", "command"]
@@ -436,7 +463,7 @@ def _command_suffix(node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc])
     return command_end, redirects[-1].end_byte
 
 
-def _literal_heredoc(node: Any, data: bytes) -> LiteralHeredoc | None:
+def _literal_heredoc(node: Any, data: bytes, command: str) -> LiteralHeredoc | None:
     """Require the AST and the physical lines to agree on the quoted body."""
     children = node.children
     if len(children) < 4:
@@ -454,8 +481,10 @@ def _literal_heredoc(node: Any, data: bytes) -> LiteralHeredoc | None:
         or data[end.end_byte : end.end_byte + 1] not in {b"", b"\n"}
     ):
         return None
-    header_end = data.find(b"\n", opener_end, end.start_byte)
-    if header_end == -1 or children[-3].end_byte > header_end:
+    # The first unquoted newline must follow the entire AST header, including
+    # any multiline arguments. analyze() has already established ASCII offsets.
+    header_end = scan_heredoc_header_end(command, opener_end)
+    if header_end is None or not children[-3].end_byte <= header_end < end.start_byte:
         return None
     body_start = header_end + 1
     *lines, closing = data[body_start : end.end_byte].split(b"\n")
@@ -558,7 +587,10 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
         if node.type == "redirected_statement":
             body = node.child_by_field_name("body")
             for redirect in node.children_by_field_name("redirect"):
-                if redirect.type != "heredoc_redirect" or (literal := _literal_heredoc(redirect, data)) is None:
+                if (
+                    redirect.type != "heredoc_redirect"
+                    or (literal := _literal_heredoc(redirect, data, command)) is None
+                ):
                     continue
                 literal_heredocs[redirect.id] = literal
                 if body is not None and body.type == "command":

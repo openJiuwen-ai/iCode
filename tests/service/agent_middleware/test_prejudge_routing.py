@@ -886,9 +886,26 @@ async def test_partial_ast_heredoc_approval(monkeypatch, caplog, mode, command, 
         pytest.param("cat >out.txt <<\\EOF\nfixture\nEOF", id="redirect-backslash"),
         pytest.param("cat <<'END-OF-FILE' | wc -l\nfixture\nEND-OF-FILE", id="pipe-hyphenated"),
         pytest.param("cat <<'END-OF-FILE'\nfixture\nEND-OF-FILE", id="plain-hyphenated"),
+        pytest.param("cat <<'EOF' | awk '\n{ print $1 }\n'\nfixture data\nEOF", id="multiline-awk"),
+        pytest.param("cat <<'EOF' | awk '{ print $1 }'\nfixture data\nEOF", id="single-line-awk"),
+        pytest.param("cat <<'EOF' | sed '\ns/data/example/\n'\nfixture data\nEOF", id="multiline-sed"),
+        pytest.param("cat <<'EOF' | sed 's/data/example/'\nfixture data\nEOF", id="single-line-sed"),
+        pytest.param("cat <<'EOF' && echo \"first\nsecond\"\nfixture data\nEOF", id="multiline-echo"),
+        pytest.param("cat <<'EOF' && echo \"first second\"\nfixture data\nEOF", id="single-line-echo"),
     ],
 )
 async def test_partial_ast_preserves_auto_approval(monkeypatch, caplog, mode, command):
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, "cat", "clear", clear_reason="redirected_statement"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("delimiter", ["END OF TEXT", "END;TEXT", "END|TEXT", "END&TEXT", "END-OF-TEXT"])
+async def test_fully_quoted_heredoc_delimiters(monkeypatch, caplog, mode, quote, delimiter):
+    command = f"cat <<{quote}{delimiter}{quote}\nfixture\n{delimiter}"
     assert shell_command_review_reason(command, shell_name="bash") is None
     await _assert_carrier_sensitivity(
         monkeypatch, caplog, mode, False, command, "cat", "clear", clear_reason="redirected_statement"
@@ -900,6 +917,14 @@ async def test_partial_ast_preserves_auto_approval(monkeypatch, caplog, mode, co
     ("command", "head"),
     [
         ("if command -v git >/dev/null 2>&1; then git status; fi", "command"),
+        ("if command -v git >/dev/null 2>&-; then echo ok; fi", "command"),
+        ("if command -v git >/dev/null 2>&1; then echo ok; fi", "command"),
+        ("if bash ./build.sh <&-; then echo ok; fi", "bash"),
+        ("if bash ./build.sh 0<&-; then echo ok; fi", "bash"),
+        ("if bash ./build.sh 3<&-; then echo ok; fi", "bash"),
+        ("if command -v git >&-; then echo ok; fi", "command"),
+        ("if command -v git 12>&-; then echo ok; fi", "command"),
+        ("if command -v git >log 0<&-; then echo ok; fi", "command"),
         ("if ! command -v python3 >/dev/null 2>&1; then echo missing; fi", "command"),
         ("if test -f file; then bash ./build.sh 2>build.log; fi", "bash"),
         ("if command -v git; then git status; fi", "command"),
@@ -965,6 +990,14 @@ async def test_partial_ast_defers_compounds_to_ordinary_review(
     ("command", "head", "ordinary_review"),
     [
         pytest.param("if bash -s >build.log; then echo done; fi", "bash", None, id="redirect-stdin-shell"),
+        pytest.param("if bash 0<&-; then echo ok; fi", "bash", None, id="close-stdin-shell"),
+        pytest.param("if command -v git 2>&- extra; then echo ok; fi", "command", None, id="word-after-close"),
+        pytest.param(
+            "if command -v git 2>&$fd; then echo ok; fi",
+            "command",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="dynamic-descriptor",
+        ),
         pytest.param("if bash -s <<'EOF' 2>log\nyes\nEOF\nthen echo ok; fi", "bash", None, id="mixed-stdin"),
         pytest.param("if bash ./build.sh >log <<EOF\nyes\nEOF\nthen echo ok; fi", "bash", None, id="mixed-unquoted"),
         pytest.param(
@@ -991,6 +1024,15 @@ async def test_partial_ast_defers_compounds_to_ordinary_review(
         ),
         pytest.param("cat >out.txt <<EOF\nfixture\nEOF", "cat", None, id="expanding-after-file"),
         pytest.param("cat >out.txt <<file.txt\nfixture\nfile.txt", "cat", None, id="unquoted-dotted"),
+        pytest.param("cat <<\\END OF TEXT\nfixture\nEND OF TEXT", "cat", None, id="escaped-word-with-spaces"),
+        pytest.param("cat <<'END|TEXT'\nfixture\nEND|TEXT # extra", "cat", None, id="quoted-inexact-end"),
+        pytest.param("cat <<'EOF' |\ncat\nfixture\nEOF", "cat", None, id="unquoted-header-newline"),
+        pytest.param(
+            "cat <<'EOF' | awk '\n{ print $1 }\n'\nfixture data\nEOF\nbash -s",
+            "bash",
+            None,
+            id="stdin-shell-after-multiline-header",
+        ),
         pytest.param(
             "cat >out.txt <<'END-OF-FILE'\nfixture\nEND-OF-FILE # trailing text\n",
             "cat",

@@ -34,6 +34,18 @@ def test_non_ascii_prefix_prevents_using_heredoc_byte_offsets_as_string_indices(
     assert not analysis.literal_heredocs
 
 
+@pytest.mark.parametrize(
+    ("tail", "argv"),
+    [("0<&-", ("cat",)), ("0>&-", ("cat",)), ("0 <&-", ("cat", "0")), ("'0'<&-", ("cat", "0"))],
+)
+def test_only_attached_unquoted_zero_is_a_close_descriptor(tail, argv):
+    command = f"cat {tail}"
+    analysis = analyze(command)
+    (node,) = analysis.executable_nodes
+    assert node.argv == argv
+    assert analysis.command_suffixes == ((node.source_span[1], len(command)),)
+
+
 @pytest.mark.parametrize(("command", "argument"), [("cat", "file"), ("bash", "./script.sh")])
 def test_heredoc_argument_after_opener_is_part_of_the_command(command, argument):
     header = f"{command} <<'TAG' {argument}"
@@ -62,6 +74,22 @@ def test_dotted_heredoc_preserves_descriptor_and_matches_the_exact_closing_line(
     (heredoc,) = analysis.literal_heredocs
     assert source[slice(*heredoc.redirect_span)] == '3<<-"file.txt"'
     assert source[slice(*heredoc.body_span)] == "\tfileXtxt\n\tfile.txt"
+    assert analysis.executable_nodes[-1].argv == ("printf", "last")
+
+
+def test_escaped_heredoc_delimiter_stops_at_the_next_word():
+    source = "cat <<\\END OF TEXT\nfixture\nEND"
+    analysis = analyze(source)
+    (heredoc,) = analysis.literal_heredocs
+    assert source[slice(*heredoc.redirect_span)] == "<<\\END"
+    assert analysis.executable_nodes[0].argv == ("cat", "OF", "TEXT")
+
+
+def test_multiline_heredoc_header_excludes_quoted_newlines_from_the_body():
+    source = "cat <<'EOF' | awk '\n{ print $1 }\n' # comment\nfixture data\nEOF\nprintf last"
+    analysis = analyze(source)
+    (heredoc,) = analysis.literal_heredocs
+    assert source[slice(*heredoc.body_span)] == "fixture data\nEOF"
     assert analysis.executable_nodes[-1].argv == ("printf", "last")
 
 
