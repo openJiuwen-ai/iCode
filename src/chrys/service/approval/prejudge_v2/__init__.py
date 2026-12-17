@@ -356,13 +356,34 @@ def _bash_word_shape(node: Any, data: bytes) -> bool:
     return True
 
 
+def _end_before_fd_close(node: Any, data: bytes) -> int:
+    """Tree-sitter can attach the zero in 0<&- or 0>&- to the previous command or redirect."""
+    end = node.end_byte
+    if data[end - 1 : end + 3] not in {b"0<&-", b"0>&-"} or node.child_count < 2:
+        return end
+    previous, zero = node.children[-2:]
+    following = node.next_sibling
+    if (
+        zero.type == "number"
+        and zero.start_byte == end - 1
+        and previous.end_byte < zero.start_byte
+        and following is not None
+        and following.type == "file_redirect"
+        and following.start_byte == end
+        and following.end_byte == end + 3
+    ):
+        return previous.end_byte
+    return end
+
+
 def _parse_command(node: Any, data: bytes, heredoc_arguments: list[Any] | None) -> CommandNode:
-    end = heredoc_arguments[-1].end_byte if heredoc_arguments else node.end_byte
+    command_end = _end_before_fd_close(node, data)
+    end = heredoc_arguments[-1].end_byte if heredoc_arguments else command_end
     text = data[node.start_byte : end].decode("utf-8")
     head = node.child_by_field_name("name")
     if head is None:
         return CommandNode((node.start_byte, node.end_byte), None, (), text)
-    argv_children = node.children
+    argv_children = node.children if command_end == node.end_byte else node.children[:-1]
     children = argv_children + (heredoc_arguments or [])
     complete = bool(children and children[0].id == head.id and covered(node, data, _HORIZONTAL))
     prefix: list[str] = []
@@ -398,8 +419,13 @@ def _parse_command(node: Any, data: bytes, heredoc_arguments: list[Any] | None) 
 def _simple_file_redirect(node: Any, data: bytes) -> bool:
     if node.type != "file_redirect" or not covered(node, data, _HORIZONTAL):
         return False
+    end = _end_before_fd_close(node, data)
+    if any(child.type in {">&-", "<&-"} for child in node.children):
+        return re.fullmatch(rb"[0-9]*[<>]&-", data[node.start_byte : end]) is not None
     # The grammar also labels arguments after a redirect as destinations.
     destinations = node.children_by_field_name("destination")
+    if end != node.end_byte:
+        destinations = destinations[:-1]
     if len(destinations) != 1 or not _bash_word_shape(destinations[0], data):
         return False
     destination = destinations[0]
@@ -413,7 +439,7 @@ def _heredoc_file_redirects(node: Any) -> list[Any]:
 
 def _command_suffix(node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc]) -> tuple[int, int] | None:
     """Map a simple command's argv end to the end of its verified segment."""
-    command_end = node.end_byte
+    command_end = _end_before_fd_close(node, data)
     parent = node.parent
     if parent is not None and parent.type in {"subshell", "negated_command"}:
         expected = ["(", "command", ")"] if parent.type == "subshell" else ["!", "command"]

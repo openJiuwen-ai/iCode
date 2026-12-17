@@ -34,6 +34,18 @@ def test_non_ascii_prefix_prevents_using_heredoc_byte_offsets_as_string_indices(
     assert not analysis.literal_heredocs
 
 
+@pytest.mark.parametrize(
+    ("tail", "argv"),
+    [("0<&-", ("cat",)), ("0>&-", ("cat",)), ("0 <&-", ("cat", "0")), ("'0'<&-", ("cat", "0"))],
+)
+def test_only_attached_unquoted_zero_is_a_close_descriptor(tail, argv):
+    command = f"cat {tail}"
+    analysis = analyze(command)
+    (node,) = analysis.executable_nodes
+    assert node.argv == argv
+    assert analysis.command_suffixes == ((node.source_span[1], len(command)),)
+
+
 @pytest.mark.parametrize(("command", "argument"), [("cat", "file"), ("bash", "./script.sh")])
 def test_heredoc_argument_after_opener_is_part_of_the_command(command, argument):
     header = f"{command} <<'TAG' {argument}"

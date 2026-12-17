@@ -900,6 +900,14 @@ async def test_partial_ast_preserves_auto_approval(monkeypatch, caplog, mode, co
     ("command", "head"),
     [
         ("if command -v git >/dev/null 2>&1; then git status; fi", "command"),
+        ("if command -v git >/dev/null 2>&-; then echo ok; fi", "command"),
+        ("if command -v git >/dev/null 2>&1; then echo ok; fi", "command"),
+        ("if bash ./build.sh <&-; then echo ok; fi", "bash"),
+        ("if bash ./build.sh 0<&-; then echo ok; fi", "bash"),
+        ("if bash ./build.sh 3<&-; then echo ok; fi", "bash"),
+        ("if command -v git >&-; then echo ok; fi", "command"),
+        ("if command -v git 12>&-; then echo ok; fi", "command"),
+        ("if command -v git >log 0<&-; then echo ok; fi", "command"),
         ("if ! command -v python3 >/dev/null 2>&1; then echo missing; fi", "command"),
         ("if test -f file; then bash ./build.sh 2>build.log; fi", "bash"),
         ("if command -v git; then git status; fi", "command"),
@@ -965,6 +973,14 @@ async def test_partial_ast_defers_compounds_to_ordinary_review(
     ("command", "head", "ordinary_review"),
     [
         pytest.param("if bash -s >build.log; then echo done; fi", "bash", None, id="redirect-stdin-shell"),
+        pytest.param("if bash 0<&-; then echo ok; fi", "bash", None, id="close-stdin-shell"),
+        pytest.param("if command -v git 2>&- extra; then echo ok; fi", "command", None, id="word-after-close"),
+        pytest.param(
+            "if command -v git 2>&$fd; then echo ok; fi",
+            "command",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="dynamic-descriptor",
+        ),
         pytest.param("if bash -s <<'EOF' 2>log\nyes\nEOF\nthen echo ok; fi", "bash", None, id="mixed-stdin"),
         pytest.param("if bash ./build.sh >log <<EOF\nyes\nEOF\nthen echo ok; fi", "bash", None, id="mixed-unquoted"),
         pytest.param(
