@@ -537,6 +537,7 @@ class AgentSession:
         """
         self._session_id = session_id or str(uuid.uuid4())
         self._service_session_id: str | None = service_session_id
+        self.service_session_model: str | None = None
         self.state: dict[str, Any] = {}
         self.invalidated_service_session_ids: set[str] = set()
         self._scope_fingerprint = scope_fingerprint
@@ -574,6 +575,8 @@ class AgentSession:
     @service_session_id.setter
     def service_session_id(self, value: str | None) -> None:
         normalized = value or None
+        if normalized is None or normalized != self._service_session_id:
+            self.service_session_model = None
         self._service_session_id = normalized
         if normalized is None or (self._service_prefix is not None and self._service_prefix.handle != normalized):
             self._service_prefix = None
@@ -641,8 +644,7 @@ class AgentSession:
         for handle in (*handles, self._service_session_id):
             if isinstance(handle, str) and handle and not is_local_history_conversation_id(handle):
                 self.invalidated_service_session_ids.add(handle)
-        self._service_session_id = None
-        self._service_prefix = None
+        self.service_session_id = None
         self._response_continuation = None
 
 

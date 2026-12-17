@@ -728,6 +728,7 @@ async def test_post_run_uses_refreshed_floor_after_force_compress_rewrites_phase
 def test_executor_retry_snapshot_restores_service_session_id() -> None:
     executor = object.__new__(TurnBindings)
     session = AgentSession(session_id="local", service_session_id="resp_original")
+    session.service_session_model = "original-model"
     session.state["chrys_history"] = {
         "messages": [Message("user", ["before retry"])],
         "compressed_msgs": [],
@@ -761,6 +762,8 @@ def test_executor_retry_snapshot_restores_service_session_id() -> None:
     )
     snapshot = rollback.snapshot()
     executor._session.service_session_id = "resp_partial_attempt"
+    assert session.service_session_model is None
+    session.service_session_model = "partial-model"
     session.state["chrys_history"]["messages"].append(Message("assistant", ["partial response"]))
     session.state["chrys_history"][PRE_OUTPUT_HISTORY_LEN_STATE_KEY] = 99
     executor.tool_events._tool_batch_records.append(ToolBatchRecord("failed", "write_file", 1, 2))
@@ -769,6 +772,7 @@ def test_executor_retry_snapshot_restores_service_session_id() -> None:
     rollback.restore(snapshot)
 
     assert executor._session.service_session_id == "resp_original"
+    assert session.service_session_model == "original-model"
     assert [message.text for message in session.state["chrys_history"]["messages"]] == ["before retry"]
     assert PRE_OUTPUT_HISTORY_LEN_STATE_KEY not in session.state["chrys_history"]
     assert executor.tool_events.drain_batch_records() == [run_one_record]

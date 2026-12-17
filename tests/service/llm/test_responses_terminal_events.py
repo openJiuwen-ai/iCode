@@ -35,7 +35,7 @@ from tests.support.wire_cases._kit import WEATHER_REPORT_JSON, WeatherReport, js
 
 _STREAM_LOGGER = "chrys.service.llm.openai_responses.stream"
 _NO_TERMINAL_WARNING = "ended without a terminal event"
-_TOKEN = {"response_id": RESPONSE_ID}
+_TOKEN = {"response_id": RESPONSE_ID, "request_model": "gpt-test"}
 # The three ways a stream is read: a new request, one parsed into a model, and
 # a running response resumed by its token.
 _STREAMS = ["create", "parsed", "retrieve"]
@@ -206,6 +206,22 @@ async def test_a_stream_without_lifecycle_events_is_kept_with_a_warning(caplog: 
     [call] = [content for content in response.messages[0].contents if content.type == "function_call"]
     assert (call.call_id, call.name, call.arguments) == ("call_1", "lookup", '{"city": "Paris"}')
     assert _NO_TERMINAL_WARNING in caplog.text
+
+
+@pytest.mark.parametrize("event", ["response.completed", "response.incomplete"])
+@pytest.mark.parametrize("model", [None, "", " \t", "bad\x00id"])
+@pytest.mark.parametrize("with_text", [True, False])
+async def test_terminal_without_a_usable_model_preserves_the_request_model(
+    event: str, model: str | None, with_text: bool
+) -> None:
+    script = _answer() if with_text else Script()
+    terminal = snapshot(resp_message("msg_1", WEATHER_REPORT_JSON), status=event.split(".")[1])
+    terminal["model"] = model
+    script.emit(event, response=terminal)
+    response, updates = await respond(
+        script.reply(), stream=True, options={"model": "top", "extra_body": {"model": "requested"}}
+    )
+    assert updates[-1].model == response.model == "requested"
 
 
 async def test_a_finished_stream_logs_nothing(caplog: pytest.LogCaptureFixture) -> None:

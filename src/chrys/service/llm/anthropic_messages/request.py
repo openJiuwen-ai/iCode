@@ -26,6 +26,7 @@ from chrys.kernel import (
     validate_tool_mode,
 )
 from chrys.kernel.context_delivery import ContextMessages
+from chrys.service.llm.request_fields import set_request_model
 from chrys.service.profiles.models.options import AUTO_INTERLEAVED_THINKING_OPTION, THINKING_BLOCK_BINDING_OPTION
 
 from .history import encode_history
@@ -136,10 +137,7 @@ def build_request(
     _rename_options(call_fields)
     request.update(call_fields)
 
-    if not request.get("model"):
-        if not model:
-            raise ValueError("model must be a non-empty string")
-        request["model"] = model
+    set_request_model(request, model)
     if not request.get("max_tokens"):
         request["max_tokens"] = FALLBACK_MAX_OUTPUT_TOKENS
     policy = resolve_thinking_binding(request, options, base_url=base_url)

@@ -5178,14 +5178,14 @@
         ["awaitable", "await self._validate_options(options)", "unresolved"],
         ["async_context", "async with self.sdk_client.responses.stream(**request)", "unresolved"],
         ["async_iteration", "async for event in parsed_events", "unresolved"],
-        ["awaitable", "await self.sdk_client.responses.with_raw_response.retrieve(token['response_id'], stream=True)", "unresolved"],
+        ["awaitable", "await self.sdk_client.responses.with_raw_response.retrieve(token['response_id'], stream=True, **request)", "unresolved"],
         ["awaitable", "await self.sdk_client.responses.with_raw_response.create(stream=True, **request)", "unresolved"],
         ["async_context", "async with events", "unresolved"],
         ["async_iteration", "async for event in stream", "unresolved"]
       ],
       "ResponsesApiClient._poll": [
         ["awaitable", "await self._validate_options(options)", "unresolved"],
-        ["awaitable", "await self.sdk_client.responses.with_raw_response.retrieve(token['response_id'])", "unresolved"]
+        ["awaitable", "await self.sdk_client.responses.with_raw_response.retrieve(token['response_id'], **retrieve_options)", "unresolved"]
       ],
       "ResponsesApiClient.aclose": [
         ["awaitable", "await self._close_sdk()", "unresolved"]

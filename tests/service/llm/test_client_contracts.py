@@ -43,12 +43,15 @@ import pytest
 from opentelemetry.trace import SpanKind, StatusCode
 
 from chrys import __version__
+from chrys.foundation.errors import ProviderResponseError
 from chrys.foundation.trajectory.context import TRAJECTORY_EXCHANGE_KWARG, ExchangeTrace, trajectory_scope
-from chrys.foundation.trajectory.event_types import EventType
+from chrys.foundation.trajectory.event_types import EventType, ExchangeOutcome
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory_timing import TRAJECTORY_TIMING_KEY
+from chrys.foundation.util.chrys_headers import MODEL_ID_HEADER
 from chrys.kernel import (
     TELEMETRY_GATE,
+    Agent,
     ChatClientException,
     ChatResponseUpdate,
     LastWordsCompletion,
@@ -59,6 +62,7 @@ from chrys.kernel import (
     tool,
 )
 from chrys.kernel.client import _ClientLastWordsCompleter
+from chrys.kernel.exceptions import ChatClientInvalidRequestException
 from chrys.service.llm.clients import create_client
 from chrys.service.llm.one_shot import get_final_response
 from chrys.service.llm.openai_exceptions import OpenAIContentFilterException
@@ -82,11 +86,14 @@ from tests.support.wire_cases._kit import (
     cc_replies,
     cc_text,
     cc_weather_turns,
+    json_reply,
+    resp_events,
     resp_function_call,
     resp_message,
     resp_replies,
     resp_response,
     resp_weather_turns,
+    sse_reply,
 )
 
 if TYPE_CHECKING:
@@ -796,8 +803,769 @@ async def test_tuned_request_options_add_no_span_attributes(
 
 
 # ---------------------------------------------------------------------------
-# Static headers
+# Request model and headers
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("combo", COMBOS)
+@MODES
+@pytest.mark.parametrize(
+    ("model", "header", "call_fields"),
+    [
+        ("org%2Fmodel", "org%2Fmodel", {}),
+        ("gateway-中文", "gateway-%E4%B8%AD%E6%96%87", {}),
+        ("A\u3000B\u200dC", "A%E3%80%80B%E2%80%8DC", {}),
+        ("unknown", "unknown", {}),
+        ("option", "option", {"extra_body": {"model": "nested"}}),
+    ],
+    ids=["ascii", "unicode", "space-and-joiner", "literal-unknown", "call-fields"],
+)
+async def test_model_header_and_traces_follow_the_sdk_extra_body_override(
+    combo: str,
+    stream: bool,
+    model: str,
+    header: str,
+    call_fields: dict[str, Any],
+    finished_spans: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case(combo, stream=stream)
+    wire = ScriptedWire(case.replies)
+    options = {**_options(case), "model": "top-level", "extra_body": {"model": model}}
+    # Only Messages copies call fields into the request before the SDK merge.
+    if combo == "anthropic" and call_fields:
+        model = header = "nested"
+    sink = FakeSink()
+    context = make_context(sink).with_cycle(new_analytics_id()).with_exchange(new_analytics_id())
+    context = context.with_exchange_facts({"request_model": case.profile().model_id})
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        with trajectory_scope(context):
+            result = stack.inner.inner.get_response(
+                case.messages(),
+                stream=stream,
+                options=options,
+                client_kwargs={**call_fields, TRAJECTORY_EXCHANGE_KWARG: ExchangeTrace(context)},
+            )
+            await _land(result, stream=stream)
+
+    (sent,) = wire.requests
+    assert json.loads(sent.content)["model"] == model
+    assert sent.headers.get_list(MODEL_ID_HEADER) == [header]
+    assert sink.only(EventType.MODEL_EXCHANGE_STARTED).payload["request_model"] == model
+    finished = sink.only(EventType.MODEL_EXCHANGE_FINISHED).payload
+    assert finished["request_model"] == model
+    assert finished["response_model"] == "golden-model-2026"
+    (span,) = finished_spans.get_finished_spans()
+    assert (span.attributes or {})["gen_ai.request.model"] == model
+    assert span.name == f"chat {model}"
+
+
+@MODES
+@pytest.mark.parametrize("model", [None, "", 42, "bad\udcff", "bad\x00id", "模型\u3000"])
+async def test_invalid_extra_body_model_neither_sends_nor_reports_the_top_level_model(
+    stream: bool, model: object, finished_spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+
+    pin_wire_inputs(monkeypatch)
+    case = _case("openai_cc", stream=stream)
+    wire = ScriptedWire(case.replies)
+    sink = FakeSink()
+    context = make_context(sink).with_cycle(new_analytics_id()).with_exchange(new_analytics_id())
+    context = context.with_exchange_facts({"request_model": case.profile().model_id})
+    trace = ExchangeTrace(context)
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        with trajectory_scope(context), pytest.raises(ValueError, match=r"extra_body\.model|Model ID"):
+            result = stack.inner.inner.get_response(
+                case.messages(),
+                stream=stream,
+                options={"model": "top-level", "extra_body": {"model": model}},
+                client_kwargs={TRAJECTORY_EXCHANGE_KWARG: trace},
+            )
+            await _land(result, stream=stream)
+
+    assert not wire.requests
+    (span,) = finished_spans.get_finished_spans()
+    encode_spans([span]).SerializeToString()
+    assert (span.attributes or {})["gen_ai.request.model"] == "unknown"
+    assert span.name == "chat unknown"
+    # A forwarded exchange is closed by the loop after the client rejects the request.
+    trace.finished(outcome=ExchangeOutcome.ERROR)
+    assert "request_model" not in sink.only(EventType.MODEL_EXCHANGE_STARTED).payload
+    assert "request_model" not in sink.only(EventType.MODEL_EXCHANGE_FINISHED).payload
+
+
+@pytest.mark.parametrize("combo", COMBOS)
+@MODES
+async def test_agent_and_chat_spans_follow_the_same_wire_model(
+    combo: str, stream: bool, finished_spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case(combo, stream=stream)
+    wire = ScriptedWire(_marked_replies(PROTOCOLS[combo], "route", stream=stream))
+    options = {"model": "ignored", "extra_body": {"model": "override"}}
+    # Only Messages applies the call's extra_body before sending the request.
+    expected = "call" if combo == "anthropic" else "override"
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        agent = Agent(client=stack, name="test")
+        result = agent.run("Hello", options=options, stream=stream, client_kwargs={"extra_body": {"model": "call"}})
+        await _land(result, stream=stream)
+
+    (sent,) = wire.requests
+    assert json.loads(sent.content)["model"] == expected
+    chat, invocation = finished_spans.get_finished_spans()
+    assert (chat.name, invocation.name) == (f"chat {expected}", "invoke_agent test")
+    assert (
+        (invocation.attributes or {})["gen_ai.request.model"]
+        == (chat.attributes or {})["gen_ai.request.model"]
+        == expected
+    )
+
+
+@MODES
+async def test_rejected_model_never_reaches_agent_telemetry(
+    stream: bool, finished_spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case("openai_responses", stream=stream)
+    wire = ScriptedWire(case.replies)
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        agent = Agent(client=stack, name="test")
+        with pytest.raises(ValueError, match="Model ID"):
+            result = agent.run("Hello", options={"extra_body": {"model": "bad\udcff"}}, stream=stream)
+            await _land(result, stream=stream)
+    assert not wire.requests
+    chat, invocation = finished_spans.get_finished_spans()
+    assert (chat.attributes or {})["gen_ai.request.model"] == "unknown"
+    assert (invocation.attributes or {})["gen_ai.request.model"] == "unknown"
+
+
+@MODES
+@pytest.mark.parametrize("combo", ["openai_cc", "anthropic"])
+@pytest.mark.parametrize("model", [None, "", 42, "bad\x00id", "bad\udcff"])
+async def test_bare_codecs_validate_model_before_sdk_dispatch(
+    stream: bool, combo: str, model: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case(combo, stream=stream)
+    wire = ScriptedWire(case.replies)
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        configured = stack.inner.inner
+        bare = type(configured).from_sdk_client(configured.sdk_client, model=configured.model)
+        override = {"extra_body": {"model": model}}
+        with pytest.raises(ValueError, match=r"extra_body\.model|Model ID"):
+            result = bare.get_response(
+                case.messages(),
+                stream=stream,
+                options={} if combo == "anthropic" else override,
+                client_kwargs=override if combo == "anthropic" else {},
+            )
+            await _land(result, stream=stream)
+    assert not wire.requests
+
+
+@MODES
+@pytest.mark.parametrize("combo", ["openai_responses", "openai_cc", "anthropic"])
+async def test_nested_model_wins_before_sdk_inspects_the_named_argument(
+    combo: str, stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case(combo, stream=stream)
+    wire = ScriptedWire(case.replies)
+    options = {"model": {"invalid": True}, "extra_body": {"model": "effective"}}
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        await _land(stack.inner.inner.get_response(case.messages(), options=options, stream=stream), stream=stream)
+    (sent,) = wire.requests
+    assert json.loads(sent.content)["model"] == sent.headers[MODEL_ID_HEADER] == "effective"
+    assert options["model"] == {"invalid": True}
+
+
+@MODES
+@pytest.mark.parametrize("combo", ["openai_responses", "openai_cc", "anthropic"])
+@pytest.mark.parametrize("model", [42, True, False, 0, [], {"alias": "m"}])
+async def test_non_string_model_is_rejected_before_creation(
+    combo: str, stream: bool, model: object, monkeypatch: pytest.MonkeyPatch, finished_spans: InMemorySpanExporter
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case(combo, stream=stream)
+    wire = ScriptedWire(case.replies)
+    options: dict[str, Any] = {"model": model}
+    if combo == "openai_responses":
+        options.update(background=True, store=True)
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        agent = Agent(client=stack, name="test")
+        with pytest.raises(ValueError, match="Model ID"):
+            await _land(agent.run("Hello", options=options, stream=stream), stream=stream)
+    assert not wire.requests
+    assert [(s.attributes or {})["gen_ai.request.model"] for s in finished_spans.get_finished_spans()] == [
+        "unknown",
+        "unknown",
+    ]
+
+
+@MODES
+@pytest.mark.parametrize("bad_options", [{"extra_body": {"model": None}}, {"model": "bad\x00id"}, {"model": False}])
+async def test_invalid_followup_model_is_rejected_before_polling_for_tools(
+    stream: bool, bad_options: dict[str, Any], monkeypatch: pytest.MonkeyPatch, finished_spans: InMemorySpanExporter
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case("openai_responses", stream=stream)
+    wire = ScriptedWire(resp_replies(resp_weather_turns(), stream=stream))
+    token = {"response_id": "resp_golden_1", "request_model": "original"}
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        agent = Agent(client=stack, name="test", tools=case.options()["tools"])
+        with pytest.raises(ValueError, match=r"extra_body\.model|Model ID"):
+            result = agent.run("Weather?", options={"continuation_token": token, **bad_options}, stream=stream)
+            await _land(result, stream=stream)
+    assert not wire.requests
+    assert [s.name for s in finished_spans.get_finished_spans()] == ["chat unknown", "invoke_agent test"]
+
+
+@MODES
+@pytest.mark.parametrize("conversation", [False, True], ids=["response", "conversation"])
+@pytest.mark.parametrize(
+    "resume",
+    [
+        {},
+        {"extra_body": {"model": "other"}},
+        {"extra_body": {"model": "other", "previous_response_id": "resp_old", "user": "keep"}},
+        {"extra_body": {"previous_response_id": None}},
+        {"conversation": "conv_old", "extra_body": {"conversation_id": "resp_old", "conversation": {"id": "conv_old"}}},
+    ],
+    ids=["token-only", "changed", "stale", "cleared", "aliases"],
+)
+async def test_tool_result_continues_the_retrieved_response_on_its_original_model(
+    stream: bool,
+    conversation: bool,
+    resume: dict[str, Any],
+    finished_spans: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case("openai_responses", stream=stream)
+    turns = resp_weather_turns()
+    if conversation:
+        turns[0]["conversation"] = {"id": "conv_live"}
+    wire = ScriptedWire(resp_replies(turns, stream=stream))
+    token = {"response_id": "resp_golden_1", "request_model": "original"}
+    options = {"store": True, "continuation_token": token, **resume}
+    original_options = json.dumps(options)
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        agent = Agent(client=stack, name="test", tools=case.options()["tools"])
+        await _land(agent.run("Weather?", options=options, stream=stream), stream=stream)
+
+    poll, result = wire.requests
+    assert (poll.method, result.method) == ("GET", "POST")
+    assert poll.headers[MODEL_ID_HEADER] == result.headers[MODEL_ID_HEADER] == "original"
+    body = json.loads(result.content)
+    assert body["model"] == "original" and "conversation_id" not in body
+    if conversation:
+        assert body["conversation"] == "conv_live" and "previous_response_id" not in body
+    else:
+        assert body["previous_response_id"] == token["response_id"] and "conversation" not in body
+    assert body.get("user") == resume.get("extra_body", {}).get("user")
+    assert [item["type"] for item in body["input"]] == ["function_call_output"]
+    assert [s.name for s in finished_spans.get_finished_spans()] == [
+        "chat original",
+        "execute_tool lookup",
+        "chat original",
+        "invoke_agent test",
+    ]
+    assert json.dumps(options) == original_options
+
+
+@MODES
+async def test_unstored_tool_call_after_extra_body_previous_response_id(
+    stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case("openai_responses", stream=stream)
+    wire = ScriptedWire(resp_replies(resp_weather_turns(), stream=stream))
+    options = {"store": False, "extra_body": {"model": "gateway", "previous_response_id": "resp_prior"}}
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        agent = Agent(client=stack, name="test", tools=case.options()["tools"])
+        await _land(agent.run("Weather?", options=options, stream=stream), stream=stream)
+
+    first, followup = wire.requests
+    for request in (first, followup):
+        body = json.loads(request.content)
+        assert body["previous_response_id"] == "resp_prior" and body["store"] is False
+        assert body["model"] == request.headers[MODEL_ID_HEADER] == "gateway"
+    # Only the earlier response is stored. The new call must accompany its result.
+    assert [(item["type"], item["call_id"]) for item in json.loads(followup.content)["input"] if "call_id" in item] == [
+        ("function_call", "call_lookup_1"),
+        ("function_call_output", "call_lookup_1"),
+    ]
+
+
+@MODES
+@pytest.mark.parametrize("nested", [False, True], ids=["top-level", "extra-body"])
+async def test_resume_after_disabling_storage_keeps_only_the_inflight_route(
+    stream: bool, nested: bool, finished_spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case("openai_responses", stream=stream)
+    first, last = resp_weather_turns()
+    # The second call was never stored. The final POST must replay that
+    # call between the two results, without re-executing either tool.
+    middle = resp_response(response_id="resp_local", output=[resp_function_call("fc_2", "call_lookup_2")])
+    turns = [first, middle, last]
+    queued = {**turns[0], "status": "queued", "output": [], "usage": None}
+    wire = ScriptedWire(
+        [
+            json_reply(queued),
+            json_reply(queued),
+            *resp_replies(turns, stream=stream),
+            *_marked_replies("responses", "fresh", stream=stream),
+        ]
+    )
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        codec = stack.inner.inner
+        created = await codec.get_response(
+            case.messages(), options={"store": True, "background": True, "extra_body": {"model": "original"}}
+        )
+        token = json.loads(json.dumps(created.continuation_token))
+        extra: dict[str, Any] = {"model": "changed", "previous_response_id": "stale"}
+        if nested:
+            extra["store"] = False
+        options = {"continuation_token": token, "store": nested, "extra_body": extra}
+        original = json.dumps(options)
+        pending = await codec.get_response(case.messages(), options=options)
+        assert pending.continuation_token == token
+        agent = Agent(client=stack, name="test", tools=case.options()["tools"])
+        session = agent.create_session()
+        # Streaming may have mirrored the handle before the disconnect.
+        if stream:
+            session.service_session_id = token["response_id"]
+            session.service_session_model = "original"
+        await _land(agent.run("Weather?", session=session, options=options, stream=stream), stream=stream)
+        assert session.service_session_id is None and session.service_session_model is None
+        await _land(agent.run("Next", session=session, options={"model": "changed"}, stream=stream), stream=stream)
+    assert json.dumps(options) == original
+    assert [r.method for r in wire.requests] == ["POST", "GET", "GET", "POST", "POST", "POST"]
+    assert [r.headers[MODEL_ID_HEADER] for r in wire.requests] == ["original"] * 5 + ["changed"]
+    body = json.loads(wire.requests[3].content)
+    assert body["model"] == "original" and body["store"] is False
+    assert body["previous_response_id"] == token["response_id"]
+    assert [item["type"] for item in body["input"]] == ["function_call_output"]
+    followup = json.loads(wire.requests[4].content)
+    assert followup["previous_response_id"] == token["response_id"]
+    assert followup["model"] == "original" and followup["store"] is False
+    assert [(item["type"], item["call_id"]) for item in followup["input"]] == [
+        ("function_call_output", "call_lookup_1"),
+        ("function_call", "call_lookup_2"),
+        ("function_call_output", "call_lookup_2"),
+    ]
+    assert "previous_response_id" not in json.loads(wire.requests[-1].content)
+    assert [s.name for s in finished_spans.get_finished_spans()].count("execute_tool lookup") == 2
+
+
+@MODES
+@pytest.mark.parametrize("nested", [False, True], ids=["top-level", "extra-body"])
+async def test_storage_opt_out_replays_available_history_before_new_tools(
+    stream: bool, nested: bool, monkeypatch: pytest.MonkeyPatch, finished_spans: InMemorySpanExporter
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case("openai_responses", stream=stream)
+    wire = ScriptedWire(
+        [
+            *_marked_replies("responses", "first", stream=stream),
+            *resp_replies(resp_weather_turns(), stream=stream),
+            *_marked_replies("responses", "next", stream=stream),
+        ]
+    )
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        agent = Agent(client=stack, name="test", tools=case.options()["tools"])
+        session = agent.create_session()
+        await _land(
+            agent.run("Hi", session=session, options={"store": True, "model": "old"}, stream=stream), stream=stream
+        )
+        options = {"model": "new", "store": nested, "extra_body": {"store": False} if nested else {}}
+        for text in ("Weather?", "Next"):
+            await _land(agent.run(text, session=session, options=options, stream=stream), stream=stream)
+            assert session.service_session_id is session.service_session_model is None
+
+    for req in wire.requests[1:]:
+        body = json.loads(req.content)
+        assert body["store"] is False and "previous_response_id" not in body
+        assert body["model"] == req.headers[MODEL_ID_HEADER] == "new"
+        assert str(body["input"]).count("Sunny for first") == 1
+    for req in wire.requests[2:]:
+        assert [item["type"] for item in json.loads(req.content)["input"] if "call_id" in item] == [
+            "function_call",
+            "function_call_output",
+        ]
+    for span in finished_spans.get_finished_spans()[2:]:
+        if span.name.startswith(("invoke_agent", "chat")):
+            assert (span.attributes or {})["gen_ai.request.model"] == "new"
+            assert "gen_ai.conversation.id" not in (span.attributes or {})
+
+
+@MODES
+@pytest.mark.parametrize("layer", ["codec", "stack", "agent"])
+@pytest.mark.parametrize("source", ["openai_cc", "openai_responses", "anthropic", "poll"])
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_route_snapshot_precedes_await(
+    stream: bool,
+    layer: str,
+    source: str,
+    enabled: bool,
+    finished_spans: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    monkeypatch.setattr(TELEMETRY_GATE, "enabled", enabled)
+    combo = "openai_responses" if source == "poll" else source
+    case = _case(combo, stream=stream)
+    wire = ScriptedWire(_marked_replies(PROTOCOLS[combo], "route", stream=stream))
+    token = {"response_id": "resp_one", "request_model": "before"}
+    extra = {"model": "before"}
+    options: dict[str, Any] = {"extra_body": extra}
+    kwargs: dict[str, Any] = {}
+    if source == "poll":
+        options["continuation_token"] = token
+    if source == "anthropic":
+        kwargs, options = options, {}
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        if layer == "agent":
+            result = Agent(client=stack, name="test").run("Hi", options=options, client_kwargs=kwargs, stream=stream)
+        else:
+            client = stack if layer == "stack" else stack.inner.inner
+            result = client.get_response(case.messages(), options=options, client_kwargs=kwargs, stream=stream)
+        token.update(response_id="resp_two", request_model="after")
+        extra["model"] = "after"
+        await _land(result, stream=stream)
+    (request,) = wire.requests
+    if source == "poll":
+        assert request.method == "GET" and request.url.path.endswith("/resp_one")
+    else:
+        assert json.loads(request.content)["model"] == "before"
+    assert request.headers[MODEL_ID_HEADER] == "before"
+    spans = finished_spans.get_finished_spans()
+    assert len(spans) == (1 + (layer == "agent") if enabled else 0)
+    assert all((s.attributes or {})["gen_ai.request.model"] == "before" for s in spans)
+
+
+@MODES
+async def test_replay_drops_old_route_from_agent_span(
+    stream: bool, finished_spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.kernel.context_delivery import ContextDelivery
+
+    pin_wire_inputs(monkeypatch)
+    case = _case("openai_responses", stream=stream)
+    wire = ScriptedWire(
+        [
+            *_marked_replies("responses", "first", stream=stream),
+            *_marked_replies("responses", "next", stream=stream),
+        ]
+    )
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        agent = Agent(client=stack, name="test")
+        session = agent.create_session()
+        await _land(
+            agent.run("First", options={"store": True, "extra_body": {"model": "old"}}, session=session, stream=stream),
+            stream=stream,
+        )
+        assert session.service_session_id == "resp_first" and session.service_prefix is None
+        session.context_delivery = ContextDelivery()
+        session.context_delivery.stage(("main", "tests", "latest"), "update")
+        await _land(
+            agent.run("Next", options={"store": True, "model": "new"}, session=session, stream=stream), stream=stream
+        )
+    body = json.loads(wire.requests[-1].content)
+    assert "previous_response_id" not in body and "Sunny for first" in str(body["input"])
+    assert body["model"] == wire.requests[-1].headers[MODEL_ID_HEADER] == "new"
+    for span in finished_spans.get_finished_spans()[-2:]:
+        assert (span.attributes or {})["gen_ai.request.model"] == "new"
+        assert "gen_ai.conversation.id" not in (span.attributes or {})
+
+
+@MODES
+@pytest.mark.parametrize("combo", ["openai_cc", "openai_responses", "anthropic"])
+async def test_call_model_does_not_collide_with_telemetry(
+    combo: str, stream: bool, finished_spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case(combo, stream=stream)
+    wire = ScriptedWire(_marked_replies(PROTOCOLS[combo], "route", stream=stream))
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        agent = Agent(client=stack, name="test")
+        result = agent.run("Hi", options={"model": "option"}, client_kwargs={"model": "call"}, stream=stream)
+        await _land(result, stream=stream)
+    expected = "call" if combo == "anthropic" else "option"
+    assert json.loads(wire.requests[0].content)["model"] == wire.requests[0].headers[MODEL_ID_HEADER] == expected
+    assert [(s.attributes or {})["gen_ai.request.model"] for s in finished_spans.get_finished_spans()] == [expected] * 2
+
+
+@MODES
+@pytest.mark.parametrize("clear", [False, True], ids=["session-over-default", "explicit-null"])
+async def test_agent_span_uses_the_same_conversation_as_the_request(
+    stream: bool, clear: bool, finished_spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case("openai_responses", stream=stream)
+    reply = resp_response(response_id="resp_live", output=[resp_message("msg_1", "Hi.")])
+    wire = ScriptedWire(resp_replies([reply, reply], stream=stream))
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        agent = Agent(client=stack, name="test")
+        session = agent.create_session()
+        await _land(agent.run("Hi", session=session, options={"model": "first"}, stream=stream), stream=stream)
+        options: dict[str, Any] = {"extra_body": {"model": "second"}}
+        if clear:
+            options["conversation_id"] = None
+        else:
+            agent.default_options["conversation_id"] = "resp_default"
+        await _land(agent.run("More", session=session, options=options, stream=stream), stream=stream)
+
+    body = json.loads(wire.requests[-1].content)
+    expected = "second" if clear else "first"
+    assert body.get("previous_response_id") == (None if clear else "resp_live")
+    agent_span = finished_spans.get_finished_spans()[-1]
+    assert (agent_span.attributes or {}).get("gen_ai.conversation.id") == body.get("previous_response_id")
+    assert body["model"] == wire.requests[-1].headers[MODEL_ID_HEADER] == expected
+    assert [(s.attributes or {})["gen_ai.request.model"] for s in finished_spans.get_finished_spans()[-2:]] == [
+        expected,
+        expected,
+    ]
+
+
+@MODES
+@pytest.mark.parametrize("handle", ["resp_initial", "conv_initial"])
+async def test_stored_response_model_is_scoped_to_the_live_handle(
+    stream: bool, handle: str, finished_spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case("openai_responses", stream=stream)
+    first = resp_response(response_id="resp_initial", output=[resp_message("msg_1", "Hi.")])
+    if handle.startswith("conv_"):
+        first["conversation"] = {"id": handle}
+    wire = ScriptedWire(resp_replies([first, first, first], stream=stream))
+    changed = {"store": True, "extra_body": {"model": "new", "user": "keep"}}
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        agent = Agent(client=stack, name="test")
+        session = agent.create_session()
+        for i, options in enumerate([{"store": True, "extra_body": {"model": "first"}}, changed, changed]):
+            if i == 2:
+                session.service_session_id = None
+            await _land(agent.run("Hello", session=session, options=options, stream=stream), stream=stream)
+
+    bodies = [json.loads(r.content) for r in wire.requests]
+    key = "conversation" if handle.startswith("conv_") else "previous_response_id"
+    assert bodies[1][key] == handle and bodies[1]["user"] == "keep" and key not in bodies[2]
+    assert [b["model"] for b in bodies] == ["first", "first", "new"]
+    assert [r.headers[MODEL_ID_HEADER] for r in wire.requests] == ["first", "first", "new"]
+    assert [(s.attributes or {})["gen_ai.request.model"] for s in finished_spans.get_finished_spans()] == [
+        "first",
+        "first",
+        "first",
+        "first",
+        "new",
+        "new",
+    ]
+    assert changed["extra_body"] == {"model": "new", "user": "keep"}
+
+
+@MODES
+@pytest.mark.parametrize("direct", [False, True], ids=["agent-with-codec", "tool-loop"])
+async def test_stable_conversation_id_retains_its_route_across_client_entry_points(
+    stream: bool, direct: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case("openai_responses", stream=stream)
+    reply = resp_response(response_id="resp_1", output=[resp_message("msg_1", "Hi.")])
+    reply["conversation"] = {"id": "conv_live"}
+    wire = ScriptedWire(resp_replies([reply, reply], stream=stream))
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        agent = Agent(client=stack.inner.inner, name="test")
+        session = agent.create_session()
+        session.service_session_id = "conv_live"
+        for model in ("original", "other"):
+            options = {"store": True, "extra_body": {"model": model}}
+            if direct:
+                result = stack.get_response(
+                    case.messages(),
+                    options={**options, "conversation_id": session.service_session_id},
+                    client_kwargs={"session": session},
+                    stream=stream,
+                )
+            else:
+                result = agent.run("Hello", session=session, options=options, stream=stream)
+            await _land(result, stream=stream)
+
+    assert [r.headers[MODEL_ID_HEADER] for r in wire.requests] == ["original", "original"]
+    assert [json.loads(r.content)["model"] for r in wire.requests] == ["original", "original"]
+
+
+@MODES
+@pytest.mark.parametrize("combo", ["openai_responses", "deepseek_responses"])
+async def test_unusable_token_does_not_name_the_model_in_telemetry(
+    combo: str, stream: bool, finished_spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case(combo, stream=stream)
+    wire = ScriptedWire(_marked_replies("responses", "fresh", stream=stream))
+    token = {"response_id": "resp_old", "request_model": "stale"}
+    options = {"continuation_token": token, "extra_body": {"model": "current"}}
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        agent = Agent(client=stack, name="test")
+        session = agent.create_session()
+        if combo == "deepseek_responses":
+            with pytest.raises(ChatClientInvalidRequestException, match="continuation_token"):
+                await _land(agent.run("Hello", session=session, options=options, stream=stream), stream=stream)
+            assert not wire.requests
+        else:
+            session.invalidate_service_state(["resp_old"])
+            await _land(agent.run("Hello", session=session, options=options, stream=stream), stream=stream)
+            (sent,) = wire.requests
+            assert sent.method == "POST" and sent.headers[MODEL_ID_HEADER] == "current"
+
+    assert [(s.attributes or {})["gen_ai.request.model"] for s in finished_spans.get_finished_spans()] == [
+        "current"
+    ] * 2
+    assert options["continuation_token"] == token
+
+
+@MODES
+@pytest.mark.parametrize("creation_model", [{}, {"model": ""}], ids=["default", "empty"])
+async def test_resume_keeps_the_default_route_when_the_new_options_change(
+    stream: bool, creation_model: dict[str, str], finished_spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case("openai_responses", stream=stream)
+    answer = resp_response(response_id="resp_bg", output=[resp_message("msg_1", "Hi.")])
+    pending = {**answer, "status": "queued", "usage": None, "output": []}
+    first = sse_reply(resp_events(answer)[:2]) if stream else json_reply(pending)
+    wire = ScriptedWire([first, *resp_replies([answer], stream=stream)])
+    options = {"background": True, "store": True, **creation_model}
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        client = stack.inner.inner
+        if stream:
+            tokens = []
+            with pytest.raises(ProviderResponseError, match="stream ended"):
+                async for update in client.get_response(case.messages(), options=options, stream=True):
+                    tokens.append(update.continuation_token)
+            token = tokens[-1]
+        else:
+            token = (await client.get_response(case.messages(), options=options)).continuation_token
+        resume = {"continuation_token": json.loads(json.dumps(token)), "extra_body": {"model": "other"}}
+        result = Agent(client=stack, name="test").run("Hello", stream=stream, options=resume)
+        await _land(result, stream=stream)
+
+    assert [r.method for r in wire.requests] == ["POST", "GET"]
+    assert [r.headers[MODEL_ID_HEADER] for r in wire.requests] == [case.profile().model_id] * 2
+    assert [(s.attributes or {})["gen_ai.request.model"] for s in finished_spans.get_finished_spans()] == [
+        case.profile().model_id
+    ] * 3
+
+
+@MODES
+@pytest.mark.parametrize("resume", ["token-only", "changed-options", "legacy", "legacy-top-level"])
+async def test_background_response_stays_on_the_creation_route(
+    stream: bool, resume: str, finished_spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case("openai_responses", stream=stream)
+    answer = resp_response(response_id="resp_bg", output=[resp_message("msg_1", "Hi.")])
+    queued = {**answer, "status": "queued", "output": [], "usage": None}
+    wire = ScriptedWire([json_reply(queued), json_reply(queued), *resp_replies([answer], stream=stream)])
+    options = {"background": True, "store": True, "model": "top", "extra_body": {"model": "route-中文"}}
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        client = stack.inner.inner
+        created = await client.get_response(case.messages(), options=options)
+        token = json.loads(json.dumps(created.continuation_token))
+        if resume == "legacy-top-level":
+            poll_options = {"model": "route-中文", "continuation_token": {"response_id": token["response_id"]}}
+        elif resume == "legacy":
+            poll_options = {**options, "continuation_token": {"response_id": token["response_id"]}}
+        else:
+            poll_options = {"continuation_token": token}
+            if resume == "changed-options":
+                poll_options["extra_body"] = {"model": "other"}
+        pending = await client.get_response(case.messages(), options=poll_options)
+        result = client.get_response(
+            case.messages(), stream=stream, options={"continuation_token": pending.continuation_token}
+        )
+        if stream:
+            assert [update.model async for update in result if update.text] == ["route-中文"]
+        response = await _land(result, stream=stream)
+
+    assert response.model == "golden-model-2026"
+    assert [r.method for r in wire.requests] == ["POST", "GET", "GET"]
+    assert all(r.headers.get_list(MODEL_ID_HEADER) == ["route-%E4%B8%AD%E6%96%87"] for r in wire.requests)
+    assert all(not r.content and r.url.path.endswith("/responses/resp_bg") for r in wire.requests[1:])
+    assert [s.name for s in finished_spans.get_finished_spans()] == ["chat route-中文"] * 3
+
+
+@MODES
+@pytest.mark.parametrize("source", ["extra_body", "token"])
+@pytest.mark.parametrize("model", [None, "", "bad\udcff", "bad\x00id"])
+async def test_invalid_poll_model_never_reaches_the_default_route(
+    source: str, model: object, stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case("openai_responses", stream=stream)
+    wire = ScriptedWire(case.replies)
+    options: dict[str, Any] = {"continuation_token": {"response_id": "resp_bg"}}
+    if source == "token":
+        options["continuation_token"]["request_model"] = model
+    else:
+        options["extra_body"] = {"model": model}
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        with pytest.raises(ValueError, match=r"extra_body\.model|Model ID"):
+            await _land(stack.inner.inner.get_response(case.messages(), stream=stream, options=options), stream=stream)
+    assert not wire.requests
+
+
+@pytest.mark.parametrize("combo", ["openai_responses", "deepseek_responses"])
+@pytest.mark.parametrize("mode", ["delta", "complete", "served-header"])
+async def test_responses_stream_falls_back_to_the_requested_model_until_the_service_names_one(
+    combo: str, mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case(combo, stream=True)
+    events = resp_events(resp_response(response_id="resp_1", output=[resp_message("msg_1", "Hi.")]))
+    if mode == "delta":
+        events = [(name, data) for name, data in events if name == "response.output_text.delta"]
+    reply = sse_reply(events)
+    if mode == "served-header":
+        reply = dataclasses.replace(reply, headers=(*reply.headers, ("x-ms-served-model", "served")))
+    wire = ScriptedWire([reply])
+    options = {"model": "top", "extra_body": {"model": "requested"}}
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        stream = stack.inner.inner.get_response(case.messages(), stream=True, options=options)
+        text_models = [update.model async for update in stream if update.text]
+        response = await stream.get_final_response()
+
+    assert text_models == ["served" if mode == "served-header" else "requested"]
+    assert response.model == {"delta": "requested", "complete": "golden-model-2026", "served-header": "served"}[mode]
+
+
+@pytest.mark.parametrize("combo", ["openai_cc", "openai_responses"])
+@MODES
+@pytest.mark.parametrize(("top", "model"), [("base", "ft:custom"), ("ft:custom", "base")])
+async def test_bare_schema_strictness_follows_the_sdk_extra_body_override(
+    combo: str, stream: bool, top: str, model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_wire_inputs(monkeypatch)
+    case = _case(combo, stream=stream)
+    wire = ScriptedWire(case.replies)
+    schema = {"type": "object", "properties": {"word": {"type": "string", "minLength": 2}}}
+    options = {**_options(case), "model": top, "extra_body": {"model": model}, "response_format": schema}
+    async with _stack(case, wire.transport, monkeypatch) as stack:
+        await _land(stack.inner.inner.get_response(case.messages(), stream=stream, options=options), stream=stream)
+
+    (sent,) = wire.requests
+    body = json.loads(sent.content)
+    assert body["model"] == model
+    fmt = body["response_format"]["json_schema"] if combo == "openai_cc" else body["text"]["format"]
+    if model == "ft:custom":
+        assert "strict" not in fmt
+        assert fmt["schema"] == schema
+    else:
+        assert fmt["strict"] is True
+        assert fmt["schema"]["required"] == ["word"]
 
 
 @pytest.mark.parametrize("combo", COMBOS)

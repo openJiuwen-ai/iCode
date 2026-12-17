@@ -352,6 +352,7 @@ class HistoryRollback:
             messages=messages,
             compressed_count=len(history_state.get("compressed_msgs", [])),
             service_session_id=self._session.service_session_id or "",
+            service_session_model=self._session.service_session_model,
             message_properties=snapshot_message_properties(messages),
             pre_output_history_len=history_state.get(PRE_OUTPUT_HISTORY_LEN_STATE_KEY),
             caller_state=self._snapshot_caller(),
@@ -378,6 +379,7 @@ class HistoryRollback:
         else:
             snapshot.context_delivery.save(history_state)
         self._session.service_session_id = snapshot.service_session_id or None
+        self._session.service_session_model = snapshot.service_session_model
         self._session.set_service_prefix(snapshot.service_prefix)
 
         # Undo compressed block additions from the rolled-back run.

@@ -27,6 +27,7 @@ from chrys.service.llm._structured_outputs import (
     _sanitize_response_format_name,
     _strictify_response_schema,
 )
+from chrys.service.llm.request_fields import set_request_model
 from chrys.service.profiles.models.options import STREAM_REQUIRES_FINISH_REASON_OPTION
 
 from .history import encode_messages
@@ -76,10 +77,7 @@ def build_request(
     cap = variant.max_output_param
     if cap != "max_completion_tokens" and cap not in request and "max_completion_tokens" in request:
         request[cap] = request.pop("max_completion_tokens")
-    if not request.get("model"):
-        if not model:
-            raise ValueError("model must be a non-empty string")
-        request["model"] = model
+    set_request_model(request, model)
     request.update(tool_fields)
     # Tool choice and parallel calls go out only with tools.
     tool_choice = request.pop("tool_choice", None)
@@ -90,7 +88,7 @@ def build_request(
     # Presence, not truthiness: an empty mapping is a valid JSON schema
     # without a type and still needs its envelope.
     if (response_format := options.get("response_format")) is not None:
-        request["response_format"] = encode_response_format(response_format, model=request.get("model"))
+        request["response_format"] = encode_response_format(response_format, model=request["model"])
     return request
 
 

@@ -45,6 +45,7 @@ from ._types import (
 )
 from .client import (
     CONVERSATION_HANDLE_KEYS,
+    apply_conversation_model,
     collect_conversation_handles,
     continuation_token_response_id,
     conversation_handle_value,
@@ -551,6 +552,9 @@ class _AgentCore:
                         del clean_extra_body[key]
                     co["extra_body"] = clean_extra_body
 
+        if active_session is not None and not force_stateless:
+            apply_conversation_model(co, active_session.service_session_id, active_session.service_session_model)
+
         # Build session_messages from session context: context messages + input messages
         session_messages: list[Message] = session_context.get_messages(include_input=True)
 
@@ -675,13 +679,10 @@ class _AgentCore:
             # install the local fallback before the after-providers pass
             # persists this run's messages through it.
             self._install_local_history_fallback(session)
-        if (
-            session
-            and response.conversation_id
-            and not is_local_history_conversation_id(response.conversation_id)
-            and session.service_session_id != response.conversation_id
-        ):
+        if session and response.conversation_id and not is_local_history_conversation_id(response.conversation_id):
             session.service_session_id = response.conversation_id
+            if response._chrys_conversation_model:
+                session.service_session_model = response._chrys_conversation_model
 
         agent_response = _build_agent_response_from_chat_response(
             response,
@@ -772,9 +773,10 @@ class _AgentCore:
                 # would survive a mid-tail abandonment as a stale pointer to a
                 # service transcript holding stripped, never-answered calls.
                 and not raw.__dict__.get("_chrys_exhaustion_tail_update", False)
-                and session.service_session_id != conversation_id
             ):
                 session.service_session_id = conversation_id
+                if raw._chrys_conversation_model:
+                    session.service_session_model = raw._chrys_conversation_model
             return update
 
         async def _finalizer(updates: Sequence[AgentResponseUpdate]) -> AgentResponse[Any]:
@@ -848,7 +850,16 @@ class _AgentCore:
             elif not session.service_session_id:
                 loaders.append(InMemoryHistoryProvider())
             self.context_providers.extend(loaders)
-        if session.context_delivery is not None and session.context_delivery.needs_local_replay(session, loaders):
+        # When switching off storage, prefer a complete local transcript
+        # over continuing a handle that cannot advance on the next turn.
+        local_history = (
+            not service_stores_history
+            and session.service_session_id
+            and any(p.can_replay_history(session.state.get(p.source_id, {})) for p in loaders)
+        )
+        if local_history or (
+            session.context_delivery is not None and session.context_delivery.needs_local_replay(session, loaders)
+        ):
             session.service_session_id = None
 
     def _install_local_history_fallback(self, session: AgentSession | None) -> None:
