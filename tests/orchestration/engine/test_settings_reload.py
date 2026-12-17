@@ -924,6 +924,331 @@ async def test_a_reload_after_a_failed_first_build_loads_the_hooks_it_can(
     assert not [line for line in report if "previous rules" in line]
 
 
+async def test_first_reload_selects_a_newly_enabled_plugin_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_engine
+) -> None:
+    from chrys.foundation.config.user_settings import user_settings_path
+    from chrys.foundation.models.session_surface import SessionSurface
+    from chrys.orchestration.startup import bootstrap_runtime
+    from chrys.service.plugins.plan import apply_plan, plan_install
+    from chrys.service.profiles.models.registry import ModelProfileRegistry
+
+    monkeypatch.setenv("CHRYS_MODEL_PROFILE", "")
+    path = user_settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("model.profile.active: native\n", encoding="utf-8")
+    loaded = bootstrap_runtime(apply_patches=False, setup_telemetry=False).loaded
+    models = ModelProfileRegistry()
+    models.register(ModelProfile(id="native", name="Native", provider="mock", model_id="native"))
+    profile = _profile()
+    bus = EventBus()
+    engine = agent_engine(
+        bus,
+        loaded_settings=loaded,
+        model_registry=models,
+        agent_registry=_registry(profile),
+        surface=SessionSurface.TUI,
+    )
+    await engine.start(profile, workspace=Workspace.from_cwd(str(tmp_path)))
+
+    package = tmp_path / "package"
+    package.mkdir()
+    (package / "icode.plugin.yaml").write_text(
+        "plugin_api: 1\nid: acme/review-kit\nversion: 1.0.0\ncomponents:\n  model/review: {path: review.yaml}\n",
+        encoding="utf-8",
+    )
+    (package / "review.yaml").write_text("name: Review\nprovider: mock\nmodel_id: review\n", encoding="utf-8")
+    plan, source = plan_install(path.parent, str(package), scope="user")
+    apply_plan(path.parent, plan, fetched_source=source, confirm_digest=plan.plan_digest)
+    route = "acme/review-kit:model/review"
+    path.write_text(f"model.profile.active: {route}\n", encoding="utf-8")
+    await bus.publish(SettingsReload(manual=True, session_id=engine.session.session_id), raise_handler_errors=True)
+    assert engine.current_profile_snapshot().model_profile_id.startswith(f"{route}@")
+
+
+@pytest.mark.parametrize("case", ["default-agent", "bound-model", "new", "clear", "delayed-new", "delayed-clear"])
+async def test_first_reload_discovers_new_plugin_profiles_for_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_engine, case: str
+) -> None:
+    from chrys.foundation.config.user_settings import user_settings_path
+    from chrys.foundation.events.types import SessionClear, SessionNew, SessionOnlySwitch
+    from chrys.foundation.models.session_surface import SessionSurface
+    from chrys.orchestration.startup import bootstrap_runtime
+    from chrys.service.plugins.plan import apply_plan, plan_install
+    from chrys.service.plugins.runtime import read_catalog
+    from chrys.service.profiles.agents.registry import AgentProfileRegistry
+    from chrys.service.profiles.models.registry import ModelProfileRegistry
+    from chrys.service.state.store import JsonFileStateStore
+
+    fallback = case != "bound-model"
+    temporary = case.endswith(("new", "clear"))
+    monkeypatch.setenv("CHRYS_MODEL_PROFILE", "")
+    default = "acme/review-kit:agent/reviewer" if fallback else "Code"
+    path = user_settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"agent.default_profile: {default}\n", encoding="utf-8")
+    loaded = bootstrap_runtime(apply_patches=False, setup_telemetry=False).loaded
+    agents = AgentProfileRegistry()
+    local = agents.directory / "LocalReviewer.yaml"
+    local.parent.mkdir(parents=True, exist_ok=True)
+    definition = "id: local-reviewer\nname: LocalReviewer\nmodel:\n  profile_id: "
+    local.write_text(definition + "native\n", encoding="utf-8")
+    if temporary:
+        (local.parent / "QA.yaml").write_text("id: qa\nname: QA\nmodel: {profile_id: native}\n", encoding="utf-8")
+    agents.load_all()
+    models = ModelProfileRegistry()
+    models.register(ModelProfile(id="native", name="Native", provider="mock", model_id="native"))
+    bus = EventBus()
+    engine = agent_engine(
+        bus,
+        loaded_settings=loaded,
+        model_registry=models,
+        agent_registry=agents,
+        surface=SessionSurface.TUI,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+    await engine.start(agents.get("LocalReviewer"), workspace=Workspace.from_cwd(str(tmp_path)))
+    assert engine.current_profile_snapshot().model_profile_id == "native"
+    assert not engine.settings.model_profile and not engine.settings_handle.session_model
+
+    if temporary:
+        await bus.publish(SessionOnlySwitch(agent="QA"), raise_handler_errors=True)
+        assert engine.session.agent_profile.name == "QA"
+        assert engine.session.new_session_agent == "LocalReviewer"
+
+    if fallback:
+        local.unlink()
+    if case.startswith("delayed-"):
+        await bus.publish(SettingsReload(manual=True, session_id=engine.session_id), raise_handler_errors=True)
+        assert engine.session.agent_profile.name == "QA"
+        assert engine.lifecycle.new_session_profile() is None
+
+    package = tmp_path / "package"
+    package.mkdir()
+    (package / "icode.plugin.yaml").write_text(
+        "plugin_api: 1\nid: acme/review-kit\nversion: 1.0.0\ncomponents:\n"
+        "  agent/reviewer: {path: reviewer.yaml}\n"
+        f"  model/review: {{path: review.yaml, default_enabled: {str(not fallback).lower()}}}\n"
+        "bindings:\n  agent/reviewer:\n    model: {ref: model/review}\n",
+        encoding="utf-8",
+    )
+    (package / "reviewer.yaml").write_text("name: Reviewer\ninstructions: Review.\n", encoding="utf-8")
+    (package / "review.yaml").write_text("name: Review\nprovider: mock\nmodel_id: review\n", encoding="utf-8")
+    plan, source = plan_install(path.parent, str(package), scope="user")
+    apply_plan(path.parent, plan, fetched_source=source, confirm_digest=plan.plan_digest)
+    catalog = read_catalog(tmp_path)
+    if fallback:
+        (model_id,) = catalog.private_models
+    else:
+        (model_id,) = catalog.models
+        local.write_text(definition + model_id + "\n", encoding="utf-8")
+
+    await bus.publish(SettingsReload(manual=True, session_id=engine.session.session_id), raise_handler_errors=True)
+    expected = default if fallback else "LocalReviewer"
+    assert engine.session.new_session_agent == expected
+    assert engine.lifecycle.new_session_profile().name == expected
+    if temporary:
+        assert engine.session.agent_profile.name == "QA"
+        transition = SessionNew() if case.endswith("new") else SessionClear(session_id=engine.session_id)
+        await bus.publish(transition, raise_handler_errors=True)
+        assert transition.result is not None and transition.result.error is None
+    assert engine.session.agent_profile.name == expected
+    assert engine.current_profile_snapshot().model_profile_id == model_id
+    assert (models.get(model_id) is None) == fallback
+
+
+async def _start_plugin_session(tmp_path: Path, monkeypatch, agent_engine, *, configured: str, picker: bool = False):
+    from chrys.foundation.config.user_settings import user_settings_path
+    from chrys.foundation.events.types import AgentProfileSwitch
+    from chrys.foundation.models.session_surface import SessionSurface
+    from chrys.orchestration.startup import bootstrap_runtime
+    from chrys.service.plugins.plan import apply_plan, plan_install
+    from chrys.service.plugins.runtime import discover_profiles
+    from chrys.service.profiles.models.registry import ModelProfileRegistry
+    from chrys.service.state.store import JsonFileStateStore
+
+    plugin = "acme/review-kit"
+    route = f"{plugin}:agent/reviewer"
+    monkeypatch.setenv("CHRYS_MODEL_PROFILE", "")
+    path = user_settings_path()
+    directory = path.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"agent.default_profile: {configured}\nmodel.profile.active: native\n", encoding="utf-8")
+    loaded = bootstrap_runtime(apply_patches=False, setup_telemetry=False).loaded
+
+    def install(package: Path) -> None:
+        package.mkdir()
+        (package / "icode.plugin.yaml").write_text(
+            f"plugin_api: 1\nid: {plugin}\nversion: 1.0.0\ncomponents:\n  agent/reviewer: {{path: reviewer.yaml}}\n",
+            encoding="utf-8",
+        )
+        (package / "reviewer.yaml").write_text("name: Reviewer\ninstructions: Review.\n", encoding="utf-8")
+        plan, source = plan_install(directory, str(package), scope="user")
+        apply_plan(directory, plan, fetched_source=source, confirm_digest=plan.plan_digest)
+
+    install(tmp_path / "original")
+    agents = _registry(_profile("QA"), _profile("Code"))
+    discover_profiles(tmp_path, agents, None)
+    original = agents.get(route)
+    models = ModelProfileRegistry()
+    models.register(ModelProfile(id="native", name="Native", provider="mock", model_id="native"))
+    bus = EventBus()
+    store = JsonFileStateStore(tmp_path / "sessions")
+    engine = agent_engine(
+        bus,
+        loaded_settings=loaded,
+        model_registry=models,
+        agent_registry=agents,
+        surface=SessionSurface.TUI,
+        state_store=store,
+    )
+    start = agents.get("Code") if picker else original
+    await engine.start(start, workspace=Workspace.from_cwd(str(tmp_path)))
+    if picker:
+        await bus.publish(AgentProfileSwitch(profile_name=route), raise_handler_errors=True)
+    return engine, store, agents, install
+
+
+@pytest.mark.parametrize(
+    "case", ["new", "clear", "fallback", "enabled-target", "disabled-target", "restore", "restore-target"]
+)
+async def test_session_transition_checks_plugin_in_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_engine, case: str
+) -> None:
+    from chrys.foundation.config.user_settings import user_settings_path
+    from chrys.foundation.events.types import SessionClear, SessionNew, SessionOnlySwitch, SessionRestore
+    from chrys.service.plugins.plan import apply_plan, plan_disable
+    from tests.orchestration.engine._recovery_helpers import _seed_restorable_session
+    from tests.support.rollback_spec import ask
+
+    route = "acme/review-kit:agent/reviewer"
+    configured = "Code" if case == "fallback" else route
+    engine, store, agents, _ = await _start_plugin_session(tmp_path, monkeypatch, agent_engine, configured=configured)
+    original = agents.get(route)
+    bus = engine.event_bus
+    target = tmp_path / "target"
+    target.mkdir()
+    if case not in ("new", "clear"):
+        await bus.publish(SessionOnlySwitch(agent="QA"), raise_handler_errors=True)
+    await ask(engine, "keep this session")
+    sid = engine.session_id
+    saved = engine.session.session_dir / "session.json"
+    directory = user_settings_path().parent
+    if case in ("new", "clear", "fallback"):
+        disable = plan_disable(directory, "acme/review-kit", scope="user")
+    else:
+        masked = target if case == "disabled-target" else tmp_path
+        disable = plan_disable(directory, "acme/review-kit", scope="workdir", primary_cwd=masked)
+    apply_plan(directory, disable, confirm_digest=disable.plan_digest)
+    if case in ("enabled-target", "restore", "restore-target"):
+        await bus.publish(SettingsReload(manual=True, session_id=sid), raise_handler_errors=True)
+        assert agents.get(route) is None
+
+    if case.startswith("restore"):
+        cwd = target if case == "restore-target" else tmp_path
+        await _seed_restorable_session(store, agent_profile="Deleted", agent_profile_id="removed", primary_cwd=str(cwd))
+        request = SessionRestore(session_id="restore_me")
+    elif case in ("enabled-target", "disabled-target"):
+        workspace = store.workspace_registry.create("Target", str(target))
+        request = SessionNew(workspace_id=workspace.id)
+    else:
+        request = SessionClear(session_id=sid) if case == "clear" else SessionNew()
+    installed = agents.get(route)
+    before = saved.read_bytes()
+    runtime = engine.current.loaded
+    await bus.publish(request, raise_handler_errors=True)
+    assert request.result is not None
+    if case == "fallback":
+        assert request.result.error is None and request.result.committed
+        assert engine.session.agent_profile.name == "Code"
+        assert engine.session.new_session_agent == route
+    elif case in ("enabled-target", "restore-target"):
+        assert request.result.error is None and request.result.committed
+        assert engine.session.agent_profile.id == original.id
+        assert Path(engine.session.workspace.primary_cwd).samefile(target)
+    else:
+        assert request.result.error is not None and not request.result.committed
+        assert engine.session_id == sid and engine.session.guard.owns(sid)
+        assert agents.get(route) is installed
+        assert engine.current.loaded is runtime
+        assert saved.read_bytes() == before
+
+
+@pytest.mark.parametrize("case", ["new", "clear", "changed-source", "explicit-new", "picker-clear", "auto-fallback"])
+async def test_reload_preserves_plugin_launch_choice_across_disable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_engine, case: str
+) -> None:
+    from chrys.foundation.config.user_settings import user_settings_path
+    from chrys.foundation.events.types import AgentProfileSwitch, SessionClear, SessionNew, SessionOnlySwitch
+    from chrys.service.plugins.plan import apply_plan, plan_disable, plan_enable, plan_uninstall
+    from tests.support.rollback_spec import ask
+
+    plugin = "acme/review-kit"
+    route = f"{plugin}:agent/reviewer"
+    directory = user_settings_path().parent
+    configured = route if case in ("new", "clear", "changed-source") else "Code"
+    engine, _, agents, install = await _start_plugin_session(
+        tmp_path, monkeypatch, agent_engine, configured=configured, picker=case == "picker-clear"
+    )
+    bus = engine.event_bus
+    original = agents.get(route)
+    await bus.publish(SessionOnlySwitch(agent="QA"), raise_handler_errors=True)
+    assert engine.session.new_session_agent == route
+    if configured == route:
+        await ask(engine, "keep this session")
+    # A native profile carrying the same ID cannot satisfy the plugin choice while it is disabled.
+    agents.register(AgentProfile(name="Unrelated", id=original.id))
+    disable = plan_disable(directory, plugin, scope="user")
+    apply_plan(directory, disable, confirm_digest=disable.plan_digest)
+    await bus.publish(SettingsReload(manual=True, session_id=engine.session_id), raise_handler_errors=True)
+    assert engine.session.agent_profile.name == "QA"
+    if configured == "Code":
+        assert engine.lifecycle.new_session_profile().name == "Code"
+    else:
+        assert engine.lifecycle.new_session_profile() is None
+
+    async def assert_refused(action: str) -> None:
+        sid = engine.session_id
+        loaded = engine.current.loaded
+        saved = engine.session.session_dir / "session.json"
+        before = saved.read_bytes()
+        request = SessionNew() if action == "new" else SessionClear(session_id=sid)
+        await bus.publish(request, raise_handler_errors=True)
+        assert request.result is not None and not request.result.committed
+        assert request.result.error is not None and request.result.error.code == f"session_{action}_failed"
+        assert request.result.error.display_message.definition.key == "engine.new_session_agent_unavailable"
+        assert engine.session_id == sid and engine.session.guard.owns(sid)
+        assert engine.current.loaded is loaded and engine.session.agent_profile.name == "QA"
+        assert saved.read_bytes() == before
+
+    if case in ("new", "clear"):
+        await assert_refused(case)
+    if case == "auto-fallback":
+        await bus.publish(AgentProfileSwitch(profile_name="QA", source="fallback"), raise_handler_errors=True)
+
+    if case == "changed-source":
+        remove = plan_uninstall(directory, plugin, scope="user")
+        apply_plan(directory, remove, confirm_digest=remove.plan_digest)
+        install(tmp_path / "replacement")
+    else:
+        enable = plan_enable(directory, plugin, scope="user")
+        apply_plan(directory, enable, confirm_digest=enable.plan_digest)
+    await bus.publish(SettingsReload(manual=True, session_id=engine.session_id), raise_handler_errors=True)
+    assert engine.session.agent_profile.name == "QA"
+    if case == "changed-source":
+        assert agents.get(route).id != original.id
+        await assert_refused("new")
+        await assert_refused("clear")
+        assert engine.lifecycle.new_session_profile() is None
+        await bus.publish(AgentProfileSwitch(profile_name=route), raise_handler_errors=True)
+        assert engine.lifecycle.new_session_profile().id == agents.get(route).id
+        return
+    transition = SessionClear(session_id=engine.session_id) if case.endswith("clear") else SessionNew()
+    await bus.publish(transition, raise_handler_errors=True)
+    assert transition.result is not None and transition.result.error is None
+    assert engine.session.agent_profile.id == original.id
+
+
 async def test_manual_model_edit_is_validated_before_installing_or_syncing_the_pointer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_engine
 ) -> None:

@@ -30,6 +30,7 @@ from chrys.foundation.platform.files import (
     read_owner_verified_bounded,
 )
 from chrys.foundation.util.lock import FileLock
+from chrys.service.plugins.bindings import Choices
 from chrys.service.plugins.errors import (
     StateCorruptionError,
     StateError,
@@ -43,7 +44,7 @@ from chrys.service.plugins.scope import (
 from chrys.service.plugins.store import ensure_owner_dir, plugins_root_dir
 
 HOST_WRITE_CAPABILITIES: Final[frozenset[str]] = frozenset(
-    {"core_v1", "skill_text", "shortcut_text", "inherited_selection"}
+    {"core_v1", "skill_text", "shortcut_text", "inherited_selection", "bindings"}
 )
 _MAX_STATE_BYTES: Final = 16 * 1024 * 1024
 _MAX_RECEIPTS: Final = 100
@@ -200,6 +201,8 @@ class ActivationRecord:
     excluded_roots: tuple[str, ...] = ()
     selection_inherited: bool = False
     settings_overrides: dict[str, Any] = field(default_factory=dict)
+    choices: Choices = field(default_factory=Choices)
+    has_bindings: bool = False
     config_digest: str = ""
     config_blob_sha256: str = ""
     inherited_user_generation: int | None = None
@@ -214,7 +217,7 @@ class ActivationRecord:
     @property
     def has_choices(self) -> bool:
         """A mask alone leaves the directory free to resume user inheritance."""
-        return self.has_local_selection or bool(self.settings_overrides)
+        return self.has_local_selection or bool(self.settings_overrides) or not self.choices.empty
 
     @property
     def is_empty(self) -> bool:
@@ -242,6 +245,8 @@ class ActivationRecord:
             "excluded_roots": list(self.excluded_roots),
             "selection_inherited": self.selection_inherited,
             "settings_overrides": dict(self.settings_overrides),
+            "choices": self.choices.to_dict(),
+            "has_bindings": self.has_bindings,
             "config_digest": self.config_digest,
             "config_blob_sha256": self.config_blob_sha256,
             "inherited_user_generation": self.inherited_user_generation,
@@ -265,6 +270,8 @@ class ActivationRecord:
             # Older snapshots cannot distinguish copied roots from explicit choices.
             selection_inherited=_boolean(data, "selection_inherited") if "selection_inherited" in data else False,
             settings_overrides=dict(overrides),
+            choices=Choices.read(data.get("choices", {})),
+            has_bindings=_boolean(data, "has_bindings") if "has_bindings" in data else False,
             config_digest=str(data.get("config_digest", "")),
             config_blob_sha256=str(data.get("config_blob_sha256", "")),
             inherited_origin=data.get("inherited_origin"),
@@ -449,6 +456,10 @@ class PluginState:
             required.add("inherited_selection")
         else:
             required.discard("inherited_selection")
+        if any(a.has_bindings or not a.choices.empty for acts in self.activations.values() for a in acts.values()):
+            required.add("bindings")
+        else:
+            required.discard("bindings")
         return required
 
     def to_dict(self) -> dict[str, Any]:
@@ -515,7 +526,7 @@ class PluginState:
                     sk == USER_SCOPE_KEY
                     or pid in installations.get(sk, {})
                     or not act.inherited_origin
-                    or not act.settings_overrides
+                    or (not act.settings_overrides and act.choices.empty)
                     or act.excluded_roots
                 ):
                     raise StateCorruptionError("Invalid inherited workdir selection.")

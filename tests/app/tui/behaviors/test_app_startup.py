@@ -44,6 +44,38 @@ TARGET_SESSION = "0f1e2d3c-4b5a-4968-8776-655443322110"
 MISSING_SESSION = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
 
 
+def test_managed_startup_model_does_not_change_the_process_pointer(monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+
+    from chrys.app.tui.app import _apply_startup_active_model_selection
+    from chrys.service.profiles.models.registry import ModelProfileRegistry
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    monkeypatch.setenv("CHRYS_MODEL_PROFILE", "native")
+    models = ModelProfileRegistry()
+    profile = ModelProfile(id="acme/check:model/local@origin", name="acme/check:model/local")
+    models.managed[profile.id] = profile
+    base = LoadedSettings(settings=Settings(), provenance={})
+    loaded = _apply_startup_active_model_selection(argparse.ArgumentParser(), base, models, profile.name)
+    assert (
+        loaded.session_default_model
+        and loaded.session_default_model.value == loaded.settings.model_profile == profile.id
+    )
+    assert os.environ["CHRYS_MODEL_PROFILE"] == "native"
+
+    models.managed.clear()
+    models.register(ModelProfile(id="shadow", name=profile.name))
+    with pytest.raises(SystemExit):
+        _apply_startup_active_model_selection(argparse.ArgumentParser(), base, models, profile.name)
+    assert os.environ["CHRYS_MODEL_PROFILE"] == "native"
+
+    stale = profile.id.upper()
+    models.register(ModelProfile(id="other", name=stale))
+    with pytest.raises(SystemExit):
+        _apply_startup_active_model_selection(argparse.ArgumentParser(), base, models, stale)
+    assert os.environ["CHRYS_MODEL_PROFILE"] == "native"
+
+
 @pytest.mark.parametrize("show_startup_loading", [False, True])
 async def test_main_screen_paints_before_engine_construction(
     tmp_path: Path, show_startup_loading: bool, monkeypatch: pytest.MonkeyPatch
@@ -178,6 +210,97 @@ def test_tui_startup_profile_accepts_id_and_display_name() -> None:
 
     assert resolve_launch_profile(registry, "qa-id") is qa
     assert resolve_launch_profile(registry, "quality agent") is qa
+
+
+@pytest.mark.parametrize("name", ["acme/check:agent/missing", "ACME/CHECK:AGENT/MISSING", "agent_" + "a" * 24])
+async def test_missing_plugin_agent_reports_a_startup_error(tmp_path: Path, name: str, capsys) -> None:
+    from chrys.service.profiles.agents.registry import AgentProfileRegistry
+    from chrys.service.profiles.agents.schema import AgentProfile
+
+    registry = AgentProfileRegistry()
+    registry.register(AgentProfile(name="Code"))
+    registry.register(AgentProfile(name="Other", display_name=name))
+    app = make_chrys_app(tmp_path, agent_registry=registry, profile_name=name, show_startup_loading=True)
+    async with app.run_test() as pilot:
+        await await_engine_startup(app, pilot)
+    assert app.return_code == 1
+    assert name in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("reload_first", [True, False])
+async def test_restore_uses_saved_agent_when_default_plugin_is_unavailable(
+    tmp_path: Path, agent_engine, reload_first: bool
+) -> None:
+    from chrys.foundation.config.user_settings import user_settings_path
+    from chrys.foundation.events.types import SessionClear, SessionNew, SessionOnlySwitch, SettingsReload
+    from chrys.foundation.models.session_surface import SessionSurface
+    from chrys.service.plugins.plan import apply_plan, plan_install
+    from chrys.service.profiles.agents.registry import AgentProfileRegistry
+    from chrys.service.profiles.agents.schema import AgentProfile
+    from chrys.service.profiles.models.registry import ModelProfileRegistry
+    from chrys.service.profiles.models.schema import ModelProfile
+    from chrys.service.state.store import JsonFileStateStore
+
+    store = JsonFileStateStore(tmp_path / "sessions")
+    await store.save_session(TARGET_SESSION, {"messages": []}, primary_cwd=str(tmp_path), agent_profile="Code")
+    agents = AgentProfileRegistry()
+    agents.register(AgentProfile(name="Code"))
+    agents.register(AgentProfile(name="QA"))
+    models = ModelProfileRegistry()
+    models.register(ModelProfile(id="test", name="Test", provider="mock", model_id="mock"))
+    bus = EventBus()
+    settings = Settings(default_agent="acme/check:agent/missing", model_profile="test")
+    engine = agent_engine(
+        bus,
+        settings=settings,
+        agent_registry=agents,
+        model_registry=models,
+        state_store=store,
+        surface=SessionSurface.TUI,
+    )
+    app = make_chrys_app(
+        tmp_path,
+        settings=settings,
+        engine=engine,
+        event_bus=bus,
+        state_store=store,
+        agent_registry=agents,
+        model_registry=models,
+        startup_session_id=TARGET_SESSION,
+        show_startup_loading=True,
+    )
+    async with app.run_test() as pilot:
+        await await_engine_startup(app, pilot)
+        assert engine.session_id == TARGET_SESSION
+        assert engine.session.agent_profile.name == "Code"
+        assert engine.current.loaded is not None
+
+        await bus.publish(SessionOnlySwitch(agent="QA"), raise_handler_errors=True)
+        assert engine.session.agent_profile.name == "QA"
+        clear = SessionClear(session_id=TARGET_SESSION)
+        await bus.publish(clear, raise_handler_errors=True)
+        assert not clear.result.committed and clear.result.error is not None
+        assert engine.session_id == TARGET_SESSION
+
+        directory = user_settings_path().parent
+        package = tmp_path / "check"
+        package.mkdir()
+        (package / "icode.plugin.yaml").write_text(
+            "plugin_api: 1\nid: acme/check\nversion: 1.0.0\ncomponents:\n  agent/missing: {path: agent.yaml}\n",
+            encoding="utf-8",
+        )
+        (package / "agent.yaml").write_text("name: Reviewer\ninstructions: Review.\n", encoding="utf-8")
+        plan, source = plan_install(directory, str(package), scope="user")
+        apply_plan(directory, plan, fetched_source=source, confirm_digest=plan.plan_digest)
+        if reload_first:
+            await bus.publish(SettingsReload(manual=True, session_id=TARGET_SESSION), raise_handler_errors=True)
+            assert engine.session.agent_profile.name == "QA"
+            assert engine.session.launch_agent.id == agents.get(settings.default_agent).id
+        new = SessionNew()
+        await bus.publish(new, raise_handler_errors=True)
+        assert new.result.committed and new.result.error is None
+        assert engine.session.agent_profile.name == settings.default_agent
+        assert engine.session.launch_agent.id == engine.session.agent_profile.id
 
 
 def test_tui_startup_profile_falls_back_to_code_when_preferred_missing() -> None:

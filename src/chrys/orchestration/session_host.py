@@ -99,7 +99,7 @@ from chrys.orchestration.workflows.preview import PreparedWorkflow
 from chrys.orchestration.workflows.runner import WorkflowRunResult
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.profiles.agents.loader import read_profile_dir
-from chrys.service.profiles.agents.registry import AgentProfileRegistry
+from chrys.service.profiles.agents.registry import AgentProfileRegistry, is_managed_agent_selector
 from chrys.service.profiles.agents.schema import AgentProfile, MCPServerConfig
 from chrys.service.profiles.file_scan import unreadable_notes
 from chrys.service.profiles.models.registry import ModelProfileRegistry
@@ -416,9 +416,9 @@ class ChrysSessionHost:
         pause_failed_sub_agents: bool = True,
     ) -> None:
         self._surface = surface
-        self._profile_name = profile_name.strip()
+        self._profile_selector = profile_name.strip()
         self._restore_session_id = (session_id or "").strip() or None
-        if not self._profile_name and not self._restore_session_id:
+        if not self._profile_selector and not self._restore_session_id:
             error_message = "profile_name is required."
             raise ValueError(error_message)
         self._bus = event_bus or EventBus()
@@ -532,11 +532,22 @@ class ChrysSessionHost:
         if self._restore_session_id:
             await self.restore_session(self._restore_session_id)
             return
-        if not self._profile_name:
+        if not self._profile_selector:
             error_message = "profile_name is required to start a new session."
             raise ValueError(error_message)
-        profile = self._resolve_profile(self._profile_name)
-        self._profile_name = profile.name
+        if self._surface in (SessionSurface.CLI, SessionSurface.TUI) and is_managed_agent_selector(
+            self._profile_selector
+        ):
+            from chrys.service.plugins.runtime import discover_profiles
+
+            workspace = self._launch_workspace()
+            await asyncio.to_thread(
+                discover_profiles,
+                workspace.primary_cwd if workspace else Path.cwd(),
+                self._agent_registry,
+                self._model_registry,
+            )
+        profile = self._resolve_profile(self._profile_selector)
         if self._engine.session_id is not None:
             # An earlier fresh start may have allocated an ID before its build failed.
             await self._engine.reset_after_failed_startup_restore(reload_settings=False)
@@ -555,8 +566,9 @@ class ChrysSessionHost:
             error_message = "session_id is required to restore a session."
             raise ValueError(error_message)
         self._load_registries_if_needed()
-        if self._profile_name:
-            self._profile_name = self._resolve_profile(self._profile_name).name
+        if self._profile_selector and not is_managed_agent_selector(self._profile_selector):
+            # Validate early for CLI diagnostics, but restore must receive the original selector.
+            self._resolve_profile(self._profile_selector)
         await self._engine.prepare()
         # Promote a requested short id to the canonical id used by restore events and future idempotent starts.
         self._restore_session_id = target_session_id
@@ -567,7 +579,7 @@ class ChrysSessionHost:
             primary_cwd=self._cwd,
             workspace_id=self._workspace_id,
             workspace_operation=WorkspaceOperation.SELECT if self._workspace_id else WorkspaceOperation.NONE,
-            profile_name=self._profile_name,
+            profile_name=self._profile_selector,
             working_dirs=(
                 [d.path for d in session_workdirs(self._workspace) if not d.is_primary]
                 if self._workspace is not None

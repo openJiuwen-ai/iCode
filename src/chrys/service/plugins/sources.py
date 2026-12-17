@@ -79,11 +79,13 @@ def _read_source_file(path: Path, expected: os.stat_result) -> bytes:
     """Read only the regular file and size recorded during enumeration."""
     stamp = _file_stamp(expected)
     with secure_open_regular_binary(path) as handle:
-        if _file_stamp(os.fstat(handle.fileno())) != stamp:
+        opened = _file_stamp(os.fstat(handle.fileno()))
+        # Windows lstat and fstat can disagree on ctime. Compare it within each API across the read.
+        if opened != stamp and (os.name != "nt" or opened[:-1] != stamp[:-1]):
             raise SourceError(f"Plugin source file changed: {path.name!r}.", code="source_entity_changed")
         content = handle.read(expected.st_size + 1)
         end = os.fstat(handle.fileno())
-    if len(content) != expected.st_size or _file_stamp(end) != stamp or _file_stamp(path.lstat()) != stamp:
+    if len(content) != expected.st_size or _file_stamp(end) != opened or _file_stamp(path.lstat()) != stamp:
         raise SourceError(f"Plugin source file changed: {path.name!r}.", code="source_entity_changed")
     return content
 

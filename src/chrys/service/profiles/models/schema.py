@@ -5,7 +5,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from chrys.service.plugins.runtime import Admission
 
 API_STYLE_CHAT_COMPLETIONS = "chat_completions"
 API_STYLE_RESPONSES = "responses"
@@ -60,6 +63,17 @@ class ModelProfile:
     thinking_block_binding: ThinkingBlockBinding = "auto"
     # Anthropic: add the interleaved-thinking beta to budgeted thinking.
     auto_interleaved_thinking: bool = True
+
+
+@dataclass(kw_only=True)
+class BoundModelProfile(ModelProfile):
+    """A managed endpoint, visible to the owning build, never saved as a user profile."""
+
+    binding: str
+    key_env: str
+    authorization: str = ""
+    admission: Admission | None = None
+    binding_cwd: str = ""
 
 
 def is_model_profile_selectable(profile: ModelProfile) -> bool:

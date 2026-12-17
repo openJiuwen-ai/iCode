@@ -104,12 +104,23 @@ async def test_workflow_remembers_its_model_across_mode_switches_and_new_session
             await bus.publish(events.WorkflowRunRejected(request_id=requests[0].request_id, error="test"))
 
 
-@pytest.mark.parametrize("chat_selector", ["", "deleted-model"])
+@pytest.mark.parametrize("chat_selector", ["", "deleted-model", "acme/review-kit:model/review@origin"])
 async def test_unset_workflow_model_waits_for_a_usable_chat_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chat_selector: str
 ) -> None:
     monkeypatch.chdir(workdir_workflow(tmp_path))
     agents, models = registries()
+    if ":model/" in chat_selector:
+        from chrys.service.profiles.models.schema import BoundModelProfile
+
+        models.managed[chat_selector] = BoundModelProfile(
+            id=chat_selector,
+            name=chat_selector.split("@")[0],
+            provider="mock",
+            model_id="review",
+            binding="test",
+            key_env="",
+        )
     app = make_chrys_app(
         tmp_path / "sessions",
         settings=Settings(model_profile=chat_selector),

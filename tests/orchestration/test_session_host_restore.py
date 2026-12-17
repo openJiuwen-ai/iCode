@@ -33,6 +33,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.i18n import MessageRef
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import WorkingDir, Workspace
 from chrys.foundation.platform import get_platform
 from chrys.foundation.util.session_ids import session_short_id
@@ -776,6 +777,36 @@ async def test_session_host_restore_clears_saved_dirs_with_explicit_empty(
     assert str(saved_extra) not in restored_paths
     assert restored_paths == [str(original_cwd)]
     assert restored_dirs[0].is_primary is True
+
+
+@pytest.mark.parametrize("start_first", [False, True])
+async def test_cli_restore_keeps_native_selector_when_name_looks_like_plugin_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, start_first: bool
+) -> None:
+    _patch_runtime(monkeypatch, [MockChatClient(responses=[]) for _ in range(2)], [])
+    settings, models = _make_settings_and_models()
+    store = JsonFileStateStore(tmp_path / "sessions")
+    session_id = "12345678-abcd-4111-8222-123456789abc"
+    await store.save_session(session_id, {"messages": []}, agent_profile="Headless")
+    saved = _make_profile(approval_default="skip")
+    reviewer = replace(saved, name="agent_0123456789abcdef01234567", id="native-reviewer")
+    host = ChrysSessionHost(
+        profile_name=reviewer.id,
+        session_id=None if start_first else session_id,
+        settings=settings,
+        agent_registry=_make_agent_registry_many(saved, reviewer),
+        model_registry=models,
+        state_store=store,
+        surface=SessionSurface.CLI,
+    )
+    try:
+        await host.start()
+        if start_first:
+            await host.restore_session(session_id)
+        assert host.session_id == session_id
+        assert host.engine.agent_profile.id == reviewer.id
+    finally:
+        await host.shutdown()
 
 
 @pytest.mark.asyncio

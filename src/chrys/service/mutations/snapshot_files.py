@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
-from chrys.foundation.models.plugins import MANAGED_PLUGIN_HISTORY_KEY
+from chrys.foundation.models.plugins import MANAGED_PLUGIN_BINDINGS_KEY, MANAGED_PLUGIN_HISTORY_KEY
 from chrys.foundation.models.turns import is_continuation_message
 from chrys.foundation.util.lock import FileLock
 from chrys.foundation.util.session_ids import same_session_id
@@ -40,10 +40,30 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
+class SnapshotAgent:
+    name: str
+    profile_id: str
+    primary_cwd: str
+    has_plugin_bindings: bool = False
+
+
+def _snapshot_agent(meta: object, state: object) -> SnapshotAgent | None:
+    if not isinstance(meta, dict) or not isinstance(name := meta.get("agent_profile", ""), str):
+        return None
+    return SnapshotAgent(
+        name,
+        meta.get("agent_profile_id", ""),
+        meta.get("primary_cwd", ""),
+        isinstance(state, dict) and bool(state.get(MANAGED_PLUGIN_BINDINGS_KEY)),
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class RollbackSnapshot:
     """The complete primary checkpoint to publish and its trajectory registry."""
 
     payload: str
+    agent: SnapshotAgent | None
     turns: list[TurnRecord]
     """The registry as of that turn; empty when the snapshot predates the registry."""
 
@@ -180,7 +200,7 @@ def read_rollback_snapshot(
             payload = dump_session_envelope(envelope)
         else:
             payload = raw.decode("utf-8")
-        return RollbackSnapshot(payload, turn_records(state))
+        return RollbackSnapshot(payload, _snapshot_agent(meta, state), turn_records(state))
     except FileNotFoundError, NotADirectoryError:
         return None
     except (OSError, KeyError, ValueError, TypeError, AttributeError, RecursionError) as exc:
@@ -198,7 +218,7 @@ def snapshot_target_turn(path: Path) -> int | None:
     malformed bare numeric snapshots fall back to the legacy after-turn
     convention (``1.json`` means turn 1).
     """
-    turn = _snapshot_payload_turn_counter(path)
+    turn, _ = snapshot_target(path)
     if turn is not None:
         return turn
     return _filename_target(path)
@@ -216,22 +236,27 @@ def _is_legacy_numeric_snapshot_name(path: Path) -> bool:
     return bool(stem) and stem.isdecimal()
 
 
-def _snapshot_payload_turn_counter(path: Path) -> int | None:
+def snapshot_target(path: Path) -> tuple[int | None, SnapshotAgent | None]:
+    """Read both preflight facts in the same scan. Publication rechecks them under the write lock."""
     try:
         stat = path.stat()
     except OSError:
-        return None
-    return _cached_snapshot_turn(path, stat.st_mtime_ns, stat.st_size)
+        return None, None
+    return _cached_snapshot_target(path, stat.st_mtime_ns, stat.st_size)
 
 
 @cache
-def _cached_snapshot_turn(path: Path, mtime_ns: int, size: int) -> int | None:
+def _cached_snapshot_target(path: Path, mtime_ns: int, size: int) -> tuple[int | None, SnapshotAgent | None]:
     # A replaced whole-file snapshot gets a new key, including when its turn number is reused.
     _ = mtime_ns, size
-    state = _snapshot_payload_state(path)
-    if state is None:
-        return None
-    return _payload_turn(state)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError, OSError, RecursionError:
+        return None, None
+    if not isinstance(raw, dict):
+        return None, None
+    state = raw.get("state")
+    return _payload_turn(state if isinstance(state, dict) else raw), _snapshot_agent(raw.get("meta"), state)
 
 
 def _payload_turn(state: dict[str, object]) -> int | None:
@@ -241,20 +266,6 @@ def _payload_turn(state: dict[str, object]) -> int | None:
             return counter
         return _max_marker_turn(state)
     return _max_marker_turn(state)
-
-
-def _snapshot_payload_state(path: Path) -> dict[str, object] | None:
-    """The snapshot's provider state, read from the envelope or the bare payload."""
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except ValueError, OSError, RecursionError:
-        return None
-    if not isinstance(raw, dict):
-        return None
-    state = raw.get("state")
-    if isinstance(state, dict):
-        return state
-    return raw
 
 
 def _nonnegative_int(value: object) -> int | None:

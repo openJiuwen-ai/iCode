@@ -208,6 +208,7 @@ if TYPE_CHECKING:
     from chrys.foundation.text.draft_references import DraftReference
     from chrys.orchestration.engine.engine import AgentEngine
     from chrys.service.profiles.agents.registry import AgentProfileRegistry
+    from chrys.service.profiles.agents.schema import AgentProfile
     from chrys.service.profiles.models.registry import ModelProfileRegistry
     from chrys.service.prompt_shortcuts import PromptShortcut
     from chrys.service.session.sub_agent_transcript import PersistedSubAgentTranscript
@@ -484,6 +485,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 debug=self._debug,
                 notification_service=self._notification_service,
                 settings_coordinator=self._settings_coordinator,
+                pick_model=lambda profile_id: self._input_flow.pick_model(profile_id=profile_id),
                 user_picked=self._on_user_picked_agent_or_model,
             ),
             profile_descriptions=self._runtime_info,
@@ -2060,14 +2062,9 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             ),
         )
 
-    def _prompt_card_agents(self) -> list[PromptCardOption]:
+    def _prompt_card_agents(self) -> list[AgentProfile]:
         registry = self._services.agent_registry
-        if registry is None:
-            return []
-        return [
-            PromptCardOption(profile.display_name or profile.name, profile.name)
-            for profile in registry.list_profiles(include_sub_agent_only=False)
-        ]
+        return registry.list_profiles(include_sub_agent_only=False) if registry is not None else []
 
     def _prompt_card_models(self) -> list[PromptCardOption]:
         registry = self._services.model_registry

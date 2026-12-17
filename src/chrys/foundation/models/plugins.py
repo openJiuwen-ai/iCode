@@ -16,6 +16,7 @@ PLUGIN_STATE_SCHEMA_VERSION = 1
 PLUGIN_PLAN_SCHEMA_VERSION = 4
 
 USER_SCOPE_KEY = "user"
+MANAGED_PLUGIN_BINDINGS_KEY = "managed_plugin_bindings"
 MANAGED_PLUGIN_HISTORY_KEY = "managed_plugin_influence"
 MANAGED_SHORTCUT_RETRY_PIN_KEY = "managed_shortcut_retry_pin"
 

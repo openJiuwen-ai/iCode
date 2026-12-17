@@ -19,9 +19,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation.config.errors import config_error_display
 from chrys.foundation.events.types import Error, RollbackResult, SessionRestore, UserRollback, Warning
 from chrys.foundation.i18n import DisplayBlock, DisplayJoined, DisplayPath, MessageRef, msg
 from chrys.foundation.models.plugins import MANAGED_PLUGIN_HISTORY_KEY
+from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.util.async_tasks import await_task_quiescence
 from chrys.foundation.util.lock import FileLock
 from chrys.orchestration.engine.session_lifecycle import SESSION_RESTART_FAILED
@@ -32,10 +34,12 @@ from chrys.orchestration.engine.transitions import (
     transition_exception,
     transition_rollback,
 )
+from chrys.service.mutations.restore_view import RollbackFiles
 from chrys.service.mutations.snapshot_files import (
     read_rollback_snapshot,
     rollback_snapshot_for_target,
     rollback_snapshot_paths,
+    snapshot_target,
     snapshot_target_turn,
     snapshot_target_turns,
     write_rollback_snapshot,
@@ -598,6 +602,7 @@ class RollbackController:
             logger.exception("Failed to prepare retained changes notice")
             retained_notice = RETAINED_CHANGES_FALLBACK_NOTICE
         apply_file_rollback: Callable[[], None] | None = None
+        files = None
         workspace_cwd = self._session.workspace_cwd()
         if event.revert_changes and tracker is not None and tracker_turn_ids:
             rollback_turn_ids = {tid for tid in tracker_turn_ids if tid > target_turn}
@@ -674,7 +679,10 @@ class RollbackController:
                         return
                     result.warnings.extend(w.message for w in plan.warnings)
                     paths = plan.paths
-                    selected = {path for path, _ in plan.selected_entries(only_paths)}
+                    entries = plan.selected_entries(only_paths)
+                    selected = {path for path, _ in entries}
+                    if entries:
+                        files = RollbackFiles(entries, blob_contents, tracker.store.read_content)
                     result.untouched_paths = sorted(paths)
 
                     from chrys.foundation import guard
@@ -708,6 +716,17 @@ class RollbackController:
                     transition_complete(transition_exception(exc, code="rollback_files_failed", session_id=sid))
                     logger.exception("Rollback file-restore failed (target_turn=%d)", target_turn)
                     result.warnings.append(RollbackFileWarning.RESTORE_UNKNOWN)
+
+        # Even a native session may have gained bindings since the last build.
+        restart_settings = None
+        if target_turn == 0 and self._session.surface in (SessionSurface.CLI, SessionSurface.TUI):
+            try:
+                restart_settings = await self._lifecycle.check_rollback_bindings(
+                    None, reset_to_welcome=True, files=files
+                )
+            except (OSError, ValueError) as exc:
+                transition_complete(transition_exception(exc, code="rollback_reset_failed", session_id=sid))
+                return
 
         if self._cancel_if_rollback_owner_changed(event, sid, session_generation):
             return
@@ -755,6 +774,7 @@ class RollbackController:
                     reset_succeeded = await self._lifecycle.reset_session_to_welcome(
                         sid,
                         write_lock_held=welcome_lock_lease.held,
+                        restart_settings=restart_settings,
                         after_delete=restore_working_files,
                         before_restart=welcome_lock_lease.release,
                         failure_hint=failure_hint,
@@ -800,8 +820,8 @@ class RollbackController:
 
         resume_at = await self._lifecycle._restore_resume()
         try:
-            snapshot = self._publish_rollback_snapshot(
-                session_dir, sid, target_turn, transition_owner, lock_timeout_seconds
+            snapshot = await self._publish_rollback_snapshot(
+                session_dir, sid, target_turn, transition_owner, lock_timeout_seconds, files
             )
         except (OSError, ValueError) as exc:
             # Releasing the write lock can fail after the primary was published.
@@ -827,11 +847,14 @@ class RollbackController:
                     ),
                 )
                 return
+            detail = config_error_display(exc)
             transition_complete(
                 Error(
                     code="rollback_swap_failed",
                     message=f"Failed to restore snapshot: {exc}",
-                    display_message=_ROLLBACK_SWAP_FAILED.bind(detail=DisplayBlock(str(exc))),
+                    display_message=_ROLLBACK_SWAP_FAILED.bind(
+                        detail=DisplayBlock(detail) if isinstance(detail, str) else detail
+                    ),
                     session_id=sid,
                 ),
             )
@@ -939,12 +962,20 @@ class RollbackController:
             if result.reached_target:
                 await self._bus.publish(result)
 
-    def _publish_rollback_snapshot(
-        self, session_dir: Path | None, sid: str, target_turn: int, owner: str, timeout: float
+    async def _publish_rollback_snapshot(
+        self,
+        session_dir: Path | None,
+        sid: str,
+        target_turn: int,
+        owner: str,
+        timeout: float,
+        files: RollbackFiles | None,
     ) -> RollbackSnapshot | None:
         """Publish the complete positive-turn checkpoint while holding the session write lock."""
         if session_dir is None or (chosen := rollback_snapshot_for_target(session_dir, target_turn)) is None:
             return None
+        _, agent = snapshot_target(chosen)
+        await self._lifecycle.check_rollback_bindings(agent, files=files)
         lock_path = self._session.session_write_lock_path(sid)
         if lock_path is None:
             raise OSError("session state store is unavailable")
@@ -960,6 +991,8 @@ class RollbackController:
             )
             if snapshot is None:
                 return None
+            if snapshot.agent != agent:
+                raise ValueError("The snapshot agent changed during rollback.")
             write_checkpoint(primary, snapshot.payload)
             self._permits.commit_session_transition(owner)
             if self._state_store is not None:

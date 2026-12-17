@@ -16,6 +16,7 @@ import inspect
 import logging
 import os
 from collections.abc import Callable
+from dataclasses import replace
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
@@ -91,7 +92,7 @@ from chrys.foundation import platform as chrys_platform
 from chrys.foundation.branding import APP_DISPLAY_NAME, format_app_version_title
 from chrys.foundation.config.errors import ConfigError
 from chrys.foundation.config.process_env import freeze_process_env
-from chrys.foundation.config.runtime_pointer import set_model_pointer
+from chrys.foundation.config.runtime_pointer import SessionDefaultModel, model_selection_revision, set_model_pointer
 from chrys.foundation.config.settings import (
     DEFAULT_AGENT_PROFILE,
     DEFAULT_THEME,
@@ -112,7 +113,11 @@ from chrys.foundation.util.session_ids import session_short_id
 from chrys.orchestration.engine.workspaces import workspace_error_display
 from chrys.orchestration.startup import catalog_load_warning
 from chrys.orchestration.workdir_migration import MIGRATION_NOTICE
-from chrys.service.profiles.agents.registry import AgentProfileRegistry, resolve_launch_profile
+from chrys.service.profiles.agents.registry import (
+    AgentProfileRegistry,
+    is_managed_agent_selector,
+    resolve_launch_profile,
+)
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.resolver import (
     format_available_profile_labels,
@@ -230,11 +235,18 @@ def _apply_startup_active_model_selection(
         if available:
             error_message = f"{error_message}. Available model profiles: {available}"
         parser.error(error_message)
+    selected = loaded_with_active_model_profile(loaded, profile, Source.CLI)
+    origin = SettingOrigin(layer=Source.CLI)
+    if ":model/" in profile.id:
+        # Keep the selection across reloads without exporting a workdir-bound ID to child processes.
+        return replace(
+            selected, session_default_model=SessionDefaultModel(profile.id, origin, model_selection_revision())
+        )
     # Keep startup --model durable across SettingsReload without writing the
     # user's settings file. ModelConfigScreen may still replace this process-local value
     # later when the user intentionally applies a different active profile.
-    set_model_pointer(profile.id, origin=SettingOrigin(layer=Source.CLI))
-    return loaded_with_active_model_profile(loaded, profile, Source.CLI)
+    set_model_pointer(profile.id, origin=origin)
+    return selected
 
 
 def _restore_terminal_after_run(app: ChrysApp) -> None:
@@ -1175,7 +1187,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
             self._startup_task = asyncio.create_task(self._mount_main_after_refresh())
             return
         screen, profile = await self._prepare_main_screen()
-        if profile is not None:
+        if profile is not None or self._startup_session_id:
             self._startup_task = asyncio.create_task(self._start_engine_after_refresh(profile, screen))
         self._left_behind_task = asyncio.create_task(self._offer_to_stop_left_behind(screen))
 
@@ -1193,7 +1205,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                 indicator.pause_animation()
             screen, profile = await self._prepare_main_screen()
             self._left_behind_task = asyncio.create_task(self._offer_to_stop_left_behind(screen))
-            if profile is not None:
+            if profile is not None or self._startup_session_id:
                 await self._start_engine_after_refresh(profile, screen)
         except asyncio.CancelledError:
             raise
@@ -1240,9 +1252,11 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                 registry.load_all()
 
         profile = resolve_launch_profile(registry, self._profile_name)
-
-        if profile is not None:
+        # A saved session can supply its own agent even when the launch default is unavailable.
+        if profile is not None or self._startup_session_id:
             screen.set_startup_agent_loading(True)
+        elif is_managed_agent_selector(self._profile_name):
+            await self._exit_missing_agent()
         else:
             # No engine start means no restore either: the bootstrap settings
             # stay in force, so their warnings are due after all.
@@ -1250,7 +1264,14 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
             await self._publish_startup_warnings()
         return screen, profile
 
-    async def _start_engine_after_refresh(self, profile: AgentProfile, screen: MainScreen) -> None:
+    async def _exit_missing_agent(self) -> None:
+        from chrys.orchestration.session_host import agent_profile_not_found
+
+        error = await asyncio.to_thread(agent_profile_not_found, self._profile_name, self._agent_registry)
+        message = render_str(self.localizer, error.display_message) if error.display_message else str(error)
+        self.exit(return_code=1, message=message)
+
+    async def _start_engine_after_refresh(self, profile: AgentProfile | None, screen: MainScreen) -> None:
         """Let the main screen paint before agent construction imports its tools."""
         if await self._wait_for_startup_refresh():
             opened = await self._start_engine(profile, screen)
@@ -1331,7 +1352,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
             await self._bus.publish(w)
         self._deferred_settings_warnings.clear()
 
-    async def _start_engine(self, profile: AgentProfile, screen: MainScreen) -> bool:
+    async def _start_engine(self, profile: AgentProfile | None, screen: MainScreen) -> bool:
         """Start the backend without holding Textual's mount path.
 
         Returns whether it started, with the session the launch asked for, if any.
@@ -1339,7 +1360,11 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         restoring_session = bool(self._startup_session_id)
         try:
             while self._startup_session_id:
-                await self._engine.prepare(profile)
+                # A missing launch plugin may become available after restoring a different agent.
+                launch = profile
+                if launch is None and is_managed_agent_selector(self._profile_name):
+                    launch = self._profile_name
+                await self._engine.prepare(launch)
                 problem = await self._restore_startup_session(screen, self._startup_session_id)
                 if problem is None:
                     self._startup_session_id = ""
@@ -1354,6 +1379,9 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                 if start_new:
                     self._startup_session_id = ""
                     await self._flush_deferred_settings_warnings(fallback=True)
+            if profile is None:
+                await self._exit_missing_agent()
+                return False
             if self._startup_workspace_id is None:
                 await self._engine.start(profile)
             else:
@@ -1744,6 +1772,9 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
             registry.load_all()
         model_registry = ModelProfileRegistry()
         model_registry.load_all()
+        from chrys.service.plugins.runtime import discover_profiles
+
+        discover_profiles(root, registry, model_registry)
         loaded = _apply_startup_active_model_selection(parser, bootstrap.loaded, model_registry, args.model)
         state_store = JsonFileStateStore()
         session_title_updater = SessionTitleUpdater(bus, state_store)

@@ -24,8 +24,9 @@ from chrys.foundation.branding import APP_COMMAND, APP_DISPLAY_NAME
 from chrys.foundation.i18n.formatting import sanitize_legacy_scalar
 from chrys.foundation.models.plugins import CanonicalOrigin, PluginDiagnostic, ScopeKind, load_plugin_json
 from chrys.foundation.platform import get_platform
+from chrys.service.plugins.bindings import BindingEdit, model_reference, native_consumers, native_models
 from chrys.service.plugins.errors import AuthorizationError, PluginError
-from chrys.service.plugins.manifest import component_support_problem
+from chrys.service.plugins.manifest import component_support_problem, parse_package_manifest
 from chrys.service.plugins.plan import (
     PlanDocument,
     apply_plan,
@@ -39,10 +40,10 @@ from chrys.service.plugins.plan import (
     read_plan_file,
     write_plan_file,
 )
-from chrys.service.plugins.resolver import resolve_scope_view
+from chrys.service.plugins.resolver import resolve_scope_view, select_mount_source
 from chrys.service.plugins.sources import FetchedSource, fetch_source
 from chrys.service.plugins.state import load_state, recover_corrupted_state
-from chrys.service.plugins.store import validate_export_path
+from chrys.service.plugins.store import PluginStore, validate_export_path
 from chrys.service.plugins.tree import pack_canonical_tree_to_zip, validate_relative_member_path
 from chrys.service.workspaces.registry import WorkspaceRegistryError
 
@@ -187,6 +188,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--set", dest="set_items", action="append", default=[], help="Set key=<JSON> (repeatable)")
     p_cfg.add_argument("--unset", dest="unset_keys", action="append", default=[], help="Unset key (repeatable)")
     p_cfg.add_argument("--reset-settings", action="store_true", help="Clear all setting overrides in this scope")
+    p_cfg.add_argument("--consumer", default="", help="Main agent name or consumer path from show --json")
+    for flag, description in (
+        ("bind-input", "Bind key=<JSON reference>"),
+        ("unset-input", "Restore an inherited input by key"),
+        ("clear-input", "Mask an inherited or default input by key"),
+        ("attach", "Attach mcp=mcp/<id> to the selected agent"),
+        ("detach", "Remove a local attachment by ID"),
+        ("hide-binding", "Hide an inherited attachment by ID"),
+        ("unhide-binding", "Restore an inherited attachment by ID"),
+    ):
+        p_cfg.add_argument(f"--{flag}", action="append", default=[], help=f"{description} (repeatable)")
     _add_write_args(p_cfg)
 
     # recover
@@ -298,7 +310,7 @@ def _show_plan(plan: PlanDocument) -> None:
                 )
         if op.get("mask_inherited") or op.get("masked"):
             sys.stdout.write("  Disabled here. This workdir will block the user plugin.\n")
-        elif op["op"] == "clear_override":
+        elif op["op"] == "clear_override" and "choices" not in op:
             sys.stdout.write("  Remove workdir overrides and follow the user installation.\n")
         elif op["op"] == "uninstall":
             sys.stdout.write("  Remove this scope's plugin records.\n")
@@ -317,6 +329,19 @@ def _show_plan(plan: PlanDocument) -> None:
             sys.stdout.write(f"  setting overrides after apply: {', '.join(sorted(overrides))}\n")
         if removed := op.get("removed_settings"):
             sys.stdout.write(f"  remove setting overrides: {', '.join(removed)}\n")
+        for kind in ("inputs", "mounts", "hidden"):
+            if removed := op.get(f"removed_{kind}"):
+                sys.stdout.write(f"  remove {kind}: {', '.join(removed)}\n")
+        graph = op.get("config_snapshot", {}).get("bindings", {})
+        if (choices := op.get("choices")) and any(choices.values()):
+            sys.stdout.write(
+                f"  local bindings after apply: {sanitize_legacy_scalar(json.dumps(choices, ensure_ascii=False))}\n"
+            )
+        for node in graph.get("nodes", []):
+            detail = {k: v for k, v in node.items() if k != "path"}
+            sys.stdout.write(f"  binding: {sanitize_legacy_scalar(json.dumps(detail, ensure_ascii=False))}\n")
+        for message in graph.get("skipped", []):
+            sys.stdout.write(f"  skip optional: {sanitize_legacy_scalar(message)}\n")
     for grant in plan.grants_to_issue:
         component = grant["component_ref"]["component_id"]
         sys.stdout.write(f"  grant: {component} from {grant['origin']!r} at {grant['revision']!r}\n")
@@ -372,22 +397,22 @@ def _confirm_and_apply(
     return 0
 
 
-def _parse_set_items(raw_items: list[str]) -> dict[str, Any]:
+def _parse_set_items(raw_items: list[str], option: str = "--set") -> dict[str, Any]:
     parsed: dict[str, Any] = {}
     for item in raw_items:
         if "=" not in item:
-            raise PluginError(f"Invalid --set argument {item!r}: expected key=<JSON>.", code="invalid_set_argument")
+            raise PluginError(f"Expected {option} key=<JSON>.", code="invalid_set_argument")
         key, raw_val = item.split("=", 1)
         key = key.strip()
         if not key:
-            raise PluginError(f"Empty key in --set argument {item!r}.", code="invalid_set_argument")
+            raise PluginError(f"Empty key for {option}.", code="invalid_set_argument")
         if key in parsed:
-            raise PluginError(f"Duplicate --set for {key!r}.", code="conflicting_settings")
+            raise PluginError(f"Duplicate {option} for {key!r}.", code="conflicting_settings")
         try:
             parsed[key] = load_plugin_json(raw_val)
         except (ValueError, RecursionError) as exc:
             raise PluginError(
-                f"Value for --set {key}=... must be valid JSON (e.g. true, 40, '\"text\"'): {exc}",
+                f"Value for {option} {key}=... must be valid JSON.",
                 code="invalid_set_value",
             ) from exc
     return parsed
@@ -440,6 +465,8 @@ def _show_plugins(config_dir: Path, args: argparse.Namespace, *, as_json: bool) 
         }
         if detail:
             row.update(
+                bindings=current.bindings if current else {},
+                binding_grants=[g.to_dict() for g in current.binding_grants] if current else [],
                 target_scope=key,
                 effective_scope=None if offline else key,
                 active_grants=[grant.to_dict() for grant in current.active_grants] if current else [],
@@ -451,9 +478,31 @@ def _show_plugins(config_dir: Path, args: argparse.Namespace, *, as_json: bool) 
                 target_activation=act.to_dict() if act else None,
             )
         if as_json:
+            if detail and not offline and (target := local or inst):
+                # A dormant directory install can differ from the running user package.
+                manifest = current.manifest if current and current.installation == target else None
+                if manifest is None:
+                    try:
+                        _, files = PluginStore(config_dir).read_verified_tree(target.tree_sha256)
+                        manifest = parse_package_manifest(files)
+                    except PluginError, OSError, ValueError:
+                        manifest = None
+                if manifest and any(c.kind == "mcp" for c in manifest.components.values()):
+                    consumers = native_consumers()
+                    parent = None if local else state.activations.get(target.scope_key, {}).get(pid)
+                    selection = select_mount_source(act, parent)
+                    for cid in selection.selected_roots if selection else ():
+                        if cid.startswith("agent/") and cid in manifest.components:
+                            name = f"chat:{pid}:{cid}"
+                            consumers[name] = {"root": name, "hops": [], "slots": ["mcp"]}
+                    row["consumers"] = consumers
+                if manifest and any(i.input_type == "host_ref" and i.kind == "model" for i in manifest.inputs.values()):
+                    row["model_refs"] = [model_reference(m) for m in native_models().values()]
             rows.append(row)
             continue
         roots = ", ".join(row["active_roots"]) or "-"
+        if current and (mounts := current.bindings.get("mounts")):
+            roots += f" attachments={len(mounts)}"
         version = sanitize_legacy_scalar(row["version"] or "-")
         sys.stdout.write(f"{pid}@{version} [{status}] scope={row['auth_scope'] or '-'} roots={roots}\n")
         if local is not None and inst is not local:
@@ -466,6 +515,9 @@ def _show_plugins(config_dir: Path, args: argparse.Namespace, *, as_json: bool) 
             sys.stdout.write("  no installation remains. Use uninstall to remove this workdir record.\n")
         if detail:
             if current:
+                for mid, record in current.bindings.get("mounts", {}).items():
+                    notice = " [blocked, detach or reattach]" if record.get("status") == "stale" else ""
+                    sys.stdout.write(f"  {mid}: {record['consumer']} -> {record['ref']}{notice}\n")
                 for grant in current.active_grants:
                     sys.stdout.write(f"  grant: {grant.component_ref.component_id} ({grant.grant_id})\n")
                 _show_diagnostics(current.diagnostics)
@@ -692,6 +744,16 @@ def main(argv: list[str] | None = None) -> int:
                 set_values=_parse_set_items(args.set_items),
                 unset_keys=tuple(args.unset_keys),
                 reset_settings=args.reset_settings,
+                bindings=BindingEdit(
+                    inputs=_parse_set_items(args.bind_input, "--bind-input"),
+                    unset=tuple(args.unset_input),
+                    clear=tuple(args.clear_input),
+                    consumer=args.consumer,
+                    attach=tuple(args.attach),
+                    detach=tuple(args.detach),
+                    hide=tuple(args.hide_binding),
+                    unhide=tuple(args.unhide_binding),
+                ),
             )
         else:
             raise PluginError(f"Unknown plugin subcommand: {cmd!r}.", code="unknown_command")

@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from chrys.foundation import guard
 from chrys.foundation.models.plugins import (
@@ -19,7 +19,8 @@ from chrys.foundation.models.plugins import (
     PluginDiagnostic,
     canonical_sha256,
 )
-from chrys.service.plugins.errors import ManifestError, StateError, StoreCorruptionError
+from chrys.service.plugins.bindings import recheck_bindings
+from chrys.service.plugins.errors import ManifestError, PlanError, StateError, StoreCorruptionError
 from chrys.service.plugins.manifest import (
     PluginManifest,
     component_support_problem,
@@ -35,6 +36,10 @@ from chrys.service.plugins.state import (
 )
 from chrys.service.plugins.store import PluginStore
 from chrys.service.skills.loader import DEFAULT_RESOURCE_EXTENSIONS, DEFAULT_SEARCH_DEPTH, SKILL_FILE_NAME
+
+if TYPE_CHECKING:
+    from chrys.service.mutations.restore_view import RollbackFiles
+    from chrys.service.plugins.runtime import Admission
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +77,10 @@ class EffectivePluginStatus:
     status: str  # active | inactive | masked | blocked | corrupted
     active_grants: tuple[GrantRecord, ...] = ()
     effective_settings: dict[str, Any] = field(default_factory=dict)
+    bindings: dict[str, Any] = field(default_factory=dict)
+    manifest: PluginManifest | None = field(default=None, repr=False)
+    binding_grants: tuple[GrantRecord, ...] = ()
+    inherited_consumers: tuple[str, ...] = ()
     diagnostics: tuple[PluginDiagnostic, ...] = ()
 
     @property
@@ -114,11 +123,16 @@ def settings_snapshot(plugin_id: str, scope: str, settings: dict[str, Any]) -> d
     return {"v": 1, "plugin_id": plugin_id, "scope": scope, "settings": settings}
 
 
-def _verify_settings(store: PluginStore, act: ActivationRecord, settings: dict[str, Any]) -> None:
+def _verify_settings(store: PluginStore, act: ActivationRecord, settings: dict[str, Any]) -> dict[str, Any]:
     expected = settings_snapshot(act.plugin_id, act.scope_key, settings)
+    blob = store.get_blob(act.config_digest)
+    if act.has_bindings:
+        expected["bindings"] = blob.get("bindings")
+        if not isinstance(expected["bindings"], dict):
+            raise StoreCorruptionError("Missing activation bindings.")
     if act.config_digest != act.config_blob_sha256 or canonical_sha256(expected) != act.config_digest:
         raise StoreCorruptionError("Activation does not match its effective settings.")
-    store.get_blob(act.config_digest)
+    return blob.get("bindings", {})
 
 
 class ActivationVerifier:
@@ -131,10 +145,10 @@ class ActivationVerifier:
         for grant in state.grants.values():
             self._grants.setdefault((grant.auth_scope, grant.plugin_id), []).append(grant)
 
-    def matching_grants(self, inst: InstallationRecord, act: ActivationRecord) -> dict[str, GrantRecord]:
+    def matching_grants(self, inst: InstallationRecord, act: ActivationRecord) -> dict[ConsumerPath, GrantRecord]:
         """Match complete grant identities within the relevant scope and plugin."""
         origin = inst.origin.canonical
-        matches: dict[str, GrantRecord] = {}
+        matches: dict[ConsumerPath, GrantRecord] = {}
         for grant in self._grants.get((act.scope_key, inst.plugin_id), ()):
             cid = grant.component_ref.component_id
             ref = ComponentRef(plugin_id=inst.plugin_id, origin=origin, component_id=cid)
@@ -146,9 +160,13 @@ class ActivationVerifier:
                 and grant.state_generation == self._generation
                 and grant.config_digest == grant.config_blob_sha256 == act.config_digest
                 and grant.component_ref == ref
-                and grant.consumer_path == ConsumerPath(root=f"discovery:{ref.qualified_route}")
+                and (
+                    grant.consumer_path.hops[-1].provider_ref == ref
+                    if grant.consumer_path.hops
+                    else grant.consumer_path == ConsumerPath(root=f"discovery:{ref.qualified_route}")
+                )
             ):
-                matches.setdefault(cid, grant)
+                matches.setdefault(grant.consumer_path, grant)
         return matches
 
     def is_authorized(self, inst: InstallationRecord, act: ActivationRecord, settings: dict[str, Any]) -> bool:
@@ -156,15 +174,18 @@ class ActivationVerifier:
         if (
             not act.enabled
             or act.masked
-            or not act.selected_roots
+            or not (act.selected_roots or act.has_bindings)
             or set(act.selected_roots).intersection(act.excluded_roots)
         ):
             return False
         try:
-            _verify_settings(self._store, act, settings)
+            graph = _verify_settings(self._store, act, settings)
         except StoreCorruptionError, ValueError:
             return False
-        return set(act.selected_roots).issubset(self.matching_grants(inst, act))
+        paths = {ConsumerPath(f"discovery:{inst.plugin_id}:{cid}") for cid in act.selected_roots}
+        paths.update(ConsumerPath.from_dict(node["path"]) for node in graph.get("nodes", []))
+        # A stale attachment blocks its consumer but grants no access.
+        return bool(paths or graph.get("mounts")) and paths.issubset(self.matching_grants(inst, act))
 
 
 def select_activation(
@@ -177,12 +198,21 @@ def select_activation(
         return user, parent
     local = state.installations.get(scope, {}).get(plugin_id)
     override = state.activations.get(scope, {}).get(plugin_id)
-    if override and (override.masked or override.enabled):
+    if override and (override.masked or override.enabled or (override.choices.hidden and not local)):
         return local or user, override
     # A dormant installation does not shadow an active user plugin.
     if local and not (user and parent and parent.enabled and not parent.masked):
         return local, override
     return user, parent
+
+
+def select_mount_source(local: ActivationRecord | None, parent: ActivationRecord | None) -> ActivationRecord | None:
+    """Pending inputs, settings and hidden mounts do not replace the parent's selected roots."""
+    if not parent or not parent.enabled or parent.masked:
+        return local
+    if local and (local.enabled or local.masked or local.has_local_selection or local.choices.mounts):
+        return local
+    return parent
 
 
 def _component_pin(scope: str, inst: InstallationRecord, grant: GrantRecord, data_format: str) -> ManagedComponentPin:
@@ -241,6 +271,8 @@ def resolve_scope_view(
     only_plugin: str | None = None,
     include: Callable[[str, str], bool] | None = None,
     load_resources: bool = False,
+    bindings_only: bool = False,
+    rollback_files: RollbackFiles | None = None,
 ) -> ResolvedPluginView:
     """Verify selected packages. Only a runtime build needs to retain the resource bytes."""
     store = PluginStore(config_dir)
@@ -274,11 +306,28 @@ def resolve_scope_view(
             activation=act,
             status="masked" if act and act.masked else "inactive",
         )
-        if act is None or not act.enabled or act.masked:
-            statuses.append(status)
+        if act is None or act.masked:
+            if not bindings_only:
+                statuses.append(status)
             continue
         parent = state.activations.get(USER_SCOPE_KEY, {}).get(plugin_id) if inst.scope_key != auth_scope else None
-        if inst.scope_key != auth_scope and not act.inherits_from(inst, parent):
+        # Mount IDs include the origin. A replacement contributes new consumers only while enabled.
+        same_origin = act.inherited_origin == inst.origin.canonical
+        if parent and (parent.enabled or same_origin):
+            status = replace(
+                status,
+                inherited_consumers=tuple(
+                    record["consumer"] for key, record in parent.choices.mounts.items() if key not in act.choices.hidden
+                ),
+            )
+        # Hiding the last mount leaves no grant. New visible attachments or roots need confirmation.
+        if not act.enabled and not (
+            parent and parent.enabled and (parent.selected_roots or status.inherited_consumers)
+        ):
+            if not bindings_only:
+                statuses.append(replace(status, status="masked") if act.choices.hidden else status)
+            continue
+        if inst.scope_key != auth_scope and (not act.enabled or not act.inherits_from(inst, parent)):
             diag = PluginDiagnostic(
                 code="inherited_generation_stale",
                 stage="resolve",
@@ -290,11 +339,17 @@ def resolve_scope_view(
             statuses.append(replace(status, status="blocked", diagnostics=(diag,)))
             continue
 
+        # A stale text-only override can also block a newly inherited server.
+        if bindings_only and not act.has_bindings:
+            continue
+
         # The installation owns the tree. A workdir can own a separate settings snapshot.
         repair, repair_scope = "update", inst.scope_key
         try:
             payload_dir, files = store.read_verified_tree(inst.tree_sha256)
-            manifest = parse_package_manifest(files, roots=frozenset(roots))
+            manifest = parse_package_manifest(
+                files, roots=None if act.has_bindings and include is None else frozenset(roots)
+            )
             if manifest.plugin_id != plugin_id:
                 raise StoreCorruptionError("The installed manifest does not match the selected plugin.")
 
@@ -304,8 +359,17 @@ def resolve_scope_view(
                 user_overrides=parent.settings_overrides if parent else None,
                 workdir_overrides=act.settings_overrides,
             )
-            _verify_settings(store, act, effective_settings)
-        except (StoreCorruptionError, ManifestError, OSError, ValueError) as exc:
+            graph = _verify_settings(store, act, effective_settings)
+            grants = verifier.matching_grants(inst, act)
+            bound = []
+            if graph and include is None:
+                recheck_bindings(manifest, graph, files=rollback_files)
+                for node in graph["nodes"]:
+                    grant = grants.get(ConsumerPath.from_dict(node["path"]))
+                    if grant is None or grant.component_ref.component_id != node["component"]:
+                        raise PlanError("The component binding needs a new grant.")
+                    bound.append(grant)
+        except (StoreCorruptionError, ManifestError, PlanError, OSError, ValueError) as exc:
             layer = "user" if repair_scope == USER_SCOPE_KEY else "workdir"
             diag = PluginDiagnostic(
                 code="store_or_manifest_invalid" if repair == "update" else "settings_snapshot_invalid",
@@ -320,7 +384,6 @@ def resolve_scope_view(
 
         plugin_diags: list[PluginDiagnostic] = []
         active_grants: list[GrantRecord] = []
-        grants = verifier.matching_grants(inst, act)
         for root_id in roots:
             if root_id in act.excluded_roots:
                 continue
@@ -339,7 +402,7 @@ def resolve_scope_view(
                     )
                 )
                 continue
-            grant = grants.get(root_id)
+            grant = grants.get(ConsumerPath(f"discovery:{plugin_id}:{root_id}"))
             if grant is None:
                 plugin_diags.append(
                     PluginDiagnostic(
@@ -356,6 +419,8 @@ def resolve_scope_view(
             pin = _component_pin(execution_scope, inst, grant, comp.data_format)
             text = comp.text
             if text is None:
+                if comp.kind in ("agent", "model") and grant in bound:
+                    active_grants.append(grant)
                 continue
             if comp.kind == "skill":
                 prefix = f"{comp.path}/"
@@ -387,7 +452,10 @@ def resolve_scope_view(
         statuses.append(
             replace(
                 status,
-                status="active" if active_grants else "blocked",
+                status="active" if active_grants or bound else "blocked",
+                bindings=graph,
+                manifest=manifest if bound else None,
+                binding_grants=tuple(bound),
                 active_grants=tuple(active_grants),
                 effective_settings=effective_settings,
                 diagnostics=tuple(plugin_diags),
@@ -412,13 +480,14 @@ def verify_managed_admission(
     *,
     skill_pins: tuple[ManagedComponentPin, ...] | None,
     shortcut_pin: ManagedComponentPin | None,
+    admission: Admission | None = None,
 ) -> bool:
     """Compare this build with live discovery, including an initially empty skill selection.
 
     Cache repair can make a skill available without changing the state revision.
     Only roles that never load managed skills pass None.
     """
-    native_only = not skill_pins and shortcut_pin is None
+    native_only = not skill_pins and shortcut_pin is None and not (admission and admission.digest)
     try:
         state = load_state(config_dir)
         kind = "workdir" if primary_cwd is not None else "user"
@@ -433,13 +502,22 @@ def verify_managed_admission(
                 and root == shortcut_pin.component_ref.component_id
             )
 
+        if admission is not None:
+            from chrys.service.plugins.runtime import catalog_from_view
+
+            bound = resolve_scope_view(config_dir, state, scope.scope_key, bindings_only=True)
+            try:
+                if catalog_from_view(bound).admission(admission.selection) != admission:
+                    return False
+            except ValueError:
+                return False
         view = resolve_scope_view(config_dir, state, scope.scope_key, include=requested)
         if shortcut_pin is not None and not any(entry.pin == shortcut_pin for entry in view.shortcuts):
             return False
         if skill_pins is not None and tuple(entry.pin for entry in view.skills) != skill_pins:
             return False
         # Without a relevant selection there was no package I/O or grant to recheck.
-        if all(item.status in ("masked", "inactive") for item in view.plugins):
+        if not (admission and admission.digest) and all(item.status in ("masked", "inactive") for item in view.plugins):
             return True
         with guard.host_storage(), state_lock(config_dir):
             current = load_state(config_dir)
@@ -463,6 +541,7 @@ __all__ = [
     "resolve_effective_view",
     "resolve_scope_view",
     "select_activation",
+    "select_mount_source",
     "settings_snapshot",
     "verify_managed_admission",
 ]

@@ -131,6 +131,40 @@ async def test_shared_cache_connects_once_and_returns_isolated_tool_clones(monke
     assert fake.exit_count == 1
 
 
+async def test_same_managed_child_binding_has_independent_invocation_leases() -> None:
+    from chrys.foundation.tool_call_context import get_tool_context
+    from chrys.service.plugins.runtime import credential_stamp
+    from chrys.service.profiles.agents.schema import BoundMCPServer
+
+    cache = MCPConnectionCache()
+    template = MCPAdapter(cache=cache)
+    left, right = template.for_invocation(), template.for_invocation()
+    config = BoundMCPServer(
+        name="srv",
+        transport="http",
+        url="https://example.org/mcp",
+        binding="child-grant",
+        optional=False,
+        credentials={},
+        authorization=credential_stamp(()),
+        resolve_header_templates=False,
+    )
+    first, second = _FakeMCPTool(), _FakeMCPTool()
+    try:
+        with patch("chrys.service.mcp._connection._create_mcp_tool", side_effect=[first, second]) as factory:
+            a, b = await asyncio.gather(left.connect_all([config]), right.connect_all([config]))
+        assert factory.call_count == 2
+        assert all((get_tool_context(t) or {}).get("plugin_binding") == "child-grant" for t in (*a, *b))
+        await left.disconnect_all()
+        assert first.exit_count + second.exit_count == 1
+        assert right.server_names == ["srv"]
+    finally:
+        await left.disconnect_all()
+        await right.disconnect_all()
+        await cache.close_all()
+    assert first.exit_count == second.exit_count == 1
+
+
 async def test_shared_connection_applies_each_acquirers_result_cap() -> None:
     cache = MCPConnectionCache()
     adapter_a = MCPAdapter(cache=cache)

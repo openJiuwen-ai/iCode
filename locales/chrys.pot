@@ -552,6 +552,13 @@ msgstr ""
 msgid "engine.fork_turn_active"
 msgstr ""
 
+#. English: The agent for new sessions is unavailable. Select another agent or
+#. enable it and reload.
+#. chrys-meta={"fingerprint":"ed8ac41347b18facfc1ba1e614c8ca0d83a3c40ab02cdd6c948e36f01d1184ee","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "engine.new_session_agent_unavailable"
+msgstr ""
+
 #. English: Start an Unspecified session to choose a working directory.
 #. chrys-meta={"fingerprint":"4781ccefdb90f537ceb12600751a746c110e556494fafc80358a3b92906f903e","multiline":false,"placeholders":[]}
 #: src/chrys/orchestration/engine/session_lifecycle.py
@@ -5836,6 +5843,13 @@ msgstr ""
 #. chrys-meta={"fingerprint":"605c9a1ffe73e7c887e51bd2debfeca9437c2e375a2bac7d9ad8e48072cb629a","multiline":false,"placeholders":["name"]}
 #: src/chrys/app/features/buddy/replies.py
 msgid "tui.buddy.reply.hums"
+msgstr ""
+
+#. English: Buddy uses stock replies with plugin models. Set model.role.buddy
+#. to a non-plugin model for generated replies.
+#. chrys-meta={"fingerprint":"386ee02ae1c45cf3d98cf29e7eabf8cf3e24af65bec71fcfee8adcb31e009ae1","multiline":false,"placeholders":[]}
+#: src/chrys/app/features/buddy/replies.py
+msgid "tui.buddy.reply.native_model"
 msgstr ""
 
 #. English: 💛 {name} scoots a little closer to the keyboard.
@@ -11991,6 +12005,13 @@ msgstr ""
 #. chrys-meta={"fingerprint":"779da1bac1459613153f8bac9e35e0ded747ecdd0600a1bc7e26447806ac20b7","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/session_title.py
 msgid "tui.session_title.id_copied"
+msgstr ""
+
+#. English: Plugin models cannot generate session titles. Set
+#. model.role.session_title to a non-plugin model.
+#. chrys-meta={"fingerprint":"5cc4d9a7e26ea423f75284d17852fd0374498c7ed7a8499c266e4c8fe765ad23","multiline":false,"placeholders":[]}
+#: src/chrys/app/features/session_title/updater.py
+msgid "tui.session_title.native_model"
 msgstr ""
 
 #. English: Could not open the session folder: {error}
@@ -19532,6 +19553,14 @@ msgstr ""
 #. chrys-meta={"fingerprint":"0e442b6acffa1dbc4a8622974408acd79976f6503326ba030249ecd61283d8b9","multiline":false,"placeholders":["path"]}
 #: src/chrys/service/workspaces/registry.py
 msgid "workspaces.registry_unreadable"
+msgstr ""
+
+#. English: Restoring the selected files would change or remove the primary
+#. working directory {path}. Deselect the affected link or roll back the
+#. conversation only.
+#. chrys-meta={"fingerprint":"a93a1f17214b4c3104d4b158f018dd4de84165216666bb76787b6d1f45510b06","multiline":false,"placeholders":["path"]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "workspaces.rollback_primary_changed"
 msgstr ""
 
 #. English: The primary folder of workspace “{name}”, {path}, no longer exists.

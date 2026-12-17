@@ -1060,7 +1060,7 @@ class ModelConfigScreen(BaseDialog[str]):
         self._populate_sidebar()
         # Select the global default profile, or the first available profile.
         target_id = self._global_default_profile_id
-        if not target_id or self._registry.get(target_id) is None:
+        if not any(profile.id == target_id for profile in profiles):
             target_id = profiles[0].id
         ol = self.query_one("#mc-list", OptionList)
         with contextlib.suppress(OptionDoesNotExist):
@@ -1070,7 +1070,9 @@ class ModelConfigScreen(BaseDialog[str]):
 
     def _listed_profiles(self) -> list[ModelProfile]:
         """The registry's profiles in the order the sidebar lists them: as a person reads their names."""
-        return sorted(self._registry.list_profiles(), key=lambda profile: reading_order(profile.name))
+        return sorted(
+            self._registry.list_profiles(include_managed=False), key=lambda profile: reading_order(profile.name)
+        )
 
     def _populate_sidebar(self) -> None:
         ol = self.query_one("#mc-list", OptionList)
@@ -1091,7 +1093,7 @@ class ModelConfigScreen(BaseDialog[str]):
 
     def _update_delete_button(self) -> None:
         """Disable Delete when there is only one profile (or none selected)."""
-        count = len(self._registry.list_profiles())
+        count = len(self._registry.list_profiles(include_managed=False))
         button = self.query_one("#mc-delete", Button)
         button.disabled = self._read_only or count <= 1 or not self._selected_profile_id
         if self._read_only:
@@ -1921,7 +1923,7 @@ class ModelConfigScreen(BaseDialog[str]):
 
         # Case-insensitive collision check: "Profile 1" / "profile 1" are
         # treated as duplicates to match the uniqueness rule used elsewhere.
-        existing_names = {p.name.casefold() for p in self._registry.list_profiles()}
+        existing_names = {p.name.casefold() for p in self._registry.list_profiles(include_managed=False)}
         base = "Profile"
         counter = 1
         name = f"{base} {counter}"
@@ -1960,7 +1962,7 @@ class ModelConfigScreen(BaseDialog[str]):
     def _clone_name_indices(self, root_name: str) -> list[int]:
         """Return existing generated clone suffixes for the given root."""
         indices: list[int] = []
-        for profile in self._registry.list_profiles():
+        for profile in self._registry.list_profiles(include_managed=False):
             parts = self._clone_name_parts(profile.name)
             if parts is not None and parts[0].casefold() == root_name.casefold():
                 indices.append(parts[1])
@@ -1968,7 +1970,7 @@ class ModelConfigScreen(BaseDialog[str]):
 
     def _next_clone_name(self, source_name: str) -> str:
         """Generate a unique display name for a cloned model profile."""
-        existing_names = {p.name.casefold() for p in self._registry.list_profiles()}
+        existing_names = {p.name.casefold() for p in self._registry.list_profiles(include_managed=False)}
         source_parts = self._clone_name_parts(source_name)
         if source_parts is None:
             root_name = source_name
@@ -2307,7 +2309,7 @@ class ModelConfigScreen(BaseDialog[str]):
             # insensitive — "Default" and "default" collide).  Compare by
             # id so the currently-edited profile is excluded.
             lowered = name.casefold()
-            for other in self._registry.list_profiles():
+            for other in self._registry.list_profiles(include_managed=False):
                 if other.id != self._selected_profile_id and other.name.casefold() == lowered:
                     errors.append(self._render_toast(_PROFILE_EXISTS.bind(name=DisplayBlock(other.name))))
                     break

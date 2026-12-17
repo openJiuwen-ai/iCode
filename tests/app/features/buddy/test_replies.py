@@ -12,6 +12,8 @@ import pytest
 
 from chrys.app.features.buddy.replies import STOCK_REPLIES, pet_reply, stock_reply
 from chrys.foundation.config.settings import Settings
+from chrys.foundation.events.bus import EventBus
+from chrys.foundation.events.types import Warning
 from chrys.foundation.i18n import Localizer, MessageRef
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.history_markers import HistoryMarkerKind
@@ -21,7 +23,7 @@ from chrys.orchestration.engine.engine import AgentEngine
 from chrys.service.llm.route_sessions import derive_llm_route_session_id
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.resolver import default_profile
-from chrys.service.profiles.models.schema import ModelProfile
+from chrys.service.profiles.models.schema import BoundModelProfile, ModelProfile
 from tests.support.buddies import a_buddy
 
 if TYPE_CHECKING:
@@ -85,6 +87,7 @@ class _Engine:
         settings: Settings | None = None,
         history: list[Message] | None = None,
     ) -> None:
+        self.event_bus = EventBus()
         self.active_model_profile = profile
         self.session_id = "sess-buddy"
         self.session_dir = session_dir
@@ -105,6 +108,7 @@ def test_the_engine_double_offers_what_the_real_engine_offers(tmp_path: Path) ->
 
     assert offered == {
         "active_model_profile",
+        "event_bus",
         "history_messages",
         "model_registry",
         "session_dir",
@@ -148,6 +152,25 @@ def _no_engine(monkeypatch: pytest.MonkeyPatch, profile: ModelProfile) -> None:
 
 def _engine(monkeypatch: pytest.MonkeyPatch, engine: _Engine) -> None:
     monkeypatch.setattr("chrys.orchestration.engine.engine.get_current_engine", lambda: engine)
+
+
+@pytest.mark.asyncio
+async def test_plugin_model_uses_stock_reply_with_configuration_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, client: _Client
+) -> None:
+    profile = BoundModelProfile(**vars(default_profile()), binding="test", key_env="")
+    engine = _Engine(tmp_path, profile=profile)
+    _engine(monkeypatch, engine)
+    warnings = []
+
+    async def record(event: Warning) -> None:
+        warnings.append(event.message)
+
+    await engine.event_bus.subscribe(Warning, record)
+    buddy = a_buddy()
+    assert _reply_text(await pet_reply(buddy)) in _stock_lines(buddy.name)
+    assert not client.calls
+    assert len(warnings) == 1 and "model.role.buddy" in warnings[0]
 
 
 @pytest.mark.asyncio

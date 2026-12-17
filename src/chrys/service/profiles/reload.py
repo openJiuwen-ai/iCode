@@ -13,7 +13,13 @@ from chrys.foundation.config.errors import ConfigError
 from chrys.foundation.i18n import DisplayPath, DisplaySequence, MessageRef, msg
 from chrys.foundation.platform.files import publish_file_no_replace, replace_with_retry
 from chrys.service.profiles.agents.loader import scan_profile_dir as scan_agents
-from chrys.service.profiles.agents.registry import AgentProfileRegistry, legacy_profile_id, resolve_launch_profile
+from chrys.service.profiles.agents.registry import (
+    BUILTIN_PROFILE_NAMES,
+    AgentProfileRegistry,
+    is_managed_agent_name,
+    legacy_profile_id,
+    resolve_launch_profile,
+)
 from chrys.service.profiles.agents.serializer import profile_directory_lock
 from chrys.service.profiles.file_scan import profile_fingerprint
 from chrys.service.profiles.models.loader import scan_profile_dir as scan_models
@@ -71,7 +77,7 @@ class ProfileReload:
         ):
             raise ConfigError(_STALE.bind())
 
-    def scan(self) -> None:
+    def scan(self, *, generate_agent_ids: bool = True) -> None:
         kept: list[str] = []
         skipped: list[str] = []
         if self.models is not None:
@@ -101,7 +107,8 @@ class ProfileReload:
                 or any(p.name == "Plan" for _, p in scan.loaded)
             )
             for path, agent in scan.loaded:
-                needs_id = not agent.id
+                # Read-only scans can recover a built-in ID but cannot persist a new custom one.
+                needs_id = not agent.id and (generate_agent_ids or agent.name in BUILTIN_PROFILE_NAMES)
                 if needs_id:
                     agent.id = legacy_profile_id(agent.name)
                 refs = agent.sub_agents.agents
@@ -279,7 +286,10 @@ class ProfileReload:
     def updated_agent(self, previous: AgentProfile) -> AgentProfile | None:
         if self.agents is None:
             return None
-        match = self.agents.get_by_id(previous.id, disambiguating_name=previous.name) if previous.id else None
+        if is_managed_agent_name(previous.name):
+            managed = self.agents.managed.get(previous.name)
+            return managed if managed is not None and managed.id == previous.id else None
+        match = self.agents.get_native_profile(previous.name, previous.id) if previous.id else None
         # A user override can have its builtin's ID. Renaming the file's agent
         # can reveal that builtin while the user's definition continues under a new ID.
         if match is not None and match.name in self.agents.sources.values():
@@ -292,17 +302,20 @@ class ProfileReload:
             return self._source_successors[identity] or match
         return match if previous.id else self.agents.get(previous.name)
 
-    def updated_launch_agent(self, previous_name: str, default_agent: str) -> str:
-        if self._live_agents is None or self.agents is None:
-            return previous_name
-        old = self._live_agents.get(previous_name)
-        if old is not None:
-            updated = self.updated_agent(old)
-            if updated is not None and updated in self.agents.list_profiles():
-                return updated.name
-            fallback = resolve_launch_profile(self.agents, default_agent)
-            return fallback.name if fallback is not None else ""
-        return previous_name
+    def updated_launch_agent(
+        self, previous: AgentProfile | str | None, default_agent: str
+    ) -> AgentProfile | str | None:
+        if previous is None or self.agents is None:
+            return previous
+        if isinstance(previous, str):
+            return resolve_launch_profile(self.agents, previous) or previous
+        # A temporary fallback must not replace the user's source-pinned choice.
+        if is_managed_agent_name(previous.name):
+            return previous
+        updated = self.updated_agent(previous)
+        if updated is not None and updated in self.agents.list_profiles():
+            return updated
+        return resolve_launch_profile(self.agents, default_agent) or previous
 
     def install(self) -> None:
         if self._live_agents is not None and self.agents is not None:

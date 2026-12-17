@@ -234,6 +234,11 @@ def _parse_profile(path: Path, text: str) -> ModelProfile:
     except (yaml.YAMLError, AttributeError, LookupError, TypeError, ValueError) as e:
         raise ModelProfileLoadError(f"Invalid YAML in {path}: {e}") from e
 
+    return parse_model_mapping(data, path)
+
+
+def parse_model_mapping(data: dict[str, Any], path: Path) -> ModelProfile:
+    """Validate one decoded profile, including a verified bundle entry."""
     if "name" not in data:
         raise ModelProfileLoadError(f"Model profile YAML missing required 'name' field in {path}", field="name")
 

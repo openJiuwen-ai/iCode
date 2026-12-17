@@ -201,7 +201,7 @@ async def test_compact_dock_respects_inline_sidebar_state_and_restores_it(
 
 
 class SettingsRegistry(EmptyAgentRegistry):
-    def list_profiles(self, *, include_sub_agent_only: bool = True) -> list[object]:
+    def list_profiles(self, *, include_sub_agent_only: bool = True, include_managed: bool = True) -> list[object]:
         return []
 
 

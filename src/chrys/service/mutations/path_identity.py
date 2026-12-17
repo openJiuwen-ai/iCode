@@ -58,6 +58,11 @@ def _same_missing_entry(left: str, right: str) -> bool:
         return False
     a = left[len(parent) :].lstrip(os.sep)
     b = right[len(other_parent) :].lstrip(os.sep)
+    return same_missing_name(parent, a, b)
+
+
+def same_missing_name(parent: str, a: str, b: str) -> bool:
+    """Compare absent names using their existing ancestor's filesystem rules."""
     normalizes = not (a.isascii() and b.isascii()) and directory_normalizes_unicode(parent)
     if normalizes:
         a, b = unicodedata.normalize("NFD", a), unicodedata.normalize("NFD", b)

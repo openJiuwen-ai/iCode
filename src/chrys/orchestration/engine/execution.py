@@ -101,6 +101,9 @@ class RetryInput:
     hook_reminders: tuple[str, ...] = field(default=(), repr=False)
     """Only the pass that accepts this note may deliver its reminders."""
 
+    binding_pin: tuple[str, str] | None = field(default=None, repr=False)
+    """Capture binding and credential identity before a retry waits behind an active pass."""
+
     @property
     def guided(self) -> bool:
         """Whether the retry carries a guidance note."""

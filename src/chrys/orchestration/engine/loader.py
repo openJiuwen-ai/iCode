@@ -347,6 +347,7 @@ class AgentLoader:
             staged=staged,
             preserved_history=preserved_history,
             build_agent_fn=self._build_agent_fn,
+            require_plugin_state=staged.restore_session is None and self._current.has_plugin_bindings(),
             session=self._session,
             persistence=self._persistence,
             bus=self._bus,
@@ -1042,8 +1043,8 @@ class AgentLoader:
         profiles.check_versions()
         await finish_close(asyncio.create_task(asyncio.to_thread(profiles.normalize)))
 
-    def _install_candidate_profiles(self, profiles: ProfileReload, launch_agent: str) -> None:
-        self._session.new_session_agent = launch_agent
+    def _install_candidate_profiles(self, profiles: ProfileReload, launch_agent: AgentProfile | str | None) -> None:
+        self._session.launch_agent = launch_agent
         profiles.install()
 
     async def _install_candidate(
@@ -1063,8 +1064,11 @@ class AgentLoader:
             nonlocal launch_agent
             if profiles is not None:
                 profiles.check_versions()
+                # The launch agent may need a fallback even when a session-only agent survived reload.
+                if completed.plugin_catalog is not None:
+                    completed.plugin_catalog.publish(profiles.agents, None)
                 launch_agent = profiles.updated_launch_agent(
-                    self._session.new_session_agent, completed.settings.effective.settings.default_agent
+                    self._session.launch_agent, completed.settings.effective.settings.default_agent
                 )
             if restore_profiles is None and (
                 commit_workspace is not None or completed.workspace_retarget.source_generation is not None
@@ -1092,7 +1096,7 @@ class AgentLoader:
             else:
                 validate_candidate()
             commit_workspace_change()
-            if profiles_before_install and profiles is not None and launch_agent is not None:
+            if profiles_before_install and profiles is not None:
                 self._install_candidate_profiles(profiles, launch_agent)
             completed.loaded.set_approval_mode(self._session.approval_mode)
             replaced = self.install(completed)
@@ -1108,7 +1112,7 @@ class AgentLoader:
         if replaced.loaded is not None:
             replaced.loaded.prepared.invalidate_conversations("rebuild")
         completed.loaded.conversation.attach_parent_validity(self._session.execution_validity)
-        if not profiles_before_install and profiles is not None and launch_agent is not None:
+        if not profiles_before_install and profiles is not None:
             self._install_candidate_profiles(profiles, launch_agent)
         return replaced
 
@@ -1138,6 +1142,12 @@ class AgentLoader:
         if successor is not None:
             successor.handoff.previous = self._extension_handoff
             self._extension_handoff = successor.handoff
+        catalog = completed.plugin_catalog
+        if catalog is not None:
+            if self._agent_registry is not None:
+                self._agent_registry.managed = catalog.agents
+            if self._model_registry is not None:
+                self._model_registry.managed = catalog.models
         self._current.loaded = completed.loaded
         self._current.manifest = completed.manifest
         self._history.bind(completed.loaded.bindings.backend.history_state)

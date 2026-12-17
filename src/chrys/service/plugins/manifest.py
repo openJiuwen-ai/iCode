@@ -32,6 +32,11 @@ SUPPORTED_HOST_FEATURES: Final[frozenset[str]] = frozenset(
     {
         "skill_text",
         "shortcut_text",
+        "agent",
+        "model",
+        "mcp",
+        "inputs",
+        "bindings",
     }
 )
 
@@ -134,6 +139,8 @@ class ComponentSpec:
     path: str
     default_enabled: bool
     text: TextEntry | None = None
+    profile: dict[str, Any] | None = field(default=None, repr=False)
+    unsupported: str = ""
     entry: str = ""
     alias: str = ""
     runtime: str = ""
@@ -144,6 +151,7 @@ class ComponentSpec:
     instance_inputs: tuple[str, ...] = ()
     requires: tuple[str, ...] = ()
     binding_refs: tuple[str, ...] = ()
+    required_refs: tuple[str, ...] = ()
     requires_features: tuple[str, ...] = ()
     exports: dict[str, Any] | None = None
     raw: dict[str, Any] = field(default_factory=dict)
@@ -187,6 +195,7 @@ class PluginManifest:
     executable_files: tuple[str, ...] = ()
     requires_features: tuple[str, ...] = ()
     extensions_metadata: dict[str, Any] = field(default_factory=dict)
+    dependency_order: tuple[str, ...] = field(default=(), repr=False)
     unsupported_api_version: bool = False
     diagnostics: tuple[PluginDiagnostic, ...] = ()
 
@@ -280,6 +289,8 @@ def _text_contract_problem(manifest: PluginManifest, component: ComponentSpec) -
 
 def component_support_problem(manifest: PluginManifest, component: ComponentSpec) -> str | None:
     """The same eligibility rule for inspection, activation and runtime discovery."""
+    if component.kind in PROFILE_SLOTS:
+        return component.unsupported or (None if component.profile is not None else "Missing profile entry.")
     if problem := _text_contract_problem(manifest, component):
         return problem
     if component.text is None:
@@ -730,6 +741,7 @@ def parse_manifest(text: str, *, allow_unsupported_api: bool = False) -> PluginM
             instance_inputs=inst_inputs,
             requires=_strings(cval, "requires", prefix),
             binding_refs=tuple(dict.fromkeys(bindings["ref"])),
+            required_refs=tuple(dict.fromkeys(bindings["required"])),
             requires_features=_strings(cval, "requires_features", prefix),
             exports=_section(cval, "exports") if "exports" in cval else None,
             raw=dict(cval),
@@ -808,8 +820,7 @@ def parse_manifest(text: str, *, allow_unsupported_api: bool = False) -> PluginM
         extensions_metadata=extensions_metadata,
         diagnostics=tuple(diagnostics),
     )
-    _check_dependency_cycles(manifest)
-    return manifest
+    return replace(manifest, dependency_order=_dependency_order(manifest))
 
 
 # Only these slots contain local references. Imported members belong to another package's namespace.
@@ -817,14 +828,47 @@ _REFERENCE_SLOTS: Final = {
     "agent": {"model", "skills", "mcp", "extensions", "sub_agents", "hooks"},
     "workflow": {"agents", "model"},
     "shortcut": {"agent", "model", "commands"},
-    "mcp": {"command", "args", "cwd"},
+    "mcp": {"command", "args", "cwd", "read_paths", "write_paths"},
+    "model": {"api_key"},
 }
 _MCP_SETTINGS: Final = {"tool_name_prefix", "allowed_tools", "request_timeout", "timeout", "max_tool_result_tokens"}
 
 
+PROFILE_SLOTS: Final = {
+    "agent": frozenset({"mcp", "model", "sub_agents"}),
+    "model": frozenset({"api_key"}),
+    "mcp": frozenset(_MCP_SETTINGS | _REFERENCE_SLOTS["mcp"] | {"env", "headers"}),
+}
+
+
+def _profile_entry(manifest: PluginManifest, comp: ComponentSpec, files: Mapping[str, bytes]) -> ComponentSpec:
+    raw = files.get(comp.path)
+    if raw is None:
+        raise ManifestError(f"Missing profile {comp.path!r}.", code="missing_component_file")
+    slots = manifest.bindings.get(comp.component_id, {})
+    unknown = (set(comp.raw) - _TEXT_COMPONENT_KEYS) | (set(slots) - PROFILE_SLOTS[comp.kind])
+    unknown = {key for key in unknown if not key.startswith("x-")}
+    unknown.update((set(manifest.requires_features) | set(comp.requires_features)) - SUPPORTED_HOST_FEATURES)
+    unknown.update(key for key in comp.inputs if not manifest.inputs[key].is_known_type)
+    if unknown:
+        return replace(
+            comp, unsupported=f"{comp.component_id} requires unsupported features or fields: {sorted(unknown)}."
+        )
+    try:
+        data = load_yaml_strict(raw.decode("utf-8-sig"), source_label=comp.path)
+    except UnicodeDecodeError as exc:
+        raise ManifestError(f"Invalid UTF-8 in {comp.path!r}.", code="invalid_component_encoding") from exc
+    if not isinstance(data, dict):
+        raise ManifestError(f"Expected a profile mapping in {comp.path!r}.", code="invalid_profile")
+    from chrys.service.plugins.bindings import validate_profile
+
+    validate_profile(comp.kind, data, slots, comp.path)
+    return replace(comp, profile=data)
+
+
 def _binding_keys(kind: str, slots: Mapping[str, Any]) -> dict[str, list[str]]:
     """Collect local dependencies and consumed keys without resolving inputs or traversing literal data."""
-    keys: dict[str, list[str]] = {"ref": [], "setting": [], "input": []}
+    keys: dict[str, list[str]] = {"ref": [], "required": [], "setting": [], "input": []}
 
     def collect(value: Any, *allowed: str) -> None:
         if isinstance(value, list):
@@ -839,6 +883,8 @@ def _binding_keys(kind: str, slots: Mapping[str, Any]) -> dict[str, list[str]]:
                 if not isinstance(name, str) or not name.strip():
                     raise ManifestError(f"Binding '{key}' must be a non-empty string.", code="invalid_bindings")
                 keys[key].append(name)
+                if key == "ref" and not value.get("optional"):
+                    keys["required"].append(name)
         if "ref" in allowed and not ("ref" in value or "input" in value):
             # A command or workflow profile can contain several references.
             for field_name, child in value.items():
@@ -866,7 +912,7 @@ def _binding_keys(kind: str, slots: Mapping[str, Any]) -> dict[str, list[str]]:
     return keys
 
 
-def _check_dependency_cycles(manifest: PluginManifest) -> None:
+def _dependency_order(manifest: PluginManifest) -> tuple[str, ...]:
     """Reject construction dependency cycles across ``requires`` and ``bindings`` (including optional edges)."""
     graph: dict[str, list[str]] = {}
     all_members = set(manifest.components) | set(manifest.resources)
@@ -889,7 +935,7 @@ def _check_dependency_cycles(manifest: PluginManifest) -> None:
         graph[cid] = edges
 
     try:
-        TopologicalSorter(graph).prepare()
+        return tuple(cid for cid in TopologicalSorter(graph).static_order() if cid in manifest.components)
     except CycleError as exc:
         cycle = " -> ".join(exc.args[1])
         raise ManifestError(f"Dependency cycle detected: {cycle}.", code="dependency_cycle") from exc
@@ -913,10 +959,31 @@ def parse_package_manifest(
     components = dict(manifest.components)
     entries: dict[tuple[str, str], TextEntry] = {}
     diagnostics = list(manifest.diagnostics)
-    for cid, comp in components.items():
+    for cid in manifest.dependency_order:
+        comp = components[cid]
         if roots is not None and cid not in roots:
             continue
-        if _text_contract_problem(manifest, comp) is None:
+        if comp.kind in PROFILE_SLOTS:
+            comp = _profile_entry(manifest, comp, files)
+            # Only actual bindings have a runtime that can establish availability.
+            unbound = sorted(set(comp.requires) - set(comp.binding_refs))
+            if unbound:
+                comp = replace(comp, unsupported=f"{cid} has unbound requirements: {', '.join(unbound)}.")
+            elif comp.kind == "agent" and not comp.unsupported:
+                for ref in (*comp.required_refs, *comp.requires):
+                    if ref.startswith("agent/") and "." in ref:
+                        comp = replace(
+                            comp, unsupported=f"{cid} cannot use {ref} as a sub-agent. Tool names cannot contain dots."
+                        )
+                        break
+                    if ref.startswith("agent/") and manifest.bindings.get(ref, {}).get("sub_agents"):
+                        comp = replace(comp, unsupported=f"{cid} requires nested sub-agent dispatch via {ref}.")
+                        break
+                    if ref in components and components[ref].unsupported:
+                        comp = replace(comp, unsupported=f"{cid} requires unavailable component {ref}.")
+                        break
+            components[cid] = comp
+        elif _text_contract_problem(manifest, comp) is None:
             key = (comp.kind, comp.path)
             if key not in entries:
                 entries[key] = _read_text_entry(comp, files)

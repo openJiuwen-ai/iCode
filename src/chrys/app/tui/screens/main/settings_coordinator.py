@@ -210,13 +210,15 @@ class SettingsCoordinator:
                 return []
             return [
                 (profile.name, profile.display_name or profile.name)
-                for profile in registry.list_profiles(include_sub_agent_only=False)
+                for profile in registry.list_profiles(include_sub_agent_only=False, include_managed=False)
             ]
         if source is Suggestions.MODEL_PROFILES:
             registry = self._services.model_registry
             if registry is None:
                 return []
-            return [(profile.id, profile.name or profile.id) for profile in registry.list_profiles()]
+            return [
+                (profile.id, profile.name or profile.id) for profile in registry.list_profiles(include_managed=False)
+            ]
         return []
 
     def schedule_persist(self, values: Mapping[str, Any]) -> None:

@@ -266,6 +266,18 @@ class InputFlowController:
         await self._open_turn(event)
         self._debug("UserMessage", text[:60])
 
+    async def pick_model(self, profile_id: str) -> SessionOnlySwitch | None:
+        """Share the submit claim with shortcut switches without taking a composer draft."""
+        submit = self._state.submit
+        if submit.active or self._state.pending_injection.active:
+            return None
+        event = SessionOnlySwitch(model_profile=profile_id)
+        submit.begin("")
+        try:
+            return None if await self._publish_submit(event) else event
+        finally:
+            submit.clear()
+
     async def _switch_session(self, switch: PendingSwitch) -> bool:
         """Have the engine switch this session's own agent and model; whether it did, in this same session."""
         generation = self._services.session_generation()

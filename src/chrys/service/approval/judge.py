@@ -33,6 +33,7 @@ from chrys.service.approval.review_types import (
     JudgeVerdict as JudgeVerdict,
 )
 from chrys.service.llm.one_shot import get_final_response
+from chrys.service.profiles.models.schema import BoundModelProfile
 
 if TYPE_CHECKING:
     from chrys.service.profiles.models.schema import ModelProfile
@@ -240,6 +241,10 @@ class ApprovalJudge:
                     session_dir=self._session_dir,
                 )
                 self._chat_options = effective_chat_options(self._profile)
+            elif isinstance(self._profile, BoundModelProfile):
+                from chrys.service.llm.clients import verify_bound_model_admission
+
+                await verify_bound_model_admission(self._profile)
             return self._client
 
     async def aclose(self) -> None:
@@ -345,9 +350,9 @@ class ApprovalJudge:
         meter: CallMeter | None = None,
     ) -> T | None:
         """Request, parse and correct a response while preserving the full conversation."""
-        client = await self._get_client()
         messages = [Message("system", [system]), Message("user", [user])]
         for attempt in range(_MAX_RETRIES + 1):
+            client = await self._get_client()
             if meter is None:
                 response = await get_final_response(
                     client,

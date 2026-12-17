@@ -512,6 +512,7 @@ class SystemReminderMiddleware(ChatMiddleware):
         Without *last_words* the middleware renders no LAST_WORDS block and
         cannot be bound to a compaction strategy.
         """
+        self.on_request_delivery: Callable[[Sequence[Message]], None] | None = None
         self._sources = build_sources(
             runtime=runtime,
             max_context_tokens=max_context_tokens,
@@ -951,6 +952,8 @@ class SystemReminderMiddleware(ChatMiddleware):
         context: ChatContext,
         call_next: Callable[[], Awaitable[None]],
     ) -> None:
+        if self.on_request_delivery is not None:
+            context.request_message_observers.append(self.on_request_delivery)
         applied_switch: SwitchSnapshot | None = None
         # Replace user messages in the per-call shallow copy only.  This
         # renders recorded reminders and defangs user-authored reminder tags

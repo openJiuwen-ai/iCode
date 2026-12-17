@@ -358,6 +358,24 @@ def test_reload_diagnostics_locate_invalid_files_without_printing_values(
     assert "private-marker" not in line and "private-marker" not in caplog.text
 
 
+def test_native_agent_reload_ignores_plugin_id_collision(tmp_path):
+    from chrys.service.profiles.agents.schema import BoundAgentProfile
+
+    agents, models = documents(tmp_path)
+    plugin = BoundAgentProfile(name="acme/review-kit:agent/reviewer", id="agent_" + "a" * 24, binding="review")
+    agents.managed[plugin.name] = plugin
+    path = agents.directory / "Writer.yaml"
+    write(path, f"name: Writer\nid: {plugin.id}")
+    agents.load_user_profiles(agents.directory)
+    original = agents.get("Writer")
+    path.unlink()
+    removed = ProfileReload(agents, models)
+    removed.scan()
+    assert removed.updated_agent(original) is None
+    assert removed.updated_launch_agent(original, "Code").name == "Code"
+    assert removed.updated_agent(plugin) is plugin
+
+
 def test_idless_agent_retained_at_startup_follows_its_source_through_corruption_and_deletion(tmp_path, monkeypatch):
     from chrys.service.profiles.agents import serializer
 
@@ -385,4 +403,4 @@ def test_idless_agent_retained_at_startup_follows_its_source_through_corruption_
     removed.scan()
     removed.normalize()
     assert removed.updated_agent(legacy) is None
-    assert removed.updated_launch_agent("Writer", "Code") == "Code"
+    assert removed.updated_launch_agent(legacy, "Code").name == "Code"

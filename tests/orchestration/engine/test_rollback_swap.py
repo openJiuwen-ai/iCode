@@ -147,6 +147,9 @@ def _rollback_records(directory):
                 "unknown",
                 "foreign",
                 "workflow",
+                "disabled-managed-agent",
+                "disabled-managed-model",
+                "blocked-native-mount",
                 "modern-publish",
                 "patch-publish",
             )
@@ -199,6 +202,22 @@ async def test_refusal_preserves_checkpoint_files_commands_and_next_save(
             envelope["meta"]["session_id"] = "other-session"
         elif fault == "workflow":
             envelope["meta"]["kind"] = "workflow"
+        elif fault == "disabled-managed-model":
+            engine.session.surface = SessionSurface.TUI
+            handle = engine.settings_handle
+            handle.install_prepared(handle.prepare(handle.base, session={"model_profile": "acme/review:model/gone"}))
+        elif fault == "blocked-native-mount":
+            from chrys.service.plugins import runtime
+            from chrys.service.plugins.bindings import consumer_name
+
+            engine.session.surface = SessionSurface.TUI
+            name = consumer_name(envelope["meta"]["agent_profile"])
+            catalog = runtime.Catalog()
+            catalog.blocked.add(name)
+            monkeypatch.setattr(runtime, "read_catalog", lambda cwd, *, required=False, files=None: catalog)
+        elif fault == "disabled-managed-agent":
+            engine.session.surface = SessionSurface.TUI
+            envelope["meta"].update(agent_profile="acme/review:agent/reviewer", agent_profile_id="agent_prior")
         elif fault == "patch-publish":
             del envelope["state"]["turn_counter"]
             envelope["meta"]["custom_title"] = "old title"
@@ -1934,3 +1953,30 @@ async def test_peer_text_matching_a_file_warning_does_not_change_its_meaning(
     await _make_rollback_controller(view=view, workspace_cwd=lambda: str(tmp_path)).on_result(result)
     assert f"⚠ {peer_text}" in view.notify.call_args.args[0]
     assert engine_services(engine).workspace_change_tracker.take_pending_notice() is None
+
+
+async def test_rollback_directory_refusal_localizes_snapshot_detail(tmp_path, workspace_case):
+    from tests.support.symlinks import symlink_or_skip
+
+    a, b, link = tmp_path / "a", tmp_path / "b", tmp_path / "work"
+    a.mkdir()
+    b.mkdir()
+    symlink_or_skip(link, a, target_is_directory=True)
+    engine = await workspace_case(link)
+    await ask(engine, "one")
+    await ask(engine, "two")
+    tracker = engine.mutation_tracker
+    tracker.start_turn(2)
+    change = tracker.record(str(link), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+    assert change is not None
+    link.unlink()
+    symlink_or_skip(link, b, target_is_directory=True)
+    tracker.record_after(change)
+
+    event = UserRollback(target_turn=1, revert_changes=True, selected_paths=[str(link)])
+    await engine.event_bus.publish(event, raise_handler_errors=True)
+    assert not event.result.committed and link.samefile(b)
+    error = event.result.error
+    assert error.code == "rollback_swap_failed"
+    display = Localizer("zh-Hans").render(error.display_message)
+    assert "恢复快照失败" in display and "主工作目录" in display and str(link) in display

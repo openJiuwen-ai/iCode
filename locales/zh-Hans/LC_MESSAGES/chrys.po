@@ -585,6 +585,13 @@ msgstr "未配置状态存储。"
 msgid "engine.fork_turn_active"
 msgstr "轮次进行中无法派生会话。"
 
+#. English: The agent for new sessions is unavailable. Select another agent or
+#. enable it and reload.
+#. chrys-meta={"fingerprint":"ed8ac41347b18facfc1ba1e614c8ca0d83a3c40ab02cdd6c948e36f01d1184ee","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "engine.new_session_agent_unavailable"
+msgstr "新会话要使用的智能体不可用。请选择其他智能体，或启用该智能体后重新加载。"
+
 #. English: Start an Unspecified session to choose a working directory.
 #. chrys-meta={"fingerprint":"4781ccefdb90f537ceb12600751a746c110e556494fafc80358a3b92906f903e","multiline":false,"placeholders":[]}
 #: src/chrys/orchestration/engine/session_lifecycle.py
@@ -5886,6 +5893,13 @@ msgstr "💛 {name} 慢慢眨了眨眼。这就是答应的意思。"
 #: src/chrys/app/features/buddy/replies.py
 msgid "tui.buddy.reply.hums"
 msgstr "💛 {name} 轻轻哼了两声，又继续盯着你的光标。"
+
+#. English: Buddy uses stock replies with plugin models. Set model.role.buddy
+#. to a non-plugin model for generated replies.
+#. chrys-meta={"fingerprint":"386ee02ae1c45cf3d98cf29e7eabf8cf3e24af65bec71fcfee8adcb31e009ae1","multiline":false,"placeholders":[]}
+#: src/chrys/app/features/buddy/replies.py
+msgid "tui.buddy.reply.native_model"
+msgstr "使用插件模型时，Buddy 只会给出预设回复。将 model.role.buddy 设为原生模型即可生成回复。"
 
 #. English: 💛 {name} scoots a little closer to the keyboard.
 #. chrys-meta={"fingerprint":"4582d0ebb006791a3b77458bacd467b504fbeb7baa9a7a5a2573755eb2c68f30","multiline":false,"placeholders":["name"]}
@@ -12210,6 +12224,13 @@ msgstr "自定义此会话的标题。留空则使用自动生成的标题。"
 #: src/chrys/app/tui/screens/dialogs/session_title.py
 msgid "tui.session_title.id_copied"
 msgstr "会话 ID 已复制"
+
+#. English: Plugin models cannot generate session titles. Set
+#. model.role.session_title to a non-plugin model.
+#. chrys-meta={"fingerprint":"5cc4d9a7e26ea423f75284d17852fd0374498c7ed7a8499c266e4c8fe765ad23","multiline":false,"placeholders":[]}
+#: src/chrys/app/features/session_title/updater.py
+msgid "tui.session_title.native_model"
+msgstr "插件模型无法自动生成会话标题。请将 model.role.session_title 设为原生模型。"
 
 #. English: Could not open the session folder: {error}
 #. chrys-meta={"fingerprint":"41afc715fbd33121409322b36ea1604947e59ba04deebcd581eb7a3bf55110a3","multiline":false,"placeholders":["error"]}
@@ -19688,6 +19709,14 @@ msgstr "此工作区列表由更高版本的 {app} 写入：{path}"
 #: src/chrys/service/workspaces/registry.py
 msgid "workspaces.registry_unreadable"
 msgstr "工作区列表无法读取：{path}"
+
+#. English: Restoring the selected files would change or remove the primary
+#. working directory {path}. Deselect the affected link or roll back the
+#. conversation only.
+#. chrys-meta={"fingerprint":"a93a1f17214b4c3104d4b158f018dd4de84165216666bb76787b6d1f45510b06","multiline":false,"placeholders":["path"]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "workspaces.rollback_primary_changed"
+msgstr "恢复所选文件会改变主工作目录 {path} 的指向或使其消失。请取消勾选相关链接，或只回滚对话。"
 
 #. English: The primary folder of workspace “{name}”, {path}, no longer exists.
 #. Restore the folder at its original path before rolling back, or reopen the

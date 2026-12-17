@@ -98,8 +98,13 @@ class RuntimeSkillRefresher:
         )
         return format_skill_reference_reminder(reference) if reference is not None else None
 
+    def binding_pin(self) -> tuple[str, str]:
+        loaded = self._current.loaded
+        admission = loaded.plugin_admission if loaded else None
+        return (admission.digest, admission.stamp) if admission and admission.digest else ("", "")
+
     async def verify_managed_pins(self, shortcut_pin: ManagedComponentPin | None = None) -> bool:
-        """Refuse a new root if the installed build's managed skills are stale."""
+        """Refuse a new root if the build's managed skills or bindings are stale."""
         from chrys.service.plugins.resolver import verify_managed_admission
 
         loaded = self._current.loaded
@@ -107,7 +112,7 @@ class RuntimeSkillRefresher:
             return False
         provider = loaded.skills_provider
         pins = provider.managed_pins() if provider is not None else None
-        if pins is None and shortcut_pin is None:
+        if pins is None and shortcut_pin is None and loaded.plugin_admission is None:
             return True
 
         verified = await run_abandonable(
@@ -116,6 +121,7 @@ class RuntimeSkillRefresher:
             loaded.runtime.platform.config_dir,
             loaded.runtime.cwd,
             skill_pins=pins,
+            admission=loaded.plugin_admission,
             shortcut_pin=shortcut_pin,
         )
         return verified and self._current.loaded is loaded

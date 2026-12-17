@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import tempfile
 from contextvars import Token
@@ -116,7 +117,7 @@ from chrys.service.llm.clients import create_client, effective_model_base_url
 from chrys.service.llm.route_sessions import derive_llm_route_session_id, llm_parent_session_id, llm_route_session_id
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.mcp.thinking_warning import warn_if_tool_loading_unbinds_thinking
-from chrys.service.profiles.agents.schema import DEFAULT_SUB_AGENT_CONCURRENCY, MCPServerConfig
+from chrys.service.profiles.agents.schema import DEFAULT_SUB_AGENT_CONCURRENCY, BoundMCPServer, MCPServerConfig
 from chrys.service.profiles.models.options import effective_chat_options, uses_responses_compact_continuation
 from chrys.service.profiles.models.schema import API_STYLE_RESPONSES
 from chrys.service.session.message_metadata import TOOL_RESULT_METADATA_KEY
@@ -898,7 +899,19 @@ class SubAgentTools:
             # approval rules (e.g. shell: require) as the main agent.
             approval_config = self._parent_approval if self._parent_approval is not None else profile.approval
 
-            def _make_invocation_runtime(
+            # Registration checks names and required dependencies once. Each invocation
+            # owns fresh managed connections, including progressive tools and instructions.
+            invocation_servers: list[MCPServerConfig] = []
+            registered_names: dict[str, list[str]] = {}
+            if mcp_adapter:
+                registered_names = mcp_adapter.tool_names_by_server
+                connected = [s for s in profile.tools.mcp if s.enabled and s.name in registered_names]
+                for server in connected:
+                    if isinstance(server, BoundMCPServer):
+                        invocation_servers = connected
+                        await mcp_adapter.disconnect(server.name)
+
+            async def _make_invocation_runtime(
                 owner: Conversation,
                 invocation_id: str,
             ) -> KernelRuntime:
@@ -909,6 +922,18 @@ class SubAgentTools:
                 keeps same-tool concurrent runs from sharing compaction calibration,
                 LAST_WORDS, or history-provider state.
                 """
+                active_tools = tools
+                providers = shared_providers
+                invocation_reminders = reminder_inputs.copy()
+                if invocation_servers and mcp_adapter:
+                    sub_mcp = mcp_adapter.for_invocation()
+                    owner.own(sub_mcp.disconnect_all)
+                    fresh = await sub_mcp.connect_all(invocation_servers)
+                    if any(registered_names.get(name) != names for name, names in sub_mcp.tool_names_by_server.items()):
+                        raise ValueError("Sub-agent MCP tools changed. Reload the agent.")
+                    invocation_reminders["mcp_instructions_provider"] = sub_mcp.render_instructions_reminder
+                    active_tools = [*assembled_tools.tools, *fresh, *extensions.tools]
+                    providers = [p for p in (skills_provider, sub_mcp.create_resume_provider()) if p is not None]
                 emitter = self._emitter_for(invocation_id)
                 invocation_last_words_session_id = derive_llm_route_session_id(
                     self._session_id,
@@ -955,20 +980,6 @@ class SubAgentTools:
                     ),
                     service_context_default_options=chat_options,
                     tool_result_ceiling_tokens=self._tool_result_ceiling_tokens,
-                )
-                reminder_inputs = ReminderInputs(
-                    runtime=runtime,
-                    automatic_compaction=profile.compaction.enabled,
-                    shell_tool_enabled=shell_tool_enabled,
-                    session_root=self._session_dir,
-                    file_read_available=any(get_tool_kind(tool) == KIND_FILESYSTEM_READ for tool in tools),
-                    spill_quota=self._spill_quota,
-                    catalog_pointer_enabled=False,
-                    skill_catalog_provider=skills_provider.render_catalog_reminder if skills_provider else None,
-                    mcp_instructions_provider=sub_mcp.render_instructions_reminder
-                    if (sub_mcp := self._mcp_adapters.get(tool_name)) is not None
-                    else None,
-                    extension_contexts=extensions.contexts,
                 )
 
                 async def _publish_last_words_retry(
@@ -1021,16 +1032,16 @@ class SubAgentTools:
                     owner,
                     SharedRuntime(
                         client=client,
-                        tools=tools,
+                        tools=active_tools,
                         extensions=extensions,
-                        providers=shared_providers,
+                        providers=providers,
                         name=profile.display_name or profile.name,
                         instructions=profile.instructions,
                         vision=sub_active_profile.vision,
                     ),
                     ChildRecipe(
                         context=context_inputs,
-                        reminder=reminder_inputs,
+                        reminder=invocation_reminders,
                         last_words=last_words_inputs,
                         registration=False,
                     ),
@@ -1682,7 +1693,7 @@ class SubAgentTools:
         description: str,
         *,
         prepared: PreparedAgent,
-        runtime_factory: Callable[[Conversation, str], KernelRuntime],
+        runtime_factory: Callable[[Conversation, str], KernelRuntime | Awaitable[KernelRuntime]],
         stream: bool,
         stream_attempt_timeout: float,
         skills_provider: ChrysSkillsProvider | None = None,
@@ -1857,7 +1868,8 @@ class SubAgentTools:
                 if skills_provider is not None:
                     await self._refresh_skill_catalog(skills_provider, tool_name)
 
-                invocation_runtime = runtime_factory(conversation, invocation_id)
+                created = runtime_factory(conversation, invocation_id)
+                invocation_runtime = await created if inspect.isawaitable(created) else created
                 invocation_agent = invocation_runtime.agent
                 invocation_ctx = invocation_runtime.context
                 invocation_reminder = invocation_runtime.reminder

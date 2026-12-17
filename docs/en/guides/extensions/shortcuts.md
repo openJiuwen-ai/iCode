@@ -39,8 +39,8 @@ Focus on $ARGUMENTS.
 | Setting | Effect |
 | --- | --- |
 | `description` | Shown next to the name in the `/` completion list. |
-| `agent` | Agent to switch to when sending. |
-| `model` | Model to switch to when sending (profile name or `provider/model`). |
+| `agent` | Agent to switch to when sending. Use a profile ID, name or unique display name. For a plugin agent, use its qualified name or exact full ID. |
+| `model` | Model to switch to when sending (profile ID, profile name or `provider/model`). A full plugin model ID with a source suffix must match exactly. |
 
 Everything after the frontmatter is the prompt body, which supports:
 
@@ -67,5 +67,9 @@ Commands run only for prompts triggered through a shortcut—plain messages you 
 ### Agent and model
 
 When a shortcut specifies a different `agent` or `model`, a card above the input field previews the change (such as `Code → QA`). Sending switches the current session first; the switch applies only to the current session, while new sessions (`/new` or `/clear`) use your defaults.
+
+Before `/new` or `/clear` closes the current session, iCode checks the destination working directory for the next agent and its plugin bindings. Your session stays open if neither your chosen agent nor the default agent is available, a required plugin model is unavailable, or an MCP attachment is stale. These checks include local sub-agents and also apply when switching to a saved session.
+
+If the launch plugin agent is unavailable when you restore a session with `icode -s`, iCode retries that choice when you start a new session. Choose another agent with `#`, or re-enable the original plugin and run `/reload`.
 
 Click **✕ Don't switch** on the card—or select an agent with `#` / model with `$` manually—to cancel or override the switch. If the requested agent or model is missing, iCode shows a notice and keeps the current setting; if the target agent uses a dedicated model, iCode shows a notice, switches to that agent on its own model, and ignores the shortcut's `model` without carrying it over.

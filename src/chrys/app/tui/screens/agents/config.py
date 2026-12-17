@@ -364,7 +364,7 @@ class AgentsConfigScreen(BaseDialog[str]):
         """Seed modal-local drafts from the current registry state."""
         self._drafts.clear()
         self._mcp_card_folds.clear()
-        profiles = self._registry.list_profiles(include_sub_agent_only=True)
+        profiles = self._registry.list_profiles(include_sub_agent_only=True, include_managed=False)
         for profile in profiles:
             key = self._existing_draft_key(profile.name)
             original = copy.deepcopy(profile)
@@ -723,7 +723,7 @@ class AgentsConfigScreen(BaseDialog[str]):
                 add(draft.original_profile)
         for draft in visible_drafts:
             add(draft.profile)
-        for profile in self._registry.list_profiles(include_sub_agent_only=True):
+        for profile in self._registry.list_profiles(include_sub_agent_only=True, include_managed=False):
             if profile.name in represented_originals:
                 continue
             add(profile)
@@ -1212,7 +1212,9 @@ class AgentsConfigScreen(BaseDialog[str]):
     def _next_profile_id(self) -> str:
         """Generate a fresh agent profile id."""
         existing_ids = {
-            profile.id for profile in self._registry.list_profiles(include_sub_agent_only=True) if profile.id
+            profile.id
+            for profile in self._registry.list_profiles(include_sub_agent_only=True, include_managed=False)
+            if profile.id
         }
         existing_ids.update(draft.profile.id for draft in self._drafts.values() if draft.profile.id)
         while True:
@@ -1406,7 +1408,7 @@ class AgentsConfigScreen(BaseDialog[str]):
         represented_originals = {
             other.original_name for other in self._visible_drafts() if other.original_name is not None
         }
-        for profile in self._registry.list_profiles(include_sub_agent_only=True):
+        for profile in self._registry.list_profiles(include_sub_agent_only=True, include_managed=False):
             if profile.name in represented_originals:
                 continue
             add_if_referencing(profile.name, profile.display_name, profile.sub_agents.agents)
@@ -1418,7 +1420,7 @@ class AgentsConfigScreen(BaseDialog[str]):
             return [d.profile for d in self._visible_drafts() if d.key != draft.key]
         return [
             profile
-            for profile in self._registry.list_profiles(include_sub_agent_only=True)
+            for profile in self._registry.list_profiles(include_sub_agent_only=True, include_managed=False)
             if profile.name != draft.original_name
         ]
 
@@ -1436,7 +1438,9 @@ class AgentsConfigScreen(BaseDialog[str]):
 
         if draft.original_name is not None:
             if draft.original_name == old_active_name:
-                remaining_main = [p for p in self._registry.list_profiles() if p.name != draft.original_name]
+                remaining_main = [
+                    p for p in self._registry.list_profiles(include_managed=False) if p.name != draft.original_name
+                ]
                 if not remaining_main:
                     self.notify(
                         self._render_toast(_LAST_MAIN_AGENT.bind()),
@@ -1763,7 +1767,7 @@ class AgentsConfigScreen(BaseDialog[str]):
             draft.original_name for draft in self._visible_drafts() if draft.original_name is not None
         }
         retargeted_profiles: list[AgentProfile] = []
-        for profile in self._registry.list_profiles(include_sub_agent_only=True):
+        for profile in self._registry.list_profiles(include_sub_agent_only=True, include_managed=False):
             if profile.name in represented_originals:
                 continue
             updated = copy.deepcopy(profile)
@@ -2062,7 +2066,7 @@ class AgentsConfigScreen(BaseDialog[str]):
         # overrides a rename that would otherwise re-target the retired name.
         active = self._registry.get(self._active_profile_name)
         if active is not None and active.sub_agent_only:
-            remaining_main = [p for p in self._registry.list_profiles() if p.name != active.name]
+            remaining_main = [p for p in self._registry.list_profiles(include_managed=False) if p.name != active.name]
             if remaining_main:
                 promoted = remaining_main[0]
                 self._active_profile_name = promoted.name

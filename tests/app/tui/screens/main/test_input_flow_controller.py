@@ -619,6 +619,24 @@ async def test_explicit_new_session_build_failure_is_only_presented_once() -> No
     assert not state.session.creating_new_session
 
 
+async def test_model_picker_respects_an_inflight_submit() -> None:
+    bus = EventBus()
+    controller, state, _view = _make_input_flow_controller(bus)
+
+    async def switch(event: SessionOnlySwitch) -> None:
+        assert state.submit.in_publish()
+        event.applied = True
+
+    await bus.subscribe(SessionOnlySwitch, switch)
+    state.submit.begin("pending")
+    assert await controller.pick_model("acme/review:model/fast") is None
+    assert state.submit.text == "pending"
+    state.submit.clear()
+    result = await controller.pick_model("acme/review:model/fast")
+    assert result and result.applied
+    assert not state.submit.active
+
+
 def test_a_failed_shortcut_switch_still_reports_the_model_left_out() -> None:
     """A failed shortcut switch still reports that the chosen model was skipped."""
     bus = EventBus()

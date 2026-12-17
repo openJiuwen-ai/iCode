@@ -261,7 +261,7 @@ async def test_a_tab_mounting_through_a_locale_switch_and_a_reprojection_shows_b
 
 
 class _SettingsRegistry(EmptyAgentRegistry):
-    def list_profiles(self, *, include_sub_agent_only: bool = True) -> list[object]:
+    def list_profiles(self, *, include_sub_agent_only: bool = True, include_managed: bool = True) -> list[object]:
         return []
 
 

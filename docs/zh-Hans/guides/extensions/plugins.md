@@ -1,10 +1,12 @@
 # 插件与 Bundle
 
-用插件把团队常用的 Skill 和快捷指令放在一起，按项目启用或全局共享。例如，团队可以把代码评审规则写成 Skill，再用快捷指令生成评审摘要。
+用插件把团队常用的 Skill、快捷指令、Agent、模型和 MCP 服务放在一起，按项目启用或全局共享。例如，团队可以把代码评审规则写成 Skill，再用快捷指令生成评审摘要。
 
 插件用 `icode.plugin.yaml` 声明组件。`icode plugin pack` 把清单和包内文件打成一个可分发的 **Bundle**（`.icode-plugin.zip`）。你也可以直接从本地目录、本地 ZIP、HTTPS ZIP 或 Git 仓库安装。
 
 安装前，用 `icode plugin validate` 校验清单，用 `icode plugin inspect` 查看组件和依赖。这两个命令都不会运行包内代码。安装时选择 `user`（全局）或 `workdir`（工作区主目录），用 `--out` 预览变更，确认后用 `apply` 一次性提交。
+
+插件 Agent、模型和工具绑定可在聊天中使用。用 `icode -s` 恢复会话时，即使默认插件 Agent 已停用，仍可使用会话中保存的可用 Agent。工作流请使用原生 Agent、子 Agent 和模型。如果插件登记文件缺失或不可读，已有插件绑定的会话无法重载、恢复，也无法在同一工作目录用 `/new` 或 `/clear` 重新开始。请修复登记状态后重试。纯原生会话可以继续使用。
 
 ## 最小清单示例
 
@@ -49,7 +51,7 @@ description: 评审代码变更，查找影响用户的行为变化。
 | `manifest.settings` | 普通设置的类型、默认值和约束。用 `configure` 校验并保存设置 |
 | `manifest.inputs` | 输入名称、类型、是否可选以及声明的 `kind` |
 
-每个组件的 `settings` 和 `inputs` 包含绑定中引用的键。`requires` 列出显式依赖，`binding_refs` 列出绑定引用的包内组件和资源。
+每个组件的 `settings` 和 `inputs` 包含绑定中引用的键。`binding_refs` 列出绑定引用的包内组件和资源。Agent 可用 `requires` 将可选绑定指定为必需依赖。暂不支持未绑定的独立依赖。
 
 默认安装会跳过不支持的组件并说明原因。没有选中任何可用组件时，iCode 只登记插件。如果组件默认关闭，可在安装时加 `--select skill/review`，或在安装后执行 `icode plugin enable acme/review-text --scope workdir --select skill/review`。多选时重复传参，只要有一项不可用，整次操作就会取消。`--inactive` 与 `--select` 互斥。更新和回滚只保留原来选中且仍可用的组件。
 
@@ -59,6 +61,55 @@ description: 评审代码变更，查找影响用户的行为变化。
 - 在 TUI 中使用受管的纯文本快捷指令。模板不能切换 Agent 或模型，也不能执行 Shell 命令。
 - 输入完整限定名称后，如果该指令不可用，直接按 Enter 不会执行相似候选。可按 Tab 补全名称，或用方向键主动选择候选。
 - 纯文本组件须能独立使用。依赖设置、输入或其他组件的声明无法作为纯文本组件启用。
+
+## 给 Code 挂载项目 MCP 服务
+
+在 `review-kit/icode.plugin.yaml` 中写入以下清单。
+
+```yaml
+plugin_api: 1
+id: acme/review-kit
+version: 1.0.0
+inputs:
+  token: {type: secret, env: REVIEW_GIT_TOKEN}
+components:
+  mcp/git: {path: git.yaml}
+  agent/reviewer: {path: reviewer.yaml, default_enabled: false}
+bindings:
+  mcp/git:
+    headers:
+      Authorization: {input: token, prefix: "Bearer "}
+  agent/reviewer:
+    mcp: [{ref: mcp/git}]
+```
+
+在同一目录创建 `git.yaml`，内容为 `{name: git, transport: http, url: "https://git.example.org/mcp"}`。再创建 `reviewer.yaml`，内容为 `{name: Reviewer, instructions: "Review the changes using Git."}`。把示例 URL 换成实际服务地址，在环境中设置 `REVIEW_GIT_TOKEN`。确认前核对接收服务、请求头和变量名。
+
+```bash
+icode plugin install ./review-kit --scope workdir --inactive
+icode plugin configure acme/review-kit --scope workdir --consumer Code --attach mcp=mcp/git
+icode plugin show acme/review-kit --scope workdir --json
+```
+
+这样只有主聊天 Code 使用 Git。要挂给子 Agent，请使用 `consumers` 中的完整路径。自定义原生 Agent 需要稳定的 `id` 才会出现在 `consumers` 中。挂载到子 Agent 时，父子双方都需要稳定的 ID。如果 YAML 缺少 ID，直接运行 `icode` 启动 TUI 完成迁移，或手动填写唯一的 `id`。
+
+同一服务也能供包内 Agent 使用，两者的连接和授权相互独立。要启用评审 Agent，请执行以下命令。
+
+```bash
+icode plugin enable acme/review-kit --scope workdir --select agent/reviewer
+icode run --agent acme/review-kit:agent/reviewer "Review the current changes"
+```
+
+- 在 `bindings.mounts` 查看挂载 ID。用 `configure --detach ID` 删除本层挂载。移除最后一个挂载后，如果目录没有选中的根组件，预览会列出将恢复的全局组件。在工作目录中用 `--hide-binding ID` 或 `--unhide-binding ID` 屏蔽或恢复继承的挂载。这些操作会保留清单声明的依赖。目录继承全局插件时，挂载或隐藏服务也会保留已选的根组件。执行过 `disable` 后，用 `enable` 恢复保存的选择。已有会话需要重新加载才能使用新配置。
+- 更新或回滚移除了已挂载的组件时，预览会列出失效挂载。对应的消费者将被阻塞，即使之后恢复同名组件也不会自动启用。用 `configure --detach ID` 撤挂，或在组件恢复后重新挂载。
+- 用 `configure --bind-input 'token={"env":"MY_GIT_TOKEN"}'` 更换引用。`--unset-input token` 恢复继承，`--clear-input token` 屏蔽继承值和默认值。更改或清空全局输入后，在预览列出的受影响目录中用 `enable` 重新确认授权。若缺少必需输入，先在该目录运行 `disable`，用 `configure --bind-input` 补齐引用，再运行 `enable`。不要把密钥写入设置、参数或包内文件。
+- stdio 服务的 `command` 绑定 `interpreter` 输入，参数可引用 `path` 输入，`cwd`、`read_paths` 和 `write_paths` 绑定 `kind: dir` 的目录输入。未绑定的可选路径会从参数列表中省略，其余参数保持原顺序。可选的 `cwd` 未绑定时使用默认工作目录。工作目录层允许相对主目录的路径，全局层需使用绝对路径。用 `env` 注入凭据。
+- Agent 可声明 `sub_agents: [{ref: agent/helper}]` 和 `model: {ref: model/review}`。子 Agent 的本地 ID 会用作工具名，不能含点号，可用 `agent/code-review` 或 `agent/code_review`。远程模型需要显式 HTTPS 地址（本机回环地址允许 HTTP），并在模型组件上绑定 `api_key: {input: token}`。不同服务请分别声明密钥。要复用本机模型，声明 `type: host_ref, kind: model` 的输入，绑定到 `model_refs` 中的对象，Agent 用 `model: {input: review_model}` 引用。单独启用的模型可用 `--model acme/review-kit:model/review` 选择。
+- 在工作目录运行 `icode agent list` 和 `icode model list`，查看当前目录已启用的公开插件 Agent 和模型。两条命令都支持 `--json`。Agent 列表用 `plugin` 标记插件来源，用 `private` 标记私有模型绑定。私有依赖不会单独列出。
+- 在 TUI 中用 `$` 选择受管模型只影响当前会话。`/btw`、`recall_context`、上下文压缩兜底调用和审批裁判为该模型创建客户端时，iCode 会重新核验会话绑定。如需单独指定插件模型担任审批裁判，请先单独启用该模型，再将 `model.role.approval_judge` 设为它的 ID 或限定名称。默认模型缺失时，重新加载不会自动选用插件模型。
+- 模型限定名称必须唯一指向已启用的插件模型。若有同名配置，请使用带来源后缀的完整插件模型 ID。
+- 恢复会话保存的模型选择时，iCode 会核对插件来源。来源变更或旧会话没有记录来源时，请用 `--model` 重新选择。回滚到快照前，iCode 会检查目标 Agent 及其子 Agent 的插件绑定。检查失败时，会话和工作文件保持原样。同目录回滚到第 0 轮时，预检沿用当前已生效的配置。若要应用配置文件里的修改，请先执行 `/reload`。如果工作目录已被替换，且选择了同时恢复文件，iCode 会按恢复计划预读用户配置，检查插件依赖。文件恢复结束后，iCode 从磁盘加载用户配置和工作目录配置。即使部分文件恢复失败，也以实际落盘的内容为准。
+- 如果恢复链接会使主工作目录消失或改变其插件作用域，请取消勾选该链接，或只回滚对话。作用域包含解析后的完整路径，路径大小写变化也会影响作用域。
 
 ## 包根目录与大小限制
 
@@ -93,7 +144,7 @@ icode plugin configure acme/review-text --scope workdir --set max_findings=20 --
 
 每份计划有自己的摘要。自动化执行时，用生成计划的本机配置运行 `icode plugin apply ./install.json --confirm <已核对的摘要>`。也可直接运行写命令，交互确认或传 `--confirm`。`--out` 和 `--confirm` 不能同用。没有任何授权变动、也不替换目录覆盖的未启用安装可以免确认。
 
-`configure --unset max_findings` 恢复继承，`--reset-settings` 清除本层设置。目录只改过设置时，即使全局已同源换版，也可直接清空最后一项来恢复继承。显式 `--select` 和目录屏蔽都会保留。全局换源或卸载后，已停用的目录可单独用 `--reset-settings` 清掉旧来源的选择和设置，保留屏蔽。未启用时保存的设置在该层启用后生效。`list` 和 `show` 用 `settings_pending_enable` 标明待启用的设置。`--set` 只接受 JSON 值，拒绝重复键和非有限数。数组须声明 `items`。`--ref` 只适用于 Git 来源，默认跟踪 `HEAD`。更换跟踪分支但提交未变时，保留原授权与回滚记录。
+`configure --unset max_findings` 恢复继承，`--reset-settings` 清除本层设置。目录只改过设置时，即使全局已同源换版，也可直接清空最后一项来恢复继承。显式 `--select` 和目录屏蔽都会保留。全局换源或卸载后，已停用的目录可单独用 `--reset-settings` 清除旧根组件选择和设置，保留屏蔽。输入、挂载和隐藏记录仍绑定到原来源。未启用时保存的设置在该层启用后生效。`list` 和 `show` 用 `settings_pending_enable` 标明待启用的设置。`--set` 只接受 JSON 值，拒绝重复键和非有限数。数组须声明 `items`。`--ref` 只适用于 Git 来源，默认跟踪 `HEAD`。更换跟踪分支但提交未变时，保留原授权与回滚记录。
 
 ## 作用域、授权与安全
 
@@ -113,12 +164,14 @@ icode plugin configure acme/review-text --scope workdir --set max_findings=20 --
 
 ## 在会话中使用插件
 
-当模型请求首次携带受管 Skill 目录，或受管快捷指令开启新一轮时，iCode 会调整本会话的审批方式。仅在准备 Skill 目录时取消请求不会触发变化。快捷指令展开后的正文可能在重试时复用，因此从开轮起就计入。
+首次向模型发送受管 Skill 目录，或在绑定了受管 Agent、模型或 MCP 服务的会话中首次发送模型请求时，iCode 会调整本会话的审批方式。受管快捷指令在开轮时就会触发这一变化。仅在准备 Skill 目录时取消请求不会触发变化。
 
 此后，内置 Shell、文件写入和编辑工具不再使用或新增记住的审批，也不按文件操作基线自动放行。iCode 不会从这类会话学习更宽松的规则。明确拒绝和撤销仍然有效。
 
-- 生效的 Skill 集合有变化时，开新轮或重试前先重新加载 Agent。受管快捷指令单独开新轮，运行中提交或点「继续」时保留原草稿。展开后的正文即使以 `/` 开头，也按消息发送。参数或编辑内容中的命令占位符按原文发送，不会执行。撤销清空操作会恢复原插件来源。
-- 运行中追加消息时，iCode 会复核当前 Skill 集合和开轮快捷指令的授权。如果已发生变化，草稿会保留，当前任务继续执行。
+- 执行 `/new`、`/clear`、切换会话或回滚前，iCode 会检查 MCP 服务名是否冲突，以及必需的插件模型和 MCP 服务凭据是否缺失或格式无效。检查失败时会保留当前会话。预检不连接 MCP 服务。如果预检发现了插件绑定，随后登记文件丢失或变得不可读，iCode 会在启动时明确报错。此时已完成的会话删除无法撤销。
+- 生效的 Skill、Agent、模型、MCP 挂载或绑定的凭据变化后，开新轮或重试前先重新加载 Agent。
+- 受管快捷指令单独开新轮，运行中提交或点「继续」时保留原草稿。展开后的正文即使以 `/` 开头，也按消息发送。参数或编辑内容中的命令占位符按原文发送，不会执行。撤销清空操作会恢复原插件来源。
+- 运行中追加消息时，iCode 会复核当前插件绑定、Skill 集合和开轮快捷指令的授权。如果已发生变化，草稿会保留，当前任务继续执行。
 - 重试通过授权检查后才能追加消息。检查期间停止提交，或有其他重试先启动时，原请求不会再开启一轮。
 - 排队重试的附注及其 Hook 和 Skill 提醒只在该次重试获准后生效。若授权失效或工作目录消失，附注不会进入输入历史。仅当输入框为空且未锁定时，iCode 才会把附注放回去。
 - 输入历史保存受管快捷指令的限定调用。图片引用必须同时出现在调用参数和发送稿中。删除引用后不再附图，模板中额外的路径不会自动加载。

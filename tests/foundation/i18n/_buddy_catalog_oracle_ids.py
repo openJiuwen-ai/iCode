@@ -32,6 +32,7 @@ BUDDY_MESSAGE_IDS = frozenset(
         "tui.buddy.persona.grit",
         "tui.buddy.reply.blinks",
         "tui.buddy.reply.hums",
+        "tui.buddy.reply.native_model",
         "tui.buddy.reply.scoots",
         "tui.buddy.reply.spins",
         "tui.buddy.reply.wriggles",

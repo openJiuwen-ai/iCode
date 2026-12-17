@@ -40,15 +40,15 @@ llm:
 
 ### 智能体、模型与请求
 
-模型用途键填写已有模型配置的 ID 或唯一名称。
+当前模型和各用途模型都可填写模型配置的 ID 或唯一名称。已启用的插件模型可在 `model.profile.active` 中填写限定名称，例如 `acme/review-kit:model/review`。会话保存的模型 ID 包含来源摘要，恢复时会核对原始来源。
 
 | YAML 键 | 环境变量 | 默认值 | 类型、取值与效果 |
 | --- | --- | --- | --- |
 | `agent.default_profile` | `CHRYS_DEFAULT_AGENT` | `Code` | 字符串；下次启动 TUI 的默认智能体（不切换当前会话）；显式 `--agent` 优先 |
 | `model.profile.active` | `CHRYS_MODEL_PROFILE` | 未指定 | 字符串；智能体未指定有效 `model.profile_id` 时的后备模型配置。`--model` 优先于此键但仍作后备；ACP 会话中显式切换的模型优先于智能体配置 |
 | `model.role.approval_judge` | `CHRYS_MODEL_PROFILE_APPROVAL_JUDGE` | 未指定 | 字符串；自动审批裁判使用的模型配置，未指定时使用当前模型 |
-| `model.role.session_title` | `CHRYS_MODEL_PROFILE_SESSION_TITLE` | 未指定 | 字符串；自动生成会话标题的模型配置，未指定时使用当前模型 |
-| `model.role.buddy` | `CHRYS_MODEL_PROFILE_BUDDY` | 未指定 | 字符串；Buddy 伙伴使用的模型配置，未指定时使用当前模型 |
+| `model.role.session_title` | `CHRYS_MODEL_PROFILE_SESSION_TITLE` | 未指定 | 字符串。自动标题默认使用当前模型。若当前为插件模型，请在此指定原生模型，否则不会自动生成标题。 |
+| `model.role.buddy` | `CHRYS_MODEL_PROFILE_BUDDY` | 未指定 | 字符串。Buddy 默认使用当前模型。若当前为插件模型，请在此指定原生模型，否则 Buddy 只使用预设回复。 |
 | `llm.retry.max_transient` | `CHRYS_MAX_TRANSIENT_RETRIES` | `null` | 整数或 `null`；`null` 使用各入口默认值：TUI（含 `icode serve`）和 `icode acp` 为 `10`，`icode run` 和 `icode workflow run` 为 `18`。每次重试退避等待最长 10 分钟。`0` 禁用重试，负数无效，上限 `50` |
 | `llm.credential_command.ttl_seconds` | `CHRYS_CREDENTIAL_COMMAND_TTL_SECONDS` | `3600` | 整数；`{{!command}}` 获取凭据的缓存秒数（最小 `60`），过期后在下次请求前重新执行；服务端拒绝该凭据时立即刷新。重启后生效。见[通过命令获取 API 密钥](../guides/configuration/models.md#通过命令获取-api-密钥) |
 

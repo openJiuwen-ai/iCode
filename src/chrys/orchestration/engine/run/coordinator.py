@@ -365,8 +365,10 @@ class TurnCoordinator:
         """Execute a retry/resume pass against the current engine state."""
 
         expected = retry.shortcut_pin.to_dict() if retry.shortcut_pin is not None else None
-        managed_stale = not await self._skills.verify_managed_pins(retry.shortcut_pin) or not same_pin_data(
-            self._turn_state.retry_shortcut_pin(self._history), expected
+        managed_stale = (
+            (retry.binding_pin is not None and retry.binding_pin != self._skills.binding_pin())
+            or not await self._skills.verify_managed_pins(retry.shortcut_pin)
+            or not same_pin_data(self._turn_state.retry_shortcut_pin(self._history), expected)
         )
         if not managed_stale:
             self._turn_state.active_shortcut_pin = retry.shortcut_pin

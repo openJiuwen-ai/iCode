@@ -332,8 +332,10 @@ class RetryCoordinator:
             self._turn_state.input_operations.add(operation)
             requested_pass = self._turn_state.lease.run_task
             retry = RetryInput.of(event, shortcut_pin=self._turn_state.retry_shortcut_pin(self._history))
-            if retry is not None and not await self._skills.verify_managed_pins(retry.shortcut_pin):
-                retry = None
+            if retry is not None:
+                retry = replace(retry, binding_pin=self._skills.binding_pin())
+                if not await self._skills.verify_managed_pins(retry.shortcut_pin):
+                    retry = None
             if not self._admission_owner_is_current(admission, requested_pass):
                 await self._finish_preparation(preparation, PreparationOutcome.OWNER_CHANGED)
                 return

@@ -40,15 +40,15 @@ In the tables below, "None" means no environment variable exists and "Unset" mea
 
 ### Agents, models, and requests
 
-Model role keys accept the ID or unique name of an existing model profile.
+The active model and model roles accept a profile ID or a unique profile name. For an enabled plugin model, you can set `model.profile.active` to a qualified name such as `acme/review-kit:model/review`. Saved sessions pin the original model ID, including its source digest.
 
 | YAML key | Environment variable | Default | Type, values, and effect |
 | --- | --- | --- | --- |
 | `agent.default_profile` | `CHRYS_DEFAULT_AGENT` | `Code` | String; default agent on next TUI launch (does not switch the active session); explicit `--agent` takes precedence |
 | `model.profile.active` | `CHRYS_MODEL_PROFILE` | Unset | String; fallback model profile when an agent specifies no valid `model.profile_id`. `--model` overrides this key as fallback; explicit model switching in ACP overrides the agent's model |
 | `model.role.approval_judge` | `CHRYS_MODEL_PROFILE_APPROVAL_JUDGE` | Unset | String; model profile for automatic approval review (defaults to current model) |
-| `model.role.session_title` | `CHRYS_MODEL_PROFILE_SESSION_TITLE` | Unset | String; model profile for automatic session title generation (defaults to current model) |
-| `model.role.buddy` | `CHRYS_MODEL_PROFILE_BUDDY` | Unset | String; model profile for Buddy (defaults to current model) |
+| `model.role.session_title` | `CHRYS_MODEL_PROFILE_SESSION_TITLE` | Unset | String. Automatic titles default to the current model. If you use a plugin model, choose a non-plugin profile here to generate titles. |
+| `model.role.buddy` | `CHRYS_MODEL_PROFILE_BUDDY` | Unset | String. Buddy uses the current model by default. If it is a plugin model, Buddy uses stock replies unless you select a non-plugin profile here. |
 | `llm.retry.max_transient` | `CHRYS_MAX_TRANSIENT_RETRIES` | `null` | Integer or `null`; `null` uses the launch command's default: `10` for TUI (including `icode serve`) and `icode acp`, `18` for `icode run` and `icode workflow run`. Backoff grows up to 10 minutes. `0` disables retries; negative values are invalid; cap `50` |
 | `llm.credential_command.ttl_seconds` | `CHRYS_CREDENTIAL_COMMAND_TTL_SECONDS` | `3600` | Integer; cache lifetime in seconds for `{{!command}}` credentials (minimum `60`). Re-runs immediately if rejected by the service. Takes effect after restart. See [Get an API key from a command](../guides/configuration/models.md#get-an-api-key-from-a-command) |
 

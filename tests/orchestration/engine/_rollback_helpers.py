@@ -152,6 +152,7 @@ def fake_reset(engine: AgentEngine, *, engine_services) -> Callable[..., Awaitab
         _session_id: str,
         *,
         write_lock_held: bool = False,
+        restart_settings: object = None,
         after_delete: Any = None,
         before_restart: Any = None,
         failure_hint: Any = None,

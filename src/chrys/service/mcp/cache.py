@@ -8,7 +8,7 @@ transport avoids repeated MCP connect/list latency across agent rebuilds while
 keeping wrapper-level mutable state, such as approval mode counters, isolated
 per parent or sub-agent consumer.
 
-Identical parent/sub-agent MCP configs intentionally share one MCP session.
+Native parent/sub-agent MCP configs can share one session. Bound servers are private to each build and consumer.
 Stateful servers may therefore observe interleaved requests from multiple
 agents; add a per-server opt-out only if a real server needs isolation.
 The likely shape of that opt-out is a profile flag such as
@@ -53,12 +53,14 @@ from chrys.foundation.platform import get_platform
 from chrys.foundation.tool_call_context import get_tool_context, set_tool_context
 from chrys.foundation.tool_kinds import KIND_MCP, get_tool_kind, set_tool_kind
 from chrys.foundation.util.env_templates import resolve_env_template_mapping, resolve_env_templates
+from chrys.foundation.util.header_charset import header_value_charset_error
 from chrys.foundation.util.once_close import OnceClose, finish_close
 from chrys.kernel import FunctionTool
 from chrys.service.mcp import _connection
 from chrys.service.mcp._stdio_transport import _inherited_stdio_environment
 from chrys.service.mcp.errors import MCPConnectionError, mcp_failure_diagnostic
 from chrys.service.mcp.result_limits import _MCP_PROMPT_TOOL_KEY, truncate_mcp_result
+from chrys.service.profiles.agents.schema import BoundMCPServer
 
 if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
@@ -195,6 +197,23 @@ def resolve_stdio_cwd(configured: str, workspace_cwd: str | None, *, location: s
     return os.path.normpath(written) if windows else written
 
 
+def _bound_credentials(config: BoundMCPServer) -> dict[str, str]:
+    from chrys.service.plugins.runtime import credential_snapshot
+
+    env, stamp = credential_snapshot(tuple(ref["env"] for ref in config.credentials.values()))
+    values = {}
+    for name, ref in config.credentials.items():
+        value = env.get(ref["env"])
+        if not value or "\x00" in value:
+            raise ValueError(f"Missing or invalid managed credential for {config.name!r}.")
+        values[name] = ref["prefix"] + value
+        if config.transport == "http" and header_value_charset_error(name, values[name]):
+            raise ValueError(f"Invalid managed credential for {config.name!r}.")
+    if config.authorization != stamp:
+        raise ValueError("MCP credentials changed during preparation.")
+    return values
+
+
 def resolve_mcp_effective_config(
     config: MCPServerConfig, *, stdio_cwd: str | None = None, workspace_roots: tuple[str, ...] = ()
 ) -> MCPEffectiveConfig:
@@ -204,10 +223,9 @@ def resolve_mcp_effective_config(
     (the supplied session cwd unless the server configures its own) and inherit
     the process environment at spawn time, so both are part of the key.
 
-    The key is intentionally independent of parent/sub-agent identity today:
-    identical configs share one live MCP session.  If a future
-    ``share_session: false`` config option is added for stateful MCP servers,
-    add the relevant isolation boundary to this payload before hashing.
+    Native profiles can share identical sessions. Managed servers include
+    the consumer grant and activation in the key, so a refresh prepares
+    a fresh connection and cannot fall back to a different activation.
     """
     payload: dict[str, Any] = {
         "name": config.name,
@@ -220,14 +238,29 @@ def resolve_mcp_effective_config(
     stdio_env: dict[str, str] | None = None
     resolved_stdio_cwd: str | None = None
     http_headers: dict[str, str] | None = None
+    if isinstance(config, BoundMCPServer):
+        payload["binding"] = config.binding
+        payload["options"] = asdict(config)
     if config.transport == "stdio":
-        stdio_env = _resolved_stdio_env(config)
-        child_env = _inherited_stdio_environment(stdio_env)
+        if isinstance(config, BoundMCPServer):
+            if not os.path.isabs(config.command) or (config.cwd and not os.path.isabs(config.cwd)):
+                raise ValueError("Managed MCP execution requires resolved paths.")
+            stdio_env = _bound_credentials(config)
+            child_env = {
+                k: os.environ[k]
+                for k in ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL")
+                if k in os.environ
+            }
+            child_env.update(stdio_env)
+            resolved_stdio_cwd = config.cwd or stdio_cwd
+        else:
+            stdio_env = _resolved_stdio_env(config)
+            child_env = _inherited_stdio_environment(stdio_env)
+            resolved_stdio_cwd = resolve_stdio_cwd(config.cwd, stdio_cwd, location=f"MCP server {config.name!r} cwd")
         key_env = {k: v for k, v in child_env.items() if canonical_env_name(k) != MODEL_POINTER_ENV}
         for name, value in stdio_env.items():
             if canonical_env_name(name) == MODEL_POINTER_ENV:
                 key_env[MODEL_POINTER_ENV] = value
-        resolved_stdio_cwd = resolve_stdio_cwd(config.cwd, stdio_cwd, location=f"MCP server {config.name!r} cwd")
         payload["stdio"] = {
             "command": config.command,
             "args": list(config.args),
@@ -249,7 +282,9 @@ def resolve_mcp_effective_config(
                 payload["stdio"][name] = list(paths)
         stdio_env = child_env
     elif config.transport == "http":
-        http_headers = _resolved_http_headers(config)
+        http_headers = (
+            _bound_credentials(config) if isinstance(config, BoundMCPServer) else _resolved_http_headers(config)
+        )
         payload["http"] = {
             "url": config.url,
             "headers": _stable_mapping(http_headers),
@@ -760,6 +795,16 @@ class MCPConnectionCache:
             self._waiters[selected] -= 1
             if not self._waiters[selected]:
                 del self._waiters[selected]
+                if isinstance(effective.config, BoundMCPServer):
+                    # No later build can adopt a private handshake. Retire a cancelled
+                    # or failed acquisition even if the shielded attempt finishes late.
+                    pending = self._entries.get(effective.key)
+                    if pending and not pending.refcount and pending.connect_task in (None, selected):
+                        if round_ is not None and round_.attempts.get(effective.key) is selected:
+                            round_.attempts.pop(effective.key)
+                            round_.first_connections.discard(effective.key)
+                        if unused := self._retire_locked(pending):
+                            self._track_cleanup(asyncio.create_task(self._close_tools(unused)))
 
     async def _await_connection(
         self, task: asyncio.Task[MCPConnectionEntry], config: MCPServerConfig
@@ -788,9 +833,9 @@ class MCPConnectionCache:
                 entry.refcount -= 1
                 if entry.refcount == 0:
                     entry.last_used = datetime.now(UTC)
-            stale_tools = self._collect_idle_locked(datetime.now(UTC), self._idle_ttl_seconds)
-            if entry.refcount == 0 and entry in self._retired:
+            if entry.refcount == 0 and (entry in self._retired or isinstance(entry.config, BoundMCPServer)):
                 stale_tools.extend(self._retire_locked(entry))
+            stale_tools.extend(self._collect_idle_locked(datetime.now(UTC), self._idle_ttl_seconds))
         await self._close_untracked_tools(stale_tools)
 
     async def prune_idle(self, *, max_idle_seconds: float | None = None) -> None:
@@ -875,6 +920,8 @@ class MCPConnectionCache:
             )
         for tool in list(mcp_tool.functions):
             set_tool_kind(tool, KIND_MCP)
+            if isinstance(effective.config, BoundMCPServer):
+                set_tool_context(tool, {**(get_tool_context(tool) or {}), "plugin_binding": effective.config.binding})
         return mcp_tool
 
     async def _open_mcp_tool(self, effective: MCPEffectiveConfig) -> MCPTool:
@@ -899,6 +946,10 @@ class MCPConnectionCache:
             if mcp_tool is not None:
                 # Retirement can deliver its first cancellation during failure cleanup.
                 await self._close_untracked_tools((mcp_tool,))
+            if isinstance(config, BoundMCPServer):
+                raise MCPConnectionError(
+                    config.name, config.transport, failure_summary="managed MCP connection failed"
+                ) from None
             diagnostics = _connection._stdio_failure_diagnostics_from(mcp_tool)
             cause: BaseException = exc
             if _connection._is_timeout_cause(exc):
