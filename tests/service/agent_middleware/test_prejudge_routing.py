@@ -903,12 +903,30 @@ async def test_partial_ast_preserves_auto_approval(monkeypatch, caplog, mode, co
         ("if ! command -v python3 >/dev/null 2>&1; then echo missing; fi", "command"),
         ("if test -f file; then bash ./build.sh 2>build.log; fi", "bash"),
         ("if command -v git; then git status; fi", "command"),
+        ("if ! bash ./build.sh >out <<'EOF' 2>&1 # build\nyes\nEOF\nthen echo ok; fi", "bash"),
     ],
 )
 async def test_conditional_file_redirect_preserves_auto_approval(monkeypatch, caplog, mode, command, head):
     assert shell_command_review_reason(command, shell_name="bash") is None
     await _assert_carrier_sensitivity(
         monkeypatch, caplog, mode, False, command, head, "clear", clear_reason="if_statement"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize(
+    ("argv", "redirect", "body"),
+    [("bash ./build.sh", "2>build.log", "yes"), ("env LC_ALL=C grep -q ready", ">/dev/null", "ready")],
+)
+@pytest.mark.parametrize("header", ["{file} <<'EOF'", "<<'EOF' {file}", "{file}", "<<'EOF'"])
+async def test_conditional_heredoc_and_file_redirect(monkeypatch, caplog, mode, argv, redirect, body, header):
+    condition = f"{argv} {header.format(file=redirect)}"
+    if "<<" in header:
+        condition += f"\n{body}\nEOF"
+    command = f"if {condition}\nthen echo ok; fi"
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, argv.split()[0], "clear", clear_reason="if_statement"
     )
 
 
@@ -947,6 +965,17 @@ async def test_partial_ast_defers_compounds_to_ordinary_review(
     ("command", "head", "ordinary_review"),
     [
         pytest.param("if bash -s >build.log; then echo done; fi", "bash", None, id="redirect-stdin-shell"),
+        pytest.param("if bash -s <<'EOF' 2>log\nyes\nEOF\nthen echo ok; fi", "bash", None, id="mixed-stdin"),
+        pytest.param("if bash ./build.sh >log <<EOF\nyes\nEOF\nthen echo ok; fi", "bash", None, id="mixed-unquoted"),
+        pytest.param(
+            "if bash ./build.sh <<'EOF' >out file\nyes\nEOF\nthen echo ok; fi", "bash", None, id="mixed-extra-word"
+        ),
+        pytest.param(
+            "if bash ./build.sh <<'EOF' >$log\nyes\nEOF\nthen echo ok; fi",
+            "bash",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="mixed-dynamic",
+        ),
         pytest.param("if command -v git >log next; then echo ok; fi", "command", None, id="argument-after-redirect"),
         pytest.param(
             "if command -v git >$log; then echo ok; fi",

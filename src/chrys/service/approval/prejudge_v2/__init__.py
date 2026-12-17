@@ -406,7 +406,7 @@ def _simple_file_redirect(node: Any, data: bytes) -> bool:
     return _literal_word(data[destination.start_byte : destination.end_byte].decode("ascii")) is not None
 
 
-def _command_suffix(node: Any, data: bytes) -> tuple[int, int] | None:
+def _command_suffix(node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc]) -> tuple[int, int] | None:
     """Map a simple command's argv end to the end of its verified segment."""
     command_end = node.end_byte
     parent = node.parent
@@ -422,9 +422,15 @@ def _command_suffix(node: Any, data: bytes) -> tuple[int, int] | None:
         return (command_end, node.end_byte) if node.type == "subshell" else None
     if parent.children[0].id != node.id or not covered(parent, data, _HORIZONTAL):
         return None
-    if not all(_simple_file_redirect(redirect, data) for redirect in parent.children[1:]):
+    redirects = parent.children[1:]
+    if redirects and redirects[-1].id in heredocs:
+        # The fallback blanks the verified opener and body. File redirects after
+        # the opener are nested under it, while earlier ones are its siblings.
+        heredoc = redirects.pop()
+        redirects.extend(heredoc.children_by_field_name("redirect"))
+    if not redirects or not all(_simple_file_redirect(redirect, data) for redirect in redirects):
         return None
-    return command_end, parent.end_byte
+    return command_end, redirects[-1].end_byte
 
 
 def _literal_heredoc(node: Any, data: bytes) -> LiteralHeredoc | None:
@@ -518,7 +524,7 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
         return Analysis(SourceCoverage.UNPARSED, (), ("parse_error",))
     nodes: list[CommandNode] = []
     unsupported: list[str] = []
-    literal_heredocs: list[LiteralHeredoc] = []
+    literal_heredocs: dict[int, LiteralHeredoc] = {}
     command_suffixes: list[tuple[int, int]] = []
     arithmetic_shift_spans: list[tuple[int, int]] = []
     heredoc_arguments: dict[int, list[Any] | None] = {}
@@ -539,7 +545,7 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
                 unsupported.append("parse_error")
                 continue
             nodes.append(_parse_command(node, data, heredoc_arguments.get(node.id, [])))
-            if (suffix := _command_suffix(node, data)) is not None:
+            if (suffix := _command_suffix(node, data, literal_heredocs)) is not None:
                 command_suffixes.append(suffix)
             continue
         if node.type not in _CONTAINERS:
@@ -551,7 +557,7 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
             for redirect in node.children_by_field_name("redirect"):
                 if redirect.type != "heredoc_redirect" or (literal := _literal_heredoc(redirect, data)) is None:
                     continue
-                literal_heredocs.append(literal)
+                literal_heredocs[redirect.id] = literal
                 if body is not None and body.type == "command":
                     heredoc_arguments[body.id] = _heredoc_arguments(redirect, literal, data)
         elif node.type == "binary_expression":
@@ -576,7 +582,7 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
         coverage,
         tuple(nodes),
         tuple(dict.fromkeys(unsupported)),
-        literal_heredocs=tuple(literal_heredocs),
+        literal_heredocs=tuple(literal_heredocs.values()),
         command_suffixes=tuple(command_suffixes),
         arithmetic_shift_spans=tuple(arithmetic_shift_spans),
     )
