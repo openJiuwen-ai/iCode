@@ -41,6 +41,33 @@ def test_rule_matches_are_grouped_by_command_node():
 
 
 @pytest.mark.parametrize(
+    ("header", "expected_argv"),
+    [
+        ("cat >out.txt <<'TAG' file", ("cat", "file")),
+        ("cat <<'TAG' file # comment", ("cat", "file")),
+        ("cat 2>log >out.txt <<'TAG' file # comment", ("cat", "file")),
+        ("cat >out.txt extra <<'TAG' file", None),
+        ("cat >out.txt <<'TAG' file $other # comment", None),
+    ],
+)
+def test_shadow_heredoc_matches_only_complete_argv(header, expected_argv):
+    command = f"{header}\nfixture\nTAG"
+    rules = (
+        Rule("short", Matcher("argv_exact", ("cat",))),
+        Rule("full", Matcher("argv_exact", ("cat", "file"))),
+    )
+    (node,) = analyze(command).executable_nodes
+    assert node.argv == expected_argv
+    result = route(command, "bash", Policy("shadow", "fixture", rules))
+    assert result.route is result.policy_candidate is Route.DEFER
+    if expected_argv is None:
+        assert not result.matches
+    else:
+        end = len(header.split(" #")[0])
+        assert result.matches == (CommandMatch((0, end), ("full",)),)
+
+
+@pytest.mark.parametrize(
     ("last_command", "expected_candidate", "expected_route", "reason", "truncated"),
     [
         ("fixture-tool ok", Route.ALLOW, Route.ALLOW, "all_units_allowed", True),

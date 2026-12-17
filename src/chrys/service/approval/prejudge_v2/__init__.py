@@ -356,7 +356,7 @@ def _bash_word_shape(node: Any, data: bytes) -> bool:
     return True
 
 
-def _parse_command(node: Any, data: bytes, heredoc_arguments: list[Any] | None = None) -> CommandNode:
+def _parse_command(node: Any, data: bytes, heredoc_arguments: list[Any] | None) -> CommandNode:
     end = heredoc_arguments[-1].end_byte if heredoc_arguments else node.end_byte
     text = data[node.start_byte : end].decode("utf-8")
     head = node.child_by_field_name("name")
@@ -388,7 +388,7 @@ def _parse_command(node: Any, data: bytes, heredoc_arguments: list[Any] | None =
             trailing_literals.append(token)
     return CommandNode(
         (node.start_byte, end),
-        tuple(prefix) if complete else None,
+        tuple(prefix) if complete and heredoc_arguments is not None else None,
         tuple(prefix),
         text,
         tuple(trailing_literals),
@@ -459,16 +459,29 @@ def _literal_heredoc(node: Any, data: bytes) -> LiteralHeredoc | None:
     return LiteralHeredoc((node.start_byte, opener_end), (body_start, end.end_byte))
 
 
-def _heredoc_arguments(node: Any, literal: LiteralHeredoc, data: bytes) -> list[Any]:
-    """Use arguments after the redirect when they account for the rest of a simple header."""
+def _heredoc_arguments(node: Any, literal: LiteralHeredoc, data: bytes) -> list[Any] | None:
+    """Return verified header arguments, or None when the argv would be incomplete."""
+    statement = node.parent
+    if (
+        statement.children[-1].id != node.id
+        or not covered(statement, data, _HORIZONTAL)
+        or not all(_simple_file_redirect(child, data) for child in statement.children[1:-1])
+    ):
+        return None
     offset = literal.redirect_span[1]
     arguments = node.children_by_field_name("argument")
+    if not arguments:
+        return []
     for argument in arguments:
         if offset >= argument.start_byte or data[offset : argument.start_byte].strip(_HORIZONTAL):
-            return []
+            return None
         offset = argument.end_byte
-    if data[offset : literal.body_span[0] - 1].strip(_HORIZONTAL):
-        return []
+    header_end = literal.body_span[0] - 1
+    last = node.children[-3]  # Last header child before the verified body and terminator.
+    if last.type == "comment" and last.end_byte == header_end and last.start_byte > offset:
+        header_end = last.start_byte
+    if data[offset:header_end].strip(_HORIZONTAL):
+        return None
     return arguments
 
 
@@ -508,7 +521,7 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
     literal_heredocs: list[LiteralHeredoc] = []
     command_suffixes: list[tuple[int, int]] = []
     arithmetic_shift_spans: list[tuple[int, int]] = []
-    heredoc_arguments: dict[int, list[Any]] = {}
+    heredoc_arguments: dict[int, list[Any] | None] = {}
     if (data[: root.start_byte] + data[root.end_byte :]).strip(_LAYOUT):
         unsupported.append("unaccounted_source")
     pending = [(root, 0)]
@@ -525,7 +538,7 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
             if node.has_error:
                 unsupported.append("parse_error")
                 continue
-            nodes.append(_parse_command(node, data, heredoc_arguments.get(node.id)))
+            nodes.append(_parse_command(node, data, heredoc_arguments.get(node.id, [])))
             if (suffix := _command_suffix(node, data)) is not None:
                 command_suffixes.append(suffix)
             continue
@@ -539,7 +552,7 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
                 if redirect.type != "heredoc_redirect" or (literal := _literal_heredoc(redirect, data)) is None:
                     continue
                 literal_heredocs.append(literal)
-                if body is not None and body.type == "command" and len(node.children) == 2:
+                if body is not None and body.type == "command":
                     heredoc_arguments[body.id] = _heredoc_arguments(redirect, literal, data)
         elif node.type == "binary_expression":
             operator = node.child_by_field_name("operator")
