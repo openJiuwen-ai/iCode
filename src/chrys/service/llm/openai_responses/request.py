@@ -20,14 +20,19 @@ from typing import TYPE_CHECKING, Any, cast
 from openai.types.responses.function_tool_param import FunctionToolParam
 from pydantic import BaseModel
 
-from chrys.kernel import FunctionTool, normalize_tools, validate_tool_mode
+from chrys.kernel import FunctionTool, normalize_tools, resolve_effective_conversation_handle, validate_tool_mode
 from chrys.kernel.exceptions import ChatClientInvalidRequestException
 from chrys.service.llm._structured_outputs import (
     _materialize_json_structure,
     _sanitize_response_format_name,
     _strictify_response_schema,
 )
-from chrys.service.profiles.models.options import PROMPT_CACHE_KEY_OPTION, responses_include_opted_out
+from chrys.service.llm.request_fields import set_request_model
+from chrys.service.profiles.models.options import (
+    PROMPT_CACHE_KEY_OPTION,
+    effective_store_option,
+    responses_include_opted_out,
+)
 
 from .replay import encode_input
 
@@ -55,7 +60,6 @@ _NOT_COPIED = frozenset(
     }
 )
 _RENAMED = (("allow_multiple_tool_calls", "parallel_tool_calls"), ("max_tokens", "max_output_tokens"))
-_STORED_RESPONSE_HANDLES = ("conversation_id", "previous_response_id", "conversation")
 _ENCRYPTED_REASONING = "reasoning.encrypted_content"
 _PROMPT_CACHE_KEY_MAX_CHARS = 64
 
@@ -71,7 +75,20 @@ def build_request(
     """The create request for *messages* under validated chat *options*, sent to the endpoint *origin*."""
     if variant.stateless:
         options = stateless_view(options)
-    service_side = continues_stored_response(options)
+    target = resolve_effective_conversation_handle(options)
+    service_side = target.is_continuation and not (
+        target.handle and any(m._chrys_local_after == target.handle for m in messages)
+    )
+    # With storage off, an SDK override points only to the earlier response.
+    # Replay the new tool calls alongside their results on subsequent POSTs.
+    extra = options.get("extra_body")
+    if (
+        target.handle
+        and isinstance(extra, Mapping)
+        and extra.get("previous_response_id") == target.handle
+        and effective_store_option(options) is False
+    ):
+        service_side = False
     request: dict[str, Any] = {
         key: value for key, value in options.items() if key not in _NOT_COPIED and value is not None
     }
@@ -97,10 +114,7 @@ def build_request(
     if not request_input:
         raise ChatClientInvalidRequestException("Messages are required for chat completions")
     request["input"] = request_input
-    if not request.get("model"):
-        if not model:
-            raise ValueError("model must be a non-empty string")
-        request["model"] = model
+    set_request_model(request, model)
     for name, wire_name in _RENAMED:
         if name in request:
             request[wire_name] = request.pop(name)
@@ -117,7 +131,7 @@ def build_request(
         request.pop("tool_choice", None)
 
     parse_target, text = _text_options(
-        options.get("response_format"), request.pop("text", None), model=request.get("model")
+        options.get("response_format"), request.pop("text", None), model=request["model"]
     )
     # Verbosity is a top-level option, like ``reasoning``; the endpoint nests it.
     if (verbosity := request.pop("verbosity", None)) is not None:
@@ -152,16 +166,6 @@ def set_prompt_cache_key(request: dict[str, Any], options: Mapping[str, Any], *,
     if len(session_id) > _PROMPT_CACHE_KEY_MAX_CHARS:
         session_id = hashlib.sha256(session_id.encode("utf-8", "surrogatepass")).hexdigest()
     request[PROMPT_CACHE_KEY_OPTION] = session_id
-
-
-def continues_stored_response(options: Mapping[str, Any]) -> bool:
-    """Whether the request continues a response the service stored, and so holds the history before it."""
-    for key in _STORED_RESPONSE_HANDLES:
-        value = options.get(key)
-        handle = value.get("id") if isinstance(value, Mapping) else value
-        if isinstance(handle, str) and handle:
-            return True
-    return False
 
 
 def stateless_view(options: Mapping[str, Any]) -> dict[str, Any]:

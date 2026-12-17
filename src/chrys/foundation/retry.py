@@ -109,6 +109,7 @@ class HistorySnapshot(NamedTuple):
     caller_state: object | None = None
     service_prefix: ServicePrefixState | None = None
     context_delivery: ContextDeliverySnapshot | None = None
+    service_session_model: str | None = None
 
 
 def snapshot_message_properties(messages: Sequence[Any]) -> tuple[dict[str, Any], ...]:

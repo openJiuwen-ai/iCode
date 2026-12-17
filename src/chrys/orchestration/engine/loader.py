@@ -745,6 +745,11 @@ class AgentLoader:
         old_service_session_id = (
             self._current.loaded.bindings.backend.service_session_id if self._current.loaded is not None else ""
         )
+        old_service_session_model = (
+            self._current.loaded.bindings.backend.service_session_model
+            if self._current.loaded is not None and old_service_session_id
+            else None
+        )
         old_service_prefix = (
             self._current.loaded.bindings.backend.service_prefix if self._current.loaded is not None else None
         )
@@ -889,7 +894,9 @@ class AgentLoader:
                     new_storage_enabled=self._current.loaded.bindings.backend.service_session_storage_enabled,
                 ):
                     backend = self._current.loaded.bindings.backend
-                    backend.restore_service_session(old_service_session_id, old_service_prefix)
+                    backend.restore_service_session(
+                        old_service_session_id, old_service_prefix, model=old_service_session_model
+                    )
                 else:
                     self._current.loaded.bindings.backend.service_session_id = ""
                     await self._bus.publish(

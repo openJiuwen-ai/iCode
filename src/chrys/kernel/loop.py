@@ -92,7 +92,10 @@ from .client import (
     EXHAUSTION_TAIL_KWARG,
     PreparedRequestObserver,
     _wire_message_view,
+    apply_conversation_model,
+    clear_conversation_handles,
     resolve_storage_mode_and_handles,
+    snapshot_request_fields,
     start_with_wire_progress,
 )
 from .compaction import ContextOverflowSink
@@ -711,17 +714,26 @@ def _update_continuation_state(
     options: dict[str, Any] | None = None,
 ) -> None:
     """Update in-flight and persisted continuation state from a response."""
-    conversation_id = response.conversation_id
+    conversation_id = response.conversation_id or response._chrys_tool_continuation_id
     if conversation_id is None:
         return
 
+    if options is not None and response._chrys_conversation_model and not response.has_internal_conversation_id():
+        # Tool results belong to the response that issued the calls. A handle
+        # from the initial request (even a nested null) would override its ID
+        # when the SDK merges extra_body. Only change the loop's own copy.
+        clear_conversation_handles(options)
     _update_conversation_id(kwargs, conversation_id, options)
-    if (
-        session is not None
-        and not response.has_internal_conversation_id()
-        and session.service_session_id != conversation_id
-    ):
-        session.service_session_id = conversation_id
+    if response.has_internal_conversation_id():
+        return
+    if options is not None:
+        apply_conversation_model(options, conversation_id, response._chrys_conversation_model)
+    if session is not None:
+        if response.conversation_id:
+            session.service_session_id = conversation_id
+            session.service_session_model = response._chrys_conversation_model
+        elif session.service_session_id == conversation_id:
+            session.service_session_id = None
 
 
 def _clear_internal_conversation_id(response: ChatResponse) -> ChatResponse:
@@ -1186,6 +1198,7 @@ class _WireCaller:
         # response), so the first tracked value — including a terminal
         # ``None`` — must always be applied, never swallowed by dedupe.
         self._last_tracked_continuation_token: Any = _UNTRACKED
+        self.local_after: str | None = None
         self._attempt_snapshot: RequestEvidenceSnapshot | None = None
         self._active_continuation_snapshot: RequestEvidenceSnapshot | None = None
         self._last_landed_snapshot: RequestEvidenceSnapshot | None = None
@@ -1273,6 +1286,9 @@ class _WireCaller:
         # views share the wrapper's additional_properties dict, which is
         # how compaction exclusion flags reach stored history.
         wire_view = [_wire_message_view(m) for m in prepped]
+        if self.local_after:
+            for message in wire_view:
+                message._chrys_local_after = self.local_after
         client_kwargs = self._trajectory.begin_exchange(self._client_kwargs)
         if exhaustion_tail:
             # Every request of the tail's logical call carries it: its polls, retries and stall fallback too.
@@ -2076,7 +2092,10 @@ class _LoopRun:
             self._options["tool_choice"] = None
 
     def _queue_batch(self, response: ChatResponse) -> None:
-        if response.conversation_id is not None:
+        if response.conversation_id is not None or response._chrys_tool_continuation_id is not None:
+            # After a poll with storage off, later tool batches are local
+            # even though we still send the original stored prefix.
+            self._wire.local_after = response._chrys_tool_continuation_id
             # Conversation APIs already hold the function-call message;
             # send only the new result message.
             self._prepped_messages.clear()
@@ -2527,7 +2546,7 @@ class ToolLoopLayer:
         """
         # Merge the middleware kwarg with the
         # client_kwargs channel, split chat vs function, pop per-run state.
-        effective_client_kwargs = dict(client_kwargs) if client_kwargs is not None else {}
+        effective_client_kwargs = snapshot_request_fields(client_kwargs)
         if middleware is not None:
             existing = effective_client_kwargs.get("middleware")
             effective_client_kwargs["middleware"] = [
@@ -2562,7 +2581,7 @@ class ToolLoopLayer:
         if options and (additional_opts := options.get("additional_function_arguments")):
             additional_function_arguments.update(additional_opts)
 
-        mutable_options: dict[str, Any] = dict(options) if options else {}
+        mutable_options = snapshot_request_fields(options)
         # Tool-invocation-only key; not recognized by chat service APIs.
         mutable_options.pop("additional_function_arguments", None)
         # Run-local mutable tools list (progressive tool exposure): fresh list so
@@ -2579,6 +2598,11 @@ class ToolLoopLayer:
             force_stateless = bool(self.FORCES_STATELESS)
         except AttributeError:
             force_stateless = False
+        # Direct callers can supply a live session without going through Agent.run.
+        if invocation_session is not None and not force_stateless:
+            apply_conversation_model(
+                mutable_options, invocation_session.service_session_id, invocation_session.service_session_model
+            )
         storage = resolve_storage_mode_and_handles(
             mutable_options,
             stores_by_default=stores_by_default,

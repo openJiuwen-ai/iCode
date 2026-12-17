@@ -401,6 +401,16 @@ def test_lowercase_kept_escape_does_not_derail_boundary_alignment() -> None:
     assert link_span.style.meta == {"@click": "link('http://e.com/a%2cb')"}
 
 
+def test_inline_link_retains_source_when_href_and_display_both_change_length() -> None:
+    """The encoded comma belongs to the link, the literal comma to the prose."""
+    content = _parse_inline("前缀 https://例え.jp/a%EF%BC%8Cb\uff0c后文")
+
+    assert content.plain == "前缀 https://例え.jp/a\uff0cb\uff0c后文"
+    (span,) = content.spans
+    assert (span.start, span.end) == (len("前缀 "), len("前缀 https://例え.jp/a\uff0cb"))
+    assert span.style.link == "https://xn--r8jz45g.jp/a%EF%BC%8Cb"
+
+
 def test_punycode_host_still_splits_at_a_literal_boundary() -> None:
     """A source-punycode host renders decoded; the path is still aligned and split."""
     content = _parse_inline("http://xn--r8jz45g.jp/x\uff0c后文")

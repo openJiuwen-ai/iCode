@@ -274,11 +274,11 @@ def _select_union_variant(
     elif isinstance(marker, int | float):
         # Numeric discriminator values appear as numbers in ``loc`` but as
         # strings in the JSON-schema ``discriminator.mapping``. Boolean tags
-        # surface as ``1``/``0`` in ``loc`` while the mapping uses
-        # ``"True"``/``"False"``.
+        # surface as ``1``/``0`` in ``loc``. Pydantic 2.14 uses JSON booleans
+        # in mapping keys ("true"/"false"), earlier versions used Python spelling.
         mapping_keys = [str(marker)]
         if marker in (0, 1):
-            mapping_keys.append(str(bool(marker)))
+            mapping_keys.extend((str(bool(marker)), json.dumps(bool(marker))))
     else:
         return None
     discriminator = union_schema.get("discriminator")

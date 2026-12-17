@@ -1353,7 +1353,7 @@ async def test_shadow_debug_and_exception_records_are_safe_for_otlp(monkeypatch,
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
     monkeypatch.setenv("no_grpc_proxy", "127.0.0.1")
     # The actual handler uses its explicit provider. Avoid changing the SDK's set-once global.
-    monkeypatch.setattr("opentelemetry._logs.set_logger_provider", lambda provider: None)
+    monkeypatch.setattr("opentelemetry.logs.set_logger_provider", lambda provider: None)
     assert otel.setup_otel(Settings(otel_enabled=True, otel_sensitive_data=False)) is not None
     provider = otel._INSTALLED_LOGGER_PROVIDER
     assert TELEMETRY_GATE.enabled and not TELEMETRY_GATE.sensitive_enabled

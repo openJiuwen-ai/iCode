@@ -50,6 +50,34 @@ def _client(*, retrieve: object, create: object | None = None) -> tuple[Response
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("source", ["create", "retrieve"])
+@pytest.mark.parametrize("model", [None, "", "bad\x00id", "bad\udcff"])
+async def test_bare_client_rejects_invalid_routes_before_sending(stream: bool, source: str, model: object) -> None:
+    client, retrieve, create = _client(retrieve=None)
+    options = (
+        {"extra_body": {"model": model}}
+        if source == "create"
+        else {"continuation_token": {"response_id": "resp_bg", "request_model": model}}
+    )
+    with pytest.raises(ValueError, match=r"extra_body\.model|Model ID"):
+        result = client.get_response([Message("user", ["Hi"])], stream=stream, options=options)
+        await (result.get_final_response() if stream else result)
+    create.assert_not_awaited()
+    retrieve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_bare_client_can_retrieve_legacy_token_without_a_configured_model() -> None:
+    client, retrieve, _ = _client(retrieve=_raw(_response(response_id="resp_bg", status="in_progress")))
+    client = ResponsesApiClient(sdk_client=client.sdk_client)
+    token = {"response_id": "resp_bg"}
+    response = await client.get_response([Message("user", ["continue"])], options={"continuation_token": token})
+    retrieve.assert_awaited_once_with("resp_bg")
+    assert response.continuation_token == token
+
+
+@pytest.mark.asyncio
 async def test_background_continuation_retrieves_and_preserves_pending_token() -> None:
     client, retrieve, _create = _client(retrieve=_raw(_response(response_id="resp-pending", status="in_progress")))
     options = {
@@ -60,7 +88,7 @@ async def test_background_continuation_retrieves_and_preserves_pending_token() -
     response = await client._inner_get_response(messages=[Message("user", ["continue"])], options=options)
 
     retrieve.assert_awaited_once_with("resp-pending")
-    assert response.continuation_token == {"response_id": "resp-pending"}
+    assert response.continuation_token == {"response_id": "resp-pending", "request_model": "gpt-test"}
     assert options["continuation_token"] == {"response_id": "resp-pending"}
 
 

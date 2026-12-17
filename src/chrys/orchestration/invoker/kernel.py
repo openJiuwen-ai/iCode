@@ -287,14 +287,21 @@ class KernelConversation:
         self.session.service_session_id = value or None
 
     @property
+    def service_session_model(self) -> str | None:
+        return self.session.service_session_model
+
+    @property
     def service_prefix(self) -> ServicePrefixState | None:
         return self.session.service_prefix
 
-    def restore_service_session(self, handle: str, prefix: ServicePrefixState | None = None) -> None:
-        """Restore the handle and any compatible live evidence together."""
+    def restore_service_session(
+        self, handle: str, prefix: ServicePrefixState | None = None, *, model: str | None = None
+    ) -> None:
+        """Restore the handle, its live route and any compatible evidence together."""
         if prefix is not None and (prefix.handle != handle or prefix.scope_fingerprint != self.scope_fingerprint):
             prefix = None
         self.service_session_id = handle
+        self.session.service_session_model = model if handle else None
         self.session.set_service_prefix(prefix)
 
     @property

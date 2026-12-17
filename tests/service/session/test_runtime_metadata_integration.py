@@ -707,9 +707,13 @@ async def test_usage_updates_publish_in_creation_order_with_slow_handlers(
         second = engine.usage_publisher.tail
         assert second is not None and second is not first
 
+        def has_second_waiter(graph: asyncio.FutureCallGraph) -> bool:
+            # Python 3.15 includes gather's intermediate future in the graph.
+            return graph.future is second or any(has_second_waiter(parent) for parent in graph.awaited_by)
+
         def second_waits_on_first() -> bool:
             graph = asyncio.capture_call_graph(first, limit=0)
-            return graph is not None and any(parent.future is second for parent in graph.awaited_by)
+            return graph is not None and has_second_waiter(graph)
 
         # Observe the real await dependency before releasing the slow handler:
         # merely queueing the second task does not prove that ordering holds.

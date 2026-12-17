@@ -44,13 +44,15 @@ In any mode, malformed YAML syntax raises an error naming the file at ordinary a
 
 ## Install the optional parser
 
-`shadow` and `enforce` modes require the pinned parser packages in the same Python 3.14 environment that runs iCode (omitted from standard wheels and offline binaries; not needed in `off` mode):
+`shadow` and `enforce` modes require the pinned parser packages in the same Python environment that runs iCode. Standard wheels and offline binaries omit these packages. The `off` mode does not need them.
+
+The examples use Python 3.14. For a Python 3.15 installation, use `--python 3.15` with uv. The pinned tree-sitter version needs a C compiler to build from source on 3.15.
 
 | Installation | Command |
 | --- | --- |
 | Source checkout | `uv sync --locked`, then run `uv run icode` |
-| uv tool | `uv tool install --reinstall --python 3.14 --with tree-sitter==0.25.1 --with tree-sitter-bash==0.25.1 iCode-TUI` |
-| pipx (with `iCode-TUI` installed) | `pipx inject iCode-TUI "tree-sitter==0.25.1" "tree-sitter-bash==0.25.1"` |
+| uv tool | `uv tool install --reinstall --python 3.14 --with tree-sitter==0.25.2 --with tree-sitter-bash==0.25.1 iCode-TUI` |
+| pipx (with `iCode-TUI` installed) | `pipx inject iCode-TUI "tree-sitter==0.25.2" "tree-sitter-bash==0.25.1"` |
 
 Verify the installed versions in that environment with `python -c "from importlib.metadata import version; print(version('tree-sitter'), version('tree-sitter-bash'))"`.
 

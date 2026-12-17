@@ -60,6 +60,7 @@ class _FakeExecutor:
     def __init__(self) -> None:
         self.history_state: dict = {}
         self.service_session_id = ""
+        self.service_session_model: str | None = None
         self.service_session_storage_enabled = False
         self.service_prefix = None
         self.scope_fingerprint: str | None = None

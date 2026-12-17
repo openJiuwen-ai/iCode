@@ -50,6 +50,7 @@ from chrys.kernel.client import CallUsage
 from chrys.kernel.instrumentation import _stream_abandoned, _stream_error_of
 from chrys.kernel.types import ChatResponse, Message, ResponseStream
 from chrys.service.agent_middleware.events.intermediate_text import intermediate_text_contents
+from chrys.service.llm.request_fields import reportable_model
 from chrys.service.llm.request_tracking import REQUEST_ATTEMPT_ID_METADATA, RequestTracking
 from chrys.service.session.message_metadata import stamp_message_response_timing
 from chrys.service.trajectory.revisions import record_context_revision
@@ -207,14 +208,12 @@ def exchange_request_facts(options: Mapping[str, Any], *, stream: bool) -> dict[
         if options.get("continuation_token") is not None
         else ContinuationMode.NONE,
     }
-    # Bounded like the response's own model identifier: a per-request override
-    # comes from a profile's unrestricted chat options, and one long enough to
-    # push the line past the writer's budget would turn this start marker into
-    # a gap while the terminal — which carries the profile's model — still
-    # landed, leaving a close with nothing it closes.
-    request_model = _bounded_opaque_id(options.get("model"))
-    if request_model is not None:
-        facts["request_model"] = request_model
+    # Model names may contain Unicode spaces and joiners. Bound the field like
+    # response_model without applying the printable-only rule for response_id.
+    # An explicit None masks the profile model when the wire client rejected the ID.
+    if "model" in options:
+        model = reportable_model(options["model"])
+        facts["request_model"] = model[:_OPAQUE_ID_LIMIT] if model is not None else None
     return facts
 
 

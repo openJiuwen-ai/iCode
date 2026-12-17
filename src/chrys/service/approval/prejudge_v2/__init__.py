@@ -460,7 +460,7 @@ def _ensure_bash_parser() -> None:
         Parser(_language())
     except Exception as exc:
         raise RuntimeError(
-            "Enabled pre-judge requires tree-sitter==0.25.1 and tree-sitter-bash==0.25.1 with a compatible Bash grammar"
+            "Enabled pre-judge requires tree-sitter==0.25.2 and tree-sitter-bash==0.25.1 with a compatible Bash grammar"
         ) from exc
 
 
@@ -548,7 +548,7 @@ def load_policy(path: Path, *, report_shadow_failure: bool = False) -> Policy:
         detail = "Could not read UTF-8 policy"
     except RuntimeError:
         parser_failure = True
-        detail = "Parser unavailable; check tree-sitter==0.25.1 and tree-sitter-bash==0.25.1"
+        detail = "Parser unavailable; check tree-sitter==0.25.2 and tree-sitter-bash==0.25.1"
     except Exception:
         detail = "Could not validate policy"
     # Startup callers can log the exception. Keep parser and YAML internals out of its chain.
