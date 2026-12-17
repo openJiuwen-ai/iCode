@@ -3140,8 +3140,15 @@
       ]
     },
     "chrys.orchestration.workflows.agent_archive": {
+      "AgentNodeArchive._add_usage_tokens_record": [
+        ["thread_pool", "await asyncio.to_thread(self._add_usage_tokens_sync, attempt, delta_tokens)", "unresolved"]
+      ],
       "AgentNodeArchive._write_record": [
         ["thread_pool", "await asyncio.to_thread(self._write_snapshot, attempt, envelope)", "unresolved"]
+      ],
+      "AgentNodeArchive.add_usage_tokens": [
+        ["sync_primitive", "async with self._lock", "unresolved"],
+        ["wrapper", "await finish_close(asyncio.create_task(self._add_usage_tokens_record(attempt, delta_tokens)))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "AgentNodeArchive.write": [
         ["sync_primitive", "async with self._lock", "unresolved"],
@@ -3451,7 +3458,8 @@
       "LoopActivationCheckpoint._run_async_rollback": [
         ["thread_pool", "await asyncio.to_thread(rollback_spill_records, self.resources.session_dir, self.resources.spill_quota, directory_prefix=self.parts.spill_record_dir, keep_record_keys=self.spill_record_keys)", "unresolved"],
         ["awaitable", "await scope.rollback_activation(origin, inputs=(seed_item_id,))", "unresolved"],
-        ["awaitable", "await self.resources.usage_publisher.drain()", "unresolved"]
+        ["awaitable", "await self.resources.usage_publisher.drain()", "unresolved"],
+        ["awaitable", "await archive.add_usage_tokens(archive_attempt, delta_tokens)", "unresolved"]
       ],
       "LoopActivationCheckpoint.drain_rollback": [
         ["wrapper", "await finish_close(task)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
@@ -3482,7 +3490,7 @@
         ["wrapper", "await finish_close(self._close_task)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "StagedLoopCommit.rollback": [
-        ["awaitable", "await self.checkpoint.rollback(self.origin, seed_item_id=self.seed_item_id)", "unresolved"]
+        ["awaitable", "await self.checkpoint.rollback(self.origin, seed_item_id=self.seed_item_id, archive=self.archive, archive_attempt=self.archive_attempt)", "unresolved"]
       ],
       "_ActivePassRouter.begin": [
         ["awaitable", "await callbacks.observer.begin(request, resources)", "unresolved"]

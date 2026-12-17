@@ -39,6 +39,7 @@ from chrys.orchestration.workflows.agent_node_build import (
 from chrys.service.context.compaction.spill import rollback_spill_records
 from chrys.service.context.providers.history import CompressibleHistoryProvider
 from chrys.service.session.sub_agent_logs import SubAgentLogStats
+from chrys.service.workflows.store import WorkflowStorageFailed
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -47,18 +48,45 @@ if TYPE_CHECKING:
     from chrys.foundation.retry import HistorySnapshot
     from chrys.kernel import AgentResponse, ChatResponse
     from chrys.orchestration.invoker.content_projection import ContentProjector
+    from chrys.orchestration.workflows.agent_archive import AgentNodeArchive
     from chrys.service.approval.policy import ApprovalMode
     from chrys.service.workflows.admission import AgentBinding
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True, slots=True)
 class _ActivationMetering:
-    """Activation-scoped side-call metering that outlives pass detach until commit/discard."""
+    """Activation-scoped side-call metering that outlives pass detach until commit/discard.
 
-    side_call_usage: Callable[[Mapping[str, Any]], None]
-    recall_usage: Callable[[Mapping[str, Any]], None]
+    Only invoked when the active pass callbacks are detached (e.g. during post-attempt
+    ``LOOP_NO_VALUE`` rollback), so ``_detached_usage_tokens`` tracks exactly the delta
+    that has not yet been persisted in the activation's node archive.
+    """
+
+    __slots__ = ("_detached_usage_tokens", "_recall_usage", "_side_call_usage")
+
+    def __init__(
+        self,
+        *,
+        side_call_usage: Callable[[Mapping[str, Any]], None],
+        recall_usage: Callable[[Mapping[str, Any]], None],
+    ) -> None:
+        self._side_call_usage = side_call_usage
+        self._recall_usage = recall_usage
+        self._detached_usage_tokens = 0
+
+    def side_call_usage(self, usage_details: Mapping[str, Any]) -> None:
+        self._side_call_usage(usage_details)
+        self._detached_usage_tokens += max(0, int(usage_details.get("total_token_count") or 0))
+
+    def recall_usage(self, usage_details: Mapping[str, Any]) -> None:
+        self._recall_usage(usage_details)
+        self._detached_usage_tokens += max(0, int(usage_details.get("total_token_count") or 0))
+
+    def take_detached_usage_tokens(self) -> int:
+        tokens = self._detached_usage_tokens
+        self._detached_usage_tokens = 0
+        return tokens
 
 
 class _ActivePassRouter:
@@ -251,6 +279,7 @@ class LoopActivationCheckpoint:
     spill_record_keys: frozenset[tuple[str, str]] | None
     warning_armed: bool = True
     detach_metering: Callable[[], None] | None = None
+    take_detached_usage_tokens: Callable[[], int] | None = None
     _active: bool = True
     _turn_open: bool = True
     _rollback_task: asyncio.Task[None] | None = None
@@ -277,8 +306,15 @@ class LoopActivationCheckpoint:
         self._turn_open = False
         self.parts.approval.end_turn()
 
-    async def _run_async_rollback(self, origin: InvocationOrigin, *, seed_item_id: str) -> None:
-        spill_error: Exception | None = None
+    async def _run_async_rollback(
+        self,
+        origin: InvocationOrigin,
+        *,
+        seed_item_id: str,
+        archive: AgentNodeArchive | None = None,
+        archive_attempt: int | None = None,
+    ) -> None:
+        primary_error: Exception | None = None
         if (
             self.resources.spill_quota is not None
             and self.parts.spill_record_dir is not None
@@ -293,31 +329,70 @@ class LoopActivationCheckpoint:
                     keep_record_keys=self.spill_record_keys,
                 )
             except Exception as exc:
-                spill_error = exc
+                primary_error = exc
         if (scope := self.parts.backend.owner.extension_scope) is not None:
             try:
                 await scope.rollback_activation(origin, inputs=(seed_item_id,))
             except Exception as exc:
-                if spill_error is None:
-                    raise
-                summary = format_exception_log_summary(exc)
-                logger.warning(
-                    "workflow loop node %s: extension rollback failed after spill rollback error: %s",
-                    self.session.node_id,
-                    summary,
-                )
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug(
-                        "workflow loop node %s: extension rollback traceback:\n%s",
+                if primary_error is None:
+                    primary_error = exc
+                else:
+                    summary = format_exception_log_summary(exc)
+                    logger.warning(
+                        "workflow loop node %s: extension rollback failed after spill rollback error: %s",
                         self.session.node_id,
-                        format_exception_traceback_for_log(exc, summary=summary),
+                        summary,
                     )
+                    if logger.isEnabledFor(logging.DEBUG):
+                        logger.debug(
+                            "workflow loop node %s: extension rollback traceback:\n%s",
+                            self.session.node_id,
+                            format_exception_traceback_for_log(exc, summary=summary),
+                        )
             finally:
                 await self.resources.usage_publisher.drain()
-        if spill_error is not None:
-            raise spill_error
+                delta_tokens = self.take_detached_usage_tokens() if self.take_detached_usage_tokens is not None else 0
+                if archive is not None and archive_attempt is not None and delta_tokens > 0:
+                    try:
+                        await archive.add_usage_tokens(archive_attempt, delta_tokens)
+                    except Exception as exc:
+                        if primary_error is None:
+                            primary_error = exc
+                        elif isinstance(exc, WorkflowStorageFailed) and not isinstance(
+                            primary_error, WorkflowStorageFailed
+                        ):
+                            summary = format_exception_log_summary(primary_error)
+                            logger.warning(
+                                "workflow loop node %s: rollback error superseded by archive usage storage failure: %s",
+                                self.session.node_id,
+                                summary,
+                            )
+                            primary_error = exc
+                        else:
+                            summary = format_exception_log_summary(exc)
+                            logger.warning(
+                                "workflow loop node %s: failed to record rollback extension usage in node archive: %s",
+                                self.session.node_id,
+                                summary,
+                            )
+                            if logger.isEnabledFor(logging.DEBUG):
+                                logger.debug(
+                                    "workflow loop node %s: archive usage update traceback:\n%s",
+                                    self.session.node_id,
+                                    format_exception_traceback_for_log(exc, summary=summary),
+                                )
+        if primary_error is not None:
+            raise primary_error
 
-    async def rollback(self, origin: InvocationOrigin, *, seed_item_id: str, reopen_attempt: bool = False) -> None:
+    async def rollback(
+        self,
+        origin: InvocationOrigin,
+        *,
+        seed_item_id: str,
+        reopen_attempt: bool = False,
+        archive: AgentNodeArchive | None = None,
+        archive_attempt: int | None = None,
+    ) -> None:
         """Restore history, discard failed folds, roll back Phase-4 spills cancel-safely, and invalidate extensions.
 
         When *reopen_attempt* is true (an outgoing-edge failure restarting the
@@ -331,7 +406,12 @@ class LoopActivationCheckpoint:
         self.parts.history.recorder.reset()
         self.parts.reminder.sources.context_warning.restore_armed(self.warning_armed)
         task = asyncio.create_task(
-            self._run_async_rollback(origin, seed_item_id=seed_item_id),
+            self._run_async_rollback(
+                origin,
+                seed_item_id=seed_item_id,
+                archive=archive,
+                archive_attempt=archive_attempt,
+            ),
             name=f"chrys.workflow.activation_rollback.{self.session.node_id}",
         )
         self._rollback_task = task
@@ -350,6 +430,8 @@ class LoopActivationCheckpoint:
         usage: Mapping[str, Any],
         origin: InvocationOrigin,
         seed_item_id: str,
+        archive: AgentNodeArchive | None = None,
+        archive_attempt: int | None = None,
     ) -> StagedLoopCommit:
         """End this node's own temporary sandbox grants and stage multi-turn settlement for the loop barrier."""
         self.end_turn()
@@ -359,6 +441,8 @@ class LoopActivationCheckpoint:
             usage=dict(usage),
             origin=origin,
             seed_item_id=seed_item_id,
+            archive=archive,
+            archive_attempt=archive_attempt,
         )
 
     def _finish_activation(self) -> bool:
@@ -401,6 +485,8 @@ class StagedLoopCommit:
     usage: dict[str, Any]
     origin: InvocationOrigin
     seed_item_id: str
+    archive: AgentNodeArchive | None = None
+    archive_attempt: int | None = None
 
     def commit(self) -> None:
         self.checkpoint.commit(activation_id=self.activation_id, usage=self.usage)
@@ -409,7 +495,12 @@ class StagedLoopCommit:
         if not self.checkpoint.is_active:
             return
         try:
-            await self.checkpoint.rollback(self.origin, seed_item_id=self.seed_item_id)
+            await self.checkpoint.rollback(
+                self.origin,
+                seed_item_id=self.seed_item_id,
+                archive=self.archive,
+                archive_attempt=self.archive_attempt,
+            )
         finally:
             self.checkpoint.discard()
 
@@ -576,6 +667,7 @@ class LoopNodeSession:
                 spill_record_keys=spill_record_keys,
                 warning_armed=parts.reminder.sources.context_warning.armed,
                 detach_metering=lambda: self._router.detach_metering(metering),
+                take_detached_usage_tokens=metering.take_detached_usage_tokens,
             )
             conversation_unbind = conversation.bind_operation(operation)
         except BaseException:

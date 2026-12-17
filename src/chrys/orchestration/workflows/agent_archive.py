@@ -13,6 +13,7 @@ from typing import Any
 
 from chrys.foundation.util.once_close import finish_close
 from chrys.service.session.sub_agent_logs import (
+    MAX_SUB_AGENT_AUDIT_BYTES,
     SUB_AGENT_TRANSCRIPT_OCCURRENCE_IDENTITY,
     SubAgentLogStats,
     serialized_history_has_occurrence_ids,
@@ -24,6 +25,8 @@ from chrys.service.workflows.store import (
     WorkflowRunStore,
     WorkflowStorageFailed,
     node_stderr_path,
+    node_value_path,
+    read_json_object,
 )
 
 logger = logging.getLogger(__name__)
@@ -101,6 +104,38 @@ class AgentNodeArchive:
                     attempt,
                     exc_info=True,
                 )
+
+    async def add_usage_tokens(self, attempt: int, delta_tokens: int) -> None:
+        """Fold post-attempt side-call tokens into both the session archive and its usage summary."""
+        if delta_tokens <= 0:
+            return
+        async with self._lock:
+            try:
+                await finish_close(asyncio.create_task(self._add_usage_tokens_record(attempt, delta_tokens)))
+            except (WorkflowStorageFailed, OSError, KeyError, TypeError, ValueError) as exc:
+                raise WorkflowStorageFailed(
+                    f"Agent archive for {self._activation_id} attempt {attempt} could not be updated: {exc}"
+                ) from exc
+
+    async def _add_usage_tokens_record(self, attempt: int, delta_tokens: int) -> None:
+        await asyncio.to_thread(self._add_usage_tokens_sync, attempt, delta_tokens)
+
+    def _add_usage_tokens_sync(self, attempt: int, delta_tokens: int) -> None:
+        path = node_value_path(self._store.run_dir, self._activation_id, attempt, NODE_RECORD_SESSION)
+        envelope = read_json_object(path, MAX_SUB_AGENT_AUDIT_BYTES)
+        meta = envelope.get("meta")
+        if (
+            not isinstance(meta, dict)
+            or meta.get("record_type") != "workflow_node_session"
+            or meta.get("activation_id") != self._activation_id
+            or type(meta.get("attempt")) is not int
+            or meta.get("attempt") != attempt
+        ):
+            raise ValueError("Workflow node session identity does not match its attempt")
+        raw_total = meta.get("total_usage_tokens")
+        current = raw_total if type(raw_total) is int and raw_total >= 0 else 0
+        meta["total_usage_tokens"] = current + delta_tokens
+        self._write_snapshot(attempt, envelope)
 
     async def _write_record(self, attempt: int, envelope: dict[str, Any]) -> None:
         await asyncio.to_thread(self._write_snapshot, attempt, envelope)

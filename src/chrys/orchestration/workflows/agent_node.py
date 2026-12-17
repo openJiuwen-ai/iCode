@@ -337,6 +337,8 @@ class WorkflowAgentShell:
                 usage=self._last_usage_details,
                 origin=self.origin,
                 seed_item_id=self._seed_item_id,
+                archive=self._archive,
+                archive_attempt=self._archive_attempt,
             )
         return None
 

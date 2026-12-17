@@ -749,6 +749,7 @@ async def test_loop_no_value_rollback_continues_remaining_nodes_when_first_node_
         *,
         seed_item_id: str,
         reopen_attempt: bool = False,
+        **kwargs: Any,
     ) -> None:
         node_id = self.session.node_id
         rollback_started.append(node_id)
@@ -761,7 +762,7 @@ async def test_loop_no_value_rollback_continues_remaining_nodes_when_first_node_
             orig_restore(snapshot, discard_published_folds=discard_published_folds)
 
         monkeypatch.setattr(self.parts.backend, "restore", _tracked_restore)
-        await orig_checkpoint_rollback(self, origin, seed_item_id=seed_item_id, reopen_attempt=reopen_attempt)
+        await orig_checkpoint_rollback(self, origin, seed_item_id=seed_item_id, reopen_attempt=reopen_attempt, **kwargs)
         rollback_succeeded.append(node_id)
 
     def _track_unexpected_failure(self: runner_module.WorkflowRunner, message: str) -> None:
@@ -1302,6 +1303,7 @@ async def on_change(event):
         usage: Any,
         origin: InvocationOrigin,
         seed_item_id: str,
+        **kwargs: Any,
     ) -> StagedLoopCommit:
         assert self.resources.spill_quota is not None and self.parts.spill_record_dir is not None
         group = ScopedGroup(
@@ -1322,7 +1324,9 @@ async def on_change(event):
             round_number=1,
             session_id="sess-tombstone",
         )
-        return orig_stage(self, activation_id=activation_id, usage=usage, origin=origin, seed_item_id=seed_item_id)
+        return orig_stage(
+            self, activation_id=activation_id, usage=usage, origin=origin, seed_item_id=seed_item_id, **kwargs
+        )
 
     def _fail_tombstone(root: Path, payload: dict[str, Any], relative_path: str) -> None:
         if payload.get("tombstone") is True:
@@ -1696,3 +1700,35 @@ async def on_change(event):
     assert recorded_turn_usages[0]["output_token_count"] == 30
     assert recorded_turn_usages[0]["total_token_count"] == 230
     assert main_events[1].total_session_tokens == 120 + 18 + 230
+
+    # Read back both persisted node archives: the rolled-back activation includes the +18 rollback extension spend
+    # in its cumulative usage_tokens (138) while keeping context_tokens (120) untouched; retry stays 230 / 230.
+    from chrys.service.workflows.transcript import read_node_transcript, read_node_usage
+
+    assert host.workflow_session_dir is not None
+    run_directory = run_dir(host.workflow_session_dir, result.run_id)
+    coder_activations: list[tuple[str, int]] = []
+    for record in read_run_events(run_directory).events:
+        if record.event_type != RunRecord.NODE_STATE:
+            continue
+        payload = record.payload
+        if payload.get("node") == "coder" and payload.get("state") == "completed":
+            pair = (str(payload["activation"]), int(payload["attempt"]))
+            if pair not in coder_activations:
+                coder_activations.append(pair)
+    assert len(coder_activations) == 2
+
+    first_usage = read_node_usage(run_directory, *coder_activations[0])
+    first_transcript = read_node_transcript(run_directory, *coder_activations[0])
+    retry_usage = read_node_usage(run_directory, *coder_activations[1])
+    retry_transcript = read_node_transcript(run_directory, *coder_activations[1])
+    assert first_usage is not None and first_transcript is not None
+    assert retry_usage is not None and retry_transcript is not None
+
+    assert first_usage.usage_tokens == 138
+    assert first_transcript.usage.usage_tokens == 138
+    assert first_transcript.context_tokens == 120
+    assert retry_usage.usage_tokens == 230
+    assert retry_transcript.usage.usage_tokens == 230
+    assert retry_transcript.context_tokens == 230
+    assert first_usage.usage_tokens + retry_usage.usage_tokens == runtime_meta.total_session_tokens == 368
