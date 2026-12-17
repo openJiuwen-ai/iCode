@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
@@ -483,7 +484,8 @@ class TestMutationTrackerCrossToolScenarios:
         snaps = tracker.get_file_edit_snapshots()
         assert snaps == [("v0", "v1"), ("v1", "v2"), ("v2", "v3")]
 
-    def test_edit_then_shell_delete(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("recreated", [False, True])
+    def test_edit_then_shell_delete(self, tmp_path: Path, recreated: bool) -> None:
         """Edit a file, then shell-delete it: delete's before = edit's after."""
         f = tmp_path / "doomed.py"
         f.write_text("original", encoding="utf-8")
@@ -512,10 +514,18 @@ class TestMutationTrackerCrossToolScenarios:
         assert summary[norm].before is not None  # had content before turn
         assert summary[norm].after is None  # deleted (no record_after for shell)
 
-        # Rollback restores to pre-turn state (original)
-        f.write_text("should be overwritten", encoding="utf-8")  # simulate something
-        tracker.rollback(1)
-        assert f.read_text(encoding="utf-8") == "original"
+        if recreated:
+            f.write_bytes(b"user")
+        recovery = []
+        tracker.rollback(1, recovery_paths=recovery)
+        if recreated:
+            assert f.read_bytes() == b"user"
+            from pathlib import Path
+
+            assert (Path(recovery[0]) / "0").read_bytes() == b"original"
+        else:
+            assert f.read_bytes() == b"original"
+            assert not recovery
 
     def test_write_new_file_then_shell_move(self, tmp_path: Path) -> None:
         """Create file via write_file, then mv via shell."""
@@ -999,11 +1009,13 @@ class TestMutationTrackerRollback:
                 super().__init__(base)
                 self.calls = 0
 
-            def restore(self, snapshot, *, content: bytes | None = None):
+            def restore(
+                self, snapshot, *, content: bytes | None = None, before_write: Callable[[], None] | None = None
+            ):
                 self.calls += 1
                 if self.calls == 1:
                     raise RuntimeError("simulated unexpected failure")
-                return super().restore(snapshot, content=content)
+                return super().restore(snapshot, content=content, before_write=before_write)
 
         store = _FlakyStore(tmp_path)
         tracker = MutationTracker(store)

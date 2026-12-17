@@ -394,35 +394,30 @@ def test_read_content_returns_none_when_blob_missing(store: SnapshotStore, tmp_p
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="symlink needs admin on Windows")
-def test_restore_write_branch_symlink_unlink_oserror(
+def test_restore_write_branch_symlink_replace_oserror(
     store: SnapshotStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Symlink pre-unlink fails → FAILED with reason (write-branch)."""
+    """A failed replacement keeps the symlink and its referent intact."""
+    from unittest.mock import create_autospec
+
+    from chrys.service.mutations import store as store_module
+
     real = tmp_path / "real.txt"
     real.write_text("original")
     snap = store.save(str(real), period_index=1)
 
-    # Replace the file with a symlink so the write-branch hits the
-    # "unlink symlink before restore" path.
     real.unlink()
     dest = tmp_path / "dest.txt"
     dest.write_text("elsewhere")
     real.symlink_to(dest)
 
-    # Patch unlink to raise OSError ONLY on symlinks (so fixture teardown
-    # still works).
-    original_unlink = Path.unlink
-
-    def _selective_boom(self: Path, missing_ok: bool = False) -> None:
-        if self.is_symlink():
-            raise OSError("link locked")
-        return original_unlink(self, missing_ok=missing_ok)
-
-    monkeypatch.setattr(Path, "unlink", _selective_boom)
-
+    replace = create_autospec(store_module.replace_with_retry, side_effect=OSError("link locked"))
+    monkeypatch.setattr(store_module, "replace_with_retry", replace)
     result = store.restore(snap)
     assert result.outcome is RestoreOutcome.FAILED
     assert "link locked" in (result.reason or "")
+    assert real.is_symlink() and real.resolve() == dest
+    assert dest.read_text(encoding="utf-8") == "elsewhere"
 
 
 # ── remove_blobs / remove_all ──────────────────────────────────────────

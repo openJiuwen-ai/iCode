@@ -936,7 +936,10 @@ class MainScreenViewAdapter:
             await self._screen.query_one(ChatPanel).add_error_notice(message, action_label=action_label)
 
     async def add_system(self, text: str, *, key: str | None = None) -> None:
-        await self._screen.query_one(ChatPanel).add_system(text, key=key)
+        if not self._screen.is_mounted:
+            return
+        with contextlib.suppress(NoMatches):
+            await self._screen.query_one(ChatPanel).add_system(text, key=key)
 
     async def update_system(self, key: str, text: str) -> None:
         await self._screen.query_one(ChatPanel).update_system(key, text)

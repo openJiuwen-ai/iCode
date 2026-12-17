@@ -19,7 +19,7 @@ from chrys.service.mutations.types import MutationLog, MutationOp, MutationSourc
 
 @pytest.mark.skipif(get_platform().is_windows, reason="symlinks require privileges on Windows")
 @pytest.mark.parametrize("shell_first", [False, True])
-@pytest.mark.parametrize("shell_mode", ["targeted", "git"])
+@pytest.mark.parametrize("shell_mode", ["targeted", "git", "opaque"])
 @pytest.mark.parametrize("resume", [False, True])
 @pytest.mark.parametrize("file_tool", ["edit_file", "write_file"])
 async def test_file_tool_and_shell_alias_edits_restore_the_earliest_content(
@@ -30,7 +30,7 @@ async def test_file_tool_and_shell_alias_edits_restore_the_earliest_content(
     resume: bool,
     file_tool: str,
 ) -> None:
-    if shell_mode == "git":
+    if shell_mode != "targeted":
         real = git_repo_factory(tmp_path / "real")
         child = real / "README.md"
     else:
@@ -45,9 +45,13 @@ async def test_file_tool_and_shell_alias_edits_restore_the_earliest_content(
     store = SnapshotStore(tmp_path / "session")
     tracker = MutationTracker(store)
     tracker.start_turn(1)
-    cwd = str(real if shell_mode == "git" else tmp_path)
+    cwd = str(real if shell_mode != "targeted" else tmp_path)
     for index, is_shell in enumerate([shell_first, not shell_first]):
-        command = "opaque-launcher" if shell_mode == "git" else f"touch alias/{child.name}"
+        command = {
+            "opaque": "opaque-launcher",
+            "git": f"printf 'edit {index}' > {child.name}",
+            "targeted": f"printf 'edit {index}' > alias/{child.name}",
+        }[shell_mode]
         context = await prepare_mutation_tracking(
             tracker,
             "shell" if is_shell else file_tool,
@@ -62,6 +66,13 @@ async def test_file_tool_and_shell_alias_edits_restore_the_earliest_content(
             tracker = MutationTracker.deserialize(tracker.serialize(), store)
     summary = tracker.get_turn_file_summary(1)
     assert set(summary) == {str(child)}
+    if shell_mode == "opaque":
+        recovery = []
+        tracker.rollback_turns({1}, recovery_paths=recovery)
+        assert child.read_bytes() == (b"edit 0" if shell_first else b"edit 1")
+        assert (Path(recovery[0]) / "0").read_bytes() == original
+        assert alias.is_symlink()
+        return
     assert summary[str(child)].before == SnapshotStore.content_hash(original)
     assert summary[str(child)].after == SnapshotStore.content_hash(b"edit 1")
     assert len(tracker.log.snapshots) == 1

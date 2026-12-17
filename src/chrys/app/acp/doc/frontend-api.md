@@ -336,7 +336,13 @@ refresh the plan. If file restoration as a batch or the final save then failed,
 these updates still happen before the RPC returns an error: `data.details` says
 `Rolled back to turn N, but …` and includes readable English per-file results.
 Individual failed/no-op/excluded file results remain successful rollback results
-with advisory details. If client synchronization raises a non-disconnect error
+with advisory details.
+Clients should display `warnings` strings from `session/rollback` and
+`chrys/rollback_result` to the user. When available prior content cannot be restored in place (due to a failed swap, a move of uncertain origin, later edits, or a redirected parent directory), `warnings` reports the folder path of any recovery copies left behind or any failure to create them. Even a successful restore may report the recovery-copy directory for replaced non-empty outputs via `warnings`.
+
+Before rolling back files, `session/rollback` exports recorded non-empty shell outputs that may be overwritten or deleted. It skips any output with another available copy. In `index.json`, `shell_output` set to `true` marks the post-command version. If export fails, file rollback is blocked.
+
+If client synchronization raises a non-disconnect error
 after the rollback reached its target while the connection can still reply (for
 example, history replay fails to read the checkpoint with `PermissionError`),
 stale answer message IDs are cleared and the RPC returns `internal_error`
@@ -376,7 +382,7 @@ All routed through `ext_method`.
 |---|---|---|
 | `session/delete` | `sessionId`, `cwd?` | Delete a saved session scoped to cwd. |
 | `session/inject` | `sessionId`, `text` | Inject a prompt into the active turn. Rejected when no turn is running (use `session/prompt` to start one). |
-| `session/rollback` | `sessionId`, `targetTurn`, `revertChanges?`, `selectedPaths?` | Roll back; replays history + emits `chrys/rollback_result`. When `revertChanges` is `true`, omitting `selectedPaths` (or `null`) reverts all eligible files, `[]` reverts no files, and a non-empty list restricts reversion to those paths. Response/notification carry `rolledBackUserText` (first discarded user prompt, for restoring the composer), `exclusions` (`[{path, reason}]`, reason = `RollbackExclusionReason` value like `"unrestorable"` / `"move_poisoned"`) for files the plan dropped, and advisory `warnings` (strings). If the rollback window encounters `backup_removed` and the request asks to revert files, the RPC rejects with an error before changing files or session state. |
+| `session/rollback` | `sessionId`, `targetTurn`, `revertChanges?`, `selectedPaths?` | Roll back; replays history + emits `chrys/rollback_result`. When `revertChanges` is `true`, omitting `selectedPaths` (or `null`) reverts all eligible files, `[]` reverts no files, and a non-empty list restricts reversion to those paths. Response/notification carry `rolledBackUserText` (first discarded user prompt, for restoring the composer), `exclusions` (`[{path, reason}]`, reason = `RollbackExclusionReason` value like `"unrestorable"` / `"move_poisoned"`) for files the plan dropped, and advisory `warnings` (strings). `unverified_content` leaves the current file untouched when rollback cannot confirm its content came from the recorded shell operation (or when an older session lacks proof), and exports any available prior version for recovery. If the rollback window encounters `backup_removed` and the request asks to revert files, the RPC rejects with an error before changing files or session state. |
 | `session/switch_agent` | `sessionId`, `agentProfile` | Switch active agent profile in-session. Unknown profile → immediate error; switching to the active profile is a no-op (no 60s wait) whose response still carries the live runtime (model/tools/skills), so it won't blank client state. |
 | `session/set_workspace` | `sessionId`, `primaryCwd` | Change primary workspace cwd. `primaryCwd` is validated strictly (must exist + be a directory, resolved absolutely) like `new`/`load`. Soft-restarts the agent and pushes `chrys/runtime_update` (skills/MCP/memory/context may change). A session in a workspace skips the restart when the directory is physically the same. |
 | `session/skip_sleep` | `sessionId`, `callId` | Finish an active `sleep` tool call early. |

@@ -230,17 +230,19 @@ class HookOperation:
         """Return once the operation is invalidated."""
         await self._ended.wait()
 
+    def check_arguments(self, arguments: Any) -> CommitRefusal | None:
+        """Reject stale inputs before observation without claiming the execution."""
+        return self._refusal() or (None if self.matches(arguments) else "changed")
+
     def commit_arguments(self, arguments: Any) -> CommitRefusal | None:
         """Take the right to run the tool with *arguments*; the refusal, or None once taken.
 
         Synchronous: nothing can change the operation between the check and
         the state change. Committed at most once.
         """
-        refusal = self._refusal()
+        refusal = self.check_arguments(arguments)
         if refusal is not None:
             return refusal
-        if not self.matches(arguments):
-            return "changed"
         self._state = "committed"
         return None
 

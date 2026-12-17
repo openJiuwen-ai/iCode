@@ -218,9 +218,17 @@ def _retry_while_held[T](operation: Callable[[], T]) -> T:
     return operation()
 
 
-def replace_with_retry(source: str | os.PathLike[str], target: str | os.PathLike[str]) -> None:
+def replace_with_retry(
+    source: str | os.PathLike[str], target: str | os.PathLike[str], *, before_write: Callable[[], None] | None = None
+) -> None:
     """``os.replace`` that tries again briefly on Windows while the target is held open."""
-    _retry_while_held(lambda: os.replace(source, target))
+
+    def attempt() -> None:
+        if before_write:
+            before_write()
+        os.replace(source, target)
+
+    _retry_while_held(attempt)
 
 
 def unlink_with_retry(path: str | os.PathLike[str]) -> None:

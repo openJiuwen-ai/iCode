@@ -507,20 +507,26 @@ async def test_rollback_reverts_explicit_turn_ids_above_target(
 @pytest.mark.parametrize("target_turn", [0, 1])
 @pytest.mark.parametrize("backup_failure", ["missing", "read_eio", "truncated"])
 @pytest.mark.parametrize("move", [False, True])
-@pytest.mark.parametrize("revert_files", [False, True])
+@pytest.mark.parametrize("selection", ["conversation", "empty", "all"])
 async def test_missing_backups_refuse_before_commit_and_keep_later_turn_recoverable(
     tmp_path: Path,
     target_turn: int,
     monkeypatch: pytest.MonkeyPatch,
     backup_failure: str,
     move: bool,
-    revert_files: bool,
+    selection: str,
     *,
     engine_services,
 ) -> None:
     engine = _make_engine(tmp_path, engine_services=engine_services)
     store = await seed_turns(engine, 3, engine_services=engine_services)
     engine.lifecycle.on_session_restore = fake_restore_factory(engine, store, engine_services=engine_services)
+    # The fake only rebinds history, so no live backend exists for the
+    # post-restore save of the retained-file notice.
+    from unittest.mock import create_autospec
+
+    save = create_autospec(engine.writer.save_current_session, return_value=True)
+    monkeypatch.setattr(engine.writer, "save_current_session", save)
     snapshots = SnapshotStore(tmp_path / "mutation_store")
     tracker = MutationTracker(snapshots)
     a = tmp_path / "a.txt"
@@ -570,12 +576,19 @@ async def test_missing_backups_refuse_before_commit_and_keep_later_turn_recovera
     await _collect_events(engine.event_bus, Warning, warnings)
     await _collect_events(engine.event_bus, RollbackResult, results)
 
-    selected_paths = None if revert_files else []
-    transition_command = UserRollback(target_turn=target_turn, revert_changes=True, selected_paths=selected_paths)
+    transition_command = UserRollback(
+        target_turn=target_turn,
+        revert_changes=selection != "conversation",
+        selected_paths=[] if selection == "empty" else None,
+    )
     await engine._on_user_rollback(transition_command)
 
     assert transition_command.result is not None
-    if not revert_files:
+    if selection == "conversation":
+        if target_turn == 0:
+            save.assert_awaited_once()
+        else:
+            save.assert_not_awaited()
         assert transition_command.result.error is None
         assert engine.session.turn_number == target_turn
         assert destination.read_text(encoding="utf-8") == "A1"

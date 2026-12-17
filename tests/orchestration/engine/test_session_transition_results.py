@@ -201,43 +201,60 @@ async def test_clear_reports_storage_facts(workspace_case, tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("target", [0, 1])
-@pytest.mark.parametrize("failure", ["scan", "plan", "batch"])
-async def test_rollback_file_failure_keeps_details_and_still_opens_target(
+@pytest.mark.parametrize("failure", ["scan", "plan"])
+async def test_rollback_preparation_failure_keeps_session_and_backup(
     workspace_case, tmp_path, monkeypatch, target, failure
 ):
     engine = await workspace_case(tmp_path)
     await ask(engine, "first")
     await ask(engine, "second")
     sid = engine.session_id
-    tracker, _path = _record_turn2_mutation(engine, tmp_path)
+    tracker, path = _record_turn2_mutation(engine, tmp_path)
     if failure == "scan":
-        get_turns = tracker.get_all_turns
-        calls = 0
-
-        def scan():
-            nonlocal calls
-            calls += 1
-            if calls > 1:
-                raise OSError("scan failed")
-            return get_turns()
-
-        monkeypatch.setattr(tracker, "get_all_turns", scan)
-    elif failure == "plan":
+        monkeypatch.setattr(
+            tracker, "get_all_turns", create_autospec(tracker.get_all_turns, side_effect=OSError("scan failed"))
+        )
+    else:
         monkeypatch.setattr(
             tracker,
             "get_rollback_plan_for_turns",
             create_autospec(tracker.get_rollback_plan_for_turns, side_effect=OSError("plan failed")),
         )
-    else:
-        monkeypatch.setattr(
-            tracker, "rollback_turns", create_autospec(tracker.rollback_turns, side_effect=OSError("batch failed"))
-        )
+    command = UserRollback(session_id=sid, target_turn=target, revert_changes=True)
+    async with capture_event_sequence(engine.event_bus, Error, Warning) as broadcasts:
+        await engine.event_bus.publish(command)
+    result = command.result
+    assert result is not None and not result.committed and result.runtime_session_id == sid
+    assert result.error is not None and result.error.code == "rollback_files_failed"
+    assert result.error.message == f"{failure} failed"
+    assert result.rollback is not None and not result.rollback.reached_target
+    assert result.rollback.superseded_turn_ids == []
+    assert broadcasts == []
+    assert engine.current_turn_number == 2
+    assert [m.text for m in engine.history_messages if m.role == "user"] == ["first", "second"]
+    assert path.read_bytes() == b"after"
+    assert engine.mutation_tracker is tracker
+    assert tracker.store.read_content(tracker.get_snapshot(str(path), 2)) == b"before"
+
+
+@pytest.mark.parametrize("target", [0, 1])
+async def test_rollback_batch_failure_keeps_details_and_still_opens_target(
+    workspace_case, tmp_path, monkeypatch, target
+):
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "first")
+    await ask(engine, "second")
+    sid = engine.session_id
+    tracker, _path = _record_turn2_mutation(engine, tmp_path)
+    monkeypatch.setattr(
+        tracker, "rollback_turns", create_autospec(tracker.rollback_turns, side_effect=OSError("batch failed"))
+    )
     command = UserRollback(session_id=sid, target_turn=target, revert_changes=True)
     async with capture_event_sequence(engine.event_bus, Error, Warning) as broadcasts:
         await engine.event_bus.publish(command)
     result = command.result
     assert result is not None and result.committed is True and result.runtime_session_id == sid
-    assert result.error is not None and result.error.message == f"{failure} failed"
+    assert result.error is not None and result.error.message == "batch failed"
     assert result.rollback is not None and result.rollback.reached_target is True
     assert result.rollback.warnings == ["File restoration results are unknown. Check the working files."]
     assert len(result.rollback.superseded_turn_ids) == (2 if target == 0 else 1)
