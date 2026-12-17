@@ -376,7 +376,7 @@ def test_rollback_spill_records_keeps_quota_charged_until_failed_unlink_succeeds
         tmp_path,
         quota,
         directory_prefix=wf_dir.parent,
-        keep_record_ids=(),
+        keep_record_keys=(),
     )
     # Failed unlink: record is hidden from live catalog/pointers, NOT reported removed, and bytes stay charged!
     assert removed == ()
@@ -393,7 +393,7 @@ def test_rollback_spill_records_keeps_quota_charged_until_failed_unlink_succeeds
         tmp_path,
         quota,
         directory_prefix=wf_dir.parent,
-        keep_record_ids=(),
+        keep_record_keys=(),
     )
     assert not file_path.exists()
     assert quota.spent_bytes == 0
@@ -453,7 +453,7 @@ def test_write_spill_batch_drains_pending_unlinks_without_double_reserving_tight
         root,
         quota,
         directory_prefix=wf_dir_1.parent,
-        keep_record_ids=(),
+        keep_record_keys=(),
     )
     assert removed == ()
     assert quota.pending_unlink_paths() == (first.entries[0].relative_path,)
@@ -645,8 +645,9 @@ def test_spill_quota_catalog_root_index_matches_full_scan_across_writes_reclaims
     assert quota.live_record_count(directory_prefix=root_dir, excluded_relative_paths=(main_path,)) == 0
 
     # Rollback removes only the rolled-back record from both the catalog-root index and global mirror.
-    keep_ids = frozenset({quota.catalog_records_under(node_a_dir)[0].record_id})
-    rollback_spill_records(tmp_path, quota, directory_prefix=node_a_dir, keep_record_ids=keep_ids)
+    first_record = quota.catalog_records_under(node_a_dir)[0]
+    keep_keys = frozenset({(first_record.record_id, first_record.relative_path)})
+    rollback_spill_records(tmp_path, quota, directory_prefix=node_a_dir, keep_record_keys=keep_keys)
     assert [r.relative_path for r in quota.catalog_records_under(node_a_dir)] == [a1_path]
     assert quota.live_record_count(directory_prefix=node_a_dir) == 1
     assert [r.relative_path for r in quota.live_catalog_records()] == [main_path, a1_path, b1_path]
@@ -694,7 +695,7 @@ def test_rollback_spill_records_tolerates_projection_io_error_and_fsyncs_directo
     monkeypatch.setattr(spill_module, "_rebuild_manifest_projections", _boom)
     monkeypatch.setattr(spill_module, "_fsync_directory_chains", _spy_fsync)
 
-    removed = rollback_spill_records(tmp_path, quota, directory_prefix=node_dir, keep_record_ids=frozenset())
+    removed = rollback_spill_records(tmp_path, quota, directory_prefix=node_dir, keep_record_keys=frozenset())
     assert removed == (record_rel,)
     assert not (tmp_path / record_rel).exists()
     assert quota.live_record_count(directory_prefix=node_dir) == 0
@@ -752,7 +753,7 @@ def test_incremental_scoped_catalog_projections_do_not_scan_full_session_catalog
     )
     assert (tmp_path / sub_dir.parent / "catalog.jsonl").is_file()
 
-    rollback_spill_records(tmp_path, quota, directory_prefix=wf_dir.parent, keep_record_ids=frozenset())
+    rollback_spill_records(tmp_path, quota, directory_prefix=wf_dir.parent, keep_record_keys=frozenset())
     assert not (tmp_path / wf_dir.parent / "catalog.jsonl").exists()
 
 
@@ -775,3 +776,118 @@ def test_validated_catalog_path_rejects_dotdot_segments_in_scoped_layout(tmp_pat
         _validated_catalog_path(tmp_path.resolve(), relative_path=escaped_wf)
     with pytest.raises(_UnsafeCatalogPathError):
         _validated_catalog_path(tmp_path.resolve(), relative_path=escaped_sa)
+
+
+def test_rollback_spill_records_removes_reused_record_id_at_new_path_after_eviction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3: Evicting an old record and reusing its 8-hex ID at another path must still roll back the new record."""
+    from types import SimpleNamespace
+
+    import chrys.service.context.compaction.spill as spill_module
+
+    wf_dir_1 = workflow_dropped_turn_relative_path("run-reuse", "coder", 1, scope_id="s1")
+    wf_dir_2 = workflow_dropped_turn_relative_path("run-reuse", "coder", 2, scope_id="s1")
+    node_dir = wf_dir_1.parent
+
+    # Measure record A (larger) and a smaller record so quota fits A+K or K+C+B,
+    # making C evict A (freeing A's ID) and letting B reuse A's ID while K stays live.
+    probe_dir = tmp_path / "probe"
+    probe_dir.mkdir()
+    probe_large = write_spill_batch(
+        probe_dir,
+        SpillQuota(),
+        [_tool_group("pa", [("pa", "read_file", {"path": "a.py"}, "A" * 900, None)])],
+        record_dir=wf_dir_1,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s-reuse",
+    )
+    probe_small = write_spill_batch(
+        probe_dir,
+        SpillQuota(),
+        [_tool_group("pk", [("pk", "read_file", {"path": "k.py"}, "K" * 150, None)])],
+        record_dir=wf_dir_1,
+        absolute_turn=1,
+        round_number=2,
+        session_id="s-reuse",
+    )
+    large_size = (probe_dir / probe_large.entries[0].relative_path).stat().st_size
+    small_size = (probe_dir / probe_small.entries[0].relative_path).stat().st_size
+    assert small_size * 3 <= large_size + small_size
+
+    root = tmp_path / "run"
+    root.mkdir()
+    # Fits A + K (and K + C + B after A is evicted), but NOT A + K + C.
+    quota = SpillQuota(limit_bytes=large_size + small_size + 32)
+    assert quota._limit_bytes < large_size + small_size * 2
+
+    # Fixed UUID sequence: A='aaaaaaaa', K='bbbbbbbb', C='cccccccc' (evicts A), B='aaaaaaaa' (reuses A's ID).
+    fixed_ids = iter(["aaaaaaaa", "bbbbbbbb", "cccccccc", "aaaaaaaa"])
+    monkeypatch.setattr(spill_module, "uuid4", lambda: SimpleNamespace(hex=next(fixed_ids) + "0" * 24))
+
+    res_a = write_spill_batch(
+        root,
+        quota,
+        [_tool_group("a1", [("a1", "read_file", {"path": "a.py"}, "A" * 900, None)])],
+        record_dir=wf_dir_1,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s-reuse",
+    )
+    res_k = write_spill_batch(
+        root,
+        quota,
+        [_tool_group("k1", [("k1", "read_file", {"path": "k.py"}, "K" * 150, None)])],
+        record_dir=wf_dir_1,
+        absolute_turn=1,
+        round_number=2,
+        session_id="s-reuse",
+    )
+    assert res_a.entries[0].record_id == "aaaaaaaa"
+    assert res_k.entries[0].record_id == "bbbbbbbb"
+
+    # Snapshot pre-checkpoint (record_id, relative_path) keys, as LoopNodeSession.acquire() does.
+    keep_keys = frozenset((r.record_id, r.relative_path) for r in quota.catalog_records_under(node_dir))
+    assert len(keep_keys) == 2
+
+    # First post-checkpoint write C evicts A (oldest FIFO), freeing 'aaaaaaaa' from the live catalog.
+    res_c = write_spill_batch(
+        root,
+        quota,
+        [_tool_group("c1", [("c1", "read_file", {"path": "c.py"}, "C" * 150, None)])],
+        record_dir=wf_dir_2,
+        absolute_turn=2,
+        round_number=1,
+        session_id="s-reuse",
+    )
+    path_a = res_a.entries[0].relative_path
+    path_k = res_k.entries[0].relative_path
+    path_c = res_c.entries[0].relative_path
+    assert path_a in res_c.evicted_relative_paths
+    assert not (root / path_a).exists()
+
+    # Second post-checkpoint write B reuses 'aaaaaaaa' at a new path in turn 2 while K stays live.
+    res_b = write_spill_batch(
+        root,
+        quota,
+        [_tool_group("b1", [("b1", "read_file", {"path": "b.py"}, "B" * 150, None)])],
+        record_dir=wf_dir_2,
+        absolute_turn=2,
+        round_number=2,
+        session_id="s-reuse",
+    )
+    path_b = res_b.entries[0].relative_path
+    assert res_b.entries[0].record_id == "aaaaaaaa"
+    assert path_b != path_a
+    assert (root / path_b).is_file()
+    assert (root / path_k).is_file()
+
+    # Rollback must delete C and B (despite B reusing A's record_id) while keeping pre-checkpoint K intact.
+    removed = rollback_spill_records(root, quota, directory_prefix=node_dir, keep_record_keys=keep_keys)
+    assert removed == (path_c, path_b)
+    assert not (root / path_c).exists()
+    assert not (root / path_b).exists()
+    assert (root / path_k).is_file()
+    assert [r.relative_path for r in quota.catalog_records_under(node_dir)] == [path_k]
+    assert quota.spent_bytes == (root / path_k).stat().st_size

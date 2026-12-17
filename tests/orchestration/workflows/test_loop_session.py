@@ -173,7 +173,7 @@ async def test_loop_activation_checkpoint_cleanup_is_idempotent_and_reopens_afte
             parts=parts,
             resources=cast(Any, SimpleNamespace(spill_quota=None)),
             history_snapshot=cast(Any, object()),
-            spill_record_ids=None,
+            spill_record_keys=None,
             warning_armed=True,
         )
 
@@ -999,7 +999,7 @@ async def test_loop_activation_checkpoint_drain_rollback_waits_for_extension_rol
         parts=parts,
         resources=cast(Any, SimpleNamespace(spill_quota=None)),
         history_snapshot=cast(Any, object()),
-        spill_record_ids=None,
+        spill_record_keys=None,
         warning_armed=True,
     )
     origin = InvocationOrigin(kind="workflow_node", invocation_id="inv-1", session_id="sess-1", parent=None, attempt=1)
@@ -1422,7 +1422,7 @@ async def test_cancel_during_spill_rollback_still_delivers_extension_invalidatio
         parts=parts,
         resources=cast(Any, SimpleNamespace(session_dir=tmp_path, spill_quota=object())),
         history_snapshot=cast(Any, object()),
-        spill_record_ids=frozenset(),
+        spill_record_keys=frozenset(),
         warning_armed=True,
     )
     origin = InvocationOrigin(kind="workflow_node", invocation_id="inv-1", session_id="sess-1", parent=None, attempt=1)
@@ -1499,7 +1499,7 @@ async def test_drain_rollback_waits_for_extension_rollback_without_raising_spill
         parts=parts,
         resources=cast(Any, SimpleNamespace(session_dir=tmp_path, spill_quota=object())),
         history_snapshot=cast(Any, object()),
-        spill_record_ids=frozenset(),
+        spill_record_keys=frozenset(),
         warning_armed=True,
     )
     origin = InvocationOrigin(kind="workflow_node", invocation_id="inv-1", session_id="sess-1", parent=None, attempt=1)

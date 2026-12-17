@@ -259,7 +259,7 @@ class LoopActivationCheckpoint:
     parts: KernelNodeParts
     resources: AgentNodeResources
     history_snapshot: HistorySnapshot
-    spill_record_ids: frozenset[str] | None
+    spill_record_keys: frozenset[tuple[str, str]] | None
     warning_armed: bool = True
     _active: bool = True
     _turn_open: bool = True
@@ -313,7 +313,7 @@ class LoopActivationCheckpoint:
             if (
                 self.resources.spill_quota is not None
                 and self.parts.spill_record_dir is not None
-                and self.spill_record_ids is not None
+                and self.spill_record_keys is not None
             ):
                 rollback_task = asyncio.create_task(
                     asyncio.to_thread(
@@ -321,7 +321,7 @@ class LoopActivationCheckpoint:
                         self.resources.session_dir,
                         self.resources.spill_quota,
                         directory_prefix=self.parts.spill_record_dir,
-                        keep_record_ids=self.spill_record_ids,
+                        keep_record_keys=self.spill_record_keys,
                     ),
                     name=f"chrys.workflow.spill_rollback.{self.session.node_id}",
                 )
@@ -555,9 +555,9 @@ class LoopNodeSession:
             )
             self.set_approval_mode(self._resources.approval_mode())
             history_snapshot = parts.backend.checkpoint()
-            spill_record_ids = (
+            spill_record_keys = (
                 frozenset(
-                    record.record_id
+                    (record.record_id, record.relative_path)
                     for record in self._resources.spill_quota.catalog_records_under(parts.spill_record_dir)
                 )
                 if self._resources.spill_quota is not None and parts.spill_record_dir is not None
@@ -571,7 +571,7 @@ class LoopNodeSession:
                 parts=parts,
                 resources=self._resources,
                 history_snapshot=history_snapshot,
-                spill_record_ids=spill_record_ids,
+                spill_record_keys=spill_record_keys,
                 warning_armed=parts.reminder.sources.context_warning.armed,
             )
             conversation_unbind = conversation.bind_operation(operation)
