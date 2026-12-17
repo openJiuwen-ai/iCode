@@ -434,7 +434,7 @@ def _posix_source_parts(
         head = node.source_span[0]
         if left == head and not _is_potential_carrier(normalize_executable_name(node.argv[0])):
             return
-        # The segment ends at the command or its verified subshell suffix.
+        # The segment can include a verified closing parenthesis or file redirects.
         known_position = left <= head and _COMPOUND_PREFIX_RE.fullmatch(command, left, head) is not None
         segments.append((segment, known_position))
 
@@ -1174,7 +1174,7 @@ def prejudge_source_may_access_sensitive_data(
     openers = (heredoc.redirect_span for heredoc in analysis.literal_heredocs)
     fallback = _blank_source_spans(source, chain(openers, analysis.arithmetic_shift_spans))
     known_commands = {node.source_span[1]: node for node in analysis.executable_nodes if node.argv}
-    for command_end, enclosing_end in analysis.subshell_suffixes:
+    for command_end, enclosing_end in analysis.command_suffixes:
         if command_end in known_commands:
             known_commands[enclosing_end] = known_commands[command_end]
     return _posix_command_indirection_may_access_sensitive_data(

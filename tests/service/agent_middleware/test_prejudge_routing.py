@@ -895,6 +895,23 @@ async def test_partial_ast_preserves_auto_approval(monkeypatch, caplog, mode, co
     )
 
 
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize(
+    ("command", "head"),
+    [
+        ("if command -v git >/dev/null 2>&1; then git status; fi", "command"),
+        ("if ! command -v python3 >/dev/null 2>&1; then echo missing; fi", "command"),
+        ("if test -f file; then bash ./build.sh 2>build.log; fi", "bash"),
+        ("if command -v git; then git status; fi", "command"),
+    ],
+)
+async def test_conditional_file_redirect_preserves_auto_approval(monkeypatch, caplog, mode, command, head):
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, head, "clear", clear_reason="if_statement"
+    )
+
+
 @pytest.mark.parametrize(
     ("mode", "stub_ordinary_clear"),
     [
@@ -929,6 +946,20 @@ async def test_partial_ast_defers_compounds_to_ordinary_review(
 @pytest.mark.parametrize(
     ("command", "head", "ordinary_review"),
     [
+        pytest.param("if bash -s >build.log; then echo done; fi", "bash", None, id="redirect-stdin-shell"),
+        pytest.param("if command -v git >log next; then echo ok; fi", "command", None, id="argument-after-redirect"),
+        pytest.param(
+            "if command -v git >$log; then echo ok; fi",
+            "command",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="dynamic-redirect",
+        ),
+        pytest.param(
+            "if command -v git >*.log; then echo ok; fi",
+            "command",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="glob-redirect",
+        ),
         pytest.param("cat >out.txt <<EOF\nfixture\nEOF", "cat", None, id="expanding-after-file"),
         pytest.param("cat >out.txt <<file.txt\nfixture\nfile.txt", "cat", None, id="unquoted-dotted"),
         pytest.param(

@@ -395,23 +395,36 @@ def _parse_command(node: Any, data: bytes, heredoc_arguments: list[Any] | None =
     )
 
 
-def _subshell_suffix(node: Any, data: bytes) -> tuple[int, int] | None:
-    """Locate the suffix from a single command's end through its enclosing file redirects."""
-    if [child.type for child in node.children] != ["(", "command", ")"] or not covered(node, data, _HORIZONTAL):
-        return None
-    command_end = node.children[1].end_byte
-    statement = node.parent
-    if statement is None or statement.type != "redirected_statement":
-        return command_end, node.end_byte
-    if statement.children[0].id != node.id or not covered(statement, data, _HORIZONTAL):
-        return None
-    for redirect in statement.children[1:]:
-        if redirect.type != "file_redirect":
+def _simple_file_redirect(node: Any, data: bytes) -> bool:
+    if node.type != "file_redirect" or not covered(node, data, _HORIZONTAL):
+        return False
+    # The grammar also labels arguments after a redirect as destinations.
+    destinations = node.children_by_field_name("destination")
+    if len(destinations) != 1 or not _bash_word_shape(destinations[0], data):
+        return False
+    destination = destinations[0]
+    return _literal_word(data[destination.start_byte : destination.end_byte].decode("ascii")) is not None
+
+
+def _command_suffix(node: Any, data: bytes) -> tuple[int, int] | None:
+    """Map a simple command's argv end to the end of its verified segment."""
+    command_end = node.end_byte
+    parent = node.parent
+    if parent is not None and parent.type in {"subshell", "negated_command"}:
+        expected = ["(", "command", ")"] if parent.type == "subshell" else ["!", "command"]
+        if parent.child_count != len(expected) or [child.type for child in parent.children] != expected:
             return None
-        destinations = redirect.children_by_field_name("destination")
-        if len(destinations) != 1 or not _bash_word_shape(destinations[0], data):
+        if not covered(parent, data, _HORIZONTAL):
             return None
-    return command_end, statement.end_byte
+        node = parent
+        parent = node.parent
+    if parent is None or parent.type != "redirected_statement":
+        return (command_end, node.end_byte) if node.type == "subshell" else None
+    if parent.children[0].id != node.id or not covered(parent, data, _HORIZONTAL):
+        return None
+    if not all(_simple_file_redirect(redirect, data) for redirect in parent.children[1:]):
+        return None
+    return command_end, parent.end_byte
 
 
 def _literal_heredoc(node: Any, data: bytes) -> LiteralHeredoc | None:
@@ -493,7 +506,7 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
     nodes: list[CommandNode] = []
     unsupported: list[str] = []
     literal_heredocs: list[LiteralHeredoc] = []
-    subshell_suffixes: list[tuple[int, int]] = []
+    command_suffixes: list[tuple[int, int]] = []
     arithmetic_shift_spans: list[tuple[int, int]] = []
     heredoc_arguments: dict[int, list[Any]] = {}
     if (data[: root.start_byte] + data[root.end_byte :]).strip(_LAYOUT):
@@ -513,6 +526,8 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
                 unsupported.append("parse_error")
                 continue
             nodes.append(_parse_command(node, data, heredoc_arguments.get(node.id)))
+            if (suffix := _command_suffix(node, data)) is not None:
+                command_suffixes.append(suffix)
             continue
         if node.type not in _CONTAINERS:
             unsupported.append(node.type)
@@ -526,9 +541,6 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
                 literal_heredocs.append(literal)
                 if body is not None and body.type == "command" and len(node.children) == 2:
                     heredoc_arguments[body.id] = _heredoc_arguments(redirect, literal, data)
-        elif node.type == "subshell":
-            if (suffix := _subshell_suffix(node, data)) is not None:
-                subshell_suffixes.append(suffix)
         elif node.type == "binary_expression":
             operator = node.child_by_field_name("operator")
             if operator is not None and operator.type in {"<<", "<<="}:
@@ -552,7 +564,7 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
         tuple(nodes),
         tuple(dict.fromkeys(unsupported)),
         literal_heredocs=tuple(literal_heredocs),
-        subshell_suffixes=tuple(subshell_suffixes),
+        command_suffixes=tuple(command_suffixes),
         arithmetic_shift_spans=tuple(arithmetic_shift_spans),
     )
 
