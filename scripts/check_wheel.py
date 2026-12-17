@@ -81,6 +81,7 @@ from chrys.foundation.vendor import _TRIPLE_MAP, VENDOR_RIPGREP, find_rg
 # readers, every telemetry module setup_otel loads, the browser host and the
 # TUI's services.
 import chrys.app.tui.app
+import chrys.app.tui.widgets.markdown.parser
 import chrys.foundation.observability.exporters
 import docx, lxml.etree, openpyxl, pptx, pypdf, xlrd
 import opentelemetry.exporter.otlp.proto.grpc._log_exporter
