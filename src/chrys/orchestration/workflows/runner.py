@@ -212,6 +212,28 @@ class _LoopState:
             staged.discard()
 
 
+class _LoopErrorCollector:
+    """Retain the highest-priority loop failure (preferring WorkflowStorageFailed) and log secondary ones."""
+
+    __slots__ = ("_log_secondary", "first_error", "first_label")
+
+    def __init__(self, log_secondary: Callable[[str, Exception], object]) -> None:
+        self._log_secondary = log_secondary
+        self.first_error: Exception | None = None
+        self.first_label = ""
+
+    def capture(self, exc: Exception, label: str) -> None:
+        if self.first_error is None:
+            self.first_error = exc
+            self.first_label = label
+        elif isinstance(exc, WorkflowStorageFailed) and not isinstance(self.first_error, WorkflowStorageFailed):
+            self._log_secondary(self.first_label, self.first_error)
+            self.first_error = exc
+            self.first_label = label
+        else:
+            self._log_secondary(label, exc)
+
+
 class WorkflowRunner:
     """Executes one run of an admitted workflow; see the module docstring for the ordering contract."""
 
@@ -1072,51 +1094,32 @@ class WorkflowRunner:
         pending: list[StagedLoopCommit],
         prior: asyncio.Task[None] | None,
     ) -> None:
-        first_error: Exception | None = None
-        first_error_label = ""
-
-        def _capture(exc: Exception, label: str) -> None:
-            nonlocal first_error, first_error_label
-            if first_error is None:
-                first_error = exc
-                first_error_label = label
-            elif isinstance(exc, WorkflowStorageFailed) and not isinstance(first_error, WorkflowStorageFailed):
-                self._log_exception(
-                    logging.WARNING,
-                    "workflow run %s: loop %s secondary rollback error (%s)",
-                    self._run_id,
-                    loop_activation_id,
-                    first_error_label,
-                    exc=first_error,
-                )
-                first_error = exc
-                first_error_label = label
-            else:
-                self._log_exception(
-                    logging.WARNING,
-                    "workflow run %s: loop %s secondary rollback error (%s)",
-                    self._run_id,
-                    loop_activation_id,
-                    label,
-                    exc=exc,
-                )
-
+        errors = _LoopErrorCollector(
+            lambda label, exc: self._log_exception(
+                logging.WARNING,
+                "workflow run %s: loop %s secondary rollback error (%s)",
+                self._run_id,
+                loop_activation_id,
+                label,
+                exc=exc,
+            )
+        )
         try:
             if prior is not None and not prior.done():
                 try:
                     await finish_close(prior)
                 except Exception as exc:
-                    _capture(exc, "prior")
+                    errors.capture(exc, "prior")
             for staged in pending:
                 try:
                     await staged.rollback()
                 except Exception as exc:
-                    _capture(exc, staged.activation_id)
+                    errors.capture(exc, staged.activation_id)
         finally:
             for staged in pending:
                 staged.discard()
-        if first_error is not None:
-            raise first_error
+        if errors.first_error is not None:
+            raise errors.first_error
 
     def _record_loop_rollback_error(self, loop_activation_id: str, state: _LoopState, exc: BaseException) -> None:
         if state.rollback_failed:
@@ -1166,16 +1169,38 @@ class WorkflowRunner:
                 state.rollback_task = None
         return not state.rollback_failed
 
-    async def _close_loop_sessions(self, loop_activation_id: str, state: _LoopState) -> None:
-        first_error: Exception | None = None
-        first_error_node = ""
+    async def _drain_loop_rollback(self, loop_activation_id: str, state: _LoopState) -> None:
         rollback_task = state.rollback_task
+        if rollback_task is not None:
+            try:
+                await finish_close(rollback_task)
+            except Exception as exc:
+                self._record_loop_rollback_error(loop_activation_id, state, exc)
+
+    def _report_loop_session_close_error(self, node_id: str, exc: Exception) -> None:
+        if isinstance(exc, WorkflowStorageFailed):
+            self._storage_failed(str(exc))
+        else:
+            summary = self._log_exception(
+                logging.WARNING,
+                "workflow run %s: loop session %s did not close cleanly",
+                self._run_id,
+                node_id,
+                exc=exc,
+            )
+            self._unexpected_failure(summary)
+
+    async def _close_loop_state_sessions(self, state: _LoopState, *, report_immediately: bool) -> _LoopErrorCollector:
+        errors = _LoopErrorCollector(
+            lambda node_id, exc: self._log_exception(
+                logging.WARNING,
+                "workflow run %s: loop session %s did not close cleanly",
+                self._run_id,
+                node_id,
+                exc=exc,
+            )
+        )
         try:
-            if rollback_task is not None:
-                try:
-                    await finish_close(rollback_task)
-                except Exception as exc:
-                    self._record_loop_rollback_error(loop_activation_id, state, exc)
             for node_id, loop_session in list(state.sessions.items()):
                 if state.sessions.get(node_id) is not loop_session:
                     continue
@@ -1184,27 +1209,10 @@ class WorkflowRunner:
                 except Exception as exc:
                     if state.sessions.get(node_id) is loop_session:
                         del state.sessions[node_id]
-                    if first_error is None:
-                        first_error = exc
-                        first_error_node = node_id
-                    elif isinstance(exc, WorkflowStorageFailed) and not isinstance(first_error, WorkflowStorageFailed):
-                        self._log_exception(
-                            logging.WARNING,
-                            "workflow run %s: loop session %s did not close cleanly",
-                            self._run_id,
-                            first_error_node,
-                            exc=first_error,
-                        )
-                        first_error = exc
-                        first_error_node = node_id
+                    if report_immediately:
+                        self._report_loop_session_close_error(node_id, exc)
                     else:
-                        self._log_exception(
-                            logging.WARNING,
-                            "workflow run %s: loop session %s did not close cleanly",
-                            self._run_id,
-                            node_id,
-                            exc=exc,
-                        )
+                        errors.capture(exc, node_id)
                 else:
                     if state.sessions.get(node_id) is loop_session:
                         del state.sessions[node_id]
@@ -1212,21 +1220,16 @@ class WorkflowRunner:
             # _on_terminal() cancels close_task while awaiting later sessions; report any
             # already-captured close failure before propagating CancelledError so _forget()
             # (which ignores CancelledError once terminal) does not silently swallow it.
-            if first_error is not None:
-                if isinstance(first_error, WorkflowStorageFailed):
-                    self._storage_failed(str(first_error))
-                else:
-                    summary = self._log_exception(
-                        logging.WARNING,
-                        "workflow run %s: loop session %s did not close cleanly",
-                        self._run_id,
-                        first_error_node,
-                        exc=first_error,
-                    )
-                    self._unexpected_failure(summary)
+            if not report_immediately and errors.first_error is not None:
+                self._report_loop_session_close_error(errors.first_label, errors.first_error)
             raise
-        if first_error is not None:
-            raise first_error
+        return errors
+
+    async def _close_loop_sessions(self, loop_activation_id: str, state: _LoopState) -> None:
+        await self._drain_loop_rollback(loop_activation_id, state)
+        errors = await self._close_loop_state_sessions(state, report_immediately=False)
+        if errors.first_error is not None:
+            raise errors.first_error
 
     def _spawn(self, coro: Awaitable[None]) -> asyncio.Task[None]:
         task = asyncio.ensure_future(coro)
@@ -1300,28 +1303,10 @@ class WorkflowRunner:
                 self._unexpected_failure(summary)
         self._shells.clear()
         for loop_act_id, state in list(self._loops.items()):
-            rollback_task = state.rollback_task
-            if rollback_task is not None:
-                try:
-                    await finish_close(rollback_task)
-                except Exception as exc:
-                    self._record_loop_rollback_error(loop_act_id, state, exc)
+            await self._drain_loop_rollback(loop_act_id, state)
             state.discard_iteration()
             state.latch.invalidate(AbortCause.OWNER_CLOSE.value)
-            for node_id, loop_session in list(state.sessions.items()):
-                try:
-                    await loop_session.close()
-                except WorkflowStorageFailed as exc:
-                    self._storage_failed(str(exc))
-                except Exception as exc:
-                    summary = self._log_exception(
-                        logging.WARNING,
-                        "workflow run %s: loop session %s did not close cleanly",
-                        self._run_id,
-                        node_id,
-                        exc=exc,
-                    )
-                    self._unexpected_failure(summary)
+            await self._close_loop_state_sessions(state, report_immediately=True)
             state.sessions.clear()
         self._loops.clear()
         await self._collect_run_output()

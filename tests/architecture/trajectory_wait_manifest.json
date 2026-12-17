@@ -3448,14 +3448,16 @@
       ]
     },
     "chrys.orchestration.workflows.loop_session": {
+      "LoopActivationCheckpoint._run_async_rollback": [
+        ["thread_pool", "await asyncio.to_thread(rollback_spill_records, self.resources.session_dir, self.resources.spill_quota, directory_prefix=self.parts.spill_record_dir, keep_record_keys=self.spill_record_keys)", "unresolved"],
+        ["awaitable", "await scope.rollback_activation(origin, inputs=(seed_item_id,))", "unresolved"],
+        ["awaitable", "await self.resources.usage_publisher.drain()", "unresolved"]
+      ],
       "LoopActivationCheckpoint.drain_rollback": [
-        ["sync_primitive", "await done.wait()", "unresolved"],
         ["wrapper", "await finish_close(task)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "LoopActivationCheckpoint.rollback": [
-        ["thread_pool", "asyncio.to_thread(rollback_spill_records, self.resources.session_dir, self.resources.spill_quota, directory_prefix=self.parts.spill_record_dir, keep_record_ids=self.spill_record_ids)", "unresolved"],
-        ["wrapper", "await finish_close(rollback_task)", "unresolved", "chrys.foundation.util.once_close.finish_close"],
-        ["wrapper", "await finish_close(ext_task)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
+        ["wrapper", "await finish_close(task)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "LoopNodeSession._close": [
         ["awaitable", "await self._prepared.aclose()", "unresolved"],
@@ -3599,7 +3601,10 @@
         ["wrapper", "await self._feed(lambda: self._scheduler.backoff_elapsed(decision.ref))", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._feed"]
       ],
       "WorkflowRunner._close_loop_sessions": [
-        ["wrapper", "await finish_close(rollback_task)", "unresolved", "chrys.foundation.util.once_close.finish_close"],
+        ["wrapper", "await self._drain_loop_rollback(loop_activation_id, state)", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._drain_loop_rollback"],
+        ["wrapper", "await self._close_loop_state_sessions(state, report_immediately=False)", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._close_loop_state_sessions"]
+      ],
+      "WorkflowRunner._close_loop_state_sessions": [
         ["awaitable", "await loop_session.close()", "unresolved"]
       ],
       "WorkflowRunner._close_shell": [
@@ -3617,6 +3622,9 @@
       ],
       "WorkflowRunner._deadline": [
         ["sleep", "await asyncio.sleep(timeout)", "unresolved"]
+      ],
+      "WorkflowRunner._drain_loop_rollback": [
+        ["wrapper", "await finish_close(rollback_task)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "WorkflowRunner._evaluate_outgoing": [
         ["awaitable", "await self._worker.eval_outgoing(ref, decision.value, decision.edge_ids)", "unresolved"],
@@ -3716,8 +3724,8 @@
       "WorkflowRunner._teardown": [
         ["gather", "await asyncio.gather(*live, return_exceptions=True)", "unresolved"],
         ["awaitable", "await shell.close()", "unresolved"],
-        ["wrapper", "await finish_close(rollback_task)", "unresolved", "chrys.foundation.util.once_close.finish_close"],
-        ["awaitable", "await loop_session.close()", "unresolved"],
+        ["wrapper", "await self._drain_loop_rollback(loop_act_id, state)", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._drain_loop_rollback"],
+        ["wrapper", "await self._close_loop_state_sessions(state, report_immediately=True)", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._close_loop_state_sessions"],
         ["wrapper", "await self._collect_run_output()", "workflow-blocking", "chrys.orchestration.workflows.runner.WorkflowRunner._collect_run_output"],
         ["awaitable", "await self._worker.close()", "unresolved"]
       ],
