@@ -589,13 +589,17 @@ def test_offline_source_builds_use_the_build_requirements_pinned_by_hash() -> No
 def test_released_wheels_are_installed_and_run_as_pypi_users_get_them() -> None:
     """CD's release wheel and CI's identical build pass scripts/check_wheel.py, CI's on Linux, macOS and Windows."""
     workflows = REPO_ROOT / ".github" / "workflows"
-    ci_jobs = yaml.safe_load((workflows / "ci.yml").read_text(encoding="utf-8"))["jobs"]
+    ci = yaml.safe_load((workflows / "ci.yml").read_text(encoding="utf-8"))
+    ci_jobs = ci["jobs"]
     cd_jobs = yaml.safe_load((workflows / "cd.yml").read_text(encoding="utf-8"))["jobs"]
 
     def commands(job: dict) -> list[str]:
         return [step["run"] for step in job["steps"] if "run" in step]
 
     check_all = "python scripts/check_wheel.py --all-ripgrep dist/icode_tui-*.whl"
+    assert re.fullmatch(r"3\.15\.\d+", ci["env"]["WHEEL_COMPAT_PYTHON"])
+    compat = 'python scripts/check_wheel.py --python "$WHEEL_COMPAT_PYTHON"'
+    assert f"{compat} --all-ripgrep dist/icode_tui-*.whl" in commands(ci_jobs["build"])
     for job in (ci_jobs["build"], cd_jobs["build-wheel"]):
         steps = commands(job)
         build = next(i for i, command in enumerate(steps) if command.startswith("uv build"))
@@ -616,6 +620,10 @@ def test_released_wheels_are_installed_and_run_as_pypi_users_get_them() -> None:
         assert core["steps"].index(download) < core["steps"].index(install)
         assert "steps.wheel.outcome == 'success'" in install["if"]
         assert install["run"] == "python scripts/check_wheel.py dist/icode_tui-*.whl"
+        compat_install = next(step for step in core["steps"] if step.get("run") == f"{compat} dist/icode_tui-*.whl")
+        assert core["steps"].index(download) < core["steps"].index(compat_install)
+        assert compat_install["if"] == install["if"]
+        assert not compat_install.get("continue-on-error", False)
 
 
 def test_releases_upload_the_checked_wheel_to_pypi_without_a_stored_secret() -> None:

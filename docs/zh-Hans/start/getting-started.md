@@ -4,11 +4,13 @@
 
 ## 1. 安装 iCode
 
-推荐使用 [uv](https://docs.astral.sh/uv/getting-started/installation/) 安装。如果系统中没有 Python 3.14，uv 会自动下载：
+推荐使用 [uv](https://docs.astral.sh/uv/getting-started/installation/) 安装。PyPI 版支持 Python 3.14 和 3.15，uv 会在需要时自动下载 Python。
 
 ```shell
 uv tool install iCode-TUI
 ```
+
+要指定 Python 3.15，可运行 `uv tool install --python 3.15 iCode-TUI`。离线安装包内置 Python 3.14。
 
 - **升级**：运行 `uv tool upgrade iCode-TUI`（有新版本时，欢迎页也会提示）。
 - **卸载**：运行 `uv tool uninstall iCode-TUI`。
