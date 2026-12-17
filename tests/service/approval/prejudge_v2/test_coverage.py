@@ -85,6 +85,14 @@ def test_escaped_heredoc_delimiter_stops_at_the_next_word():
     assert analysis.executable_nodes[0].argv == ("cat", "OF", "TEXT")
 
 
+def test_multiline_heredoc_header_excludes_quoted_newlines_from_the_body():
+    source = "cat <<'EOF' | awk '\n{ print $1 }\n' # comment\nfixture data\nEOF\nprintf last"
+    analysis = analyze(source)
+    (heredoc,) = analysis.literal_heredocs
+    assert source[slice(*heredoc.body_span)] == "fixture data\nEOF"
+    assert analysis.executable_nodes[-1].argv == ("printf", "last")
+
+
 @pytest.mark.parametrize(
     "source",
     ["cat <<TAG\nfixture\nTAG\n", "cat <<'TAG'\nfixture\nTAG # trailing text\n"],

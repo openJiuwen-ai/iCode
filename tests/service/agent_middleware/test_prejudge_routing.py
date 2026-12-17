@@ -886,6 +886,12 @@ async def test_partial_ast_heredoc_approval(monkeypatch, caplog, mode, command, 
         pytest.param("cat >out.txt <<\\EOF\nfixture\nEOF", id="redirect-backslash"),
         pytest.param("cat <<'END-OF-FILE' | wc -l\nfixture\nEND-OF-FILE", id="pipe-hyphenated"),
         pytest.param("cat <<'END-OF-FILE'\nfixture\nEND-OF-FILE", id="plain-hyphenated"),
+        pytest.param("cat <<'EOF' | awk '\n{ print $1 }\n'\nfixture data\nEOF", id="multiline-awk"),
+        pytest.param("cat <<'EOF' | awk '{ print $1 }'\nfixture data\nEOF", id="single-line-awk"),
+        pytest.param("cat <<'EOF' | sed '\ns/data/example/\n'\nfixture data\nEOF", id="multiline-sed"),
+        pytest.param("cat <<'EOF' | sed 's/data/example/'\nfixture data\nEOF", id="single-line-sed"),
+        pytest.param("cat <<'EOF' && echo \"first\nsecond\"\nfixture data\nEOF", id="multiline-echo"),
+        pytest.param("cat <<'EOF' && echo \"first second\"\nfixture data\nEOF", id="single-line-echo"),
     ],
 )
 async def test_partial_ast_preserves_auto_approval(monkeypatch, caplog, mode, command):
@@ -1020,6 +1026,13 @@ async def test_partial_ast_defers_compounds_to_ordinary_review(
         pytest.param("cat >out.txt <<file.txt\nfixture\nfile.txt", "cat", None, id="unquoted-dotted"),
         pytest.param("cat <<\\END OF TEXT\nfixture\nEND OF TEXT", "cat", None, id="escaped-word-with-spaces"),
         pytest.param("cat <<'END|TEXT'\nfixture\nEND|TEXT # extra", "cat", None, id="quoted-inexact-end"),
+        pytest.param("cat <<'EOF' |\ncat\nfixture\nEOF", "cat", None, id="unquoted-header-newline"),
+        pytest.param(
+            "cat <<'EOF' | awk '\n{ print $1 }\n'\nfixture data\nEOF\nbash -s",
+            "bash",
+            None,
+            id="stdin-shell-after-multiline-header",
+        ),
         pytest.param(
             "cat >out.txt <<'END-OF-FILE'\nfixture\nEND-OF-FILE # trailing text\n",
             "cat",

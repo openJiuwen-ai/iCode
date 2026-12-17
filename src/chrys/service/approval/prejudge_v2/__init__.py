@@ -26,6 +26,7 @@ from chrys.service.approval.safety_classifier import (
     busybox_applet_name,
     normalize_executable_name,
     prejudge_source_may_access_sensitive_data,
+    scan_heredoc_header_end,
     shell_argv_may_access_sensitive_data,
 )
 
@@ -462,7 +463,7 @@ def _command_suffix(node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc])
     return command_end, redirects[-1].end_byte
 
 
-def _literal_heredoc(node: Any, data: bytes) -> LiteralHeredoc | None:
+def _literal_heredoc(node: Any, data: bytes, command: str) -> LiteralHeredoc | None:
     """Require the AST and the physical lines to agree on the quoted body."""
     children = node.children
     if len(children) < 4:
@@ -480,8 +481,10 @@ def _literal_heredoc(node: Any, data: bytes) -> LiteralHeredoc | None:
         or data[end.end_byte : end.end_byte + 1] not in {b"", b"\n"}
     ):
         return None
-    header_end = data.find(b"\n", opener_end, end.start_byte)
-    if header_end == -1 or children[-3].end_byte > header_end:
+    # The first unquoted newline must follow the entire AST header, including
+    # any multiline arguments. analyze() has already established ASCII offsets.
+    header_end = scan_heredoc_header_end(command, opener_end)
+    if header_end is None or not children[-3].end_byte <= header_end < end.start_byte:
         return None
     body_start = header_end + 1
     *lines, closing = data[body_start : end.end_byte].split(b"\n")
@@ -584,7 +587,10 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
         if node.type == "redirected_statement":
             body = node.child_by_field_name("body")
             for redirect in node.children_by_field_name("redirect"):
-                if redirect.type != "heredoc_redirect" or (literal := _literal_heredoc(redirect, data)) is None:
+                if (
+                    redirect.type != "heredoc_redirect"
+                    or (literal := _literal_heredoc(redirect, data, command)) is None
+                ):
                     continue
                 literal_heredocs[redirect.id] = literal
                 if body is not None and body.type == "command":

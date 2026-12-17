@@ -341,7 +341,7 @@ def _read_posix_backtick_payload(
     return None
 
 
-def _scan_heredoc_header_end(command: str, start: int) -> int | None:
+def scan_heredoc_header_end(command: str, start: int) -> int | None:
     """Find the unquoted newline unless a second heredoc shares the header."""
     in_single = in_double = escaped = False
     at_word_start = True
@@ -395,7 +395,7 @@ def _literal_heredoc_bounds(
         match = _LITERAL_HEREDOC_RE.match(command, operator)
         if match is None:
             return None
-        header_end = _scan_heredoc_header_end(command, match.end("token"))
+        header_end = scan_heredoc_header_end(command, match.end("token"))
         if header_end is None:
             return None
     delimiter = match["qdelim"] if match["qdelim"] is not None else match["edelim"]
