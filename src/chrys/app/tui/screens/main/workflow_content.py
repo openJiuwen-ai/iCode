@@ -113,7 +113,7 @@ class WorkflowContent:
             panel.info_data = self._info_data
 
     async def _load_info(self, view: _View, data: WorkflowInfoData) -> None:
-        """Supplement the run's manifest with its saved interpreter and source digest."""
+        """Show the environment and bindings saved for this run, independent of the next preview."""
 
         def read() -> WorkflowInfoData:
             if view.directory is None:
@@ -131,7 +131,20 @@ class WorkflowContent:
             }
             if not all(isinstance(value, str) for value in fields.values()):
                 raise ValueError("Invalid workflow environment or source digest record.")
-            return replace(data, **fields)
+            bindings = spec.get("plugin_bindings")
+            if bindings is not None:
+                if not isinstance(bindings, dict) or not isinstance(bindings.get("workspace"), str):
+                    raise ValueError("Invalid workflow binding record.")
+                root, components = bindings.get("root"), bindings.get("components")
+                if root is not None:
+                    if not isinstance(root, dict) or not isinstance(root.get("origin"), str):
+                        raise ValueError("Invalid workflow plugin origin.")
+                    fields["plugin_origin"] = root["origin"]
+                if not isinstance(components, dict) or not all(
+                    isinstance(refs, list) and all(isinstance(ref, str) for ref in refs) for refs in components.values()
+                ):
+                    raise ValueError("Invalid workflow component list.")
+            return replace(data, plugin_bindings=bindings, **fields)
 
         try:
             result = await asyncio.to_thread(read)

@@ -437,7 +437,7 @@ def resolve_scope_view(
             pin = _component_pin(execution_scope, inst, grant, comp.data_format)
             text = comp.text
             if text is None:
-                if comp.kind in ("agent", "model", "hook") and grant in bound:
+                if comp.kind in ("agent", "model", "hook", "workflow") and grant in bound:
                     active_grants.append(grant)
                 continue
             if comp.kind == "skill":
@@ -542,7 +542,7 @@ def verify_managed_admission(
 
             bound = resolve_scope_view(config_dir, state, scope.scope_key, bindings_only=True)
             try:
-                if catalog_from_view(bound).admission(admission.selection) != admission:
+                if catalog_from_view(bound, workflow=admission.workflow).admission(admission.selection) != admission:
                     return False
             except ValueError:
                 return False

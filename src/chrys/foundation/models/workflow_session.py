@@ -76,6 +76,7 @@ class WorkflowPins:
     identity: WorkflowIdentity
     spec_digest: str
     environment_fingerprint: str
+    binding_digest: str = ""
 
 
 @dataclass(frozen=True, slots=True)

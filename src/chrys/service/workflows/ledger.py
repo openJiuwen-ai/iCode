@@ -4,8 +4,8 @@
 
 Entries are structured records rather than a path-to-digest map, so a changed
 entry file, a changed topology and a changed interpreter all fall out of the
-ledger the same way. Builtin sources never enter it: they ship with chrys and
-are exempt from the gate. The file is owner-only and rewritten atomically.
+ledger the same way. Builtin sources require confirmation only when
+they use plugin bindings. The file is owner-only and rewritten atomically.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import errno
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Final
 
@@ -25,15 +25,20 @@ from chrys.foundation.platform.files import (
     secure_open_owner_verified_binary,
 )
 from chrys.foundation.util.lock import FileLock
-from chrys.service.workflows.discovery import SOURCE_KIND_BUILTIN
+from chrys.service.workflows.discovery import SOURCE_KIND_BUILTIN, SOURCE_KIND_PLUGIN
 
 logger = logging.getLogger(__name__)
 
 LEDGER_FILE: Final = "trusted.json"
 LEDGER_LOCK_FILE: Final = f"{LEDGER_FILE}.lock"
 LEDGER_LOCK_TIMEOUT: Final = 10.0  # seconds
-LEDGER_VERSION: Final = 1
+LEDGER_VERSION: Final = 2
 MAX_LEDGER_BYTES: Final = 4 * 1024 * 1024
+
+
+def _source_key(path: str, kind: str, workflow_id: str) -> tuple[str, str, str]:
+    # A package may expose the same file under multiple routes with different bindings.
+    return path, kind, workflow_id if kind == SOURCE_KIND_PLUGIN else ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +52,12 @@ class LedgerEntry:
     spec_digest: str
     environment_fingerprint: str
     title: str
+    execution_scope: str = ""
+    binding_digest: str = ""
+
+    @property
+    def source_key(self) -> tuple[str, str, str]:
+        return _source_key(self.canonical_path, self.source_kind, self.workflow_id)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -60,7 +71,13 @@ class ConfirmationLedger:
         self._entries: list[LedgerEntry] = _load(path)
 
     def is_confirmed(self, entry: LedgerEntry) -> bool:
-        return entry in self._entries
+        if entry in self._entries:
+            return True
+        return (
+            not entry.binding_digest
+            and entry.source_kind != "plugin"
+            and replace(entry, execution_scope="") in self._entries
+        )
 
     def remove(self, canonical_path: str) -> None:
         """Forget one file, preserving confirmations another process wrote since this ledger was read."""
@@ -68,27 +85,32 @@ class ConfirmationLedger:
         with _write_lock(self._path):
             self._write([entry for entry in _load(self._path) if entry.canonical_path != canonical_path])
 
-    def recorded(self, canonical_path: str, source_kind: str) -> LedgerEntry | None:
-        """The record for the file at *canonical_path* under *source_kind*: what its last confirmation saw."""
+    def recorded(
+        self, canonical_path: str, source_kind: str, execution_scope: str | None = None, *, workflow_id: str = ""
+    ) -> LedgerEntry | None:
+        """Return the most recent confirmation for this source in the requested scope."""
+        key = _source_key(canonical_path, source_kind, workflow_id)
         for entry in reversed(self._entries):
-            if (entry.canonical_path, entry.source_kind) == (canonical_path, source_kind):
+            if execution_scope is not None and entry.execution_scope not in ("", execution_scope):
+                continue
+            if entry.source_key == key:
                 return entry
         return None
 
     def confirm(self, entry: LedgerEntry) -> None:
-        """Record *entry*, replacing any earlier record for the same file and source kind.
+        """Record *entry*, replacing the previous record for this source and scope.
 
         The file is re-read under its lock right before the rewrite, so a confirmation another chrys
         process recorded since this ledger was loaded (two ``--trust`` runs at once) is kept, not overwritten.
         """
-        if entry.source_kind == SOURCE_KIND_BUILTIN:
+        if entry.source_kind == SOURCE_KIND_BUILTIN and not entry.binding_digest:
             return
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with _write_lock(self._path):
             entries = [
                 kept
                 for kept in _load(self._path)
-                if (kept.canonical_path, kept.source_kind) != (entry.canonical_path, entry.source_kind)
+                if kept.source_key != entry.source_key or kept.execution_scope != entry.execution_scope
             ]
             self._write([*entries, entry])
 
@@ -171,11 +193,13 @@ def _read_ledger(path: Path) -> tuple[bytes, Any] | None:
 
 
 def _normalise_entries(payload: object) -> tuple[list[Any], bool]:
-    items = payload.get("entries") if isinstance(payload, dict) and payload.get("version") == LEDGER_VERSION else None
+    items = (
+        payload.get("entries") if isinstance(payload, dict) and payload.get("version") in (1, LEDGER_VERSION) else None
+    )
     if not isinstance(items, list):
         return [], False
     changed = False
-    latest: dict[tuple[str, str], int] = {}
+    latest: dict[tuple[str, str, str, str], int] = {}
     superseded: set[int] = set()
     for index, item in enumerate(items):
         changed |= source_edit(item)
@@ -183,7 +207,11 @@ def _normalise_entries(payload: object) -> tuple[list[Any], bool]:
             continue
         path, scope = item.get("canonical_path"), item.get("source_kind")
         if isinstance(path, str) and isinstance(scope, str):
-            key = (path, scope)
+            directory = item.get("execution_scope", "")
+            workflow_id = item.get("workflow_id", "")
+            if not isinstance(directory, str) or not isinstance(workflow_id, str):
+                continue
+            key = (*_source_key(path, scope, workflow_id), directory)
             previous = latest.get(key)
             if previous is not None:
                 superseded.add(previous)
@@ -205,7 +233,10 @@ def _load(path: Path) -> list[LedgerEntry]:
     if record is None:
         return []
     items, _ = _normalise_entries(record[1])
-    return [entry for item in items if (entry := _entry_from(item)) is not None]
+    entries = [entry for item in items if (entry := _entry_from(item)) is not None]
+    if items and record[1]["version"] == 1:
+        return [item for item in entries if not item.binding_digest and item.source_kind != "plugin"]
+    return entries
 
 
 def _entry_from(item: Any) -> LedgerEntry | None:
@@ -223,6 +254,11 @@ def _entry_from(item: Any) -> LedgerEntry | None:
         "title",
     ):
         value = item.get(key)
+        if not isinstance(value, str):
+            return None
+        strings[key] = value
+    for key in ("execution_scope", "binding_digest"):
+        value = item.get(key, "")
         if not isinstance(value, str):
             return None
         strings[key] = value

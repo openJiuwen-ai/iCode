@@ -30,7 +30,7 @@ workflow = wf.build()          # 校验并构建，赋给模块顶层的 workflo
 
 ### 文件发现
 
-工作流可以是单个 `.py` 文件，也可以是工作流文件夹（文件夹内包含同名入口文件，如 `code-review/code-review.py`）。工作流 ID 为文件名去掉 `.py` 后的名称或文件夹名，与 `WorkflowBuilder` 标题无关。
+原生工作流可以是单个 `.py` 文件，也可以是工作流文件夹（文件夹内包含同名入口文件，如 `code-review/code-review.py`）。工作流 ID 为文件名去掉 `.py` 后的名称或文件夹名，与 `WorkflowBuilder` 标题无关。
 
 iCode 在以下位置查找工作流：
 
@@ -39,6 +39,9 @@ iCode 在以下位置查找工作流：
 | 当前工作目录的 `.chrys/workflows/` | `workdir` |
 | iCode 配置目录：Windows 为 `%APPDATA%\chrys\workflows\`；Linux / macOS 为 `~/.chrys/workflows/` | `global` |
 | 随 iCode 提供的内置示例 | `builtin` |
+| 主工作目录中启用的插件 | `plugin` |
+
+运行[插件工作流](../guides/extensions/plugins.md#分发工作流)时，使用 `icode workflow list` 列出的完整 ID，例如 `acme/review-kit:workflow/check`。它可以与名为 `check` 的原生工作流共存。
 
 存在同名 ID 时，按以下优先级取第一个可读取的工作流：
 
@@ -232,8 +235,8 @@ agent(
 
 - `profile` 按以下顺序匹配：ID → 精确名称 → 精确显示名称 → 忽略大小写名称 → 忽略大小写显示名称；未匹配或匹配到多个配置时报错。
 - `model` 按以下顺序匹配：ID → 精确名称 → 忽略大小写名称；未匹配或匹配到多个配置时报错。
-- 工作流节点和子智能体不能使用插件智能体。请在聊天中使用插件智能体及其绑定的 MCP 服务和扩展。指定原生模型或单独启用子智能体也不会解除此限制。
-- 工作流不支持插件模型。如果聊天使用插件模型，请在“运行设置”中为依赖工作流默认模型的节点选择原生模型。审批裁判解析为插件模型时，工作流会转为人工审批。
+- 包内工作流优先解析声明的智能体和模型别名。其他节点可通过限定名使用已授权的插件配置。工作流使用其主工作目录中启用的插件。
+- 在“运行设置”中选择工作流默认模型。聊天中的工具挂载不会自动带入工作流。运行前请核对工作流绑定。审批裁判解析为插件模型时，工作流会转为人工审批。
 - 普通 iCode 智能体的模型优先级为：
   1. `agent()` 的 `model` 参数（指定但不可用时直接报错）。
   2. 智能体配置中绑定的模型（不存在时回退至下一级）。
@@ -614,7 +617,7 @@ icode trajectory export --session <session-id> --format perfetto --out workflow.
 icode workflow list [--json]
 ```
 
-文本模式输出 `ID`、`Source`、`Title` 和 `Path`（未知标题显示为 `-`，标题取自已保存的信任记录）。`--json` 模式输出包含 `workflows` 数组的对象，每项含 `id`、`source`（`builtin`/`global`/`workdir`）、`layout`（`file`/`package`）、`title` 与 `path`。跳过文件的告警写入 stderr。
+文本模式输出 `ID`、`Source`、`Title` 和 `Path`（未知标题显示为 `-`，标题取自已保存的信任记录）。`--json` 模式输出包含 `workflows` 数组的对象，每项含 `id`、`source`（`builtin`/`global`/`workdir`/`plugin`）、`layout`（`file`/`package`）、`title` 与 `path`。跳过文件的告警写入 stderr。
 
 ### `icode workflow validate`
 
@@ -684,7 +687,7 @@ FAIL code-review (package): 1 error
 #### 参数
 
 ```shell
-icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--timeout SECONDS] [--json] [-q]
+icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--confirm-bindings DIGEST] [--timeout SECONDS] [--json] [-q]
 ```
 
 | 参数 | 说明 |
@@ -693,6 +696,7 @@ icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--timeou
 | `--input TEXT` | 传给起点的 `WorkflowValue.text`，默认为空字符串（见[多行输入](#多行输入)） |
 | `-s` / `--session` | 在已有工作流会话中发起新运行（不续跑旧运行）；`<workflow-id>` 须与会话绑定的工作流一致 |
 | `--trust` | 信任当前自定义源码与环境（内置工作流无需传入） |
+| `--confirm-bindings DIGEST` | 确认此次工作流使用的插件绑定。先用 `--trust` 查看组件和摘要。插件仍需启用并获授权 |
 | `--timeout SECONDS` | 运行总超时秒数（有限正数），默认不限；超时后取消运行 |
 | `--json` | 以单行 JSON 输出运行结果 |
 | `-q` / `--quiet` | 隐藏 stderr 进度日志，保留警告、错误、加载期输出、节点外输出和最终结果 |

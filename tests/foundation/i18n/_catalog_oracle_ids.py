@@ -10,6 +10,7 @@ from tests.foundation.i18n._error_catalog_oracle_ids import ERROR_MESSAGE_IDS
 from tests.foundation.i18n._help_catalog_oracle_ids import HELP_MESSAGE_IDS
 from tests.foundation.i18n._hook_panel_catalog_oracle_ids import HOOK_PANEL_MESSAGE_IDS
 from tests.foundation.i18n._mcp_import_catalog_oracle_ids import MCP_IMPORT_MESSAGE_IDS
+from tests.foundation.i18n._plugin_catalog_oracle_ids import PLUGIN_MESSAGE_IDS
 from tests.foundation.i18n._profile_config_catalog_oracle_ids import PROFILE_CONFIG_MESSAGE_IDS
 from tests.foundation.i18n._prompt_catalog_oracle_ids import PROMPT_MESSAGE_IDS
 from tests.foundation.i18n._settings_catalog_oracle_ids import SETTINGS_MESSAGE_IDS
@@ -1352,6 +1353,7 @@ EXPECTED_MESSAGE_IDS: frozenset[str | tuple[str, str]] = (
     | PROMPT_MESSAGE_IDS
     | WORKSPACE_MESSAGE_IDS
     | USAGE_MESSAGE_IDS
+    | PLUGIN_MESSAGE_IDS
     | PROFILE_CONFIG_MESSAGE_IDS
     | TRAJECTORY_MESSAGE_IDS
 )

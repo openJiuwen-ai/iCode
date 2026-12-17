@@ -1,12 +1,12 @@
 # 插件与 Bundle
 
-用插件把团队常用的 Skill、快捷指令、Agent、模型、MCP 服务、Python 扩展和脚本 Hook 放在一起，按项目启用或全局共享。例如，团队可以把代码评审规则写成 Skill，再用快捷指令生成评审摘要。
+用插件把团队常用的 Skill、快捷指令、Agent、模型、MCP 服务、Python 扩展、工作流和脚本 Hook 放在一起，按项目启用或全局共享。例如，团队可以把代码评审规则写成 Skill，再用快捷指令生成评审摘要。
 
 插件用 `icode.plugin.yaml` 声明组件。`icode plugin pack` 把清单和包内文件打成一个可分发的 **Bundle**（`.icode-plugin.zip`）。你也可以直接从本地目录、本地 ZIP、HTTPS ZIP 或 Git 仓库安装。
 
 安装前，用 `icode plugin validate` 校验清单，用 `icode plugin inspect` 查看组件和依赖。这两个命令都不会运行包内代码。安装时选择 `user`（全局）或 `workdir`（工作区主目录），用 `--out` 预览变更，确认后用 `apply` 一次性提交。
 
-插件 Agent、模型和工具绑定可在聊天中使用。用 `icode -s` 恢复会话时，即使默认插件 Agent 已停用，仍可使用会话中保存的可用 Agent。工作流请使用原生 Agent、子 Agent 和模型。如果插件登记文件缺失或不可读，已有插件绑定的会话无法重载、恢复，也无法在同一工作目录用 `/new` 或 `/clear` 重新开始。请修复登记状态后重试。纯原生会话可以继续使用。
+聊天和工作流分别按各自的主工作目录解析插件 Agent、模型和工具绑定。用 `icode -s` 恢复会话时，即使默认插件 Agent 已停用，仍可使用会话中保存的可用 Agent。如果插件登记文件缺失或不可读，已有插件绑定的会话无法重载、恢复，也无法在同一工作目录用 `/new` 或 `/clear` 重新开始。请修复登记状态后重试。只使用原生组件的会话和工作流可以继续运行。
 
 ## 最小清单示例
 
@@ -53,7 +53,7 @@ description: 评审代码变更，查找影响用户的行为变化。
 
 每个组件的 `settings` 和 `inputs` 包含绑定中引用的键。`binding_refs` 列出绑定引用的包内组件和资源。Agent 可用 `requires` 将可选绑定指定为必需依赖。暂不支持未绑定的独立依赖。
 
-默认安装会跳过不支持的组件并说明原因。没有选中任何可用组件时，iCode 只登记插件。如果组件默认关闭，可在安装时加 `--select skill/review`，或在安装后执行 `icode plugin enable acme/review-text --scope workdir --select skill/review`。多选时重复传参，只要有一项不可用，整次操作就会取消。`--inactive` 与 `--select` 互斥。更新和回滚只保留原来选中且仍可用的组件。
+默认安装会跳过不支持的组件并说明原因。工作流依赖的 Agent 或模型不受支持时，该工作流也会被跳过。没有选中任何可用组件时，iCode 只登记插件。如果组件默认关闭，可在安装时加 `--select skill/review`，或在安装后执行 `icode plugin enable acme/review-text --scope workdir --select skill/review`。多选时重复传参，只要有一项不可用，整次操作就会取消。`--inactive` 与 `--select` 互斥。更新和回滚只保留原来选中且仍可用的组件。
 
 ### 纯文本组件
 
@@ -83,7 +83,7 @@ bindings:
     mcp: [{ref: mcp/git}]
 ```
 
-在同一目录创建 `git.yaml`，内容为 `{name: git, transport: http, url: "https://git.example.org/mcp"}`。再创建 `reviewer.yaml`，内容为 `{name: Reviewer, instructions: "Review the changes using Git."}`。把示例 URL 换成实际服务地址，在环境中设置 `REVIEW_GIT_TOKEN`。确认前核对接收服务、请求头和变量名。
+在同一目录创建 `git.yaml`，内容为 `{name: git, transport: http, url: "https://git.example.org/mcp"}`。再创建 `reviewer.yaml`，内容为 `{name: Reviewer, instructions: "Review the changes using Git."}`。把示例 URL 换成实际服务地址，在环境中设置 `REVIEW_GIT_TOKEN`。确认前核对接收服务的地址和预览中的 `Authorization  ←  $REVIEW_GIT_TOKEN`。预览只显示请求头和变量名，变量值不会显示。
 
 ```bash
 icode plugin install ./review-kit --scope workdir --inactive
@@ -100,7 +100,7 @@ icode plugin enable acme/review-kit --scope workdir --select agent/reviewer
 icode run --agent acme/review-kit:agent/reviewer "Review the current changes"
 ```
 
-- 在 `bindings.mounts` 查看挂载 ID。用 `configure --detach ID` 删除本层挂载。移除最后一个挂载后，如果目录没有选中的根组件，预览会列出将恢复的全局组件。在工作目录中用 `--hide-binding ID` 或 `--unhide-binding ID` 屏蔽或恢复继承的挂载。这些操作会保留清单声明的依赖。目录继承全局插件时，挂载或隐藏服务也会保留已选的根组件。执行过 `disable` 后，用 `enable` 恢复保存的选择。已有会话需要重新加载才能使用新配置。
+- 在 `/plugins show acme/review-kit` 或 CLI 的 JSON 字段 `bindings.mounts` 中查看挂载 ID。用 `configure --detach ID` 删除本层挂载。移除最后一个挂载后，如果目录没有选中的根组件，预览会列出将恢复的全局组件。在工作目录中用 `--hide-binding ID` 或 `--unhide-binding ID` 屏蔽或恢复继承的挂载。这些操作会保留清单声明的依赖。目录继承全局插件时，挂载或隐藏服务也会保留已选的根组件。执行过 `disable` 后，用 `enable` 恢复保存的选择。已有会话需要重新加载才能使用新配置。
 - 更新或回滚移除了已挂载的组件时，预览会列出失效挂载。对应的消费者将被阻塞，即使之后恢复同名组件也不会自动启用。用 `configure --detach ID` 撤挂，或在组件恢复后重新挂载。
 - 用 `configure --bind-input 'token={"env":"MY_GIT_TOKEN"}'` 更换引用。`--unset-input token` 恢复继承，`--clear-input token` 屏蔽继承值和默认值。更改或清空全局输入后，在预览列出的受影响目录中用 `enable` 重新确认授权。若缺少必需输入，先在该目录运行 `disable`，用 `configure --bind-input` 补齐引用，再运行 `enable`。不要把密钥写入设置、参数或包内文件。
 - stdio 服务的 `command` 绑定 `interpreter` 输入，参数可引用 `path` 输入，`cwd`、`read_paths` 和 `write_paths` 绑定 `kind: dir` 的目录输入。未绑定的可选路径会从参数列表中省略，其余参数保持原顺序。可选的 `cwd` 未绑定时使用默认工作目录。工作目录层允许相对主目录的路径，全局层需使用绝对路径。用 `env` 注入凭据。
@@ -163,7 +163,37 @@ icode plugin configure acme/check-kit --scope workdir --set strict=true
 
 在 `components` 下声明 `hook/format: {path: hooks/format.yaml, entry: format}`。在原生 Hook 文件中给 ID 为 `format` 的条目设置 `run: {type: script, path: format.py}`。脚本放在 `hooks/format.py`。同包内同一事件和阶段的 Hook 按清单声明顺序运行，不受 `--select` 参数顺序影响。Hook 默认关闭，使用 `--select hook/format` 显式选择。支持阻塞和非阻塞执行，不支持分离进程或持久投递。
 
-在 `bindings` 下按组件 ID 配置 `interpreter: {input: python}`、`args` 和 `env`。如果可选路径输入未绑定，iCode 会省略对应的参数，保留其余参数的顺序。解释器须声明为 `interpreter` 输入。凭据通过 `env` 绑定 `secret` 引用。未绑定可选解释器时，`.py` 脚本使用 iCode 当前的 Python。对于无法识别的脚本后缀，请绑定解释器或在 `executable_files` 中声明可直接执行的文件。iCode 不自动安装依赖。修改脚本后需更新插件并重新授权。
+在 `bindings` 下按组件 ID 配置 `interpreter: {input: python}`、`args` 和 `env`。如果可选路径输入未绑定，iCode 会省略对应的参数，保留其余参数的顺序。解释器须声明为 `interpreter` 输入。凭据通过 `env` 绑定 `secret` 引用。预览会列出普通环境变量名，并标明每个凭据引用的接收变量。未绑定可选解释器时，`.py` 脚本使用 iCode 当前的 Python。对于无法识别的脚本后缀，请绑定解释器或在 `executable_files` 中声明可直接执行的文件。iCode 不自动安装依赖。修改脚本后需更新插件并重新授权。
+
+## 分发工作流
+
+Python 入口文件与原生工作流一样，最大为 4 MiB。工作流可以把节点里的名称映射到同包的 Agent 和模型。这两个组件只供工作流使用时，可关闭默认启用。
+
+```yaml
+plugin_api: 1
+id: acme/review-kit
+version: 1.0.0
+components:
+  workflow/check: {path: workflows/check.py}
+  agent/reviewer: {path: reviewer.yaml, default_enabled: false}
+  model/local: {path: local.yaml, default_enabled: false}
+bindings:
+  workflow/check:
+    agents: {Reviewer: {ref: agent/reviewer}}
+    models: {Local: {ref: model/local}}
+```
+
+在工作流节点中指定 `profile="Reviewer", model="Local"`。如需自备 Python，声明 `interpreter` 类型的输入并在工作流绑定中用 `interpreter: {input: python}` 指向它。包内工作流不能通过 `[tool.chrys] python` 设置解释器。
+
+安装后运行 `icode workflow list` 查看限定名。用 `icode workflow run acme/review-kit:workflow/check --trust` 核对源码、解释器和工作流定义。如果在原路径重新创建主工作目录，iCode 会在加载插件工作流前要求重新确认。改绑解释器后，探测新解释器前也需要重新确认。核对列出的插件组件后，在同一命令上加 `--confirm-bindings <摘要>`。原生工作流使用插件时也需要确认绑定。在 TUI 中，加载插件工作流前的确认框会显示插件来源，「校验详情」中可查看已安装的入口文件路径。「信息」页会显示所选运行当时的工作目录和插件组件。绑定发生变化后，请重新预览并新建会话。
+
+给工作流中的原生 Code 节点挂载 MCP 时用 `--consumer workflow:Code`。单独的 `--consumer Code` 只影响聊天。插件 Agent 在清单中声明的可选 MCP 服务或扩展，即使在聊天中显式挂载，在工作流中仍然可选。Agent 启用插件 MCP 后，该 Agent 已启用的所有 MCP 服务不能重名。同一 Agent 下，插件扩展导出的工具名不能重复，也不能与 iCode 保留名称、已注册的子代理或已启用的 Web 工具重名。iCode 在执行首个节点前检查这些名称及插件模型和 MCP 服务所需的凭据。原生扩展的工具名在 Agent 加载扩展时检查，MCP 工具名在连接服务后检查。
+
+## 管理与验证
+
+在 TUI 中输入 `/plugins` 查看插件，输入 `/plugins show acme/review-kit` 查看设置与绑定。用 `/plugins plan ./review-kit --scope workdir` 预览安装计划。要安装时，用 `/plugins install ./review-kit --scope workdir` 核对并确认。预览会标出允许调用当前模型的扩展。
+
+用 `icode plugin test acme/review-kit workflow/check` 或 `/plugins test acme/review-kit workflow/check` 单独确认一次验证。加载工作流会执行模块顶层代码，不会运行节点或保存信任记录。将组件换成已挂载的 `mcp/git` 可连接该服务并列出工具。脚本可先加 `--json` 查看预览，再传入 `--confirm <摘要>`。
 
 ## 包根目录与大小限制
 
@@ -204,7 +234,7 @@ icode plugin configure acme/review-text --scope workdir --set max_findings=20 --
 
 多个工作区共用同一物理主目录时，也共享目录层的插件设置。参考目录不会激活插件。
 
-交互时用 `-C` 或 `--workspace` 指定主目录，命令只操作目录层。两者互斥。自动化写入还须指定 `--scope workdir`。`list` 和 `show` 会区分目录安装和当前生效的版本。例如目录里只安装了 v2 但没有启用时，仍可使用全局 v1。`show --json` 中的 `target_installation` 和 `target_activation` 是所选层自己的记录，`installation` 和 `activation` 描述解析结果。`show` 只核验指定包，`active_grants` 列出与 `active_roots` 一一对应的有效授权。
+交互时用 `-C` 或 `--workspace` 指定主目录，命令只操作目录层。两者互斥。自动化写入还须指定 `--scope workdir`。CLI 和 TUI 的 `list`、`show` 都会区分目录安装和当前生效的版本。例如目录里只安装了 v2 但没有启用时，仍可使用全局 v1。`show --json` 中的 `target_installation` 和 `target_activation` 是所选层自己的记录，`installation` 和 `activation` 描述解析结果。`show` 只核验指定包，`active_grants` 列出与 `active_roots` 一一对应的有效授权。
 
 - **用户全局与工作目录**　工作目录默认继承 `user` 层的插件。`workdir` 层按规范路径、设备号和 inode 识别主目录。在目录中停用继承的插件只会屏蔽该目录里的插件，不影响全局配置。
 - 目录没有自己的安装、选择或设置时，直接运行 `enable` 会保持或恢复全局继承。使用 `--select` 明确固定目录选择。全局换版后，固定选择需要重新确认。

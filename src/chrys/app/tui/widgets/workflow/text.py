@@ -150,7 +150,9 @@ FAILED_PHASE = msg("tui.workflow.node.failed_phase", fallback="Failed during: {p
 
 PHASES = {"body": PHASE_BODY, "outgoing": PHASE_OUTGOING, "until": PHASE_UNTIL, "combine": PHASE_COMBINE}
 
-SOURCES = {"builtin": BUILTIN, "global": GLOBAL, "workdir": WORKDIR}
+PLUGIN = msg("tui.workflow.source.plugin", fallback="plugin")
+PLUGIN_BINDINGS = msg("tui.workflow.plugin_bindings", fallback="Plugin bindings")
+SOURCES = {"plugin": PLUGIN, "builtin": BUILTIN, "global": GLOBAL, "workdir": WORKDIR}
 
 
 @dataclass(frozen=True, slots=True)

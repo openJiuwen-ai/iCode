@@ -296,7 +296,11 @@ def wants_json_stderr(argv: list[str]) -> bool:
         if not arg.startswith("-"):
             positionals.append(arg)
             break
-    return bool(positionals) and positionals[0] in {"run", "workflow", "workflows"} and "--json" in before_sep
+    return (
+        bool(positionals)
+        and positionals[0] in {"run", "workflow", "workflows", "plugin", "plugins"}
+        and "--json" in before_sep
+    )
 
 
 def emit_startup_error(text: str, *, as_json: bool, code: str = "sandbox_unavailable", message: str = "") -> None:

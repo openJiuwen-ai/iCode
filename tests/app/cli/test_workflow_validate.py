@@ -352,6 +352,17 @@ def test_a_mistyped_model_lists_the_model_profiles_here(project: Path, validate:
     assert lines[-1] == "FAIL wf (file): 1 error"
 
 
+def test_mistyped_model_lists_the_workdir_plugin_model(tmp_path: Path, project: Path, validate: Validate) -> None:
+    from tests.orchestration.workflows._hosting import install_workflow_model
+
+    install_workflow_model(tmp_path, project)
+    source = BUILDER + "wf = WorkflowBuilder('t')\na = wf.agent('a', profile='Code', model='typo')\n"
+    _plant(project / "wf.py", source + "wf.start(a)\nwf.output(a)\nworkflow = wf.build()\n")
+    code, out = validate("wf.py")
+    assert code == 1
+    assert "help: model= takes one of the model profiles here: acme/kit:model/local" in out
+
+
 def test_warnings_leave_the_workflow_passing(project: Path, validate: Validate) -> None:
     global_entry = _plant(get_platform().config_dir / "workflows" / "loop.py", CONDITIONAL_LOOP_WORKFLOW)
     _plant(project / ".chrys" / "workflows" / "loop.py", CHAIN)

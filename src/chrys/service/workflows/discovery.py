@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Final, Literal
 
 from chrys.foundation import guard
+from chrys.foundation.models.plugins import canonical_sha256
 from chrys.foundation.models.workdir_migration import SOURCE_KIND_WORKDIR as SOURCE_KIND_WORKDIR
 from chrys.foundation.models.workflow_session import WorkflowIdentity
 from chrys.foundation.platform.files import secure_open_owner_verified_binary
@@ -37,7 +38,8 @@ logger = logging.getLogger(__name__)
 
 SOURCE_KIND_BUILTIN: Final = "builtin"
 SOURCE_KIND_GLOBAL: Final = "global"
-SOURCE_KINDS: Final = (SOURCE_KIND_BUILTIN, SOURCE_KIND_GLOBAL, SOURCE_KIND_WORKDIR)
+SOURCE_KIND_PLUGIN: Final = "plugin"
+SOURCE_KINDS: Final = (SOURCE_KIND_PLUGIN, SOURCE_KIND_BUILTIN, SOURCE_KIND_GLOBAL, SOURCE_KIND_WORKDIR)
 WORKFLOWS_DIR_NAME: Final = "workflows"
 CHRYS_DIR_NAME: Final = ".chrys"
 BUILTIN_DIR: Final = Path(__file__).resolve().parent / "builtins"
@@ -109,6 +111,16 @@ class WorkflowPackage:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkflowPlugin:
+    scope: str
+    origin: str
+    revision: str
+    tree: str
+    grant: str
+    interpreter: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class WorkflowSource:
     """One workflow as read: identity, precedence class, and the exact entry bytes."""
 
@@ -117,6 +129,15 @@ class WorkflowSource:
     canonical_path: str
     source: bytes
     package: WorkflowPackage | None = None
+    plugin: WorkflowPlugin | None = None
+
+    @property
+    def route(self) -> str:
+        return self.workflow_id if self.plugin else ""
+
+    def confirmation_scope(self, workdir: Path) -> str:
+        """A replacement directory must not inherit permission to load a plugin workflow."""
+        return self.plugin.scope if self.plugin else str(workdir.resolve())
 
     @property
     def identity(self) -> WorkflowIdentity:
@@ -223,6 +244,70 @@ def discover_workflows(*, config_dir: Path, workdir: Path | None) -> Discovery:
         return _discover_workflows(config_dir, workdir)
 
 
+def plugin_source_is_current(source: WorkflowSource, config_dir: Path, workdir: Path) -> bool:
+    """Recheck the grant and package behind a qualified route without scanning unrelated workflows."""
+    plugin_id = source.workflow_id.partition(":")[0]
+    with guard.current().workspace_reads((str(workdir),)):
+        return source in _plugin_sources(config_dir, workdir, [], only_plugin=plugin_id)
+
+
+def _plugin_sources(
+    config_dir: Path, workdir: Path, skipped: list[SkippedSource], *, only_plugin: str | None = None
+) -> list[WorkflowSource]:
+    from chrys.service.plugins.errors import PluginError
+    from chrys.service.plugins.resolver import resolve_scope_view
+    from chrys.service.plugins.state import load_state
+
+    try:
+        with guard.host_storage():
+            state = load_state(config_dir)
+        if not state.persisted:
+            return []
+        scope = state.resolve_scope("workdir", str(workdir))
+        view = resolve_scope_view(config_dir, state, scope.scope_key, only_plugin=only_plugin, bindings_only=True)
+    except (OSError, ValueError, PluginError) as exc:
+        skipped.append(SkippedSource(str(config_dir), str(exc), SOURCE_KIND_PLUGIN))
+        return []
+    sources = []
+    for item in view.plugins:
+        manifest = item.manifest
+        if not manifest:
+            if item.activation and any(cid.startswith("workflow/") for cid in item.activation.selected_roots):
+                skipped.extend(
+                    SkippedSource(item.plugin_id, diag.message, SOURCE_KIND_PLUGIN) for diag in item.diagnostics
+                )
+            continue
+        for node, grant in zip(item.bindings["nodes"], item.binding_grants, strict=True):
+            ref = grant.component_ref
+            if not ref.component_id.startswith("workflow/") or grant.consumer_path.hops:
+                continue
+            path = manifest.components[ref.component_id].path
+            entry = item.payload_dir / path
+            plugin = WorkflowPlugin(
+                view.execution_scope,
+                grant.origin,
+                grant.revision,
+                grant.tree_sha256,
+                grant.grant_id,
+                node.get("interpreter"),
+            )
+            # Unlike a native workflow, the interpreter can change without editing the package.
+            # Include its verified input in the pre-load check, before probing the executable.
+            digest = plugin.tree
+            if plugin.interpreter:
+                key = manifest.bindings[ref.component_id]["interpreter"]["input"]
+                digest = canonical_sha256([digest, item.bindings["pins"][key]])
+            package = WorkflowPackage(
+                str(entry.parent), digest, len(manifest.files), sum(map(len, manifest.files.values()))
+            )
+            sources.append(
+                WorkflowSource(
+                    ref.qualified_route, SOURCE_KIND_PLUGIN, str(entry), manifest.files[path], package, plugin
+                )
+            )
+    return sources
+
+
 def _discover_workflows(config_dir: Path, workdir: Path | None) -> Discovery:
     layers: list[tuple[str, Path]] = [
         (SOURCE_KIND_BUILTIN, BUILTIN_DIR),
@@ -245,6 +330,8 @@ def _discover_workflows(config_dir: Path, workdir: Path | None) -> Discovery:
                 except OSError as exc:
                     problem = exc
             skipped.append(SkippedSource(str(candidate.location), str(problem), kind, candidate.workflow_id))
+    if workdir is not None:
+        found.extend((len(PRECEDENCE), source) for source in _plugin_sources(config_dir, workdir, skipped))
     winners: dict[str, tuple[int, WorkflowSource]] = {}
     for rank, source in found:
         best = winners.get(source.workflow_id)

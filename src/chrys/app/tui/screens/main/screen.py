@@ -221,6 +221,9 @@ logger = logging.getLogger(__name__)
 type StartupRestore = Literal["restored", "declined", "failed"] | Error
 """Startup restore result; ``declined`` means the user chose no folder for a session whose folder is gone."""
 
+_PLUGIN_TITLE = msg("tui.plugins.title", fallback="Plugins")
+_PLUGIN_APPLY = msg("tui.plugins.apply", fallback="Apply plugin changes?")
+_PLUGIN_TEST = msg("tui.plugins.test", fallback="Run this plugin test once?")
 _BYPASS_STARTUP_WARNING = msg(
     "tui.startup.approval.bypass",
     fallback="Approval mode is bypass. Tool calls will run without asking for approval.",
@@ -987,6 +990,61 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             LANGUAGE_UNKNOWN_LOCALE.bind(locale=requested_locale),
         )
 
+    def _open_plugins(self, arg: str) -> None:
+        self._start_worker(partial(self._manage_plugins, arg))
+
+    async def _manage_plugins(self, arg: str) -> None:
+        import shlex
+
+        from rich.text import Text
+
+        from chrys.app.plugin_management import Preview, preview_command
+        from chrys.app.plugin_summary import PluginSummary
+        from chrys.app.tui.screens.dialogs.confirm import SESSION_IN_USE_OK, NoticeDialog
+        from chrys.foundation.i18n.formatting import sanitize_legacy_block
+        from chrys.foundation.platform.command_line import split_windows_command_line
+        from chrys.service.plugins.plan import PlanDocument
+
+        platform = get_platform()
+        config = platform.config_dir
+        cwd = Path(self._workspace_cwd())
+        render = partial(render_str, self._language_localizer())
+        try:
+            argv = split_windows_command_line(arg) if platform.is_windows else shlex.split(arg)
+            plan = None
+            result = await asyncio.to_thread(preview_command, config, cwd, argv)
+            if isinstance(result, Preview):
+                if self.app.screen is not self or Path(self._workspace_cwd()) != cwd:
+                    return
+                if isinstance(result.operation, PlanDocument):
+                    plan = result.operation
+                accepted = await self.app.push_screen_wait(
+                    NoticeDialog(
+                        title=_PLUGIN_TEST.bind() if result.purpose == "test" else _PLUGIN_APPLY.bind(),
+                        message=PluginSummary(render).preview(result),
+                        message_align="left",
+                        default_cancel=True,
+                        locale_controller=self._locale_controller,
+                    )
+                )
+                if not accepted or Path(self._workspace_cwd()) != cwd:
+                    return
+                result = await result.confirm(config)
+            body = PluginSummary(render).result(result, cwd, plan)
+        except Exception as exc:
+            body = Text(sanitize_legacy_block(str(exc)))
+        if self.app.screen is self:
+            self.app.push_screen(
+                NoticeDialog(
+                    title=_PLUGIN_TITLE.bind(),
+                    message=body,
+                    message_align="left",
+                    confirm_label=SESSION_IN_USE_OK.bind(),
+                    cancel_label=None,
+                    locale_controller=self._locale_controller,
+                )
+            )
+
     def _new_slash_command_actions(self) -> SlashCommandActions:
         return SlashCommandActions(
             list_themes=lambda: sorted(self.app.available_themes),
@@ -1007,6 +1065,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             ask_side_question=self.action_btw,
             browse_session_list=self.action_sessions,
             workflow_selection=self.action_workflow,
+            run_plugin_command=self._open_plugins,
             open_guide=self._navigation.open_guide,
             edit_session_title=self._session_title.open_editor,
             apply_session_title=self._session_title.apply_custom_title,

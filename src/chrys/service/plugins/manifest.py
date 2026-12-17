@@ -37,6 +37,7 @@ SUPPORTED_HOST_FEATURES: Final[frozenset[str]] = frozenset(
         "mcp",
         "extension",
         "hook",
+        "workflow",
         "tool_result_images",
         "inputs",
         "bindings",
@@ -837,7 +838,7 @@ def parse_manifest(text: str, *, allow_unsupported_api: bool = False) -> PluginM
 # Only these slots contain local references. Imported members belong to another package's namespace.
 _REFERENCE_SLOTS: Final = {
     "agent": {"model", "skills", "mcp", "extensions", "sub_agents", "hooks"},
-    "workflow": {"agents", "model"},
+    "workflow": {"agents", "models", "interpreter"},
     "shortcut": {"agent", "model", "commands"},
     "mcp": {"command", "args", "cwd", "read_paths", "write_paths"},
     "model": {"api_key"},
@@ -846,6 +847,7 @@ _MCP_SETTINGS: Final = {"tool_name_prefix", "allowed_tools", "request_timeout", 
 
 
 PROFILE_SLOTS: Final = {
+    "workflow": frozenset(_REFERENCE_SLOTS["workflow"]),
     "agent": frozenset({"mcp", "model", "sub_agents", "extensions"}),
     "extension": frozenset(),
     "hook": frozenset({"run.path", "interpreter", "args", "env"}),
@@ -874,6 +876,27 @@ def _profile_entry(manifest: PluginManifest, comp: ComponentSpec, files: Mapping
         from chrys.service.plugins.managed_hooks import validate_hook
 
         validate_hook(manifest, comp, files)
+        return replace(comp, profile={})
+    if comp.kind == "workflow":
+        from chrys.service.plugins.bindings import validate_workflow_bindings
+        from chrys.service.workflows.discovery import MAX_SOURCE_BYTES
+        from chrys.service.workflows.environment import WorkflowEnvironmentError, parse_environment_request
+
+        validate_workflow_bindings(manifest, slots)
+        if raw is None or not comp.path.endswith(".py"):
+            raise ManifestError(f"Expected a Python workflow entry at {comp.path!r}.", code="missing_component_file")
+        if len(raw) > MAX_SOURCE_BYTES:
+            raise ManifestError(
+                f"Workflow entry {comp.path!r} exceeds {MAX_SOURCE_BYTES} bytes.", code="invalid_workflow"
+            )
+        try:
+            request = parse_environment_request(raw)
+        except WorkflowEnvironmentError as exc:
+            raise ManifestError(str(exc), code="invalid_workflow") from exc
+        if request.python:
+            raise ManifestError(
+                "Bind an interpreter input instead of declaring tool.chrys.python.", code="invalid_workflow"
+            )
         return replace(comp, profile={})
     if raw is None:
         raise ManifestError(f"Missing profile {comp.path!r}.", code="missing_component_file")
@@ -936,7 +959,7 @@ def _binding_keys(kind: str, slots: Mapping[str, Any]) -> dict[str, list[str]]:
                     collect(entry, "input")
         elif slot in _REFERENCE_SLOTS.get(kind, ()):
             # Profile names and command keys may themselves be named "ref" or "with".
-            if slot in ("agents", "commands") and isinstance(value, dict):
+            if slot in ("agents", "models", "commands") and isinstance(value, dict):
                 value = list(value.values())
             collect(value, "ref", "input")
     return keys
@@ -999,14 +1022,15 @@ def parse_package_manifest(
             unbound = sorted(set(comp.requires) - set(comp.binding_refs))
             if unbound:
                 comp = replace(comp, unsupported=f"{cid} has unbound requirements: {', '.join(unbound)}.")
-            elif comp.kind == "agent" and not comp.unsupported:
+            elif comp.kind in ("agent", "workflow") and not comp.unsupported:
                 for ref in (*comp.required_refs, *comp.requires):
-                    if ref.startswith("agent/") and "." in ref:
+                    sub_agent = comp.kind == "agent" and ref.startswith("agent/")
+                    if sub_agent and "." in ref:
                         comp = replace(
                             comp, unsupported=f"{cid} cannot use {ref} as a sub-agent. Tool names cannot contain dots."
                         )
                         break
-                    if ref.startswith("agent/") and manifest.bindings.get(ref, {}).get("sub_agents"):
+                    if sub_agent and manifest.bindings.get(ref, {}).get("sub_agents"):
                         comp = replace(comp, unsupported=f"{cid} requires nested sub-agent dispatch via {ref}.")
                         break
                     if ref in components and components[ref].unsupported:
@@ -1065,7 +1089,7 @@ def parse_package_manifest(
         manifest,
         components=components,
         diagnostics=tuple(diagnostics),
-        files=files if any(c.kind == "hook" for c in components.values()) else {},
+        files=files if any(c.kind in ("hook", "workflow") for c in components.values()) else {},
     )
 
 

@@ -159,6 +159,7 @@ if TYPE_CHECKING:
     from chrys.service.mcp.cache import MCPConnectionCache
     from chrys.service.mutations.coordination import MutationCoordinator
     from chrys.service.mutations.tracker import MutationTracker
+    from chrys.service.plugins.resolver import ManagedSkillEntry
     from chrys.service.profiles.agents.schema import AgentProfile, ApprovalConfig, SubAgentRef
     from chrys.service.profiles.models.registry import ModelProfileRegistry
     from chrys.service.profiles.models.schema import ModelProfile
@@ -370,7 +371,9 @@ class SubAgentTools:
         shows_answer_text: bool = True,
         *,
         request_scope: RequestScope | None = None,
+        managed_skills: tuple[ManagedSkillEntry, ...] = (),
     ) -> None:
+        self._managed_skills = managed_skills
         self._max_total = max_total_concurrency
         self._request_scope = request_scope
         self._bus = event_bus
@@ -797,6 +800,7 @@ class SubAgentTools:
                 session_dir=self._session_dir,
                 workdir_skills_enabled=settings.workdir_skills_enabled,
                 discovery_scope=initialization.skills,
+                managed_snapshot=self._managed_skills,
             )
             if on_initialization_progress is not None:
                 await on_initialization_progress("skills", "", "done" if skills_provider is not None else "failed")

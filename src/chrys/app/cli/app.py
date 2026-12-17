@@ -299,13 +299,13 @@ def _enable_sandbox(argv: list[str]) -> list[str]:
     if command == "serve":
         # The HTTP server stays unconfined; every browser session decides at startup.
         return ["serve", *startup_flags(wanted, policy), *rest[1:]]
-    # The workflow subparser starts a fresh option list after the command
+    # Workflow and plugin subparsers start a fresh option list after the command
     # name, even in "workflow -- run". Keep any separator inside that list.
     if (
-        command in {"workflow", "workflows"}
+        command in {"workflow", "workflows", "plugin", "plugins"}
         and len(rest) > 2
         and rest[1] == "--"
-        and rest[2] in {"run", "validate", "list"}
+        and rest[2] in {"run", "validate", "list", "test"}
     ):
         argv = argv.copy()
         argv.remove("--")

@@ -1,12 +1,12 @@
 # Plugins and bundles
 
-A plugin lets your team share skills, shortcuts, agents, models, MCP servers, Python extensions and script Hooks globally or enable them for a single project. For example, you can put your code review guidelines in a skill and add a shortcut that summarizes review findings.
+A plugin lets your team share skills, shortcuts, agents, models, MCP servers, Python extensions, workflows and script Hooks globally or enable them for a single project. For example, you can put your code review guidelines in a skill and add a shortcut that summarizes review findings.
 
 Declare the components in `icode.plugin.yaml`. Run `icode plugin pack` to package the manifest and files into a reproducible **bundle** (`.icode-plugin.zip`). You can install a plugin from a local directory, a local ZIP file, an HTTPS ZIP URL or a Git repository.
 
 Before installing, run `icode plugin validate` to check the manifest and `icode plugin inspect` to review components and dependencies. Neither command runs package code. Choose `user` for global installation or `workdir` for the workspace's primary directory. Use `--out` to preview changes, then confirm and apply them together with `apply`.
 
-Plugin agents, models and tool bindings are available in Chat. If the default plugin agent is disabled, `icode -s` can still restore a session whose saved agent is available. Use native agents, sub-agents and models in workflows. If the plugin registry is missing or unreadable, sessions with active bindings cannot reload, restore or start over in the same working directory with `/new` or `/clear`. Repair the registry before retrying. Sessions using only native components can continue.
+Chat and workflows resolve plugin agents, models and tool bindings in their own working directories. If the default plugin agent is disabled, `icode -s` can still restore a session whose saved agent is available. If the plugin registry is missing or unreadable, sessions with active bindings cannot reload, restore or start over in the same working directory with `/new` or `/clear`. Repair the registry before retrying. Sessions and workflows using only native components can continue.
 
 ## Minimal manifest
 
@@ -53,7 +53,7 @@ Run `icode plugin inspect ./review-text` to see which components iCode supports 
 
 Each component's `settings` and `inputs` include keys referenced by bindings. `binding_refs` lists local references. An Agent may use `requires` to make an optional binding mandatory. Dependencies without a binding are unsupported.
 
-By default, installation skips unsupported components and explains why. If no available components are selected, iCode registers the plugin as inactive. For a component disabled by default, add `--select skill/review` during installation or run `icode plugin enable acme/review-text --scope workdir --select skill/review` afterwards. Repeat the option to select more components. Any unavailable selection cancels the entire operation. You cannot combine `--inactive` with `--select`. Updates and rollbacks keep only previously selected components that are still available.
+By default, installation skips unsupported components and explains why. This also skips workflows that require an unsupported agent or model. If no available components are selected, iCode registers the plugin as inactive. For a component disabled by default, add `--select skill/review` during installation or run `icode plugin enable acme/review-text --scope workdir --select skill/review` afterwards. Repeat the option to select more components. Any unavailable selection cancels the entire operation. You cannot combine `--inactive` with `--select`. Updates and rollbacks keep only previously selected components that are still available.
 
 ### Text-only components
 
@@ -83,7 +83,7 @@ bindings:
     mcp: [{ref: mcp/git}]
 ```
 
-Add `git.yaml` containing `{name: git, transport: http, url: "https://git.example.org/mcp"}` and `reviewer.yaml` containing `{name: Reviewer, instructions: "Review the changes using Git."}`. Replace the example URL and set `REVIEW_GIT_TOKEN` in your environment. Review the recipient, header and variable name before confirming.
+Add `git.yaml` containing `{name: git, transport: http, url: "https://git.example.org/mcp"}` and `reviewer.yaml` containing `{name: Reviewer, instructions: "Review the changes using Git."}`. Replace the example URL and set `REVIEW_GIT_TOKEN` in your environment. Before confirming, check the service URL and the mapping shown as `Authorization  ←  $REVIEW_GIT_TOKEN`. The preview shows the variable name and keeps its value private.
 
 ```bash
 icode plugin install ./review-kit --scope workdir --inactive
@@ -100,7 +100,7 @@ icode plugin enable acme/review-kit --scope workdir --select agent/reviewer
 icode run --agent acme/review-kit:agent/reviewer "Review the current changes"
 ```
 
-- `bindings.mounts` lists attachment IDs. Use `configure --detach ID` for a local attachment. If removing the last attachment leaves no selected roots in the workdir, check the preview for global components that will become active again. Use `--hide-binding ID` or `--unhide-binding ID` in a workdir for an inherited attachment. These actions preserve declared dependencies. When a workdir inherits a plugin, attaching or hiding a server also preserves the selected roots. After `disable`, use `enable` to restore saved choices. Reload a running chat to pick up changes.
+- Find attachment IDs in `/plugins show acme/review-kit` or in the CLI JSON field `bindings.mounts`. Use `configure --detach ID` for a local attachment. If removing the last attachment leaves no selected roots in the workdir, check the preview for global components that will become active again. Use `--hide-binding ID` or `--unhide-binding ID` in a workdir for an inherited attachment. These actions preserve declared dependencies. When a workdir inherits a plugin, attaching or hiding a server also preserves the selected roots. After `disable`, use `enable` to restore saved choices. Reload a running chat to pick up changes.
 - If an update or rollback removes a mounted component, the preview lists the affected attachments. Each stale attachment blocks its consumer even if a later version restores the ID. Use `configure --detach ID` to remove it or attach the restored component again.
 - Use `configure --bind-input 'token={"env":"MY_GIT_TOKEN"}'` to change the reference. `--unset-input token` restores inheritance. `--clear-input token` masks inherited and default values. After changing or clearing a global input, run `enable` in the affected workdirs listed in the preview to renew their grants. If a required input is now missing, run `disable` in that workdir, supply the reference with `configure --bind-input`, then run `enable`. Keep secret values out of settings, arguments and package files.
 - For stdio, bind `command` to an `interpreter` input. Use `path` inputs for arguments and `path` with `kind: dir` for `cwd`, `read_paths` and `write_paths`. Unset optional paths are omitted from the argument list without changing the order of the remaining arguments. An unset optional `cwd` uses the default working directory. Workdir paths can be relative to the primary directory. Global paths must be absolute. Use `env` for secret references.
@@ -163,7 +163,37 @@ icode plugin configure acme/check-kit --scope workdir --set strict=true
 
 Declare `hook/format: {path: hooks/format.yaml, entry: format}` in `components`. In the native Hook file, set `run: {type: script, path: format.py}` on the entry with ID `format`. Put the script at `hooks/format.py`. For the same event and phase, hooks in a package follow declaration order regardless of the order of `--select` options. Hooks default to off. Select one with `--select hook/format`. Blocking and nonblocking execution are supported. Detached processes and durable delivery are unavailable.
 
-Under the component ID in `bindings`, configure `interpreter: {input: python}`, `args` and `env`. If an optional path input is unset, iCode omits its argument and leaves the other arguments in order. Declare the interpreter as an `interpreter` input. Bind credentials through `secret` references in `env`. If an optional interpreter is unset, `.py` scripts use the Python interpreter running iCode. For an unrecognized suffix, bind an interpreter or list a directly executable file in `executable_files`. Dependencies must already be installed. Update and authorize the plugin after changing the script.
+Under the component ID in `bindings`, configure `interpreter: {input: python}`, `args` and `env`. If an optional path input is unset, iCode omits its argument and leaves the other arguments in order. Declare the interpreter as an `interpreter` input. Bind credentials through `secret` references in `env`. The preview lists ordinary variable names and shows which credential reference goes to each destination. If an optional interpreter is unset, `.py` scripts use the Python interpreter running iCode. For an unrecognized suffix, bind an interpreter or list a directly executable file in `executable_files`. Dependencies must already be installed. Update and authorize the plugin after changing the script.
+
+## Package a workflow
+
+The Python entry file has the same 4 MiB limit as a native workflow. Map profile names used by the workflow to agents and models in the same package. Disable the default selection for profiles that only the workflow needs.
+
+```yaml
+plugin_api: 1
+id: acme/review-kit
+version: 1.0.0
+components:
+  workflow/check: {path: workflows/check.py}
+  agent/reviewer: {path: reviewer.yaml, default_enabled: false}
+  model/local: {path: local.yaml, default_enabled: false}
+bindings:
+  workflow/check:
+    agents: {Reviewer: {ref: agent/reviewer}}
+    models: {Local: {ref: model/local}}
+```
+
+Use `profile="Reviewer", model="Local"` in the workflow node. To use a separate Python interpreter, declare an input named `python` of type `interpreter` and add `interpreter: {input: python}` to the workflow bindings. Packaged workflows cannot set an interpreter through `[tool.chrys] python`.
+
+After installation, run `icode workflow list` to find the qualified name. Run `icode workflow run acme/review-kit:workflow/check --trust` to review the source, interpreter and workflow definition. If you replace the primary working directory, even at the same path, iCode asks for trust again before loading a plugin workflow. Changing the bound interpreter also requires confirmation before iCode probes it. Review the components listed, then repeat the command with `--confirm-bindings <digest>`. Native workflows also require confirmation when using plugins. Before loading a packaged workflow, the TUI trust dialog shows the plugin source. You can find the installed entry path in **Verification Details**. The Info tab shows the working directory and plugin components saved for the selected run. If bindings change, preview again and start a new session.
+
+To attach MCP to the native Code agent in workflow nodes, use `--consumer workflow:Code`. The selector `--consumer Code` applies only to chat. Attaching an optional MCP server or extension to a plugin agent in chat keeps it optional in workflows. When an agent uses a plugin MCP server, its enabled MCP servers must have distinct names. Plugin extensions on the same agent must use distinct tool names and avoid iCode’s reserved names, registered sub-agents and active web tools. Before running the first node, iCode checks these names and the credentials required by plugin models and MCP servers. It checks native extension tool names when the agent loads the extensions, and MCP tool names when it connects to the servers.
+
+## Manage and test plugins
+
+In the TUI, enter `/plugins` to list plugins or `/plugins show acme/review-kit` to inspect settings and bindings. Use `/plugins plan ./review-kit --scope workdir` to preview an installation. Use `/plugins install ./review-kit --scope workdir` to review and confirm it. The preview identifies extensions that can call the current model.
+
+Run `icode plugin test acme/review-kit workflow/check` or `/plugins test acme/review-kit workflow/check` to confirm a single test. Loading a workflow executes top-level code without running nodes or recording trust. Substitute an attached component such as `mcp/git` to connect and list its tools. In scripts, preview with `--json` and repeat with `--confirm <digest>`.
 
 ## Package roots and limits
 
@@ -204,7 +234,7 @@ Each plan has its own digest. For automation, run `icode plugin apply ./install.
 
 Workspaces with the same physical primary directory share plugin settings. Reference folders do not activate plugins.
 
-In interactive mode, either `-C` or `--workspace` selects the workdir scope. Automated writes using either option also require `--scope workdir`. Both `list` and `show` distinguish the installed version from the effective one. For example, an inactive v2 in the workdir can coexist with an active global v1. In `show --json`, `target_installation` and `target_activation` describe records in the selected scope. `installation` and `activation` describe the resolved view. `show` verifies only the requested package. Each entry in `active_grants` authorizes the corresponding component in `active_roots`.
+In interactive mode, either `-C` or `--workspace` selects the workdir scope. Automated writes using either option also require `--scope workdir`. The CLI and TUI both distinguish the installed version from the effective one in `list` and `show`. For example, an inactive v2 in the workdir can coexist with an active global v1. In `show --json`, `target_installation` and `target_activation` describe records in the selected scope. `installation` and `activation` describe the resolved view. `show` verifies only the requested package. Each entry in `active_grants` authorizes the corresponding component in `active_roots`.
 
 - **Global and workdir settings**  Working directories inherit plugins from the `user` scope by default. iCode identifies each `workdir` by its canonical path, device and inode. Disabling an inherited user plugin in a `workdir` records a directory mask without altering global state.
 - **Offline management**  Use `--scope-id <wd_key>` (from `icode plugin scopes`) with `list`, `show`, `disable`, or `uninstall` to revoke grants for a deleted or moved directory. This option applies only to local records of an offline directory. If the original directory returns, preview again with `--scope workdir -C <directory>`. An unavailable directory is marked `offline`. `target_scope` identifies the original record. The effective scope is null and no components or grants are active.

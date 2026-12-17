@@ -80,6 +80,7 @@ from chrys.service.llm.clients import create_client
 from chrys.service.llm.route_sessions import derive_llm_route_session_id
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.mcp.thinking_warning import warn_if_tool_loading_unbinds_thinking
+from chrys.service.profiles.agents.schema import BoundAgentProfile
 from chrys.service.profiles.models.options import effective_chat_options, uses_responses_compact_continuation
 from chrys.service.profiles.models.schema import API_STYLE_RESPONSES
 from chrys.service.session.sub_agent_logs import SubAgentLogStats
@@ -295,7 +296,7 @@ async def _build_kernel_node(
     # Same order as the chat builder: sub-agents, then MCP (which reserves every name so far), then skills.
     sub_agent_tools = await _register_sub_agents(
         conversation,
-        profile=profile,
+        binding=binding,
         model=model,
         res=res,
         environment=environment,
@@ -326,6 +327,7 @@ async def _build_kernel_node(
     extensions = await tool_packs.assemble_extensions(
         tool_build,
         profile.extensions,
+        managed=profile.managed_extensions if isinstance(profile, BoundAgentProfile) else (),
         taken=[
             *(tool.name for tool in tools),
             *web_tools.hosted,
@@ -342,6 +344,7 @@ async def _build_kernel_node(
         session_dir=res.session_dir,
         workdir_skills_enabled=res.settings.workdir_skills_enabled,
         discovery_scope=initialization.skills,
+        managed_snapshot=binding.managed_skills,
     )
     for warn in skill_warnings:
         await res.bus.publish(Warning(code=warn.code, message=warn.message, session_id=session_id))
@@ -662,7 +665,7 @@ async def _build_kernel_node(
 async def _register_sub_agents(
     conversation: Conversation,
     *,
-    profile: AgentProfile,
+    binding: AgentBinding,
     model: ModelProfile,
     res: AgentNodeResources,
     environment: SessionEnvironment,
@@ -675,10 +678,13 @@ async def _register_sub_agents(
     The registry is owned by *conversation* from construction, so an activation that fails part-way
     through registration still releases the sub-agents it prepared.
     """
-    if not profile.sub_agents.agents or res.agent_registry is None:
+    profile = binding.agent
+    agents = binding.agent_registry or res.agent_registry
+    if not profile.sub_agents.agents or agents is None:
         return None
     sub_agent_tools = SubAgentTools(
         request_scope=RequestScope.WORKFLOW,
+        managed_skills=binding.managed_skills,
         max_total_concurrency=profile.sub_agents.max_total_concurrency,
         event_bus=res.bus,
         session_id=res.session_id,
@@ -715,7 +721,7 @@ async def _register_sub_agents(
     acp_depth = acp_sub_agent_depth()
     entries: list[tuple[SubAgentRef, AgentProfile]] = []
     for ref in profile.sub_agents.agents:
-        sub_profile = res.agent_registry.get(ref.profile)
+        sub_profile = agents.get(ref.profile)
         state = sub_agent_registration_state(sub_profile, acp_depth=acp_depth)
         if sub_profile is None or state != "registered":
             logger.warning(
@@ -729,7 +735,7 @@ async def _register_sub_agents(
         environment,
         settings=res.settings,
         fallback_profile=model,
-        model_registry=res.model_registry,
+        model_registry=binding.model_registry or res.model_registry,
         initialization=initialization,
     )
     return sub_agent_tools

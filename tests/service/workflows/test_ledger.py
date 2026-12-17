@@ -211,3 +211,23 @@ def test_legacy_and_current_confirmations_keep_only_the_last_entry(tmp_path, new
     assert migrate_ledger(path, backup=backups.__setitem__, on_read_error=lambda *_: pytest.fail("invalid"))
     assert backups == {path: original}
     assert json.loads(path.read_bytes())["entries"] == [unrelated.to_dict(), expected.to_dict()]
+
+
+def test_legacy_trust_covers_native_content_only_and_managed_scopes_are_independent(tmp_path: Path) -> None:
+    path = ledger_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    legacy = _entry().to_dict()
+    del legacy["execution_scope"], legacy["binding_digest"]
+    atomic_write_owner_only_bytes(path, json.dumps({"version": 1, "entries": [legacy]}).encode())
+    ledger = ConfirmationLedger(path)
+    assert ledger.is_confirmed(_entry(execution_scope="/one"))
+    first = _entry(execution_scope="/one", binding_digest="a")
+    second = _entry(execution_scope="/two", binding_digest="b")
+    assert not ledger.is_confirmed(first)
+    ledger.confirm(first)
+    assert not ledger.is_confirmed(replace(first, execution_scope="/two"))
+    ledger.confirm(second)
+    reloaded = ConfirmationLedger(path)
+    assert reloaded.is_confirmed(first)
+    assert reloaded.is_confirmed(second)
+    assert not reloaded.is_confirmed(replace(first, binding_digest="b"))

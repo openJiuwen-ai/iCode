@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from chrys.foundation import guard
 from chrys.foundation.models.plugins import (
     PLUGIN_PLAN_SCHEMA_VERSION,
     USER_SCOPE_KEY,
@@ -320,9 +321,10 @@ def write_plan_file(
     if fetched_source is not None:
         _prepare_content(PluginStore(config_dir), state, plan, fetched_source, preview=True)
     local_path = _local_plan_path(config_dir, plan.compute_digest())
-    for directory in (plugins_root_dir(config_dir), local_path.parent.parent, local_path.parent):
-        ensure_owner_dir(directory)
-    atomic_write_owner_only_text(local_path, text)
+    with guard.host_storage():
+        for directory in (plugins_root_dir(config_dir), local_path.parent.parent, local_path.parent):
+            ensure_owner_dir(directory)
+        atomic_write_owner_only_text(local_path, text)
     if output_path is not None:
         atomic_write_owner_only_text(output_path, text)
 

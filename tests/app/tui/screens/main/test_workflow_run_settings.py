@@ -21,15 +21,20 @@ from chrys.app.tui.screens.dialogs.workflow_input import WorkflowInputDialog
 from chrys.app.tui.support.workspace_mru import ensure_workspace_mru_index, session_root_key
 from chrys.app.tui.widgets.editor import MessageEditor
 from chrys.app.tui.widgets.workflow.graph import WorkflowGraph
+from chrys.foundation.config.settings import Settings
 from chrys.foundation.events import types as events
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.models.workflow_session import WorkspaceSnapshot
 from chrys.foundation.models.workspace import WorkingDir, Workspace
+from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import atomic_write_owner_only_bytes
 from chrys.orchestration.workflows import preview as preview_module
 from chrys.orchestration.workflows.catalog import WorkflowCatalog
+from chrys.service.plugins.plan import apply_plan, plan_disable, plan_install
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import AcpAgentConfig
+from chrys.service.profiles.models.registry import ModelProfileRegistry
+from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.workflows.discovery import BUILTIN_DIR, global_workflows_dir
 from tests.orchestration.workflows._hosting import make_profile, make_workdir, write_workflow
 from tests.support.event_capture import capture_event_sequence
@@ -182,6 +187,52 @@ def _backend_source(backend: str) -> bytes:
         + nodes
         + "wf.start(a)\nwf.output(b)\nworkflow = wf.build()\n"
     ).encode()
+
+
+async def test_private_workflow_agent_shadows_chat_acp_in_model_picker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(make_workdir(tmp_path))
+    package = tmp_path / "kit"
+    package.mkdir()
+    (package / "icode.plugin.yaml").write_text(
+        "plugin_api: 1\nid: acme/kit\nversion: 1.0.0\ncomponents:\n"
+        "  workflow/review: {path: review.py}\n  agent/local: {path: local.yaml, default_enabled: false}\n"
+        "bindings:\n  workflow/review:\n    agents: {External: {ref: agent/local}}\n",
+        encoding="utf-8",
+    )
+    (package / "review.py").write_bytes(_backend_source("acp"))
+    (package / "local.yaml").write_text("name: Local\ninstructions: Review.\n", encoding="utf-8")
+    config = get_platform().config_dir
+    plan, fetched = plan_install(config, str(package), scope="user")
+    apply_plan(config, plan, fetched_source=fetched, confirm_digest=plan.plan_digest)
+    agents = AgentProfileRegistry()
+    agents.register(replace(make_profile("External"), acp=AcpAgentConfig(command="external")))
+    models = ModelProfileRegistry()
+    models.register(ModelProfile(id="local", name="Local", provider="mock"))
+    app = make_chrys_app(
+        tmp_path / "sessions", settings=Settings(model_profile=""), engine=WorkflowEngine(), model_registry=models
+    )
+    async with app.run_test(size=(120, 40)) as pilot:
+        main = app._main_screen
+        assert main is not None
+        main._services.agent_registry = agents
+        workflow = main._workflow
+        preview = await open_workflow(main, pilot, "acme/kit:workflow/review")
+        assert workflow.browser.loaded.model_error
+        assert workflow.run_control._run_input_context().has_kernel_agents
+        # Confirm the source so the second preview only asks about the resolved graph.
+        workflow.browser.catalog.confirm(preview)
+        assert await workflow.run_control.choose_model("local")
+        await open_workflow(main, pilot, "acme/kit:workflow/review")
+        assert not workflow.browser.loaded.model_error
+        assert workflow.run_control._run_input_context().has_kernel_agents
+
+        # A registry change must invalidate the visible preview even when its files stay cached.
+        disable = plan_disable(config, "acme/kit", scope="user")
+        apply_plan(config, disable, confirm_digest=disable.plan_digest)
+        workflow.browser.check_preview()
+        assert main._workflow_panel.stale
 
 
 @pytest.mark.usefixtures("settled_pointer_steps")

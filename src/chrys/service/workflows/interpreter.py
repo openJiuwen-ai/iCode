@@ -60,7 +60,9 @@ async def _reap(process: asyncio.subprocess.Process) -> None:
     await process.wait()
 
 
-async def probe_interpreter(executable: str, *, timeout: float = PROBE_TIMEOUT) -> InterpreterProbe:
+async def probe_interpreter(
+    executable: str, *, timeout: float = PROBE_TIMEOUT, env: dict[str, str] | None = None
+) -> InterpreterProbe:
     """Run the probe and enforce the 3.9 floor; raises :class:`InterpreterError`."""
     try:
         process = await asyncio.create_subprocess_exec(
@@ -69,6 +71,7 @@ async def probe_interpreter(executable: str, *, timeout: float = PROBE_TIMEOUT) 
             "-S",
             "-c",
             PROBE_SOURCE,
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
