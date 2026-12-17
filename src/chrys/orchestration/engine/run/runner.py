@@ -798,6 +798,9 @@ class TurnRunner:
             await self._bus.publish(manifest.runtime_update(self._session.session_id))
         for warning in warnings:
             await self._bus.publish(warning)
+        pin = self._turn_state.active_shortcut_pin
+        if pin is not None and scope and scope.failures and not await self._skills.verify_managed_pins(pin):
+            return ExtensionActivationError("A tool required by this shortcut is unavailable.")
         # Restore extensions against the saved image bytes first. A lower
         # send limit rewrites those bytes in place for both new turns and retries.
         await self._content.shrink_history_images()

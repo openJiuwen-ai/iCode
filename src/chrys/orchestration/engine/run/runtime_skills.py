@@ -122,6 +122,7 @@ class RuntimeSkillRefresher:
             loaded.runtime.cwd,
             skill_pins=pins,
             admission=loaded.plugin_admission,
+            extensions=self._current.manifest.runtime_details.extensions,
             shortcut_pin=shortcut_pin,
         )
         return verified and self._current.loaded is loaded

@@ -36,6 +36,7 @@ from chrys.service.skills.loader import FRONTMATTER_RE, parse_frontmatter
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from chrys.foundation.events.types import RuntimeExtensionDetails
     from chrys.foundation.models.plugins import ManagedComponentPin
 
 logger = logging.getLogger(__name__)
@@ -92,6 +93,7 @@ class PromptShortcut:
     agent: str = ""
     model: str = ""
     plugin_pin: ManagedComponentPin | None = None
+    uses: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 def global_shortcuts_dir(config_dir: Path) -> Path:
@@ -140,6 +142,7 @@ def load_prompt_shortcuts(
     workspace: str | None,
     workspace_folders: Sequence[str] = (),
     include_managed: bool = False,
+    extensions: dict[str, RuntimeExtensionDetails] | None = None,
 ) -> list[PromptShortcut]:
     """Load prompt shortcuts, each name once, sorted by name (case-insensitively).
 
@@ -153,6 +156,7 @@ def load_prompt_shortcuts(
             workspace=workspace,
             workspace_folders=workspace_folders,
             include_managed=include_managed,
+            extensions=extensions,
         )
         for command in found
     ]
@@ -166,6 +170,7 @@ def prompt_shortcut_sources(
     workspace: str | None,
     workspace_folders: Sequence[str] = (),
     include_managed: bool = False,
+    extensions: dict[str, RuntimeExtensionDetails] | None = None,
 ) -> list[tuple[Path, list[PromptShortcut]]]:
     """Load prompt shortcuts by the folder they came from, folders in reading order.
 
@@ -233,7 +238,7 @@ def prompt_shortcut_sources(
     if include_managed:
         # Append authorized text shortcuts after native shortcuts.
         from chrys.service.plugins.errors import PluginError
-        from chrys.service.plugins.resolver import resolve_effective_view
+        from chrys.service.plugins.resolver import missing_shortcut_tools, resolve_effective_view
 
         try:
             managed = resolve_effective_view(config_dir, primary_cwd=workspace, kind="shortcut").shortcuts
@@ -241,6 +246,9 @@ def prompt_shortcut_sources(
             logger.warning("Managed plugin shortcuts unavailable: %s", exc)
             managed = ()
 
+        # Let usable aliases win, retaining unmatched names for typed diagnostics.
+        if extensions is not None:
+            managed = sorted(managed, key=lambda entry: bool(missing_shortcut_tools(entry.uses, extensions)))
         for entry in managed:
             route = entry.pin.component_ref.qualified_route
             for name in (route, entry.alias):
@@ -253,6 +261,7 @@ def prompt_shortcut_sources(
                     path=str(entry.shortcut_path),
                     description=entry.description or f"Plugin {route}",
                     plugin_pin=entry.pin,
+                    uses=entry.uses,
                 )
                 kept[key] = command
                 by_folder.setdefault(entry.shortcut_path.parent, []).append(command)

@@ -30,6 +30,15 @@ def test_default_auto_does_not_require() -> None:
     assert not policy.should_require_approval("any_tool")
 
 
+def test_managed_extension_respects_declaration_and_only_inherits_stricter_rules() -> None:
+    policy = ApprovalPolicy(ApprovalConfig(default="auto", overrides={"read": "skip", "write": "require"}))
+    assert not policy.should_require_approval("plain", "extension.demo", managed=True)
+    assert policy.should_require_approval("read", "extension.demo", managed=True, tool_requires_approval=True)
+    assert policy.should_require_approval("write", "extension.demo", managed=True)
+    assert policy.should_require_approval("plain", "mcp", managed=True)
+    assert not policy.should_require_approval("read", "extension.demo", tool_requires_approval=True)
+
+
 def test_default_require() -> None:
     policy = ApprovalPolicy(ApprovalConfig(default="require"))
     assert policy.should_require_approval("any_tool")

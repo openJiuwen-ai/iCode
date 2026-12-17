@@ -790,8 +790,8 @@ class SessionHistoryManager:
             if m.additional_properties.get(HistoryMarkerKind.KEY) not in HistoryMarkerKind.STATUS_MARKERS
         ]
 
-    def keep_partial_answer(self, contents: Sequence[Content]) -> None:
-        """Append the answer a failed pass showed for a response history does not hold.
+    def keep_partial_answer(self, contents: Sequence[Content]) -> bool:
+        """Return whether this pass added a partial answer to history.
 
         The user saw it, so the saved turn keeps it, and the model reads it
         when the user's next message opens a new turn. A response that landed
@@ -801,10 +801,10 @@ class SessionHistoryManager:
         """
         state = self._state
         if state is None:
-            return
+            return False
         messages = state.get("messages")
         if not isinstance(messages, list):
-            return
+            return False
         held = {id(content) for message in messages for content in message.contents}
         segments: list[tuple[object, list[str]]] = []
         for content in contents:
@@ -820,10 +820,11 @@ class SessionHistoryManager:
             if (text := "".join(parts)).strip()
         ]
         if not kept:
-            return
+            return False
         message = Message("assistant", kept)
         ensure_analytics_item_id(message.additional_properties)
         messages.append(message)
+        return True
 
     def restore_unsent_input(self, inputs: Sequence[Message]) -> None:
         """Append the input messages of a pass that ended before history stored them.
@@ -1792,7 +1793,7 @@ class SessionHistoryManager:
                     oversized.extend(
                         OversizedImage(message, item, item.uri)
                         for item in content.items or ()
-                        if _inline_image_over(item, max_bytes)
+                        if not item.additional_properties.get("extension_image") and _inline_image_over(item, max_bytes)
                     )
         return oversized
 

@@ -372,7 +372,7 @@ async def hide_tokens(call: ToolCall, result: ToolResult) -> str | None:
 ```
 
 - **调用前（`before_tool`）**：接收 `ToolCall`，包含 `name`、[`kind`](../../reference/tool-kinds-and-names.md)、`arguments`（JSON 值字典）、`call_id` 以及带扩展目录的 `context`。抛出 `ToolError` 可拒绝调用（模型收到对应错误信息）；返回完整参数字典可替换本次调用参数；返回 `None` 保持不变。后续的 [Hooks](./hooks.md) 和审批流程看到的都是钩子修改后的参数；如果用户在审批时修改了参数，`before_tool` 会针对修改后的参数再次运行。
-- **调用后（`after_tool`）**：接收 `ToolCall` 和 `ToolResult`（含 `text`、`failed`、`rejected`、`duration_ms`）。返回字符串可替换模型读到的文本（图片等附件保持不变）；返回 `None` 保持原样。若工具本身抛出异常，模型始终看到原错误。
+- **调用后（`after_tool`）**接收 `ToolCall` 和 `ToolResult`（含 `text`、`failed`、`rejected`、`duration_ms`、`image_count`）。返回 `None` 保持原样，返回非空字符串替换正文并保留附件。返回 `""` 可同时扣留正文和附件，也能扣留工具抛出的异常。非空改写不能覆盖抛出的异常，也不能覆盖图片无效时要求先核对执行状态的提示。扩展和 MCP 工具返回长结果时，只有审查后保留原文，iCode 才会将全文保存到文件。
 - **执行顺序**：按智能体启用扩展的顺序及各扩展内声明的顺序依次执行，后一个钩子看到前一个钩子修改后的结果。Python 扩展工具钩子先于 `hooks.yaml` 中的钩子运行。
 - **失败处理**：`before_tool` 抛出 `ToolError` 以外的异常、超时（默认 10 秒，可通过 `timeout=...` 设置）或返回非字典时会拒绝该调用；`after_tool` 出错、超时或返回非字符串时会隐去原始结果并向模型返回提示。具体异常不会暴露给模型，TUI 下会记入配置目录的 `logs/debug.log`。
 - **不经过钩子的调用**：模型服务商自带的服务端工具（如服务端网页搜索）、参数校验未通过的调用，以及[外部 ACP 智能体](./external-acp-agents.md)的工具调用。
@@ -491,5 +491,5 @@ dev = ["iCode-TUI", "pytest"]
 | 工具调用返回通用失败提示 | 工具抛出了 `ToolError` 以外的异常。在 TUI 中可查看配置目录的 `logs/debug.log`；需告知模型的错误请改为抛出 `ToolError`。 |
 | 警告缺少某个上下文 | 上下文函数抛出异常、超时或返回了非字符串，本轮已跳过该上下文。 |
 | `before_tool` 钩子导致调用被拦截 | 钩子抛出了 `ToolError` 以外的异常、超时或未返回参数字典；TUI 中可在 `logs/debug.log` 查看详细错误。 |
-| `after_tool` 钩子导致结果被隐去 | 钩子抛出异常、超时或返回了非字符串；TUI 中可在 `logs/debug.log` 查看详细错误。 |
+| `after_tool` 钩子扣留了结果 | 检查钩子是否返回了 `""`、抛出异常、超时或返回了无效值。TUI 会在配置目录的 `logs/debug.log` 中记录钩子错误。 |
 | 修改代码后未生效 | 重启 iCode，运行期间每个扩展只导入一次。 |

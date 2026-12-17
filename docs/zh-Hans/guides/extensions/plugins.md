@@ -1,6 +1,6 @@
 # 插件与 Bundle
 
-用插件把团队常用的 Skill、快捷指令、Agent、模型和 MCP 服务放在一起，按项目启用或全局共享。例如，团队可以把代码评审规则写成 Skill，再用快捷指令生成评审摘要。
+用插件把团队常用的 Skill、快捷指令、Agent、模型、MCP 服务、Python 扩展和脚本 Hook 放在一起，按项目启用或全局共享。例如，团队可以把代码评审规则写成 Skill，再用快捷指令生成评审摘要。
 
 插件用 `icode.plugin.yaml` 声明组件。`icode plugin pack` 把清单和包内文件打成一个可分发的 **Bundle**（`.icode-plugin.zip`）。你也可以直接从本地目录、本地 ZIP、HTTPS ZIP 或 Git 仓库安装。
 
@@ -106,10 +106,64 @@ icode run --agent acme/review-kit:agent/reviewer "Review the current changes"
 - stdio 服务的 `command` 绑定 `interpreter` 输入，参数可引用 `path` 输入，`cwd`、`read_paths` 和 `write_paths` 绑定 `kind: dir` 的目录输入。未绑定的可选路径会从参数列表中省略，其余参数保持原顺序。可选的 `cwd` 未绑定时使用默认工作目录。工作目录层允许相对主目录的路径，全局层需使用绝对路径。用 `env` 注入凭据。
 - Agent 可声明 `sub_agents: [{ref: agent/helper}]` 和 `model: {ref: model/review}`。子 Agent 的本地 ID 会用作工具名，不能含点号，可用 `agent/code-review` 或 `agent/code_review`。远程模型需要显式 HTTPS 地址（本机回环地址允许 HTTP），并在模型组件上绑定 `api_key: {input: token}`。不同服务请分别声明密钥。要复用本机模型，声明 `type: host_ref, kind: model` 的输入，绑定到 `model_refs` 中的对象，Agent 用 `model: {input: review_model}` 引用。单独启用的模型可用 `--model acme/review-kit:model/review` 选择。
 - 在工作目录运行 `icode agent list` 和 `icode model list`，查看当前目录已启用的公开插件 Agent 和模型。两条命令都支持 `--json`。Agent 列表用 `plugin` 标记插件来源，用 `private` 标记私有模型绑定。私有依赖不会单独列出。
-- 在 TUI 中用 `$` 选择受管模型只影响当前会话。`/btw`、`recall_context`、上下文压缩兜底调用和审批裁判为该模型创建客户端时，iCode 会重新核验会话绑定。如需单独指定插件模型担任审批裁判，请先单独启用该模型，再将 `model.role.approval_judge` 设为它的 ID 或限定名称。默认模型缺失时，重新加载不会自动选用插件模型。
+- 在 TUI 中用 `$` 选择受管模型只影响当前会话。`/btw`、`recall_context`、上下文压缩兜底调用和审批裁判为该模型创建客户端时，iCode 会重新核验会话绑定。如需单独指定插件模型担任审批裁判，请先单独启用该模型，再将 `model.role.approval_judge` 设为它的 ID 或限定名称。默认模型缺失时，重新加载不会自动选用插件模型。如果插件改变了当前的提交 Hook，请先重载再使用 `/btw`。排队中的追问也会在执行前检查 Hook。
 - 模型限定名称必须唯一指向已启用的插件模型。若有同名配置，请使用带来源后缀的完整插件模型 ID。
-- 恢复会话保存的模型选择时，iCode 会核对插件来源。来源变更或旧会话没有记录来源时，请用 `--model` 重新选择。回滚到快照前，iCode 会检查目标 Agent 及其子 Agent 的插件绑定。检查失败时，会话和工作文件保持原样。同目录回滚到第 0 轮时，预检沿用当前已生效的配置。若要应用配置文件里的修改，请先执行 `/reload`。如果工作目录已被替换，且选择了同时恢复文件，iCode 会按恢复计划预读用户配置，检查插件依赖。文件恢复结束后，iCode 从磁盘加载用户配置和工作目录配置。即使部分文件恢复失败，也以实际落盘的内容为准。
+- 恢复会话保存的模型选择时，iCode 会核对插件来源。来源变更或旧会话没有记录来源时，请用 `--model` 重新选择。
+- 回滚前，iCode 会检查插件绑定、已加载的扩展版本和 Hook ID。每个 Agent 单独检查扩展声明的工具名是否彼此重名，或与保留名称、已启用的 Web 工具和已注册的子 Agent 工具重名。可选扩展也参与检查，已知导入失败的可选扩展除外。如果同时恢复文件，iCode 会检查所选改动对插件输入的影响，并按恢复后的 Hook 配置校验。预检不会导入插件或连接 MCP 服务器。检查失败时，会话和工作文件保持原样。同目录回滚到第 0 轮时，预检沿用当前已生效的配置。若要应用配置文件里的修改，请先执行 `/reload`。如果工作目录已被替换，且选择了同时恢复文件，iCode 会按恢复计划预读用户配置，检查插件依赖。文件恢复结束后，iCode 从磁盘加载用户配置和工作目录配置。即使部分文件恢复失败，也以实际落盘的内容为准。
 - 如果恢复链接会使主工作目录消失或改变其插件作用域，请取消勾选该链接，或只回滚对话。作用域包含解析后的完整路径，路径大小写变化也会影响作用域。
+
+## 给 Code 挂载 Python 扩展
+
+只有信任作者和包内容时才授权。扩展的 Python 代码在 iCode 进程内运行，导入模块就可以执行代码。安装和预览只读声明。构建选中的 Agent 时，iCode 核验授权和包内容，导入后再核对实际注册的接口。已经导入的包切换版本时需要重启 iCode。
+
+在 `check-kit/icode.plugin.yaml` 写入以下清单。
+
+```yaml
+plugin_api: 1
+id: acme/check-kit
+version: 1.0.0
+settings:
+  strict: {type: boolean, default: false}
+components:
+  extension/checks:
+    path: checks
+    runtime: host
+    settings: [strict]
+    exports: {tools: [check_mode]}
+```
+
+`check-kit/checks/__init__.py`
+
+```python
+from chrys.extensions import Extension, ToolContext
+
+extension = Extension()
+
+
+@extension.tool
+async def check_mode(ctx: ToolContext) -> str:
+    """Report the configured review mode."""
+    return "strict" if ctx.settings["strict"] else "standard"
+```
+
+```sh
+icode plugin install ./check-kit --scope workdir --inactive
+icode plugin configure acme/check-kit --scope workdir --consumer Code --attach extensions=extension/checks
+icode plugin configure acme/check-kit --scope workdir --set strict=true
+```
+
+- 包内 Agent 可声明 `extensions: [{ref: extension/checks}]`。快捷指令可用 `uses: [{ref: extension/checks, tools: [check_mode]}]` 要求当前 Agent 已具备指定工具。发送和重试都会核验，缺少工具时不会自动挂载。
+- 给同一个 Agent 挂载同一插件的多个扩展时，请按工具钩子的预期执行顺序传入多个 `--attach`。重复挂载已有扩展会保留原位置。
+- 在 `exports` 中列出工具、上下文、工具钩子和观察者，分别使用 `tools`、`contexts`、`before_tool_hooks`、`after_tool_hooks` 和 `observers`。观察者按装饰器名列出。使用运行时工厂时加上 `exports.runtime: build`。需要通过 `ctx.model` 调用当前模型时，在组件上声明 `uses_model: true`。
+- `ctx.settings` 和 `ctx.inputs` 只提供声明的只读设置和绝对路径。用 `ctx.binding_id` 区分绑定，用 `data_format` 区分数据格式。停用或升级会保留扩展的数据目录。修改设置后绑定 ID 保持不变。扩展工具按自身审批声明和宿主策略执行，已有规则可要求审批，同名免审规则不自动适用。
+- 按 `"vision" in ctx.model_capabilities` 判断模型能否看图。通过 `ToolOutput(text="...", images=(ImageData(data, "image/png"),))` 返回 PNG、JPEG 或 WebP。审查钩子只收到文字和图片数。Python `after_tool` 返回空字符串时会同时扣留文字和图片。[脚本钩子](../../reference/hooks.md) 用 `withhold_result: true` 达到相同效果。若动作可能已执行，先核对结果再决定是否重试。
+- Shell 和 Skill 的长输出只有在审查后保留原结果时才会另存为文件。`before_model` 观察者读取已提交的工具正文。纯图结果的正文为空，即使模型收到图片占位符也是如此。
+
+## 随包分发脚本 Hook
+
+在 `components` 下声明 `hook/format: {path: hooks/format.yaml, entry: format}`。在原生 Hook 文件中给 ID 为 `format` 的条目设置 `run: {type: script, path: format.py}`。脚本放在 `hooks/format.py`。同包内同一事件和阶段的 Hook 按清单声明顺序运行，不受 `--select` 参数顺序影响。Hook 默认关闭，使用 `--select hook/format` 显式选择。支持阻塞和非阻塞执行，不支持分离进程或持久投递。
+
+在 `bindings` 下按组件 ID 配置 `interpreter: {input: python}`、`args` 和 `env`。如果可选路径输入未绑定，iCode 会省略对应的参数，保留其余参数的顺序。解释器须声明为 `interpreter` 输入。凭据通过 `env` 绑定 `secret` 引用。未绑定可选解释器时，`.py` 脚本使用 iCode 当前的 Python。对于无法识别的脚本后缀，请绑定解释器或在 `executable_files` 中声明可直接执行的文件。iCode 不自动安装依赖。修改脚本后需更新插件并重新授权。
 
 ## 包根目录与大小限制
 
@@ -168,7 +222,7 @@ icode plugin configure acme/review-text --scope workdir --set max_findings=20 --
 
 此后，内置 Shell、文件写入和编辑工具不再使用或新增记住的审批，也不按文件操作基线自动放行。iCode 不会从这类会话学习更宽松的规则。明确拒绝和撤销仍然有效。
 
-- 执行 `/new`、`/clear`、切换会话或回滚前，iCode 会检查 MCP 服务名是否冲突，以及必需的插件模型和 MCP 服务凭据是否缺失或格式无效。检查失败时会保留当前会话。预检不连接 MCP 服务。如果预检发现了插件绑定，随后登记文件丢失或变得不可读，iCode 会在启动时明确报错。此时已完成的会话删除无法撤销。
+- 执行 `/new`、`/clear`、切换会话或回滚前，iCode 会检查 Hook ID、扩展版本、工具名和 MCP 服务名是否冲突，以及必需的插件模型和 MCP 服务凭据是否缺失或格式无效。检查失败时会保留当前会话。预检不导入扩展代码，也不连接 MCP 服务。如果预检发现了插件绑定，随后登记文件丢失或变得不可读，iCode 会在启动时明确报错。此时已完成的会话删除无法撤销。
 - 生效的 Skill、Agent、模型、MCP 挂载或绑定的凭据变化后，开新轮或重试前先重新加载 Agent。
 - 受管快捷指令单独开新轮，运行中提交或点「继续」时保留原草稿。展开后的正文即使以 `/` 开头，也按消息发送。参数或编辑内容中的命令占位符按原文发送，不会执行。撤销清空操作会恢复原插件来源。
 - 运行中追加消息时，iCode 会复核当前插件绑定、Skill 集合和开轮快捷指令的授权。如果已发生变化，草稿会保留，当前任务继续执行。

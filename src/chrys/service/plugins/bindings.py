@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from chrys.service.mutations.restore_view import RollbackFiles
     from chrys.service.plugins.manifest import ComponentSpec, InputSpec, PluginManifest
 
+ATTACHMENTS = {"mcp": "mcp", "extensions": "extension"}
+
 _ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _HEADER = re.compile(r"[A-Za-z0-9_-]+")
 _RESERVED = {
@@ -223,7 +225,7 @@ def native_consumers(*, attaching: str = "") -> dict[str, dict[str, Any]]:
         agents.load_all_readonly()
     except ConfigError as exc:
         raise ManifestError(
-            "Cannot read agent profiles to verify MCP attachments.", code="consumer_unavailable"
+            "Cannot read agent profiles to verify plugin attachments.", code="consumer_unavailable"
         ) from exc
     result = {}
     for agent in agents.list_profiles():
@@ -243,7 +245,13 @@ def native_consumers(*, attaching: str = "") -> dict[str, dict[str, Any]]:
                         code="invalid_binding",
                     )
                 continue
-            result[name] = {"root": name, "hops": [], "profile": target.id, "parent": agent.id, "slots": ["mcp"]}
+            result[name] = {
+                "root": name,
+                "hops": [],
+                "profile": target.id,
+                "parent": agent.id,
+                "slots": list(ATTACHMENTS),
+            }
     return result
 
 
@@ -374,7 +382,7 @@ class Choices:
                 isinstance(m, dict)
                 and (set(m) == fields or (set(m) == fields | {"status"} and m["status"] == "stale"))
                 and all(isinstance(v, str) for v in m.values())
-                and m["slot"] == "mcp"
+                and m["slot"] in ATTACHMENTS
                 for m in mounts.values()
             )
         ):
@@ -437,7 +445,12 @@ def edit_choices(
         )
         for entry in change.attach:
             slot, _, ref = entry.partition("=")
-            _check(slot == "mcp" and ref.startswith("mcp/") and ref in manifest.components, "Expected mcp=mcp/<id>.")
+            _check(
+                slot in ATTACHMENTS
+                and ref in manifest.components
+                and manifest.components[ref].kind == ATTACHMENTS[slot],
+                "Expected mcp=mcp/<id> or extensions=extension/<id>.",
+            )
             record = {
                 "consumer": consumer,
                 "slot": slot,
@@ -597,6 +610,13 @@ def compile_bindings(
         slots = manifest.bindings.get(cid, {})
         if comp.kind == "mcp":
             node["server"] = _server(manifest, comp, settings, inputs)
+        elif comp.kind == "extension":
+            node["exports"] = comp.exports
+            node["uses_model"] = comp.raw.get("uses_model", False)
+        elif comp.kind == "hook":
+            from chrys.service.plugins.managed_hooks import compile_hook
+
+            node["hook"] = compile_hook(manifest, comp, manifest.files, settings, inputs)
         elif comp.kind == "model":
             if "api_key" in slots:
                 node["api_key"] = _input(slots["api_key"], manifest, inputs, "secret")
@@ -617,16 +637,26 @@ def compile_bindings(
                 for item in entries:
                     _check(
                         isinstance(item, dict)
-                        and set(item) <= ({"ref", "optional"} if slot == "mcp" else {"ref"})
+                        and set(item) <= ({"ref", "optional"} if slot in ATTACHMENTS else {"ref"})
                         and isinstance(item.get("ref"), str)
                         and type(item.get("optional", False)) is bool,
                         f"Invalid binding for {slot!r}.",
                     )
                     ref = item["ref"]
-                    kind = "agent" if slot == "sub_agents" else slot
+                    kind = "agent" if slot == "sub_agents" else ATTACHMENTS.get(slot, slot)
                     _check(
                         ref in manifest.components and manifest.components[ref].kind == kind,
                         f"Wrong component for {slot!r}.",
+                    )
+                    optional_binding = item.get("optional", False) and ref not in comp.requires
+                    exports = manifest.components[ref].exports or {}
+                    _check(
+                        not (
+                            kind == "extension"
+                            and optional_binding
+                            and (exports.get("before_tool_hooks") or exports.get("after_tool_hooks"))
+                        ),
+                        "Extensions with tool hooks cannot be optional.",
                     )
                     subpath = ConsumerPath(
                         path.root, (*path.hops, ConsumerHop(slot, "", ComponentRef(pid, origin, ref)))
@@ -634,9 +664,9 @@ def compile_bindings(
                     target = consumer if slot != "sub_agents" else f"{consumer}/sub_agents:{pid}:{ref}"
                     checkpoint = len(nodes)
                     try:
-                        visit(ref, subpath, target, item.get("optional", False) and ref not in comp.requires)
+                        visit(ref, subpath, target, optional_binding)
                     except ManifestError as exc:
-                        if not item.get("optional") or ref in comp.requires:
+                        if not optional_binding:
                             raise
                         # Drop the whole optional branch, including any already resolved requirements.
                         while len(nodes) > checkpoint:
@@ -644,10 +674,12 @@ def compile_bindings(
                         skipped.append(f"{ref}: {exc}")
         nodes[path] = node, inputs
 
-    for cid in roots:
-        if cid.startswith(("agent/", "model/")):
+    # Hook short-circuiting makes declaration order observable, independent of --select order.
+    selected = set(roots)
+    for cid in manifest.components:
+        if cid in selected and cid.startswith(("agent/", "model/", "hook/")):
             route = f"{pid}:{cid}"
-            visit(cid, ConsumerPath(f"discovery:{route}"), consumer_name(route))
+            visit(cid, ConsumerPath(f"discovery:{route}"), "*" if cid.startswith("hook/") else consumer_name(route))
     native = None
     for record in mounts.values():
         if record.get("status") == "stale":
@@ -655,11 +687,12 @@ def compile_bindings(
         consumer = record["consumer"]
         ref = record["ref"]
         _check(
-            ref in manifest.components and ref.startswith("mcp/"), f"Missing mounted server {ref!r}. Detach it first."
+            ref in manifest.components and manifest.components[ref].kind == ATTACHMENTS[record["slot"]],
+            f"Missing mounted component {ref!r}. Detach it first.",
         )
         if consumer.startswith(f"chat:{pid}:agent/"):
             own = consumer.removeprefix("chat:")
-            _check(own.removeprefix(f"{pid}:") in roots, "Enable the target agent before attaching a server.")
+            _check(own.removeprefix(f"{pid}:") in roots, "Enable the target agent before attaching a component.")
             root = f"discovery:{own}"
         else:
             if native is None:

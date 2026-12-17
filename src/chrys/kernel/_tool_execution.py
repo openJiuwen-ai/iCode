@@ -10,8 +10,8 @@ middleware controls tool admission; ``MiddlewareTermination`` stops the loop.
 A tool that raises answers the model with a fixed ``Error: Function failed.``
 unless it raised ``ModelVisibleToolError``, whose message the model reads;
 argument-validation errors include safe schema guidance without echoing the
-full argument payload. Every failed result also records the exception tree in
-its ``exception`` field, which never goes on the wire.
+full argument payload. Failed results record the exception tree in their
+``exception`` field unless withheld. It never goes on the wire.
 
 Tool execution owns the invocation logs and per-tool spans. Raw arguments and
 results are logged only when ``TELEMETRY_GATE.sensitive_data`` is set; spans
@@ -66,7 +66,9 @@ from chrys.foundation.tool_result_metadata import (
     TOOL_FAILED_METADATA_KEY,
     TOOL_INTERRUPTED_METADATA_KEY,
     TOOL_POST_PROCESSING_INTERRUPTED_METADATA_KEY,
+    TOOL_RESULT_FACTS_KEY,
     TOOL_RESULT_METADATA_KEY,
+    merge_tool_result_facts,
     tool_output_flags,
 )
 from chrys.foundation.trajectory.context import current_trajectory
@@ -102,7 +104,7 @@ from ._tool_arg_errors import (
     _unexpected_argument_names,
 )
 from .evidence import KERNEL_APPROVAL_EVIDENCE_KEY
-from .exceptions import ChrysException, tool_error_result_text
+from .exceptions import GENERIC_TOOL_ERROR_TEXT, ChrysException, tool_error_result_text
 from .instrumentation import (
     FUNCTION_SPAN_EXCLUDED_KWARGS,
     OtelAttr,
@@ -110,6 +112,7 @@ from .instrumentation import (
     get_function_duration_histogram,
     get_function_span,
     get_function_span_attributes,
+    set_mcp_span_error,
 )
 from .middleware import FunctionMiddlewarePipeline, MiddlewareTermination
 from .observation import deliver_accepted, observer_for
@@ -291,10 +294,13 @@ async def _invoke_with_function_span(
         except Exception as exception:
             end_time_stamp = perf_counter()
             attributes[OtelAttr.ERROR_TYPE] = type(exception).__name__
-            capture_exception(span=span, exception=exception, timestamp=time_ns())
+            if context.metadata.get(HOOK_RESULT_PENDING_KEY):
+                set_mcp_span_error(span, type(exception).__name__)
+            else:
+                capture_exception(span=span, exception=exception, timestamp=time_ns())
             raise
         else:
-            if TELEMETRY_GATE.sensitive_enabled:
+            if TELEMETRY_GATE.sensitive_enabled and not context.metadata.get(HOOK_RESULT_PENDING_KEY):
                 if _is_skip_parsing_sentinel(tool.result_parser):
                     result_str = str(result)
                 else:
@@ -551,9 +557,17 @@ def _failure_record_text(exc: BaseException) -> str:
     return _clip(describe(exc), _FAILURE_RECORD_MAX_CHARS)
 
 
+def _record_output_flags(properties: dict[str, Any]) -> None:
+    """Snapshot a checkpoint or the final result after the last ceiling pass."""
+    if (flags := tool_output_flags.get()) is not None:
+        merge_tool_result_facts(properties, truncated="truncated" in flags, withheld="withheld" in flags)
+
+
 def _result_additional_properties(
     function_call: Content,
     invocation_context: FunctionInvocationContext | None = None,
+    *,
+    checkpoint: bool = False,
 ) -> dict[str, Any]:
     """Return call properties for a function result, minus call provenance.
 
@@ -575,6 +589,7 @@ def _result_additional_properties(
             TOOL_CALL_CONTEXT_METADATA_KEY,
             TOOL_INVOCATION_ORDER_KEY,
             EXECUTION_STAMP_KEY,
+            TOOL_RESULT_FACTS_KEY,
             TOOL_RESULT_METADATA_KEY,
             TOOL_HOOK_EVIDENCE_KEY,
             TRAJECTORY_TIMING_KEY,
@@ -588,6 +603,16 @@ def _result_additional_properties(
     # invocation context keeps the raw-commit checkpoint and the terminal
     # result naming the same item.
     result[ANALYTICS_ITEM_ID_KEY] = _result_item_id(invocation_context)
+    call_kind = function_call.additional_properties.get(TOOL_CALL_KIND_METADATA_KEY)
+    call_context = _stamped_tool_context(function_call.additional_properties)
+    target = call_context.get("plugin_binding") if call_context else None
+    if checkpoint:
+        _record_output_flags(result)
+    merge_tool_result_facts(
+        result,
+        kind=call_kind if isinstance(call_kind, str) else None,
+        target_binding_id=target if isinstance(target, str) else None,
+    )
     if invocation_context is not None:
         stamp = execution_stamp_from_metadata(invocation_context.metadata)
         if stamp is not None:
@@ -596,7 +621,12 @@ def _result_additional_properties(
         if isinstance(carried, Mapping) and carried:
             result[TOOL_RESULT_METADATA_KEY] = dict(carried)
         hook_evidence = invocation_context.metadata.get(TOOL_HOOK_EVIDENCE_KEY)
-        if isinstance(hook_evidence, Mapping) and hook_evidence:
+        # An interrupted checkpoint must not publish an intermediate extension
+        # rewrite while a blocking script still has the final say.
+        pending = invocation_context.metadata.get(HOOK_RESULT_PENDING_KEY) and not invocation_context.metadata.get(
+            HOOK_RESULT_APPLIED_KEY
+        )
+        if not pending and isinstance(hook_evidence, Mapping) and hook_evidence:
             result[TOOL_HOOK_EVIDENCE_KEY] = dict(hook_evidence)
     return result
 
@@ -740,7 +770,7 @@ async def _invoke_function_call(
     A raised exception answers the model with ``tool_error_result_text``: a
     fixed line, or a ``ModelVisibleToolError``'s own message. Argument-validation
     failures include safe schema guidance so the model can repair its next call.
-    Each failed result records ``_failure_record_text`` as its ``exception``.
+    A withheld failure keeps only a generic exception marker.
     """
     from .middleware import FunctionInvocationContext
 
@@ -978,7 +1008,7 @@ async def _invoke_function_call(
             # publish their measured span. The instant timing makes the raw
             # crash checkpoint complete; terminal construction overwrites it
             # from ``context.metadata`` after middleware unwinds.
-            additional = _result_additional_properties(function_call, context)
+            additional = _result_additional_properties(function_call, context, checkpoint=True)
             carried = dict(additional.get(TOOL_RESULT_METADATA_KEY, {}))
             parent_metadata = sub_agent_parent_result_metadata.get()
             if parent_metadata is not None:
@@ -1033,7 +1063,7 @@ async def _invoke_function_call(
             raise
         _commit_raw_result(result)
         logger.info("Function %s succeeded in %.3fs.", tool.name, perf_counter() - start)
-        if logger.isEnabledFor(logging.DEBUG):
+        if logger.isEnabledFor(logging.DEBUG) and not context.metadata.get(HOOK_RESULT_PENDING_KEY):
             logger.debug(
                 "Function result: %s",
                 _describe_result(result, skip_parsing=_is_skip_parsing_sentinel(tool.result_parser)),
@@ -1081,10 +1111,14 @@ async def _invoke_function_call(
     except MiddlewareTermination as term_exc:
         # Re-raise to signal loop termination, capturing any middleware-set
         # result first.
-        if context.result is not None and not term_exc.prebuilt_result_exposed:
+        withheld = "withheld" in (tool_output_flags.get() or ())
+        if context.result is not None and (withheld or not term_exc.prebuilt_result_exposed):
+            # A withheld prebuilt result must also drop its private metadata and annotations.
+            failed = isinstance(term_exc.result, Content) and term_exc.result.exception is not None
             term_exc.result = Content.from_function_result(
                 call_id=call_id,
                 result=context.result,
+                exception=GENERIC_TOOL_ERROR_TEXT if withheld and failed else None,
                 additional_properties=_result_additional_properties(function_call, context),
             )
         elif isinstance(term_exc.result, Content):
@@ -1100,7 +1134,8 @@ async def _invoke_function_call(
                     reviewed = Content.from_function_result(call_id=call_id, result=context.result)
                     owned_result.items = reviewed.items
                     owned_result.result = reviewed.result
-            prebuilt_properties = term_exc.result.additional_properties
+            prebuilt_properties = dict(term_exc.result.additional_properties)
+            prebuilt_properties.pop(TOOL_RESULT_FACTS_KEY, None)
             # This call's properties go on top of whatever the prebuilt result
             # carried, the same fold every other result path uses: a result
             # cached across calls arrives wearing another invocation's identity,
@@ -1122,10 +1157,13 @@ async def _invoke_function_call(
             )
         raise
     except Exception as exc:
+        withheld = "withheld" in (tool_output_flags.get() or ())
+        evidence = context.metadata.get(TOOL_HOOK_EVIDENCE_KEY)
+        replaced = isinstance(evidence, dict) and evidence.get("hook_override") is not None
         logger.warning(
             "Function '%s' raised an exception; returning an error result to the model. Exception: %r",
             tool.name,
-            exc,
+            GENERIC_TOOL_ERROR_TEXT if withheld or replaced else exc,
         )
         # A middleware that cleaned the error text owns what the model reads: it
         # committed the replacement under COMMITTED_ERROR_TEXT_KEY before
@@ -1142,7 +1180,7 @@ async def _invoke_function_call(
             result=committed if isinstance(committed, str) else tool_error_result_text(exc),
             # Never None: it marks the result failed for the consecutive-error
             # count and the providers' error flag, whatever the model reads.
-            exception=_failure_record_text(exc),
+            exception=GENERIC_TOOL_ERROR_TEXT if withheld or replaced else _failure_record_text(exc),
             additional_properties=_result_additional_properties(function_call, context),
         )
     finally:
@@ -1232,39 +1270,36 @@ async def _execute_function_calls(
                     approval_evidence_by_call.get(id(function_call)) if approval_evidence_by_call is not None else None
                 ),
             )
-            result = apply_result_ceiling(result, tool_result_ceiling_tokens)
-            if result_commit is not None:
-                result_commit.commit_final(result)
-            return (result, False)
+            terminated = False
         except MiddlewareTermination as exc:
-            # exc.result may already be a Content (set by _invoke_function_call)
-            # or a raw value.
-            if isinstance(exc.result, Content):
-                bounded_result = apply_result_ceiling(exc.result, tool_result_ceiling_tokens)
-                if result_commit is not None:
-                    result_commit.commit_final(bounded_result)
-                return (bounded_result, True)
-            result_content = Content.from_function_result(
-                call_id=function_call.call_id,  # type: ignore[arg-type]
-                result=exc.result,
-                additional_properties=_result_additional_properties(function_call),
+            terminated = True
+            result = (
+                exc.result
+                if isinstance(exc.result, Content)
+                else Content.from_function_result(
+                    call_id=function_call.call_id,  # type: ignore[arg-type]
+                    result=exc.result,
+                    additional_properties=_result_additional_properties(function_call),
+                )
             )
-            result_content = apply_result_ceiling(result_content, tool_result_ceiling_tokens)
-            if result_commit is not None:
-                result_commit.commit_final(result_content)
-            return (result_content, True)
         except asyncio.CancelledError:
             if result_commit is not None:
                 result_commit.commit_interrupted(function_call, None)
             raise
 
+        result = apply_result_ceiling(result, tool_result_ceiling_tokens)
+        _record_output_flags(result.additional_properties)
+        if result_commit is not None:
+            result_commit.commit_final(result)
+        return result, terminated
+
     observer = observer_for(invocation_session)
     observed: set[int] = set()
 
     async def observe_call(call: Content, commit: ToolResultCommit | None) -> tuple[Content, bool]:
-        if observer is None:
-            return await invoke_with_termination_handling(call, commit)
         with tool_output_flags.set(set()):
+            if observer is None:
+                return await invoke_with_termination_handling(call, commit)
             try:
                 outcome = await invoke_with_termination_handling(call, commit)
             except asyncio.CancelledError:

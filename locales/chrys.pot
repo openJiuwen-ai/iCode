@@ -11270,6 +11270,13 @@ msgstr ""
 msgid "tui.prompt_shortcuts.loading_tab"
 msgstr ""
 
+#. English: The current agent is missing tools required by this shortcut:
+#. {tools}
+#. chrys-meta={"fingerprint":"c6a5f9e76e76e8701b3ab75dd3a65e60d297ae28e419deea0077a91fdf4c03d0","multiline":false,"placeholders":["tools"]}
+#: src/chrys/app/tui/screens/main/suggestions.py
+msgid "tui.prompt_shortcuts.missing_tools"
+msgstr ""
+
 #. English: Quote
 #. chrys-meta={"fingerprint":"b56f5707a79d26529841e989a546164a27d878233381ef580e3fffa074064d97","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/chat/quote_popup.py

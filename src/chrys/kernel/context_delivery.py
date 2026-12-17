@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -105,7 +105,8 @@ class ContextDelivery:
             raise ValueError("Invalid context identity")
         self._updates.append((key, surrogate_safe_text(text) if text is not None else None))
 
-    def finish_interrupted(self, session: AgentSession, *, retained: bool) -> None:
+    def finish_interrupted(self, session: AgentSession, *, retained: bool, invalidated: Set[str] = frozenset()) -> bool:
+        """Return whether the retained answer committed its context without confirming delivery."""
         pending = self._receipt
         continuation = session.response_continuation
         resumable = (
@@ -114,13 +115,18 @@ class ContextDelivery:
             and continuation.request_snapshot.request_id == pending.request_id
             and self._current(session, pending)
         )
+        committed = False
         if retained and pending is not None and not pending.suspended:
-            self.commit(session, pending.request_id, partial=True)
+            committed = self.commit(session, pending.request_id, partial=True) is not None
         self.cancel()
         if resumable and pending is not None:
+            # A checkpoint must not change the baseline of a suspended poll.
+            if invalidated and not committed:
+                Ledger.withdraw(pending.history, invalidated)
             # Manual Continue may retrieve this exact response. Its create consumed
             # nothing staged after this pass, and cannot land until a matching poll.
             self._receipt = replace(pending, baseline=Ledger.load(pending.history), consumed=0, suspended=True)
+        return committed
 
     def resume_poll(self, session: AgentSession, request_id: str | None) -> None:
         pending = self._receipt

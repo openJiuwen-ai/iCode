@@ -101,8 +101,8 @@ class TurnFinalizer:
         partial_answer, loaded.bindings.state.partial_answer = loaded.bindings.state.partial_answer, ()
 
         if failed:
-            self._repair_ended_pass(approval_decisions, partial_answer, metadata_start_index)
-            loaded.bindings.backend.finish_interrupted_context(retained=bool(partial_answer))
+            retained = self._repair_ended_pass(approval_decisions, partial_answer, metadata_start_index)
+            loaded.bindings.backend.finish_interrupted_context(retained=retained)
             approval_decisions = []
 
         await self._drain_abandoned_injections()
@@ -224,8 +224,8 @@ class TurnFinalizer:
 
     def _repair_ended_pass(
         self, approval_decisions: list[Any], partial_answer: Sequence[Content], metadata_start_index: int
-    ) -> None:
-        """Keep what a pass that ended early committed, and the answer it showed."""
+    ) -> bool:
+        """Keep committed work and report whether history also retained a partial answer."""
         # The pass-start boundary keeps a retried/resumed pass's recovered
         # messages AFTER retained work from an earlier same-turn pass.
         # A failed pass can finalize only after construction installs its recorder.
@@ -239,7 +239,7 @@ class TurnFinalizer:
         )
         self._history.trim_to_last_complete_tool_results()
         # What the pass showed stays, also an answer cut off mid-stream.
-        self._history.keep_partial_answer(partial_answer)
+        return self._history.keep_partial_answer(partial_answer)
 
     async def _capture_workspace_baseline(self) -> tuple[bool, bool]:
         """Capture after the terminal transition and before the persisted save.

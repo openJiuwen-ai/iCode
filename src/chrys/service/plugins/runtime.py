@@ -9,7 +9,7 @@ from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from chrys.foundation import guard
 from chrys.foundation.models.plugins import BindingRef, canonical_sha256, path_safe_key
@@ -18,6 +18,7 @@ from chrys.foundation.trajectory.fingerprint import fingerprint_json
 from chrys.foundation.trajectory.keys import load_or_create_fingerprint_key
 from chrys.service.plugins.bindings import consumer_name, model_target
 from chrys.service.plugins.errors import PluginError
+from chrys.service.plugins.managed_extensions import ManagedExtension
 from chrys.service.plugins.resolver import ResolvedPluginView, resolve_scope_view
 from chrys.service.plugins.state import load_state
 from chrys.service.profiles.agents.loader import parse_agent_mapping, parse_mcp_server
@@ -71,6 +72,10 @@ class Selection:
     children: tuple[str, ...]
     models: tuple[str, ...]
 
+    @property
+    def consumers(self) -> tuple[str, ...]:
+        return (consumer_name(self.agent), *(consumer_name(self.agent, c) for c in self.children))
+
 
 @dataclass(frozen=True)
 class Admission:
@@ -86,6 +91,8 @@ class Catalog:
     models: dict[str, ModelProfile] = field(default_factory=dict)
     private_agents: dict[str, AgentProfile] = field(default_factory=dict)
     private_models: dict[str, ModelProfile] = field(default_factory=dict)
+    extensions: dict[str, list[ManagedExtension]] = field(default_factory=dict)
+    hooks: list[tuple[dict[str, Any], Path, str]] = field(default_factory=list)
     servers: dict[str, list[BoundMCPServer]] = field(default_factory=dict)
     identities: dict[str, list[str]] = field(default_factory=dict)
     blocked: set[str] = field(default_factory=set)
@@ -128,9 +135,11 @@ class Catalog:
                 raise ValueError("Selected managed model is unavailable. Select an authorized model.")
         return models, selection.profile
 
+    def selected_extensions(self, selection: Selection) -> list[ManagedExtension]:
+        return [item for name in selection.consumers for item in self.extensions.get(name, ())]
+
     def admission(self, selection: Selection) -> Admission:
-        names = [consumer_name(selection.agent), *(consumer_name(selection.agent, c) for c in selection.children)]
-        names.extend(selection.models)
+        names = (*selection.consumers, *selection.models, "*")
         for name in names:
             if name in self.blocked:
                 raise ValueError(
@@ -142,6 +151,7 @@ class Catalog:
         env = {
             ref["env"] for name in names for server in self.servers.get(name, ()) for ref in server.credentials.values()
         }
+        env.update(value["env"] for node, _, _ in self.hooks for value in node["env"].values() if "env" in value)
         for mid in selection.models:
             model = self.models.get(mid) or self.private_models.get(mid)
             if isinstance(model, BoundModelProfile) and model.key_env:
@@ -160,6 +170,8 @@ def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False) -
             affected = set(item.inherited_consumers)
             affected.update(r["consumer"] for r in act.choices.mounts.values())
             affected.update(consumer_name(f"{item.plugin_id}:{root}") for root in act.selected_roots)
+            if any(r.startswith("hook/") for r in act.selected_roots):
+                affected.add("*")
             catalog.blocked.update(affected)
             if for_rollback and item.diagnostics:
                 catalog.blocked_reasons.update(dict.fromkeys(affected, item.diagnostics[0].message))
@@ -210,6 +222,32 @@ def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False) -
                     key_env=node.get("api_key", {}).get("env", ""),
                 )
                 (catalog.models if root else catalog.private_models)[mid] = model
+            elif comp.kind == "extension":
+                catalog.extensions.setdefault(consumer, []).append(
+                    ManagedExtension(
+                        plugin_id=item.plugin_id,
+                        origin=grant.origin,
+                        revision=grant.revision,
+                        tree=grant.tree_sha256,
+                        component=cid,
+                        path=comp.path,
+                        binding=BindingRef(view.execution_scope, path).safe_key,
+                        authorization=identity,
+                        partition=path_safe_key(
+                            [view.execution_scope, item.installation.data_domain, cid, comp.data_format]
+                        ),
+                        data_format=comp.data_format,
+                        settings={k: item.effective_settings[k] for k in comp.settings if k in item.effective_settings},
+                        inputs={k: item.bindings["pins"][k]["path"] for k in comp.inputs if k in item.bindings["pins"]},
+                        exports=node["exports"],
+                        optional=node["optional"],
+                        uses_model=node["uses_model"],
+                    )
+                )
+            elif comp.kind == "hook":
+                scope = "workdir" if item.auth_scope == view.workdir_scope_key else "user"
+                hook = {**node["hook"], "scope": scope, "execution_scope": view.execution_scope}
+                catalog.hooks.append((hook, item.payload_dir, grant.grant_id))
             elif comp.kind == "mcp":
                 data = dict(node["server"])
                 refs = data.pop("env", {}) if data["transport"] == "stdio" else data.pop("headers", {})
@@ -326,6 +364,9 @@ def prepare_profiles(
             if not selected_model or any(v != reference[k] for k, v in model_target(selected_model).items()):
                 raise ValueError("Reload the native model before using this binding.")
         servers = catalog.servers.get(consumer, ())
+        if ext := catalog.extensions.get(consumer):
+            base = agent if isinstance(agent, BoundAgentProfile) else BoundAgentProfile(**vars(agent), binding="")
+            agent = replace(base, managed_extensions=tuple(ext))
         if not servers:
             return agent
         mounted = [
@@ -370,6 +411,38 @@ def prepare_profiles(
     return catalog, admission, profile, agents, models
 
 
+def _reserved_tool_names(
+    agent: BoundAgentProfile, settings: Settings, model: ModelProfile | None, children: AgentProfileRegistry | None
+) -> set[str]:
+    """Names reserved by this consumer's registered sub-agents and available web tools."""
+    from chrys.service.profiles.agents.registration import acp_sub_agent_depth, sub_agent_registration_state
+    from chrys.service.tools.builtins.web.hosted import HOSTED_WEB_TOOL_NAMES
+
+    taken: set[str] = set()
+    if children is not None:
+        depth = acp_sub_agent_depth()
+        for ref in agent.sub_agents.agents:
+            child = children.get(ref.profile)
+            if child and sub_agent_registration_state(child, acp_depth=depth) == "registered":
+                taken.add(ref.tool_name or child.name)
+    if any(HOSTED_WEB_TOOL_NAMES.intersection(item.exports.get("tools", ())) for item in agent.managed_extensions):
+        from chrys.service.profiles.models.options import effective_chat_options
+        from chrys.service.tools.builtins.web.build import assemble_web_tools
+
+        web = assemble_web_tools(
+            agent.tools.builtins,
+            settings,
+            agent.tools.web_search,
+            agent.tools.web_fetch,
+            chat_options=effective_chat_options(model) if model else None,
+            agent=agent.name,
+            model_profile_id=model.id if model else "",
+            session_id=None,
+        )
+        taken.update(name for name in HOSTED_WEB_TOOL_NAMES if name in web.hosted or web.tools(name))
+    return taken
+
+
 def check_session_profiles(
     cwd: str,
     profile: AgentProfile,
@@ -385,10 +458,12 @@ def check_session_profiles(
     from chrys.service.llm.clients import validate_wire_charset
     from chrys.service.mcp.adapter import enabled_mcp_configs
     from chrys.service.mcp.cache import resolve_mcp_effective_config
+    from chrys.service.plugins.managed_extensions import check_loaded_extensions
+    from chrys.service.plugins.managed_hooks import check_rollback_hooks
 
     # An independent judge is optional and rechecks its grant and key when first used.
     # A model shared with the main agent or a child remains required through that binding.
-    _, admission, main, children, endpoints = prepare_profiles(
+    catalog, admission, main, children, endpoints = prepare_profiles(
         cwd,
         profile,
         agents,
@@ -399,13 +474,21 @@ def check_session_profiles(
         catalog=catalog,
     )
     selection = admission.selection
-    for mid in selection.models:
+    try:
+        check_rollback_hooks(catalog.hooks, cwd, workdir_hooks_enabled=settings.workdir_hooks_enabled, files=files)
+    except PluginError as exc:
+        raise ValueError(str(exc)) from exc
+    # prepare_profiles records each consumer's resolved model in the same order, including inherited models.
+    consumers = (main, *(children.get(name) for name in selection.children))
+    for agent, mid in zip(consumers, selection.models, strict=True):
         model = endpoints.get(mid)
         if isinstance(model, BoundModelProfile) and model.provider != "mock":
             validate_wire_charset(model, api_key=bound_model_key(model), headers={})
-    for agent in (main, *(children.get(name) for name in selection.children)):
         if agent is None:
             continue
+        if isinstance(agent, BoundAgentProfile) and agent.managed_extensions:
+            taken = _reserved_tool_names(agent, settings, model, children if agent is main else None)
+            check_loaded_extensions(agent.managed_extensions, other_tools=taken)
         for server in enabled_mcp_configs(agent.tools.mcp):
             if isinstance(server, BoundMCPServer) and not server.optional:
                 resolve_mcp_effective_config(server, stdio_cwd=cwd)

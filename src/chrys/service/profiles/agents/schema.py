@@ -5,10 +5,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE, KIND_SHELL, KIND_TODO
 from chrys.service.tools.builtins.web.config import WebFetchConfigPatch, WebSearchConfigPatch
+
+if TYPE_CHECKING:
+    from chrys.service.plugins.managed_extensions import ManagedExtension
 
 
 @dataclass
@@ -425,3 +428,4 @@ class BoundAgentProfile(AgentProfile):
 
     binding: str
     grant: str = ""
+    managed_extensions: tuple[ManagedExtension, ...] = field(default=(), repr=False)

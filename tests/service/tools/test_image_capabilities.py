@@ -75,6 +75,23 @@ async def test_non_vision_stub_preserves_tool_result_contents_and_writes_through
     assert original_result.items[1] is image
 
 
+@pytest.mark.parametrize("caption", ["", "caption"])
+async def test_before_model_observes_only_committed_tool_text(caption: str) -> None:
+    from chrys.service.extension_context import _RequestSnapshot
+
+    items = [Content.from_text(caption)] if caption else []
+    items.append(Content.from_data(b"image-bytes", "image/png"))
+    message = Message("tool", [Content.from_function_result("call", result=items)])
+    context = ChatContext(client=MagicMock(), messages=[message], options={})
+
+    async def observe() -> None:
+        assert "image/png omitted" in context.messages[0].contents[0].result
+        snapshot = _RequestSnapshot.capture(context.messages, None)
+        assert snapshot.messages[0].results[0].text == caption
+
+    await image_stub_middleware_for_model(vision_enabled=False).process(context, observe)
+
+
 async def test_non_vision_stub_preserves_direct_image_contents_and_writes_through_metadata() -> None:
     image = Content.from_data(
         b"image-bytes",

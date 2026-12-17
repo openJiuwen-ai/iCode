@@ -890,12 +890,28 @@ def _tool_call_result(
 ) -> acp_schema.ToolCallProgress:
     result = content.get("result", "")
     result_text = result if isinstance(result, str) else str(result)
+    # Replay is text-only: image items never reach the client, a pure-image
+    # result shows one placeholder per image.
+    shown_text = result_text or "\n".join(_replay_image_placeholders(content.get("items")))
     return update_tool_call(
         replay_id,
         status="failed" if _function_result_failed(content, result_text, tool_name, tool_kind) else "completed",
         raw_output=result,
-        content=[tool_content(acp_schema.TextContentBlock(type="text", text=result_text))] if result_text else None,
+        content=[tool_content(acp_schema.TextContentBlock(type="text", text=shown_text))] if shown_text else None,
     )
+
+
+def _replay_image_placeholders(items: object) -> list[str]:
+    if not isinstance(items, list):
+        return []
+    placeholders: list[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        media_type = item.get("media_type")
+        if isinstance(media_type, str) and media_type.startswith("image/") and item.get("type") in {"data", "uri"}:
+            placeholders.append(f"[{media_type} image]")
+    return placeholders
 
 
 def _function_result_failed(

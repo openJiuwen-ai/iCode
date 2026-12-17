@@ -331,8 +331,14 @@ class KernelConversation:
         return delivery
 
     def finish_interrupted_context(self, *, retained: bool) -> None:
-        if self.session.context_delivery is not None:
-            self.session.context_delivery.finish_interrupted(self.session, retained=retained)
+        delivery = self.session.context_delivery
+        if delivery is None:
+            return
+        scope = self.owner.extension_scope if delivery is self._extension_delivery else None
+        invalid = scope.events.invalid_context if scope and scope.events else {}
+        if delivery.finish_interrupted(self.session, retained=retained, invalidated=invalid.keys()):
+            # Partial commits already replace stale targets but never call DynamicContext.accepted().
+            invalid.clear()
 
     def cancel_context_delivery(self) -> None:
         if self.session.context_delivery is not None:

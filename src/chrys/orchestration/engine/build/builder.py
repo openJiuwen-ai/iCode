@@ -89,6 +89,7 @@ from chrys.service.context.compaction.spill import COMPACTIONS_DIR_NAME
 from chrys.service.context.memory_loader import MemoryContent, load_memory_content, memory_truncated_warning
 from chrys.service.llm.clients import create_client, effective_model_base_url
 from chrys.service.llm.route_sessions import derive_llm_route_session_id
+from chrys.service.profiles.agents.schema import BoundAgentProfile
 from chrys.service.profiles.models.options import (
     effective_chat_options,
     protected_chat_option_keys_warning_structured,
@@ -817,6 +818,7 @@ async def build_agent(
         extensions = await tool_packs.assemble_extensions(
             tool_build,
             profile.extensions,
+            managed=profile.managed_extensions if isinstance(profile, BoundAgentProfile) else (),
             taken=[
                 *(tool.name for tool in tools),
                 *web_tools.hosted,

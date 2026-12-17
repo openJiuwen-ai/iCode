@@ -150,6 +150,7 @@ def _rollback_records(directory):
                 "disabled-managed-agent",
                 "disabled-managed-model",
                 "blocked-native-mount",
+                "extension-revision",
                 "modern-publish",
                 "patch-publish",
             )
@@ -206,14 +207,21 @@ async def test_refusal_preserves_checkpoint_files_commands_and_next_save(
             engine.session.surface = SessionSurface.TUI
             handle = engine.settings_handle
             handle.install_prepared(handle.prepare(handle.base, session={"model_profile": "acme/review:model/gone"}))
-        elif fault == "blocked-native-mount":
-            from chrys.service.plugins import runtime
+        elif fault in ("blocked-native-mount", "extension-revision"):
+            from types import SimpleNamespace
+
+            from chrys.service.plugins import managed_extensions, runtime
             from chrys.service.plugins.bindings import consumer_name
 
             engine.session.surface = SessionSurface.TUI
             name = consumer_name(envelope["meta"]["agent_profile"])
             catalog = runtime.Catalog()
-            catalog.blocked.add(name)
+            if fault == "blocked-native-mount":
+                catalog.blocked.add(name)
+            else:
+                item = SimpleNamespace(plugin_id="acme/test", origin="local", revision="v2", tree="new", exports={})
+                catalog.extensions[name] = [item]
+                monkeypatch.setitem(managed_extensions._revisions, (item.plugin_id, item.origin), ("v1", "old"))
             monkeypatch.setattr(runtime, "read_catalog", lambda cwd, *, required=False, files=None: catalog)
         elif fault == "disabled-managed-agent":
             engine.session.surface = SessionSurface.TUI

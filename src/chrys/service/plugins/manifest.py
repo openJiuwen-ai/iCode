@@ -35,6 +35,9 @@ SUPPORTED_HOST_FEATURES: Final[frozenset[str]] = frozenset(
         "agent",
         "model",
         "mcp",
+        "extension",
+        "hook",
+        "tool_result_images",
         "inputs",
         "bindings",
     }
@@ -194,6 +197,7 @@ class PluginManifest:
     bindings: dict[str, dict[str, Any]] = field(default_factory=dict)
     executable_files: tuple[str, ...] = ()
     requires_features: tuple[str, ...] = ()
+    files: Mapping[str, bytes] = field(default_factory=dict, repr=False, compare=False)
     extensions_metadata: dict[str, Any] = field(default_factory=dict)
     dependency_order: tuple[str, ...] = field(default=(), repr=False)
     unsupported_api_version: bool = False
@@ -245,6 +249,12 @@ class PluginManifest:
                     "requires": list(comp.requires),
                     "binding_refs": list(comp.binding_refs),
                     "requires_features": list(comp.requires_features),
+                    **(
+                        {"exports": comp.exports, "uses_model": comp.raw.get("uses_model", False)}
+                        if comp.kind == "extension"
+                        else {}
+                    ),
+                    **({"uses": comp.raw["uses"]} if "uses" in comp.raw else {}),
                     "supported": component_support_problem(self, comp) is None,
                 }
                 for comp in self.components.values()
@@ -269,7 +279,8 @@ def _text_contract_problem(manifest: PluginManifest, component: ComponentSpec) -
     cid = component.component_id
     if component.kind not in TEXT_COMPONENT_KINDS:
         return f"Component '{cid}' is not supported by the text runtime."
-    unsupported = sorted(k for k in component.raw if k not in _TEXT_COMPONENT_KEYS and not k.startswith("x-"))
+    allowed = _TEXT_COMPONENT_KEYS | ({"uses"} if component.kind == "shortcut" else set())
+    unsupported = sorted(k for k in component.raw if k not in allowed and not k.startswith("x-"))
     if unsupported:
         return f"Component '{cid}' declares unsupported fields: {', '.join(unsupported)}."
     missing = sorted((set(manifest.requires_features) | set(component.requires_features)) - SUPPORTED_HOST_FEATURES)
@@ -835,7 +846,9 @@ _MCP_SETTINGS: Final = {"tool_name_prefix", "allowed_tools", "request_timeout", 
 
 
 PROFILE_SLOTS: Final = {
-    "agent": frozenset({"mcp", "model", "sub_agents"}),
+    "agent": frozenset({"mcp", "model", "sub_agents", "extensions"}),
+    "extension": frozenset(),
+    "hook": frozenset({"run.path", "interpreter", "args", "env"}),
     "model": frozenset({"api_key"}),
     "mcp": frozenset(_MCP_SETTINGS | _REFERENCE_SLOTS["mcp"] | {"env", "headers"}),
 }
@@ -843,10 +856,9 @@ PROFILE_SLOTS: Final = {
 
 def _profile_entry(manifest: PluginManifest, comp: ComponentSpec, files: Mapping[str, bytes]) -> ComponentSpec:
     raw = files.get(comp.path)
-    if raw is None:
-        raise ManifestError(f"Missing profile {comp.path!r}.", code="missing_component_file")
     slots = manifest.bindings.get(comp.component_id, {})
-    unknown = (set(comp.raw) - _TEXT_COMPONENT_KEYS) | (set(slots) - PROFILE_SLOTS[comp.kind])
+    fields = {"extension": {"runtime", "exports", "uses_model"}, "hook": {"entry"}}.get(comp.kind, set())
+    unknown = (set(comp.raw) - _TEXT_COMPONENT_KEYS - fields) | (set(slots) - PROFILE_SLOTS[comp.kind])
     unknown = {key for key in unknown if not key.startswith("x-")}
     unknown.update((set(manifest.requires_features) | set(comp.requires_features)) - SUPPORTED_HOST_FEATURES)
     unknown.update(key for key in comp.inputs if not manifest.inputs[key].is_known_type)
@@ -854,6 +866,17 @@ def _profile_entry(manifest: PluginManifest, comp: ComponentSpec, files: Mapping
         return replace(
             comp, unsupported=f"{comp.component_id} requires unsupported features or fields: {sorted(unknown)}."
         )
+    if comp.kind == "extension":
+        from chrys.service.plugins.managed_extensions import extension_problem
+
+        return replace(comp, profile={}, unsupported=extension_problem(manifest, comp, files))
+    if comp.kind == "hook":
+        from chrys.service.plugins.managed_hooks import validate_hook
+
+        validate_hook(manifest, comp, files)
+        return replace(comp, profile={})
+    if raw is None:
+        raise ManifestError(f"Missing profile {comp.path!r}.", code="missing_component_file")
     try:
         data = load_yaml_strict(raw.decode("utf-8-sig"), source_label=comp.path)
     except UnicodeDecodeError as exc:
@@ -897,6 +920,13 @@ def _binding_keys(kind: str, slots: Mapping[str, Any]) -> dict[str, list[str]]:
         elif kind == "mcp" and slot in ("env", "headers") and isinstance(value, dict):
             for entry in value.values():
                 collect(entry, "input")
+        elif kind == "hook" and slot == "run.path":
+            collect(value, "ref")
+        elif kind == "hook" and slot in ("interpreter", "args"):
+            collect(value, "input", "setting")
+        elif kind == "hook" and slot == "env" and isinstance(value, dict):
+            for entry in value.values():
+                collect(entry, "input", "setting")
         elif kind == "hook" and slot == "run" and isinstance(value, dict):
             collect(value.get("path"), "ref", "input")
             collect(value.get("args"), "setting")
@@ -984,6 +1014,20 @@ def parse_package_manifest(
                         break
             components[cid] = comp
         elif _text_contract_problem(manifest, comp) is None:
+            if "uses" in comp.raw:
+                uses = comp.raw["uses"]
+                if not isinstance(uses, list) or not all(
+                    isinstance(item, dict)
+                    and set(item) == {"ref", "tools"}
+                    and isinstance(item["ref"], str)
+                    and item["ref"].startswith("extension/")
+                    and item["ref"] in components
+                    and isinstance(item["tools"], list)
+                    and item["tools"]
+                    and all(isinstance(tool, str) and tool for tool in item["tools"])
+                    for item in uses
+                ):
+                    raise ManifestError(f"Invalid shortcut tool requirements in {cid!r}.")
             key = (comp.kind, comp.path)
             if key not in entries:
                 entries[key] = _read_text_entry(comp, files)
@@ -1017,7 +1061,12 @@ def parse_package_manifest(
                 f"Resource '{rid}' path {res.path!r} does not exist in package tree.",
                 code="missing_resource_file",
             )
-    return replace(manifest, components=components, diagnostics=tuple(diagnostics))
+    return replace(
+        manifest,
+        components=components,
+        diagnostics=tuple(diagnostics),
+        files=files if any(c.kind == "hook" for c in components.values()) else {},
+    )
 
 
 def _read_text_entry(comp: ComponentSpec, files: Mapping[str, bytes]) -> TextEntry:

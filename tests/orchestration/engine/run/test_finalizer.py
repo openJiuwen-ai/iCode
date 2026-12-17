@@ -92,8 +92,11 @@ class _History:
     def trim_to_last_complete_tool_results(self) -> None:
         self._order.append("trim_to_last_complete_tool_results")
 
-    def keep_partial_answer(self, contents: Sequence[Content]) -> None:
+    def keep_partial_answer(self, contents: Sequence[Content]) -> bool:
         self._order.append(f"keep_partial_answer:{''.join(content.text or '' for content in contents)}")
+        history = SessionHistoryManager()
+        history.bind({"messages": self.messages})
+        return history.keep_partial_answer(contents)
 
     def persist_batch_ids(self, _batch_records: list[Any]) -> dict[int, Any]:
         self._order.append("persist_batch_ids")
@@ -193,13 +196,20 @@ class _Host:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("steer", [True, False])
-async def test_only_retained_partial_answer_keeps_its_context(steer: bool) -> None:
+@pytest.mark.parametrize(("steer", "answer"), [(True, "partial"), (False, "partial"), (False, "  ")])
+async def test_only_retained_partial_answer_keeps_its_context(steer: bool, answer: str) -> None:
+    from chrys.service import extension_state
+    from chrys.service.extension_events import ExtensionEvents
+
     host = _Host([])
     backend = host.current.loaded.bindings.backend
-    backend.partial_answer = (Content.from_text("partial"),)
+    backend.partial_answer = (Content.from_text(answer),)
     session = backend.session
-    session.context_delivery = delivery = ContextDelivery()
+    session.context_delivery = backend._extension_delivery = delivery = ContextDelivery()
+    events = ExtensionEvents({})
+    backend.owner = SimpleNamespace(extension_scope=SimpleNamespace(events=events))
+    # A successful reset leaves the old target invalid until its replacement commits.
+    events.invalid_context["tests"] = "withdrawal"
     delivery.stage(("scope", "tests", "results"), "staged")
     attempt = delivery.begin(session, False, None)
     projection, _ = attempt.prepare({}, len).project([Message("user", ["go"])])
@@ -228,12 +238,49 @@ async def test_only_retained_partial_answer_keeps_its_context(steer: bool) -> No
             pytest.fail("No stamped segments")
 
         await finalizer.settle_steered_pass([], withdraw=withdraw)
-        assert Ledger.load(backend.history_state) == Ledger()
     else:
         await finalizer.finalize()
-        [retained] = Ledger.load(backend.history_state).placements
+    if steer or not answer.strip():
+        assert Ledger.load(backend.history_state) == Ledger()
+        assert events.invalid_context == {"tests": "withdrawal"}
+    else:
+        extension_state.checkpoint(backend.history_state, {}, events)
+        ledger = Ledger.load(backend.history_state)
+        [retained] = ledger.placements
         assert not retained.confirmed
+        assert ledger.targets == (retained.target,)
+        assert retained.target.text == "staged"
     assert not delivery.commit(session, "req")
+
+
+def test_checkpoint_withdrawal_preserves_the_pending_background_poll() -> None:
+    from chrys.kernel.context_plan import Target
+    from chrys.service import extension_state
+    from chrys.service.extension_events import ExtensionEvents
+
+    backend = _Host([]).current.loaded.bindings.backend
+    session = backend.session
+    session.context_delivery = backend._extension_delivery = delivery = ContextDelivery()
+    events = ExtensionEvents({})
+    backend.owner = SimpleNamespace(extension_scope=SimpleNamespace(events=events))
+    events.invalid_context["tests"] = "withdrawal"
+    key = ("scope", "tests", "results")
+    Ledger((Target(*key, 1, "old"),)).save(backend.history_state)
+    delivery.stage(key, "fresh")
+    attempt = delivery.begin(session, False, None)
+    projection, _ = attempt.prepare({}, len).project([Message("user", ["go"])])
+    attempt.bind("req", projection)
+    session.set_response_continuation(SimpleNamespace(request_snapshot=SimpleNamespace(request_id="req")))
+
+    backend.finish_interrupted_context(retained=False)
+    extension_state.checkpoint(backend.history_state, {}, events)
+    ledger = Ledger.load(backend.history_state)
+    assert ledger.targets == (Target(*key, 2, None),)
+    assert not ledger.placements
+
+    delivery.resume_poll(session, "req")
+    assert delivery.commit(session, "req") is projection
+    assert Ledger.load(backend.history_state).targets[0].text == "fresh"
 
 
 @pytest.mark.asyncio

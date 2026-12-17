@@ -1271,6 +1271,7 @@ async def test_thinking_reserve_uses_final_anthropic_request(source):
 async def test_restored_paused_subagent_result_keeps_execution_identity(with_record):
     from chrys.foundation.trajectory.ids import new_analytics_id
     from chrys.foundation.trajectory.metadata import read_operation_id, stamp_operation_id
+    from chrys.service.extension_events import request_result_facts
     from chrys.service.session.history import SessionHistoryManager
     from chrys.service.state.serializers import deserialize_state, serialize_state
 
@@ -1286,6 +1287,7 @@ async def test_restored_paused_subagent_result_keeps_execution_identity(with_rec
     assert history.inject_error_results_for_sub_agents(records, {"Explore"}) == 1
     result = history.messages[-1].contents[0]
     assert read_operation_id(result.additional_properties) == operation
+    assert "status" not in request_result_facts(result)
     sent = await _send(session, [*history.messages, _user("next")])
     assert "id_1" in str(sent) and "fail-A" in str(sent[-1])
 

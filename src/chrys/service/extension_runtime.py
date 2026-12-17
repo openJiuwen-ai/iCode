@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.models.invocations import current_invocation_origin
+from chrys.kernel.context_plan import Ledger
 from chrys.service import extension_state
 from chrys.service.extension_callbacks import extension_callback
 from chrys.service.extension_events import ExtensionEvents
@@ -40,6 +41,12 @@ class BoundRuntime:
     context: ToolContext
     required: bool
     tool_names: tuple[str, ...]
+    authorization: str = ""
+
+    @property
+    def state_key(self) -> str:
+        """The public binding survives reauthorization, but the old instance state does not."""
+        return f"{self.extension_id}#{self.authorization}" if self.authorization else self.extension_id
 
     def instance(self) -> Any:
         scope = current_extension_scope.get()
@@ -103,6 +110,8 @@ class ExtensionScope:
         self, runtimes: Sequence[BoundRuntime], project: Callable[[dict[BoundRuntime, str]], tuple[Warning, ...]]
     ) -> None:
         self._runtimes = runtimes
+        # A temporary failure to open an optional runtime does not change the observer grants.
+        self.managed_observers = {r.extension_id: r.authorization for r in runtimes if r.authorization and r.observers}
         self._project = project
         self._lock = asyncio.Lock()
         self._resources = AsyncExitStack()
@@ -151,14 +160,14 @@ class ExtensionScope:
             record = extension_state.restore(history) if history else {}
             instances: dict[BoundRuntime, Any] = {}
             failed: dict[BoundRuntime, str] = {}
+            missing_snapshots: set[str] = set()
             async with AsyncExitStack() as opening:
                 for runtime in self._runtimes:
                     try:
                         if runtime.extension_id in self.handoff.blocked:
                             raise RuntimeError("the previous instance did not close cleanly")
-                        instance = await runtime.open(
-                            origin, extension_state.snapshot_for(record, runtime.extension_id)
-                        )
+                        snapshot = extension_state.snapshot_for(record, runtime.state_key)
+                        instance = await runtime.open(origin, snapshot)
                     except (Exception, SystemExit) as exc:
                         reason = f"runtime activation failed: {type(exc).__name__}: {exc}"
                         if runtime.required:
@@ -167,8 +176,15 @@ class ExtensionScope:
                         continue
                     opening.push_async_callback(runtime.close, instance, self.handoff.blocked)
                     instances[runtime] = instance
-                events = ExtensionEvents(instances) if any(bound.observers for bound in instances) else None
-                if events is not None:
+                    if (
+                        runtime.authorization
+                        and snapshot is None
+                        and inspect.getattr_static(instance, "snapshot", None)
+                    ):
+                        missing_snapshots.add(runtime.extension_id)
+                events = None
+                if any(bound.observers for bound in instances):
+                    events = ExtensionEvents(instances, managed_observers=self.managed_observers)
                     if self._restart:
                         await events.change("restart", reset=True)
                     elif record or (history and history.get("messages")):
@@ -176,6 +192,8 @@ class ExtensionScope:
                 # Commit only after all cancellable work. A cancelled restore
                 # must unwind resources and leave the registration untouched.
                 warnings = self._project(failed)
+                if history and events and missing_snapshots:
+                    Ledger.withdraw(history, missing_snapshots.intersection(events.producers))
                 self.failures = {runtime.extension_id: reason for runtime, reason in failed.items()}
                 self.instances = instances
                 self.events = events

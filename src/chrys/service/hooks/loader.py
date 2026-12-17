@@ -89,7 +89,12 @@ def load_hooks_file(path: Path) -> HooksFile:
         msg = f"Hooks config file not found: {path}"
         raise FileNotFoundError(msg)
 
-    text = read_hooks_text(path)
+    return parse_hooks_file(path, path.read_bytes())
+
+
+def parse_hooks_file(path: Path, content: bytes) -> HooksFile:
+    """Parse the bytes of a hooks file at its intended location."""
+    text = _decode_hooks(path, content)
     try:
         raw = parse_hooks_text(text, path)
     except (yaml.YAMLError, json.JSONDecodeError, HooksSyntaxError) as exc:
@@ -105,8 +110,12 @@ def read_hooks_text(path: Path) -> str:
         OSError: *path* cannot be read.
         HooksConfigError: The bytes do not decode.
     """
+    return _decode_hooks(path, path.read_bytes())
+
+
+def _decode_hooks(path: Path, content: bytes) -> str:
     try:
-        return decode_bytes(path.read_bytes(), errors="strict")
+        return decode_bytes(content, errors="strict")
     except UnicodeError as exc:
         raise HooksConfigError(f"Cannot decode hooks config file {path}: {exc}") from exc
 

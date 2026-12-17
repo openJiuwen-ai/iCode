@@ -92,6 +92,26 @@ async def test_loader_swaps_only_public_plugin_profiles_at_install(monkeypatch, 
     await engine.loader.release(replaced)
 
 
+async def test_plugin_only_hooks_use_session_services(monkeypatch, agent_engine, tmp_path) -> None:
+    from chrys.service.hooks.manager import HookManager
+    from chrys.service.hooks.schema import HooksFile
+
+    bus = EventBus()
+    manager = HookManager(file=HooksFile(), hooks_dir=tmp_path)
+    monkeypatch.setattr(
+        assembly_module,
+        "build_agent",
+        create_autospec(assembly_module.build_agent, return_value=_candidate_result(bus)),
+    )
+    monkeypatch.setattr("chrys.service.plugins.managed_hooks.merge_managed_hooks", lambda *args, **kwargs: manager)
+    engine = agent_engine(bus, settings=Settings(), surface=SessionSurface.TUI)
+    candidate = await build_workspace_candidate(engine, _profile())
+    assert candidate.staged.hook_manager is manager
+    assert manager.confirmations is not None and manager.confirmations is engine.loader._hook_confirmations
+    assert manager.on_change and manager.trajectory_context_provider
+    await engine.loader.release(engine.loader.install(candidate))
+
+
 async def test_loader_build_install_release_handoff_preserves_live_until_install(monkeypatch, agent_engine) -> None:
     bus = EventBus()
     calls = []

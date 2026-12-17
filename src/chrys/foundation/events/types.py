@@ -1492,6 +1492,10 @@ class RuntimeExtensionDetails:
     contexts: list[str] = field(default_factory=list)
     before_tool_hooks: list[str] = field(default_factory=list)
     after_tool_hooks: list[str] = field(default_factory=list)
+    observers: list[str] = field(default_factory=list)
+    runtime: str = ""
+    binding_id: str | None = None
+    uses_model: bool | None = None
 
 
 @dataclass

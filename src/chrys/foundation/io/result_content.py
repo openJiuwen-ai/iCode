@@ -227,26 +227,10 @@ def _is_image_data_uri(media_type: Any, uri: Any) -> bool:
     )
 
 
-_DEBUG_STR_PREVIEW_CHARS = 80
-
-
-def _summarize_value(v: Any) -> Any:
-    """Render a single value as a debug-log-safe summary.
-
-    Long strings become ``<str len=N preview='...'>`` (only the first
-    ``_DEBUG_STR_PREVIEW_CHARS`` chars previewed, via ``repr`` so any
-    binary/escape sequences stay quoted). Bytes and containers become
-    ``<typename len=N>`` (no contents). Numbers/bools pass through.
-    Other objects become ``<typename>``.
-    """
-    if isinstance(v, str):
-        if len(v) <= _DEBUG_STR_PREVIEW_CHARS:
-            return v
-        return f"<str len={len(v)} preview={v[:_DEBUG_STR_PREVIEW_CHARS]!r}>"
-    if isinstance(v, (bytes, bytearray, list, tuple, dict, set)):
+def _summarize_value(v: Any) -> str:
+    """Result extraction also runs before blocking review. Never preview the payload."""
+    if isinstance(v, (str, bytes, bytearray, list, tuple, dict, set)):
         return f"<{type(v).__name__} len={len(v)}>"
-    if isinstance(v, (int, float, bool)):
-        return v
     return f"<{type(v).__name__}>"
 
 

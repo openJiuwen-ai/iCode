@@ -193,7 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("bind-input", "Bind key=<JSON reference>"),
         ("unset-input", "Restore an inherited input by key"),
         ("clear-input", "Mask an inherited or default input by key"),
-        ("attach", "Attach mcp=mcp/<id> to the selected agent"),
+        ("attach", "Attach mcp=mcp/<id> or extensions=extension/<id> to the selected agent"),
         ("detach", "Remove a local attachment by ID"),
         ("hide-binding", "Hide an inherited attachment by ID"),
         ("unhide-binding", "Restore an inherited attachment by ID"),
@@ -487,14 +487,14 @@ def _show_plugins(config_dir: Path, args: argparse.Namespace, *, as_json: bool) 
                         manifest = parse_package_manifest(files)
                     except PluginError, OSError, ValueError:
                         manifest = None
-                if manifest and any(c.kind == "mcp" for c in manifest.components.values()):
+                if manifest and any(c.kind in ("mcp", "extension") for c in manifest.components.values()):
                     consumers = native_consumers()
                     parent = None if local else state.activations.get(target.scope_key, {}).get(pid)
                     selection = select_mount_source(act, parent)
                     for cid in selection.selected_roots if selection else ():
                         if cid.startswith("agent/") and cid in manifest.components:
                             name = f"chat:{pid}:{cid}"
-                            consumers[name] = {"root": name, "hops": [], "slots": ["mcp"]}
+                            consumers[name] = {"root": name, "hops": [], "slots": ["mcp", "extensions"]}
                     row["consumers"] = consumers
                 if manifest and any(i.input_type == "host_ref" and i.kind == "model" for i in manifest.inputs.values()):
                     row["model_refs"] = [model_reference(m) for m in native_models().values()]

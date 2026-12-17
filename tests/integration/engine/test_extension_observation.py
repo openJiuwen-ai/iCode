@@ -927,7 +927,9 @@ async def record(event):
     await ctx.send_message("run")
     by_call = {event.call.call_id: event for event in _module().events}
     assert set(by_call) == {"long", "hidden", "empty", "hide"}
-    assert by_call["empty"].text == by_call["hide"].text == ""
+    assert by_call["empty"].text == ""
+    note = "[Result withheld. The action may have run. Check its state before retrying.]"
+    assert by_call["hide"].text == by_call["hidden"].text == note
     assert not by_call["empty"].withheld and by_call["hide"].withheld
     assert by_call["long"].truncated and not by_call["long"].withheld
     assert by_call["hidden"].withheld and not by_call["hidden"].truncated

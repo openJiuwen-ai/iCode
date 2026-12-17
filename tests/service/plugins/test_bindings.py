@@ -80,6 +80,10 @@ def _install(tmp_path: Path, manifest: str, *, model: str = "name: Local\nprovid
         "git.yaml": "name: git\ntransport: http\nurl: https://git.example.org/mcp\n",
         "reviewer.yaml": "name: Reviewer\ninstructions: Review the changes.\n",
         "helper.yaml": "name: Helper\ninstructions: Explain the changes.\n",
+        "check.py": (
+            "from chrys.extensions import Extension, ToolContext\nextension = Extension()\n"
+            "@extension.tool\nasync def lint_check(ctx: ToolContext) -> str:\n    'Check.'\n    return 'ok'\n"
+        ),
         "local.yaml": model,
     }.items():
         (package / name).write_text(content, encoding="utf-8")
@@ -561,7 +565,7 @@ def test_private_profiles_and_per_consumer_keys(
     )
 
 
-@pytest.mark.parametrize("case", ["mcp", "private-child", "plain-id", "native-private", "native-public"])
+@pytest.mark.parametrize("case", ["mcp", "extension", "private-child", "plain-id", "native-private", "native-public"])
 def test_workflow_rejects_chat_plugin_agents(tmp_path: Path, case: str) -> None:
     from chrys.service.profiles.agents.loader import parse_agent_mapping
     from chrys.service.workflows.admission import REJECT_AGENT_PROFILE_MISSING, AdmissionError, admit_manifest
@@ -575,9 +579,11 @@ components:
   agent/reviewer: {path: reviewer.yaml}
   agent/helper: {path: helper.yaml, default_enabled: false}
   mcp/git: {path: git.yaml}
+  extension/check: {path: check.py, runtime: host, exports: {tools: [lint_check]}}
 """
     slot = {
         "mcp": "mcp: [{ref: mcp/git}]",
+        "extension": "extensions: [{ref: extension/check}]",
         "private-child": "sub_agents: [{ref: agent/helper}]",
     }
     if case in slot:
@@ -1333,6 +1339,67 @@ bindings:
             compile_server()
     else:
         assert compile_server()["headers"] == {}
+
+
+def test_rollback_extension_tool_names_are_scoped_to_each_agent(tmp_path: Path) -> None:
+    from chrys.service.plugins.runtime import check_session_profiles
+
+    directory = _install(
+        tmp_path,
+        """plugin_api: 1
+id: acme/review-kit
+version: 1.0.0
+components:
+  agent/reviewer: {path: reviewer.yaml}
+  agent/helper: {path: helper.yaml}
+  extension/check: {path: check.py, runtime: host, exports: {tools: [lint_check]}}
+bindings:
+  agent/reviewer:
+    sub_agents: [{ref: agent/helper}]
+    extensions: [{ref: extension/check}]
+  agent/helper:
+    extensions: [{ref: extension/check}]
+""",
+    )
+    _apply(directory, plan_enable(directory, _PID, scope="user", selected_roots=("agent/reviewer",)))
+    catalog = read_catalog(tmp_path)
+    assert len(catalog.extensions) == 2
+    check_session_profiles(str(tmp_path), catalog.agents[f"{_PID}:agent/reviewer"], None, None, Settings())
+
+
+def test_managed_restore_can_recover_a_file_input(tmp_path: Path) -> None:
+    from chrys.service.mutations.types import FileSnapshot
+    from chrys.service.plugins.runtime import check_session_profiles, restorable_agent
+
+    directory = _install(
+        tmp_path,
+        """plugin_api: 1
+id: acme/review-kit
+version: 1.0.0
+inputs:
+  rules: {type: path, kind: file}
+components:
+  agent/reviewer: {path: reviewer.yaml}
+  extension/check: {path: check.py, runtime: host, inputs: [rules], exports: {tools: [lint_check]}}
+bindings:
+  agent/reviewer: {extensions: [{ref: extension/check}]}
+""",
+    )
+    rules = tmp_path / "rules.txt"
+    rules.write_text("check", encoding="utf-8")
+    edit = BindingEdit(inputs={"rules": str(rules)})
+    _apply(directory, plan_configure(directory, _PID, scope="user", bindings=edit))
+    _apply(directory, plan_enable(directory, _PID, scope="user", selected_roots=("agent/reviewer",)))
+    name = f"{_PID}:agent/reviewer"
+    agent = read_catalog(tmp_path).agents[name]
+    rules.unlink()
+    assert restorable_agent(str(tmp_path), name, agent.id) is None
+    saved = FileSnapshot(str(rules), 2, existed=True, content_hash="backup")
+    files = RollbackFiles([(saved.path, saved)], {"backup": b"check"}, lambda _: None)
+    restored = restorable_agent(str(tmp_path), name, agent.id, files=files)
+    assert restored is not None
+    check_session_profiles(str(tmp_path), restored, None, None, Settings(), files=files)
+    assert not rules.exists()
 
 
 @pytest.mark.parametrize("kind", ["model", "agent", "child"])

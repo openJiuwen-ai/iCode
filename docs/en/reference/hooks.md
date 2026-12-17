@@ -318,11 +318,11 @@ All `execution` fields are optional. Defaults: `fire_and_forget`, 30s timeout, w
 | Field | Type / values | Default | Description |
 | --- | --- | --- | --- |
 | `timeout_seconds` | Finite number (> `0`) | `30.0` | Maximum runtime in seconds (ignored with `detach: true`). |
-| `on_error` | `block`, `warn`, `ignore` | `warn` | Policy when a hook fails to start, times out, exits nonzero, or writes an invalid result file on `user_prompt_submit` / `before_tool_call`. |
+| `on_error` | `block`, `warn`, `ignore` | `warn` | Applies to start failures, timeouts and nonzero exits. It also applies to invalid result files for blocking hooks on the four events below. |
 
 | `on_error` | Behavior |
 | --- | --- |
-| `block` | Rejects the operation on blocking `user_prompt_submit` / `before_tool_call` hooks; behaves as `warn` elsewhere. |
+| `block` | A blocking hook failure rejects the operation on `user_prompt_submit` or `before_tool_call`. On `after_tool_call` or `tool_error`, it withholds the entire result. The action may already have run. Other events and non-blocking hooks use `warn`. |
 | `warn` | Logs a warning and continues. |
 | `ignore` | Logs at debug level and continues (timeouts/cancellations still warn). |
 
@@ -389,6 +389,7 @@ Every event payload contains:
 | `confirmation_available` | `user_prompt_submit` / `before_tool_call` only: `true` if this blocking hook can [ask you to confirm](#asking-you-to-confirm) (`false` in `icode run` and CLI workflows) |
 | `extra_context_available` | `before_tool_call` only: `true` if `extra_context` from this blocking hook will be delivered to the model |
 | `result_override_available` | `after_tool_call` / `tool_error` only: `true` if `result_override` from this blocking hook can replace tool result text |
+| `withhold_result_available` | `true` when a blocking `after_tool_call` or `tool_error` hook can withhold the entire result. Older versions omit this field. |
 | `operation` | `user_prompt_submit` / `before_tool_call` only: operation identity with `id` (stable for the operation), `revision` (argument revision), and `check` (1-based check count for this operation: `1` on the first check, `2`+ on re-checks after approval edits or `ask`). Deduplicate per-call counters on `operation.id` |
 
 Example (`before_tool_call` base fields):
@@ -480,13 +481,14 @@ Blocking hooks that exit with code `0` can write a UTF-8 JSON object (max 1 MiB)
 | `args_override` | Object | `before_tool_call` (`modify`) | Top-level fields merged into `tool.args` (matching keys replaced wholesale). |
 | `system_reminder` | String | `user_prompt_submit` | System reminder added to each model call in the turn. |
 | `extra_context` | String | `before_tool_call`, `after_tool_call`, `tool_error` | Appended to tool result text (`before_tool_call` text precedes `after_tool_call` text; omitted if rejected; on re-check only the last check's text is kept). |
-| `result_override` | String | `after_tool_call`, `tool_error` | Replaces tool result text seen by the model (last hook wins; `""` withholds text; omitting preserves previous text; images are kept while text is replaced; `extra_context` follows). |
+| `result_override` | String | `after_tool_call`, `tool_error` | Replaces the text seen by the model. An empty string clears only the text. Images and `extra_context` remain. Later hooks may replace the text again. |
+| `withhold_result` | Boolean | `after_tool_call`, `tool_error` | Set to `true` to discard text, attachments and all added context. This takes precedence over `result_override`. Later hooks cannot restore the result. |
 
 Parsing rules:
 
 - Empty file equals `{"action": "allow"}`.
-- Invalid JSON, non-object root, or size > 1 MiB logs a warning and ignores the file; on `user_prompt_submit` / `before_tool_call` this triggers `on_error`.
-- An unrecognized `action` also counts as a failed hook and is ignored, while other valid fields in the file still apply. Unknown fields are ignored.
+- Invalid JSON, a non-object root or a file over 1 MiB triggers `on_error` for blocking hooks on `user_prompt_submit`, `before_tool_call`, `after_tool_call` and `tool_error`. iCode ignores the file.
+- On `user_prompt_submit` and `before_tool_call`, an unrecognized `action` counts as a failed hook. iCode ignores the unknown action and keeps other valid fields unless the operation is blocked. Unknown fields are ignored.
 
 ### Asking you to confirm
 
@@ -520,7 +522,7 @@ Combining multiple blocking hooks:
 | `args_override` | Applies immediately so later hooks see updated arguments; later keys overwrite earlier ones. |
 | `system_reminder`, `extra_context` | Accumulated in execution order. |
 | `result_override` | Last hook setting it wins. |
-| `action: block` (or `on_error: block`) | Stops all remaining hooks for the event, including unstarted non-blocking hooks. |
+| `action: block` or `on_error: block` | On `user_prompt_submit` and `before_tool_call`, stops all remaining hooks for the event, including unstarted non-blocking hooks. |
 | `action: ask` | Prompts before the next hook runs; multiple `ask` hooks prompt sequentially, and any cancel aborts as a block. |
 
 ### Duplicate IDs do not override hooks
@@ -604,7 +606,7 @@ Warning codes:
 | `match_never_fires` | Tool match filter set on an event without tool calls |
 | `unknown_tool_kind` | Unknown `match.tool_kind`; see [Tool kinds and names](tool-kinds-and-names.md) |
 | `unknown_profile` | `match.profile` / `match.profiles` names an agent that does not exist locally |
-| `on_error_block_ignored` | `on_error: block` set on a hook that cannot block (treated as `warn`) |
+| `on_error_block_ignored` | The hook cannot reject an operation or withhold a result on failure. iCode treats `block` as `warn`. |
 | `durable_blocking` | `delivery: durable` set on a blocking hook (ignored) |
 | `broad_before_tool_call` | `before_tool_call` hook has no match conditions and runs on every tool call |
 | `retired_shell_arg` | `match.args` uses a renamed shell argument (`working_dir` → `workdir`, or `max_tokens` → `max_output_tokens` under `tool_kind: shell`) |

@@ -305,11 +305,13 @@ class RuntimeDetailsDialog(BaseDialog[None]):
         for extension_id, extension in self._details.extensions.items():
             lines = [
                 *_unique(extension.tools),
+                *(f"@{name}" for name in extension.observers),
+                *(["@runtime"] if extension.runtime else []),
                 *(self._render_message(_EXTENSION_CONTEXT.bind(name=name)) for name in extension.contexts),
                 *(self._render_message(_EXTENSION_BEFORE_TOOL.bind(name=name)) for name in extension.before_tool_hooks),
                 *(self._render_message(_EXTENSION_AFTER_TOOL.bind(name=name)) for name in extension.after_tool_hooks),
             ]
-            sections.append(self._section(sanitize_legacy_scalar(extension_id), lines))
+            sections.append(self._section(sanitize_legacy_scalar(extension_id.partition("@")[0]), lines))
         if self._details.extension_failures:
             # An extension's import error is its own text: it may hold terminal control sequences,
             # and a reason may name a path whose undecodable bytes are lone surrogates.

@@ -726,10 +726,11 @@ class ApprovalMiddleware(FunctionMiddleware):
 
         from chrys.foundation.tool_call_context import get_tool_context
 
-        policy_requires_approval = bool(
-            (get_tool_context(context.function) or {}).get("plugin_binding")
-        ) or self._policy.should_require_approval(
-            tool_name, tool_kind, tool_requires_approval=declares_requires_approval(context.function)
+        policy_requires_approval = self._policy.should_require_approval(
+            tool_name,
+            tool_kind,
+            tool_requires_approval=declares_requires_approval(context.function),
+            managed=bool((get_tool_context(context.function) or {}).get("plugin_binding")),
         )
         prepared_shell = None
         prejudge_mode = self._prejudge.mode

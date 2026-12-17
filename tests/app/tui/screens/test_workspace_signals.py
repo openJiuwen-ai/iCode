@@ -292,7 +292,7 @@ async def test_late_workspace_shortcut_read_keeps_the_current_cache(
         load = suggestion_module.load_prompt_shortcuts
         entered, release = Event(), Event()
 
-        def held_read(*, config_dir, workspace, workspace_folders=(), include_managed=False):
+        def held_read(*, config_dir, workspace, workspace_folders=(), include_managed=False, extensions=None):
             if workspace_folders:
                 entered.set()
                 if not release.wait(ENGINE_TURN_TIMEOUT):
@@ -302,6 +302,7 @@ async def test_late_workspace_shortcut_read_keeps_the_current_cache(
                 workspace=workspace,
                 workspace_folders=workspace_folders,
                 include_managed=include_managed,
+                extensions=extensions,
             )
 
         monkeypatch.setattr(suggestion_module, "load_prompt_shortcuts", create_autospec(load, side_effect=held_read))

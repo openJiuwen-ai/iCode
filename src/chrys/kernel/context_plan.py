@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from html import escape
 from typing import TYPE_CHECKING, Any
@@ -120,6 +120,19 @@ class Ledger:
                 for item in data["placements"]
             ),
         )
+
+    @classmethod
+    def withdraw(cls, state: dict[str, Any], extensions: Set[str]) -> None:
+        """Retire stale targets once, preserving placements already in history."""
+        ledger = cls.load(state)
+        targets = tuple(
+            replace(t, version=t.version + 1, text=None, display=None)
+            if t.extension in extensions and t.text is not None
+            else t
+            for t in ledger.targets
+        )
+        if targets != ledger.targets:
+            replace(ledger, targets=targets).save(state)
 
     def matches(self, state: Mapping[str, Any]) -> bool:
         """Check the complete persisted baseline without building a second ledger."""

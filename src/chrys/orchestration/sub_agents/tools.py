@@ -117,7 +117,12 @@ from chrys.service.llm.clients import create_client, effective_model_base_url
 from chrys.service.llm.route_sessions import derive_llm_route_session_id, llm_parent_session_id, llm_route_session_id
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.mcp.thinking_warning import warn_if_tool_loading_unbinds_thinking
-from chrys.service.profiles.agents.schema import DEFAULT_SUB_AGENT_CONCURRENCY, BoundMCPServer, MCPServerConfig
+from chrys.service.profiles.agents.schema import (
+    DEFAULT_SUB_AGENT_CONCURRENCY,
+    BoundAgentProfile,
+    BoundMCPServer,
+    MCPServerConfig,
+)
 from chrys.service.profiles.models.options import effective_chat_options, uses_responses_compact_continuation
 from chrys.service.profiles.models.schema import API_STYLE_RESPONSES
 from chrys.service.session.message_metadata import TOOL_RESULT_METADATA_KEY
@@ -716,6 +721,7 @@ class SubAgentTools:
             extensions = await tool_packs.assemble_extensions(
                 tool_build,
                 profile.extensions,
+                managed=profile.managed_extensions if isinstance(profile, BoundAgentProfile) else (),
                 taken=[
                     *(tool.name for tool in tools),
                     *web_tools.hosted,
@@ -2376,6 +2382,10 @@ class SubAgentTools:
             description=description,
         )
         set_tool_kind(sub_agent_tool, KIND_SUB_AGENT)
+        if isinstance(profile, BoundAgentProfile) and profile.binding:
+            from chrys.foundation.tool_call_context import set_tool_context
+
+            set_tool_context(sub_agent_tool, {"plugin_binding": profile.binding})
         return sub_agent_tool
 
     async def _fire_sub_agent_hook(

@@ -318,11 +318,11 @@ run:
 | 字段 | 类型 / 取值 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `timeout_seconds` | 有限数值（> `0`） | `30.0` | 最长运行秒数（启用 `detach` 时忽略）。 |
-| `on_error` | `block`、`warn`、`ignore` | `warn` | 钩子无法启动、超时、返回非零退出码，或在 `user_prompt_submit`/`before_tool_call` 上返回无效结果文件时的处理策略。 |
+| `on_error` | `block`、`warn`、`ignore` | `warn` | 钩子启动失败、超时或返回非零退出码时的处理策略。下列四种事件的阻塞式钩子写入无效结果文件时也适用。 |
 
 | `on_error` | 行为 |
 | --- | --- |
-| `block` | 对 `user_prompt_submit` / `before_tool_call` 的阻塞式钩子，拒绝操作并报错；其他情况按 `warn` 处理。 |
+| `block` | 阻塞式钩子失败时，`user_prompt_submit` 和 `before_tool_call` 会拒绝操作。`after_tool_call` 和 `tool_error` 会扣留完整结果，此时操作可能已执行。其他事件及非阻塞式钩子按 `warn` 处理。 |
 | `warn` | 记录警告并继续。 |
 | `ignore` | 仅在调试日志中记录并继续（超时或被终止仍会告警）。 |
 
@@ -389,6 +389,7 @@ stdout 和 stderr 不作为操作决定解析，iCode 各保留首尾最多 256 
 | `confirmation_available` | 仅 `user_prompt_submit` / `before_tool_call`：当前钩子能否[请你确认](#请你确认)（阻塞式且存在交互用户；`icode run` 与命令行工作流为 `false`） |
 | `extra_context_available` | 仅 `before_tool_call`：阻塞式钩子返回 `extra_context` 可送达模型时为 `true` |
 | `result_override_available` | 仅 `after_tool_call` / `tool_error`：阻塞式钩子可覆盖结果文本时为 `true` |
+| `withhold_result_available` | `after_tool_call` 或 `tool_error` 的阻塞式钩子可扣留完整结果时为 `true`。旧版本没有该字段。 |
 | `operation` | 仅 `user_prompt_submit` / `before_tool_call`：操作标识，含 `id`（单次操作唯一）、`revision`（参数修改版本）与 `check`（本次操作已开始的检查次数：首次检查为 `1`，审批改参或确认后从头重检时从 `2` 起递增）。按调用计数时请以 `operation.id` 去重 |
 
 示例（`before_tool_call` 基础字段）：
@@ -481,12 +482,13 @@ stdout 和 stderr 不作为操作决定解析，iCode 各保留首尾最多 256 
 | `system_reminder` | 字符串 | `user_prompt_submit` | 作为系统提醒注入本轮每次模型调用。 |
 | `extra_context` | 字符串 | `before_tool_call`、`after_tool_call`、`tool_error` | 追加到工具结果文本（`before_tool_call` 的内容排在 `after_tool_call` 之前；被拒调用不附带；重检时仅保留最后一次内容）。 |
 | `result_override` | 字符串 | `after_tool_call`、`tool_error` | 替换模型看到的工具结果文本（后执行的钩子覆盖前者；空字符串清空文本；省略保留原文本；带图片结果仅替换文本；`extra_context` 附在其后）。 |
+| `withhold_result` | 布尔值 | `after_tool_call`、`tool_error` | 设为 `true` 会丢弃正文、附件和所有追加内容，优先于 `result_override`。后续钩子无法恢复结果。 |
 
 读取规则：
 
 - 空文件等同于 `{"action": "allow"}`。
-- 无效 JSON、非对象顶层或超出 1 MiB 会记录警告并忽略；在 `user_prompt_submit` 和 `before_tool_call` 上按钩子失败处理并触发 `on_error`。
-- 未知 `action` 同样按钩子失败处理并丢弃该动作（其余有效字段照常生效）；未知字段被忽略。
+- 结果文件包含无效 JSON、顶层为非对象或大小超过 1 MiB 时，iCode 会忽略该文件。`user_prompt_submit`、`before_tool_call`、`after_tool_call` 和 `tool_error` 的阻塞式钩子会触发 `on_error`。
+- 在 `user_prompt_submit` 和 `before_tool_call` 上，未知 `action` 按钩子失败处理。iCode 忽略未知动作和字段。如果操作未被阻止，其余有效字段仍然生效。
 
 ### 请你确认
 
@@ -520,7 +522,7 @@ iCode 暂停操作并向用户展示钩子、原因及待执行内容（ACP 客�
 | `args_override` | 立即生效，后续钩子基于新参数匹配与检查；同名键后者覆盖前者。 |
 | `system_reminder`、`extra_context` | 按执行顺序依次追加。 |
 | `result_override` | 按执行顺序后者覆盖前者。 |
-| `action: block`（或 `on_error: block`） | 立即终止当前事件剩余全部钩子（含未启动的非阻塞钩子）。 |
+| `action: block` 或 `on_error: block` | 在 `user_prompt_submit` 和 `before_tool_call` 上终止该事件剩余的所有钩子（含未启动的非阻塞钩子）。 |
 | `action: ask` | 在下一个钩子前询问用户；多个钩子返回 `ask` 时依次询问，任一取消则按拒绝处理。 |
 
 ### 同名 ID 不会覆盖钩子
@@ -604,7 +606,7 @@ FAIL 1 file · 2 hooks: 1 error, 1 warning
 | `match_never_fires` | 在不含工具调用的事件上设置了工具匹配条件，永不触发 |
 | `unknown_tool_kind` | `match.tool_kind` 不是已知工具类别，见[工具类别和名称](tool-kinds-and-names.md) |
 | `unknown_profile` | `match.profile` / `match.profiles` 指定的智能体不存在 |
-| `on_error_block_ignored` | 在不可阻塞的钩子上设置了 `on_error: block`（按 `warn` 处理） |
+| `on_error_block_ignored` | 当前钩子失败时无法拒绝操作或扣留结果，`block` 按 `warn` 处理。 |
 | `durable_blocking` | 在阻塞式钩子上设置了 `delivery: durable`（不生效） |
 | `broad_before_tool_call` | `before_tool_call` 未设置匹配条件，每次工具调用都会触发 |
 | `retired_shell_arg` | `match.args` 使用了已更名的 shell 参数旧名（`working_dir` 应改为 `workdir`，`tool_kind: shell` 下的 `max_tokens` 应改为 `max_output_tokens`） |

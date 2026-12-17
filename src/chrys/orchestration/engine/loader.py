@@ -342,7 +342,7 @@ class AgentLoader:
         progress = self.publish_load_progress
         if staged.restore_session is not None:
             progress = partial(progress, session_id=staged.restore_session.session_id)
-        return await construction.build_agent(
+        completed = await construction.build_agent(
             self._profile_with_mcp_overlay(profile),
             staged=staged,
             preserved_history=preserved_history,
@@ -365,6 +365,14 @@ class AgentLoader:
             publish_load_progress=progress,
             hold_injection_notification=self.hold_injection_notification,
         )
+        manager = completed.staged.hook_manager
+        if staged.hook_manager is None and manager is not None and manager is not self._session.hook_manager:
+            # Plugin-only hooks have no native manager to inherit the session services from.
+            manager.confirmations = self._hook_confirmations
+            manager.trajectory_context_provider = self._trajectory_recorder.context
+            session_id = (staged.restore_session or self._session).session_id
+            wire_hook_reporting(manager, self._bus, session_id=session_id or "", run_log=self._hook_runs)
+        return completed
 
     def _workspace_cwd(self) -> str:
         """Return the engine workspace cwd, falling back only for legacy unstarted engines."""
@@ -538,6 +546,7 @@ class AgentLoader:
                 self._mcp_cache.begin_refresh()
             owner = self._permits.capture_control_token()
             completed = await self.build(profile, staged)
+            hook_manager = completed.staged.hook_manager
             announce = operation == "workspace_change" and (
                 self._session.workspace_id is not None or staged.workspace_plan.workspace_id is not None
             )
@@ -870,6 +879,7 @@ class AgentLoader:
                 staged,
                 preserved_history=preserved_state,
             )
+            staged_hook_manager = completed.staged.hook_manager
             if old_ask_user_evidence is not None:
                 # Populate the candidate's already-wired registry in place before install
                 # so the new ApprovalMiddleware and AskUserMiddleware keep the same instance.

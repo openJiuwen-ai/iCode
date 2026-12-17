@@ -214,6 +214,30 @@ async def test_a_workspace_switch_stops_the_old_shortcuts_until_the_new_read_lan
         await wait_for(lambda: chat.text == "Other body\n\ny", pilot=pilot, description="new shortcut expanded")
 
 
+async def test_pending_shortcut_after_agent_change_does_not_select_clear(tmp_path: Path, loader: _GatedLoader) -> None:
+    from chrys.foundation.events.types import RuntimeExtensionDetails
+
+    _global_shortcut("cle", "Review body")
+    app = make_chrys_app(tmp_path / "state")
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, chat = await _ready(pilot)
+        handler = main._suggestions
+        await wait_for(lambda: handler._shortcuts() is not None, pilot=pilot, description="first read landed")
+        loader.held = True
+        main._state.runtime.details.extensions = {"checks": RuntimeExtensionDetails(tools=["lint_check"])}
+        chat.insert("/cle")
+        await wait_for(lambda: _list(main).is_visible, pilot=pilot, description="list open")
+        try:
+            assert handler.resolve_typed_name("/cle").kind == "pending"
+            assert _list(main)._disabled[_list(main)._values.index("clear")]
+            assert _list(main)._highlighted is None
+        finally:
+            loader.release.set()
+        await wait_for(lambda: "/cle" in _shortcut_rows(main), pilot=pilot, description="shortcut loaded")
+        await pilot.press("enter")
+        await wait_for(lambda: chat.text == "Review body", pilot=pilot, description="exact shortcut expanded")
+
+
 @pytest.mark.parametrize("choice", ["automatic", "enter", "tab", "keep", "removed", "click", "cached"])
 async def test_same_folder_refresh_prefers_new_exact_shortcut_unless_user_navigated(
     tmp_path: Path, loader: _GatedLoader, choice: str

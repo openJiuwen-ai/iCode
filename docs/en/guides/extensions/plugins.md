@@ -1,6 +1,6 @@
 # Plugins and bundles
 
-A plugin lets your team share skills, shortcuts, agents, models and MCP servers globally or enable them for a single project. For example, you can put your code review guidelines in a skill and add a shortcut that summarizes review findings.
+A plugin lets your team share skills, shortcuts, agents, models, MCP servers, Python extensions and script Hooks globally or enable them for a single project. For example, you can put your code review guidelines in a skill and add a shortcut that summarizes review findings.
 
 Declare the components in `icode.plugin.yaml`. Run `icode plugin pack` to package the manifest and files into a reproducible **bundle** (`.icode-plugin.zip`). You can install a plugin from a local directory, a local ZIP file, an HTTPS ZIP URL or a Git repository.
 
@@ -106,10 +106,64 @@ icode run --agent acme/review-kit:agent/reviewer "Review the current changes"
 - For stdio, bind `command` to an `interpreter` input. Use `path` inputs for arguments and `path` with `kind: dir` for `cwd`, `read_paths` and `write_paths`. Unset optional paths are omitted from the argument list without changing the order of the remaining arguments. An unset optional `cwd` uses the default working directory. Workdir paths can be relative to the primary directory. Global paths must be absolute. Use `env` for secret references.
 - Agent bindings can include `sub_agents: [{ref: agent/helper}]` and `model: {ref: model/review}`. The local ID of a sub-agent becomes a tool name. Use `agent/code-review` or `agent/code_review` and avoid dots. A remote model needs an explicit HTTPS endpoint (HTTP is allowed on loopback) and an `api_key: {input: token}` binding on its model component. Use a separate secret per service. To reuse a native model, declare an input with `type: host_ref, kind: model`, bind it to an object from `model_refs` and use `model: {input: review_model}`. A separately enabled model can be selected with `--model acme/review-kit:model/review`.
 - Run `icode agent list` and `icode model list` in the working directory to see the public plugin profiles enabled there. Both commands support `--json`. The agent list marks plugin sources as `plugin` and private model bindings as `private`. Private dependencies have no separate listing.
-- In the TUI, picking a managed model with `$` changes only the current session. When `/btw`, `recall_context`, fallback compaction or the approval judge creates a client for that model, iCode rechecks the session binding. To use a separate plugin model for approvals, enable it independently and set `model.role.approval_judge` to its ID or qualified name. Reloading never automatically picks a plugin model to replace a missing default.
+- In the TUI, picking a managed model with `$` changes only the current session. When `/btw`, `recall_context`, fallback compaction or the approval judge creates a client for that model, iCode rechecks the session binding. To use a separate plugin model for approvals, enable it independently and set `model.role.approval_judge` to its ID or qualified name. Reloading never automatically picks a plugin model to replace a missing default. If a plugin changes the active submission hooks, reload before asking another `/btw` question. Queued follow-ups also check the hooks before they run.
 - A qualified model name must identify a single enabled plugin model. If another profile shares its name, use the full plugin model ID, including the source suffix.
-- When restoring a saved model selection, iCode checks the plugin source. If the source changed or the session has no source record, choose a model again with `--model`. Before restoring a snapshot, iCode checks the target agent and its sub-agents for unavailable plugin bindings. A failed check leaves the session and working files untouched. A rollback to turn zero in the same directory checks the settings already in use. Run `/reload` first to apply edits to the settings file. If the working directory has been replaced and you also restore files, iCode previews the user settings for plugin checks. It then loads the user and working directory settings from disk, including when only some files were restored.
+- When restoring a saved model selection, iCode checks the plugin source. If the source changed or the session has no source record, choose a model again with `--model`.
+- Before rollback, iCode checks plugin bindings, loaded extension versions and hook IDs. For each agent, it checks declared extension tool names against each other, reserved names, active web tools and registered sub-agent tools. This includes optional extensions unless their import has already failed. If you also restore files, iCode checks the selected changes against plugin inputs and uses the restored hook configuration. The check runs without importing plugins or connecting to MCP servers. A failed check leaves the session and working files untouched. A rollback to turn zero in the same directory checks the settings already in use. Run `/reload` first to apply edits to the settings file. If the working directory has been replaced and you also restore files, iCode previews the user settings for plugin checks. It then loads the user and working directory settings from disk, including when only some files were restored.
 - If restoring a link would remove the primary working directory or change its plugin scope, deselect that link or roll back the conversation only. The scope includes the resolved path, including its capitalization.
+
+## Attach a Python extension to Code
+
+Only authorize packages you trust. Python runs in the iCode process and can execute code on import. Installation and preview read declarations. When building the selected agent, iCode verifies authorization and package contents before import, then checks the actual registrations against the manifest. Restart iCode to change the version of a package already imported.
+
+Save this manifest as `check-kit/icode.plugin.yaml`.
+
+```yaml
+plugin_api: 1
+id: acme/check-kit
+version: 1.0.0
+settings:
+  strict: {type: boolean, default: false}
+components:
+  extension/checks:
+    path: checks
+    runtime: host
+    settings: [strict]
+    exports: {tools: [check_mode]}
+```
+
+`check-kit/checks/__init__.py`
+
+```python
+from chrys.extensions import Extension, ToolContext
+
+extension = Extension()
+
+
+@extension.tool
+async def check_mode(ctx: ToolContext) -> str:
+    """Report the configured review mode."""
+    return "strict" if ctx.settings["strict"] else "standard"
+```
+
+```sh
+icode plugin install ./check-kit --scope workdir --inactive
+icode plugin configure acme/check-kit --scope workdir --consumer Code --attach extensions=extension/checks
+icode plugin configure acme/check-kit --scope workdir --set strict=true
+```
+
+- An agent in the same package can declare `extensions: [{ref: extension/checks}]`. A shortcut can require existing tools with `uses: [{ref: extension/checks, tools: [check_mode]}]`. Sending and retrying both check the selected agent. A shortcut never attaches a missing tool.
+- When attaching several extensions from one plugin to the same agent, pass `--attach` in the order their hooks should run. Attaching one again keeps its position.
+- List registrations in `exports` under `tools`, `contexts`, `before_tool_hooks`, `after_tool_hooks` and `observers`. Use decorator names for observers. Add `exports.runtime: build` for a runtime factory. Declare `uses_model: true` on the component to request access to the active model through `ctx.model`.
+- `ctx.settings` and `ctx.inputs` provide read-only values for declared settings and absolute paths. Use `ctx.binding_id` to distinguish bindings and `data_format` to separate storage formats. Disabling or upgrading preserves extension data directories. The binding ID stays stable when settings change. Managed extension tools follow their approval declarations and the host policy. A matching rule can require approval, but a same-name exemption does not apply.
+- Check `"vision" in ctx.model_capabilities` before sending an image. Use `ToolOutput(text="...", images=(ImageData(data, "image/png"),))` for PNG, JPEG or WebP. Review hooks receive text and an image count. Returning an empty string from Python `after_tool` withholds text and images together. A [script hook](../../reference/hooks.md#result-file) uses `withhold_result: true` for this. Check whether an action took effect before retrying.
+- For large Shell and Skill outputs, iCode saves a separate file only if the review keeps the original result. The `before_model` observer sees the committed tool text. An image-only result has empty text even when the model receives a placeholder.
+
+## Package a script Hook
+
+Declare `hook/format: {path: hooks/format.yaml, entry: format}` in `components`. In the native Hook file, set `run: {type: script, path: format.py}` on the entry with ID `format`. Put the script at `hooks/format.py`. For the same event and phase, hooks in a package follow declaration order regardless of the order of `--select` options. Hooks default to off. Select one with `--select hook/format`. Blocking and nonblocking execution are supported. Detached processes and durable delivery are unavailable.
+
+Under the component ID in `bindings`, configure `interpreter: {input: python}`, `args` and `env`. If an optional path input is unset, iCode omits its argument and leaves the other arguments in order. Declare the interpreter as an `interpreter` input. Bind credentials through `secret` references in `env`. If an optional interpreter is unset, `.py` scripts use the Python interpreter running iCode. For an unrecognized suffix, bind an interpreter or list a directly executable file in `executable_files`. Dependencies must already be installed. Update and authorize the plugin after changing the script.
 
 ## Package roots and limits
 
@@ -168,7 +222,7 @@ iCode changes how it handles approvals when a request first carries the managed 
 
 From then on, built-in shell, write and edit calls stop using or creating remembered approvals. File baselines no longer approve calls automatically. Learning from this session can still honor explicit rejections and withdrawals but cannot grant broader access.
 
-- Before `/new`, `/clear`, switching sessions or rolling back, iCode checks for duplicate MCP server names and missing or invalid credentials for required plugin models and MCP servers. If a check fails, the current session stays open. These checks do not connect to MCP servers. If the check finds a plugin binding and the registry is missing or unreadable before startup, iCode reports an error. It cannot undo a session deletion that has already completed.
+- Before `/new`, `/clear`, switching sessions or rolling back, iCode checks for conflicting hook IDs, extension versions and tool names, duplicate MCP server names, and missing or invalid credentials for required plugin models and MCP servers. If a check fails, the current session stays open. These checks do not import extension code or connect to MCP servers. If the check finds a plugin binding and the registry is missing or unreadable before startup, iCode reports an error. It cannot undo a session deletion that has already completed.
 - Reload the agent before starting a new turn or retrying if the active skills, agent, model, MCP attachments or bound credentials change.
 - A managed shortcut starts its own turn. While the agent is busy or when you choose Continue, its draft stays in the composer. An expansion starting with `/` still sends as message text. Command placeholders in arguments or edits are sent literally and never executed. Undoing a deletion restores the draft's plugin origin.
 - Before adding a message to a running turn, iCode rechecks the plugin bindings, active skills and the shortcut that opened the turn. If the selection or authorization has changed, the draft stays in the composer and the current task continues.
