@@ -76,8 +76,9 @@ _AUTO_LOAD = msg("tui.agent_config.memory.title", fallback="Auto-load")
 _AUTO_LOAD_DESCRIPTION = msg(
     "tui.agent_config.memory.description",
     fallback=(
-        "Pre-load reference content into the agent's system prompt at session start. Files and folders can be "
-        "absolute or relative to the working directory. Only .md and .txt files. Combined cap: 35,000 tokens."
+        "When the agent loads, it reads the configured memory files and folders. Only .md and .txt files are "
+        "supported. Paths may be absolute or relative to the working directory, with a combined limit of "
+        "35,000 estimated tokens. Loaded text is saved in local session history."
     ),
 )
 _FILES = msg("tui.agent_config.memory.files", fallback="Files")

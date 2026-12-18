@@ -7,6 +7,7 @@ from __future__ import annotations
 import uuid
 import weakref
 from dataclasses import dataclass
+from itertools import chain, islice
 from typing import TYPE_CHECKING, Any, cast
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
@@ -21,8 +22,18 @@ from chrys.kernel import (
 from chrys.kernel.compaction import _token_count, included_token_count
 from chrys.kernel.identity import WeakIdentityRegistry
 from chrys.service.agent_middleware.system_reminder import carried_catalog_tokens
-from chrys.service.context.providers.archive_index import ArchiveMerge, merge_fold_summaries, project_archive
-from chrys.service.context.providers.history import PRE_OUTPUT_HISTORY_LEN_STATE_KEY
+from chrys.service.context.providers.archive_index import (
+    ArchiveMerge,
+    archive_message_reduction,
+    merge_fold_summaries,
+    project_archive,
+)
+from chrys.service.context.providers.history import (
+    PRE_OUTPUT_HISTORY_LEN_STATE_KEY,
+    CompressibleHistoryProvider,
+    fold_start_index,
+    render_compressed_summary,
+)
 
 from .events import (
     _REASON_COMPRESSION,
@@ -131,6 +142,10 @@ class CompressionEngine:
         self._compressed_context_cache.clear()
         self._state = state
 
+    def _queued_prefix_length(self) -> int:
+        # Until execution, each range starts just after the same last summary.
+        return self._pending_compressions[-1].queued_prefix_length if self._pending_compressions else 0
+
     def queue_compression(self, marker_id: str, summary_text: str) -> tuple[str, int]:
         """Validate and queue one agent-requested compression."""
         if self._state is None:
@@ -138,30 +153,49 @@ class CompressionEngine:
 
         from chrys.service.context.providers.history import _compress_state_validate
 
-        freed_count = _compress_state_validate(self._state, marker_id)
+        queued_prefix_length = _compress_state_validate(self._state, marker_id)
+        if queued_prefix_length <= self._queued_prefix_length():
+            raise ValueError(f"Marker '{marker_id}' is already covered by a queued compression.")
         ctx_id = f"ctx_{uuid.uuid4().hex[:8]}"
         self._pending_compressions.append(
             PendingCompression(
                 compressed_context_id=ctx_id,
                 marker_id=marker_id,
                 summary_text=summary_text,
-                freed_count=freed_count,
+                summary_tokens=self._strategy.tokenizer.count_tokens(render_compressed_summary(ctx_id, summary_text)),
+                queued_prefix_length=queued_prefix_length,
             )
         )
-        return ctx_id, freed_count
+        return ctx_id, queued_prefix_length
+
+    def estimate_queued_history(self) -> tuple[int, int]:
+        """Visible history messages and saved blocks after the current queue drains."""
+        if self._state is None:
+            raise RuntimeError("Strategy not bound — call bind_state() first.")
+        messages = self._state.get("messages", [])
+        start = fold_start_index(messages)
+        end = start + self._queued_prefix_length()
+        retained = chain(islice(messages, start), islice(messages, end, None))
+        surviving = sum(map(CompressibleHistoryProvider.is_replayable, retained))
+        pending = self._pending_compressions
+        # All summaries precede the fold. Never scan the unfolded tail for archive candidates.
+        reduction = archive_message_reduction(
+            self._state,
+            islice(messages, start),
+            (p.summary_tokens for p in pending),
+            max_context_tokens=self._strategy.max_context_tokens,
+            count_tokens=self._strategy.tokenizer.count_tokens,
+        )
+        return surviving + len(pending) - reduction, len(self._state.get("compressed_msgs", [])) + len(pending)
 
     def list_compressed(self) -> dict[str, Any]:
         """List compressed blocks and markers not consumed by queued work."""
         if self._state is None:
             return {"blocks": [], "markers": []}
 
-        from chrys.service.context.providers.history import CompressibleHistoryProvider
-
-        info = CompressibleHistoryProvider.list_compressed(self._state)
-        pending_markers = {pending.marker_id for pending in self._pending_compressions}
-        if pending_markers:
-            info["markers"] = [marker for marker in info["markers"] if marker["marker_id"] not in pending_markers]
-        return info
+        return CompressibleHistoryProvider.list_compressed(
+            self._state, queued_prefix_length=self._queued_prefix_length()
+        )
 
     def execute_fold(
         self,
@@ -377,7 +411,7 @@ class CompressionEngine:
         # merge after it changed.
         # A message the next request has not carried yet is counted without
         # the id that request will give it.
-        running_tokens = self._strategy.last_included_tokens
+        running_tokens = self._strategy.raw_included_tokens
         for pending in self._pending_compressions:
             try:
                 _ctx_id, fold_range = self.execute_fold(
@@ -620,13 +654,7 @@ class CompressionEngine:
         # Compaction state is bound to the kernel history provider's Message list.
         typed_state_messages = cast("list[Message]", state_messages)
 
-        fold_start = 0
-        for idx, message in enumerate(typed_state_messages):
-            if message.additional_properties.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.SUMMARY:
-                fold_start = idx + 1
-        if fold_start > marker_position:
-            return []
-        return typed_state_messages[fold_start : marker_position + 1]
+        return typed_state_messages[fold_start_index(typed_state_messages) : marker_position + 1]
 
     @staticmethod
     def _fold_range_has_content(fold_range: list[Message]) -> bool:

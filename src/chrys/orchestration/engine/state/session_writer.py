@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
 from chrys.foundation.recovery import RecoveryPersistOutcome
 from chrys.service.agent_middleware.reminders.archive_pointer import CATALOG_POINTER_RECORD_COUNT_STATE_KEY
+from chrys.service.agent_middleware.system_reminder import SERVICE_CATALOGS_KEY
 from chrys.service.profiles.models.schema import API_STYLE_RESPONSES
 from chrys.service.session import checkpoint as session_checkpoint
 from chrys.service.session.persistence import has_real_messages
@@ -224,9 +225,16 @@ class SessionWriter:
         if scope is not None:
             scope.checkpoint(self._current.loaded.bindings.backend.history_state)
         identity = self.session_identity()
+        history = self._current.loaded.bindings.backend.history_state
+        if service_session_id:
+            checkpoint = self._current.loaded.reminder_middleware.catalog_checkpoint(
+                service_session_id, messages=history.get("messages")
+            )
+            if checkpoint:
+                history = {**history, SERVICE_CATALOGS_KEY: checkpoint}
         saved = await self._persistence.save_session(
             identity.session_id,
-            self._current.loaded.bindings.backend.history_state,
+            history,
             **identity.metadata,
             service_session_id=service_session_id,
             raise_on_error=raise_on_error,

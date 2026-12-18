@@ -162,6 +162,8 @@ class _History:
 
 
 class _Reminder:
+    memory_for_review = None
+
     def __init__(self) -> None:
         self.queued: list[tuple[list[str], bool]] = []
         self._next_scope_id = 1

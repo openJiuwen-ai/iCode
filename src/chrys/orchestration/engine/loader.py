@@ -750,6 +750,11 @@ class AgentLoader:
             if self._current.loaded is not None and old_service_session_id
             else None
         )
+        old_catalogs = (
+            self._current.loaded.reminder_middleware.confirmed_prefix(old_service_session_id)
+            if self._current.loaded is not None and old_service_session_id
+            else None
+        )
         old_service_prefix = (
             self._current.loaded.bindings.backend.service_prefix if self._current.loaded is not None else None
         )
@@ -878,42 +883,54 @@ class AgentLoader:
             if staged_hook_manager is not old_hook_manager:
                 await self.commit_hook_manager_replacement(old_hook_manager)
                 hook_manager_replacement_committed = True
-            if old_service_session_id and self._current.loaded is not None:
-                if _can_reuse_responses_service_session(
-                    old_agent_profile_fingerprint=old_agent_profile_fingerprint,
-                    new_agent_profile_fingerprint=self._current.manifest.agent_profile_fingerprint,
-                    old_model_profile_fingerprint=old_model_profile_fingerprint,
-                    new_model_profile_fingerprint=self._current.manifest.model_profile_fingerprint,
-                    old_model_profile=old_model_profile,
-                    new_model_profile=self._current.manifest.active_profile,
-                    old_model_base_url=old_model_base_url,
-                    new_model_base_url=self._current.manifest.runtime_details.model.base_url,
-                    old_workspace=old_workspace,
-                    new_workspace=self._session.workspace,
-                    old_storage_enabled=old_service_session_storage_enabled,
-                    new_storage_enabled=self._current.loaded.bindings.backend.service_session_storage_enabled,
-                ):
-                    backend = self._current.loaded.bindings.backend
-                    backend.restore_service_session(
-                        old_service_session_id, old_service_prefix, model=old_service_session_model
-                    )
-                else:
-                    self._current.loaded.bindings.backend.service_session_id = ""
-                    await self._bus.publish(
-                        Warning(
-                            code="service_session_incompatible",
-                            message=(
-                                "The previous OpenAI Responses service session is not compatible with "
-                                "the active agent profile, workspace, model profile, service endpoint, "
-                                "or storage is disabled. "
-                                f"{APP_DISPLAY_NAME} will continue from local history only."
-                            ),
-                            display_message=_CONSTRUCTION_SERVICE_SESSION_INCOMPATIBLE.bind(
-                                app_name=APP_DISPLAY_NAME,
-                            ),
-                            session_id=self._session.session_id,
+            if self._current.loaded is not None:
+                reused_service_session = False
+                if old_service_session_id:
+                    if _can_reuse_responses_service_session(
+                        old_agent_profile_fingerprint=old_agent_profile_fingerprint,
+                        new_agent_profile_fingerprint=self._current.manifest.agent_profile_fingerprint,
+                        old_model_profile_fingerprint=old_model_profile_fingerprint,
+                        new_model_profile_fingerprint=self._current.manifest.model_profile_fingerprint,
+                        old_model_profile=old_model_profile,
+                        new_model_profile=self._current.manifest.active_profile,
+                        old_model_base_url=old_model_base_url,
+                        new_model_base_url=self._current.manifest.runtime_details.model.base_url,
+                        old_workspace=old_workspace,
+                        new_workspace=self._session.workspace,
+                        old_storage_enabled=old_service_session_storage_enabled,
+                        new_storage_enabled=self._current.loaded.bindings.backend.service_session_storage_enabled,
+                    ):
+                        backend = self._current.loaded.bindings.backend
+                        backend.restore_service_session(
+                            old_service_session_id, old_service_prefix, model=old_service_session_model
                         )
-                    )
+                        self._current.loaded.reminder_middleware.restore_prefix(old_catalogs)
+                        reused_service_session = True
+                    else:
+                        self._current.loaded.bindings.backend.service_session_id = ""
+                        await self._bus.publish(
+                            Warning(
+                                code="service_session_incompatible",
+                                message=(
+                                    "The previous OpenAI Responses service session is not compatible with "
+                                    "the active agent profile, workspace, model profile, service endpoint, "
+                                    "or storage is disabled. "
+                                    f"{APP_DISPLAY_NAME} will continue from local history only."
+                                ),
+                                display_message=_CONSTRUCTION_SERVICE_SESSION_INCOMPATIBLE.bind(
+                                    app_name=APP_DISPLAY_NAME,
+                                ),
+                                session_id=self._session.session_id,
+                            )
+                        )
+                self._current.loaded.reminder_middleware.note_archived_memory(
+                    preserved_state or {},
+                    fallback=(
+                        old_catalogs.versions.get("memory")
+                        if old_catalogs is not None and not reused_service_session
+                        else None
+                    ),
+                )
             if new_profile.name != old_profile_name and self._current.loaded is not None:
                 new_label = new_profile.display_name or new_profile.name
                 set_profile_switch = self._current.loaded.reminder_middleware.sources.profile_switch.set_profile_switch

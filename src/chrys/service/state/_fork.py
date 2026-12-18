@@ -28,6 +28,7 @@ from chrys.foundation.platform.files import (
 from chrys.foundation.text.mentions import format_file_mention, iter_mention_tokens
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
+from chrys.service.agent_middleware.system_reminder import SERVICE_CATALOGS_KEY
 from chrys.service.extension_state import HistoryEdit
 from chrys.service.mutations.snapshot_files import rollback_snapshot_paths
 from chrys.service.session.side_questions import BTW_FILE_NAME, load_side_questions, write_side_questions
@@ -656,6 +657,7 @@ class SessionForkMixin:
 
         state = envelope.get("state")
         if isinstance(state, dict):
+            state.pop(SERVICE_CATALOGS_KEY, None)
             # The fork records into a log of its own, numbered from one: the
             # registry's sequences point into the parent's log and would make a
             # rollback here name a range that never existed, so they are

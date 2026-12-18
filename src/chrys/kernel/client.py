@@ -605,6 +605,8 @@ def _context_window(
     options: Mapping[str, Any],
     client_kwargs: Mapping[str, Any],
     provider_min: int,
+    *,
+    overlap: int = 0,
 ) -> ContextWindow:
     thinking = _thinking_budget_tokens(options, client_kwargs) or 0
     minimum = max(provider_min, thinking + 1)
@@ -620,6 +622,7 @@ def _context_window(
             math.floor((strategy.max_context_tokens - output) / strategy.calibration_ratio)
             - strategy.last_included_tokens
             - overhead
+            + overlap
         )
 
     return ContextWindow(room(minimum), room(useful))
@@ -1067,6 +1070,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         completer and Phase 4 keeps the validated reconstruction fallback.
         """
         from .compaction import CompactionCallContext
+        from .sessions import LOCAL_HISTORY_CONVERSATION_ID
 
         effective_options = options or {}
         storage = resolve_storage_mode_and_handles(
@@ -1091,6 +1095,13 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         tool_definition_tokens = _estimate_tool_definition_tokens(effective_options, effective_tokenizer)
         exchange_trace = client_kwargs.get(TRAJECTORY_EXCHANGE_KWARG)
         return CompactionCallContext(
+            partial_input=not type(self).FORCES_STATELESS
+            and (
+                bool(effective_options.get("continuation_token"))
+                or resolve_effective_conversation_handle(
+                    effective_options, ignored_handle=LOCAL_HISTORY_CONVERSATION_ID
+                ).is_continuation
+            ),
             last_words_completer=completer,
             last_words_extends_request=completer is not None and _all_tools_run_locally(effective_options.get("tools")),
             tool_definition_tokens=tool_definition_tokens,
@@ -1197,7 +1208,12 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
             if isinstance(strategy, CompactionAdmissionState):
                 overhead = max(overhead, strategy.system_overhead_tokens)
             reserve = plan.reserve(messages)
-            call_context = replace(call_context, request_overhead_tokens=overhead + reserve)
+            call_context = replace(
+                call_context,
+                request_overhead_tokens=overhead + reserve,
+                projected_prefix_tokens=plan.remote_tokens,
+                uncalibrated_overhead_tokens=call_context.request_overhead_tokens,
+            )
         prepared = await self._prepare_messages_for_model_call(
             messages,
             context=call_context,
@@ -1207,8 +1223,14 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
             wire_messages = _prepare_provider_request_messages(prepared, request_message_observer)
             window = None
             if isinstance(strategy, CompactionAdmissionState):
+                overlap = strategy.projected_prefix_overlap_tokens if isinstance(strategy, ContextProjectionSink) else 0
                 window = _context_window(
-                    strategy, overhead, options_snapshot, sanitized_client_kwargs, type(self).MIN_OUTPUT_CAP_TOKENS
+                    strategy,
+                    overhead,
+                    options_snapshot,
+                    sanitized_client_kwargs,
+                    type(self).MIN_OUTPUT_CAP_TOKENS,
+                    overlap=overlap,
                 )
             projection, ends = plan.project(wire_messages, window)
             if isinstance(strategy, ContextProjectionSink):

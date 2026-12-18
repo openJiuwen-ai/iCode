@@ -28,6 +28,7 @@ from chrys.foundation.events.types import (
     InvocationToolCallResult,
     SessionNew,
     SessionRestore,
+    SettingsReload,
     UserInjectCancel,
     UserInjectResult,
     UserInterrupt,
@@ -578,3 +579,104 @@ async def test_a_shutdown_cancelled_before_the_release_still_closes_the_question
     # The release never started; the questions closed all the same.
     assert engine._release_task is None
     assert not confirmations.available()
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_legacy_prompt_guard_can_still_refuse_memory(tmp_path, monkeypatch, agent_engine) -> None:
+    script = textwrap.dedent("""
+        import json, os
+        with open(os.environ["CHRYS_HOOK_PAYLOAD_FILE"], encoding="utf-8") as f:
+            prompt = json.load(f)["system_prompt"]
+        action = "ask" if prompt.count("ROOT-MEMORY-SENTINEL") == 1 else "allow"
+        with open(os.environ["CHRYS_HOOK_RESULT"], "w", encoding="utf-8") as f:
+            json.dump({"action": action, "reason": "Check memory"}, f)
+    """)
+    _write_hooks(_entry("review", "user_prompt_submit", [sys.executable, "-c", script]))
+    engine, main, _child = await build_recipe_engine(
+        agent_engine, monkeypatch, tmp_path, main=[MockResponse(text="hi")], child=[]
+    )
+    frontend = await _frontend(engine, answer_inline="declined")
+    await engine.event_bus.publish(UserMessage(text="hello"))
+    await await_run_task_chain(engine, turn_state=engine.turns.turn_state)
+    assert len(frontend.requests) == 1
+    assert not main.call_history
+
+
+@pytest.mark.parametrize("stored", [True, False])
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "reconfigured"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_prompt_guard_never_receives_prior_memory(tmp_path, monkeypatch, agent_engine, existing, stored) -> None:
+    from chrys.foundation.config.settings import Settings
+    from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.models.workspace import Workspace
+    from chrys.service.profiles.agents.schema import MemoryConfig, ModelConfig
+    from chrys.service.profiles.models.registry import ModelProfileRegistry
+    from chrys.service.state.store import JsonFileStateStore
+    from tests.orchestration._session_host_helpers import _make_agent_registry, _make_profile
+    from tests.support.mock_provider_turns import mock_provider_profile
+    from tests.support.scripted_wire import ScriptedWire, route_clients_to
+    from tests.support.wire_cases._kit import resp_message, resp_replies, resp_response
+
+    if existing:
+        _write_hooks(_entry("review", "user_prompt_submit", _result({"action": "allow"})))
+    model = mock_provider_profile(
+        "openai", api_style="responses", stream=False, chat_options=json.dumps({"store": stored})
+    )
+    models = ModelProfileRegistry()
+    models.register(model)
+    profile = _make_profile()
+    profile.model = ModelConfig(profile_id=model.id)
+    profile.memory = MemoryConfig(files=["ROOT.md"])
+    memory = tmp_path / "ROOT.md"
+    memory.write_text("ROOT-MEMORY-SENTINEL", encoding="utf-8")
+    responses = [resp_response(response_id=f"resp_{i}", output=[resp_message(f"msg_{i}", "ok")]) for i in range(4)]
+    wire = ScriptedWire(list(resp_replies(responses, stream=False)))
+    route_clients_to(wire.transport, monkeypatch)
+    engine = agent_engine(
+        EventBus(),
+        settings=Settings(model_profile=model.id),
+        model_registry=models,
+        agent_registry=_make_agent_registry(profile),
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+    await engine.start(profile, workspace=Workspace.from_cwd(str(tmp_path)))
+
+    async def ask(text: str) -> None:
+        await engine.event_bus.publish(UserMessage(text=text), raise_handler_errors=True)
+        await await_run_task_chain(engine, turn_state=engine.turns.turn_state)
+
+    await ask("first")
+    assert b"ROOT-MEMORY-SENTINEL" in wire.requests[0].content
+    payload = tmp_path / "new-guard.json"
+    reload = SettingsReload(manual=True, session_id=engine.session.session_id)
+    memory.write_text("CURRENT-MEMORY", encoding="utf-8")
+    if not existing:
+        # Enable review without another memory edit. Outdated memory is retired
+        # immediately on replay in both local and stored modes.
+        await engine.event_bus.publish(reload, raise_handler_errors=True)
+        await ask("unguarded")
+        assert b"ROOT-MEMORY-SENTINEL" not in wire.requests[-1].content
+        assert b"CURRENT-MEMORY" in wire.requests[-1].content
+    review = _entry("review", "user_prompt_submit", _copy_payload(payload))
+    if not existing and not stored:
+        _write_hooks({**review, "match": {"profile": "another-profile"}})
+        await engine.event_bus.publish(reload, raise_handler_errors=True)
+        await ask("outside the filter")
+        assert not payload.exists()
+        assert b"ROOT-MEMORY-SENTINEL" not in wire.requests[-1].content
+    _write_hooks(review)
+    await engine.event_bus.publish(reload, raise_handler_errors=True)
+    await ask("reviewed")
+    submitted = payload.read_text(encoding="utf-8")
+    assert "ROOT-MEMORY-SENTINEL" not in submitted
+    assert "CURRENT-MEMORY" in json.loads(submitted)["system_prompt"]
+    assert len(wire.requests) == (2 if existing else 3 if stored else 4)
+    request = json.loads(wire.requests[-1].content)
+    assert "ROOT-MEMORY-SENTINEL" not in str(request)
+    if stored and not existing:
+        # The prefix was rebuilt without obsolete memory when the file changed.
+        assert request["previous_response_id"] == "resp_1"
+        assert "CURRENT-MEMORY" not in str(request["input"])
+    else:
+        assert "previous_response_id" not in request
+        assert "CURRENT-MEMORY" in str(request["input"]) and "These memory files replace" in str(request["input"])

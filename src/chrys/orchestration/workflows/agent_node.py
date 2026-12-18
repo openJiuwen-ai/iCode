@@ -719,7 +719,7 @@ class WorkflowAgentShell:
         return RunIntent.FRESH
 
     async def _prepare_fresh_pass(self, parts: KernelNodeParts) -> None:
-        self._drop_continuation_token()
+        self._drop_service_continuation()
         if not self._passes:
             return
         # An outgoing edge can fail after the body completed. Retire both the
@@ -789,7 +789,7 @@ class WorkflowAgentShell:
         # An aborted request is abandoned, never polled again: its retry creates a new one. A response
         # still running at the provider may yet run hosted tools that the new request would repeat.
         abandoned_response = self._has_live_continuation_token()
-        self._drop_continuation_token()
+        self._drop_service_continuation()
         if outcome.cause is AbortCause.CALLER_TIMEOUT:
             # The pass's end repaired what the deadline cut off: the next attempt continues from it.
             self._resume = isinstance(self._parts, KernelNodeParts)
@@ -832,8 +832,9 @@ class WorkflowAgentShell:
     def _has_live_continuation_token(self) -> bool:
         return isinstance(self._parts, KernelNodeParts) and has_live_continuation_token(self._parts.run_kwargs)
 
-    def _drop_continuation_token(self) -> None:
+    def _drop_service_continuation(self) -> None:
         if isinstance(self._parts, KernelNodeParts):
+            self._parts.reminder.clear_service_catalogs()
             drop_continuation_token(
                 self._parts.run_kwargs,
                 session=self._backend.session if isinstance(self._backend, KernelConversation) else None,

@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from chrys.foundation.models.session_env import SessionEnvironment
     from chrys.foundation.retry import RetryAttemptInfo
     from chrys.foundation.util.chrys_headers import RequestScope
+    from chrys.kernel import ContextProvider
     from chrys.kernel.client import BaseChatClient
     from chrys.kernel.middleware import ChatMiddleware
     from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolHooks
@@ -76,7 +77,7 @@ class ContextInputs(TypedDict):
     debug_log_dir: NotRequired[Path | None]
     compaction_config: NotRequired[CompactionConfig | None]
     include_context_management: NotRequired[bool]
-    memory_text: NotRequired[str]
+    standalone_reminder_instructions: NotRequired[bool]
     warn_threshold_pct: NotRequired[float]
     session_id: NotRequired[str | None]
     parent_session_id: NotRequired[str | None]
@@ -96,6 +97,8 @@ class ReminderInputs(TypedDict):
     sub_agent_names: NotRequired[list[str] | None]
     shell_tool_enabled: NotRequired[bool]
     workspace_section: NotRequired[bool]
+    memory_text: NotRequired[str]
+    use_local_context_estimate_for_hosted_usage: NotRequired[bool]
     tool_names: NotRequired[list[str] | None]
     session_root: NotRequired[Path | None]
     file_read_available: NotRequired[bool]
@@ -217,6 +220,16 @@ class KernelRuntime:
         return self.agent.create_session(scope_fingerprint=scope_fingerprint)
 
 
+def assembled_system_prompt(
+    instructions: str | None,
+    providers: Sequence[ContextProvider],
+    model_instructions: object = None,
+) -> str:
+    """Project the system prompt in the agent's provider order for manifests and hooks."""
+    parts = (instructions, *(provider.contributed_instructions() for provider in providers), model_instructions)
+    return "\n".join(part for part in parts if isinstance(part, str) and part)
+
+
 def create_context(inputs: ContextInputs) -> ContextManager:
     return ContextManager(**inputs)
 
@@ -264,7 +277,12 @@ def create_runtime(
     When context is supplied, recipe.context is not used to create a context.
     """
     ctx = create_context(recipe.context) if context is None else context
-    reminder, last_words = create_reminder(recipe.reminder)
+    reminder, last_words = create_reminder(
+        {
+            **recipe.reminder,
+            "use_local_context_estimate_for_hosted_usage": ctx.use_local_context_estimate_for_hosted_usage,
+        }
+    )
     ctx.compaction_strategy.bind_reminder(reminder, last_words)
     if isinstance(recipe, MainRecipe) and recipe.persist_recovery is not None:
         ctx.compaction_strategy.set_recovery_persistence_callback(recipe.persist_recovery)

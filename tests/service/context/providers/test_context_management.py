@@ -17,7 +17,7 @@ import pytest
 from chrys.foundation.models.history_markers import HistoryMarkerKind, LastWordsRecord, dropped_records_heading
 from chrys.foundation.tool_result_metadata import TOOL_ERROR_KIND_METADATA_KEY
 from chrys.foundation.trajectory.metadata import read_analytics_item_id
-from chrys.kernel import AgentSession, Content, Message, SessionContext
+from chrys.kernel import AgentSession, Content, Message, SessionContext, set_excluded
 from chrys.service.context.compaction import UnifiedContextStrategy
 from chrys.service.context.providers.archive_index import is_archived_summary
 from chrys.service.context.providers.context_management import ContextManagementProvider, _format_messages_as_text
@@ -177,18 +177,23 @@ class TestBeforeRun:
 
 class TestCompressContext:
     @pytest.mark.asyncio
-    async def test_compress_succeeds(self) -> None:
+    async def test_compress_acknowledges_queue_before_the_block_is_available(self) -> None:
         provider = _make_provider()
         state = _build_state(3)
         _bind_session(provider, state)
 
         result = await provider._compress_context(marker_id="turn_2", summary="Summary of turns 1-2")
-        await provider._strategy(state["messages"])
+        assert result.startswith("Queued compression through turn_2.")
+        assert "History now has" not in result
+        assert state["compressed_msgs"] == []
+        assert "turn_2" not in provider._list_compressed_contexts()
 
-        assert "compressed_context_id=" in result
-        assert "Compressed messages up to turn_2" in result
+        assert await provider._strategy(state["messages"])
         assert len(state["compressed_msgs"]) == 1
-        assert state["compressed_msgs"][0].summary_text == "Summary of turns 1-2"
+        block = state["compressed_msgs"][0]
+        assert f"compressed_context_id={block.compressed_context_id}" in result
+        assert block.compressed_context_id in provider._list_compressed_contexts()
+        assert block.summary_text == "Summary of turns 1-2"
 
     @pytest.mark.asyncio
     async def test_compress_invalid_marker(self) -> None:
@@ -201,16 +206,134 @@ class TestCompressContext:
         assert result.startswith("Error:")
 
     @pytest.mark.asyncio
-    async def test_compress_reports_visible_count(self) -> None:
+    async def test_compress_estimates_only_replayable_messages(self) -> None:
         provider = _make_provider()
         state = _build_state(3)
+        messages = state["messages"]
+        set_excluded(messages[1], excluded=True)  # Inside the fold.
+        set_excluded(messages[-2], excluded=True)  # Outside the fold.
+        nudge = Message("user", ["continue"])
+        nudge.additional_properties[HistoryMarkerKind.CONTINUATION_KEY] = True
+        injection = Message("user", ["also check the docs"])
+        injection.additional_properties[HistoryMarkerKind.INJECTED_KEY] = True
+        messages[-1:-1] = [nudge, injection]
         _bind_session(provider, state)
 
         result = await provider._compress_context(marker_id="turn_2", summary="Summary")
 
-        # After compression: summary + user3 + assistant3 = 3 visible (marker_3 excluded)
-        assert "3 visible message(s)" in result
+        assert await provider._strategy.flush_pending_compressions()
+        replay = await CompressibleHistoryProvider().get_messages("local", state=state)
+        assert [m.text for m in replay[1:]] == ["User message turn 3", "also check the docs"]
+        assert f"Estimated after all folds queued so far: {len(replay)} visible message(s)" in result
         assert "1 compressed block(s)" in result
+
+    @pytest.mark.parametrize("flush", [False, True])
+    async def test_compress_only_queues_markers_beyond_pending_folds(self, flush: bool) -> None:
+        provider = _make_provider()
+        state = _build_state(4)
+        _bind_session(provider, state)
+        first = await provider._compress_context("turn_2", "First two turns")
+
+        for covered in ("turn_1", "turn_2"):
+            error = await provider._compress_context(covered, "Already covered")
+            assert error.startswith("Error:")
+            assert "compressed_context_id=" not in error
+            assert 'marker_id="turn_3"' in error
+            assert 'marker_id="turn_1"' not in error
+        assert "turn_1" not in provider._list_compressed_contexts()
+        second = await provider._compress_context("turn_3", "Third turn")
+
+        if flush:
+            assert await provider._strategy.flush_pending_compressions()
+        else:
+            wire = await CompressibleHistoryProvider().get_messages("local", state=state)
+            assert await provider._strategy(wire)
+        blocks = state["compressed_msgs"]
+        assert [block.turn_range for block in blocks] == [(1, 2), (3, 3)]
+        for result, block in zip((first, second), blocks, strict=True):
+            assert f"compressed_context_id={block.compressed_context_id}" in result
+            assert block.compressed_context_id in provider._list_compressed_contexts()
+        assert "turn_4" in provider._list_compressed_contexts()
+        assert "4 visible message(s) and 2 compressed block(s)" in second
+
+    @pytest.mark.parametrize("flush", [False, True])
+    @pytest.mark.parametrize(
+        ("prior", "queued", "words", "archived"),
+        [
+            (3, 1, 109, 2),  # Only the pending summary's header pushes the total over 800 tokens.
+            (0, 5, 165, 4),  # Merge after folds 3 and 5. A single final merge would archive only 3.
+            (3, 2, 165, 4),  # The first merge has already created the index.
+        ],
+    )
+    async def test_estimate_matches_replay_after_each_archive_merge(
+        self, flush: bool, prior: int, queued: int, words: int, archived: int
+    ) -> None:
+        provider = ContextManagementProvider(
+            default_profile(), strategy=UnifiedContextStrategy(max_context_tokens=10_000)
+        )
+        state = _build_state(prior + queued + 1)
+        _bind_session(provider, state)
+        history = CompressibleHistoryProvider()
+        summary = "detail " * words
+        for turn in range(1, prior + 1):
+            provider._strategy.queue_compression(f"turn_{turn}", summary)
+            assert await provider._strategy.flush_pending_compressions()
+
+        before = await history.get_messages("local", state=state)
+        results = [
+            await provider._compress_context(f"turn_{turn}", summary) for turn in range(prior + 1, prior + queued + 1)
+        ]
+        assert await history.get_messages("local", state=state) == before
+        assert len(state["compressed_msgs"]) == prior
+
+        if flush:
+            assert await provider._strategy.flush_pending_compressions()
+        else:
+            assert await provider._strategy(before)
+        replay = await history.get_messages("local", state=state)
+        assert sum(is_archived_summary(m) for m in state["messages"]) == archived
+        assert len(state["compressed_msgs"]) == prior + queued
+        assert f"{len(replay)} visible message(s) and {prior + queued} compressed block(s)" in results[-1]
+
+    async def test_estimates_size_each_queued_summary_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        provider = _make_provider()
+        _bind_session(provider, _build_state(5))
+        tokenizer = provider._strategy.tokenizer
+        count = type(tokenizer).count_tokens
+        measured: list[str] = []
+
+        def record(self, text: str) -> int:
+            if text.startswith("[Compressed context:"):
+                measured.append(text)
+            return count(self, text)
+
+        monkeypatch.setattr(type(tokenizer), "count_tokens", record)
+        for turn in (1, 2, 3, 4):
+            await provider._compress_context(f"turn_{turn}", f"Detail {turn}")
+        assert [text.split("Summary: ")[1] for text in measured] == ["Detail 1", "Detail 2", "Detail 3", "Detail 4"]
+
+    @pytest.mark.asyncio
+    async def test_estimate_preserves_summaries_without_backing_blocks(self) -> None:
+        provider = ContextManagementProvider(
+            default_profile(), strategy=UnifiedContextStrategy(max_context_tokens=10_000)
+        )
+        state = _build_state(5)
+        history = CompressibleHistoryProvider()
+        summary = "detail " * 120
+        history.compress(state, "turn_1", summary)
+        history.compress(state, "turn_2", summary)
+        state["compressed_msgs"].clear()  # The summaries are all that remains of these folds.
+        _bind_session(provider, state)
+
+        await provider._compress_context("turn_3", summary)
+        result = await provider._compress_context("turn_4", summary)
+        assert await provider._strategy.flush_pending_compressions()
+
+        # Only turn 3 can move into the index. The two unbacked summaries must stay.
+        replay = await history.get_messages("local", state=state)
+        assert len(replay) == 6
+        assert len(state["compressed_msgs"]) == 2
+        assert "6 visible message(s) and 2 compressed block(s)" in result
 
     @pytest.mark.asyncio
     async def test_compress_does_not_count_a_summary_the_archive_index_stands_for(self) -> None:

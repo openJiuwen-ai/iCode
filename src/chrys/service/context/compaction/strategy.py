@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import uuid
 from copy import copy
 from dataclasses import dataclass
@@ -175,6 +176,7 @@ class LastWordsGeneratorLike(Protocol):
         spend_side_call_tokens: Callable[[int], bool] | None = None,
         affords_side_call_tokens: Callable[[int], bool] | None = None,
         entry_messages: Sequence[Message] | None = None,
+        entry_overhead_overlap_tokens: int = 0,
     ) -> str: ...
 
     async def publish_breaker_trip(self, failure_reason: str) -> None: ...
@@ -184,6 +186,12 @@ class LastWordsGeneratorLike(Protocol):
 
 class ReminderMiddlewareLike(Protocol):
     """Strategy-facing contract of ``SystemReminderMiddleware`` (mirrored by test stubs)."""
+
+    def note_prepared_tokens(self, tokens: int) -> int | None: ...
+
+    def active_memory_tokens(self, count_tokens: Callable[[str], int]) -> int: ...
+
+    def held_context(self, count_tokens: Callable[[str], int]) -> tuple[int, int, int]: ...
 
     def renders_last_words(self, state: object) -> bool: ...
 
@@ -301,6 +309,12 @@ class UnifiedContextStrategy:
         self.satisfied_pct = satisfied_pct
         self.force_pct = force_pct
         self._compaction_enabled = compaction_enabled
+        self._partial_input = False
+        self._service_history_tokens = 0
+        self._active_memory_tokens = 0
+        self._committed_overhead_tokens = 0
+        self._projected_memory_tokens = 0
+        self._poll_input_tokens: int | None = None
         self._tokenizer: TokenizerProtocol = tokenizer or MixedLanguageTokenizer()
         self._on_compaction = on_compaction
         self._on_pre_compact = on_pre_compact
@@ -624,12 +638,16 @@ class UnifiedContextStrategy:
     # ------------------------------------------------------------------
 
     def queue_compression(self, marker_id: str, summary_text: str) -> tuple[str, int]:
-        """Queue a compression request.  Returns ``(compressed_context_id, freed_count)``.
+        """Queue a fold and return its ID and the cumulative length of the queued history prefix.
 
         Validates the marker exists in state (raises ``ValueError`` if not).
         The actual compression is executed inside :meth:`__call__`.
         """
         return self._compression.queue_compression(marker_id, summary_text)
+
+    def estimate_queued_history(self) -> tuple[int, int]:
+        """Estimate visible messages and compressed blocks after all folds queued so far."""
+        return self._compression.estimate_queued_history()
 
     def list_compressed(self) -> dict[str, Any]:
         """Return compressed blocks and available markers, accounting for pending compressions."""
@@ -733,12 +751,39 @@ class UnifiedContextStrategy:
         so callers can use it instead of the API's ``input_token_count``
         to avoid calibration mismatch.
         """
+        return self._effective_local_tokens(self._last_included_tokens) + self._service_history_tokens
+
+    @property
+    def raw_included_tokens(self) -> int:
+        """Raw local message token count from the last ``__call__``, before calibration offset."""
         return self._last_included_tokens
+
+    @property
+    def active_memory_overlap_tokens(self) -> int:
+        """Local active memory tokens already absorbed into calibrated system overhead."""
+        # Usage reporting can read this immediately after the first calibration.
+        return self._memory_overlap(self._active_memory_tokens)
+
+    def _memory_overlap(self, memory_tokens: int) -> int:
+        available = max(0, self.system_overhead_tokens - self._committed_overhead_tokens)
+        return min(memory_tokens, available)
+
+    @property
+    def projected_prefix_overlap_tokens(self) -> int:
+        """Portion of the projected remote prefix already counted in calibrated system overhead."""
+        return self._projected_memory_tokens
 
     def record_context_projection(self, tokens: int, *, fixed_overhead: int) -> None:
         """Replace the pre-fold reserve so calibration learns only stable overhead."""
         self._request_overhead_floor = fixed_overhead
-        self._last_included_tokens += tokens
+        self._last_included_tokens += max(0, tokens - self._projected_memory_tokens)
+        self._note_prepared_tokens()
+
+    def _note_prepared_tokens(self) -> None:
+        if self._reminder_middleware is not None:
+            self._poll_input_tokens = self._reminder_middleware.note_prepared_tokens(
+                self.estimated_context_input_tokens
+            )
 
     def calibrate(self, api_input_tokens: int, *, local_included: int = 0) -> None:
         """Update system overhead and calibration ratio from an API response.
@@ -761,7 +806,18 @@ class UnifiedContextStrategy:
             api_input_tokens: The API's ``input_token_count``.
             local_included: Optional override for the local baseline.
         """
-        local = local_included if local_included > 0 else self._last_included_tokens
+        # A continuation's usage includes history absent from the delta. Keep
+        # reporting spend and cache reads, but learn only from full requests.
+        if self._partial_input:
+            return
+        if local_included > 0:
+            local = local_included
+        elif self._last_included_tokens > 0:
+            # Learn against non-memory messages as when memory lived in
+            # instructions. Admission separately protects the full local floor.
+            local = max(1, self._last_included_tokens - self._active_memory_tokens)
+        else:
+            local = 0
         self._calibration.calibrate(api_input_tokens, local_included=local)
 
     def observe_response_usage(
@@ -884,6 +940,12 @@ class UnifiedContextStrategy:
         """
         return self._calibration._system_overhead
 
+    def _effective_local_tokens(self, included: int) -> int:
+        return max(0, included - self.active_memory_overlap_tokens)
+
+    def _estimated_tokens(self, included: int) -> int:
+        return self._calibration.estimated_tokens(self._effective_local_tokens(included))
+
     @property
     def estimated_context_input_tokens(self) -> int:
         """Estimated input occupancy for the most recently prepared request.
@@ -892,11 +954,14 @@ class UnifiedContextStrategy:
         admission and compaction checks, so it remains usable when a provider's
         reported input usage includes hidden hosted-tool execution.
         """
-        return self._calibration.estimated_tokens(self._last_included_tokens)
+        if self._poll_input_tokens:
+            return self._poll_input_tokens
+        return self._calibration.estimated_tokens(self.last_included_tokens)
 
     def _usage_pct(self, included: int) -> float:
         """Compute effective context usage as a fraction of max_context_tokens."""
-        return self._calibration.usage_pct(included)
+        # Admission includes the remote prefix. A local fold cannot reclaim it.
+        return self._calibration.usage_pct(self._effective_local_tokens(included))
 
     def note_context_overflow(self, exc: BaseException | None = None) -> bool:
         """Make the next pass run even below the trigger: the provider found the window full.
@@ -959,7 +1024,9 @@ class UnifiedContextStrategy:
     async def __call__(self, messages: list[Message], context: CompactionCallContext | None = None) -> bool:
         self._cache_telemetry.begin_request()
         try:
-            return await self._compact(messages, context)
+            changed = await self._compact(messages, context)
+            self._note_prepared_tokens()
+            return changed
         finally:
             # Also when the pass was interrupted: what it changed stays, and
             # the next request is another one.
@@ -971,7 +1038,42 @@ class UnifiedContextStrategy:
         self._request_overhead_floor = (
             max(context.request_overhead_tokens, context.tool_definition_tokens) if context is not None else 0
         )
+        self._partial_input = context is not None and context.partial_input
+        # Convert the previous total into local history units. Admission adds
+        # fixed instructions and tools once and calibrates the complete sum.
+        self._poll_input_tokens = None
+        self._service_history_tokens = 0
+        self._projected_memory_tokens = 0
+        # Local estimation errors also enter the learned overhead. Only its
+        # excess over instructions and tools can cover memory, once across
+        # both the stored prefix and the local messages. A projection reserve
+        # is a separate charge and cannot cover either.
+        fixed = self._request_overhead_floor
+        if context is not None and context.uncalibrated_overhead_tokens is not None:
+            fixed = context.uncalibrated_overhead_tokens
+        self._committed_overhead_tokens = fixed
+        self._refresh_active_memory_tokens()
+        if self._partial_input and self._reminder_middleware is not None:
+            occupied, catalogs, memory = self._reminder_middleware.held_context(self._tokenizer.count_tokens)
+            overlap = self._memory_overlap(memory)
+            self._committed_overhead_tokens += overlap
+            # ContextPlan already charges the remote snapshot in both its
+            # reserve and projection. Only add any excess over that estimate.
+            projected = context.projected_prefix_tokens if context is not None else 0
+            self._projected_memory_tokens = min(projected, overlap)
+            effective_projected = projected - self._projected_memory_tokens
+            history = max(
+                catalogs - overlap,
+                math.ceil(occupied / self.calibration_ratio) - max(fixed, self.system_overhead_tokens),
+            )
+            self._service_history_tokens = max(0, history - effective_projected)
+        if context is not None and context.partial_input:
+            # Keep projected remote history out of local triggers and diagnostics.
+            # The final projection charges it once, before output admission.
+            self._request_overhead_floor = max(0, self._request_overhead_floor - context.projected_prefix_tokens)
         compressions_processed = await self._run_queued_compressions(messages)
+        if compressions_processed:
+            self._refresh_active_memory_tokens()
         self._reset_stale_exclusions(messages)
         self._reinject_compressed_context_summaries(messages)
         current = self._annotate_and_count(messages)
@@ -1043,7 +1145,7 @@ class UnifiedContextStrategy:
                 await run.started(
                     trigger=mode.value,
                     tokens_before=tokens_before,
-                    estimated_input_tokens=self._calibration.estimated_tokens(tokens_before),
+                    estimated_input_tokens=self._estimated_tokens(tokens_before),
                     trigger_tokens=self._trigger_tokens(),
                     max_context_tokens=self.max_context_tokens,
                 )
@@ -1133,7 +1235,7 @@ class UnifiedContextStrategy:
         if self._reported_skip == skip:
             return
         self._reported_skip = skip
-        estimated = self._calibration.estimated_tokens(included)
+        estimated = self._estimated_tokens(included)
         trigger_tokens = self._trigger_tokens()
         _log.log(
             logging.INFO if reason_code == CompactionSkipReason.DISABLED else logging.WARNING,
@@ -1404,7 +1506,16 @@ class UnifiedContextStrategy:
     ) -> bool:
         return await self._current_turn_drop.run(messages, context)
 
+    def _refresh_active_memory_tokens(self) -> None:
+        self._active_memory_tokens = (
+            self._reminder_middleware.active_memory_tokens(self._tokenizer.count_tokens)
+            if self._reminder_middleware is not None
+            else 0
+        )
+
     def _finalize_pass(self, messages: list[Message], changed: bool, *, entry_tokens: int) -> None:
+        if changed:
+            self._refresh_active_memory_tokens()
         post_compaction = included_token_count(messages)
         self._last_included_tokens = post_compaction if changed else entry_tokens
 

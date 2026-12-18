@@ -348,7 +348,7 @@ class CompactionConfig:
 
 @dataclass
 class MemoryConfig:
-    """Auto-loaded reference content injected into the agent's system prompt.
+    """Memory files and folders delivered to the agent in system reminders.
 
     Relative files and folders are resolved against the session workspace cwd.
     File and folder paths may also be absolute.  Only ``.md`` and ``.txt``

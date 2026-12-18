@@ -132,6 +132,7 @@ class _Executor:
         self.was_interrupted = False
         self.last_error = None
         self.partial_answer = ()
+        self.pending_continuation_token = None
         self.service_session_id = ""
         self.running = False
         self.on_resume = None
@@ -428,7 +429,10 @@ class TestRetryLifecycleApprovalContext:
     @pytest.mark.parametrize("sent", [True, False], ids=["sent", "stopped-before-sending"])
     async def test_a_failed_guided_retry_keeps_its_note_as_it_went_out(self, sent: bool) -> None:
         """Guidance history has not stored is kept flagged, under its pass's item, with the reminders it carried."""
-        host = _Host([Message("user", ["original request"]), Message("assistant", ["work"])])
+        host = _Host(
+            [Message("user", ["original request"]), Message("assistant", ["work"])],
+            reminder_middleware=SystemReminderMiddleware(),
+        )
         executor = host.current.loaded.bindings
         reminders = [{"kind": "event", "text": "Hook: tests are red"}]
 
