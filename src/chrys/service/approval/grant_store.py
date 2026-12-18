@@ -19,7 +19,8 @@ from chrys.foundation.platform.files import (
     BlockerKind,
     SecureFileError,
     atomic_write_owner_only_bytes,
-    replace_blocker_target,
+    replace_leaf_blocker_target,
+    replace_parent_blocker_target,
     require_writable_file,
     secure_open_owner_only_binary,
     verify_owner_identity_path,
@@ -245,15 +246,21 @@ class ApprovalGrantStore:
         the store and its lock are entries even when a leftover directory sits where
         one of them belongs.
         """
-        reparse = self._windows_data_reparse_target()
-        if reparse is not None:
-            # Classified before `replace_blocker_target`: its read-only verdict would
-            # otherwise call a cloud placeholder merely read-only and propose removal.
-            return reparse
-        blocker = replace_blocker_target(self.path)
+        blocker = replace_parent_blocker_target(self.path)
         if blocker is not None:
             # Parent chain first: a linked or unwritable parent is repaired at the
             # parent, and `_verify_target_repairable` can only describe the leaf.
+            # A junction in that chain also means a leaf lstat reports the target's
+            # cloud placeholder instead of the parent obstacle that really blocks clear.
+            return blocker
+        reparse = self._windows_data_reparse_target()
+        if reparse is not None:
+            # Classified before the leaf's read-only answer: a cloud placeholder that
+            # also carries the read-only attribute otherwise looks like a file that a
+            # permission fix can repair, and removing it would discard its data.
+            return reparse
+        blocker = replace_leaf_blocker_target(self.path)
+        if blocker is not None:
             return blocker
         try:
             self._verify_target_repairable()

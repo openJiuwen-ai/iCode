@@ -1941,18 +1941,13 @@ def replace_blocker(path: Path) -> str | None:
     return None if blocker is None else blocker.reason
 
 
-def replace_blocker_target(path: Path) -> Blocker | None:
-    """Why *path* could not be replaced atomically, the entry that blocks it, and its kind.
+def replace_parent_blocker_target(path: Path) -> Blocker | None:
+    """Why *path*'s parent chain or parent directory blocks replacing it, or None.
 
-    Same checks as :func:`replace_blocker`.  The entry is what a repair hint must name:
-    an ancestor when the parent chain or the parent's permission is the obstacle,
-    *path* itself when only its own mode is.  Naming the leaf for a parent blocker
-    sends the user to delete a file that is not in the way.
-
-    The kind is decided here, from what this check itself observed, because a caller
-    re-probing the entry can be told something else: ``is_dir`` is False for a
-    directory this process may not search, and True for a junction that no permission
-    change can make writable.
+    Only the parent is checked: whether the leaf itself is read-only or a reparse
+    point holding data is a separate question, and a caller may need to classify the
+    leaf before it weighs the read-only answer.  A blocker here blocks any leaf
+    repair regardless, so it can be asked for first.
     """
     try:
         _validate_link_free_parent(path, diagnose=True)
@@ -1969,10 +1964,6 @@ def replace_blocker_target(path: Path) -> Blocker | None:
     if _is_windows():
         if not _windows_parent_accepts_new_entry(path):
             return Blocker(f"Parent directory is not writable: {path.parent}", path.parent, BlockerKind.CONTAINER)
-        if path.exists() and not os.access(path, os.W_OK):
-            # On Windows this reports the read-only attribute, the one mode the platform
-            # does honour for replacement; NTFS rights on the leaf are not observable.
-            return Blocker(f"File is read-only: {path}", path, BlockerKind.ENTRY)
         return None
     try:
         directory_fd, _name = _open_posix_parent(path, diagnose=True)
@@ -1987,6 +1978,17 @@ def replace_blocker_target(path: Path) -> Blocker | None:
             return Blocker(f"Parent directory is not writable: {path.parent}", path.parent, BlockerKind.CONTAINER)
     finally:
         os.close(directory_fd)
+    return None
+
+
+def replace_leaf_blocker_target(path: Path) -> Blocker | None:
+    """Why *path*'s own leaf blocks replacing it, once the parent chain was checked."""
+    if _is_windows():
+        if path.exists() and not os.access(path, os.W_OK):
+            # On Windows this reports the read-only attribute, the one mode the platform
+            # does honour for replacement; NTFS rights on the leaf are not observable.
+            return Blocker(f"File is read-only: {path}", path, BlockerKind.ENTRY)
+        return None
     try:
         # Probe the leaf only: absent means it can be created, and a leaf whose parent
         # just became unreachable is reported here. The reported mode is not a blocker.
@@ -1996,6 +1998,25 @@ def replace_blocker_target(path: Path) -> Blocker | None:
     except OSError as error:
         return Blocker(f"Approval store cannot be inspected: {path} ({error})", path, BlockerKind.ENTRY)
     return None
+
+
+def replace_blocker_target(path: Path) -> Blocker | None:
+    """Why *path* could not be replaced atomically, the entry that blocks it, and its kind.
+
+    Same checks as :func:`replace_blocker`.  The entry is what a repair hint must name:
+    an ancestor when the parent chain or the parent's permission is the obstacle,
+    *path* itself when only its own mode is.  Naming the leaf for a parent blocker
+    sends the user to delete a file that is not in the way.
+
+    The kind is decided here, from what this check itself observed, because a caller
+    re-probing the entry can be told something else: ``is_dir`` is False for a
+    directory this process may not search, and True for a junction that no permission
+    change can make writable.
+    """
+    blocker = replace_parent_blocker_target(path)
+    if blocker is not None:
+        return blocker
+    return replace_leaf_blocker_target(path)
 
 
 def secure_open_regular_binary(path: Path) -> BinaryIO:

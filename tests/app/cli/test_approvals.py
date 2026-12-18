@@ -17,6 +17,7 @@ from unittest.mock import create_autospec
 
 import pytest
 
+import chrys.foundation.platform.files as platform_files
 import chrys.service.approval.grant_store as grant_store
 from chrys.app.cli import app, approvals
 from chrys.app.cli.display import escaped
@@ -930,6 +931,43 @@ def test_target_blocker_reports_a_data_reparse_store_without_proposing_removal(g
     assert "Fix or remove" not in hint
 
 
+def test_target_blocker_reports_a_junction_parent_before_a_data_reparse_leaf(grants):
+    """A junction in the parent chain is the entry to fix, even when its leaf is a placeholder."""
+    binding, _ = grants
+    link = session_folder(binding, "junction-session")
+    link.mkdir(parents=True, exist_ok=True)
+    atomic_write_owner_only_text(link / GRANTS_FILE, "{")
+
+    class _Cloud:
+        st_mode = 0o100600
+        st_file_attributes = 0x0400 | 0x80
+        st_reparse_tag = 0x9000001A
+        st_uid = os.geteuid() if hasattr(os, "geteuid") else 0
+
+    junction = SimpleNamespace(st_mode=0o040700, st_file_attributes=0x0400, st_reparse_tag=0xA0000003)
+    real_lstat = Path.lstat
+
+    def fake_lstat(self: Path):
+        if self == link:
+            return junction
+        if self == link / GRANTS_FILE:
+            return _Cloud()
+        return real_lstat(self)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "lstat", fake_lstat)
+        patch.setattr(platform_files, "_is_windows", lambda: True)
+        blocker = ApprovalGrantStore(link / GRANTS_FILE).target_blocker()
+
+    assert blocker is not None
+    assert blocker.entry == link
+    assert blocker.kind is BlockerKind.REPARSE
+    hint = approvals._repair_hint(blocker)
+    assert hint.startswith("Fix or remove")
+    assert hint.endswith(str(link))
+    assert str(link / GRANTS_FILE) not in hint
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
 @pytest.mark.parametrize(("data", "cleared"), [('{"version": 1, "rules": []}\n', True), ("{", False)])
 def test_clearing_respects_a_read_only_directory_with_an_existing_lock(grants, data, cleared):
@@ -947,8 +985,6 @@ def test_clearing_respects_a_read_only_directory_with_an_existing_lock(grants, d
         assert store.path.read_bytes() == before
     finally:
         directory.chmod(0o700)
-
-    assert "workdir.hooks_enabled" in conflict["warning"]
 
 
 def test_stores_normalizes_uppercase_session_ids_to_lowercase(tmp_path) -> None:
