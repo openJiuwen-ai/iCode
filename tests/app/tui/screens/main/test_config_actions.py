@@ -12,6 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
@@ -119,6 +120,7 @@ def _callbacks() -> RuntimeConfigCallbacks:
         debug=lambda _key, _message="": None,
         notification_service=_notification_service,
         settings_coordinator=_settings_coordinator,
+        pick_model=AsyncMock(),
         user_picked=lambda: None,
     )
 

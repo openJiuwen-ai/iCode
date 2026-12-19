@@ -491,12 +491,12 @@ msgstr "命令 {command} 已被停止，消息未发送。"
 msgid "coordinator.prompt_command_timed_out"
 msgstr "命令 {command} 未在 {seconds} 秒内结束，消息未发送。"
 
-#. English: A shortcut's prompt that runs commands is not added to a running
-#. task. Send it when the task ends.
-#. chrys-meta={"fingerprint":"a4bdba6881e2e4eb7237c33c9eb92ecbef013ffc6e130505364fbc2a298cb2cc","multiline":false,"placeholders":[]}
+#. English: This shortcut starts a new turn. Send it when the current task
+#. ends.
+#. chrys-meta={"fingerprint":"e9fca8667820c4f1dc611b4c50e11b44f4ab55d2ede5c7681b5e9b04b49b3bb8","multiline":false,"placeholders":[]}
 #: src/chrys/orchestration/engine/run/coordinator.py
 msgid "coordinator.prompt_shortcut_busy"
-msgstr "会运行命令的快捷指令提示词不会加入正在运行的任务，请等任务结束后再发送。"
+msgstr "这条快捷指令会开启新一轮对话。请等当前任务结束后再发送。"
 
 #. English: /{name} is not a shortcut in this working folder any more, so its
 #. commands did not run. Nothing was sent.
@@ -584,6 +584,13 @@ msgstr "未配置状态存储。"
 #: src/chrys/orchestration/engine/session_lifecycle.py
 msgid "engine.fork_turn_active"
 msgstr "轮次进行中无法派生会话。"
+
+#. English: The agent for new sessions is unavailable. Select another agent or
+#. enable it and reload.
+#. chrys-meta={"fingerprint":"ed8ac41347b18facfc1ba1e614c8ca0d83a3c40ab02cdd6c948e36f01d1184ee","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "engine.new_session_agent_unavailable"
+msgstr "新会话要使用的智能体不可用。请选择其他智能体，或启用该智能体后重新加载。"
 
 #. English: Start an Unspecified session to choose a working directory.
 #. chrys-meta={"fingerprint":"4781ccefdb90f537ceb12600751a746c110e556494fafc80358a3b92906f903e","multiline":false,"placeholders":[]}
@@ -5886,6 +5893,13 @@ msgstr "💛 {name} 慢慢眨了眨眼。这就是答应的意思。"
 #: src/chrys/app/features/buddy/replies.py
 msgid "tui.buddy.reply.hums"
 msgstr "💛 {name} 轻轻哼了两声，又继续盯着你的光标。"
+
+#. English: Buddy uses stock replies with plugin models. Set model.role.buddy
+#. to a non-plugin model for generated replies.
+#. chrys-meta={"fingerprint":"386ee02ae1c45cf3d98cf29e7eabf8cf3e24af65bec71fcfee8adcb31e009ae1","multiline":false,"placeholders":[]}
+#: src/chrys/app/features/buddy/replies.py
+msgid "tui.buddy.reply.native_model"
+msgstr "使用插件模型时，Buddy 只会给出预设回复。将 model.role.buddy 设为原生模型即可生成回复。"
 
 #. English: 💛 {name} scoots a little closer to the keyboard.
 #. chrys-meta={"fingerprint":"4582d0ebb006791a3b77458bacd467b504fbeb7baa9a7a5a2573755eb2c68f30","multiline":false,"placeholders":["name"]}
@@ -11383,12 +11397,12 @@ msgstr "没有找到配置的智能体 {name}，改用当前的智能体 {curren
 msgid "tui.prompt_card.busy"
 msgstr "请等当前任务结束后再发送，或点“✕ 不切换”，作为普通消息插入当前任务。"
 
-#. English: This prompt runs commands when sent: send it when the current task
+#. English: This shortcut starts a new turn. Send it when the current task
 #. ends.
-#. chrys-meta={"fingerprint":"07e0ae826c7e76fd10c897e05f307cda2da8e20868f68bac4802edb567cb58ac","multiline":false,"placeholders":[]}
+#. chrys-meta={"fingerprint":"e9fca8667820c4f1dc611b4c50e11b44f4ab55d2ede5c7681b5e9b04b49b3bb8","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/prompt_card.py
 msgid "tui.prompt_card.busy_commands"
-msgstr "这条提示词发送时会运行命令，请等当前任务结束后再发送。"
+msgstr "这条快捷指令会开启新一轮对话。请等当前任务结束后再发送。"
 
 #. English: {count} command in the input runs when sent
 #. English-plural: {count} commands in the input run when sent
@@ -11404,12 +11418,11 @@ msgstr[0] "发送时运行输入栏中的 {count} 条命令"
 msgid "tui.prompt_card.commands"
 msgstr "命令"
 
-#. English: Continue sends a note as typed. Press Enter to send this prompt as
-#. a new message.
-#. chrys-meta={"fingerprint":"f636537c02b3e25cae96bda995d9f18d8bf73eb2051e745ca710e61b16eb48e1","multiline":false,"placeholders":[]}
+#. English: Continue only sends notes. Press Enter to submit this draft.
+#. chrys-meta={"fingerprint":"f810d157f7886122b1cbd399d74422d44aa8e73513cfad6f5b7e3b9f1d9cb14f","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/prompt_card.py
 msgid "tui.prompt_card.continue_is_a_note"
-msgstr "“继续”会把输入内容作为备注原样发送。按 Enter 将这条提示词作为新消息发送。"
+msgstr "“继续”仅用于发送备注。请按 Enter 提交当前草稿。"
 
 #. English: Don't switch
 #. chrys-meta={"fingerprint":"847b06d0be60dcf8eb4116c16813b11069a7a0353c2de2f7f743e42709fe2c80","multiline":false,"placeholders":[]}
@@ -11478,6 +11491,13 @@ msgstr "快捷指令还在读取中，请稍后再按一次 Enter。"
 #: src/chrys/app/tui/screens/main/screen.py
 msgid "tui.prompt_shortcuts.loading_tab"
 msgstr "快捷指令还在读取中，请稍后再按一次 Tab。"
+
+#. English: The current agent is missing tools required by this shortcut:
+#. {tools}
+#. chrys-meta={"fingerprint":"c6a5f9e76e76e8701b3ab75dd3a65e60d297ae28e419deea0077a91fdf4c03d0","multiline":false,"placeholders":["tools"]}
+#: src/chrys/app/tui/screens/main/suggestions.py
+msgid "tui.prompt_shortcuts.missing_tools"
+msgstr "当前 Agent 缺少此快捷指令所需的工具：{tools}"
 
 #. English: Quote
 #. chrys-meta={"fingerprint":"b56f5707a79d26529841e989a546164a27d878233381ef580e3fffa074064d97","multiline":false,"placeholders":[]}
@@ -12211,6 +12231,13 @@ msgstr "自定义此会话的标题。留空则使用自动生成的标题。"
 #: src/chrys/app/tui/screens/dialogs/session_title.py
 msgid "tui.session_title.id_copied"
 msgstr "会话 ID 已复制"
+
+#. English: Plugin models cannot generate session titles. Set
+#. model.role.session_title to a non-plugin model.
+#. chrys-meta={"fingerprint":"5cc4d9a7e26ea423f75284d17852fd0374498c7ed7a8499c266e4c8fe765ad23","multiline":false,"placeholders":[]}
+#: src/chrys/app/features/session_title/updater.py
+msgid "tui.session_title.native_model"
+msgstr "插件模型无法自动生成会话标题。请将 model.role.session_title 设为原生模型。"
 
 #. English: Could not open the session folder: {error}
 #. chrys-meta={"fingerprint":"41afc715fbd33121409322b36ea1604947e59ba04deebcd581eb7a3bf55110a3","multiline":false,"placeholders":["error"]}
@@ -19689,6 +19716,14 @@ msgstr "此工作区列表由更高版本的 {app} 写入：{path}"
 #: src/chrys/service/workspaces/registry.py
 msgid "workspaces.registry_unreadable"
 msgstr "工作区列表无法读取：{path}"
+
+#. English: Restoring the selected files would change or remove the primary
+#. working directory {path}. Deselect the affected link or roll back the
+#. conversation only.
+#. chrys-meta={"fingerprint":"a93a1f17214b4c3104d4b158f018dd4de84165216666bb76787b6d1f45510b06","multiline":false,"placeholders":["path"]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "workspaces.rollback_primary_changed"
+msgstr "恢复所选文件会改变主工作目录 {path} 的指向或使其消失。请取消勾选相关链接，或只回滚对话。"
 
 #. English: The primary folder of workspace “{name}”, {path}, no longer exists.
 #. Restore the folder at its original path before rolling back, or reopen the

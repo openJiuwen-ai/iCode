@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath, PureWindowsPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 from yaml.constructor import ConstructorError
@@ -23,6 +23,19 @@ from yaml.constructor import ConstructorError
 from chrys.foundation.i18n import DisplaySequence
 from chrys.foundation.platform.files import digest_bytes
 from chrys.foundation.text.encoding import decode_bytes
+
+if TYPE_CHECKING:
+    from chrys.service.mutations.restore_view import RollbackFiles
+
+# Only the read-only registry scans for the pending rollback see projected profiles.
+_PROFILE_FILES: ContextVar[RollbackFiles | None] = ContextVar("chrys_profile_files", default=None)
+
+
+@contextmanager
+def profile_file_view(files: RollbackFiles | None) -> Generator[None]:
+    with _PROFILE_FILES.set(files):
+        yield
+
 
 # A diagnostic re-read — "why did this selector miss?" — must not repeat the
 # WARNING/ERROR the first read already emitted.  One filter per logger, shared
@@ -178,7 +191,8 @@ def scan_profiles[P](
     """
     scan = ProfileDirScan[P](directory=directory)
     try:
-        paths = list(directory.iterdir())
+        files = _PROFILE_FILES.get()
+        paths = files.iterdir(directory) if files else list(directory.iterdir())
     except FileNotFoundError as exc:
         try:
             directory.lstat()
@@ -197,7 +211,7 @@ def scan_profiles[P](
         for path in sorted(p for p in paths if p.match(pattern) and not (skip_hidden and p.name.startswith("."))):
             scan.fingerprints[path] = None
             try:
-                raw = read_profile_bytes(path)
+                raw = files.read_bytes(path, read_profile_bytes) if files else read_profile_bytes(path)
                 scan.fingerprints[path] = digest_bytes(raw)
                 profile = parse(path, decode_bytes(raw, errors="strict"))
             except (OSError, UnicodeError, RecursionError, OverflowError, load_error) as exc:

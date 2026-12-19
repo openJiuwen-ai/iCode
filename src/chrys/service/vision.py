@@ -13,6 +13,7 @@ from chrys.kernel.compaction import GROUP_TOKEN_COUNT_KEY, GROUP_TOKEN_ESTIMATOR
 from chrys.kernel.middleware import ChatContext, ChatMiddleware
 
 VIEW_IMAGE_TOOL_NAME = "view_image"
+IMAGE_STUB_KEY = "_chrys_image_stub"
 # Persisted with history: token counts may describe the temporary text view
 # even though the stored contents still contain the original image.
 _IMAGE_STUB_TOKEN_VIEW_KEY = "_chrys_image_stub_token_view"
@@ -115,7 +116,9 @@ def _stub_content_images(content: Content) -> Content:
 def _stub_direct_image(content: Content) -> Content:
     if not _is_image_content(content):
         return content
-    return Content.from_text(_image_stub_text(content), annotations=content.annotations)
+    return Content.from_text(
+        _image_stub_text(content), annotations=content.annotations, additional_properties={IMAGE_STUB_KEY: True}
+    )
 
 
 def _image_stub_text(content: Content) -> str:

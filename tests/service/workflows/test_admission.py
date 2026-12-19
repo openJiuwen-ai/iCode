@@ -11,7 +11,7 @@ import pytest
 
 from chrys.foundation.config.settings import Settings
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
-from chrys.service.profiles.agents.schema import AcpAgentConfig, AgentProfile, ModelConfig, ToolsConfig
+from chrys.service.profiles.agents.schema import AcpAgentConfig, AgentProfile, ModelConfig, SubAgentRef, ToolsConfig
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.workflows.admission import (
@@ -115,6 +115,44 @@ def test_a_node_level_model_overrides_the_profile_binding() -> None:
     agents, models, settings = _registries(agent_model="default-model")
     admitted = admit_manifest(_manifest(model="fast"), agent_registry=agents, model_registry=models, settings=settings)
     assert admitted.binding("review").model.id == "fast-model"
+
+
+@pytest.mark.parametrize("source", ["default", "agent", "node", "child", "missing-child"])
+def test_plugin_model_is_rejected_before_workflow_execution(source: str) -> None:
+    from chrys.service.profiles.models.schema import BoundModelProfile
+    from chrys.service.workflows.model_selection import resolve_workflow_model
+
+    route = "acme/review-kit:model/review"
+    model = BoundModelProfile(
+        id=f"{route}@origin", name=route, provider="mock", model_id="review", binding="test", key_env=""
+    )
+    agents, models, settings = _registries(agent_model=model.id if source == "agent" else None)
+    if source != "missing-child":
+        models.managed[model.id] = model
+    if source in ("child", "missing-child"):
+        agents.register(AgentProfile(name="Helper", model=ModelConfig(profile_id=model.id), sub_agent_only=True))
+        agents.get("Reviewer").sub_agents.agents.append(SubAgentRef(profile="Helper"))
+    if source == "default":
+        settings = Settings(model_profile=model.id)
+    with pytest.raises(AdmissionError, match="non-plugin") as caught:
+        admit_manifest(
+            _manifest(model=route if source == "node" else None),
+            agent_registry=agents,
+            model_registry=models,
+            settings=settings,
+        )
+    assert caught.value.code == REJECT_MODEL_UNRESOLVABLE
+    if source in ("child", "missing-child"):
+        assert "Helper" in str(caught.value)
+        return
+    with pytest.raises(ValueError, match="non-plugin"):
+        resolve_workflow_model(models, model.id)
+    assert (
+        admit_manifest(_manifest(model="fast"), agent_registry=agents, model_registry=models, settings=settings)
+        .binding("review")
+        .model.id
+        == "fast-model"
+    )
 
 
 def test_a_python_only_manifest_admits_with_no_bindings() -> None:

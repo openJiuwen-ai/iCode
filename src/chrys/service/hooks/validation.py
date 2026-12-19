@@ -28,7 +28,7 @@ import yaml
 from chrys.foundation.platform.runtime_paths import is_windows_store_python_stub
 from chrys.foundation.platform.script_commands import build_script_command
 from chrys.foundation.tool_kinds import TOOL_KINDS, is_extension_kind
-from chrys.service.hooks.events import GATED_EVENTS, TOOL_EVENTS
+from chrys.service.hooks.events import GATED_EVENTS, RESULT_OVERRIDE_EVENTS, TOOL_EVENTS
 from chrys.service.hooks.loader import (
     HookEntryError,
     HooksConfigError,
@@ -317,11 +317,13 @@ def _check_hook(check: _FileCheck, hook: HookConfig, profiles: frozenset[str]) -
         if name not in profiles:
             warn("unknown_profile", f"{where} {name!r} is not an agent profile name{_did_you_mean(name, profiles)}")
     execution = hook.execution
-    if execution.on_error == "block" and (execution.mode != "blocking" or hook.event not in GATED_EVENTS):
+    if execution.on_error == "block" and (
+        execution.mode != "blocking" or hook.event not in GATED_EVENTS | RESULT_OVERRIDE_EVENTS
+    ):
         warn(
             "on_error_block_ignored",
-            "execution.on_error 'block' applies only to blocking hooks on before_tool_call and "
-            "user_prompt_submit; this hook's failures are handled as 'warn'",
+            "execution.on_error 'block' applies only to blocking hooks on before_tool_call, "
+            "user_prompt_submit, after_tool_call and tool_error. This hook's failures are handled as 'warn'.",
         )
     if (message := blocking_durable_warning(hook)) is not None:
         warn("durable_blocking", message)

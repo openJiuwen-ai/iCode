@@ -10,6 +10,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
+from chrys.foundation.models.plugins import MANAGED_PLUGIN_BINDINGS_KEY
 from chrys.foundation.recovery import RecoveryPersistOutcome
 from chrys.service.agent_middleware.reminders.archive_pointer import CATALOG_POINTER_RECORD_COUNT_STATE_KEY
 from chrys.service.profiles.models.schema import API_STYLE_RESPONSES
@@ -139,6 +140,13 @@ class SessionWriter:
             ),
         )
 
+    def _record_plugin_bindings(self, state: dict[str, Any]) -> None:
+        # Historical influence survives disable. Only the last build needs a readable catalog on restore.
+        if self._current.has_plugin_bindings():
+            state[MANAGED_PLUGIN_BINDINGS_KEY] = True
+        else:
+            state.pop(MANAGED_PLUGIN_BINDINGS_KEY, None)
+
     async def save_current_session(self, *, raise_on_error: bool = False) -> bool:
         """Auto-save the current chat session state to disk."""
         save = object()
@@ -151,6 +159,7 @@ class SessionWriter:
         await self.flush()
         if self._current.loaded is None or self._session.suppress_save:
             return False
+        self._record_plugin_bindings(self._current.loaded.bindings.backend.history_state)
         # Serialize mutation tracker into session state
         if self._session.mutation_tracker is not None:
             self._current.loaded.bindings.backend.history_state["chrys_mutations"] = (
@@ -284,6 +293,7 @@ class SessionWriter:
         # between recovers the input without one: the retry rebuilds the turn's
         # reminders (one prompt-cache miss at the tail), while an injection's
         # hook reminders, which lived only in the lost process, are not re-sent.
+        self._record_plugin_bindings(self._current.loaded.bindings.backend.history_state)
         return session_checkpoint.build_recovery_state(
             self._current.loaded.bindings.backend.history_state,
             self._current.loaded.loop_recorder,

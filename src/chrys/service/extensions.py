@@ -53,6 +53,7 @@ from chrys.service.extension_runtime import BoundRuntime
 if TYPE_CHECKING:
     from chrys.extensions import ContextDeclaration, ToolDeclaration, ToolHookDeclaration
     from chrys.kernel import FunctionTool
+    from chrys.service.plugins.managed_extensions import ManagedExtension
     from chrys.service.tools.packs import ToolBuild
 
 logger = logging.getLogger(__name__)
@@ -301,11 +302,18 @@ class BoundExtension:
     before_tool_hooks: list[BoundToolHook]
     after_tool_hooks: list[BoundToolHook]
     runtime: BoundRuntime | None = None
+    managed: ManagedExtension | None = None
 
     @property
     def details(self) -> RuntimeExtensionDetails:
         """What the runtime details dialog lists for it."""
+        from chrys.service.plugins.managed_extensions import observer_events
+
         return RuntimeExtensionDetails(
+            observers=observer_events(self.runtime.observers) if self.runtime else [],
+            runtime="build" if self.runtime and self.runtime.declaration else "",
+            binding_id=self.managed.binding if self.managed else None,
+            uses_model=self.managed.uses_model if self.managed else None,
             tools=[tool.name for tool in self.tools],
             contexts=[context.declaration.name for context in self.contexts],
             before_tool_hooks=[hook.declaration.name for hook in self.before_tool_hooks],
@@ -313,9 +321,11 @@ class BoundExtension:
         )
 
 
-def bind_extension(extension_id: str, extension: Extension, build: ToolBuild) -> BoundExtension:
+def bind_extension(
+    extension_id: str, extension: Extension, build: ToolBuild, *, managed: ManagedExtension | None = None
+) -> BoundExtension:
     """Everything the extension declares, bound for one agent build."""
-    fields = _context_fields(extension_id, build)
+    fields = _context_fields(extension_id, build, managed)
     runtime = None
     factory = extension.runtime_factory
     if factory is not None or extension.observers:
@@ -324,8 +334,11 @@ def bind_extension(extension_id: str, extension: Extension, build: ToolBuild) ->
             factory,
             context=ToolContext(**fields),
             observers=extension.observers,
-            required=bool(extension.before_tool_hooks or extension.after_tool_hooks),
+            required=bool(
+                extension.before_tool_hooks or extension.after_tool_hooks or (managed and not managed.optional)
+            ),
             tool_names=tuple(tool.name for tool in extension.tools),
+            authorization=managed.authorization if managed else "",
         )
 
     def invocation_fields() -> dict[str, Any]:
@@ -343,9 +356,18 @@ def bind_extension(extension_id: str, extension: Extension, build: ToolBuild) ->
     def tool_context() -> ToolContext:
         return ToolContext(**invocation_fields())
 
+    tools = [_bind(extension_id, declaration, tool_context, build.session_dir) for declaration in extension.tools]
+    if managed:
+        from chrys.foundation.tool_call_context import set_tool_context
+        from chrys.foundation.tool_kinds import set_tool_kind
+
+        for tool in tools:
+            set_tool_context(tool, {"plugin_binding": managed.binding})
+            set_tool_kind(tool, extension_kind(managed.slug))
     return BoundExtension(
+        managed=managed,
         runtime=runtime,
-        tools=[_bind(extension_id, declaration, tool_context, build.session_dir) for declaration in extension.tools],
+        tools=tools,
         contexts=[
             BoundContext(extension_id, declaration, build.agent_name, build.session_id or None, turn_context)
             for declaration in extension.contexts
@@ -373,19 +395,26 @@ def context_failed_warning(context: BoundContext, reason: str) -> Warning:
     )
 
 
-def _context_fields(extension_id: str, build: ToolBuild) -> dict[str, Any]:
+def _context_fields(extension_id: str, build: ToolBuild, managed: ManagedExtension | None = None) -> dict[str, Any]:
     """What the extension's ``ToolContext`` and ``TurnContext`` say about the build."""
     runtime = build.runtime
     folders = tuple(Path(path) for path in dict.fromkeys([runtime.cwd, *(wd.path for wd in runtime.working_dirs)]))
+    data_path = Path(".managed") / managed.partition if managed else Path(extension_id)
     return {
+        "binding_id": managed.binding if managed else None,
+        "settings": managed.settings if managed else {},
+        "inputs": managed.inputs if managed else {},
+        "data_format": managed.data_format if managed else None,
+        "_uses_model": managed.uses_model if managed else True,
+        "model_capabilities": frozenset({"vision"}) if build.vision else frozenset(),
         "cwd": folders[0],
         "workspace_dirs": folders,
         "agent_name": build.agent_name,
         "caller_name": build.caller_name if build.caller_name is not None else build.agent_name,
         "session_id": build.session_id or None,
-        "_data_dir": partial(_private_dir, get_platform().config_dir / EXTENSION_DATA_DIR_NAME / extension_id),
+        "_data_dir": partial(_private_dir, get_platform().config_dir / EXTENSION_DATA_DIR_NAME / data_path),
         "_session_data_dir": (
-            partial(_private_dir, build.session_dir / EXTENSION_DATA_DIR_NAME / extension_id)
+            partial(_private_dir, build.session_dir / EXTENSION_DATA_DIR_NAME / data_path)
             if build.session_dir is not None
             else _no_dir
         ),
@@ -409,19 +438,23 @@ def _bind(
     context: Callable[[], ToolContext],
     spill_dir: Path | None,
 ) -> FunctionTool:
+    from chrys.extensions import ToolOutput
     from chrys.foundation.platform.files import surrogate_safe_text
+    from chrys.foundation.text.images import ImageProcessingError, validate_tool_output_images
     from chrys.foundation.text.model_json import model_json
     from chrys.foundation.tool_approval import declare_requires_approval
     from chrys.foundation.tool_kinds import set_tool_kind
-    from chrys.kernel import tool
-    from chrys.service.tools.result_metadata import tool_error
-    from chrys.service.tools.spill import bound_result_text
+    from chrys.foundation.tool_result_metadata import REJECTION_ERROR_KINDS
+    from chrys.kernel import Content, tool
+    from chrys.kernel.tools import SyncToolCancelledAfterCompletion
+    from chrys.service.tools.result_metadata import INVALID_TOOL_OUTPUT_KEY, tool_error, tool_result_metadata
+    from chrys.service.tools.spill import bound_result_text_deferred as bound_result_text
 
     func = declaration.func
     context_parameter = declaration.context_parameter
     budget = declaration.max_result_tokens
 
-    async def call(**arguments: Any) -> str:
+    async def call(**arguments: Any) -> str | list[Content]:
         try:
             with extension_callback():
                 if context_parameter is None:
@@ -431,13 +464,56 @@ def _bind(
                         arguments[context_parameter] = ctx
                         result = await func(**arguments)
         except ToolError as exc:
-            text = tool_error(str(exc.code) or "tool_error", str(exc.message))
+            kind = str(exc.code) or "tool_error"
+            if kind in REJECTION_ERROR_KINDS:
+                text = tool_error("tool_error", str(exc.message), code=kind)
+            else:
+                text = tool_error(kind, str(exc.message))
         else:
+            if isinstance(result, ToolOutput):
+                return await _structured_result(result, budget, spill_dir)
             # A lone surrogate (a POSIX file name that is not UTF-8) cannot be sent to the model as is.
             text = (
                 surrogate_safe_text(result) if isinstance(result, str) else "" if result is None else model_json(result)
             )
         return await bound_result_text(text, budget, spill_dir, _SPILL_PREFIX) if budget else text
+
+    async def _structured_result(output: ToolOutput, budget: int, spill_dir: Path | None) -> str | list[Content]:
+        # The tool already ran, so a bad image says only that; its details stay out of what the model reads.
+        try:
+            images = await asyncio.to_thread(validate_tool_output_images, output.images) if output.images else ()
+        except ImageProcessingError:
+            if (metadata := tool_result_metadata.get()) is not None:
+                metadata[INVALID_TOOL_OUTPUT_KEY] = True
+            return tool_error(
+                "invalid_tool_output",
+                "the tool returned an invalid image result; the action may have run, so check its state before retrying",
+            )
+        attachments = [
+            Content.from_data(
+                data=image.data,
+                media_type=image.media_type,
+                additional_properties={
+                    "width": image.width,
+                    "height": image.height,
+                    "size": image.size,
+                    "extension_image": True,
+                },
+            )
+            for image in images
+        ]
+        text = surrogate_safe_text(output.text)
+        if budget and text:
+            try:
+                text = await bound_result_text(text, budget, spill_dir, _SPILL_PREFIX)
+            except SyncToolCancelledAfterCompletion as exc:
+                # The journal needs the full completed result, including validated images.
+                if attachments:
+                    exc.completed_result = [Content.from_text(exc.completed_result), *attachments]
+                raise
+        if not attachments:
+            return text
+        return [Content.from_text(text), *attachments] if text else attachments
 
     # The kernel builds the tool's schema and argument model from these.
     vars(call)["__signature__"] = declaration.signature

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -63,10 +64,12 @@ class ApprovalReuseBinding:
         *,
         session_id: str | None = None,
         workspace_id: str | None = None,
+        managed_history: Callable[[], bool] | None = None,
     ) -> None:
         self.runtime = runtime
         self.session_id = session_id or runtime.session_id
         self.workspace_id = workspace_id
+        self._managed_history = managed_history
         self._tools = {tool.name: tool for tool in tools if isinstance(tool, FunctionTool)}
         config_dir = runtime.platform.config_dir
         self.baselines = BaselineStore(config_dir)
@@ -106,6 +109,8 @@ class ApprovalReuseBinding:
         """Resolve a supported call's targets and, when *reusable*, its covering grants."""
         if targets is None:
             targets = self.targets(context)
+        if self._managed_history is not None and self._managed_history():
+            reusable = False
         candidate = self._candidate(context, targets) if reusable else None
         grants = self.service.match(candidate) if candidate is not None else ()
         if grants:

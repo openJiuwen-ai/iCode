@@ -209,6 +209,9 @@ class _History:
         self._input_history = SessionHistoryManager()
         self._input_history.bind({"messages": messages})
 
+    def retry_shortcut_pin(self) -> object:
+        return self._input_history.retry_shortcut_pin()
+
     def ensure_user_message(
         self,
         text: str,
@@ -424,6 +427,16 @@ class TestRetryLifecycleApprovalContext:
         assert host.current.loaded.reminder_middleware.prepare_calls == [
             {"usage": {"input_token_count": 7}, "preserve_last_words": True, "preserve_turn_reminders": True}
         ]
+
+    async def test_accepted_retry_delivers_its_own_note_reminders(self) -> None:
+        middleware, _ = reminder_pair()
+        host = _Host([Message("user", ["original request"])], reminder_middleware=middleware)
+        observed: list[str] = []
+        host.current.loaded.bindings.on_resume = lambda: observed.extend(middleware._build_reminders())
+
+        await run_retry(host, RetryInput("retry note", hook_reminders=("note reminder",)))
+
+        assert observed.count("note reminder") == 1
 
     @pytest.mark.parametrize("sent", [True, False], ids=["sent", "stopped-before-sending"])
     async def test_a_failed_guided_retry_keeps_its_note_as_it_went_out(self, sent: bool) -> None:

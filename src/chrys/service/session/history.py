@@ -20,9 +20,11 @@ import logging
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from chrys.foundation.i18n.formatting import format_message
+from chrys.foundation.models.approval_evidence import read_message_source, stamp_message_source
 from chrys.foundation.models.history_markers import (
     ANSWER_SEGMENT_KEY,
     AWAITING_SUB_AGENTS_MESSAGE,
@@ -31,6 +33,7 @@ from chrys.foundation.models.history_markers import (
     HistoryMarkerKind,
     copy_reminder_record,
 )
+from chrys.foundation.models.plugins import MANAGED_SHORTCUT_RETRY_PIN_KEY, same_pin_data
 from chrys.foundation.models.turns import (
     UserMessageKind,
     current_turn_start,
@@ -94,6 +97,45 @@ class MergeableLoopRecorder(Protocol):
 
 
 _USER_APPROVAL_STATUSES = frozenset({"user_approved", "user_rejected"})
+
+
+def _shortcut_metadata(contents: Sequence[Any], properties: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """Keep the opener's typed text. Every copy of its pin must agree, including JSON types."""
+    key = MANAGED_SHORTCUT_RETRY_PIN_KEY
+    copies: list[Mapping[str, Any]] = [
+        content.additional_properties
+        for content in contents
+        if isinstance(content, Content) and key in content.additional_properties
+    ]
+    if properties is not None and key in properties:
+        copies.append(properties)
+    if not copies:
+        return {}
+    pin = copies[0][key]
+    if not isinstance(pin, dict) or any(not same_pin_data(pin, other[key]) for other in copies[1:]):
+        return {**copies[0], key: {}}  # Keep the typed text, but never treat an invalid pin as native.
+    return copies[0]
+
+
+def shortcut_pin_from_contents(contents: Sequence[Any], properties: Mapping[str, Any] | None = None) -> object:
+    return _shortcut_metadata(contents, properties).get(MANAGED_SHORTCUT_RETRY_PIN_KEY)
+
+
+def copy_user_input_metadata(source: Mapping[str, Any] | None, message: Message) -> None:
+    """Carry the same input identity through request creation, checkpoints and replay."""
+    target = message.additional_properties
+    copy_reminder_record(source, target)
+    shortcut = _shortcut_metadata(message.contents, source)
+    if shortcut:
+        target[MANAGED_SHORTCUT_RETRY_PIN_KEY] = shortcut[MANAGED_SHORTCUT_RETRY_PIN_KEY]
+        typed = shortcut.get(HistoryMarkerKind.TYPED_TEXT_KEY)
+        if isinstance(typed, str) and typed:
+            target[HistoryMarkerKind.TYPED_TEXT_KEY] = typed
+        stamp_message_source(target, "system_generated")
+    elif source and (origin := read_message_source(source)) is not None:
+        stamp_message_source(target, origin)
+    elif HistoryMarkerKind.TYPED_TEXT_KEY in target:
+        stamp_message_source(target, "system_generated")
 
 
 def _select_message_approval_from_contents(message: Message) -> dict[str, str] | None:
@@ -448,6 +490,19 @@ class SessionHistoryManager:
         """The active message list (may be empty)."""
         return self.state.get("messages", [])
 
+    def retry_shortcut_pin(self) -> object:
+        """Follow the latest surviving opener, ignoring injections and guidance."""
+        if not self.is_bound:
+            return None
+        # A compressed turn can still be retried. The blocks keep its original
+        # messages in chronological order, including the opener's authorization.
+        folded = (block.messages for block in reversed(self.state.get("compressed_msgs", ())))
+        for messages in chain((self.messages,), folded):
+            for message in reversed(messages):
+                if opens_turn(message):
+                    return shortcut_pin_from_contents(message.contents, message.additional_properties)
+        return None
+
     def get_deep_copy(self) -> dict[str, Any] | None:
         """Return a deep copy of the current state, or ``None`` if empty."""
         if self._state is None:
@@ -735,8 +790,8 @@ class SessionHistoryManager:
             if m.additional_properties.get(HistoryMarkerKind.KEY) not in HistoryMarkerKind.STATUS_MARKERS
         ]
 
-    def keep_partial_answer(self, contents: Sequence[Content]) -> None:
-        """Append the answer a failed pass showed for a response history does not hold.
+    def keep_partial_answer(self, contents: Sequence[Content]) -> bool:
+        """Return whether this pass added a partial answer to history.
 
         The user saw it, so the saved turn keeps it, and the model reads it
         when the user's next message opens a new turn. A response that landed
@@ -746,10 +801,10 @@ class SessionHistoryManager:
         """
         state = self._state
         if state is None:
-            return
+            return False
         messages = state.get("messages")
         if not isinstance(messages, list):
-            return
+            return False
         held = {id(content) for message in messages for content in message.contents}
         segments: list[tuple[object, list[str]]] = []
         for content in contents:
@@ -765,10 +820,11 @@ class SessionHistoryManager:
             if (text := "".join(parts)).strip()
         ]
         if not kept:
-            return
+            return False
         message = Message("assistant", kept)
         ensure_analytics_item_id(message.additional_properties)
         messages.append(message)
+        return True
 
     def restore_unsent_input(self, inputs: Sequence[Message]) -> None:
         """Append the input messages of a pass that ended before history stored them.
@@ -909,7 +965,7 @@ class SessionHistoryManager:
         if created_at is not None:
             stamp_message_created_at(msg, created_at)
         ensure_analytics_item_id(msg.additional_properties, item_id=item_id)
-        copy_reminder_record(reminder_source, msg.additional_properties)
+        copy_user_input_metadata(reminder_source, msg)
         messages.append(msg)
 
     def tag_last_user_message(self, key: str, value: Any) -> None:
@@ -1737,7 +1793,7 @@ class SessionHistoryManager:
                     oversized.extend(
                         OversizedImage(message, item, item.uri)
                         for item in content.items or ()
-                        if _inline_image_over(item, max_bytes)
+                        if not item.additional_properties.get("extension_image") and _inline_image_over(item, max_bytes)
                     )
         return oversized
 

@@ -56,6 +56,7 @@ class TestRollbackFileRevert:
             session_id: str,
             *,
             write_lock_held: bool = False,
+            restart_settings: object = None,
             after_delete: Any = None,
             before_restart: Any = None,
             failure_hint: Any = None,
@@ -322,6 +323,7 @@ class TestRollbackFileRevert:
             _session_id: str,
             *,
             write_lock_held: bool = False,
+            restart_settings: object = None,
             after_delete: Any = None,
             before_restart: Any = None,
             failure_hint: Any = None,
@@ -391,6 +393,7 @@ async def test_rollback_welcome_reverts_selected_paths_and_reports_changed_files
         session_id: str,
         *,
         write_lock_held: bool = False,
+        restart_settings: object = None,
         after_delete: Any = None,
         before_restart: Any = None,
         failure_hint: Any = None,
@@ -502,7 +505,7 @@ async def test_rollback_reverts_explicit_turn_ids_above_target(
 
 
 @pytest.mark.parametrize("target_turn", [0, 1])
-@pytest.mark.parametrize("backup_failure", ["missing", "read_eio"])
+@pytest.mark.parametrize("backup_failure", ["missing", "read_eio", "truncated"])
 @pytest.mark.parametrize("move", [False, True])
 @pytest.mark.parametrize("revert_files", [False, True])
 async def test_missing_backups_refuse_before_commit_and_keep_later_turn_recoverable(
@@ -540,10 +543,14 @@ async def test_missing_backups_refuse_before_commit_and_keep_later_turn_recovera
         a.rename(destination)
     destination.write_text("A1", encoding="utf-8")
     tracker.record_after(first)
-    # Simulate cleanup of the older turn while preserving the original ledger.
+    # Damage the older backup while preserving the original ledger.
     if backup_failure == "missing":
         for blob in snapshots.mutations_dir.iterdir():
             blob.unlink()
+    elif backup_failure == "truncated":
+        blob = snapshots.mutations_dir / snapshots.content_hash(b"A0")
+        assert blob.read_bytes() == b"A0"
+        blob.write_bytes(b"A")
     else:
         from tests.support.mutation_blobs import fail_blob_reads
 
@@ -596,3 +603,267 @@ async def test_missing_backups_refuse_before_commit_and_keep_later_turn_recovera
 
     assert b.read_text(encoding="utf-8") == "B0"
     assert len(results) == 1
+
+
+@pytest.fixture
+async def replaced_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_engine):
+    from chrys.foundation.config.process_env import freeze_process_env
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.foundation.config.user_settings import user_settings_path
+    from chrys.foundation.models.session_surface import SessionSurface
+    from tests.support.rollback_spec import PROFILE, SpecClient, answer, ask
+    from tests.support.workspace_engine import mock_workspace_runtime
+
+    root = tmp_path / "project"
+    root.mkdir()
+    user = user_settings_path()
+    user.parent.mkdir(parents=True, exist_ok=True)
+    freeze_process_env()
+    with monkeypatch.context() as startup:
+        _, agents, models = mock_workspace_runtime(startup, SpecClient([answer("ok")]))
+        engine = agent_engine(
+            EventBus(),
+            loaded_settings=load_settings(workdir=root),
+            agent_registry=agents,
+            model_registry=models,
+            state_store=JsonFileStateStore(tmp_path / "sessions"),
+            surface=SessionSurface.TUI,
+        )
+        await engine.start(PROFILE, workspace=Workspace.from_cwd(str(root)))
+        await ask(engine, "one")
+
+    root.rename(tmp_path / "previous")
+    root.mkdir()
+    engine.session.mutation_tracker.start_turn(1)
+    return engine, root, user
+
+
+@pytest.mark.parametrize("layer", ["project", "user"])
+@pytest.mark.parametrize("fail_write", [False, True])
+async def test_welcome_reset_uses_restored_settings(
+    replaced_workspace, monkeypatch: pytest.MonkeyPatch, layer: str, fail_write: bool
+) -> None:
+    from tests.support.event_capture import capture_event_sequence
+    from tests.support.symlinks import symlink_or_skip
+
+    engine, root, user = replaced_workspace
+    if layer == "project":
+        user.write_bytes(b"workdir: {config_enabled: true}\n")
+        path = root / ".chrys" / "settings.yaml"
+        path.parent.mkdir()
+        old, new = b"llm.retry.max_transient: 1\n", b"llm.retry.max_transient: 3\n"
+    else:
+        path = root / "preferences.yaml"
+        symlink_or_skip(user, path)
+        old, new = b"workdir: {hooks_enabled: true}\nunknown_key: true\n", b"workdir: {hooks_enabled: false}\n"
+    path.write_bytes(old)
+    tracker = engine.session.mutation_tracker
+    change = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+    assert change is not None
+    path.write_bytes(new)
+    tracker.record_after(change)
+    if fail_write:
+        write = Path.write_bytes
+
+        def fail_settings_write(target, content):
+            if target == path:
+                raise PermissionError("read-only settings")
+            return write(target, content)
+
+        monkeypatch.setattr(Path, "write_bytes", fail_settings_write)
+
+    event = UserRollback(target_turn=0, revert_changes=True, selected_paths=[str(path)])
+    async with capture_event_sequence(engine.event_bus, Warning) as warnings:
+        await engine.event_bus.publish(event, raise_handler_errors=True)
+    assert event.result.committed and event.result.error is None
+    (restored,) = event.result.rollback.restore_results
+    assert restored.ok is not fail_write
+    assert path.read_bytes() == (new if fail_write else old)
+    if layer == "project":
+        assert engine.settings.max_transient_retries == (3 if fail_write else 1)
+    else:
+        assert engine.settings.workdir_hooks_enabled is not fail_write
+        assert [w.code for w in warnings if w.code == "setting_unknown_keys"] == (
+            [] if fail_write else ["setting_unknown_keys"]
+        )
+
+
+@pytest.mark.parametrize("change", ["parent_link", "file_link", "oversize", "hardlink", "delete", "replace_user_link"])
+async def test_welcome_reset_loads_actual_project_settings(replaced_workspace, change: str) -> None:
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.foundation.config.yaml_store import UNTRUSTED_DOC_MAX_BYTES
+    from tests.support.symlinks import symlink_or_skip
+
+    engine, root, user = replaced_workspace
+    user.write_bytes(b"workdir: {config_enabled: true}\n")
+    path = root / ".chrys" / "settings.yaml"
+    other = root / "shared"
+    other.mkdir()
+    source = other / "settings.yaml"
+    source.write_bytes(b"llm.retry.max_transient: 1\n")
+    if change == "parent_link":
+        symlink_or_skip(path.parent, other, target_is_directory=True)
+        target = source
+    else:
+        path.parent.mkdir()
+        target = path
+        if change == "file_link":
+            symlink_or_skip(path, source)
+        elif change == "oversize":
+            path.write_bytes(source.read_bytes() + b"#" * UNTRUSTED_DOC_MAX_BYTES)
+        elif change == "hardlink":
+            path.hardlink_to(source)
+            target = source
+        elif change == "replace_user_link":
+            path.write_bytes(source.read_bytes())
+
+    tracker = engine.session.mutation_tracker
+    op = MutationOp.CREATE if change == "delete" else MutationOp.MODIFY
+    mutation = tracker.record(str(target), op, MutationSource.EDIT_FILE, "edit")
+    assert mutation is not None
+    if change == "replace_user_link":
+        target.unlink()
+        symlink_or_skip(target, user)
+    else:
+        if change == "file_link":
+            target.unlink()
+        target.write_bytes(b"llm.retry.max_transient: 3\n")
+    tracker.record_after(mutation)
+
+    event = UserRollback(target_turn=0, revert_changes=True, selected_paths=[str(target)])
+    await engine.event_bus.publish(event, raise_handler_errors=True)
+    assert event.result.committed and event.result.error is None
+    (restored,) = event.result.rollback.restore_results
+    assert restored.ok
+    expected = load_settings(workdir=root).settings.max_transient_retries
+    assert engine.settings.max_transient_retries == expected
+    assert expected == (1 if change in {"hardlink", "replace_user_link"} else None)
+
+
+async def test_welcome_reset_refreshes_user_settings_recovery(replaced_workspace) -> None:
+    from chrys.foundation.config.process_settings import install_process_settings
+    from chrys.foundation.config.settings_store import load_settings
+    from tests.support.symlinks import symlink_or_skip
+
+    engine, root, user = replaced_workspace
+    path = root / "preferences.yaml"
+    path.write_bytes(b"workdir: {hooks_enabled: false}\n")
+    symlink_or_skip(user, path)
+    tracker = engine.session.mutation_tracker
+    change = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+    assert change is not None
+    path.write_bytes(b"workdir: {hooks_enabled: true}\n")
+    tracker.record_after(change)
+    loaded = load_settings()
+    assert loaded.settings.workdir_hooks_enabled
+    install_process_settings(loaded)
+
+    event = UserRollback(target_turn=0, revert_changes=True, selected_paths=[str(path)])
+    await engine.event_bus.publish(event, raise_handler_errors=True)
+    assert event.result.committed and event.result.error is None
+    assert not engine.settings.workdir_hooks_enabled
+    path.write_bytes(b"broken: [")
+    recovered = load_settings()
+    assert recovered.document_error is not None
+    assert not recovered.settings.workdir_hooks_enabled
+
+
+@pytest.mark.parametrize("restore", [True, False])
+async def test_welcome_reset_reports_only_restored_dormant_sources(replaced_workspace, restore: bool) -> None:
+    from tests.support.event_capture import capture_event_sequence
+
+    engine, root, user = replaced_workspace
+    user.write_bytes(b"workdir: {hooks_enabled: false, skills_enabled: false}\n")
+    tracker = engine.session.mutation_tracker
+    paths = [root / ".chrys/hooks/hooks.yaml", root / ".agents/skills/review/SKILL.md"]
+    for path in paths:
+        path.parent.mkdir(parents=True)
+        if restore:
+            path.write_bytes(b"test")
+        change = tracker.record(
+            str(path), MutationOp.DELETE if restore else MutationOp.CREATE, MutationSource.EDIT_FILE, "edit"
+        )
+        assert change is not None
+        if restore:
+            path.unlink()
+        else:
+            path.write_bytes(b"test")
+        tracker.record_after(change)
+
+    event = UserRollback(target_turn=0, revert_changes=True, selected_paths=[str(path) for path in paths])
+    async with capture_event_sequence(engine.event_bus, Warning) as warnings:
+        await engine.event_bus.publish(event, raise_handler_errors=True)
+    assert event.result.committed and event.result.error is None
+    assert all(path.exists() is restore for path in paths)
+    assert [w.code for w in warnings if w.code.endswith("_dormant")] == (
+        ["workdir_hooks_dormant", "workdir_skills_dormant"] if restore else []
+    )
+
+
+@pytest.mark.parametrize("restore", ["retarget", "recreate_target", "remove", "same_directory", "case_alias"])
+async def test_welcome_rollback_keeps_primary_directory(replaced_workspace, restore: str) -> None:
+    from chrys.foundation.events.types import WorkspaceChange
+    from chrys.foundation.i18n import Localizer
+    from tests.support.symlinks import symlink_or_skip
+
+    engine, root, user = replaced_workspace
+    user.write_bytes(b"workdir: {config_enabled: true}\n")
+    a, b, link = root / "a", root / "b", root / "work"
+    for path, retries in ((a, 1), (b, 3)):
+        (path / ".chrys").mkdir(parents=True)
+        (path / ".chrys/settings.yaml").write_text(f"llm.retry.max_transient: {retries}\n", encoding="utf-8")
+    if restore == "case_alias":
+        from chrys.service.plugins.scope import probe_directory_entity
+
+        alias = root / "B"
+        if not alias.exists() or probe_directory_entity(alias) == probe_directory_entity(b):
+            pytest.skip("requires distinct resolved spellings of the same directory")
+        assert alias.samefile(b)
+        symlink_or_skip(link, alias, target_is_directory=True)
+    elif restore != "remove":
+        symlink_or_skip(link, Path("b") if restore == "same_directory" else a, target_is_directory=True)
+    tracker = engine.session.mutation_tracker
+    op = MutationOp.CREATE if restore == "remove" else MutationOp.MODIFY
+    change = tracker.record(str(link), op, MutationSource.EDIT_FILE, "edit")
+    assert change is not None
+    link.unlink(missing_ok=True)
+    symlink_or_skip(link, b, target_is_directory=True)
+    original_target = os.readlink(link)
+    tracker.record_after(change)
+    selected = [str(link)]
+    if restore == "recreate_target":
+        settings = a / ".chrys/settings.yaml"
+        deletion = tracker.record(str(settings), MutationOp.DELETE, MutationSource.EDIT_FILE, "delete")
+        assert deletion is not None
+        settings.unlink()
+        tracker.record_after(deletion)
+        settings.parent.rmdir()
+        a.rmdir()
+        selected.append(str(settings))
+
+    chdir = WorkspaceChange(primary_cwd=str(link))
+    await engine.event_bus.publish(chdir, raise_handler_errors=True)
+    assert chdir.result.error is None
+    assert engine.workspace.primary_cwd == str(link)
+    assert engine.settings.max_transient_retries == 3
+    saved = engine.session.session_dir / "session.json"
+    before = saved.read_bytes()
+    runtime = engine.current.loaded
+
+    event = UserRollback(target_turn=0, revert_changes=True, selected_paths=selected)
+    await engine.event_bus.publish(event, raise_handler_errors=True)
+    if restore != "same_directory":
+        assert not event.result.committed and event.result.error
+        assert event.result.error.display_message is not None
+        display = Localizer("zh-Hans").render(event.result.error.display_message)
+        assert str(link) in display and "取消勾选相关链接" in display
+        assert os.readlink(link) == original_target
+        assert saved.read_bytes() == before
+        assert engine.current.loaded is runtime
+        assert link.samefile(b)
+        event = UserRollback(target_turn=0, revert_changes=True, selected_paths=[])
+        await engine.event_bus.publish(event, raise_handler_errors=True)
+    assert event.result.committed and not event.result.error
+    assert engine.session.turn_number == 0
+    assert link.samefile(b)
+    assert engine.settings.max_transient_retries == 3

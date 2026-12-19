@@ -86,6 +86,7 @@ async def test_rolling_back_every_turn_stops_every_command_before_the_session_re
         _session_id: str,
         *,
         write_lock_held: bool = False,
+        restart_settings: object = None,
         after_delete: Callable[[], Awaitable[None]] | None = None,
         before_restart: Callable[[], None] | None = None,
         failure_hint: Callable[[], MessageRef | None] | None = None,

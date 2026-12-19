@@ -10,9 +10,11 @@ import secrets
 import threading
 from typing import TYPE_CHECKING
 
+from chrys.foundation.events.types import Warning
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.service.profiles.models.schema import BoundModelProfile
 
 if TYPE_CHECKING:
     from chrys.app.features.buddy.model import Buddy
@@ -30,6 +32,10 @@ _REPLY_MARK = "💛"
 
 # Each stock line is its own message definition, so a translation can rewrite it whole. The mark
 # rides in the template: a reference cannot be prefixed by its caller the way a plain string can.
+_BUDDY_NATIVE_MODEL = msg(
+    "tui.buddy.reply.native_model",
+    fallback="Buddy uses stock replies with plugin models. Set model.role.buddy to a non-plugin model for generated replies.",
+)
 _REPLY_WRIGGLES = msg(
     "tui.buddy.reply.wriggles",
     fallback="💛 {name} wriggles, then pretends nothing happened.",
@@ -114,6 +120,19 @@ async def _ask_model(buddy: Buddy) -> str:
         # The chosen profile answers over its own connection, like the other model roles. One
         # that is gone or not filled in yet has no model to ask: the active one answers.
         profile = resolve_selectable_profile(registry, selector) or profile
+
+    if isinstance(profile, BoundModelProfile):
+        if engine is not None:
+            notice = _BUDDY_NATIVE_MODEL.bind()
+            await engine.event_bus.publish(
+                Warning(
+                    session_id=session_id,
+                    code="buddy_plugin_model",
+                    message=format_message(notice),
+                    display_message=notice,
+                )
+            )
+        return ""
 
     request = "You have just been petted."
     conversation = _recent_conversation(engine)

@@ -232,6 +232,8 @@ agent(
 
 - `profile` matches in this order: ID → exact name → exact display name → case-insensitive name → case-insensitive display name; missing or ambiguous matches raise an error.
 - `model` matches in this order: ID → exact name → case-insensitive name; missing or ambiguous matches raise an error.
+- Workflow nodes and sub-agents cannot use plugin agents. Use Chat to run plugin agents with their bound MCP servers and extensions. Selecting a native model or separately enabling a sub-agent does not change this limit.
+- Workflows cannot use plugin models. If Chat uses one, choose a non-plugin model in **Run Settings** for nodes that rely on the workflow default. If the approval judge resolves to a plugin model, the workflow requests manual approval.
 - Regular iCode agents resolve models in priority order:
   1. Explicit `model` argument to `agent()` (errors if unavailable).
   2. Model bound to the agent profile (falls back if missing).

@@ -280,6 +280,13 @@ def test_same_names_dedupe_global_first_then_nearest_workdir(config_dir: Path, t
     assert _same(commands["fix"].path, near_fix)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows paths cannot contain a colon")
+def test_native_shortcut_cannot_claim_a_qualified_route_by_changing_case(config_dir: Path) -> None:
+    _write(config_dir / "shortcuts/Acme/review-text:shortcut/summary.md", "Native")
+    assert load_prompt_shortcuts(config_dir=config_dir, workspace=None, include_managed=True) == []
+    assert [c.template for c in load_prompt_shortcuts(config_dir=config_dir, workspace=None)] == ["Native"]
+
+
 def test_same_name_comparison_is_case_insensitive(config_dir: Path, tmp_path: Path) -> None:
     workspace = tmp_path / "ws"
     _write(config_dir / "shortcuts" / "Review.md", "Global review")
@@ -576,7 +583,12 @@ def test_a_shortcut_carries_no_scope_or_root() -> None:
         "description",
         "agent",
         "model",
+        "plugin_pin",
+        "uses",
     ]
+    shortcut = PromptShortcut("example", "test", "example.md")
+    assert shortcut.plugin_pin is None
+    assert shortcut.uses == ()
 
 
 # -- caps --------------------------------------------------------------------------

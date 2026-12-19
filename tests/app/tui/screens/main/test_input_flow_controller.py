@@ -363,6 +363,28 @@ async def test_a_guided_retry_shows_its_note_under_the_id_it_publishes(text: str
         assert view.retry_note_ids == []
 
 
+@pytest.mark.parametrize("text", ["Use the other file", ""], ids=["guided", "bare"])
+async def test_silent_retry_refusal_never_starts_a_phantom_run(text: str) -> None:
+    bus = EventBus()
+    scheduled: list[Callable[[], Awaitable[object]]] = []
+    controller, state, view = _make_input_flow_controller(bus, start_worker=scheduled.append)
+
+    async def cancel(event: UserRetry) -> None:
+        event.accepted = False
+
+    await bus.subscribe(UserRetry, cancel)
+    draft = ChatDraft(text, fields=((4, 7),)) if text else None
+    controller.request_retry(text, draft)
+    await _run_started(scheduled)
+
+    assert not state.run.agent_running
+    assert not state.submit.active
+    assert state.run.pending_retry_note is None
+    assert view.retry_note_ids == []
+    if draft is not None:
+        assert view.calls.count(("restore", draft)) == 1
+
+
 @pytest.mark.parametrize("outcome", ["accepted", "rejected", "cancelled"])
 async def test_retry_reserves_before_worker_start_and_releases_after_admission(outcome: str) -> None:
     bus = EventBus()
@@ -595,6 +617,24 @@ async def test_explicit_new_session_build_failure_is_only_presented_once() -> No
 
     assert order == ["toast:no model"]
     assert not state.session.creating_new_session
+
+
+async def test_model_picker_respects_an_inflight_submit() -> None:
+    bus = EventBus()
+    controller, state, _view = _make_input_flow_controller(bus)
+
+    async def switch(event: SessionOnlySwitch) -> None:
+        assert state.submit.in_publish()
+        event.applied = True
+
+    await bus.subscribe(SessionOnlySwitch, switch)
+    state.submit.begin("pending")
+    assert await controller.pick_model("acme/review:model/fast") is None
+    assert state.submit.text == "pending"
+    state.submit.clear()
+    result = await controller.pick_model("acme/review:model/fast")
+    assert result and result.applied
+    assert not state.submit.active
 
 
 def test_a_failed_shortcut_switch_still_reports_the_model_left_out() -> None:

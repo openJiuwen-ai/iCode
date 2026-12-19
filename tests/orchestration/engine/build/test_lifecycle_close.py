@@ -169,7 +169,9 @@ class _BuildSession(SimpleNamespace):
 
 class _LoaderFixture:
     def __init__(self, bus: EventBus, executor: _FakeExecutor) -> None:
-        self.current = SimpleNamespace(loaded=SimpleNamespace(), manifest=make_manifest())
+        self.current = SimpleNamespace(
+            loaded=SimpleNamespace(), manifest=make_manifest(), has_plugin_bindings=lambda: False
+        )
         self.permits = _Permits()
         self.session = _BuildSession(
             session_dir=None, background_tasks=None, surface=None, pause_failed_sub_agents=True

@@ -363,6 +363,30 @@ def test_run_command_model_sets_active_profile(
     assert "CHRYS_MODEL_PROFILE" not in os.environ
 
 
+def test_run_resolves_mixed_case_plugin_name_in_saved_workdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from chrys.foundation import guard
+    from chrys.service.plugins import runtime
+    from chrys.service.profiles.models.schema import BoundModelProfile
+
+    _patch_runtime(monkeypatch)
+    route = "acme/review-kit:model/review"
+    model = BoundModelProfile(
+        id=f"{route}@abcd", name=route, provider="mock", model_id="review", binding="test", key_env=""
+    )
+
+    def discover(cwd, agents, models):
+        assert Path(cwd) == tmp_path
+        models.managed[model.id] = model
+        models.register(ModelProfile(id="native", name=model.id.upper(), provider="mock", model_id="native"))
+
+    monkeypatch.setattr(guard, "startup_session_workdir", lambda: str(tmp_path))
+    monkeypatch.setattr(runtime, "discover_profiles", discover)
+    assert run_cli.main(["hello", "-a", "Headless", "-s", "abc123abc123", "--model", route.upper()]) == 0
+    assert FakeHost.instances[0].kwargs["loaded_settings"].settings.model_profile == model.id
+    # A stale source-qualified ID must not fall through to a native display name.
+    assert run_cli.main(["hello", "-a", "Headless", "-s", "abc123abc123", "--model", model.id.upper()]) == 1
+
+
 def test_run_command_reports_missing_model_selection_text_mode(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],

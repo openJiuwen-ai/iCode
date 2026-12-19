@@ -294,6 +294,11 @@ def _parse_acp(raw: object) -> AcpAgentConfig:
     )
 
 
+def parse_mcp_server(entry: dict[str, Any]) -> MCPServerConfig:
+    """Apply the same schema to a standalone server and an agent's embedded server."""
+    return _parse_mcp_servers([entry])[0]
+
+
 def _parse_mcp_servers(raw: object) -> list[MCPServerConfig]:
     configs: list[MCPServerConfig] = []
     for raw_entry in _list_section(raw, "tools.mcp"):
@@ -768,6 +773,11 @@ def _parse_profile(path: Path, text: str) -> AgentProfile:
         # PyYAML scalar constructors can raise built-in errors for invalid values.
         raise AgentProfileLoadError(f"Invalid YAML in {path}: {e}") from e
 
+    return parse_agent_mapping(data, path)
+
+
+def parse_agent_mapping(data: dict[str, Any], path: Path) -> AgentProfile:
+    """Validate one decoded profile, including a verified bundle entry."""
     if "name" not in data:
         raise AgentProfileLoadError(f"Agent profile YAML missing required 'name' field in {path}", field="name")
     raw_name = data["name"]

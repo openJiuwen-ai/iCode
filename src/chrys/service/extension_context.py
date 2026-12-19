@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import defaultdict
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -19,7 +18,7 @@ from chrys.foundation.trajectory.metadata import read_analytics_item_id, read_op
 from chrys.kernel.compaction import included_messages
 from chrys.kernel.context_plan import ContextPlan, Key, Target
 from chrys.kernel.evidence import message_source
-from chrys.service.extension_events import HostedProjection, _proposal, _text
+from chrys.service.extension_events import HostedProjection, _proposal, _text, hosted_status, request_result_facts
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -68,7 +67,14 @@ def _snapshot(
             calls.append(proposal)
         if pair := hosted.results.get(position):
             call, view = pair
-            results.append(RequestResult(call.call_id, call.execution_id, view.result_text))
+            results.append(
+                RequestResult(
+                    call.call_id,
+                    call.execution_id,
+                    view.result_text,
+                    status=hosted_status(view.status),
+                )
+            )
             continue
         if proposal is not None:
             continue
@@ -86,7 +92,12 @@ def _snapshot(
             calls.append(call)
         elif item.type == "function_result":
             results.append(
-                RequestResult(item.call_id or "", read_operation_id(item.additional_properties), _text(item))
+                RequestResult(
+                    item.call_id or "",
+                    read_operation_id(item.additional_properties),
+                    _text(item),
+                    **request_result_facts(item),
+                )
             )
     if isinstance(typed, str) and message.role == "user":
         # Command expansion shares provenance with host reminders. Expose only the typed command.
@@ -141,21 +152,42 @@ class DynamicContext:
         self.origin = origin
         self.publish = publish
         self.agent_name = agent_name
-        self.scope = "main" if origin.kind == "turn" else origin.kind
+        scope = "main" if origin.kind == "turn" else origin.kind
+        self._scopes = (
+            {
+                name: f"{scope}@{grant}" if (grant := events.managed_observers.get(name)) else scope
+                for name in events.producers
+            }
+            if events
+            else {}
+        )
         self._previous: _RequestSnapshot | None = None
         self._staged: dict[Key, Target] = {}
         self._incremental = False
+        self._invalidations: dict[str, str] = {}
+        self._collected: set[str] = set()
 
     async def collect(self, plan: ContextPlan, messages: Sequence[Message]) -> ContextPlan:
-        producers = self.events.producers if self.events else ()
+        if self.events is not None:
+            await self.events.prepare_context()
+            invalid = self.events.invalid_context
+            # Discard updates staged before a failed invalidation, never a fresh update
+            # collected after the reset and reused by a transparent retry.
+            if invalid != self._invalidations:
+                changed = {name for name, event in invalid.items() if self._invalidations.get(name) != event}
+                self._staged = {k: t for k, t in self._staged.items() if t.extension not in changed}
+                self._collected.difference_update(changed)
+                self._invalidations = invalid.copy()
         targets = {t.identity: t for t in plan.result.targets}
         for key, old in targets.items():
-            if (old.scope != self.scope or old.extension not in producers) and old.text is not None:
+            if (
+                old.scope != self._scopes.get(old.extension) or old.extension in self._invalidations
+            ) and old.text is not None:
                 targets[key] = replace(old, version=old.version + 1, text=None, display=None)
-        if self.events is not None and producers:
+        if self.events is not None and self._scopes:
             await self._refresh(self.events, plan, messages, targets)
             targets.update(self._staged)
-        rank = {name: i for i, name in enumerate(producers)}
+        rank = {name: i for i, name in enumerate(self._scopes)}
         ordered = sorted(targets.values(), key=lambda t: rank.get(t.extension, len(rank)))
         return replace(plan, result=replace(plan.result, targets=tuple(ordered)))
 
@@ -165,15 +197,20 @@ class DynamicContext:
         incremental = plan.handle.is_continuation
         previous = self._previous if incremental == self._incremental else None
         snapshot = _RequestSnapshot.capture(messages, previous)
+        # A transparent retry can recover a producer skipped while its reset was pending.
+        ready = self._scopes.keys() - events.pending_resets
+        needed = ready
         if snapshot == previous:
-            return
-        if previous is None or not snapshot.extends(previous):
+            needed = ready - self._collected
+            if not needed:
+                return
+        elif previous is None or not snapshot.extends(previous):
             self._staged.clear()
 
         visible = {p.target.identity: p for p in plan.visible(messages)}
-        states: dict[str, list[ContextState]] = defaultdict(list)
+        states: dict[str, list[ContextState]] = {name: [] for name in needed}
         for key, target in (targets | self._staged).items():
-            if target.scope != self.scope:
+            if target.extension not in states or target.scope != self._scopes[target.extension]:
                 continue
             placement = visible.get(key)
             shown = placement.target.version if placement and placement.action == "update" else None
@@ -188,13 +225,14 @@ class DynamicContext:
             for update in value if isinstance(value, (list, tuple)) else (value,):
                 self._stage(extension, update, targets, plan)
         self._previous = snapshot
+        self._collected = ready
         self._incremental = incremental
 
     def _stage(self, extension: str, update: object, targets: dict[Key, Target], plan: ContextPlan) -> None:
         if not isinstance(update, ContextUpdate):
             logger.warning("Invalid before_model result from %s", extension)
             return
-        key = self.scope, extension, update.key
+        key = self._scopes[extension], extension, update.key
         text = surrogate_safe_text(update.text) if update.text is not None else None
         if text is not None and plan.count(text) > 4000:
             logger.warning("Context update exceeds the per-item limit for %s", key)
@@ -206,7 +244,11 @@ class DynamicContext:
             self._staged[key] = Target(*key, old.version + 1 if old else 1, text, update.display)
 
     async def accepted(self, projection: Projection) -> None:
+        if self.events is not None:
+            self.events.invalid_context.clear()
+            self._invalidations.clear()
         self._previous = None
+        self._collected.clear()
         self._staged.clear()
         try:
             async with asyncio.timeout(2):

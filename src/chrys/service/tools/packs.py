@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolHooks
     from chrys.service.extension_runtime import BoundRuntime, ExtensionScope
     from chrys.service.extensions import BoundContext, BoundToolHook
+    from chrys.service.plugins.managed_extensions import ManagedExtension
     from chrys.service.profiles.agents.schema import ShellFilterConfig, ToolsConfig
     from chrys.service.todos.tracker import TodoTracker
     from chrys.service.tools.background import BackgroundTasks
@@ -361,7 +362,7 @@ async def assemble_tools(build: ToolBuild) -> AssembledTools:
 
 
 async def assemble_extensions(
-    build: ToolBuild, extension_ids: Sequence[str], *, taken: Iterable[str]
+    build: ToolBuild, extension_ids: Sequence[str], *, taken: Iterable[str], managed: Sequence[ManagedExtension] = ()
 ) -> ExtensionParts:
     """The tools, contexts and tool hooks of the extensions the profile enables (*extension_ids*), in its order.
 
@@ -374,10 +375,11 @@ async def assemble_extensions(
     earlier extension's, is left out whole, contexts included, and the agent
     starts either way.
     """
-    if not extension_ids:
+    if not extension_ids and not managed:
         return ExtensionParts()
     from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolHooks
-    from chrys.service.extensions import bind_extension, load_extensions
+    from chrys.service.extensions import LoadedExtension, bind_extension, load_extensions
+    from chrys.service.plugins.managed_extensions import prepared_extension
     from chrys.service.tools.names import chrys_reserved_tool_names
 
     taken = chrys_reserved_tool_names().union(taken)
@@ -388,18 +390,32 @@ async def assemble_extensions(
     after_tool: list[BoundToolHook] = []
     details: dict[str, RuntimeExtensionDetails] = {}
     unavailable: dict[str, str] = {}
-    for loaded in await load_extensions(extension_ids):
+    bindings = {item.id: item for item in managed}
+    candidates = await load_extensions(extension_ids) if extension_ids else []
+    for item in managed:
+        value = prepared_extension(item)
+        candidates.append(
+            LoadedExtension(item.id, None, value) if isinstance(value, str) else LoadedExtension(item.id, value)
+        )
+    for loaded in candidates:
+        binding = bindings.get(loaded.id)
         if loaded.extension is None:
+            if binding and not binding.optional:
+                raise ValueError(f"Cannot load {loaded.id}: {loaded.problem}")
             unavailable[loaded.id] = loaded.problem
             continue
         try:
-            bound = bind_extension(loaded.id, loaded.extension, build)
+            bound = bind_extension(loaded.id, loaded.extension, build, managed=binding)
         except Exception as exc:
+            if binding and not binding.optional:
+                raise
             logger.warning("Extension %s could not be set up", loaded.id, exc_info=True)
             unavailable[loaded.id] = f"setting it up failed: {type(exc).__name__}: {exc}"
             continue
         names = [tool.name for tool in bound.tools]
         if clashes := sorted(taken.intersection(names)):
+            if binding:
+                raise ValueError(f"Tool names from {binding.id} already in use: {', '.join(clashes)}.")
             unavailable[loaded.id] = f"its tools {', '.join(clashes)} have names already in use"
             continue
         if bound.runtime is not None:

@@ -35,6 +35,7 @@ _MIDDLEWARE_DIR = "src/chrys/service/agent_middleware/"
 
 # (source, member) → why a caller outside the middleware may use it.
 _REMINDER_SOURCE_MEMBER_ALLOWLIST = {
+    ("skills", "on_delivery"): "the builder marks managed history when the model receives the skill catalog",
     ("archive_pointer", "record_count_state"): "save and rebuild persist the turn-start count the turn captured",
     ("archive_pointer", "restore_record_count"): "session restore stashes the persisted count for the next turn",
     ("profile_switch", "set_profile_switch"): "a profile switch records the notice the next turn announces",

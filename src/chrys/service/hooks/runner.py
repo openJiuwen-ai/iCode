@@ -284,17 +284,38 @@ class HookRunner:
             cmd = self._build_shell_command(run.shell)
 
         cwd = (
-            _expand_template(
-                run.cwd,
-                workspace_cwd=workspace_cwd,
-                chrys_home=chrys_home,
-                session_id=session_id,
-                profile=profile,
+            (run.cwd or workspace_cwd)
+            if run.bound
+            else (
+                _expand_template(
+                    run.cwd,
+                    workspace_cwd=workspace_cwd,
+                    chrys_home=chrys_home,
+                    session_id=session_id,
+                    profile=profile,
+                )
+                or workspace_cwd
             )
-            or workspace_cwd
         )
 
-        env = os.environ.copy()
+        if run.bound:
+            keep = {
+                "PATH",
+                "HOME",
+                "USERPROFILE",
+                "LANG",
+                "LC_ALL",
+                "TEMP",
+                "TMP",
+                "TMPDIR",
+                "SYSTEMROOT",
+                "WINDIR",
+                "COMSPEC",
+                "PATHEXT",
+            }
+            env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+        else:
+            env = os.environ.copy()
         strip_python_runtime_overrides(env)
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
@@ -359,12 +380,16 @@ class HookRunner:
             raise RuntimeError(msg)
 
         for k, v in run.env.items():
-            env[k] = _expand_template(
-                v,
-                workspace_cwd=workspace_cwd,
-                chrys_home=chrys_home,
-                session_id=session_id,
-                profile=profile,
+            env[k] = (
+                v
+                if run.bound
+                else _expand_template(
+                    v,
+                    workspace_cwd=workspace_cwd,
+                    chrys_home=chrys_home,
+                    session_id=session_id,
+                    profile=profile,
+                )
             )
         reorder_path_demoting_runtime(env)
         return HookInvocation(

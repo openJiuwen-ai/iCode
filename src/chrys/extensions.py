@@ -34,7 +34,7 @@ import math
 import re
 import types
 import typing
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol, TypeVar, get_args, get_origin, overload
@@ -44,6 +44,7 @@ __all__ = [
     "ContextUpdate",
     "Extension",
     "HistoryChange",
+    "ImageData",
     "InvocationType",
     "Model",
     "ModelCompletion",
@@ -60,6 +61,7 @@ __all__ = [
     "ToolCall",
     "ToolContext",
     "ToolError",
+    "ToolOutput",
     "ToolResult",
     "TurnContext",
     "UserInput",
@@ -139,6 +141,47 @@ class ToolError(Exception):
         self.code = code
 
 
+@dataclass(frozen=True, slots=True)
+class ImageData:
+    """One image a tool returns: encoded PNG, JPEG or WebP bytes and their media type."""
+
+    data: bytes
+    media_type: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.data, bytes) or not self.data:
+            raise ValueError("ImageData.data must be non-empty bytes.")
+        if not isinstance(self.media_type, str) or not self.media_type:
+            raise ValueError("ImageData.media_type must be a non-empty string.")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolOutput:
+    """A tool result with text and images; an invalid image rejects the whole result."""
+
+    text: str = ""
+    images: tuple[ImageData, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.text, str):
+            raise ValueError("ToolOutput.text must be a string.")
+        if isinstance(self.images, (str, bytes)) or not isinstance(self.images, (list, tuple)):
+            raise ValueError("ToolOutput.images must be a sequence of ImageData.")
+        if not all(isinstance(image, ImageData) for image in self.images):
+            raise ValueError("ToolOutput.images must contain only ImageData.")
+        object.__setattr__(self, "images", tuple(self.images))
+
+
+def _freeze(value: Any) -> Any:
+    if isinstance(value, types.MappingProxyType):
+        return value
+    if isinstance(value, Mapping):
+        return types.MappingProxyType({k: _freeze(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(v) for v in value)
+    return value
+
+
 def _missing_dir(name: str) -> Callable[[], Path]:
     def missing() -> Path:
         raise RuntimeError(f"Pass {name}= to for_testing to use ctx.{name}.")
@@ -178,6 +221,17 @@ class ToolContext:
     """Available only inside the current tool or callback when a local model is configured."""
     snapshot: bytes | None = field(default=None, repr=False, compare=False)
     """The saved state supplied to the runtime factory, when available."""
+    binding_id: str | None = None
+    data_format: str | None = None
+    settings: Mapping[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    inputs: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
+    model_capabilities: frozenset[str] = frozenset()
+    _uses_model: bool = field(default=True, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "settings", _freeze(self.settings))
+        object.__setattr__(self, "inputs", _freeze(self.inputs))
+
     _data_dir: Callable[[], Path] = field(repr=False, compare=False)
     _session_data_dir: Callable[[], Path | None] = field(repr=False, compare=False)
 
@@ -209,6 +263,11 @@ class ToolContext:
         runtime: Any = None,
         model: Model | None = None,
         snapshot: bytes | None = None,
+        binding_id: str | None = None,
+        data_format: str | None = None,
+        settings: Mapping[str, Any] | None = None,
+        inputs: Mapping[str, str] | None = None,
+        model_capabilities: frozenset[str] = frozenset(),
     ) -> ToolContext:
         """A context for calling a tool directly in a test; it never touches the real iCode folders.
 
@@ -221,6 +280,11 @@ class ToolContext:
             runtime=runtime,
             model=model,
             snapshot=snapshot,
+            binding_id=binding_id,
+            data_format=data_format,
+            settings=settings or {},
+            inputs=inputs or {},
+            model_capabilities=model_capabilities,
             **_testing_fields(cwd, data_dir, session_data_dir, agent_name, session_id, caller_name),
         )
 
@@ -248,6 +312,11 @@ class TurnContext(ToolContext):
         runtime: Any = None,
         model: Model | None = None,
         snapshot: bytes | None = None,
+        binding_id: str | None = None,
+        data_format: str | None = None,
+        settings: Mapping[str, Any] | None = None,
+        inputs: Mapping[str, str] | None = None,
+        model_capabilities: frozenset[str] = frozenset(),
     ) -> TurnContext:
         """A context for calling a context function directly in a test, as :meth:`ToolContext.for_testing`."""
         return cls(
@@ -257,6 +326,11 @@ class TurnContext(ToolContext):
             runtime=runtime,
             model=model,
             snapshot=snapshot,
+            binding_id=binding_id,
+            data_format=data_format,
+            settings=settings or {},
+            inputs=inputs or {},
+            model_capabilities=model_capabilities,
             **_testing_fields(cwd, data_dir, session_data_dir, agent_name, session_id, caller_name),
         )
 
@@ -294,6 +368,7 @@ class ToolCall:
     """The call's id, the same in its before and after hooks."""
     arguments: dict[str, Any]
     """The arguments the call runs with, as JSON values. A copy: a before hook returns new arguments instead."""
+    target_binding_id: str | None = None
     context: ToolContext
     """Where and for whom the call runs, with *this* extension's folders, whichever tool is called."""
 
@@ -310,6 +385,8 @@ class ToolResult:
     """Whether the call did not run because the user, a hook or an extension refused it."""
     duration_ms: int
     """How long the call took, in milliseconds."""
+    image_count: int = 0
+    """How many images the result carries; their bytes are never shown to hooks."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,6 +473,8 @@ class ObservedResult(Observation):
     truncated: bool = False
     withheld: bool = False
     exit_code: int | None = None
+    kind: str | None = None
+    target_binding_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -410,6 +489,11 @@ class RequestResult:
     call_id: str
     execution_id: str | None
     text: str
+    kind: str | None = None
+    target_binding_id: str | None = None
+    status: Literal["success", "failed", "rejected", "interrupted", "unknown"] = "unknown"
+    truncated: bool | None = None
+    withheld: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

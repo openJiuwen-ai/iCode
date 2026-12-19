@@ -33,6 +33,7 @@ class ModelProfileRegistry:
 
     def __init__(self) -> None:
         self._profiles: dict[str, ModelProfile] = {}
+        self.managed: dict[str, ModelProfile] = {}
         self._user_dir: Path | None = None
         self.sources: dict[Path, ModelProfile] = {}
         self.revision = 0
@@ -48,6 +49,7 @@ class ModelProfileRegistry:
 
     def reload_base(self) -> ModelProfileRegistry:
         view = ModelProfileRegistry()
+        view.managed = self.managed.copy()
         view._user_dir = self._user_dir
         disk_ids = {p.id for p in self.sources.values()}
         view._profiles = {key: p for key, p in self._profiles.items() if key not in disk_ids}
@@ -69,15 +71,18 @@ class ModelProfileRegistry:
 
     def get(self, profile_id: str) -> ModelProfile | None:
         """Get a registered model profile by ID."""
-        return self._profiles.get(profile_id)
+        return self._profiles.get(profile_id) or self.managed.get(profile_id)
 
-    def list_profiles(self) -> list[ModelProfile]:
-        """List all registered model profiles."""
-        return list(self._profiles.values())
+    def list_profiles(self, *, include_managed: bool = True) -> list[ModelProfile]:
+        """List selectable profiles, or just native records for editors."""
+        profiles = list(self._profiles.values())
+        if include_managed:
+            profiles.extend(self.managed.values())
+        return profiles
 
     def list_ids(self) -> list[str]:
         """List IDs of all registered model profiles."""
-        return list(self._profiles.keys())
+        return [*self._profiles, *self.managed]
 
     def read_profiles(self, directory: Path | None = None) -> tuple[Path, ProfileDirScan[ModelProfile]]:
         """Read profile files without mutating this registry.

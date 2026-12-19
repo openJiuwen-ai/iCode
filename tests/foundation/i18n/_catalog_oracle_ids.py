@@ -901,6 +901,7 @@ _message_ids: set[str | tuple[str, str]] = {
     "tui.session_title.folder_missing",
     "tui.session_title.hint",
     "tui.session_title.id_copied",
+    "tui.session_title.native_model",
     "tui.session_title.open_failed",
     "tui.session_title.open_folder",
     "tui.session_title.placeholder",

@@ -168,6 +168,7 @@ class ModelProfileNotFoundError(KeyError):
 def _apply_active_model_selection(
     loaded: LoadedSettings,
     model_profile: str | None,
+    cwd: str | Path | None = None,
 ) -> tuple[LoadedSettings, ModelProfileRegistry | None]:
     model = (model_profile or "").strip()
     if not model:
@@ -175,8 +176,13 @@ def _apply_active_model_selection(
     registry = ModelProfileRegistry()
     target, scan = registry.read_profiles()
     registry.install_profiles(target, scan)
+    managed = ":model/" in model.casefold()
+    if managed:
+        from chrys.service.plugins.runtime import discover_profiles
+
+        discover_profiles(cwd or Path.cwd(), None, registry)
     profile = resolve_profile_selector(registry, model)
-    if profile is None:
+    if profile is None or (managed and registry.managed.get(profile.id) is not profile):
         raise _model_profile_not_found(model, registry, scan)
     return loaded_with_active_model_profile(loaded, profile, Source.CLI), registry
 
@@ -316,7 +322,12 @@ async def run_command(args: argparse.Namespace, holder: PreparedRuntimeHolder) -
         prepared = headless.prepare_runtime(restoring_session=bool(session_id))
     holder.runtime = prepared
     headless.write_pending_warnings(prepared, as_json=args.json)
-    loaded, model_registry = _apply_active_model_selection(prepared.loaded, args.model)
+    model_cwd = cwd
+    if session_id and not cwd and args.model and ":model/" in args.model.casefold():
+        from chrys.foundation.guard import startup_session_workdir
+
+        model_cwd = startup_session_workdir()
+    loaded, model_registry = _apply_active_model_selection(prepared.loaded, args.model, model_cwd)
     host = ChrysSessionHost(
         profile_name=args.agent,
         session_id=session_id or None,

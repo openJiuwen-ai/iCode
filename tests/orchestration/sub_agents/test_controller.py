@@ -1439,6 +1439,7 @@ async def test_sub_agent_event_middleware_hook_denial_metadata_split():
     assert manager.after_payloads[0]["result"] == {
         "text": "Error: blocked by inner policy",
         "duration_ms": 0,
+        "image_count": 0,
         "error": False,
         "failed": True,
         "approval_rejected": True,

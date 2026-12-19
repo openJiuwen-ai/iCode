@@ -55,6 +55,7 @@ from chrys.foundation.events.types import (
     AgentLoadFinished,
     AgentLoadProgress,
     AgentLoadStarted,
+    AgentRuntimeDetails,
     AgentRuntimeUpdated,
     ApprovalCancelled,
     ApprovalModeUpdated,
@@ -1535,7 +1536,7 @@ class ChrysAcpServer:
                         "skillNames": event.skill_names,
                         "subAgentToolNames": event.sub_agent_tool_names,
                         "memoryFiles": event.memory_files,
-                        "runtimeDetails": jsonable_dataclass(event.runtime_details),
+                        "runtimeDetails": _runtime_details_payload(event.runtime_details),
                     },
                 },
             )
@@ -2034,7 +2035,7 @@ class ChrysAcpServer:
             "localTokens": usage.local_tokens,
             "calibrationRatio": usage.calibration_ratio,
             "systemOverheadTokens": usage.system_overhead_tokens,
-            "runtimeDetails": jsonable_dataclass(details),
+            "runtimeDetails": _runtime_details_payload(details),
         }
 
     async def _refresh_mutation_attribution(self, session_id: str) -> None:
@@ -2578,6 +2579,15 @@ def _observe_task_exception(task: asyncio.Task[Any]) -> None:
         task.exception()
 
 
+def _runtime_details_payload(details: AgentRuntimeDetails) -> dict[str, Any]:
+    """Preserve the native skill wire shape across snapshots and notifications."""
+    payload = jsonable_dataclass(details)
+    for skill in payload.get("skill_details", []):
+        if not skill.get("qualified_route"):
+            skill.pop("qualified_route", None)
+    return payload
+
+
 def _runtime_update_payload(event: AgentRuntimeUpdated) -> dict[str, Any]:
     return {
         "modelProfileId": event.model_profile_id,
@@ -2585,7 +2595,7 @@ def _runtime_update_payload(event: AgentRuntimeUpdated) -> dict[str, Any]:
         "toolNames": event.tool_names,
         "skillNames": event.skill_names,
         "memoryFiles": event.memory_files,
-        "runtimeDetails": jsonable_dataclass(event.runtime_details),
+        "runtimeDetails": _runtime_details_payload(event.runtime_details),
     }
 
 
@@ -2631,7 +2641,7 @@ def _profile_switched_payload(event: ProfileSwitched, *, session_id: str) -> dic
         "skillNames": event.skill_names,
         "subAgentToolNames": event.sub_agent_tool_names,
         "memoryFiles": event.memory_files,
-        "runtimeDetails": jsonable_dataclass(event.runtime_details),
+        "runtimeDetails": _runtime_details_payload(event.runtime_details),
     }
 
 

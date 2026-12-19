@@ -126,6 +126,16 @@ async def test_a_context_offering_nothing_is_withdrawn_as_is_one_whose_extension
     assert _contexts_sent(after_rebuild[-1]) == [_block("ticket", _WITHDRAWN), _block("branch", _WITHDRAWN)]
 
 
+async def test_withdrawal_keeps_dotted_managed_extension_id(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    extension_id = "acme/tools:extension/foo.bar@p_123"
+    middleware = _middleware(monkeypatch, tmp_path, (extension_id, _answering({"ticket": "ACME-1"})))
+    first = _user("first")
+    await _turn(middleware, [first])
+    rebuilt = _middleware(monkeypatch, tmp_path)
+    withdrawn = await _turn(rebuilt, [first, _assistant("a"), _user("second")])
+    assert _contexts_sent(withdrawn[-1]) == [_block("ticket", _WITHDRAWN, extension_id)]
+
+
 async def test_each_context_is_asked_with_the_turn_s_prompt_and_the_agent_s_folders(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

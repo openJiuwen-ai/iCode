@@ -35,6 +35,7 @@ from chrys.service.mutations.coordination import ATTRIBUTION_DIR_NAME, MutationC
 from chrys.service.mutations.store import SnapshotPolicy, SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.profiles.models.resolver import resolve_active_profile, resolve_judge_profile
+from chrys.service.profiles.models.schema import BoundModelProfile
 from chrys.service.session.runtime_metadata import SessionUsageMetadata
 from chrys.service.state.workflow import WorkflowSessionState
 from chrys.service.tools.background import BackgroundTasks
@@ -274,6 +275,9 @@ class WorkflowSessionOwner:
         session = self.session
         session_id = self.require_session_id()
         profile = self._judge_model(node_model)
+        if isinstance(profile, BoundModelProfile):
+            logger.warning("Workflow approvals require a non-plugin judge model. Using manual approval.")
+            return None
         judge = self._judges.get(profile.id)
         if judge is None:
             judge = ApprovalJudge(

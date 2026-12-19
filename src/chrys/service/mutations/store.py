@@ -624,7 +624,7 @@ class SnapshotStore:
             return False
 
     def verify_blob_readable(self, content_hash: str, *, retain_limit: int = 0) -> tuple[bool, bytes | None]:
-        """Stream-read *content_hash* to EOF in bounded chunks.
+        """Verify the blob against its SHA-256 name while reading bounded chunks.
 
         When *retain_limit* is positive and the blob fits within it, returns
         ``(True, data)`` so callers can consume the verified bytes directly
@@ -634,16 +634,20 @@ class SnapshotStore:
         try:
             if not blob_path.is_file():
                 return False, None
+            digest = hashlib.sha256()
             chunks: list[bytes] | None = [] if retain_limit > 0 else None
             total = 0
             with blob_path.open("rb") as fh:
                 while chunk := fh.read(65536):
+                    digest.update(chunk)
                     if chunks is not None:
                         total += len(chunk)
                         if total <= retain_limit:
                             chunks.append(chunk)
                         else:
                             chunks = None
+            if digest.hexdigest() != content_hash:
+                return False, None
             return True, (b"".join(chunks) if chunks is not None else None)
         except OSError:
             return False, None

@@ -170,6 +170,9 @@ class HookEvent(StrEnum):
 GATED_EVENTS: Final = frozenset({HookEvent.BEFORE_TOOL_CALL, HookEvent.USER_PROMPT_SUBMIT})
 """The events a blocking hook can stop, by its decision or by ``on_error: block``."""
 
+RESULT_OVERRIDE_EVENTS: Final = frozenset({HookEvent.AFTER_TOOL_CALL, HookEvent.TOOL_ERROR})
+"""Blocking hooks on these events can replace text or withhold the entire result."""
+
 TOOL_EVENTS: Final = frozenset(
     {
         HookEvent.BEFORE_TOOL_CALL,

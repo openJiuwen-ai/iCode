@@ -134,6 +134,8 @@ def _build_common_kwargs(config: MCPServerConfig) -> dict[str, Any]:
 
 def _create_mcp_tool(config: MCPServerConfig) -> MCPTool:
     """Create the appropriate MCPTool subclass from a profile config."""
+    from chrys.service.profiles.agents.schema import BoundMCPServer
+
     _validate_config(config)
     common = _build_common_kwargs(config)
 
@@ -150,6 +152,7 @@ def _create_mcp_tool(config: MCPServerConfig) -> MCPTool:
             "env": env if env_is_complete else env or None,
             "encoding": config.encoding,
             "env_is_complete": env_is_complete,
+            "literal_env": isinstance(config, BoundMCPServer),
             "sandbox_read_paths": config.read_paths,
             "sandbox_write_paths": config.write_paths,
         }
@@ -176,6 +179,7 @@ def _create_mcp_tool(config: MCPServerConfig) -> MCPTool:
         bypass_proxy=config.bypass_proxy,
         headers=headers or None,
         resolve_commands=config.resolve_header_templates,
+        managed=isinstance(config, BoundMCPServer),
     )
 
 

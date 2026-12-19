@@ -458,9 +458,9 @@ msgstr ""
 msgid "coordinator.prompt_command_timed_out"
 msgstr ""
 
-#. English: A shortcut's prompt that runs commands is not added to a running
-#. task. Send it when the task ends.
-#. chrys-meta={"fingerprint":"a4bdba6881e2e4eb7237c33c9eb92ecbef013ffc6e130505364fbc2a298cb2cc","multiline":false,"placeholders":[]}
+#. English: This shortcut starts a new turn. Send it when the current task
+#. ends.
+#. chrys-meta={"fingerprint":"e9fca8667820c4f1dc611b4c50e11b44f4ab55d2ede5c7681b5e9b04b49b3bb8","multiline":false,"placeholders":[]}
 #: src/chrys/orchestration/engine/run/coordinator.py
 msgid "coordinator.prompt_shortcut_busy"
 msgstr ""
@@ -550,6 +550,13 @@ msgstr ""
 #. chrys-meta={"fingerprint":"e2025e440bd5bb775616c298de01d489e01bed7694792e310f287ac5723d617a","multiline":false,"placeholders":[]}
 #: src/chrys/orchestration/engine/session_lifecycle.py
 msgid "engine.fork_turn_active"
+msgstr ""
+
+#. English: The agent for new sessions is unavailable. Select another agent or
+#. enable it and reload.
+#. chrys-meta={"fingerprint":"ed8ac41347b18facfc1ba1e614c8ca0d83a3c40ab02cdd6c948e36f01d1184ee","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "engine.new_session_agent_unavailable"
 msgstr ""
 
 #. English: Start an Unspecified session to choose a working directory.
@@ -5836,6 +5843,13 @@ msgstr ""
 #. chrys-meta={"fingerprint":"605c9a1ffe73e7c887e51bd2debfeca9437c2e375a2bac7d9ad8e48072cb629a","multiline":false,"placeholders":["name"]}
 #: src/chrys/app/features/buddy/replies.py
 msgid "tui.buddy.reply.hums"
+msgstr ""
+
+#. English: Buddy uses stock replies with plugin models. Set model.role.buddy
+#. to a non-plugin model for generated replies.
+#. chrys-meta={"fingerprint":"386ee02ae1c45cf3d98cf29e7eabf8cf3e24af65bec71fcfee8adcb31e009ae1","multiline":false,"placeholders":[]}
+#: src/chrys/app/features/buddy/replies.py
+msgid "tui.buddy.reply.native_model"
 msgstr ""
 
 #. English: 💛 {name} scoots a little closer to the keyboard.
@@ -11160,9 +11174,9 @@ msgstr ""
 msgid "tui.prompt_card.busy"
 msgstr ""
 
-#. English: This prompt runs commands when sent: send it when the current task
+#. English: This shortcut starts a new turn. Send it when the current task
 #. ends.
-#. chrys-meta={"fingerprint":"07e0ae826c7e76fd10c897e05f307cda2da8e20868f68bac4802edb567cb58ac","multiline":false,"placeholders":[]}
+#. chrys-meta={"fingerprint":"e9fca8667820c4f1dc611b4c50e11b44f4ab55d2ede5c7681b5e9b04b49b3bb8","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/prompt_card.py
 msgid "tui.prompt_card.busy_commands"
 msgstr ""
@@ -11182,9 +11196,8 @@ msgstr[1] ""
 msgid "tui.prompt_card.commands"
 msgstr ""
 
-#. English: Continue sends a note as typed. Press Enter to send this prompt as
-#. a new message.
-#. chrys-meta={"fingerprint":"f636537c02b3e25cae96bda995d9f18d8bf73eb2051e745ca710e61b16eb48e1","multiline":false,"placeholders":[]}
+#. English: Continue only sends notes. Press Enter to submit this draft.
+#. chrys-meta={"fingerprint":"f810d157f7886122b1cbd399d74422d44aa8e73513cfad6f5b7e3b9f1d9cb14f","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/prompt_card.py
 msgid "tui.prompt_card.continue_is_a_note"
 msgstr ""
@@ -11255,6 +11268,13 @@ msgstr ""
 #. chrys-meta={"fingerprint":"be9ca4f9ab6b1c33719a48c334bda72eff21112528790531a5a8f68364569b59","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/screen.py
 msgid "tui.prompt_shortcuts.loading_tab"
+msgstr ""
+
+#. English: The current agent is missing tools required by this shortcut:
+#. {tools}
+#. chrys-meta={"fingerprint":"c6a5f9e76e76e8701b3ab75dd3a65e60d297ae28e419deea0077a91fdf4c03d0","multiline":false,"placeholders":["tools"]}
+#: src/chrys/app/tui/screens/main/suggestions.py
+msgid "tui.prompt_shortcuts.missing_tools"
 msgstr ""
 
 #. English: Quote
@@ -11992,6 +12012,13 @@ msgstr ""
 #. chrys-meta={"fingerprint":"779da1bac1459613153f8bac9e35e0ded747ecdd0600a1bc7e26447806ac20b7","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/session_title.py
 msgid "tui.session_title.id_copied"
+msgstr ""
+
+#. English: Plugin models cannot generate session titles. Set
+#. model.role.session_title to a non-plugin model.
+#. chrys-meta={"fingerprint":"5cc4d9a7e26ea423f75284d17852fd0374498c7ed7a8499c266e4c8fe765ad23","multiline":false,"placeholders":[]}
+#: src/chrys/app/features/session_title/updater.py
+msgid "tui.session_title.native_model"
 msgstr ""
 
 #. English: Could not open the session folder: {error}
@@ -19533,6 +19560,14 @@ msgstr ""
 #. chrys-meta={"fingerprint":"0e442b6acffa1dbc4a8622974408acd79976f6503326ba030249ecd61283d8b9","multiline":false,"placeholders":["path"]}
 #: src/chrys/service/workspaces/registry.py
 msgid "workspaces.registry_unreadable"
+msgstr ""
+
+#. English: Restoring the selected files would change or remove the primary
+#. working directory {path}. Deselect the affected link or roll back the
+#. conversation only.
+#. chrys-meta={"fingerprint":"a93a1f17214b4c3104d4b158f018dd4de84165216666bb76787b6d1f45510b06","multiline":false,"placeholders":["path"]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "workspaces.rollback_primary_changed"
 msgstr ""
 
 #. English: The primary folder of workspace “{name}”, {path}, no longer exists.

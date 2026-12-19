@@ -271,3 +271,32 @@ def test_missing_names_do_not_assume_multicharacter_case_expansion(
     assert not path_identity.same_directory_entry(str(tmp_path / "ßs"), str(tmp_path / "sß"))
     assert not path_identity.same_directory_entry(str(tmp_path / "ß"), str(tmp_path / "ss"))
     assert path_identity.same_directory_entry(str(tmp_path / "ẞΣ"), str(tmp_path / "ßς")) is normalizes
+
+
+@pytest.mark.parametrize(
+    ("ordinary", "extended"),
+    [
+        (r"C:\repo\source.yaml", r"\\?\C:\repo\source.yaml"),
+        (r"\\server\share\source.yaml", r"\\?\UNC\server\share\source.yaml"),
+    ],
+)
+def test_rollback_windows_link_target_matches_snapshot(ordinary: str, extended: str) -> None:
+    from pathlib import PureWindowsPath
+
+    from chrys.service.mutations.restore_view import _RestoreView
+
+    view = _RestoreView()
+    assert view.key(PureWindowsPath(ordinary)) == view.key(PureWindowsPath(extended))
+
+
+def test_rollback_windows_case_twins_require_filesystem_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pathlib import PureWindowsPath
+
+    from chrys.service.mutations import restore_view
+
+    lower = PureWindowsPath(r"C:\repo\hooks.yaml")
+    upper = lower.with_name("HOOKS.YAML")
+    monkeypatch.setattr(restore_view, "same_directory_entry", lambda left, right: left == right)
+    view = restore_view._RestoreView()
+    assert lower == upper
+    assert view.key(lower) != view.key(upper)

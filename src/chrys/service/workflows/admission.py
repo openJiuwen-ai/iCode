@@ -21,7 +21,7 @@ from chrys.foundation.config.settings import Settings
 from chrys.service.llm.clients import effective_model_base_url
 from chrys.service.profiles.agents.loader import read_profile_dir as read_agent_profile_dir
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
-from chrys.service.profiles.agents.schema import AgentProfile
+from chrys.service.profiles.agents.schema import AgentProfile, BoundAgentProfile
 from chrys.service.profiles.diagnostics import (
     profile_miss_facts,
     profile_miss_sentence,
@@ -30,7 +30,7 @@ from chrys.service.profiles.diagnostics import (
 from chrys.service.profiles.models.loader import read_profile_dir as read_model_profile_dir
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.resolver import resolve_for_agent, resolve_selectable_profile
-from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
+from chrys.service.profiles.models.schema import BoundModelProfile, ModelProfile, is_model_profile_selectable
 from chrys.service.session.sub_agent_logs import sanitize_base_url_origin
 from chrys.service.workflows.graph import KIND_AGENT, GraphSpec, ManifestError
 from chrys.service.workflows.values import canonical_json
@@ -149,6 +149,14 @@ def admit_manifest(
                 ),
                 node_id=node_id,
             )
+        # The shared registry exposes Chat profiles without their scoped tools.
+        # Workflows cannot run them, even with a native model override.
+        if isinstance(profile, BoundAgentProfile) and profile.binding:
+            raise AdmissionError(
+                REJECT_AGENT_PROFILE_MISSING,
+                f"Node {node_id!r} cannot use plugin agent {profile.name!r}. Select a native agent.",
+                node_id=node_id,
+            )
         model_selector = agent.model
         if profile.acp is not None and not model_selector:
             bindings[node_id] = AgentBinding(node_id, profile, None, agent.instructions_suffix)
@@ -172,6 +180,7 @@ def admit_manifest(
                     node_id=node_id,
                 )
         else:
+            _check_agent_model(node_id, profile)
             model = resolve_for_agent(model_registry, settings, profile)
             if not is_model_profile_selectable(model):
                 # A corrupt model file reads exactly like an unconfigured machine, so
@@ -194,10 +203,44 @@ def admit_manifest(
                     ),
                     node_id=node_id,
                 )
+        if isinstance(model, BoundModelProfile):
+            raise AdmissionError(
+                REJECT_MODEL_UNRESOLVABLE,
+                f"Node {node_id!r} cannot use a plugin model. Select a non-plugin model before starting.",
+                node_id=node_id,
+            )
+        if profile.acp is None:
+            for ref in profile.sub_agents.agents:
+                # A plugin child cannot be resolved through the public registry,
+                # even when the user also enabled it as a standalone agent.
+                if isinstance(ref.profile, str) and ":agent/" in ref.profile.casefold():
+                    raise AdmissionError(
+                        REJECT_AGENT_PROFILE_MISSING,
+                        f"Node {node_id!r} requires plugin sub-agent {ref.profile!r}, which is only available in Chat.",
+                        node_id=node_id,
+                    )
+                child = agent_registry.get(ref.profile)
+                if child is not None and child.acp is None:
+                    _check_agent_model(node_id, child)
         bindings[node_id] = AgentBinding(node_id, profile, model, agent.instructions_suffix)
     return AdmittedManifest(graph, MappingProxyType(bindings))
 
 
+def _check_agent_model(node_id: str, profile: AgentProfile) -> None:
+    # Plugin bindings may be private to Chat. Do not fall back to the parent
+    # or workflow default just because the binding is missing from this registry.
+    if profile.model and ":model/" in profile.model.profile_id.casefold():
+        raise AdmissionError(
+            REJECT_MODEL_UNRESOLVABLE,
+            f"Agent {profile.name!r} in node {node_id!r} requires a non-plugin model.",
+            node_id=node_id,
+        )
+
+
 def _selectable_model_labels(model_registry: ModelProfileRegistry | None) -> list[str]:
     """The labels a caller may pick from, or nothing when no registry was supplied."""
-    return selectable_model_labels(model_registry.list_profiles()) if model_registry is not None else []
+    return (
+        selectable_model_labels(model_registry.list_profiles(include_managed=False))
+        if model_registry is not None
+        else []
+    )

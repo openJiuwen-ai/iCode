@@ -105,7 +105,7 @@ def withdrawn_notice(catalog_name: str) -> str | None:
     """
     if not catalog_name.startswith(EXTENSION_CATALOG_PREFIX):
         return None
-    extension_id, _, name = catalog_name.removeprefix(EXTENSION_CATALOG_PREFIX).partition(".")
+    extension_id, _, name = catalog_name.removeprefix(EXTENSION_CATALOG_PREFIX).rpartition(".")
     return _wrap(extension_id, name, _WITHDRAWN)
 
 

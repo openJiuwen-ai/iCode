@@ -126,6 +126,54 @@ def test_a_typed_name_resolves_to_one_answer_every_entry_acts_on() -> None:
     assert handler.resolve_typed_name("plain text").kind == "none"
 
 
+def test_managed_shortcuts_resolve_aliases_for_the_current_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import create_autospec
+
+    from chrys.foundation.events.types import RuntimeExtensionDetails
+    from chrys.foundation.models.plugins import ComponentRef
+    from chrys.service.plugins import resolver
+    from chrys.service.prompt_shortcuts import load_prompt_shortcuts
+
+    def entry(plugin, uses):
+        pin = SimpleNamespace(component_ref=ComponentRef(plugin, "local", "shortcut/check"))
+        return resolver.ManagedShortcutEntry("check", Path(plugin) / "check.md", "", plugin, pin, uses)
+
+    route = "acme/lint:extension/checks"
+    lint = entry("acme/lint", ((route, ("lint_check",)),))
+    other = entry("acme/review", ())
+    view = SimpleNamespace(shortcuts=(lint, other))
+    monkeypatch.setattr(
+        resolver, "resolve_effective_view", create_autospec(resolver.resolve_effective_view, return_value=view)
+    )
+    screen = make_suggestion_screen()
+    handler = make_suggestion_handler(screen)
+
+    def refresh():
+        handler._prompt_shortcuts_folders = handler._prompt_shortcut_folders()
+        handler._prompt_shortcuts = load_prompt_shortcuts(**handler._prompt_shortcuts_folders)
+
+    refresh()
+    assert handler.resolve_typed_name("/check").shortcut.plugin_pin is other.pin
+    matches = handler._prompt_shortcuts_matching("check")
+    assert {c.name for c in matches} == {"check", other.pin.component_ref.qualified_route}
+    assert all(c.plugin_pin is other.pin for c in matches)
+    view.shortcuts = (lint,)
+    refresh()
+    assert handler._prompt_shortcuts_matching("check") == []
+    for name in ("check", lint.pin.component_ref.qualified_route):
+        typed = handler.resolve_typed_name(f"/{name} file")
+        assert handler.expand_typed_name(typed)
+        assert "lint_check" in screen.notifications[-1]
+    screen.state.runtime.details.extensions = {
+        f"{route}@binding": RuntimeExtensionDetails(binding_id="binding", tools=["lint_check"])
+    }
+    view.shortcuts = (lint, other)
+    refresh()
+    assert handler.resolve_typed_name("/CHECK").shortcut.plugin_pin is lint.pin
+
+
 def test_show_suggestions_titles_popup_per_mode() -> None:
     """The popup border names what is being suggested; files mode names the
     same root the file scanner is scoped to."""

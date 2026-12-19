@@ -214,6 +214,72 @@ async def test_a_workspace_switch_stops_the_old_shortcuts_until_the_new_read_lan
         await wait_for(lambda: chat.text == "Other body\n\ny", pilot=pilot, description="new shortcut expanded")
 
 
+async def test_pending_shortcut_after_agent_change_does_not_select_clear(tmp_path: Path, loader: _GatedLoader) -> None:
+    from chrys.foundation.events.types import RuntimeExtensionDetails
+
+    _global_shortcut("cle", "Review body")
+    app = make_chrys_app(tmp_path / "state")
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, chat = await _ready(pilot)
+        handler = main._suggestions
+        await wait_for(lambda: handler._shortcuts() is not None, pilot=pilot, description="first read landed")
+        loader.held = True
+        main._state.runtime.details.extensions = {"checks": RuntimeExtensionDetails(tools=["lint_check"])}
+        chat.insert("/cle")
+        await wait_for(lambda: _list(main).is_visible, pilot=pilot, description="list open")
+        try:
+            assert handler.resolve_typed_name("/cle").kind == "pending"
+            assert _list(main)._disabled[_list(main)._values.index("clear")]
+            assert _list(main)._highlighted is None
+        finally:
+            loader.release.set()
+        await wait_for(lambda: "/cle" in _shortcut_rows(main), pilot=pilot, description="shortcut loaded")
+        await pilot.press("enter")
+        await wait_for(lambda: chat.text == "Review body", pilot=pilot, description="exact shortcut expanded")
+
+
+@pytest.mark.parametrize("choice", ["automatic", "enter", "tab", "keep", "removed", "click", "cached"])
+async def test_same_folder_refresh_prefers_new_exact_shortcut_unless_user_navigated(
+    tmp_path: Path, loader: _GatedLoader, choice: str
+) -> None:
+    if choice == "cached":
+        _global_shortcut("cle", "Exact body")
+    _global_shortcut("clever", "Other body")
+    app = make_chrys_app(tmp_path / "state")
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, chat = await _ready(pilot)
+        handler = main._suggestions
+        await wait_for(lambda: handler._shortcuts() is not None, pilot=pilot, description="first read landed")
+        if choice in ("removed", "cached"):
+            (get_platform().config_dir / "shortcuts" / "clever.md").unlink()
+        _global_shortcut("cle", "Exact body")
+        loader.held = True
+        try:
+            await _open_list(pilot, main, chat, "/cle")
+            suggestions = _list(main)
+            assert suggestions._values[suggestions._highlighted] == ("/cle" if choice == "cached" else "clear")
+            if choice in ("keep", "removed", "cached"):
+                await pilot.press("down")
+                assert suggestions._values[suggestions._highlighted] == "/clever"
+            if choice == "click":
+                row = suggestions._values.index("/clever")
+                await pilot.click(suggestions, offset=(2, suggestions.gutter.top + row))
+            elif choice != "automatic":
+                await pilot.press("tab" if choice == "tab" else "enter")
+            if choice != "automatic":
+                notice = _STILL_READING_TAB if choice in ("tab", "click") else _STILL_READING
+                await wait_for(lambda: notice in _warnings(app), pilot=pilot, description="refresh notice")
+                assert chat.text == "/cle" and _list_open(main)
+        finally:
+            loader.release.set()
+        await wait_for(lambda: handler._prompt_shortcuts_loading is None, pilot=pilot, description="refresh landed")
+        kept = choice in ("keep", "click")
+        assert suggestions._values[suggestions._highlighted] == ("/clever" if kept else "/cle")
+        await pilot.press("enter")
+        expected = "Other body" if kept else "Exact body"
+        await wait_for(lambda: chat.text == expected, pilot=pilot, description="selected shortcut expanded")
+
+
 async def test_a_refresh_under_unchanged_folders_keeps_the_list_while_it_reads(
     tmp_path: Path, loader: _GatedLoader
 ) -> None:
@@ -278,6 +344,31 @@ async def _sendable(pilot: Pilot, monkeypatch: pytest.MonkeyPatch) -> tuple[Main
     # The harness has no usable model; every send would stop at the model setup dialog.
     monkeypatch.setattr(main, "_model_unconfigured", lambda: False)
     return main, chat
+
+
+@pytest.mark.parametrize("key", ["enter", "tab", "navigate"])
+async def test_missing_qualified_route_does_not_run_a_similar_skill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    app, published = await _app_with_bus(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, chat = await _sendable(pilot, monkeypatch)
+        route = "acme/x:skill/lint"
+        skill = RuntimeSkillDetails(name="lintpro", description="present", qualified_route=route + "pro")
+        main._state.runtime.details = AgentRuntimeDetails(skill_details=[skill])
+        handler = main._suggestions
+        await wait_for(lambda: handler._shortcuts() is not None, pilot=pilot, description="first read landed")
+        await _open_list(pilot, main, chat, "/" + route)
+        await wait_for(lambda: handler._prompt_shortcuts_loading is None, pilot=pilot, description="refresh landed")
+        if key == "navigate":
+            await pilot.press("down", "enter")
+        else:
+            await pilot.press(key)
+        if key == "tab":
+            assert chat.text == f"/{route}pro " and not published.described()
+        else:
+            expected = f"/{route}pro" if key == "navigate" else f"/{route}"
+            assert published.described() == [("UserMessage", expected)]
 
 
 async def _send_with(pilot: Pilot, main: MainScreen, chat: _ChatTextArea, entry: str, text: str) -> None:

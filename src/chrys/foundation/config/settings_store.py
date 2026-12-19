@@ -75,6 +75,7 @@ from chrys.foundation.config.user_settings import (
 )
 from chrys.foundation.config.yaml_store import (
     LOCK_TIMEOUT_SECONDS,
+    YamlPreview,
     project_yaml_write,
     read_yaml_doc_readonly,
     read_yaml_document,
@@ -656,6 +657,7 @@ def load_settings(
     reload_sandbox: bool = False,
     session_scoped_model: bool = False,
     session_default_model: SessionDefaultModel | None = None,
+    user_settings_preview: YamlPreview | None = None,
     **pins: Any,
 ) -> LoadedSettings:
     """Assemble settings from every source, resolving each key downwards.
@@ -681,6 +683,8 @@ def load_settings(
             racing the process pointer.
         session_default_model: What this session settled on earlier; it outranks
             the process pointer. A pin in *pins* outranks it in turn.
+        user_settings_preview: Read the projected user layer without loading the working directory
+            or updating the live document cache.
         **pins: Explicit per-caller values that outrank every source, e.g. a
             session's restored model profile or a frontend's own default.
     """
@@ -716,12 +720,21 @@ def load_settings(
     # must not read the developer's own ``~/.chrys`` *or* the working directory files:
     # hermetic means hermetic, whatever root was passed alongside.
     revision = model_selection_revision() if manual_reload else None
+    # Project settings and discovery notices belong to the actual directory after restoration.
+    if user_settings_preview is not None:
+        workdir = None
     # Resolved once: the layer is read from this directory and the load carries
     # its identity, so a link retargeted during the load cannot pair one
     # folder's values with another folder's identity.
     directory = _resolved_directory(workdir) if workdir is not None else None
     workdir_identity = path_identity(directory) if directory is not None else None
-    file_layers = _read_file_layers(specs, workdir, directory=directory, strict=manual_reload) if env is None else None
+    file_layers = (
+        _read_file_layers(
+            specs, workdir, directory=directory, strict=manual_reload, user_settings_preview=user_settings_preview
+        )
+        if env is None
+        else None
+    )
     # Phase one: the working directory trust domain is audited completely before any
     # winner is chosen, so a working directory value a higher layer shadows still gets
     # its policy verdict and its warning.
@@ -861,6 +874,9 @@ def load_settings(
             else SettingOrigin(layer=Source.DEFAULT),
             exported=source.get(MODEL_POINTER_ENV, "").strip(),
         )
+        # A session-local --model outranks file edits without publishing it to child processes.
+        if not session_scoped_model and session_default_model and session_default_model.origin.layer is Source.CLI:
+            edit = None
         if edit is not None:
             values["model_profile"] = edit.value
             provenance[MODEL_POINTER_KEY] = edit.origin
@@ -997,7 +1013,12 @@ def _resolved_directory(workdir: Path) -> Path:
 
 
 def _read_file_layers(
-    specs: Mapping[str, SettingSpec], workdir: Path | None, *, directory: Path | None, strict: bool = False
+    specs: Mapping[str, SettingSpec],
+    workdir: Path | None,
+    *,
+    directory: Path | None,
+    strict: bool = False,
+    user_settings_preview: YamlPreview | None = None,
 ) -> _FileLayers | None:
     """Read the file-borne layers, or ``None`` before bootstrap froze the env.
 
@@ -1013,7 +1034,7 @@ def _read_file_layers(
     if snapshot is None:
         return None
     yaml_path = user_settings_path()
-    read = read_yaml_document(yaml_path, strict=strict)
+    read = read_yaml_document(yaml_path, strict=strict, preview=user_settings_preview)
     doc = read.doc or {}
     trust_conflicts: list[str] = []
     settings_edit(doc, on_conflict=trust_conflicts.append)

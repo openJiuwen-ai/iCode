@@ -94,11 +94,13 @@ class ActiveSession(SessionResources[SessionRuntimeMetadata]):
         if workspace_plan is not None:
             self.install_workspace(workspace_plan)
         self.agent_profile: AgentProfile | None = None
+        self.restore_requires_plugin_state = False
         # The agent a new session starts on: the launch profile, then the user's
         # own pick (``#``). Survives /new and restore, like the approval mode; a
         # prompt shortcut's switch and a restored session's own agent change only
-        # ``agent_profile``. Empty until the launch profile is known.
-        self.new_session_agent: str = ""
+        # ``agent_profile``. Keep its identity while the plugin is disabled.
+        # A cold restore can start with only an unresolved launch selector.
+        self.launch_agent: AgentProfile | str | None = None
         # A newer turn or primary save supersedes an older in-flight snapshot.
         self.pending_conversation_save: object | None = None
         self.shutting_down: bool = False
@@ -136,6 +138,12 @@ class ActiveSession(SessionResources[SessionRuntimeMetadata]):
         # Monotonic session-level execution validity; invalidated synchronously on
         # shutdown, teardown, reset, or session restore.
         self._execution_validity_latch = ExecutionValidityLatch()
+
+    @property
+    def new_session_agent(self) -> str:
+        if isinstance(self.launch_agent, str):
+            return self.launch_agent
+        return self.launch_agent.name if self.launch_agent is not None else ""
 
     @property
     def execution_validity(self) -> ExecutionValidity:
@@ -185,6 +193,7 @@ class ActiveSession(SessionResources[SessionRuntimeMetadata]):
         self, staged: StagedBuild, *, mutation_tracker: MutationTracker | None, todo_tracker: TodoTracker | None
     ) -> None:
         """Install the session fields belonging to a completed build."""
+        self.restore_requires_plugin_state = False
         self.agent_profile = staged.agent_profile
         self.install_workspace(staged.workspace_plan)
         self.hook_manager = staged.hook_manager
@@ -205,6 +214,7 @@ class ActiveSession(SessionResources[SessionRuntimeMetadata]):
         self._surface_mark = None
         self.reset_spill_quota()
         self.turn_number = 0
+        self.restore_requires_plugin_state = False
         self.runtime_meta = SessionRuntimeMetadata()
         self.mutation_tracker = None
         self.mutation_coordinator = None

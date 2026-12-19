@@ -28,6 +28,7 @@ from chrys.app.tui.widgets.select import Select
 from chrys.app.tui.widgets.workflow import text
 from chrys.app.tui.workspace_text import MORE_REFERENCE_FOLDERS, display_folder, tooltip_folders
 from chrys.foundation.models.workflow_session import WorkflowModelSelection
+from chrys.service.profiles.models.resolver import is_managed_model_id
 from chrys.service.profiles.models.schema import is_model_profile_selectable
 
 if TYPE_CHECKING:
@@ -80,9 +81,15 @@ class WorkflowInputDialog(BaseDialog[WorkflowInputResult]):
         self._recent_paths = recent_paths
         self._changing_directory = False
         self._locale = locale_controller
+        if model is not None and is_managed_model_id(model.profile_id):
+            model = None
         self._model = model
         self._profiles = (
-            [profile for profile in model_registry.list_profiles() if is_model_profile_selectable(profile)]
+            [
+                profile
+                for profile in model_registry.list_profiles(include_managed=False)
+                if is_model_profile_selectable(profile)
+            ]
             if model_registry is not None
             else []
         )
