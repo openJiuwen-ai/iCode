@@ -8,7 +8,7 @@ for targeted pre-snapshotting.
 
 Detection coverage::
 
-    rm, del, Remove-Item, unlink          -> DELETE
+    rm, git rm, del, Remove-Item, unlink  -> DELETE
     mv, git mv, move, Move-Item, rename   -> MOVE
     cp, copy, Copy-Item                   -> CREATE (destination)
     touch, New-Item                       -> CREATE
@@ -51,6 +51,87 @@ _QUOTED = r"""'[^']*'|"(?:\\.|[^"\\])*"|\\."""
 _WINDOWS_QUOTED = r"""'[^']*'|"[^"]*"|\\"""
 
 
+class GitRevision(NamedTuple):
+    cwd: str
+    modes: tuple[str, ...]
+    revision: str
+    paths: list[str]
+    command: str
+
+
+def _worktree_revision(args: list[str], cwd: str, modes: list[str]) -> GitRevision | None:
+    """Recognize literal revisions that may replace clean working files."""
+    if not args or args[0] not in ("restore", "reset", "checkout", "switch"):
+        return None
+    command = args[0]
+    options, paths = args[1:], []
+    if "--" in options:
+        sep = options.index("--")
+        options, paths = options[:sep], options[sep + 1 :]
+    if command == "reset" and "--hard" not in options:
+        return None
+    if (
+        command == "restore"
+        and {"--staged", "-S"}.intersection(options)
+        and not {"-W", "--worktree"}.intersection(options)
+    ):
+        return None
+    revision = ""
+    tokens = iter(options)
+    for token in tokens:
+        if command == "restore" and token in ("-s", "--source"):
+            revision = next(tokens, "")
+        elif command == "restore" and token.startswith("--source="):
+            revision = token.partition("=")[2]
+        elif command == "restore" and token.startswith("-s"):
+            revision = token[2:]
+        elif (command == "checkout" and token in ("-b", "-B")) or (
+            command == "switch" and token in ("-c", "-C", "--create", "--force-create")
+        ):
+            # The new branch name is not the starting revision.
+            if not next(tokens, ""):
+                return None
+        elif (command in ("checkout", "switch") and token in ("-t", "--track", "--track=direct", "--no-track")) or (
+            command == "switch" and (token == "--discard-changes" or token.startswith(("--create=", "--force-create=")))
+        ):
+            continue
+        elif token == "-" and command in ("checkout", "switch") and not revision:
+            # The porcelain shorthand is not a revision understood by diff.
+            revision = "@{-1}"
+        elif token in (
+            "--hard",
+            "--worktree",
+            "-W",
+            "--staged",
+            "-S",
+            "-q",
+            "--quiet",
+            "--detach",
+            "-f",
+            "--force",
+            "--no-overlay",
+        ):
+            continue
+        elif token.startswith("-"):
+            return None
+        elif command == "restore" or (command == "checkout" and revision):
+            paths.append(token)
+        elif not revision:
+            revision = token
+        else:
+            return None
+    if (
+        not revision
+        or revision.startswith("-")
+        or ".." in revision
+        or not re.fullmatch(r"[\w./@~^+-]+|@\{-[1-9]\d*\}", revision)
+    ):
+        return None
+    if command == "restore" and not paths:
+        return None
+    return GitRevision(cwd, tuple(modes), revision, paths, command)
+
+
 @dataclass(slots=True)
 class ShellEvidence:
     """Keep scan priority separate from evidence of the last writer."""
@@ -59,7 +140,20 @@ class ShellEvidence:
     direct_targets: set[str] = field(default_factory=set)
     removed_children: set[str] = field(default_factory=set)
     removals: set[str] = field(default_factory=set)
+    removal_globs: set[str] = field(default_factory=set)
+    git_revisions: list[GitRevision] = field(default_factory=list)
+    git_removals: dict[tuple[str, tuple[str, ...]], set[str]] = field(default_factory=dict)
     metadata: set[str] = field(default_factory=set)
+    link_sources: dict[str, set[str]] = field(default_factory=dict)
+    link_replacements: set[str] = field(default_factory=set)
+    link_copies: set[ShellTransfer] = field(default_factory=set)
+    followed_copies: set[ShellTransfer] = field(default_factory=set)
+    # True when any occurrence follows a command-line directory link.
+    recursive_copies: dict[ShellTransfer, bool] = field(default_factory=dict)
+    dereference_copies: set[ShellTransfer] = field(default_factory=set)
+    recursive_aliases: dict[str, bool] = field(default_factory=dict)
+    input_paths: set[str] = field(default_factory=set)
+    filter_globs: set[str] = field(default_factory=set)
 
 
 class ShellTransfer(NamedTuple):
@@ -164,6 +258,11 @@ class ShellMutationDetector:
                 if lines[-1] == delimiter[2] and delimiter[2] not in lines[:-1]:
                     command = header
         segments = split_with_operators(command, keep_clobber=not windows_paths, backslash_escapes=not windows_paths)
+        # Only expand ordinary rm globs in simple deletion chains. A
+        # preceding move or copy can change which names the glob matches.
+        removal_chain = len(segments) == 1 or all(
+            operator in ("&&", "") and re.match(r"\s*\(*\s*(?:cd|rm|git\s+rm)\s", part) for part, operator in segments
+        )
         type Location = tuple[str, str | None]
 
         evidence = evidence or ShellEvidence()
@@ -177,9 +276,9 @@ class ShellMutationDetector:
             )
 
         def redirects_for(text: str, directory: str) -> str:
-            return cls._strip_redirects(text, directory, targets, windows_paths)
+            return cls._strip_redirects(text, directory, targets, windows_paths, evidence.input_paths)
 
-        def inspect(segment: str, location: Location) -> Location:
+        def inspect(segment: str, location: Location, *, piped: bool) -> Location:
             nonlocal removes_entries, truncated
             resolve_cwd, previous_cwd = location
             start_targets = len(targets)
@@ -225,6 +324,19 @@ class ShellMutationDetector:
                     direct = False
             if cmd_base == "command" and args and not args[0].startswith("-"):
                 cmd_base, args = os.path.basename(args[0]).lower(), args[1:]
+            if not windows_paths and cmd_base in ("sh", "bash") and ">" in segment:
+                # The outer proof can be invalidated by later commands
+                # (e.g. rm of a temporary link). Keep literal inner writes
+                # as scan hints only, without propagating their proof.
+                from chrys.service.mutations.prover import prove_command_outputs
+
+                if body := re.fullmatch(r"(?:/bin/)?(?:ba)?sh\s+-c\s+'([^']*)'\s*", segment):
+                    nested = prove_command_outputs(body[1], resolve_cwd, shell=cmd_base)
+                    targets.extend(
+                        (writer, MutationOp.MODIFY)
+                        for writer in (*nested.proven_outputs, *nested.proven_inplace_edits)
+                        if landing_key(writer) in nested.expected and not os.path.isdir(writer)
+                    )
             if cmd_base == "cd":
                 physical_cd = False
                 while args and args[0] in ("-P", "-L", "--"):
@@ -252,16 +364,76 @@ class ShellMutationDetector:
             command_cwd = resolve_cwd
             git_command = cmd_base == "git"
             if git_command:
-                while len(args) >= 2 and args[0] == "-C":
-                    command_cwd = cls._resolve_shell_path(command_cwd, args[1])
-                    args = args[2:]
-                if args[:1] == ["mv"]:
+                # Preserve pathspec semantics for the bounded ls-files query.
+                # Do not forward configuration or options that change repositories.
+                modes: list[str] = []
+                while args:
+                    flag = args[0]
+                    if flag in ("-C", "-c") and len(args) >= 2:
+                        if flag == "-C":
+                            command_cwd = cls._resolve_shell_path(command_cwd, args[1])
+                        args = args[2:]
+                    elif flag in ("-P", "--no-pager", "-p", "--paginate", "--no-optional-locks"):
+                        args = args[1:]
+                    elif flag in (
+                        "--literal-pathspecs",
+                        "--no-literal-pathspecs",
+                        "--glob-pathspecs",
+                        "--noglob-pathspecs",
+                        "--icase-pathspecs",
+                    ):
+                        modes.append(flag)
+                        args = args[1:]
+                    else:
+                        break
+                if update := _worktree_revision(args, command_cwd, modes):
+                    evidence.git_revisions.append(update)
+                elif args[:1] == ["mv"]:
                     cmd_base, args = "mv", args[1:]
+                elif args[:1] == ["rm"]:
+                    # Even a clean Git blob can differ from the working copy
+                    # (e.g. CRLF). Snapshot the actual entries before deletion.
+                    options = args[1 : args.index("--")] if "--" in args else args[1:]
+                    dry_run = any(opt.startswith("-") and not opt.startswith("--") and "n" in opt for opt in options)
+                    if not dry_run and not {"--cached", "--dry-run"}.intersection(options):
+                        literals = ["--"]
+                        operands = cls._transfer_operands(args[1:])
+                        masks = cls._transfer_operands(cls._glob_masks(segment, args[1:]))
+                        for index, operand in enumerate(operands):
+                            target = cls._resolve_file_path(command_cwd, operand)
+                            if (
+                                "--icase-pathspecs" in modes
+                                or glob.has_magic(operand)
+                                or operand.startswith(":")
+                                or os.path.isdir(target)
+                            ):
+                                # POSIX expands an unquoted wildcard before
+                                # Git applies its literal pathspec options.
+                                options_key = tuple(modes)
+                                if (
+                                    not windows_paths
+                                    and len(operands) == len(masks)
+                                    and operand == masks[index]
+                                    and glob.has_magic(operand)
+                                    and ("--literal-pathspecs" in modes or "--noglob-pathspecs" in modes)
+                                ):
+                                    options_key = ("--glob-pathspecs",)
+                                evidence.git_removals.setdefault((command_cwd, options_key), set()).add(operand)
+                            else:
+                                literals.append(operand)
+                        cmd_base, args = "rm", literals
 
             if cmd_base == "ln":
                 operands = cls._transfer_operands(args)
+                options = args[: args.index("--")] if "--" in args else args
+                may_replace = any(
+                    a == "--force" or (a.startswith("-") and not a.startswith("--") and "f" in a) for a in options
+                )
+                no_follow = any(
+                    a in ("--no-dereference", "--no-target-directory") or re.match(r"^-[^-]*[hnT]", a) for a in options
+                )
                 is_symbolic = any(
-                    a == "--symbolic" or (a.startswith("-") and not a.startswith("--") and "s" in a) for a in args
+                    a == "--symbolic" or (a.startswith("-") and not a.startswith("--") and "s" in a) for a in options
                 )
                 if not is_symbolic:
                     if len(operands) == 1:
@@ -286,13 +458,16 @@ class ShellMutationDetector:
                     # ln can replace the named entry or create a child
                     # inside it. With no destination it uses the cwd.
                     target = Path(operands[-1])
+                    replace_only = None
                     if len(operands) == 1:
                         candidates = [(Path(command_cwd) / target.name, target)]
                     else:
-                        dest = Path(cls._resolve_file_path(command_cwd, operands[-1]))
-                        candidates = [(dest / Path(arg).name, Path(arg)) for arg in operands[:-1]]
+                        destination = Path(cls._resolve_file_path(command_cwd, operands[-1]))
+                        candidates = [(destination / Path(arg).name, Path(arg)) for arg in operands[:-1]]
                         if target.name not in ("", "..") and len(operands) == 2:
-                            candidates.append((dest, Path(operands[0])))
+                            candidates.append((destination, Path(operands[0])))
+                            if no_follow and not operands[-1].endswith("/") and destination.is_symlink():
+                                replace_only = destination
                     for path, referent in candidates:
                         link = Path(landing_key(str(path)))
                         # A previous link can change the spelling of the parent.
@@ -301,6 +476,12 @@ class ShellMutationDetector:
                         # Resolve relative targets at the link, even if a later
                         # command removes the alias before the after-scan.
                         physical = Path(entry_display_path(str(path)))
+                        if may_replace and (replace_only is None or path == replace_only):
+                            evidence.link_replacements.add(str(path))
+                        # A moved symlink keeps its text and is interpreted
+                        # relative to its new parent. Hard links bind at ln.
+                        origin = referent if is_symbolic else Path(command_cwd) / referent
+                        evidence.link_sources.setdefault(str(path), set()).add(str(origin))
                         for key in (link, Path(landing_key(str(physical)))):
                             links.setdefault(key, set()).add(physical.parent / referent)
                 return location
@@ -314,11 +495,40 @@ class ShellMutationDetector:
                 evidence.removals.update(
                     cls._resolve_file_path(command_cwd, arg) for arg in cls._transfer_operands(args)
                 )
-            if cmd_base == "rm" and not windows_paths and transfers:
-                operands = cls._transfer_operands(args)
-                masks = cls._transfer_operands(cls._glob_masks(segment, args))
+            filter_args = None
+            if not git_command and not windows_paths and (piped or len(targets) > start_targets):
+                from chrys.service.mutations.prover import filter_operands
+
+                filter_args = filter_operands(cmd_base, args)
+            if (cmd_base == "rm" or filter_args) and not git_command and not windows_paths:
+                masks = cls._glob_masks(segment, args)
+                if filter_args:
+                    # Input observations survive pipelines. They provide no
+                    # evidence about which process wrote the final output.
+                    operands = filter_args
+                    masks = masks[-len(operands) :]
+                    evidence.input_paths.update(
+                        cls._resolve_file_path(command_cwd, arg)
+                        for arg, mask in zip(operands, masks, strict=True)
+                        if not glob.has_magic(mask) and not any(c in arg for c in "$`{}")
+                    )
+                else:
+                    operands, masks = cls._transfer_operands(args), cls._transfer_operands(masks)
                 for arg, mask in zip(operands, masks, strict=True):
-                    if os.path.basename(mask) == "*":
+                    # Only removals require a literal parent. Input hints never authorize writes.
+                    parent, leaf = os.path.split(arg)
+                    if (
+                        (filter_args or (removal_chain and cmd_name == "rm" and segment_text == segment))
+                        and not truncated
+                        and arg == mask
+                        and (glob.has_magic(leaf) or glob.has_magic(parent))
+                        and (filter_args or not glob.has_magic(parent))
+                        and not any(c in arg for c in "$`{}[")
+                        and "**" not in arg
+                    ):
+                        patterns = evidence.filter_globs if filter_args else evidence.removal_globs
+                        patterns.add(cls._resolve_file_path(command_cwd, arg))
+                    if not filter_args and transfers and os.path.basename(mask) == "*":
                         evidence.removed_children.add(os.path.realpath(os.path.join(command_cwd, os.path.dirname(arg))))
 
             start = len(transfers)
@@ -379,6 +589,43 @@ class ShellMutationDetector:
                             transfers.append(
                                 item._replace(destination=str(target / dst.relative_to(parent)), may_redirect=True)
                             )
+            # Match the final transfers, including any link redirects above.
+            if cmd_base == "cp":
+                options = args[: args.index("--")] if "--" in args else args
+                recursive = any(a in ("--archive", "--recursive") or re.match(r"^-[^-]*[aRr]", a) for a in options)
+                # The last link option wins, including in nonrecursive copies.
+                follow = "P" if recursive else "L"
+                for option in options:
+                    if option in ("--archive", "--no-dereference", "--dereference"):
+                        follow = "L" if option == "--dereference" else "P"
+                    elif re.match(r"^-[^-]", option):
+                        for flag in option[1:]:
+                            if flag in "HLPad":
+                                follow = "P" if flag in "ad" else flag
+                if recursive:
+                    for item in transfers[start:]:
+                        if not (item.contents or follow in "HL"):
+                            evidence.recursive_copies.setdefault(item, False)
+                            continue
+                        evidence.recursive_copies[item] = True
+                        if follow == "L":
+                            evidence.dereference_copies.add(item)
+                        if item.pattern:
+                            continue
+                        referents = links.get(Path(landing_key(item.source)))
+                        if referents and len(referents) == 1 and not os.path.lexists(item.source):
+                            alias = str(next(iter(referents)))
+                        elif not item.contents and os.path.islink(item.source):
+                            alias = item.source
+                        else:
+                            continue
+                        evidence.recursive_aliases[alias] = follow == "L" or evidence.recursive_aliases.get(
+                            alias, False
+                        )
+                if follow in "HL":
+                    evidence.followed_copies.update(transfers[start:])
+                if recursive or follow == "P":
+                    evidence.link_copies.update(transfers[start:])
             return location
 
         # Carry both exit possibilities until the next operator selects
@@ -428,7 +675,7 @@ class ShellMutationDetector:
                             if len(ends) == len(subshells):
                                 break
             body = segment[: ends[0]].rstrip() if ends else segment
-            changed = [inspect(body, location) for location in active]
+            changed = [inspect(body, location, piped=operator == "|") for location in active]
             for i, end in enumerate(ends):
                 active, success, failure, previous = subshells.pop()
                 changed = active
@@ -651,11 +898,11 @@ class ShellMutationDetector:
     ) -> list[tuple[str, MutationOp]]:
         """Extract mutation targets from a parsed command + args."""
         results: list[tuple[str, MutationOp]] = []
-        # Filter out flags (tokens starting with -)
-        file_args = [a for a in args if not a.startswith("-")]
+        # Empty operands (e.g. the BSD sed -i '' suffix) never name the cwd.
+        file_args = [a for a in args if a and not a.startswith("-")]
 
         if cmd in cls._DELETE_CMDS:
-            results.extend((cls._resolve_file_path(cwd, f), MutationOp.DELETE) for f in file_args)
+            results.extend((cls._resolve_file_path(cwd, f), MutationOp.DELETE) for f in cls._transfer_operands(args))
 
         elif cmd in cls._MOVE_CMDS or cmd in cls._COPY_CMDS:
             file_args = cls._transfer_operands(args)
@@ -671,7 +918,8 @@ class ShellMutationDetector:
                 move = cmd in cls._MOVE_CMDS
                 src = os.path.join(cwd, argument)
                 contents = not move and (
-                    os.path.basename(src.rstrip(os.sep)) == "." or (get_platform().is_macos and src.endswith(os.sep))
+                    os.path.basename(src.rstrip(os.sep + "/")) == "."
+                    or (get_platform().is_macos and src.endswith(os.sep))
                 )
                 resolved_src = os.path.normpath(src) if pattern else cls._resolve_file_path(cwd, argument)
                 results.extend(cls._transfer_targets(resolved_src, dst, dst_raw, move, transfers, pattern, contents))
@@ -755,6 +1003,7 @@ class ShellMutationDetector:
         cwd: str,
         targets: list[tuple[str, MutationOp]],
         windows_paths: bool,
+        input_paths: set[str],
     ) -> str:
         """Keep output targets but never feed a redirect to mv/cp as an operand."""
         if ">" not in segment and "<" not in segment:
@@ -780,6 +1029,10 @@ class ShellMutationDetector:
                         targets.append((ShellMutationDetector._resolve_file_path(cwd, filename), MutationOp.MODIFY))
                     return " "
                 if "<" in op:
+                    # A redirected input may expose an edit to an earlier
+                    # file-tool output. Never treat it as a writer.
+                    if not windows_paths and op in ("<", "0<") and filename and not glob.has_magic(filename):
+                        input_paths.add(ShellMutationDetector._resolve_file_path(cwd, filename))
                     return " "
                 # Bash also uses >& for a file when redirecting both output streams.
                 if op.endswith(">&") and (

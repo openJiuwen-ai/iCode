@@ -30,6 +30,8 @@ from chrys.service.mutations.types import (
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from chrys.service.mutations.types import FileSnapshot, RestoreResult
+
 
 # ===========================================================================
 # MutationTracker — before/after snapshot capture
@@ -823,6 +825,384 @@ class TestFailedShellOperations:
 class TestMutationTrackerRollback:
     """Rollback, remove_turn, and clear operations."""
 
+    @pytest.mark.parametrize("move", [False, True])
+    @pytest.mark.parametrize("changed_source", [False, True])
+    def test_restart_projection_checks_dependencies_without_applying(
+        self, tmp_path: Path, move: bool, changed_source: bool
+    ) -> None:
+        from chrys.foundation.platform import get_platform
+
+        source, target, extra = (tmp_path / name for name in ("source", "target", "extra"))
+        source.write_bytes(b"original")
+        target.write_bytes(b"old")
+        tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+        tracker.start_turn(1)
+        tracker.pre_snapshot([str(source), str(target), str(extra)])
+        if move:
+            source.replace(target)
+            tracker.record(str(source), MutationOp.DELETE, MutationSource.SHELL, "move")
+        else:
+            target.write_bytes(source.read_bytes())
+        landing = tracker.record(str(target), MutationOp.MODIFY, MutationSource.SHELL, "shell")
+        assert landing is not None
+        if move:
+            landing.move_sources = (str(source),)
+        else:
+            landing.copy_source = str(source)
+        extra.write_bytes(b"output")
+        tracker.record(str(extra), MutationOp.CREATE, MutationSource.SHELL, "other")
+        if changed_source:
+            source.write_bytes(b"manual edit")
+        plan = tracker.get_rollback_plan()
+        contents = tracker.prepare_rollback(plan)
+        assert contents is not None and plan.displaced_outputs(None)
+        before = tracker.serialize()
+        projected = tracker.projected_restores(plan, None, contents)
+        assert tracker.serialize() == before
+        assert target.read_bytes() == b"original" and extra.read_bytes() == b"output"
+        if changed_source:
+            assert source.read_bytes() == b"manual edit"
+        else:
+            assert source.exists() is not move
+        assert not (get_platform().config_dir / "rollback-recovery").exists()
+        expected = {str(extra)} if changed_source else plan.paths
+        assert set(dict(projected)) == expected
+        results = tracker.rollback_turns({1}, plan=plan, blob_contents=contents)
+        assert {row.path for row in results if row.ok} == expected
+
+    @pytest.mark.parametrize(
+        ("operation", "selection", "edited"),
+        [
+            ("move", "full", "none"),
+            ("move", "full", "destination"),
+            ("move", "source", "none"),
+            ("move", "source", "destination"),
+            ("move", "source", "source"),
+            ("move", "source", "unreadable"),
+            ("write", "full", "none"),
+            ("write", "full", "destination"),
+            ("write", "source", "none"),
+            ("write", "source", "destination"),
+        ],
+    )
+    def test_shell_output_across_rollbacks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str, selection: str, edited: str
+    ) -> None:
+        source, destination = tmp_path / "source", tmp_path / "destination"
+        source.write_bytes(b"original")
+        tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+        tracker.start_turn(1)
+        create = tracker.record(str(destination), MutationOp.CREATE, MutationSource.WRITE_FILE, "create")
+        assert create is not None
+        destination.write_bytes(b"created")
+        tracker.record_after(create, settled=True)
+        snapshots = tracker.serialize()["snapshots"]
+
+        tracker.start_turn(2)
+        tracker.pre_snapshot([str(source), str(destination)])
+        if operation == "move":
+            source.replace(destination)
+        else:
+            source.unlink()
+            destination.write_bytes(b"shell")
+        tracker.record(str(source), MutationOp.DELETE, MutationSource.SHELL, "shell")
+        landing = tracker.record(str(destination), MutationOp.MODIFY, MutationSource.SHELL, "shell")
+        assert landing is not None
+        if operation == "move":
+            landing.move_sources = (str(source),)
+        if edited == "destination":
+            destination.write_bytes(b"manual edit")
+        if edited == "source":
+            restore = tracker.store.restore
+
+            def edit_after_restore(
+                snapshot: FileSnapshot, *, content: bytes | None = None, before_write: Callable[[], None] | None = None
+            ) -> RestoreResult:
+                result = restore(snapshot, content=content, before_write=before_write)
+                if result.ok and snapshot.path == str(source):
+                    source.write_bytes(b"later edit")
+                return result
+
+            monkeypatch.setattr(tracker.store, "restore", edit_after_restore)
+        if edited == "unreadable":
+
+            def fail_check(group: list[FileSnapshot]) -> bool:
+                raise OSError("cannot recheck the restored source")
+
+            monkeypatch.setattr(tracker.store, "versions_present", fail_check)
+
+        checkpoint = tracker.protect_checkpoint(1, snapshots)
+        assert checkpoint.temporary
+        plan = tracker.get_rollback_plan()
+        selected = {str(source)} if selection == "source" else None
+        results = tracker.rollback_turns({2}, plan=plan, only_paths=selected)
+        assert {result.path for result in results if not result.ok} == (
+            {str(destination)} if edited == "destination" and selection == "full" else set()
+        )
+        assert source.read_bytes() == (b"later edit" if edited == "source" else b"original")
+        released = checkpoint.released_keys(results)
+        protected = edited != "none" or (selection == "source" and operation == "write")
+        assert bool(released) is not protected
+        reopened = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+        reopened.rollback_turns({1})
+        if protected:
+            expected = {
+                "destination": b"manual edit",
+                "source": b"original",
+                "unreadable": b"original",
+                "none": b"shell",
+            }
+            assert destination.read_bytes() == expected[edited]
+        else:
+            assert not destination.exists()
+
+    @pytest.mark.parametrize("tool", ["write_file", "edit_file"])
+    async def test_same_turn_file_tool_displaces_intervening_link(self, tmp_path: Path, tool: str) -> None:
+        from pathlib import Path
+
+        from chrys.service.mutations.pipeline import (
+            finalize_mutation_tracking,
+            observe_file_writes,
+            prepare_mutation_tracking,
+        )
+        from chrys.service.tools.builtins.filesystem import _edit_file_impl, _write_file_impl
+        from tests.support.symlinks import symlink_or_skip
+
+        path = tmp_path / "out"
+        target = tmp_path / "agent"
+        target.write_bytes(b"old")
+        tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+        tracker.start_turn(1)
+        create = tracker.record(str(path), MutationOp.CREATE, MutationSource.WRITE_FILE, "create")
+        assert create is not None
+        path.write_bytes(b"agent")
+        tracker.record_after(create, settled=True)
+        path.unlink()
+        symlink_or_skip(path, Path("agent"))
+        if tool == "edit_file":
+            tracker.reset_file_cache()
+        ctx = await prepare_mutation_tracking(tracker, tool, {"path": str(path)}, "edit", False, str(tmp_path))
+        with observe_file_writes(ctx, tracker, tool, "edit"):
+            if tool == "write_file":
+                _write_file_impl(str(path), "changed", overwrite=True)
+            else:
+                _edit_file_impl(str(path), "old", "changed")
+        await finalize_mutation_tracking(tracker, ctx, "edit")
+        assert not path.is_symlink() and path.read_bytes() == b"changed"
+        assert target.read_bytes() == b"old"
+        tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+        (saved,) = tracker.get_rollback_plan().recovery_snapshots
+        assert saved.path == str(path) and saved.is_symlink and tracker.store.read_content(saved) == b"agent"
+
+    @pytest.mark.parametrize("tool", ["write_file", "edit_file", "denied"])
+    async def test_file_tool_replaces_a_link_with_identical_target_text(self, tmp_path: Path, tool: str) -> None:
+        from pathlib import Path
+
+        from chrys.service.mutations.pipeline import (
+            finalize_mutation_tracking,
+            observe_file_writes,
+            prepare_mutation_tracking,
+        )
+        from chrys.service.tools.builtins.filesystem import _edit_file_impl, _write_file_impl
+        from tests.support.symlinks import symlink_or_skip
+
+        path, target = tmp_path / "out", tmp_path / "agent"
+        target.write_bytes(b"old")
+        symlink_or_skip(path, Path("agent"))
+        tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+        tracker.start_turn(1)
+        if tool == "denied":
+            edit = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, "denied")
+            assert edit is not None
+            tracker.settle_unexecuted(edit)
+        else:
+            ctx = await prepare_mutation_tracking(tracker, tool, {"path": str(path)}, "edit", False, str(tmp_path))
+            with observe_file_writes(ctx, tracker, tool, "edit"):
+                if tool == "write_file":
+                    _write_file_impl(str(path), "agent", overwrite=True)
+                else:
+                    _edit_file_impl(str(path), "old", "agent")
+            await finalize_mutation_tracking(tracker, ctx, "edit")
+            assert not path.is_symlink() and path.read_bytes() == b"agent"
+
+        tracker.cleanup_unused_snapshots()
+        tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+        if tool == "denied":
+            assert not tracker.get_session_file_summary()
+            assert not tracker.get_rollback_plan().paths
+        else:
+            assert not tracker.get_session_file_summary()[str(path)].is_net_zero
+            assert tracker.get_rollback_plan().paths == {str(path)}
+            (result,) = tracker.rollback_turns({1})
+            assert result.changed
+        assert path.readlink() == Path("agent") and target.read_bytes() == b"old"
+
+    def test_unselected_shell_landing_only_blocks_older_snapshots(self, tmp_path: Path) -> None:
+        tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+        older = tmp_path / "older"
+        newer = tmp_path / "newer"
+
+        def write(path: Path, turn: int) -> None:
+            tracker.start_turn(turn)
+            operation = MutationOp.MODIFY if path.exists() else MutationOp.CREATE
+            row = tracker.record(str(path), operation, MutationSource.WRITE_FILE, str(turn))
+            assert row is not None
+            path.write_bytes(b"file tool")
+            tracker.record_after(row, settled=True)
+
+        write(older, 1)
+        tracker.start_turn(2)
+        tracker.pre_snapshot([str(older), str(newer)])
+        for path, op in ((older, MutationOp.MODIFY), (newer, MutationOp.CREATE)):
+            path.write_bytes(b"shell")
+            tracker.record(str(path), op, MutationSource.SHELL, "shell")
+        write(newer, 3)
+        plan = tracker.get_rollback_plan_for_turns({1, 3})
+        assert plan.exclusions == [(str(older), RollbackExclusionReason.UNVERIFIED_CONTENT)]
+        assert plan.paths == {str(newer)}
+        tracker.rollback_turns({1, 3}, plan=plan)
+        assert older.read_bytes() == newer.read_bytes() == b"shell"
+
+    def test_first_unchanged_write_preserves_user_edit_before_later_shell_write(self, tmp_path: Path) -> None:
+        from pathlib import Path
+
+        path = tmp_path / "out"
+        path.write_bytes(b"original")
+        tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+        tracker.start_turn(1)
+        write = tracker.record(str(path), MutationOp.MODIFY, MutationSource.WRITE_FILE, "rewrite")
+        assert write is not None
+        path.write_bytes(b"original")
+        tracker.record_after(write, settled=True)
+        assert write.proves_no_change
+
+        path.write_bytes(b"user draft")
+        tracker.start_turn(2)
+        tracker.pre_snapshot([str(path)])
+        path.write_bytes(b"shell output")
+        tracker.record(str(path), MutationOp.MODIFY, MutationSource.SHELL, "replace")
+        tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+        recovery: list[str] = []
+        (result,) = tracker.rollback_turns({1, 2}, recovery_paths=recovery)
+        assert result.changed and path.read_bytes() == b"original"
+        assert any(p.read_bytes() == b"user draft" for folder in recovery for p in Path(folder).glob("[0-9]*"))
+
+    @pytest.mark.parametrize("scope", ["earlier", "together", "sequential", "checkpoint"])
+    @pytest.mark.parametrize("source", [MutationSource.SHELL, MutationSource.WRITE_FILE, MutationSource.EDIT_FILE])
+    @pytest.mark.parametrize("version", ["draft", "link", "unchanged"])
+    def test_intervening_version_across_turns(
+        self, tmp_path: Path, scope: str, source: MutationSource, version: str
+    ) -> None:
+        import json
+        from pathlib import Path
+
+        from tests.support.symlinks import symlink_or_skip
+
+        path = tmp_path / "out"
+        tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+        tracker.start_turn(1)
+        create = tracker.record(str(path), MutationOp.CREATE, MutationSource.WRITE_FILE, "create")
+        assert create is not None
+        path.write_bytes(b"agent")
+        tracker.record_after(create, settled=True)
+        checkpoint = tracker.serialize()
+        if version == "link":
+            path.unlink()
+            # Same digest as the regular file, but a different directory entry.
+            symlink_or_skip(path, Path("agent"))
+        elif version == "draft":
+            path.write_bytes(b"user draft")
+        tracker.start_turn(2)
+        edit = None
+        if source == MutationSource.SHELL:
+            tracker.pre_snapshot([str(path)])
+        else:
+            edit = tracker.record(str(path), MutationOp.MODIFY, source, "replace")
+            assert edit is not None
+        unchanged = source is MutationSource.EDIT_FILE
+        if unchanged:
+            # A failed edit or identical rewrite still observed the user's version.
+            assert edit is not None
+            if version == "link":
+                tracker.settle_unexecuted(edit)
+            else:
+                path.write_bytes(path.read_bytes())
+                tracker.record_after(edit, settled=True)
+            assert edit.proves_no_change
+        else:
+            path.unlink()
+            path.write_bytes(b"new output")
+            if edit is None:
+                tracker.record(str(path), MutationOp.MODIFY, source, "replace")
+            else:
+                tracker.record_after(edit, settled=True)
+        tracker = MutationTracker.deserialize(json.loads(json.dumps(tracker.serialize())), tracker.store)
+        if scope == "together":
+            recovery: list[str] = []
+            tracker.rollback_turns({1, 2}, recovery_paths=recovery)
+            assert not path.exists() and not path.is_symlink()
+            versions = {
+                ((Path(folder) / key).read_bytes(), entry.get("is_symlink", False))
+                for folder in recovery
+                for key, entry in json.loads((Path(folder) / "index.json").read_bytes()).items()
+            }
+            if version == "link":
+                assert (b"agent", True) in versions
+            elif version == "draft":
+                assert (b"user draft", False) in versions
+            else:
+                assert (b"agent", False) not in versions
+            return
+        if scope != "earlier":
+            guards = tracker.protect_checkpoint(1, checkpoint["snapshots"])
+            results = tracker.rollback_turns({2})
+            if unchanged:
+                assert not results
+            else:
+                assert len(results) == 1 and results[0].changed
+            for key in guards.released_keys(results):
+                checkpoint["snapshots"][key].pop("from_before_unbacked_move")
+            state = checkpoint if scope == "checkpoint" else tracker.serialize()
+            tracker = MutationTracker.deserialize(json.loads(json.dumps(state)), tracker.store)
+        tracker.rollback_turns({1})
+        if scope == "earlier" and not unchanged:
+            assert path.read_bytes() == b"new output"
+        elif version == "link":
+            assert path.readlink() == Path("agent")
+        elif version == "draft":
+            assert path.read_bytes() == b"user draft"
+        else:
+            assert not path.exists()
+
+    @pytest.mark.parametrize("sequential", [False, True])
+    def test_second_denied_edit_observes_a_link_with_the_same_digest(self, tmp_path: Path, sequential: bool) -> None:
+        from pathlib import Path
+
+        from tests.support.symlinks import symlink_or_skip
+
+        tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+        path = tmp_path / "out"
+        (tmp_path / "agent").write_bytes(b"target")
+        tracker.start_turn(1)
+        create = tracker.record(str(path), MutationOp.CREATE, MutationSource.WRITE_FILE, "create")
+        assert create is not None
+        path.write_bytes(b"agent")
+        tracker.record_after(create, settled=True)
+        tracker.start_turn(2)
+        for call in ("first", "second"):
+            if call == "second":
+                path.unlink()
+                symlink_or_skip(path, Path("agent"))
+            edit = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, call)
+            assert edit is not None
+            tracker.settle_unexecuted(edit)
+
+        tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+        if sequential:
+            tracker.rollback_turns({2})
+        tracker.rollback_turns({1})
+        assert path.readlink() == Path("agent")
+
     def test_rollback_restores_modified_file(self, tmp_path: Path) -> None:
         """Rolling back one turn restores the file to its pre-turn state."""
         f = tmp_path / "code.py"
@@ -1405,23 +1785,65 @@ class TestUnexecutedFileMutations:
         assert tracker.store.read_blob(following.before_hash) == b"user changed this"
         assert tracker.store.read_blob(denied.after_hash) == b"original"
 
-    def test_denial_after_real_edit_keeps_turn_and_session_endpoints(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("next_turn", [False, True])
+    @pytest.mark.parametrize("outcome", ["denied", "failed", "failed_binary", "applied"])
+    def test_only_a_real_edit_can_replace_a_shell_output(self, tmp_path: Path, next_turn: bool, outcome: str) -> None:
+        target = tmp_path / "file.txt"
+        tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+        tracker.start_turn(1)
+        target.write_bytes(b"created")
+        tracker.record(str(target), MutationOp.CREATE, MutationSource.SHELL, "create")
+        manual = b"\x89PNG\r\n\x1a\n" if outcome == "failed_binary" else b"manual edit"
+        target.write_bytes(manual)
+        if next_turn:
+            tracker.start_turn(2)
+        edit = tracker.record(str(target), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+        assert edit is not None
+        if outcome == "denied":
+            tracker.settle_unexecuted(edit)
+        else:
+            if outcome == "applied":
+                target.write_bytes(b"updated")
+            tracker.record_after(edit, settled=True)
+
+        reopened = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+        (result,) = reopened.rollback_turns({1, 2} if next_turn else {1})
+        if outcome == "applied":
+            assert result.changed and not target.exists()
+        else:
+            assert not result.ok
+            assert target.read_bytes() == manual
+
+    @pytest.mark.parametrize("later_turn", [False, True])
+    @pytest.mark.parametrize("observed", ["B", "A", "draft"])
+    @pytest.mark.parametrize("interrupted", [False, True])
+    def test_observation_after_real_edit_keeps_turn_and_session_endpoints(
+        self, tmp_path: Path, later_turn: bool, observed: str, interrupted: bool
+    ) -> None:
         target = tmp_path / "file.txt"
         target.write_text("A", encoding="utf-8")
         tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
         tracker.start_turn(1)
         edited = tracker.record(str(target), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edited")
         target.write_text("B", encoding="utf-8")
-        tracker.record_after(edited)
-        denied = tracker.record(str(target), MutationOp.MODIFY, MutationSource.EDIT_FILE, "denied")
-        assert denied is not None
-        tracker.settle_unexecuted(denied)
+        tracker.record_after(edited, settled=True)
+        if later_turn:
+            tracker.start_turn(2)
+        target.write_text(observed, encoding="utf-8")
+        attempt = tracker.record(str(target), MutationOp.MODIFY, MutationSource.EDIT_FILE, "attempt")
+        assert attempt is not None
+        if interrupted:
+            tracker.record_after(attempt, settled=False)
+        else:
+            tracker.settle_unexecuted(attempt)
+        target.write_text("B", encoding="utf-8")
+        tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
 
         for summary in (tracker.get_turn_file_summary(1), tracker.get_session_file_summary()):
             assert list(summary) == [str(target)]
             assert tracker.store.read_blob(summary[str(target)].before) == b"A"
             assert tracker.store.read_blob(summary[str(target)].after) == b"B"
-        assert tracker.get_file_edit_snapshots() == [("A", "B"), ("B", "B")]
+        assert tracker.get_file_edit_snapshots() == [("A", "B"), (observed, observed)]
 
     @pytest.mark.parametrize("provenance", list(MutationProvenance))
     @pytest.mark.parametrize("contested", [False, True])
@@ -1491,3 +1913,67 @@ class TestUnexecutedFileMutations:
 
         assert plan.paths == {str(source), str(destination)}
         assert plan.exclusions == []
+
+
+@pytest.mark.parametrize("case", ["equivalent", "distinct"])
+def test_checkpoint_only_releases_the_confirmed_shell_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from chrys.service.mutations import tracker as tracker_module
+
+    root = tmp_path.resolve()
+    if case == "equivalent":
+        original, written, other = root / "Σ.txt", root / "ς.txt", root / "other"
+    else:
+        # Model two distinct names sharing the coarse case-folded lookup key.
+        original = written = root / "twin-a"
+        other = root / "twin-b"
+        fold = tracker_module.landing_key
+        monkeypatch.setattr(tracker_module, "landing_key", lambda name: fold(name.replace("twin-b", "twin-a")))
+
+    tracker = MutationTracker(SnapshotStore(root / "session"))
+    tracker.start_turn(1)
+    created = tracker.record(str(original), MutationOp.CREATE, MutationSource.WRITE_FILE, "create")
+    assert created is not None
+    original.write_bytes(b"created")
+    if not written.exists() or not written.samefile(original):
+        pytest.skip("volume treats sigma spellings as distinct")
+    tracker.record_after(created, settled=True)
+    snapshots = tracker.serialize()["snapshots"]
+    other.write_bytes(b"original")
+
+    tracker.start_turn(2)
+    tracker.pre_snapshot([str(written), str(other)])
+    for path in (written, other):
+        path.write_bytes(b"shell")
+        tracker.record(str(path), MutationOp.MODIFY, MutationSource.SHELL, "shell")
+    written.write_bytes(b"user edit")
+    checkpoint = tracker.protect_checkpoint(1, snapshots)
+    results = tracker.rollback_turns({2}, only_paths={str(other)})
+    assert other.read_bytes() == b"original"
+    assert checkpoint.temporary and not checkpoint.released_keys(results)
+    MutationTracker.deserialize(tracker.serialize(), tracker.store).rollback_turns({1})
+    assert original.read_bytes() == b"user edit"
+
+
+def test_empty_selection_only_guards_verified_aliases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from chrys.service.mutations import tracker as tracker_module
+
+    first, second = tmp_path / "twin-a", tmp_path / "twin-b"
+    # Simulate a filesystem where a folded name collides but the entries differ.
+    fold = tracker_module.spelling_key
+    monkeypatch.setattr(tracker_module, "spelling_key", lambda name: fold(name.replace("twin-b", "twin-a")))
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    for path in (first, second):
+        created = tracker.record(str(path), MutationOp.CREATE, MutationSource.WRITE_FILE, "create")
+        assert created is not None
+        path.write_bytes(b"created")
+        tracker.record_after(created, settled=True)
+    snapshots = tracker.serialize()["snapshots"]
+    tracker.start_turn(2)
+    tracker.pre_snapshot([str(first)])
+    first.write_bytes(b"shell")
+    tracker.record(str(first), MutationOp.MODIFY, MutationSource.SHELL, "shell")
+    tracker.protect_checkpoint(1, snapshots)
+    assert {s["path"] for s in snapshots.values() if s.get("from_before_unbacked_move")} == {str(first)}

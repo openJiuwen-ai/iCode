@@ -119,6 +119,10 @@ ACCOUNTED_FILE_CALLS = {
         "service/tools/builtins/filesystem.py",
         "publish_file_no_replace",
     ): "create-only publication checks os.link and the native exclusive rename in patches.py",
+    (
+        "service/mutations/store.py",
+        "publish_file_no_replace",
+    ): "rollback publishes a staged file through the same link and exclusive rename hooks in patches.py",
     ("service/profiles/reload.py", "publish_file_no_replace"): "agent profiles in iCode's config folder",
     (
         "service/profiles/agents/prompt_migration.py",

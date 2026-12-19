@@ -29,6 +29,7 @@ from chrys.kernel.tools import tool
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.agent_middleware.events.sub_agent_events import SubAgentEventMiddleware
 from chrys.service.analytics import Precision, TrajectoryAnalyzer
+from chrys.service.analytics.export import perfetto_trace
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.hooks.events import HookEvent
 from chrys.service.hooks.manager import HookManager
@@ -37,7 +38,6 @@ from chrys.service.profiles.agents.schema import ApprovalConfig
 from chrys.service.trajectory.session import SessionStartInfo, SessionTrajectory, trajectory_events_path
 from tests.kernel._fakes import InvariantCheckedToolLoopLayer, _ScriptedClient, _WireRetryPolicy
 from tests.service.analytics._events import NS, EventLog, measurement
-from tests.service.analytics._workflow_trace import perfetto_workflow_slices as _perfetto_workflow_slices
 
 
 class _TracedScriptedClient(_ScriptedClient):
@@ -92,6 +92,13 @@ class _TracedScriptedClient(_ScriptedClient):
                 trace.finished(outcome="success")
 
         return ResponseStream(_drive_stream(), finalizer=ChatResponse.from_updates)
+
+
+def _perfetto_workflow_slices(analysis, samples) -> list[dict]:
+    payload = perfetto_trace(analysis, samples)
+    events = payload["traceEvents"]
+    assert isinstance(events, list)
+    return [ev for ev in events if isinstance(ev, dict) and ev.get("ph") == "X"]
 
 
 @pytest.mark.parametrize("with_child_tool", [False, True])
@@ -1283,3 +1290,378 @@ def test_workflow_rejects_out_of_bounds_async_hook_and_post_run_causal_tool(tmp_
     slice_keys3 = {(ev.get("cat"), ev["args"]["operation_id"]) for ev in _perfetto_workflow_slices(analysis3, samples3)}
     assert ("hook.operation", before_hook_id) in slice_keys3
     assert ("hook.operation", after_hook_id) in slice_keys3
+
+
+@pytest.mark.parametrize("with_retry", [False, True])
+def test_before_tool_call_hook_confirmation_wait_survives_tool_start_with_and_without_retry(
+    tmp_path: Path, with_retry: bool
+) -> None:
+    run_id = "a" * 32
+    node_id = "b" * 32
+    model_run_id = "c" * 32
+    cycle_id = "d" * 32
+    exchange_id = "e" * 32
+    prep_id = "1" * 32
+    tool_id = "2" * 32
+    hook_id = "3" * 32
+    wait_id = "4" * 32
+    bad_wait_id = "5" * 32
+    clock = {"/payload/duration_ms": measurement("monotonic_clock", method_version=1)}
+
+    def _build_log(*, include_tool_start: bool, include_tool_and_run_finish: bool) -> EventLog:
+        log = EventLog()
+        log.coverage()
+        log.add("workflow.run.started", 0, operation_id=run_id, payload={"workflow": "wf-demo"})
+        log.add("workflow.node.started", 1 * NS, operation_id=node_id, parent_operation_id=run_id)
+        log.add("model.run.started", 2 * NS, operation_id=model_run_id, parent_operation_id=node_id)
+        log.add("model.cycle.started", 3 * NS, operation_id=cycle_id, parent_operation_id=model_run_id)
+        if with_retry:
+            first_exchange_id = "f" * 32
+            log.add("model.exchange.started", 4 * NS, operation_id=first_exchange_id, parent_operation_id=cycle_id)
+            log.add(
+                "model.exchange.finished",
+                5 * NS,
+                operation_id=first_exchange_id,
+                parent_operation_id=cycle_id,
+                payload={"outcome": "error", "duration_ms": 1000},
+                measurements=clock,
+            )
+            log.add("retry.scheduled", 6 * NS, operation_id=exchange_id, parent_operation_id=cycle_id)
+            log.add("retry.started", 7 * NS, operation_id=exchange_id, parent_operation_id=cycle_id)
+        log.add("model.exchange.started", 9 * NS, operation_id=exchange_id, parent_operation_id=cycle_id)
+        log.add(
+            "model.exchange.finished",
+            10 * NS,
+            operation_id=exchange_id,
+            parent_operation_id=cycle_id,
+            payload={"outcome": "success", "duration_ms": 1000},
+            measurements=clock,
+        )
+        log.add(
+            "model.cycle.finished",
+            11 * NS,
+            operation_id=cycle_id,
+            parent_operation_id=model_run_id,
+            payload={"outcome": "success", "duration_ms": 8000},
+            measurements=clock,
+        )
+        log.add(
+            "preparation.started",
+            12 * NS,
+            operation_id=prep_id,
+            parent_operation_id=exchange_id,
+            payload={"scope": "tool_preamble", "target_operation_id": tool_id},
+        )
+        log.span(
+            "hook.operation",
+            hook_id,
+            13 * NS,
+            14 * NS,
+            parent_operation_id=tool_id,
+            start_payload={
+                "hook_key": "ask-before-read",
+                "hook_event": "before_tool_call",
+                "execution_mode": "blocking",
+                "target_operation_id": tool_id,
+            },
+        )
+        log.span(
+            "wait",
+            wait_id,
+            14 * NS,
+            15 * NS,
+            parent_operation_id=hook_id,
+            start_payload={"category": "hook_confirmation"},
+        )
+        log.span(
+            "wait",
+            bad_wait_id,
+            14 * NS,
+            17 * NS,
+            parent_operation_id=hook_id,
+            start_payload={"category": "hook_confirmation"},
+        )
+        log.add(
+            "preparation.finished",
+            16 * NS,
+            operation_id=prep_id,
+            parent_operation_id=exchange_id,
+            payload={"outcome": "success", "duration_ms": 4000},
+            measurements=clock,
+        )
+        if include_tool_start:
+            log.add(
+                "tool.operation.started",
+                17 * NS,
+                operation_id=tool_id,
+                parent_operation_id=exchange_id,
+                payload={"tool_name": "read_file", "tool_kind": "filesystem.read"},
+            )
+        if include_tool_and_run_finish:
+            log.add(
+                "tool.operation.finished",
+                18 * NS,
+                operation_id=tool_id,
+                parent_operation_id=exchange_id,
+                payload={"outcome": "success", "duration_ms": 1000},
+                measurements=clock,
+            )
+            log.add(
+                "model.run.finished",
+                19 * NS,
+                operation_id=model_run_id,
+                parent_operation_id=node_id,
+                payload={"outcome": "success", "duration_ms": 17000},
+                measurements=clock,
+            )
+            log.add(
+                "workflow.node.finished",
+                20 * NS,
+                operation_id=node_id,
+                parent_operation_id=run_id,
+                payload={"outcome": "success", "duration_ms": 19000},
+                measurements=clock,
+            )
+            log.add(
+                "workflow.run.finished",
+                21 * NS,
+                operation_id=run_id,
+                payload={"outcome": "ok", "duration_ms": 21000},
+                measurements=clock,
+            )
+        return log
+
+    for name, include_tool_start, include_finish in (
+        ("before_tool_start", False, False),
+        ("after_tool_start", True, False),
+        ("after_workflow_finish", True, True),
+    ):
+        path = tmp_path / f"{name}.jsonl"
+        _build_log(
+            include_tool_start=include_tool_start,
+            include_tool_and_run_finish=include_finish,
+        ).write(path)
+        analyzer = TrajectoryAnalyzer()
+        analysis = analyzer.load(path)
+        samples = analyzer.counter_samples()
+        ops = {(op.family, op.operation_id): op for op in analysis.workflow_runs[0].operations}
+        assert ops[("preparation", prep_id)].precision is Precision.EXACT
+        assert ops[("hook.operation", hook_id)].precision is Precision.EXACT
+        assert ops[("wait", wait_id)].precision is Precision.EXACT
+        assert ops[("wait", bad_wait_id)].precision is Precision.UNRESOLVED
+
+        slice_keys = {
+            (ev.get("cat"), ev["args"]["operation_id"]) for ev in _perfetto_workflow_slices(analysis, samples)
+        }
+        assert ("wait", wait_id) in slice_keys
+        assert ("wait", bad_wait_id) not in slice_keys
+
+
+def test_blocking_approval_hook_respects_tool_finish_when_approval_is_open(tmp_path: Path) -> None:
+    log = EventLog()
+    log.coverage()
+    run_id = "a" * 32
+    node_id = "b" * 32
+    model_run_id = "c" * 32
+    cycle_id = "d" * 32
+    exchange_id = "e" * 32
+    tool_id = "2" * 32
+    approval_id = "3" * 32
+    ok_hook_id = "4" * 32
+    late_hook_id = "5" * 32
+    clock = {"/payload/duration_ms": measurement("monotonic_clock", method_version=1)}
+
+    log.add("workflow.run.started", 0, operation_id=run_id, payload={"workflow": "wf-demo"})
+    log.add("workflow.node.started", 1 * NS, operation_id=node_id, parent_operation_id=run_id)
+    log.add("model.run.started", 2 * NS, operation_id=model_run_id, parent_operation_id=node_id)
+    log.add("model.cycle.started", 3 * NS, operation_id=cycle_id, parent_operation_id=model_run_id)
+    log.add("model.exchange.started", 4 * NS, operation_id=exchange_id, parent_operation_id=cycle_id)
+    log.add(
+        "model.exchange.finished",
+        5 * NS,
+        operation_id=exchange_id,
+        parent_operation_id=cycle_id,
+        payload={"outcome": "success", "duration_ms": 1000},
+        measurements=clock,
+    )
+    log.add(
+        "model.cycle.finished",
+        6 * NS,
+        operation_id=cycle_id,
+        parent_operation_id=model_run_id,
+        payload={"outcome": "success", "duration_ms": 3000},
+        measurements=clock,
+    )
+    log.add(
+        "tool.operation.started",
+        11 * NS,
+        operation_id=tool_id,
+        parent_operation_id=exchange_id,
+        payload={"tool_name": "read_file", "tool_kind": "filesystem.read"},
+    )
+    log.add(
+        "approval.requested",
+        12 * NS,
+        operation_id=tool_id,
+        parent_operation_id=exchange_id,
+        payload={
+            "approval_request_id": approval_id,
+            "target_tool_operation_id": tool_id,
+            "approval_mode": "manual",
+            "approval_level": "tool",
+            "tool_name": "read_file",
+        },
+    )
+    log.span(
+        "hook.operation",
+        ok_hook_id,
+        13 * NS,
+        14 * NS,
+        parent_operation_id=approval_id,
+        start_payload={
+            "hook_key": "approval-ok",
+            "hook_event": "approval_requested",
+            "execution_mode": "blocking",
+            "target_operation_id": approval_id,
+        },
+    )
+    log.add(
+        "tool.operation.finished",
+        15 * NS,
+        operation_id=tool_id,
+        parent_operation_id=exchange_id,
+        payload={"outcome": "success", "duration_ms": 4000},
+        measurements=clock,
+    )
+    log.span(
+        "hook.operation",
+        late_hook_id,
+        16 * NS,
+        17 * NS,
+        parent_operation_id=approval_id,
+        start_payload={
+            "hook_key": "approval-late",
+            "hook_event": "approval_requested",
+            "execution_mode": "blocking",
+            "target_operation_id": approval_id,
+        },
+    )
+    log.add(
+        "model.run.finished",
+        18 * NS,
+        operation_id=model_run_id,
+        parent_operation_id=node_id,
+        payload={"outcome": "success", "duration_ms": 16000},
+        measurements=clock,
+    )
+    log.add(
+        "workflow.node.finished",
+        19 * NS,
+        operation_id=node_id,
+        parent_operation_id=run_id,
+        payload={"outcome": "success", "duration_ms": 18000},
+        measurements=clock,
+    )
+    log.add(
+        "workflow.run.finished",
+        20 * NS,
+        operation_id=run_id,
+        payload={"outcome": "ok", "duration_ms": 20000},
+        measurements=clock,
+    )
+
+    path = tmp_path / "open_approval_hook.jsonl"
+    log.write(path)
+    analyzer = TrajectoryAnalyzer()
+    analysis = analyzer.load(path)
+    samples = analyzer.counter_samples()
+    ops = {(op.family, op.operation_id): op for op in analysis.workflow_runs[0].operations}
+
+    assert ops[("approval", approval_id)].precision is Precision.UNRESOLVED
+    assert ops[("hook.operation", ok_hook_id)].precision is Precision.EXACT
+    assert ops[("hook.operation", late_hook_id)].precision is Precision.UNRESOLVED
+
+    slice_keys = {(ev.get("cat"), ev["args"]["operation_id"]) for ev in _perfetto_workflow_slices(analysis, samples)}
+    assert ("hook.operation", ok_hook_id) in slice_keys
+    assert ("hook.operation", late_hook_id) not in slice_keys
+
+
+def test_rate_limit_wait_respects_cycle_finish_when_exchange_is_open(tmp_path: Path) -> None:
+    log = EventLog()
+    log.coverage()
+    run_id = "a" * 32
+    node_id = "b" * 32
+    model_run_id = "c" * 32
+    cycle_id = "d" * 32
+    exchange_id = "e" * 32
+    ok_wait_id = "1" * 32
+    late_wait_id = "2" * 32
+    clock = {"/payload/duration_ms": measurement("monotonic_clock", method_version=1)}
+
+    log.add("workflow.run.started", 0, operation_id=run_id, payload={"workflow": "wf-demo"})
+    log.add("workflow.node.started", 1 * NS, operation_id=node_id, parent_operation_id=run_id)
+    log.add("model.run.started", 2 * NS, operation_id=model_run_id, parent_operation_id=node_id)
+    log.add("model.cycle.started", 3 * NS, operation_id=cycle_id, parent_operation_id=model_run_id)
+    log.add("model.exchange.started", 4 * NS, operation_id=exchange_id, parent_operation_id=cycle_id)
+    log.span(
+        "wait",
+        ok_wait_id,
+        7 * NS,
+        8 * NS,
+        parent_operation_id=exchange_id,
+        start_payload={"category": "rate_limit"},
+    )
+    log.add(
+        "model.cycle.finished",
+        10 * NS,
+        operation_id=cycle_id,
+        parent_operation_id=model_run_id,
+        payload={"outcome": "success", "duration_ms": 7000},
+        measurements=clock,
+    )
+    log.span(
+        "wait",
+        late_wait_id,
+        11 * NS,
+        12 * NS,
+        parent_operation_id=exchange_id,
+        start_payload={"category": "rate_limit"},
+    )
+    log.add(
+        "model.run.finished",
+        13 * NS,
+        operation_id=model_run_id,
+        parent_operation_id=node_id,
+        payload={"outcome": "success", "duration_ms": 11000},
+        measurements=clock,
+    )
+    log.add(
+        "workflow.node.finished",
+        14 * NS,
+        operation_id=node_id,
+        parent_operation_id=run_id,
+        payload={"outcome": "success", "duration_ms": 13000},
+        measurements=clock,
+    )
+    log.add(
+        "workflow.run.finished",
+        15 * NS,
+        operation_id=run_id,
+        payload={"outcome": "ok", "duration_ms": 15000},
+        measurements=clock,
+    )
+
+    path = tmp_path / "open_exchange_rate_limit.jsonl"
+    log.write(path)
+    analyzer = TrajectoryAnalyzer()
+    analysis = analyzer.load(path)
+    samples = analyzer.counter_samples()
+    ops = {(op.family, op.operation_id): op for op in analysis.workflow_runs[0].operations}
+
+    assert ops[("model.exchange", exchange_id)].precision is Precision.UNRESOLVED
+    assert ops[("wait", ok_wait_id)].precision is Precision.EXACT
+    assert ops[("wait", late_wait_id)].precision is Precision.UNRESOLVED
+
+    slice_keys = {(ev.get("cat"), ev["args"]["operation_id"]) for ev in _perfetto_workflow_slices(analysis, samples)}
+    assert ("wait", ok_wait_id) in slice_keys
+    assert ("wait", late_wait_id) not in slice_keys

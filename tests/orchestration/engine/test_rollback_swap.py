@@ -53,6 +53,7 @@ from tests.orchestration.engine._rollback_helpers import (
     fake_reset,
     fake_restore_factory,
     fake_start_factory,
+    interrupted_restore_warnings,
     seed_turns,
 )
 from tests.support.background_tasks import HeldProcess
@@ -652,11 +653,7 @@ async def test_file_outcome_survives_restart(
         from chrys.app.tui.screens.main.ports import RollbackView
         from tests.app.tui.screens.main.test_rollback_controller import _make_rollback_controller
 
-        expected = (
-            ["File restoration results are unknown. Check the working files."]
-            if file_outcome == "interrupted-batch"
-            else []
-        )
+        expected = interrupted_restore_warnings(outcome.recovery_path) if file_outcome == "interrupted-batch" else []
         assert json.loads(json.dumps(_rollback_result_payload(outcome)))["warnings"] == expected
         view = Mock(spec=RollbackView)
         await _make_rollback_controller(view=view, workspace_cwd=lambda: str(tmp_path)).on_result(outcome)

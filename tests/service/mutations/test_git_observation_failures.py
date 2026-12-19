@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -14,12 +15,16 @@ import pytest
 
 from chrys.foundation.platform import get_platform
 from chrys.service.mutations import git_calibrator, git_state
+from chrys.service.mutations.detector import ShellEvidence, ShellMutationDetector
 from chrys.service.mutations.git_calibrator import GitDiffCalibrator
 from chrys.service.mutations.git_state import GitDeltaResult
 from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource, RollbackExclusionReason
+from tests.service.mutations.shell_capture import run_and_reopen
+from tests.support.symlinks import symlink_or_skip
+from tests.support.waiting import wait_for
 
 
 def _git(root: Path, *args: str) -> bytes:
@@ -850,3 +855,623 @@ async def test_long_ignored_listing_requires_complete_evidence_to_undo_an_implic
     assert ignored.read_bytes() == b"private"
     # Unmodeled commands and double-quoted sh -c fail closed for the entire chain.
     assert explicit.exists()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("rm", "-q", "scripts/run", "scripts/data"),
+        ("-c", "color.ui=false", "-C", "scripts", "rm", "--", "run", "data", "-flag"),
+        ("rm", "-r", "scripts"),
+    ],
+)
+async def test_git_rm_preserves_clean_worktree_bytes_and_mode(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], args: tuple[str, ...]
+) -> None:
+    repo = await asyncio.to_thread(git_repo_factory, tmp_path / "repo")
+    scripts = repo / "scripts"
+    scripts.mkdir()
+    (repo / ".gitattributes").write_bytes(b"scripts/data text eol=crlf\n")
+    executable = scripts / "run"
+    executable.write_bytes(b"#!/bin/sh\nexit 0\n")
+    executable.chmod(0o750)
+    (scripts / "data").write_bytes(b"one\r\ntwo\r\n")
+    (scripts / "-flag").write_bytes(b"flag")
+    (scripts / "-flag").chmod(0o640)
+    await asyncio.to_thread(_git, repo, "add", ".")
+    await asyncio.to_thread(_git, repo, "commit", "-m", "scripts")
+    assert await asyncio.to_thread(_git, repo, "status", "--porcelain") == b""
+    assert await asyncio.to_thread(_git, repo, "show", "HEAD:scripts/data") == b"one\ntwo\n"
+    before = {path: (path.read_bytes(), path.stat().st_mode) for path in scripts.iterdir()}
+    tracker = await run_and_reopen(repo, "git " + " ".join(args), "git", *args)
+    assert not executable.exists() and not (scripts / "data").exists()
+    results = tracker.rollback_turns({1})
+    assert results and all(result.ok for result in results)
+    for path, (data, mode) in before.items():
+        assert path.read_bytes() == data
+        if not get_platform().is_windows:
+            assert path.stat().st_mode == mode
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX ctime tracks content changes")
+async def test_git_implicit_rewrite_preserving_dirty_mtime_retains_prior_bytes(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path]
+) -> None:
+    repo = await asyncio.to_thread(git_repo_factory, tmp_path / "repo")
+    target = repo / "notes"
+    target.write_bytes(b"base")
+    await asyncio.to_thread(_git, repo, "add", "notes")
+    await asyncio.to_thread(_git, repo, "commit", "-m", "base")
+    target.write_bytes(b"ONLY")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    context = await prepare_mutation_tracking(tracker, "shell", {"command": "opaque-launcher"}, "edit", True, str(repo))
+    before = target.stat()
+
+    def rewritten_on_a_new_tick() -> bool:
+        # Model a script that preserves mode, mtime, inode and size. Make the
+        # ctime-only change explicit even on coarse timestamp filesystems.
+        target.write_bytes(b"base")
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return target.stat().st_ctime_ns != before.st_ctime_ns
+
+    await wait_for(rewritten_on_a_new_tick, description="rewrite has changed ctime while preserving mtime")
+    await finalize_mutation_tracking(tracker, context, "edit")
+    tracker.cleanup_unused_snapshots()
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    tracker.rollback_turns({1})
+    assert target.read_bytes() == b"ONLY"
+
+
+@pytest.mark.parametrize("first", ["cd sub && touch f", "cd sub && printf one > f"])
+@pytest.mark.parametrize("undo", [("restore", "sub/f"), ("reset", "--hard", "HEAD")])
+async def test_git_displaces_external_edit_between_same_turn_commands(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], first: str, undo: tuple[str, ...]
+) -> None:
+    repo = await asyncio.to_thread(git_repo_factory, tmp_path / "repo")
+    target = repo / "sub" / "f"
+    target.parent.mkdir()
+    target.write_bytes(b"orig")
+    await asyncio.to_thread(_git, repo, "add", "sub/f")
+    await asyncio.to_thread(_git, repo, "commit", "-m", "base")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    ctx = await prepare_mutation_tracking(tracker, "bash", {"command": first}, "first", True, str(repo))
+    if "touch" in first:
+        target.touch()
+    else:
+        target.write_bytes(b"one")
+    await finalize_mutation_tracking(tracker, ctx, "first")
+    target.write_bytes(b"ONLY")
+    ctx = await prepare_mutation_tracking(tracker, "bash", {"command": "git " + " ".join(undo)}, "git", True, str(repo))
+    await asyncio.to_thread(_git, repo, *undo)
+    await finalize_mutation_tracking(tracker, ctx, "git")
+    tracker.cleanup_unused_snapshots()
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    recovery = []
+    await asyncio.to_thread(tracker.rollback_turns, {1}, recovery_paths=recovery)
+    versions = {file.read_bytes() for directory in recovery for file in Path(directory).glob("[0-9]*")}
+    versions.add(target.read_bytes())
+    assert {b"orig", b"ONLY"} <= versions
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX Git link behavior")
+async def test_git_restore_keeps_intervening_link_with_identical_target_text(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path]
+) -> None:
+    repo = await asyncio.to_thread(git_repo_factory, tmp_path / "repo")
+    target = repo / "f"
+    target.write_bytes(b"orig")
+    await asyncio.to_thread(_git, repo, "add", "f")
+    await asyncio.to_thread(_git, repo, "commit", "-m", "base")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    ctx = await prepare_mutation_tracking(tracker, "bash", {"command": "printf one > f"}, "first", True, str(repo))
+    target.write_bytes(b"one")
+    await finalize_mutation_tracking(tracker, ctx, "first")
+    target.unlink()
+    symlink_or_skip(target, Path("orig"))
+    ctx = await prepare_mutation_tracking(tracker, "bash", {"command": "git restore f"}, "git", True, str(repo))
+    await asyncio.to_thread(_git, repo, "restore", "f")
+    await finalize_mutation_tracking(tracker, ctx, "git")
+    tracker.cleanup_unused_snapshots()
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    versions = tracker.get_rollback_plan().recovery_snapshots
+    assert any(s.path == str(target) and s.is_symlink for s in versions)
+
+
+async def test_git_confirmation_allows_concurrent_tracker_reads(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    repo = await asyncio.to_thread(git_repo_factory, tmp_path / "repo")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    ctx = await prepare_mutation_tracking(tracker, "bash", {"command": "printf new | tee f"}, "call", True, str(repo))
+    (repo / "f").write_bytes(b"new")
+    assert ctx.git_calibrator is not None
+    original = ctx.git_calibrator.committed_copies
+    completed = threading.Event()
+    observed = []
+
+    def read_turns() -> None:
+        tracker.get_all_turns()
+        completed.set()
+
+    def confirm(endpoints, budget):
+        reader = threading.Thread(target=read_turns)
+        reader.start()
+        observed.append(completed.wait(timeout=3))
+        return original(endpoints, budget)
+
+    monkeypatch.setattr(ctx.git_calibrator, "committed_copies", confirm)
+    await finalize_mutation_tracking(tracker, ctx, "call")
+    assert observed == [True]
+
+
+@pytest.mark.parametrize(
+    ("command", "operands"),
+    [
+        ("git rm -r sub", ("rm", "-r", "sub")),
+        ("git --no-pager rm run.sh", ("--no-pager", "rm", "run.sh")),
+        ("git --literal-pathspecs rm -r sub", ("--literal-pathspecs", "rm", "-r", "sub")),
+        (
+            "git -C sub -P --icase-pathspecs rm -r 'TWO WORDS'",
+            ("-C", "sub", "-P", "--icase-pathspecs", "rm", "-r", "TWO WORDS"),
+        ),
+        ("git rm -q -- '*.sh'", ("rm", "-q", "--", "*.sh")),
+        ("git rm *.sh", ("rm", "run.sh")),
+        ("git --literal-pathspecs rm *.sh", ("--literal-pathspecs", "rm", "run.sh")),
+        ("git --noglob-pathspecs rm *.sh", ("--noglob-pathspecs", "rm", "run.sh")),
+        ("git -C sub rm -r 'two words'", ("-C", "sub", "rm", "-r", "two words")),
+    ],
+)
+async def test_git_rm_pathspecs_preserve_nested_worktree_entries(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], command: str, operands: tuple[str, ...]
+) -> None:
+    repo = await asyncio.to_thread(git_repo_factory, tmp_path / "repo")
+    nested = repo / "sub" / "two words"
+    nested.mkdir(parents=True)
+    (repo / ".gitattributes").write_bytes(b"*.sh text eol=crlf\n")
+    paths = (repo / "run.sh", nested / "run.sh")
+    for path in paths:
+        path.write_bytes(b"#!/bin/sh\r\nexit 0\r\n")
+        path.chmod(0o755)
+    await asyncio.to_thread(_git, repo, "add", ".")
+    await asyncio.to_thread(_git, repo, "commit", "-m", "scripts")
+    # The unquoted wildcard models expansion by the shell, including Git Bash on Windows.
+    shell = "git_bash" if command.endswith("rm *.sh") else "shell"
+    tracker = await run_and_reopen(repo, command, "git", *operands, shell=shell)
+    assert any(not path.exists() for path in paths)
+    results = tracker.rollback_turns({1})
+    assert results and all(result.ok for result in results)
+    for path in paths:
+        assert path.read_bytes() == b"#!/bin/sh\r\nexit 0\r\n"
+        if not get_platform().is_windows:
+            assert path.stat().st_mode & 0o777 == 0o755
+
+
+@pytest.mark.parametrize("cap", ["files", "bytes"])
+async def test_git_rm_shares_scan_budget_without_displacing_explicit_files(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], monkeypatch: pytest.MonkeyPatch, cap: str
+) -> None:
+    from chrys.service.mutations import pipeline
+
+    repo = await asyncio.to_thread(git_repo_factory, tmp_path / "repo")
+    (repo / "sub").mkdir()
+    explicit = repo / "run"
+    explicit.write_bytes(b"#!/bin/sh\nexit 0\n")
+    explicit.chmod(0o755)
+    for name in ("sub/a", "sub/b", "unrelated"):
+        (repo / name).write_bytes(b"demo")
+    await asyncio.to_thread(_git, repo, "add", ".")
+    await asyncio.to_thread(_git, repo, "commit", "-m", "tracked files")
+    monkeypatch.setattr(pipeline, "_MAX_SHELL_CHILD_SNAPSHOT_FILES", 1 if cap == "files" else 10)
+    monkeypatch.setattr(pipeline, "_MAX_SHELL_CHILD_SNAPSHOT_BYTES", 4 if cap == "bytes" else 1024)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    ctx = await prepare_mutation_tracking(tracker, "shell", {"command": "git rm -r sub run"}, "rm", True, str(repo))
+    await asyncio.to_thread(_git, repo, "rm", "-r", "sub", "run")
+    await finalize_mutation_tracking(tracker, ctx, "rm")
+    assert ctx.shell_capture and ctx.shell_capture.truncated
+    assert set(ctx.shell_capture.before) == {str(explicit), str(repo / "sub/a")}
+    tracker.rollback_turns({1})
+    assert explicit.read_bytes() == b"#!/bin/sh\nexit 0\n"
+    if not get_platform().is_windows:
+        assert explicit.stat().st_mode & 0o777 == 0o755
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX directory symlink")
+async def test_git_rm_directory_link_does_not_scan_its_referent(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path]
+) -> None:
+    repo = await asyncio.to_thread(git_repo_factory, tmp_path / "repo")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "other").write_bytes(b"unrelated")
+    link = repo / "link"
+    link.symlink_to(outside, target_is_directory=True)
+    await asyncio.to_thread(_git, repo, "add", "link")
+    await asyncio.to_thread(_git, repo, "commit", "-m", "tracked link")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    ctx = await prepare_mutation_tracking(tracker, "shell", {"command": "git rm link"}, "rm", True, str(repo))
+    await asyncio.to_thread(_git, repo, "rm", "link")
+    await finalize_mutation_tracking(tracker, ctx, "rm")
+    assert ctx.shell_capture and set(ctx.shell_capture.before) == {str(link)}
+    tracker.rollback_turns({1})
+    assert link.is_symlink() and link.readlink() == outside
+
+
+@pytest.mark.parametrize("command", ["git rm -fn file", "git rm -rn -- '*.sh'"])
+def test_git_rm_dry_run_does_not_capture_deleted_files(tmp_path: Path, command: str) -> None:
+    evidence = ShellEvidence()
+    targets, _, _ = ShellMutationDetector.inspect_command(command, str(tmp_path), evidence=evidence)
+    assert not targets
+    assert not evidence.git_removals
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+@pytest.mark.parametrize("flag", ["skip-worktree", "assume-unchanged", "sparse"])
+async def test_soft_reset_does_not_own_hidden_worktree_changes(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], monkeypatch: pytest.MonkeyPatch, flag: str, overflow: bool
+) -> None:
+    repo = await asyncio.to_thread(git_repo_factory, tmp_path / "repo")
+    path = repo / "sub" / "file"
+
+    def prepare() -> None:
+        path.parent.mkdir()
+        for version in (b"one", b"two"):
+            path.write_bytes(version)
+            _git(repo, "add", "sub/file")
+            _git(repo, "commit", "-m", "base")
+        if flag == "sparse":
+            _git(repo, "sparse-checkout", "init", "--cone")
+            _git(repo, "sparse-checkout", "set", "--cone", "other")
+            assert not path.exists()
+        else:
+            _git(repo, "update-index", "--" + flag, "sub/file")
+            path.write_bytes(b"one")
+        if overflow:
+            (repo / "extra").touch()
+            (repo / "extra2").touch()
+
+    await asyncio.to_thread(prepare)
+    if overflow:
+        monkeypatch.setattr(git_calibrator, "MAX_DIRTY_FILES", 1)
+    tracker = await run_and_reopen(repo, "git reset --soft HEAD~1", "git", "reset", "--soft", "HEAD~1")
+    assert str(path) not in tracker.get_rollback_plan().paths
+    tracker.rollback_turns({1})
+    if flag == "sparse":
+        assert not path.exists()
+    else:
+        assert path.read_bytes() == b"one"
+
+
+@pytest.mark.parametrize("flag", ["skip-worktree", "assume-unchanged"])
+async def test_clearing_index_flag_then_restoring_keeps_local_version(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], flag: str
+) -> None:
+    repo = await asyncio.to_thread(git_repo_factory, tmp_path / "repo")
+    path = repo / "README.md"
+    await asyncio.to_thread(_git, repo, "update-index", "--" + flag, path.name)
+    path.write_bytes(b"local draft")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    command = f"git update-index --no-{flag} README.md && git restore README.md"
+    ctx = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "call", True, str(repo))
+    await asyncio.to_thread(_git, repo, "update-index", "--no-" + flag, path.name)
+    await asyncio.to_thread(_git, repo, "restore", path.name)
+    assert path.read_bytes() != b"local draft"
+    await finalize_mutation_tracking(tracker, ctx, "call")
+    tracker.cleanup_unused_snapshots()
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    tracker.rollback_turns({1})
+    assert path.read_bytes() == b"local draft"
+
+
+@pytest.mark.parametrize("kind", ["ignored", "untracked", "tracked"])
+@pytest.mark.parametrize(("directory", "alias"), [("Docs", "docs"), ("Σ", "ς")])
+async def test_git_add_through_alias_does_not_create_an_existing_file(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], directory: str, alias: str, kind: str
+) -> None:
+    repo = await asyncio.to_thread(git_repo_factory, tmp_path / "repo")
+    original = repo / directory / "draft.txt"
+    original.parent.mkdir()
+    if not (repo / alias).is_dir():
+        pytest.skip("requires equivalent directory spellings")
+    fresh = repo / "new"
+    data = b"user draft"
+
+    def prepare() -> None:
+        (repo / ".gitignore").write_bytes(b"*.txt\n" if kind == "ignored" else b"")
+        original.write_bytes(data)
+        _git(repo, "add", ".gitignore")
+        if kind == "tracked":
+            _git(repo, "add", "--", f"{directory}/draft.txt")
+        _git(repo, "commit", "-m", "setup")
+
+    def commit() -> None:
+        fresh.write_bytes(b"generated")
+        _git(repo, "-c", "core.ignorecase=false", "add", "-f", "--", f"{alias}/draft.txt")
+        _git(repo, "add", "new")
+        _git(repo, "commit", "-m", "added")
+
+    await asyncio.to_thread(prepare)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    ctx = await prepare_mutation_tracking(tracker, "shell", {"command": "script"}, "call", True, str(repo))
+    await asyncio.to_thread(commit)
+    await finalize_mutation_tracking(tracker, ctx, "call")
+    await asyncio.to_thread(tracker.rollback_turns, {1})
+    assert original.read_bytes() == data
+    assert not fresh.exists()
+
+
+@pytest.mark.parametrize("flag", ["--literal-pathspecs", "--noglob-pathspecs"])
+def test_git_rm_quoted_wildcard_stays_literal(tmp_path: Path, flag: str) -> None:
+    evidence = ShellEvidence()
+    ShellMutationDetector.inspect_command(
+        f"git {flag} rm -- '*.sh' *.txt", str(tmp_path), shell="git_bash", evidence=evidence
+    )
+    assert evidence.git_removals == {
+        (str(tmp_path), (flag,)): {"*.sh"},
+        (str(tmp_path), ("--glob-pathspecs",)): {"*.txt"},
+    }
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("restore", "--source=HEAD~1", "--", "run.sh"),
+        ("restore", "-s", "HEAD~1", "--", "*.sh"),
+        ("reset", "--hard", "HEAD~1"),
+        ("checkout", "--detach", "HEAD~1"),
+        ("checkout", "--no-overlay", "HEAD~1", "run.sh"),
+        ("restore", "-sHEAD~1", "run.sh"),
+        ("switch", "--detach", "HEAD~1"),
+        ("switch", "-c", "from-base", "HEAD~1"),
+        ("checkout", "-b", "from-base", "HEAD~1"),
+        ("switch", "--discard-changes", "-"),
+        ("checkout", "-"),
+        ("restore", "-s", "@{-1}", "--", "run.sh"),
+        ("-C", "sub", "reset", "--hard", "HEAD~1"),
+        ("-C", "sub", "restore", "--source=HEAD~1", "--", "../run.sh"),
+        ("checkout", "sub"),
+        ("checkout", "-b", "from-base", "sub"),
+        ("checkout", "legacy"),
+        ("switch", "legacy"),
+        ("restore", "--source", "legacy", "--", "run.sh"),
+        ("checkout", "topic/remote"),
+        ("switch", "topic/remote"),
+        ("checkout", "-t", "origin/topic/remote"),
+        ("switch", "--track", "origin/topic/remote"),
+        ("switch", "topic/shared"),
+    ],
+)
+@pytest.mark.parametrize("change", ["deleted", "overwritten"])
+async def test_git_revision_keeps_working_copy_before_replacement(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], args: tuple[str, ...], change: str
+) -> None:
+    repo = await asyncio.to_thread(git_repo_factory, tmp_path / "repo")
+    target = repo / "run.sh"
+    original = b"#!/bin/sh\r\nexit 0\r\n"
+
+    def prepare() -> None:
+        (repo / ".gitattributes").write_bytes(b"*.sh text eol=crlf\n")
+        (repo / "sub").mkdir()
+        (repo / "sub/keep").touch()
+        if change == "overwritten":
+            target.write_bytes(b"old\r\n")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "base")
+        if args[-1] == "sub":
+            _git(repo, "branch", "sub")
+        if "legacy" in args:
+            _git(repo, "branch", "legacy")
+        if args[-1].endswith("topic/remote") or args[-1] == "topic/shared":
+            _git(repo, "remote", "add", "origin", ".")
+            _git(repo, "update-ref", f"refs/remotes/origin/{args[-1].removeprefix('origin/')}", "HEAD")
+        if "-" in args or "@{-1}" in args:
+            _git(repo, "checkout", "-b", "with-script")
+        target.write_bytes(original)
+        target.chmod(0o755)
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "script")
+        if "legacy" in args:
+            _git(repo, "tag", "legacy")
+        if args[-1] == "topic/shared":
+            _git(repo, "remote", "add", "backup", ".")
+            _git(repo, "update-ref", "refs/remotes/backup/topic/shared", "HEAD")
+            _git(repo, "config", "checkout.defaultRemote", "origin")
+
+    await asyncio.to_thread(prepare)
+    command = "git " + " ".join("'*.sh'" if arg == "*.sh" else arg for arg in args)
+    tracker = await run_and_reopen(repo, command, "git", *args)
+    assert target.exists() == (change == "overwritten")
+    exports: list[str] = []
+    await asyncio.to_thread(tracker.rollback_turns, {1}, recovery_paths=exports)
+    if change == "deleted":
+        assert target.read_bytes() == original
+        if not get_platform().is_windows:
+            assert target.stat().st_mode & 0o777 == 0o755
+    else:
+        # A normalized Git blob cannot establish the origin of CRLF output.
+        assert target.read_bytes() == original or any(
+            p.read_bytes() == original for folder in exports for p in Path(folder).glob("[0-9]*")
+        )
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell wildcard expansion")
+@pytest.mark.parametrize("order", ["git-first", "git-last"])
+async def test_mixed_removals_share_budget_and_keep_worktree_bytes(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], order: str
+) -> None:
+    repo = await asyncio.to_thread(git_repo_factory, tmp_path / "repo")
+    (repo / "scripts").mkdir()
+    (repo / ".gitattributes").write_bytes(b"*.sh text eol=crlf\n")
+    scripts = (repo / "scripts/run.sh", repo / "top.sh")
+    for script in scripts:
+        script.write_bytes(b"#!/bin/sh\r\n")
+        script.chmod(0o755)
+    await asyncio.to_thread(_git, repo, "add", ".")
+    await asyncio.to_thread(_git, repo, "commit", "-m", "scripts")
+    command = "git rm -r scripts && rm *.sh" if order == "git-first" else "rm *.sh && git rm -r scripts"
+    tracker = await run_and_reopen(repo, command)
+    assert all(not script.exists() for script in scripts)
+    await asyncio.to_thread(tracker.rollback_turns, {1})
+    for script in scripts:
+        assert script.read_bytes() == b"#!/bin/sh\r\n"
+        assert script.stat().st_mode & 0o777 == 0o755
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git reset --soft HEAD~1",
+        "git restore --staged -s HEAD~1 .",
+        "git checkout -- file",
+        "git checkout -b topic",
+        "git switch -c new",
+        "git checkout -- -",
+    ],
+)
+def test_skip_git_revision_probe_for_index_or_file_operands(tmp_path: Path, command: str) -> None:
+    (tmp_path / "file").touch()
+    evidence = ShellEvidence()
+    ShellMutationDetector.inspect_command(command, str(tmp_path), evidence=evidence)
+    assert not evidence.git_revisions
+
+
+def test_git_revision_probe_skips_plain_checkout_path(tmp_path: Path, git_repo_factory: Callable[[Path], Path]) -> None:
+    repo = git_repo_factory(tmp_path / "repo")
+    (repo / "file").touch()
+    (repo / "second").touch()
+    _git(repo, "add", "file", "second")
+    _git(repo, "commit", "-m", "base")
+    evidence = ShellEvidence()
+    ShellMutationDetector.inspect_command("git checkout file", str(repo), evidence=evidence)
+    assert git_calibrator.git_worktree_targets({}, evidence.git_revisions, 1, str(repo)) == ([], False)
+    (repo / "file").unlink()
+    evidence = ShellEvidence()
+    ShellMutationDetector.inspect_command("git checkout file second", str(repo), evidence=evidence)
+    assert git_calibrator.git_worktree_targets({}, evidence.git_revisions, 1, str(repo)) == ([], False)
+    evidence = ShellEvidence()
+    ShellMutationDetector.inspect_command("git checkout file", str(repo), evidence=evidence)
+    assert git_calibrator.git_worktree_targets({}, evidence.git_revisions, 1, str(repo)) == ([], False)
+
+
+def test_git_revision_probe_stays_inside_workspace_and_budget(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path]
+) -> None:
+    repo = git_repo_factory(tmp_path / "repo")
+    workspace = repo / "app"
+    (workspace / "sub").mkdir(parents=True)
+    (workspace / "sub/keep").touch()
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    for path in (repo / "outside", workspace / "first", workspace / "sub/second"):
+        path.touch()
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "added")
+    evidence = ShellEvidence()
+    ShellMutationDetector.inspect_command("git -C sub reset --hard HEAD~1", str(workspace), evidence=evidence)
+    for limit in (1, 2):
+        paths, limited = git_calibrator.git_worktree_targets({}, evidence.git_revisions, limit, str(workspace))
+        assert paths == [str(workspace / "first"), str(workspace / "sub/second")][:limit]
+        assert limited == (limit == 1)
+
+
+@pytest.mark.parametrize(
+    ("operation", "options", "spec"),
+    [
+        ("restore", (), "app/[id]/page.tsx"),
+        ("checkout", ("--literal-pathspecs",), "app/[id]/page.tsx"),
+        ("restore", ("--noglob-pathspecs",), "app/[id]/page.tsx"),
+        ("restore", (), ":(literal)app/[id]/page.tsx"),
+        ("checkout", ("-C", "app"), ":(top,literal)app/[id]/page.tsx"),
+        ("restore", ("-C", "app"), ":/app/[id]/page.tsx"),
+        ("restore", ("--icase-pathspecs",), ":(literal)app/[id]/page.tsx"),
+    ],
+)
+async def test_git_restore_saves_only_named_ignored_route(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], operation: str, options: tuple[str, ...], spec: str
+) -> None:
+    repo = await asyncio.to_thread(git_repo_factory, tmp_path / "repo")
+    target = repo / "app/[id]/page.tsx"
+    other = repo / "app/i/page.tsx"
+
+    def prepare() -> None:
+        for path in (target, other):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"committed")
+        _git(repo, "add", "app")
+        _git(repo, "commit", "-m", "base")
+        _git(repo, "rm", "-r", "app")
+        (repo / ".gitignore").write_bytes(b"app/\n")
+        _git(repo, "add", ".gitignore")
+        _git(repo, "commit", "-m", "removed")
+        for path, data in ((target, b"draft"), (other, b"other draft")):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+    await asyncio.to_thread(prepare)
+    if "--icase-pathspecs" in options and target.with_name("PAGE.tsx").exists():
+        spec = spec.replace("page.tsx", "PAGE.tsx")
+    source = ("restore", "-s") if operation == "restore" else ("checkout",)
+    args = ("git", *options, *source, "HEAD~1", "--")
+    tracker = await run_and_reopen(repo, " ".join(args) + f' "{spec}"', *args, spec)
+    assert target.read_bytes() == b"committed"
+    assert not tracker.store.blob_exists(SnapshotStore.content_hash(b"other draft"))
+    exports: list[str] = []
+    await asyncio.to_thread(tracker.rollback_turns, {1}, recovery_paths=exports)
+    assert target.read_bytes() == b"draft" or any(
+        p.read_bytes() == b"draft" for folder in exports for p in Path(folder).glob("[0-9]*")
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "command"),
+    [(kind, command) for kind in ("ignored", "untracked", "staged") for command in ("restore", "checkout")]
+    + [("ignored", "reset"), ("ignored", "wildcard"), ("ignored", "directory")],
+)
+async def test_git_revision_probe_for_local_file_absent_from_head(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], kind: str, command: str
+) -> None:
+    repo = await asyncio.to_thread(git_repo_factory, tmp_path / "repo")
+    target = repo / "note"
+
+    def prepare() -> None:
+        target.write_bytes(b"committed")
+        _git(repo, "add", "note")
+        _git(repo, "commit", "-m", "base")
+        _git(repo, "rm", "note")
+        if kind == "ignored":
+            (repo / ".gitignore").write_bytes(b"note\n")
+            _git(repo, "add", ".gitignore")
+        _git(repo, "commit", "-m", "removed")
+        target.write_bytes(b"draft")
+        if kind == "staged":
+            _git(repo, "add", "note")
+
+    await asyncio.to_thread(prepare)
+    args = {
+        "restore": ("restore", "-s", "HEAD~1", "--", "note"),
+        "checkout": ("checkout", "HEAD~1", "note"),
+        "reset": ("reset", "--hard", "HEAD~1"),
+        "wildcard": ("restore", "-s", "HEAD~1", "--", "n*"),
+        "directory": ("restore", "-s", "HEAD~1", "--", "."),
+    }[command]
+    shell = "git " + " ".join(args).replace("n*", "'n*'")
+    tracker = await run_and_reopen(repo, shell, "git", *args)
+    assert target.read_bytes() == b"committed"
+    if command in ("reset", "wildcard", "directory"):
+        # No implicit bulk capture of ignored contents.
+        assert not tracker.store.blob_exists(SnapshotStore.content_hash(b"draft"))
+        return
+    exports: list[str] = []
+    await asyncio.to_thread(tracker.rollback_turns, {1}, recovery_paths=exports)
+    assert target.read_bytes() == b"draft" or any(
+        p.read_bytes() == b"draft" for folder in exports for p in Path(folder).glob("[0-9]*")
+    )

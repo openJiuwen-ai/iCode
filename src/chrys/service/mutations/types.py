@@ -67,11 +67,11 @@ _EXCLUSION_UNRESTORABLE = msg(
 )
 _EXCLUSION_BACKUP_LIMIT = msg("rollback.exclusion.backup_limit", fallback="over backup limit, partial scan/revert")
 _EXCLUSION_UNVERIFIED_CONTENT = msg(
-    "rollback.exclusion.unverified_content", fallback="kept as is, safe revert unverified"
+    "rollback.exclusion.unverified_content", fallback="cannot verify that undoing this change is safe"
 )
 _EXCLUSION_MOVE_POISONED = msg(
     "rollback.exclusion.move_poisoned",
-    fallback="move source unrecoverable",
+    fallback="to avoid losing files",
 )
 _EXCLUSION_BACKUP_REMOVED = msg(
     "rollback.exclusion.backup_removed",
@@ -579,6 +579,8 @@ class RollbackPlan:
     # These backups can have no mutation row and are never in-place restore targets.
     recovery_snapshots: tuple[FileSnapshot, ...] = ()
     prepared_recovery: bool = False
+    # File-tool sources already back at their pre-image when planning.
+    matched_sources: frozenset[str] = frozenset()
 
     def restore_groups(self, selected: set[str]) -> Iterator[list[str]]:
         """Iterative Kosaraju traversal, yielding each source group before its landings."""
@@ -621,7 +623,11 @@ class RollbackPlan:
         blocked = (
             blocked_landings(self.move_sources, self.paths) if selected is None else self.blocked_selection(selected)
         )
-        added = [(path, RollbackExclusionReason.MOVE_POISONED) for path, _ in self.entries if path in blocked]
+        return self.exclude_unavailable(dict.fromkeys(blocked, RollbackExclusionReason.MOVE_POISONED))
+
+    def exclude_unavailable(self, blocked: dict[str, RollbackExclusionReason]) -> RollbackPlan:
+        """Keep the earlier bytes when the current destination cannot be replaced."""
+        added = [(path, blocked[path]) for path, _ in self.entries if path in blocked]
         if not added:
             return self
         return replace(
@@ -636,6 +642,36 @@ class RollbackPlan:
         """The spelling shared by preview, peer checks and restoration in this window."""
         return self.aliases.get(path, path)
 
+    def recovery_only_paths(self) -> tuple[str, ...]:
+        """Excluded backups promised by the picker, apart from permanent move guards."""
+        backed_up = {self.path_for(s.path) for s in self.recovery_snapshots if not s.needs_recovery_copy}
+        return tuple(path for path, _ in self.exclusions if path in backed_up)
+
+    def for_confirmation(
+        self, only_paths: set[str] | None, recovery_only: tuple[str, ...], *, before_peer_check: RollbackPlan
+    ) -> RollbackPlan:
+        """Narrow the peer-checked plan without losing backups offered in preview."""
+        plan = self
+        if recovery_only:
+            # A path that became eligible again is still only authorized for export.
+            pinned = {self.path_for(path) for path in recovery_only}
+            plan = self.exclude_unavailable(
+                dict.fromkeys(pinned, RollbackExclusionReason.UNVERIFIED_CONTENT)
+            ).exclude_blocked_moves()
+            # Peer claims already removed their entries. Keep the peer reason
+            # and take only the promised pre-images from the unfiltered plan.
+            claimed = {
+                path
+                for path, reason in self.exclusions
+                if path in pinned and reason is RollbackExclusionReason.PEER_MODIFIED_SINCE
+            }
+            if claimed:
+                copies = tuple(s for p, s in before_peer_check.entries if p in claimed and s.content_hash)
+                plan = replace(plan, recovery_snapshots=plan.recovery_snapshots + copies)
+        if only_paths:
+            plan = plan.exclude_blocked_moves(only_paths).preserve_omitted_versions(only_paths)
+        return plan
+
     def selected_entries(self, only_paths: set[str] | None) -> list[tuple[str, FileSnapshot]]:
         """A selection may use any recorded spelling for a planned entry."""
         if only_paths is None:
@@ -645,7 +681,9 @@ class RollbackPlan:
         # read-only at apply time, even when absent at both ends.
         if selected and self.move_sources:
             temporary = {
-                path for path, snap in self.entries if (endpoint := self.endpoints.get(path)) and endpoint.matches(snap)
+                path
+                for path, snap in self.entries
+                if path in self.matched_sources or ((endpoint := self.endpoints.get(path)) and endpoint.matches(snap))
             }
             pending = list(selected)
             while pending:
@@ -743,9 +781,9 @@ class RollbackPlan:
         return [
             snap
             for path, snap in self.entries
-            if (explicit is None or path in explicit)
-            and snap.content_hash
-            and (path in self.endpoints or path in self.move_sources)
+            # A failed file-tool restore also loses its last pre-image when
+            # the conversation is truncated. Unselected paths stay untouched.
+            if (explicit is None or path in explicit) and snap.content_hash
         ]
 
     @property
@@ -946,6 +984,9 @@ class FileMutation:
     restored_parent: ParentChain | None = None
     restored_endpoint: ShellEndpoint | None = None
     restored_source: ShellEndpoint | None = None
+    # File tools publish regular files, even when replacing a symlink
+    # whose target text has exactly the same digest as the new file.
+    before_symlink: bool = False
 
     def __post_init__(self) -> None:
         if self.provenance is None:
@@ -957,6 +998,10 @@ class FileMutation:
         return (
             self.old_path is None
             and self.before_hash == self.after_hash
+            and (
+                self.source in (MutationSource.SHELL, MutationSource.IMPLICIT)
+                or self.before_symlink == self.after_symlink
+            )
             and self.before_skip is None
             and self.after_skip is None
         )
@@ -999,7 +1044,11 @@ class FileMutation:
             d["read_inputs"] = self.read_inputs
         if self.output_revision:
             d["output_revision"] = list(self.output_revision)
-        if self.after_symlink is not None and self.source in (MutationSource.SHELL, MutationSource.IMPLICIT):
+        if self.before_symlink:
+            d["before_symlink"] = True
+        if self.after_symlink or (
+            self.after_symlink is not None and self.source in (MutationSource.SHELL, MutationSource.IMPLICIT)
+        ):
             d["after_symlink"] = self.after_symlink
         if self.move_sources:
             d["move_sources"] = list(self.move_sources)
@@ -1039,6 +1088,7 @@ class FileMutation:
             # Legacy input scopes cannot certify individual input versions.
             read_inputs={"": ""} if "input_root" in d else d.get("read_inputs"),
             output_revision=tuple(d.get("output_revision") or ()),
+            before_symlink=d.get("before_symlink") is True,
             after_symlink=d.get("after_symlink")
             if source in (MutationSource.SHELL, MutationSource.IMPLICIT)
             else d.get("after_symlink", False),

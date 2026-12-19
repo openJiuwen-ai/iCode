@@ -16,7 +16,7 @@ import pytest
 
 from chrys.foundation.models.mutation_scope import WorkflowRunScope
 from chrys.foundation.platform import get_platform
-from chrys.service.mutations import prover, store
+from chrys.service.mutations import pipeline, prover, store
 from chrys.service.mutations.git_state import entry_display_path, may_run_index_hook
 from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
 from chrys.service.mutations.prover import EMPTY_PROOF, prove_command_outputs, resolve_physical_target
@@ -787,3 +787,88 @@ async def test_transfer_does_not_certify_append_to_its_destination(tmp_path: Pat
     tracker = await run_and_reopen(root, transfer + " && echo hi >> b")
     tracker.rollback_turns({1}, only_paths={str(root / "b")})
     assert (root / "b").read_bytes() == b"sourcehi\n"
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("command", "removed"),
+    [
+        ("echo a > x && rm -f x y", "x"),
+        ("echo a > x && rm -v x && echo b >> x", "x"),
+        ("echo a > sub/x && rm -rf sub", "sub/x"),
+    ],
+)
+def test_removal_invalidates_only_affected_literal_outputs(tmp_path: Path, command: str, removed: str) -> None:
+    proof = prove_command_outputs("echo keep > other && " + command, str(tmp_path))
+    assert _phys(tmp_path, removed) not in proof.proven_outputs
+    assert _phys(tmp_path, "other") in proof.proven_outputs
+
+
+@posix_only
+@pytest.mark.parametrize("command", [r"printf 'a\\n' > x", r"printf 'a\tb\n' > x", r"printf 'a\\\n' > x"])
+def test_printf_escapes_are_consumed_once(tmp_path: Path, command: str) -> None:
+    proof = prove_command_outputs(command, str(tmp_path))
+    subprocess.run(["/bin/sh", "-c", command], cwd=tmp_path, check=True, stdin=subprocess.DEVNULL)
+    assert prover.expected_edit(proof, _phys(tmp_path, "x"), b"") == (tmp_path / "x").read_bytes()
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "command",
+    [r"echo -e 'a\nb' > x", r"echo -E text > x", "echo -n -e hi > x", "echo -n -n hi > x", r"printf 'a\010' > x"],
+)
+def test_shell_specific_literals_do_not_authorize_disposal(tmp_path: Path, command: str) -> None:
+    assert not prove_command_outputs(command, str(tmp_path)).proven_outputs
+
+
+@posix_only
+@pytest.mark.parametrize("transfer", ["mv", "cp"])
+@pytest.mark.parametrize("setup", ["mkdir d", "mkdir -p d/nested"])
+def test_transfer_into_new_directory_cannot_certify_external_bytes(tmp_path: Path, transfer: str, setup: str) -> None:
+    source = tmp_path / "a"
+    source.write_bytes(b"hi\n")
+    proof = prove_command_outputs(f"{setup} && echo hi > d/a && {transfer} a d", str(tmp_path))
+    assert _phys(tmp_path, "d/a") not in proof.proven_outputs
+    source.write_bytes(b"")
+    proof = prove_command_outputs(f"{setup} && {transfer} a d && echo hi >> d/a", str(tmp_path))
+    assert _phys(tmp_path, "d/a") not in proof.proven_inplace_edits
+
+
+@posix_only
+@pytest.mark.parametrize("transfer", ["mv", "cp"])
+def test_new_directory_is_not_a_regular_transfer_target(tmp_path: Path, transfer: str) -> None:
+    proof = prove_command_outputs(f"mkdir d && echo hi > a && {transfer} a d", str(tmp_path))
+    assert _phys(tmp_path, "d") not in proof.proven_outputs
+    command = f"mkdir d && echo hi > a && {transfer} a b"
+    assert _phys(tmp_path, "b") in prove_command_outputs(command, str(tmp_path)).proven_outputs
+
+
+@posix_only
+@pytest.mark.parametrize("command", ["printf -- hello > x", "printf -- > x", "sh -c 'printf -- hello > x'"])
+def test_printf_option_terminator_is_not_a_literal_format(tmp_path: Path, command: str) -> None:
+    assert not prove_command_outputs(command, str(tmp_path)).proven_outputs
+
+
+@posix_only
+@pytest.mark.parametrize("operand", ["file.txt", "."])
+async def test_sed_empty_suffix_does_not_scan_workdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operand: str
+) -> None:
+    root = tmp_path / "work"
+    root.mkdir()
+    (root / "file.txt").write_bytes(b"a\n")
+    (root / "unrelated").write_bytes(b"unrelated")
+    monkeypatch.setattr(pipeline, "_MAX_SHELL_CHILD_SNAPSHOT_FILES", 0)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    context = await prepare_mutation_tracking(
+        tracker, "shell", {"command": f"sed -i '' 's/a/b/' {operand}"}, "sed", True, str(root)
+    )
+    assert context.shell_capture is not None
+    assert bool(context.shell_capture.limited_roots) is (operand == ".")
+    if operand != ".":
+        assert context.shell_scan_before is not None
+        assert str(root / "file.txt") in context.shell_scan_before["probes"]
+    await finalize_mutation_tracking(tracker, context, "sed")
+    assert tracker.current_turn is not None
+    assert tracker.current_turn.detection_truncated is (operand == ".")

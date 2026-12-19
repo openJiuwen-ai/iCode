@@ -27,7 +27,6 @@ import os
 import shutil
 import stat
 import sys
-import tempfile
 import uuid
 from dataclasses import dataclass, replace
 from enum import Enum, auto
@@ -40,12 +39,18 @@ from chrys.foundation.platform.files import (
     atomic_write_owner_only_bytes,
     create_owner_only_directory,
     fsync_directory,
+    publish_file_no_replace,
     replace_with_retry,
     secure_open_owner_only_binary,
     validate_link_free_parent,
 )
 from chrys.foundation.text.encoding import EncodingDetector
-from chrys.service.mutations.path_identity import parent_chain, recreate_parents, restore_parent_unchanged
+from chrys.service.mutations.path_identity import (
+    parent_chain,
+    recreate_parents,
+    restore_parent_unchanged,
+    with_recreated,
+)
 from chrys.service.mutations.types import FileSnapshot, RestoreOutcome, RestoreResult, SnapshotSkipReason
 
 if TYPE_CHECKING:
@@ -219,24 +224,163 @@ class FileProbe:
     is_symlink: bool = False
 
 
+def restored_regular_mode(snapshot: FileSnapshot, current: os.stat_result | None) -> int:
+    """Restore saved permissions on creation and keep later restrictions on existing files."""
+    if current is None or not stat.S_ISREG(current.st_mode):
+        return snapshot.regular_mode if snapshot.regular_mode is not None else 0o600
+    mode = current.st_mode & 0o777
+    return mode if snapshot.regular_mode is None else mode & snapshot.regular_mode
+
+
+def _staging_directory(stack: contextlib.ExitStack, target: Path) -> int | None:
+    """Keep cleanup relative to the original directory even if it moves."""
+    if sys.platform == "win32":
+        return None
+    directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    stack.callback(os.close, directory)
+    return directory
+
+
+def _replace_link(
+    target: Path,
+    source: str,
+    before_write: Callable[[], None] | None,
+    *,
+    directory_link: bool = False,
+    hardlink: os.stat_result | None = None,
+) -> None:
+    """Publish only our staged link and never unlink a colliding entry."""
+    with contextlib.ExitStack() as stack:
+        directory = _staging_directory(stack, target)
+        for _ in range(10):
+            temporary = target.with_name(f".{uuid.uuid4().hex}.chrys-link-tmp")
+            name = str(temporary) if directory is None else temporary.name
+            try:
+                if hardlink is None:
+                    os.symlink(source, name, target_is_directory=directory_link, dir_fd=directory)
+                else:
+                    os.link(source, name, dst_dir_fd=directory, follow_symlinks=False)
+            except FileExistsError:
+                continue
+            break
+        else:
+            raise OSError("could not allocate a unique temporary link name")
+        staged = os.lstat(name, dir_fd=directory)
+
+        def confirm() -> None:
+            if before_write is not None:
+                before_write()
+            latest = temporary.lstat()
+            if (
+                not os.path.samestat(latest, staged)
+                or latest.st_nlink != staged.st_nlink
+                or _revision(latest) != _revision(staged)
+            ):
+                raise OSError("Rollback temporary link changed")
+
+        # If the entry was replaced before the first stat, it is not ours
+        # to clean up. Never follow the temporary link to inspect its target.
+        if hardlink is not None:
+            if not os.path.samestat(staged, hardlink):
+                raise OSError("Hard link changed during rollback")
+        elif not stat.S_ISLNK(staged.st_mode) or os.readlink(name, dir_fd=directory) != source:
+            raise OSError("Rollback temporary link changed")
+        try:
+            replace_with_retry(temporary, target, before_write=confirm)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                if staged.st_ino and os.path.samestat(os.lstat(name, dir_fd=directory), staged):
+                    os.unlink(name, dir_fd=directory)
+
+
+def _stage_private(
+    target: Path, content: bytes, mode: int | None, before_write: Callable[[], None] | None, *, replacing: bool
+) -> os.stat_result | None:
+    """Pin the staging directory so cleanup follows a rename, never a replacement tree."""
+    temporary = target.with_name(f".{uuid.uuid4().hex}.chrys-tmp")
+    with contextlib.ExitStack() as stack:
+        directory = _staging_directory(stack, target)
+        name = str(temporary) if directory is None else temporary.name
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+        fd = os.open(name, flags, 0o600, dir_fd=directory)
+        output = stack.enter_context(os.fdopen(fd, "wb"))
+        staged = os.fstat(fd)
+
+        def confirm() -> None:
+            if before_write is not None:
+                before_write()
+            entry = temporary.lstat()
+            if not os.path.samestat(staged, entry) or entry.st_nlink != 1:
+                raise OSError("Rollback temporary file changed")
+            if mode is not None:
+                if sys.platform != "win32":
+                    os.fchmod(fd, mode & 0o777)
+                elif replacing:
+                    temporary.chmod(mode & 0o777)
+
+        try:
+            output.write(content)
+            output.flush()
+            os.fsync(fd)
+            if sys.platform == "win32":
+                output.close()
+            if replacing:
+                replace_with_retry(temporary, target, before_write=confirm)
+                return staged
+            confirm()
+            try:
+                publish_file_no_replace(temporary, target)
+                return staged
+            except OSError as exc:
+                if exc.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL}:
+                    raise
+                return None
+        finally:
+            if sys.platform == "win32":
+                output.close()
+            with contextlib.suppress(FileNotFoundError):
+                entry = os.lstat(name, dir_fd=directory)
+                if staged.st_ino and os.path.samestat(staged, entry):
+                    if sys.platform == "win32" and not entry.st_mode & stat.S_IWRITE:
+                        temporary.chmod(stat.S_IWRITE)
+                    os.unlink(name, dir_fd=directory)
+
+
+def _create_private(target: Path, content: bytes, mode: int | None, before_write: Callable[[], None]) -> None:
+    """Publish complete bytes only if the missing entry is still absent."""
+    if _stage_private(target, content, mode, before_write, replacing=False) is not None:
+        return
+
+    # Some volumes (e.g. macOS exFAT) support neither hard links nor
+    # exclusive rename. Keep exclusive creation and clean up only our inode.
+    before_write()
+    fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        created = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        raise
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(content)
+            output.flush()
+            if sys.platform != "win32" and mode is not None:
+                os.fchmod(fd, mode & 0o777)
+            os.fsync(fd)
+    except OSError:
+        with contextlib.suppress(OSError):
+            if created.st_ino and os.path.samestat(created, target.lstat()):
+                target.unlink()
+        raise
+
+
 def _replace_private(
     target: Path, content: bytes, mode: int, before_write: Callable[[], None] | None
 ) -> os.stat_result:
-    with tempfile.NamedTemporaryFile(dir=target.parent, delete_on_close=False) as output:
-        output.write(content)
-        output.flush()
-        os.fsync(output.fileno())
-        output.close()
-        os.chmod(output.name, mode & 0o777)
-        staged = os.lstat(output.name)
-        try:
-            replace_with_retry(output.name, target, before_write=before_write)
-            return staged
-        except OSError:
-            if get_platform().is_windows:
-                with contextlib.suppress(OSError):
-                    os.chmod(output.name, stat.S_IWRITE)
-            raise
+    staged = _stage_private(target, content, mode, before_write, replacing=True)
+    if staged is None:
+        raise OSError("Rollback replacement failed")
+    return staged
 
 
 @dataclass
@@ -277,17 +421,27 @@ class PrivateLinkGroup:
                 or _revision(anchor) != _revision(self.restored)
             ):
                 raise OSError("Restored hard link changed")
-            tmp = Path(path).with_name(f".{uuid.uuid4().hex}.chrys-link-tmp")
-            os.link(self.anchor, tmp, follow_symlinks=False)
-            try:
-                if not os.path.samestat(os.lstat(tmp), anchor) or not os.path.samestat(os.lstat(path), current):
+
+            def check_link() -> None:
+                # The temporary link shares the anchor's bytes. Finish the
+                # potentially slow read before the final destination checks.
+                if store.probe(self.anchor).content_hash != snap.content_hash:
+                    raise OSError("Restored hard link changed")
+                if before_write is not None:
+                    before_write()
+                latest = os.lstat(self.anchor)
+                destination = os.lstat(path)
+                if (
+                    not os.path.samestat(latest, anchor)
+                    or latest.st_nlink != anchor.st_nlink + 1
+                    or latest.st_mode != anchor.st_mode
+                    or not os.path.samestat(destination, current)
+                    or _revision(destination) != _revision(current)
+                    or destination.st_nlink != current.st_nlink
+                ):
                     raise OSError("Hard link changed during rollback")
-                replace_with_retry(tmp, Path(path), before_write=before_write)
-            except OSError:
-                with contextlib.suppress(OSError):
-                    if os.path.samestat(os.lstat(tmp), anchor):
-                        tmp.unlink()
-                raise
+
+            _replace_link(Path(path), self.anchor, check_link, hardlink=anchor)
         installed = os.lstat(path)
         if (
             not stat.S_ISREG(installed.st_mode)
@@ -372,6 +526,17 @@ class SnapshotStore:
         Symlinks hash their target text, as snapshots do. Unreadable endpoints
         conservatively count as existing; only confirmed absence allows deletion.
         """
+        return self._probe(path)
+
+    def preview_file(self, snapshot: FileSnapshot) -> tuple[FileProbe, bytes | None]:
+        """Read the current side of a file-tool diff without persisting user edits."""
+        if not restore_parent_unchanged(snapshot.path, snapshot.parent_id):
+            return FileProbe(True, skip_reason=SnapshotSkipReason.UNREADABLE), None
+        data = bytearray()
+        current = self._probe(snapshot.path, data)
+        return current, bytes(data) if current.content_hash is not None else None
+
+    def _probe(self, path: str, data: bytearray | None = None) -> FileProbe:
         try:
             entry = os.lstat(path)
         except ValueError:
@@ -382,7 +547,10 @@ class SnapshotStore:
             return FileProbe(True, skip_reason=SnapshotSkipReason.UNREADABLE)
         try:
             if stat.S_ISLNK(entry.st_mode):
-                return FileProbe(True, self.content_hash(os.fsencode(os.readlink(path))), is_symlink=True)
+                target = os.fsencode(os.readlink(path))
+                if data is not None:
+                    data.extend(target)
+                return FileProbe(True, self.content_hash(target), is_symlink=True)
             if not stat.S_ISREG(entry.st_mode):
                 return FileProbe(True, skip_reason=SnapshotSkipReason.UNREADABLE)
             skip = self._policy.classify_size(entry.st_size)
@@ -398,6 +566,8 @@ class SnapshotStore:
                     if skip is not None:
                         return FileProbe(True, skip_reason=skip)
                     digest.update(block)
+                    if data is not None:
+                        data.extend(block)
             return FileProbe(True, digest.hexdigest())
         except OSError:
             return FileProbe(True, skip_reason=SnapshotSkipReason.UNREADABLE)
@@ -640,10 +810,9 @@ class SnapshotStore:
         - ``existed=True``: the file existed at turn start → target
           state is the stored blob content.  Overwrites whatever is at
           the path; creates missing parent directories.  If the path is
-          currently a symlink we unlink it first so the replacement is
-          a real file (``write_bytes`` would otherwise follow the link
-          and corrupt its target).  A directory at the path is likewise
-          treated as FAILED.
+          currently a symlink we replace the link itself with a
+          privately staged file so its target remains untouched.
+          A directory at the path is likewise treated as FAILED.
         - ``is_symlink=True``: the entry was a symlink at turn start →
           target state is a link pointing at the stored target text.
           The replacement link is built at a temporary sibling path and
@@ -675,6 +844,31 @@ class SnapshotStore:
         ):
             return RestoreResult(snapshot.path, RestoreOutcome.FAILED, "Rollback path is no longer restorable")
 
+        recreated: dict[str, tuple[int, int]] = {}
+
+        def check_write(*, in_place: os.stat_result | None = None, replacing: os.stat_result | None = None) -> None:
+            # Shell guards already verify the parent and source versions.
+            # A file-tool selection allows replacing later edits, but never
+            # an entry in a different directory, even after a sharing retry.
+            if before_write is not None:
+                before_write()
+                return
+            expected = snapshot.parent_id
+            if expected and recreated:
+                expected = with_recreated(snapshot.path, expected, recreated)
+            if not restore_parent_unchanged(snapshot.path, expected):
+                raise OSError("Rollback path is no longer restorable")
+            if replacing is not None:
+                latest = target.lstat()
+                if not os.path.samestat(replacing, latest) or latest.st_mode != replacing.st_mode:
+                    raise OSError("Rollback path is no longer restorable")
+            if in_place is not None:
+                # The comparison read may have taken time. A new link
+                # must not redirect the write or extend it to a peer.
+                latest = target.lstat()
+                if not os.path.samestat(in_place, latest) or latest.st_nlink != 1 or latest.st_mode != in_place.st_mode:
+                    raise OSError("Rollback path is no longer restorable")
+
         # -- Delete branch: target state is "file does not exist".
         if not snapshot.existed:
             if before_write is None and not target.is_symlink():
@@ -685,8 +879,7 @@ class SnapshotStore:
                         snapshot.path, RestoreOutcome.FAILED, "refusing to remove directory at path (expected file)"
                     )
             try:
-                if before_write:
-                    before_write()
+                check_write()
                 target.unlink()
                 logger.debug("Rollback: deleted %s (created after turn %d)", snapshot.path, snapshot.period_index)
                 return RestoreResult(path=snapshot.path, outcome=RestoreOutcome.APPLIED)
@@ -732,38 +925,17 @@ class SnapshotStore:
             # currently sits at the path intact.  The temporary name is
             # unique per call: a colliding name belongs to someone else
             # and is never unlinked.
-            tmp: Path | None = None
             try:
-                recreate_parents(str(target.parent), {})
-                for _ in range(10):
-                    candidate = target.parent / f".{uuid.uuid4().hex}.chrys-link-tmp"
-                    try:
-                        os.symlink(target_text, candidate, target_is_directory=bool(recorded_kind))
-                    except FileExistsError:
-                        continue
-                    tmp = candidate
-                    break
-            except OSError as exc:
-                logger.warning("Rollback: failed to recreate symlink %s — %s", snapshot.path, exc)
-                return RestoreResult(path=snapshot.path, outcome=RestoreOutcome.FAILED, reason=str(exc))
-            if tmp is None:
-                reason = "could not allocate a unique temporary link name"
-                logger.warning("Rollback: %s for %s", reason, snapshot.path)
-                return RestoreResult(path=snapshot.path, outcome=RestoreOutcome.FAILED, reason=reason)
-            try:
-                if before_write:
-                    before_write()
-                os.replace(tmp, target)
+                recreate_parents(str(target.parent), recreated)
+                _replace_link(target, target_text, check_write, directory_link=bool(recorded_kind))
                 logger.debug("Rollback: recreated symlink %s -> %s", snapshot.path, target_text)
             except OSError as exc:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp)
                 logger.warning("Rollback: failed to swap in symlink %s — %s", snapshot.path, exc)
                 return RestoreResult(path=snapshot.path, outcome=RestoreOutcome.FAILED, reason=str(exc))
             return RestoreResult(path=snapshot.path, outcome=RestoreOutcome.APPLIED)
 
         try:
-            recreate_parents(str(target.parent), {})
+            recreate_parents(str(target.parent), recreated)
             try:
                 current = target.lstat()
             except FileNotFoundError:
@@ -773,19 +945,12 @@ class SnapshotStore:
                 return RestoreResult(path=snapshot.path, outcome=RestoreOutcome.FAILED, reason=reason)
             if current is not None and stat.S_ISLNK(current.st_mode):
                 # Stage beside a link so a failed final check leaves it intact.
-                mode = snapshot.regular_mode if snapshot.regular_mode is not None else 0o600
-                _replace_private(target, content, mode, before_write)
+                _replace_private(
+                    target, content, restored_regular_mode(snapshot, current), lambda: check_write(replacing=current)
+                )
                 return RestoreResult(snapshot.path, RestoreOutcome.APPLIED)
             if current is None:
-                if before_write:
-                    before_write()
-                # Do not expose private bytes even transiently under the process umask.
-                # Exclusive creation also refuses a competing entry or symlink.
-                with open(target, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
-                    output.write(content)
-                    output.flush()
-                    if sys.platform != "win32" and snapshot.regular_mode is not None:
-                        os.fchmod(output.fileno(), snapshot.regular_mode & 0o777)
+                _create_private(target, content, snapshot.regular_mode, check_write)
                 return RestoreResult(path=snapshot.path, outcome=RestoreOutcome.APPLIED)
             if not stat.S_ISREG(current.st_mode):
                 return RestoreResult(snapshot.path, RestoreOutcome.FAILED, "Rollback path is no longer restorable")
@@ -797,13 +962,13 @@ class SnapshotStore:
                 except OSError:
                     pass
             # A later restriction must survive both replacement and in-place writes.
-            mode = current.st_mode & 0o777
-            if snapshot.regular_mode is not None:
-                mode &= snapshot.regular_mode
+            mode = restored_regular_mode(snapshot, current)
             if (sys.platform != "win32" and mode != current.st_mode & 0o777) or (
                 current.st_nlink > 1
                 and (
-                    snapshot.independent_of((current.st_dev, current.st_ino))
+                    # A standalone restore has no group selection authorizing changes to other names.
+                    before_write is None
+                    or snapshot.independent_of((current.st_dev, current.st_ino))
                     or snapshot.shared_nlink is None
                     or current.st_nlink != snapshot.shared_nlink
                     or not snapshot.shared_names_hash
@@ -812,10 +977,9 @@ class SnapshotStore:
             ):
                 # Stage restricted bytes privately before replacing a more
                 # permissive entry or separating an unverified hard link.
-                _replace_private(target, content, mode, before_write)
+                _replace_private(target, content, mode, lambda: check_write(replacing=current))
             else:
-                if before_write:
-                    before_write()
+                check_write(in_place=current)
                 target.write_bytes(content)
             logger.debug("Rollback: restored %s to turn %d state", snapshot.path, snapshot.period_index)
         except OSError as exc:

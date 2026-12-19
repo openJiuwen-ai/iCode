@@ -278,3 +278,43 @@ def test_rejected_shell_releases_capture_without_adopting_it(tmp_path: Path) -> 
     assert not tracker.get_turn_mutations(1).detection_truncated
     tracker.cleanup_discarded_shell_captures()
     assert all(tracker.store.read_blob(digest) is None for digest in capture.pinned)
+
+
+async def test_approved_workdir_is_covered_before_deferred_scan(tmp_path: Path) -> None:
+    workspace = tmp_path / "project"
+    approved = tmp_path / "elsewhere"
+    workspace.mkdir()
+    approved.mkdir()
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    coordinator = create_autospec(MutationCoordinator, instance=True)
+    coordinator.open_window.side_effect = ["original", "approved"]
+    ctx = await prepare_mutation_tracking(
+        tracker, "bash", {"command": "true"}, "one", True, str(workspace), coordinator, defer_shell_scan=True
+    )
+    try:
+        assert ctx.shell_capture is not None and ctx.shell_capture.prepare is not None
+        await ctx.shell_capture.prepare({"command": "true", "workdir": str(approved)})
+        assert coordinator.open_window.call_args.args[0] == [str(workspace.resolve()), str(approved.resolve())]
+        coordinator.close_window.assert_called_once_with("original")
+    finally:
+        abort_mutation_tracking(ctx, coordinator, tracker=tracker, may_have_run=False)
+    assert coordinator.close_window.call_args.args == ("approved",)
+
+
+@pytest.mark.parametrize("completed", [False, True])
+async def test_unfinished_copy_cannot_certify_a_later_input(tmp_path: Path, completed: bool) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "source").write_bytes(b"original")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    ctx = await prepare_mutation_tracking(tracker, "bash", {"command": "cp source copy"}, "one", True, str(root))
+    (root / "copy").write_bytes(b"original")
+    await pipeline.finalize_mutation_tracking(tracker, ctx, "one", allow_literal_proof=completed)
+    row = next(row for row in tracker.get_turn_mutations(1).mutations if row.path == str(root / "copy"))
+    assert row.copy_source == str(root / "source")
+    assert bool(row.output_revision) is completed
+    (root / "source").write_bytes(b"later")
+    tracker.rollback_turns({1})
+    assert (root / "copy").read_bytes() == b"original"

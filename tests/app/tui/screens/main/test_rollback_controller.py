@@ -882,7 +882,7 @@ def test_rollback_confirmation_binds_picker_projection_before_default_file_rever
     assert state is not None
     if advanced:
         conversation_revision[0] = 8
-    modal_callbacks[0]((2, True, ["/repo/workspace/a.py"]))  # type: ignore[operator]
+    modal_callbacks[0]((2, True, ["/repo/workspace/a.py"], ("/repo/workspace/b.py",)))  # type: ignore[operator]
 
     assert published == []
     assert len(pushed) == 2
@@ -900,6 +900,7 @@ def test_rollback_confirmation_binds_picker_projection_before_default_file_rever
     assert published[0].expected_workspace_cwd == "/repo/workspace"
     assert published[0].revert_changes is True
     assert published[0].selected_paths == ["/repo/workspace/a.py"]
+    assert published[0].recovery_only == ("/repo/workspace/b.py",)
     assert published[0].session_id == "session-1"
 
 

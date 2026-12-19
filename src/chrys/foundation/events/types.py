@@ -352,6 +352,9 @@ class UserRollback(Event):
     discarding the turns).  Ignored when ``revert_changes`` is False.
     """
 
+    recovery_only: tuple[str, ...] = ()
+    """Picker exclusions whose recorded backups should survive history removal."""
+
     result: SessionTransitionResult | None = field(default=None, init=False, compare=False, repr=False)
 
 

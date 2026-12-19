@@ -137,7 +137,7 @@ from chrys.orchestration.engine.run.attachments import replace_image_mentions_wi
 from chrys.orchestration.engine.workspaces import WORKSPACE_REFERENCE_MISSING
 from chrys.orchestration.workdir_migration import MIGRATION_NOTICE
 from chrys.service.approval.policy import ApprovalMode
-from chrys.service.mutations.types import FileHashDiff
+from chrys.service.mutations.types import FileHashDiff, recovery_notices
 from chrys.service.profiles.models.schema import DEFAULT_MAX_CONTEXT_TOKENS
 from chrys.service.state.store import StateStore
 
@@ -2231,6 +2231,15 @@ class BackendEventHandler:
             "rollback_reset_failed",
             "rollback_failed",
         }
+        # A failed checkpoint can leave recovery copies after partial cleanup.
+        # A later restart failure may already include them in its hint.
+        if (rollback := result.rollback) is not None and not rollback.reached_target:
+            notices = recovery_notices(rollback.restore_results, rollback.recovery_path)
+            notices.update(recovery_notices([], rollback.swap_recovery_path))
+            persistent_error |= bool(notices)
+            for reference in notices.values():
+                if (notice := self._render_display(reference)) not in message:
+                    message += "\n" + notice
         if persistent_error:
             # Keep a persistent explanation in the chat when the runtime was lost
             # or a rollback failure left files/state needing user attention.

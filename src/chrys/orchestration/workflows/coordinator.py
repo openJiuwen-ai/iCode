@@ -176,7 +176,7 @@ class WorkflowCoordinator:
         self._allow_user_interaction = allow_user_interaction
         self._config_dir: Callable[[], Path] = config_dir or (lambda: get_platform().config_dir)
         self._replies: OrderedDict[str, WorkflowRunAccepted | WorkflowRunRejected] = OrderedDict()
-        self._rollback_replies: OrderedDict[str, WorkflowRollbackResult] = OrderedDict()
+        self._rollback_replies: OrderedDict[tuple[str | None, str, str], WorkflowRollbackResult] = OrderedDict()
         self._results: OrderedDict[str, WorkflowRunResult] = OrderedDict()
         self._model_changes: set[str] = set()
         self._active: _ActiveRun | None = None
@@ -276,7 +276,9 @@ class WorkflowCoordinator:
     async def on_rollback(self, event: WorkflowRollbackRequest) -> None:
         from chrys.orchestration.workflows.rollback import rollback_files
 
-        prior = self._rollback_replies.get(event.request_id)
+        # A replay can include recovery paths belonging to a specific session and run.
+        key = (event.session_id, event.run_id, event.request_id)
+        prior = self._rollback_replies.get(key)
         if prior is not None:
             await self._bus.publish(prior)
             return
@@ -293,10 +295,22 @@ class WorkflowCoordinator:
                         settings = await self._load_run_settings(
                             Path(owner.require_workspace().primary_cwd), request_id=event.request_id
                         )
-                        result = await rollback_files(owner, event, settings=settings)
+
+                        async def complete() -> None:
+                            nonlocal result
+                            result = await rollback_files(owner, event, settings=settings)
+
+                        # A cancelled caller can retry after files and their
+                        # recovery copies have already been written. Drain the
+                        # checkpoint and capture the reply before unlocking.
+                        await finish_close(asyncio.create_task(complete()))
+                except asyncio.CancelledError:
+                    if result.applied:
+                        _remember(self._rollback_replies, key, result, MAX_REMEMBERED_REPLIES)
+                    raise
                 except (KeyError, ValueError, OSError) as exc:
                     result.error = str(exc)
-        _remember(self._rollback_replies, event.request_id, result, MAX_REMEMBERED_REPLIES)
+        _remember(self._rollback_replies, key, result, MAX_REMEMBERED_REPLIES)
         await self._bus.publish(result)
 
     # -- wiring -------------------------------------------------------------------------
@@ -780,7 +794,7 @@ class WorkflowCoordinator:
         await self._bus.publish(reply)
 
 
-def _remember[T](cache: OrderedDict[str, T], key: str, value: T, limit: int) -> None:
+def _remember[K, T](cache: OrderedDict[K, T], key: K, value: T, limit: int) -> None:
     cache[key] = value
     while len(cache) > limit:
         cache.popitem(last=False)

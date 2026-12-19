@@ -25,6 +25,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.workspace import Workspace
+from tests.orchestration.engine._rollback_helpers import interrupted_restore_warnings
 from tests.support.event_capture import capture_event_sequence
 from tests.support.rollback_spec import ask
 from tests.support.waiting import wait_for
@@ -256,7 +257,7 @@ async def test_rollback_batch_failure_keeps_details_and_still_opens_target(
     assert result is not None and result.committed is True and result.runtime_session_id == sid
     assert result.error is not None and result.error.message == "batch failed"
     assert result.rollback is not None and result.rollback.reached_target is True
-    assert result.rollback.warnings == ["File restoration results are unknown. Check the working files."]
+    assert result.rollback.warnings == interrupted_restore_warnings(result.rollback.recovery_path)
     assert len(result.rollback.superseded_turn_ids) == (2 if target == 0 else 1)
     assert broadcasts == []
     assert engine.current_turn_number == target
@@ -622,7 +623,7 @@ async def test_rollback_reports_both_file_batch_and_final_save_failure(workspace
         result = command.result
         assert result is not None and result.committed is True and result.runtime_session_id == engine.session_id
         assert result.rollback is not None and result.rollback.reached_target is True
-        assert result.rollback.warnings == ["File restoration results are unknown. Check the working files."]
+        assert result.rollback.warnings == interrupted_restore_warnings(result.rollback.recovery_path)
         assert result.error is not None and result.error.code == "rollback_failed"
         save_message = "final save failed" if save == "raise" else "Failed to save the rolled-back session."
         assert result.error.message == f"file batch failed\n\n{save_message}"

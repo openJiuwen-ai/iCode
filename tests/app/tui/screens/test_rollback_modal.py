@@ -22,7 +22,6 @@ from chrys.app.tui.screens.diff.rollback_modal import (
     RollbackModal,
     RollbackProgressModal,
     _entries_for_target,
-    _RangeNote,
     exclusion_reason_label,
 )
 from chrys.app.tui.screens.diff.screen import (
@@ -265,10 +264,10 @@ async def test_cancelled_preview_keeps_projection_fenced_until_worker_thread_qui
         assert owner == "preview-projection"
         projection_released.set()
 
-    def blocking_build(tracker: MutationTracker, target_turn: int, cwd: str):
+    def blocking_build(tracker: MutationTracker, target_turn: int, cwd: str, augment):
         build_started.set()
         assert release_build.wait(timeout=2)
-        return original_build(tracker, target_turn, cwd)
+        return original_build(tracker, target_turn, cwd, augment)
 
     monkeypatch.setattr(rollback_module, "_build_preview_state", blocking_build)
     modal = RollbackModal(
@@ -751,9 +750,9 @@ async def test_rollback_paints_loading_shell_before_building_content(
         await release_refresh.wait()
         return False
 
-    def tracked_build(tracker: MutationTracker, target_turn: int, cwd: str):
+    def tracked_build(tracker: MutationTracker, target_turn: int, cwd: str, augment):
         build_thread_ids.append(threading.get_ident())
-        return original_build(tracker, target_turn, cwd)
+        return original_build(tracker, target_turn, cwd, augment)
 
     monkeypatch.setattr(rollback_module, "_build_preview_state", tracked_build)
     modal = RollbackModal(
@@ -969,7 +968,7 @@ async def test_rollback_default_state_dismisses_with_full_revert(tmp_path: Path)
         cb = host.screen.query_one("#revert-checkbox", Checkbox)
         assert cb.value is True
         assert cb.render().plain.startswith(CHECKED_MARKER)
-        assert "Also restore 2 checked files" in str(cb.label)
+        assert "Also restore 2 files" in str(cb.label)
 
         # Press the single Rollback button.
         host.screen.query_one("#btn-rollback", Button).press()
@@ -1042,7 +1041,7 @@ async def test_rollback_with_all_files_unselected_skips_revert(tmp_path: Path) -
             description="rollback checkbox becomes unchecked",
         )
         assert cb.value is False
-        assert "Also restore 0 checked files" in str(cb.label)
+        assert "Also restore all files" in str(cb.label)
 
         host.screen.query_one("#btn-rollback", Button).press()
         await pilot.pause()
@@ -1076,11 +1075,11 @@ async def test_rollback_label_reflects_partial_selection(tmp_path: Path) -> None
         # Singular form when selected == 1.  The label update rides a
         # SelectionChanged message, so poll rather than pause once.
         await wait_for(
-            lambda: "Also restore 1 checked file" in str(cb.label),
+            lambda: "Also restore 1 file" in str(cb.label),
             pilot=pilot,
             description="rollback checkbox describes one file change",
         )
-        assert "Also restore 1 checked file" in str(cb.label)
+        assert "Also restore 1 file" in str(cb.label)
         assert "changes" not in str(cb.label) or str(cb.label).count("changes") == 0
         assert cb.value is True
 
@@ -1123,7 +1122,7 @@ async def test_unchecking_footer_checkbox_clears_tree_selection(tmp_path: Path) 
         cb.value = False
         await pilot.pause()
         assert pane.selected_paths() == []
-        assert "Also restore 0 checked files" in str(cb.label)
+        assert "Also restore all files" in str(cb.label)
 
         # Re-check → tree should re-populate.
         cb.value = True
@@ -1132,7 +1131,7 @@ async def test_unchecking_footer_checkbox_clears_tree_selection(tmp_path: Path) 
             str(tmp_path / "a.txt"),
             str(tmp_path / "b.txt"),
         }
-        assert "Also restore 2 checked files" in str(cb.label)
+        assert "Also restore 2 files" in str(cb.label)
 
 
 @pytest.mark.asyncio
@@ -1158,7 +1157,7 @@ async def test_footer_checkbox_label_updates_without_selection_changed_message(
         await pilot.pause()
         await pilot.pause()
         assert pane.selected_paths() == []
-        assert "Also restore 0 checked files" in str(cb.label)
+        assert "Also restore all files" in str(cb.label)
 
         posted_messages: list[object] = []
         with monkeypatch.context() as m:
@@ -1171,7 +1170,7 @@ async def test_footer_checkbox_label_updates_without_selection_changed_message(
             str(tmp_path / "a.txt"),
             str(tmp_path / "b.txt"),
         }
-        assert "Also restore 2 checked files" in str(cb.label)
+        assert "Also restore 2 files" in str(cb.label)
 
 
 @pytest.mark.asyncio
@@ -1240,13 +1239,13 @@ async def test_rollback_button_label_uses_target_directly(tmp_path: Path) -> Non
         await pilot.pause()
         await _wait_for_content_ready(modal, pilot)
         btn = host.screen.query_one("#btn-rollback", Button)
-        assert str(btn.label) == "Discard turn 4"
+        assert str(btn.label) == "Discard chat only"
+        assert "Discard turn 4" in str(modal.query_one("#rollback-range-note", Static).render())
 
 
 @pytest.mark.asyncio
-async def test_rollback_button_label_is_discard_all_on_welcome(tmp_path: Path) -> None:
-    """Selecting the welcome target (``target_turn=0``) collapses the
-    button label to "Discard all turns"."""
+async def test_rollback_button_names_file_restoration_on_welcome(tmp_path: Path) -> None:
+    """The button describes the file action even when discarding all turns."""
     tracker = _make_tracker_with_two_changes(tmp_path)
     modal = RollbackModal(
         tracker=tracker,
@@ -1261,7 +1260,7 @@ async def test_rollback_button_label_is_discard_all_on_welcome(tmp_path: Path) -
         await pilot.pause()
         await _wait_for_content_ready(modal, pilot)
         btn = host.screen.query_one("#btn-rollback", Button)
-        assert str(btn.label) == "Discard all turns"
+        assert str(btn.label) == "Discard & restore"
 
 
 # ---------------------------------------------------------------------------
@@ -1485,6 +1484,86 @@ def _make_policy_tracker(tmp_path: Path) -> MutationTracker:
     """Tracker whose store skips backups for files larger than ``_POLICY_CAP``."""
     store = SnapshotStore(tmp_path / "session", policy=SnapshotPolicy(max_file_bytes=_POLICY_CAP))
     return MutationTracker(store)
+
+
+@pytest.mark.parametrize("source", [MutationSource.SHELL, MutationSource.WRITE_FILE])
+@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize("observed", [b"prior", b"temporary"])
+def test_preview_ignores_later_file_observations(
+    tmp_path: Path, source: MutationSource, interrupted: bool, observed: bytes
+) -> None:
+    from chrys.app.tui.screens.diff.rollback_modal import _build_preview_state
+
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    target = tmp_path / "note"
+    target.write_bytes(b"prior")
+    tracker.start_turn(1)
+    if source is MutationSource.SHELL:
+        tracker.pre_snapshot([str(target)])
+        target.write_bytes(b"agent")
+        tracker.record(str(target), MutationOp.MODIFY, source, "shell")
+    else:
+        row = tracker.record(str(target), MutationOp.MODIFY, source, "write")
+        assert row is not None
+        target.write_bytes(b"agent")
+        tracker.record_after(row, settled=True)
+
+    # A denied or interrupted edit observed a temporary version.
+    tracker.start_turn(2)
+    target.write_bytes(observed)
+    edit = tracker.record(str(target), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+    assert edit is not None
+    if interrupted:
+        tracker.record_after(edit, settled=False)
+    else:
+        tracker.settle_unexecuted(edit)
+    target.write_bytes(b"agent")
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+
+    entries, plan = _build_preview_state(tracker, 0, str(tmp_path))
+    assert plan and plan.paths == {str(target)}
+    (entry,) = entries
+    assert (entry.before_text, entry.after_text) == ("agent", "prior")
+    if not interrupted:
+        assert entry.source == source.value
+
+
+@pytest.mark.parametrize("created", [True, False])
+@pytest.mark.parametrize("live", [b"my edit", b"before", b"x" * (_POLICY_CAP + 1), None])
+def test_file_tool_preview_uses_current_content_without_storing_edits(
+    tmp_path: Path, created: bool, live: bytes | None
+) -> None:
+    from chrys.app.tui.screens.diff.rollback_modal import _build_preview_state
+
+    tracker = _make_policy_tracker(tmp_path)
+    path = tmp_path / "note"
+    tracker.start_turn(1)
+    if not created:
+        path.write_bytes(b"before")
+    op = MutationOp.CREATE if created else MutationOp.MODIFY
+    row = tracker.record(str(path), op, MutationSource.WRITE_FILE, "write")
+    assert row is not None
+    path.write_bytes(b"tool output")
+    tracker.record_after(row, settled=True)
+    if live is None:
+        path.unlink()
+    else:
+        path.write_bytes(live)
+
+    entries, _ = _build_preview_state(tracker, 0, str(tmp_path))
+    if live == (None if created else b"before"):
+        assert not entries
+        return
+    (entry,) = entries
+    assert entry.after_text == ("" if created else "before")
+    if live is None:
+        assert entry.operation is MutationOp.CREATE and entry.before_text == ""
+    elif len(live) > _POLICY_CAP:
+        assert entry.content_omitted == "too_large" and entry.before_text == ""
+    else:
+        assert entry.before_text == live.decode()
+        assert entry.before_hash == tracker.store.content_hash(live)
+        assert not tracker.store.blob_exists(entry.before_hash)
 
 
 def test_skipped_create_is_offered_as_revert_delete(tmp_path: Path) -> None:
@@ -1818,7 +1897,7 @@ async def test_missing_backup_preview_explicitly_discards_only_conversation(tmp_
     host = _ModalHostApp(modal)
     async with host.run_test() as pilot:
         await _wait_for_content_ready(modal, pilot)
-        assert "Discard conversation only" in str(modal.query_one("#btn-rollback", Button).label)
+        assert "Discard chat only" in str(modal.query_one("#btn-rollback", Button).label)
         note = str(modal.query_one("#rollback-backup-removed-note", Static).content)
         assert "keeps files unchanged" in note
         assert "can no longer restore files" in note
@@ -1842,11 +1921,11 @@ async def test_failed_preview_clears_previous_missing_backup_label(
     async with host.run_test() as pilot:
         await _wait_for_content_ready(modal, pilot)
         button = modal.query_one("#btn-rollback", Button)
-        assert str(button.label) == "Discard conversation only"
+        assert str(button.label) == "Discard chat only"
         monkeypatch.setattr(modal, "_load_preview_state", fail_preview_load)
         modal.query_one("#rollback-turn-select", Select).value = 1
         await wait_for(lambda: modal._preview_failed and button.disabled, pilot=pilot)
-        assert str(button.label) == "Discard turn 2"
+        assert str(button.label) == "Discard chat only"
         assert host.dismiss_result == "<unset>"
 
 
@@ -1880,121 +1959,3 @@ async def test_backup_removed_consequences_and_cancel_remain_visible(
         assert note.region.bottom <= close.region.y
         await click_when_settled(pilot, "#btn-close")
         assert host.dismiss_result is None
-
-
-@pytest.mark.parametrize("keep", [True, False])
-async def test_recovery_without_in_place_targets(tmp_path: Path, keep: bool) -> None:
-    tracker = _make_tracker_with_two_changes(tmp_path)
-    tracker.protect_unbacked_moves(lambda path: True)
-    modal, host = _session_start_preview(tracker, tmp_path)
-    async with host.run_test() as pilot:
-        await _wait_for_content_ready(modal, pilot)
-        cb = modal.query_one("#revert-checkbox", Checkbox)
-        assert cb.display and cb.value and "Keep file backups" in str(cb.label)
-        if not keep:
-            cb.value = False
-        modal.query_one("#btn-rollback", Button).press()
-        await pilot.pause()
-    assert host.dismiss_result == (0, keep, [] if keep else None)
-
-
-async def test_hidden_intermediate_is_not_counted_as_a_checked_file(tmp_path: Path) -> None:
-    from chrys.foundation.platform import get_platform
-    from tests.service.mutations.shell_capture import run_and_reopen
-
-    if get_platform().is_windows:
-        pytest.skip("POSIX shell")
-    root = tmp_path / "work"
-    root.mkdir()
-    (root / "a").write_bytes(b"unique")
-    (root / "b").write_bytes(b"prior")
-    tracker = await run_and_reopen(root, ("mv a tmp", "mv tmp b", "echo new > note"))
-    modal, host = _session_start_preview(tracker, root)
-    async with host.run_test() as pilot:
-        await _wait_for_content_ready(modal, pilot)
-        tree = modal.query_one(".workspace-tree", CheckableTree)
-        source = next(
-            c for c in tree.root.children if isinstance(c.data, DiffFileEntry) and c.data.path == str(root / "a")
-        )
-        modal.query_one(DiffPeriodPane).toggle_check_node(source)
-        cb = modal.query_one("#revert-checkbox", Checkbox)
-        await wait_for(
-            lambda: "Also restore 1 checked file" in str(cb.label), pilot=pilot, description="only note can be restored"
-        )
-        assert "checked files go back" in modal.query_one("#rollback-range-note", _RangeNote)._full.plain
-
-
-async def test_partial_reselection_submits_the_visible_file(tmp_path: Path) -> None:
-    modal, host = _session_start_preview(_make_tracker_with_two_changes(tmp_path), tmp_path)
-    async with host.run_test() as pilot:
-        await _wait_for_content_ready(modal, pilot)
-        pane = modal.query_one(DiffPeriodPane)
-        cb = modal.query_one("#revert-checkbox", Checkbox)
-        cb.value = False
-        await wait_for(lambda: not pane.selected_paths(), pilot=pilot, description="empty selection")
-        tree = modal.query_one(".workspace-tree", CheckableTree)
-        leaf = next(c for c in tree.root.children if isinstance(c.data, DiffFileEntry))
-        pane.toggle_check_node(leaf)
-        await wait_for(lambda: cb.value, pilot=pilot, description="reselected file")
-        selected = pane.selected_paths()
-        assert len(selected) == 1
-        modal.query_one("#btn-rollback", Button).press()
-        await pilot.pause()
-    assert host.dismiss_result == (0, True, selected)
-
-
-@pytest.mark.asyncio
-async def test_move_warning_tracks_the_missing_source(tmp_path: Path) -> None:
-    tracker = _make_tracker_with_two_changes(tmp_path)
-    first, second = tracker.get_turn_mutations(1).mutations
-    second.move_sources = (first.path,)
-    modal, host = _session_start_preview(tracker, tmp_path)
-    async with host.run_test() as pilot:
-        await _wait_for_content_ready(modal, pilot)
-        pane = host.screen.query_one(DiffPeriodPane)
-        tree = host.screen.query_one(".workspace-tree", CheckableTree)
-        note = host.screen.query_one("#rollback-move-note", Static)
-        assert not note.display
-        source = next(c for c in tree.root.children if isinstance(c.data, DiffFileEntry) and c.data.path == first.path)
-        pane.toggle_check_node(source)
-        await wait_for(lambda: note.display, pilot=pilot, description="selected destination needs its source")
-        assert "files stay as they are" in modal.query_one("#rollback-range-note", _RangeNote)._full.plain
-        pane.toggle_check_node(source)
-        await wait_for(lambda: not note.display, pilot=pilot, description="source selected again")
-
-
-@pytest.mark.parametrize("size", [(80, 24), (60, 18)])
-async def test_recovery_notices_leave_room_for_the_file_tree(tmp_path: Path, size: tuple[int, int]) -> None:
-    tracker = _make_tracker_with_two_changes(tmp_path)
-    path = tracker.get_turn_mutations(1).mutations[0].path
-    tracker.protect_unbacked_moves(lambda candidate: candidate == path)
-    modal, host = _session_start_preview(tracker, tmp_path)
-    async with host.run_test(size=size) as pilot:
-        await _wait_for_content_ready(modal, pilot)
-        await wait_for(lambda: screen_is_settled(host, modal), description="mixed recovery preview")
-        tree = modal.query_one(".workspace-tree", CheckableTree)
-        assert tree.region.height >= 3
-        assert modal.region.contains_region(modal.query_one("#btn-close").region)
-        assert tree.region.bottom <= modal.query_one("#rollback-notices").region.y
-        pane = modal.query_one(DiffPeriodPane)
-        cb = modal.query_one("#revert-checkbox", Checkbox)
-        selected = pane.selected_paths()
-        assert len(selected) == 1
-        await click_when_settled(pilot, cb)
-        await wait_for(lambda: not pane.selected_paths(), pilot=pilot, description="footer cleared selection")
-        assert not cb.value and "Keep file backups" in str(cb.label)
-        await click_when_settled(pilot, cb)
-        await pilot.pause()
-        assert cb.value and not pane.selected_paths()
-        assert "Keep file backups" in str(cb.label)
-        leaf = next(c for c in tree.root.children if isinstance(c.data, DiffFileEntry))
-        tree.focus()
-        tree.move_cursor(leaf)
-        await pilot.press("x")
-        assert pane.selected_paths() == selected
-        assert cb.value and "Keep file backups" not in str(cb.label)
-        await pilot.press("x")
-        assert cb.value and "Keep file backups" in str(cb.label)
-        assert not pane.query_one(".diff-content").display
-        await click_when_settled(pilot, "#btn-rollback")
-    assert host.dismiss_result == (0, True, [])

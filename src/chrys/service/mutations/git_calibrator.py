@@ -5,21 +5,25 @@
 from __future__ import annotations
 
 import errno
+import glob
 import hashlib
 import logging
 import os
 import stat
 import struct
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import PurePath
+from typing import TYPE_CHECKING
 
-from chrys.service.mutations.coordination import landing_key
+from chrys.foundation.platform import get_platform
 from chrys.service.mutations.git_state import (
     GIT_TIMEOUT_SECONDS,
     GitBlobAtPath,
     GitDeltaEntry,
+    _run_git,
     _run_git_nul_stream,
     canonical_git_pathspecs,
     git_path_exists,
@@ -33,8 +37,12 @@ from chrys.service.mutations.git_state import (
     read_git_target_kind,
     repo_relative_git_path,
 )
+from chrys.service.mutations.path_identity import restore_parent_unchanged, same_directory_entry, spelling_key
 from chrys.service.mutations.store import DEFAULT_MAX_SNAPSHOT_FILE_BYTES, SnapshotStore
 from chrys.service.mutations.types import MutationOp, SnapshotSkipReason
+
+if TYPE_CHECKING:
+    from chrys.service.mutations.detector import GitRevision
 
 logger = logging.getLogger(__name__)
 
@@ -45,10 +53,184 @@ _GIT_TIMEOUT = GIT_TIMEOUT_SECONDS
 _MAX_EXACT_NAMES = 4096  # Names only. Ignored file contents are never read.
 
 
+def _tracking_branch(directory: str, name: str, deadline: float) -> tuple[str | None, bool]:
+    """Find a unique local remote-tracking ref, or report an inconclusive lookup."""
+    candidates = _run_git(
+        directory,
+        ["for-each-ref", "--count=2", "--format=%(refname)", f"refs/remotes/*/{name}"],
+        timeout=deadline - time.monotonic(),
+    )
+    if candidates is None or candidates.returncode:
+        return None, True
+    refs = candidates.stdout.splitlines()
+    if not refs:
+        return None, False
+    if len(refs) == 1:
+        return os.fsdecode(refs[0]), False
+    # Multiple remotes may advertise the same branch. Git can still
+    # choose one when the repository has a preferred checkout remote.
+    preferred = _run_git(directory, ["config", "--get", "checkout.defaultRemote"], timeout=deadline - time.monotonic())
+    if preferred is None or preferred.returncode or not preferred.stdout.strip():
+        return None, True
+    return f"refs/remotes/{os.fsdecode(preferred.stdout.strip())}/{name}", False
+
+
+def _named_paths(directory: str, root: str, modes: tuple[str, ...], specs: list[str]) -> dict[str, set[str]]:
+    """Index names spelled out by positive pathspecs, never their expansions."""
+    named: dict[str, set[str]] = {}
+    for spec in specs:
+        base = directory
+        magic: set[str] = set()
+        if "--literal-pathspecs" not in modes and spec.startswith(":"):
+            if spec.startswith(":/"):
+                base, spec = root, spec[2:]
+            elif spec.startswith(":("):
+                flags, end, spec = spec[2:].partition(")")
+                magic = set(flags.split(","))
+                if not end or magic - {"top", "literal", "glob", "icase"}:
+                    continue
+                if "top" in magic:
+                    base = root
+            else:
+                continue
+        # Default Git pathspecs also match an exact name containing
+        # brackets (e.g. app/[id]). Never include its other matches.
+        literal = "literal" in magic or "--literal-pathspecs" in modes or "--noglob-pathspecs" in modes
+        if not literal and (
+            "*" in spec or "?" in spec or (("glob" in magic or "--glob-pathspecs" in modes) and glob.has_magic(spec))
+        ):
+            continue
+        path = os.path.normpath(os.path.join(base, spec))
+        named.setdefault(spelling_key(path), set()).add(path)
+    return named
+
+
+def git_worktree_targets(
+    groups: dict[tuple[str, tuple[str, ...]], set[str]], revisions: list[GitRevision], limit: int, workspace: str
+) -> tuple[list[str], bool]:
+    """Bound named removals and revision changes by a shared count and deadline."""
+    paths: list[str] = []
+    deadline = time.monotonic() + min(_GIT_TIMEOUT, 2.0)
+
+    # A working file may have different line endings and permissions
+    # from its blob. Inspect only paths changed by the requested revision.
+    queries: list[tuple[str, str, dict[str, set[str]] | None, list[str]]] = [
+        (
+            cwd,
+            os.path.realpath(cwd),
+            None,
+            ["--no-literal-pathspecs", *modes, "ls-files", "--cached", "-z", "--", *sorted(specs)],
+        )
+        for (cwd, modes), specs in groups.items()
+    ]
+    workspace = os.path.realpath(workspace)
+    for cwd, modes, revision, specs, command in revisions:
+        # Pathspecs are interpreted from the command cwd but a checkout
+        # can also change its siblings. Bound output to the workspace.
+        directory = os.path.realpath(cwd)
+        root = GitDiffCalibrator.find_repo_root(directory)
+        if root is None:
+            continue
+        # Unlike diff and reset, the checkout family prefers a local
+        # branch over a tag or index path of the same name. Resolve the
+        # branch first, leaving revision expressions to Git as written.
+        if command != "reset" and not any(char in revision for char in "~^{"):
+            check = _run_git(
+                directory,
+                ["show-ref", "--verify", "--quiet", f"refs/heads/{revision}"],
+                timeout=deadline - time.monotonic(),
+            )
+            if check is None or check.returncode not in (0, 1):
+                return paths, True
+            if check.returncode == 0:
+                revision = f"refs/heads/{revision}"
+            elif command in ("checkout", "switch"):
+                # A normal revision wins over automatic branch creation.
+                check = _run_git(
+                    directory,
+                    ["rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}"],
+                    timeout=deadline - time.monotonic(),
+                )
+                if check is None or check.returncode not in (0, 1):
+                    return paths, True
+                if check.returncode:
+                    if specs:
+                        # Multiple checkout operands can all be paths.
+                        continue
+                    remote, limited = _tracking_branch(directory, revision, deadline)
+                    if limited or (remote is None and command == "switch"):
+                        return paths, True
+                    if remote is None:
+                        # A bare path can restore a missing index entry.
+                        continue
+                    revision = remote
+        base = directory
+        if PurePath(directory).is_relative_to(workspace) and PurePath(workspace).is_relative_to(root):
+            base = workspace
+        prefix = PurePath(base).relative_to(root).as_posix()
+        # An added Git path can replace a local, ignored file. Only read
+        # such a file when the command names that exact operand. A branch
+        # switch or wildcard must not start backing up ignored content.
+        explicit = _named_paths(directory, root, modes, specs)
+        args = [
+            "--no-literal-pathspecs",
+            *modes,
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--no-relative" if prefix == "." else f"--relative={prefix}/",
+            "--diff-filter=ADMT" if explicit else "--diff-filter=DMT",
+            "--name-status",
+            "-z",
+            "HEAD",
+            revision,
+            "--",
+            *specs,
+        ]
+        queries.append((directory, base, explicit, args))
+    for cwd, base, explicit, args in queries:
+        if len(paths) >= limit:
+            return paths, True
+        status = None
+
+        def collect(field: bytes, base: str = base, explicit: dict[str, set[str]] | None = explicit) -> bool:
+            nonlocal status
+            if explicit is not None and status is None:
+                # --no-renames gives one status followed by exactly one path.
+                if field not in (b"A", b"D", b"M", b"T"):
+                    return False
+                status = field
+                return True
+            path = os.path.normpath(os.path.join(base, os.fsdecode(field)))
+            added = status == b"A"
+            status = None
+            if added:
+                names = explicit.get(spelling_key(path)) if explicit else None
+                if not names or not os.path.lexists(path):
+                    return True
+                if path not in names and not any(same_directory_entry(path, name) for name in names):
+                    return True
+            if len(paths) >= limit:
+                return False
+            paths.append(path)
+            return True
+
+        try:
+            listing = _run_git_nul_stream(cwd, args, timeout=deadline - time.monotonic(), consume=collect)
+        except OSError, ValueError:
+            return paths, True
+        if listing.returncode or listing.stopped or listing.malformed or status is not None:
+            return paths, True
+    return paths, False
+
+
 def _name_key(path: str) -> bytes:
     # Git can change core.precomposeUnicode between the listing and the
     # delta. A collision here may only withhold a destructive operation.
-    return os.fsencode(landing_key(path).replace(os.sep, "/"))
+    if get_platform().is_macos or get_platform().is_windows:
+        path = spelling_key(path)
+    return os.fsencode(path.replace(os.sep, "/"))
 
 
 class _UnbackedNames:
@@ -85,6 +267,8 @@ class _FileStat:
     """Lightweight file stat for change detection."""
 
     mtime_ns: int
+    # A same-size in-place rewrite can preserve mtime (e.g. cp -p).
+    ctime_ns: int
     size: int
     mode: int
     shared_id: tuple[int, int] | None = None
@@ -136,6 +320,8 @@ class GitDiffCalibrator:
         self._before_paths: set[str] = set()
         self._restore_ids: dict[str, bytes] = {}
         self._staged_deletes: dict[str, _FileStat | None] = {}
+        self._hidden = _UnbackedNames()
+        self._listed = _UnbackedNames() if get_platform().is_macos or get_platform().is_windows else None
         self._unbacked = _UnbackedNames()
         self._unbacked_complete = False
         self._new_head: str | None = None
@@ -178,6 +364,8 @@ class GitDiffCalibrator:
 
         staged: dict[str, str] = {}
         self._restore_ids.clear()
+        self._hidden = _UnbackedNames()
+        self._listed = _UnbackedNames() if get_platform().is_macos or get_platform().is_windows else None
         self._before_paths, status_failed = self._git_changed_files(staged, staged_ids=self._restore_ids)
         self._active = not status_failed and len(self._before_paths) <= MAX_DIRTY_FILES
         self._before_stats = {}
@@ -252,7 +440,7 @@ class GitDiffCalibrator:
         oid = self._restore_ids.get(path)
         return oid is not None and (data := store.read_blob(digest)) is not None and self._matches_blob(data, oid)
 
-    def committed_copies(self, endpoints: dict[str, str], budget: int) -> set[str]:
+    def committed_copies(self, endpoints: dict[str, tuple[str, bool]], budget: int) -> set[str]:
         """A mutable index entry can vanish on unstage. Require a committed copy."""
         if self._new_head is not None:
             head = self._new_head
@@ -273,8 +461,8 @@ class GitDiffCalibrator:
             for rel, path in relative.items()
             if (blob := blobs.get(rel)) is not None
             and blob.data is not None
-            and blob.meta.symlink == os.path.islink(path)
-            and SnapshotStore.content_hash(blob.data) == endpoints[path]
+            and blob.meta.symlink == endpoints[path][1]
+            and SnapshotStore.content_hash(blob.data) == endpoints[path][0]
         }
 
     @staticmethod
@@ -329,7 +517,17 @@ class GitDiffCalibrator:
         try:
             # The stream bounds time and the name filter bounds memory.
             # Ending at a row count would invalidate every unrelated create.
-            listing = _run_git_nul_stream(self._root, args, timeout=min(_GIT_TIMEOUT, 2.0), consume=collect)
+            deadline = time.monotonic() + min(_GIT_TIMEOUT, 2.0)
+            if not self._active:
+                # The dirty pass may have stopped before seeing index flags.
+                # Status alone cannot establish that these paths were clean.
+                flags = ["ls-files", "-v", "-z", "--cached", *self._pathspec_args()]
+                listing = _run_git_nul_stream(
+                    self._root, flags, timeout=deadline - time.monotonic(), consume=self._record_index_flag
+                )
+                if listing.returncode or listing.stopped or listing.malformed:
+                    return names, False
+            listing = _run_git_nul_stream(self._root, args, timeout=deadline - time.monotonic(), consume=collect)
         except OSError:
             return names, False
         return names, listing.returncode == 0 and not listing.stopped and not listing.malformed
@@ -342,8 +540,15 @@ class GitDiffCalibrator:
             if self._active and (change.operation is not MutationOp.CREATE or path in self._before_paths):
                 continue
             relative = repo_relative_git_path(self._root, path)
-            if self._unbacked_complete and relative is not None and not self._was_unbacked(_name_key(relative)):
-                continue
+            if self._unbacked_complete and relative is not None:
+                key = _name_key(relative)
+                # An alternate spelling in the new tree can look absent
+                # in HEAD even for a clean tracked file. The listing only
+                # vetoes a creation, never supplies a replacement snapshot.
+                if not self._was_unbacked(key) and (
+                    change.operation is not MutationOp.CREATE or self._listed is None or key not in self._listed
+                ):
+                    continue
             self._detection_truncated = True
             if change.operation is MutationOp.CREATE:
                 changes[path] = replace(change, operation=MutationOp.MODIFY, before_skip=SnapshotSkipReason.UNREADABLE)
@@ -528,12 +733,13 @@ class GitDiffCalibrator:
         if not self._old_head_known:
             self._detection_truncated = True
             return None
-        if self._old_head is None:
-            return ImplicitChange(path, MutationOp.CREATE, None)
         rel = repo_relative_git_path(self._root, path)
-        if rel is None:
+        if rel is None or _name_key(rel) in self._hidden:
+            # No pre-command working copy was admitted for this entry.
             self._detection_truncated = True
             return None
+        if self._old_head is None:
+            return ImplicitChange(path, MutationOp.CREATE, None)
         blob = old_blobs.get(rel)
         if rel in old_blobs:
             if blob is None:
@@ -609,7 +815,7 @@ class GitDiffCalibrator:
             commands = (
                 [*diff_args, *([] if self._old_head is None else ["HEAD"]), *pathspec_args],
                 None,
-                ["ls-files", "-z", "--others", "--exclude-standard", *pathspec_args],
+                ["ls-files", "-v", "-z", "--cached", "--others", "--exclude-standard", *pathspec_args],
             )
         failed = False
         for args in commands:
@@ -670,13 +876,37 @@ class GitDiffCalibrator:
         except OSError:
             return False
 
+    def _record_index_flag(self, row: bytes) -> bool:
+        """Remember paths hidden from Git diff before a command can clear the flags."""
+        if len(row) < 3 or row[1:2] != b" ":
+            return False
+        if self._listed is not None:
+            name = row[2:]
+            self._listed.add(name.lower() if name.isascii() else _name_key(os.fsdecode(name)))
+        # -v lowercases assume-unchanged entries. S marks skip-worktree.
+        if row[:1] == b"S" or row[:1].islower():
+            self._hidden.add(_name_key(os.fsdecode(row[2:])))
+        return True
+
     def _run_git_namelist(self, args: list[str], out: set[str]) -> bool:
         """Add the paths *args* lists to *out*, stopping Git once *out* holds more than ``MAX_DIRTY_FILES``."""
 
         is_backup_directory = cache(self._is_backup_directory)
 
         def _consume(field: bytes) -> bool:
-            if args[:2] == ["--no-optional-locks", "status"]:
+            hidden = False
+            if args[0] == "ls-files":
+                # Reuse the untracked listing for hidden tracked entries.
+                # Normal tracked names must not consume the backup budget.
+                if not self._record_index_flag(field):
+                    raise ValueError("malformed git ls-files record")
+                hidden = field[:1] == b"S" or field[:1].islower()
+                if not hidden and field[:1] != b"?":
+                    return True
+                if hidden and len(out) >= MAX_DIRTY_FILES:
+                    return True
+                field = field[2:]
+            elif args[:2] == ["--no-optional-locks", "status"]:
                 if len(field) < 4 or field[2:3] != b" ":
                     raise ValueError("malformed git status record")
                 if field[1:2] == b" ":
@@ -684,6 +914,9 @@ class GitDiffCalibrator:
                 field = field[3:]
             if field:
                 path = os.path.normpath(os.path.join(self._root, os.fsdecode(field)))
+                if hidden and not restore_parent_unchanged(path):
+                    self._detection_truncated = True
+                    return True
                 # The targeted detector may have written these backups
                 # before Git runs. They belong to the ledger, not the tool.
                 if not is_backup_directory(os.path.dirname(path)):
@@ -705,7 +938,13 @@ class GitDiffCalibrator:
             single = (value.st_dev, value.st_ino) if value.st_nlink == 1 and value.st_ino else None
             shared_nlink = value.st_nlink if shared else None
             return _FileStat(
-                value.st_mtime_ns, value.st_size, stat.S_IMODE(value.st_mode), shared, single, shared_nlink
+                value.st_mtime_ns,
+                value.st_ctime_ns,
+                value.st_size,
+                stat.S_IMODE(value.st_mode),
+                shared,
+                single,
+                shared_nlink,
             )
         except OSError as exc:
             if exc.errno in (errno.ENOENT, errno.ENOTDIR):

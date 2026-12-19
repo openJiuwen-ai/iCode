@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 from dataclasses import dataclass, field
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import _strip_windows_extended_prefix
 from chrys.service.mutations.path_identity import same_directory_entry, same_missing_name, spelling_key
+from chrys.service.mutations.store import restored_regular_mode
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -38,7 +40,6 @@ class _RestoreView:
     directories: dict[str, tuple[str, str]] = field(default_factory=dict)
     # Entries detached from the original inode. Only a recreated regular file has a leaf name.
     replacements: dict[str, str | None] = field(default_factory=dict)
-    writes: dict[tuple[int, int], FileSnapshot] = field(default_factory=dict)
 
     def key(self, path: PurePath) -> str:
         """Keep lookup identity separate from the path spelling used for binding proofs."""
@@ -82,7 +83,7 @@ class RollbackFiles:
         view = _RestoreView()
         for _, snap in self.entries:
             path = Path(snap.path)
-            parent = self._walk(path.parent, view, mkdir=snap.existed, for_stat=True)
+            parent = self._walk(path.parent, view, mkdir=snap.existed, for_stat=True, follow_links=False)
             if parent is None or parent[1] is not None:
                 continue
             folder = parent[0]
@@ -93,6 +94,9 @@ class RollbackFiles:
             # All three restore operations leave real directories intact.
             if target in view.directories or (current and stat.S_ISDIR(current.st_mode)):
                 continue
+            # A shared inode is restored in place only when all its names
+            # are selected with identical backups. Never project an edit
+            # onto a sibling absent from the selection.
             view.entries[target] = snap
             if not snap.existed or snap.is_symlink:
                 # Removing or swapping this name breaks its connection to the old inode.
@@ -100,8 +104,6 @@ class RollbackFiles:
             elif current is None or not stat.S_ISREG(current.st_mode):
                 # Later writes or NOOPs through another directory alias keep the first spelling.
                 view.replacements[target] = view.replacements.get(target) or path.name
-            elif current.st_nlink > 1:
-                view.writes[current.st_dev, current.st_ino] = snap
         return view
 
     def iterdir(self, directory: Path) -> list[Path]:
@@ -150,10 +152,22 @@ class RollbackFiles:
             return self.content(snapshot)
         return reader(target) if reader else target.read_bytes()
 
-    def writes_in_place(self, path: Path) -> bool:
-        """Only an existing regular file retains its permissions across a write."""
+    def executable(self, path: Path, snapshot: FileSnapshot) -> bool:
+        """Check the permissions of the projected interpreter, including recreated files."""
+        if os.name == "nt":
+            return True
         current = self._view.current(path)
-        return current is not None and stat.S_ISREG(current.st_mode)
+        mode = restored_regular_mode(snapshot, current)
+        if current is not None and stat.S_ISREG(current.st_mode):
+            if mode == current.st_mode & 0o777:
+                return os.access(path, os.X_OK)
+            # Equal contents are a no-op, including the current permissions.
+            if current.st_size == snapshot.size:
+                with path.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() == snapshot.content_hash:
+                        return os.access(path, os.X_OK)
+        # New files and staged replacements are owned by this process.
+        return bool(mode & (0o111 if os.geteuid() == 0 else 0o100))
 
     def resolve(self, path: Path, *, for_stat: bool = False) -> tuple[Path, FileSnapshot | None] | None:
         """Follow links as they will exist after the selected entries are restored."""
@@ -184,7 +198,14 @@ class RollbackFiles:
         return result
 
     def _walk(
-        self, path: Path, view: _RestoreView, *, for_stat: bool, mkdir: bool = False, strict_links: bool = False
+        self,
+        path: Path,
+        view: _RestoreView,
+        *,
+        for_stat: bool,
+        mkdir: bool = False,
+        strict_links: bool = False,
+        follow_links: bool = True,
     ) -> tuple[Path, FileSnapshot | None] | None:
         # A single stat on macOS is limited to 32 hops. Path.resolve reads links individually.
         max_hops = 32 if for_stat and get_platform().is_macos else 40
@@ -226,16 +247,16 @@ class RollbackFiles:
                     view.directories[key] = (ancestor, entry.name)
                     snapshot = None
                     continue
-                if current and stat.S_ISREG(current.st_mode):
-                    snapshot = view.writes.get((current.st_dev, current.st_ino), snapshot)
                 if snapshot:
                     if not snapshot.is_symlink:
                         continue
-                    target = os.fsdecode(self.content(snapshot))
-                elif current and (stat.S_ISLNK(current.st_mode) or (os.name == "nt" and entry.is_junction())):
-                    target = os.readlink(entry)
-                else:
+                elif not current or not (stat.S_ISLNK(current.st_mode) or (os.name == "nt" and entry.is_junction())):
                     continue
+                # A restore never traverses a redirected parent. Reading a
+                # plugin input against the finished view can still follow it.
+                if not follow_links:
+                    return None
+                target = os.fsdecode(self.content(snapshot)) if snapshot else os.readlink(entry)
                 # A link may be visited again once its own target has been resolved.
                 hops += 1
                 resolved = None

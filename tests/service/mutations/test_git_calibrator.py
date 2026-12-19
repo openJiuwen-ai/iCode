@@ -1358,7 +1358,7 @@ def test_too_many_dirty_files_stop_git_listing_once_past_the_limit(
     assert calibrator.detection_truncated is True
     # The dirty listing still stops at the cap. The separate name-only
     # fallback must finish before HEAD can prove an unaffected path clean.
-    assert listings == [*expected_listings, ("--no-optional-locks", False)]
+    assert listings == [*expected_listings, ("ls-files", False), ("--no-optional-locks", False)]
     assert len(calibrator._before_paths) == git_calibrator.MAX_DIRTY_FILES + 1
 
 

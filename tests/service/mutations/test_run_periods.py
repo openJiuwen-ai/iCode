@@ -172,3 +172,30 @@ def test_restored_move_source_after_workflow_reload(tmp_path: Path, edit_later: 
     plan = reopened.get_rollback_plan_for_periods({last, WorkflowRunScope("first")})
     reopened.restore_files(plan)
     assert source.read_bytes() == (b"user" if edit_later else b"initial")
+
+
+@pytest.mark.parametrize("edit_later", [False, True])
+def test_restored_file_edit_after_earlier_shell_write(tmp_path: Path, edit_later: bool) -> None:
+    target = tmp_path / "file"
+    target.write_bytes(b"initial")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_workflow_run("first")
+    tracker.pre_snapshot([str(target)])
+    target.write_bytes(b"middle")
+    tracker.record(str(target), MutationOp.MODIFY, MutationSource.SHELL, "shell")
+    tracker.start_workflow_run("last")
+    edit = tracker.record(str(target), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+    assert edit is not None
+    target.write_bytes(b"final")
+    tracker.record_after(edit, settled=True)
+
+    last = WorkflowRunScope("last")
+    (result,) = tracker.restore_files(tracker.get_rollback_plan_for_periods({last}))
+    assert result.changed and target.read_bytes() == b"middle"
+    reopened = MutationTracker.deserialize(json.loads(json.dumps(tracker.serialize())), tracker.store)
+    if edit_later:
+        target.write_bytes(b"user")
+    plan = reopened.get_rollback_plan_for_periods({last, WorkflowRunScope("first")})
+    (result,) = reopened.restore_files(plan)
+    assert result.ok is not edit_later
+    assert target.read_bytes() == (b"user" if edit_later else b"initial")

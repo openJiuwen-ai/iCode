@@ -821,9 +821,11 @@ def test_rollback_checks_only_enabled_workdir_hooks(tmp_path: Path) -> None:
         "keep_input",
         "restore_input",
         "directory_input",
+        "removed_after_shell",
         "restore_conflict",
         "remove_conflict",
         "hardlink_conflict",
+        "hardlink_split",
         "settings_conflict",
     ],
 )
@@ -859,6 +861,26 @@ async def test_rollback_checks_selected_files_before_commit(
     before = saved.read_bytes()
     tracker = engine.session.mutation_tracker
     tracker.start_turn(2)
+    sibling = None
+    if scenario == "removed_after_shell":
+        from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
+
+        path = await asyncio.to_thread(_enable_submit_hook, tmp_path)
+        ctx = await prepare_mutation_tracking(
+            tracker, "bash", {"command": "printf changed > rules.txt"}, "shell", True, str(tmp_path)
+        )
+        path.write_bytes(b"changed")
+        await finalize_mutation_tracking(tracker, ctx, "shell")
+        path.unlink()
+        assert str(path) in tracker.get_rollback_plan_for_turns({2}).paths
+        event = UserRollback(target_turn=target, revert_changes=True, selected_paths=[str(path)])
+        await engine.event_bus.publish(event, raise_handler_errors=True)
+        assert not event.result.committed
+        assert event.result.error and "Managed plugin authorization" in event.result.error.message
+        assert engine.current.loaded is not None
+        assert saved.read_bytes() == before and engine.session.turn_number == 2
+        assert not path.exists()
+        return
     if scenario in {"restore_input", "directory_input"}:
         path = await asyncio.to_thread(_enable_submit_hook, tmp_path)
         change = tracker.record(str(path), MutationOp.DELETE, MutationSource.EDIT_FILE, "delete")
@@ -886,9 +908,12 @@ async def test_rollback_checks_selected_files_before_commit(
             symlink_or_skip(user_settings_path(), path)
             freeze_process_env()
             monkeypatch.setattr("chrys.orchestration.engine.session_lifecycle.load_settings", load_settings)
-        if scenario == "hardlink_conflict":
+        if scenario in {"hardlink_conflict", "hardlink_split"}:
             alias = tmp_path / "team.yaml"
             alias.hardlink_to(path)
+            if scenario == "hardlink_conflict":
+                sibling = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, "sibling")
+                assert sibling is not None
             path = alias
         change = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
         path.write_bytes(new)
@@ -898,6 +923,9 @@ async def test_rollback_checks_selected_files_before_commit(
         path.mkdir()
     current = path.read_bytes() if path.is_file() else None
     selected = [] if scenario == "keep_input" else [str(path)]
+    if sibling is not None:
+        tracker.record_after(sibling)
+        selected.append(sibling.path)
     event = UserRollback(target_turn=target, revert_changes=True, selected_paths=selected)
     await engine.event_bus.publish(event, raise_handler_errors=True)
     if scenario in {"remove_input", "directory_input", "restore_conflict", "hardlink_conflict"} or (
@@ -912,6 +940,10 @@ async def test_rollback_checks_selected_files_before_commit(
         assert engine.session.turn_number == target
         if scenario == "settings_conflict":
             assert path.read_bytes() == b"workdir: {hooks_enabled: true}\n"
+        elif scenario == "hardlink_split":
+            hook = tmp_path / ".chrys" / "hooks" / "hooks.yaml"
+            assert path.read_bytes() == conflict and hook.read_bytes() == HOOK_YAML
+            assert not path.samefile(hook)
         else:
             assert path.read_bytes() == (HOOK_YAML if scenario == "remove_conflict" else b"check")
 
@@ -1022,21 +1054,22 @@ def test_rollback_allows_revisiting_a_directory_link(tmp_path: Path) -> None:
     assert files.resolve(current / "a") == ((current / "a").resolve(strict=True), None)
 
 
-def test_rollback_hard_links_share_only_in_place_writes(tmp_path: Path) -> None:
+def test_rollback_hard_links_project_only_selected_names(tmp_path: Path) -> None:
+    from chrys.service.mutations.store import SnapshotStore
 
+    store = SnapshotStore(tmp_path / "session")
     hook = tmp_path / "hooks.yaml"
     hook.write_bytes(HOOK_YAML)
     alias = tmp_path / "team.yaml"
     alias.hardlink_to(hook)
-    first = FileSnapshot(str(hook), 2, existed=True, content_hash="first")
-    last = FileSnapshot(str(alias), 2, existed=True, content_hash="last")
-    for other, expected in (
-        (last, last),
-        (replace(last, existed=False, content_hash=None), first),
-        (replace(last, is_symlink=True), first),
-    ):
-        files = RollbackFiles([(first.path, first), (other.path, other)], {}, lambda _: None)
-        assert files.resolve(hook) == (hook.resolve(), expected)
+    backup = store.save(str(alias), 2)
+    hook.write_bytes(b"new")
+    files = RollbackFiles([(backup.path, backup)], {}, store.read_content)
+    assert files.read_bytes(hook) == b"new"
+    assert files.read_bytes(alias) == HOOK_YAML
+    assert store.restore(backup).outcome == RestoreOutcome.APPLIED
+    assert hook.read_bytes() == b"new" and alias.read_bytes() == HOOK_YAML
+    assert not hook.samefile(alias)
 
 
 @pytest.mark.parametrize("kind", ["file", "symlink", "deletion"])
@@ -1100,7 +1133,7 @@ def test_rollback_hook_preflight_matches_restore_order(tmp_path: Path, scenario:
 
     def check(files: RollbackFiles | None) -> None:
         managed = [(_compiled(), tmp_path, "grant")]
-        if scenario == "child_first":
+        if scenario in ("child_first", "hardlink_with_blocked_sibling"):
             mh.check_rollback_hooks(managed, str(tmp_path), workdir_hooks_enabled=True, files=files)
         else:
             with pytest.raises(ManifestError, match="acme/tools:hook/format"):
@@ -1142,7 +1175,7 @@ def test_rollback_recreated_parent_does_not_follow_old_directory_link(tmp_path: 
     assert _pin_input(InputSpec("rules", "path"), str(path)) == expected
 
 
-def test_rollback_replacing_a_hard_link_via_parent_alias(tmp_path: Path) -> None:
+def test_rollback_refuses_to_recreate_a_hard_link_via_parent_alias(tmp_path: Path) -> None:
     from chrys.service.mutations.store import SnapshotStore
     from tests.support.symlinks import symlink_or_skip
 
@@ -1160,10 +1193,10 @@ def test_rollback_replacing_a_hard_link_via_parent_alias(tmp_path: Path) -> None
     other.hardlink_to(path)
     files = RollbackFiles([(remove.path, remove), (backup.path, backup)], {}, store.read_content)
     assert files.resolve(other) == (other.resolve(), None)
-    assert not files.writes_in_place(path)
+    assert files.resolve(path) is None
     assert store.restore(remove).outcome == RestoreOutcome.APPLIED
-    assert store.restore(backup).outcome == RestoreOutcome.APPLIED
-    assert other.read_bytes() == b"old" and path.read_bytes() == b"new"
+    assert store.restore(backup).outcome == RestoreOutcome.FAILED
+    assert other.read_bytes() == b"old" and not path.exists()
 
 
 @pytest.mark.parametrize("action", ["overwrite", "recreate", "retarget"])
@@ -1200,23 +1233,33 @@ def test_rollback_binding_spelling_matches_restored_file(tmp_path: Path, action:
         assert (planned != before) == (action == "retarget")
 
 
-def test_rollback_hook_conflict_through_directory_junction(tmp_path: Path) -> None:
-    from tests.support.symlinks import junction_or_skip
+@pytest.mark.parametrize("through_link", [False, True])
+def test_rollback_hook_conflict_through_directory_junction(tmp_path: Path, through_link: bool) -> None:
+    from tests.support.symlinks import junction_or_skip, symlink_or_skip
 
     shared = tmp_path / "shared"
     shared.mkdir()
     hooks = tmp_path / ".chrys" / "hooks"
     hooks.parent.mkdir()
-    junction_or_skip(hooks, shared)
+    if os.name == "nt":
+        junction_or_skip(hooks, shared)
+    else:
+        symlink_or_skip(hooks, shared, target_is_directory=True)
     path = shared / "hooks.yaml"
     path.write_bytes(HOOK_YAML)
-    backup = FileSnapshot(str(path), 2, existed=True, content_hash="backup")
+    selected = hooks / path.name if through_link else path
+    backup = FileSnapshot(str(selected), 2, existed=True, content_hash="backup")
     conflict = HOOK_YAML.replace(b"id: format", b"id: acme/tools:hook/format")
     files = RollbackFiles([(backup.path, backup)], {"backup": conflict}, lambda _: None)
-    with pytest.raises(ManifestError, match="acme/tools:hook/format"):
-        mh.check_rollback_hooks(
-            [(_compiled(), tmp_path, "grant")], str(tmp_path), workdir_hooks_enabled=True, files=files
-        )
+    managed = [(_compiled(), tmp_path, "grant")]
+    # Restore refuses a redirected parent, but hook discovery still follows it to a directly restored file.
+    if through_link:
+        assert files.read_bytes(path) == HOOK_YAML
+        mh.check_rollback_hooks(managed, str(tmp_path), workdir_hooks_enabled=True, files=files)
+    else:
+        assert files.read_bytes(path) == conflict
+        with pytest.raises(ManifestError, match="acme/tools:hook/format"):
+            mh.check_rollback_hooks(managed, str(tmp_path), workdir_hooks_enabled=True, files=files)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX double-slash root")
@@ -1281,7 +1324,8 @@ def test_rollback_junction_keeps_first_created_filename(tmp_path: Path, same_con
     spec = InputSpec("rules", "path")
     planned = _pin_input(spec, str(first), files=files)
     assert store.restore(snapshots[0]).outcome == RestoreOutcome.APPLIED
-    assert store.restore(snapshots[1]).outcome == (RestoreOutcome.NOOP if same_content else RestoreOutcome.APPLIED)
+    assert store.restore(snapshots[1]).outcome == RestoreOutcome.FAILED
+    assert first.read_bytes() == b"first"
     assert planned == _pin_input(spec, str(first))
 
 
@@ -1322,13 +1366,37 @@ def test_rollback_deleted_interpreter_matches_restored_permissions(tmp_path: Pat
     backup = store.save(str(path), 2)
     path.unlink()
     files = RollbackFiles([(backup.path, backup)], {}, store.read_content)
-    if os.name == "nt":
-        assert _pin_input(spec, str(path), files=files) == expected
-        assert store.restore(backup).ok
+    assert _pin_input(spec, str(path), files=files) == expected
+    assert store.restore(backup).ok
+    assert _pin_input(spec, str(path)) == expected
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX executable bit")
+@pytest.mark.parametrize("same_content", [True, False])
+def test_rollback_previews_interpreter_mode_tightening(tmp_path: Path, same_content: bool) -> None:
+    from chrys.service.mutations.store import SnapshotStore
+    from chrys.service.plugins.bindings import _pin_input
+
+    store = SnapshotStore(tmp_path / "session")
+    path = tmp_path / "python"
+    path.write_bytes(b"first")
+    path.chmod(0o644)
+    saved = store.save(str(path), 2)
+    if not same_content:
+        path.write_bytes(b"other")
+    path.chmod(0o755)
+    spec = InputSpec("py", "interpreter")
+    files = RollbackFiles([(saved.path, saved)], {}, store.read_content)
+    if same_content:
+        expected = _pin_input(spec, str(path), files=files)
+        assert store.restore(saved).outcome == RestoreOutcome.NOOP
         assert _pin_input(spec, str(path)) == expected
     else:
-        with pytest.raises(ManifestError):
+        with pytest.raises(ManifestError, match="not an executable"):
             _pin_input(spec, str(path), files=files)
+        assert store.restore(saved).outcome == RestoreOutcome.APPLIED
+        with pytest.raises(ManifestError, match="not an executable"):
+            _pin_input(spec, str(path))
 
 
 @pytest.mark.parametrize("change", ["delete", "dangling", "not_directory"])

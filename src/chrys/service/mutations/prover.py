@@ -137,6 +137,9 @@ class LiteralProof:
     expected: dict[str, bytes] = field(default_factory=dict)
     substitutions: dict[str, str] = field(default_factory=dict)
     filters: dict[str, tuple[str, tuple[str, ...]]] = field(default_factory=dict)
+    # A later operation can replace the output without invalidating the
+    # input observation. These names never authorize output removal.
+    filter_sources: tuple[str, ...] = ()
 
 
 EMPTY_PROOF = LiteralProof(
@@ -424,12 +427,29 @@ def _literal_bytes(command: str, args: list[tuple[str, bool]]) -> bytes | None:
     if command in ("true", "false", ":"):
         return b""
     if command == "echo":
+        # Escape handling and option clusters differ across shell builtins.
         newline = words[:1] != ["-n"]
-        return os.fsencode(" ".join(words if newline else words[1:]) + ("\n" if newline else ""))
-    if command != "printf" or not words:
+        payload = words if newline else words[1:]
+        if any("\\" in word for word in payload) or (payload and re.fullmatch("-[neE]+", payload[0])):
+            return None
+        return os.fsencode(" ".join(payload) + ("\n" if newline else ""))
+    # Some builtins consume -- as an option terminator, not as the format.
+    if command != "printf" or not words or words[0] == "--":
         return None
     fmt, *values = words
-    fmt = fmt.replace(r"\n", "\n").replace(r"\t", "\t").replace(r"\r", "\r")
+    if "\\" in fmt:
+        # Consume escape pairs once so a literal backslash before n stays literal.
+        escapes = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
+        parts = []
+        chars = iter(fmt)
+        for char in chars:
+            if char == "\\":
+                escape = next(chars, "")
+                if escape not in escapes:
+                    return None
+                char = escapes[escape]
+            parts.append(char)
+        fmt = "".join(parts)
     if fmt in ("%s", "%s\n"):
         return os.fsencode("".join(fmt % value for value in values or [""]))
     if "%" not in fmt:
@@ -454,9 +474,8 @@ def _parse_pure_literal_writer_body(body: str) -> tuple[bytes | None, tuple[str,
     return _literal_bytes(base, args), redirect
 
 
-def _extract_filter_inputs(cmd_base: str, args: list[tuple[str, bool]]) -> list[str] | None:
-    """Return literal input operands for a pure filter command, or ``None``."""
-    raw_args = [arg for arg, _ in args]
+def filter_operands(cmd_base: str, raw_args: list[str]) -> list[str] | None:
+    """Extract operands of supported filters without interpreting shell expansions."""
     inputs: list[str] = []
     i = 0
     if cmd_base == "cat":
@@ -687,12 +706,15 @@ def prove_command_outputs(command: str, cwd: str, *, shell: str = "shell") -> Li
     proven_inplace_edits: dict[str, set[RawTarget]] = {}
     inplace_keys: dict[str, str] = {}
     proven_filters: dict[str, tuple[set[RawTarget], tuple[str, ...]]] = {}
+    filter_sources: dict[str, None] = {}
+    inputs_only = False
     filter_keys: dict[str, str] = {}
     proven_cwds: set[str] = set()
     expected: dict[str, bytes] = {}
     substitutions: dict[str, str] = {}
     filters: dict[str, tuple[str, tuple[str, ...]]] = {}
     modified_keys: set[str] = set()
+    possible_dirs: set[str] | None = set()
     has_unknown = False
     crossed_symlink_in_cd = False
     raw_cwd = os.path.realpath(cwd)
@@ -881,6 +903,11 @@ def prove_command_outputs(command: str, cwd: str, *, shell: str = "shell") -> Li
             if len(operands) == 2 and all(op and not op.startswith("-") for op in operands):
                 _, src_phys = _resolve_raw(raw_cwd, operands[0])
                 dst_raw, dst_phys = _resolve_raw(raw_cwd, operands[1])
+                # A prior mkdir can change the actual landing to dst/basename(src).
+                # Neither literal propagation nor disjointness follows from the pre-scan.
+                if possible_dirs is None or spelling_key(dst_phys) in possible_dirs:
+                    mark_unknown()
+                    continue
                 src_key = landing_key(src_phys)
                 dst_key = landing_key(dst_phys)
                 if (
@@ -914,18 +941,20 @@ def prove_command_outputs(command: str, cwd: str, *, shell: str = "shell") -> Li
                     modified_keys.update((src_key, dst_key))
                     continue
 
-        # Class 1d: Literal unlink of newly created proven literal files (rm [-f] file...)
-        if not windows_paths and cmd_base == "rm" and redirect is None and not has_unknown:
+        # Removal invalidates prior writes even when only some operands
+        # were produced here. A recursive removal also invalidates children.
+        if not windows_paths and cmd_base == "rm" and redirect is None:
             rm_raw = [arg for arg, _ in args]
             rm_i = 0
-            while rm_i < len(rm_raw) and rm_raw[rm_i] == "-f":
+            while rm_i < len(rm_raw) and re.fullmatch("-[frRv]+", rm_raw[rm_i]):
                 rm_i += 1
-            operands = rm_raw[rm_i:]
-            if operands and all(op and not op.startswith("-") for op in operands):
+            terminated = rm_raw[rm_i : rm_i + 1] == ["--"]
+            operands = rm_raw[rm_i + int(terminated) :]
+            if operands and all(op and (terminated or not op.startswith("-")) for op in operands):
                 resolved_rm = [_resolve_raw(raw_cwd, op)[1] for op in operands]
                 # Only an adjacent, literal unlink of an untouched regular
                 # file in an && chain gives append an empty starting point.
-                if len(resolved_rm) == 1:
+                if not has_unknown and len(resolved_rm) == 1:
                     candidate = resolved_rm[0]
                     if (
                         landing_key(candidate) not in modified_keys
@@ -933,11 +962,17 @@ def prove_command_outputs(command: str, cwd: str, *, shell: str = "shell") -> Li
                         and os.path.isfile(candidate)
                     ):
                         removed = candidate
-                if all(landing_key(p) in proven_keys for p in resolved_rm):
-                    for target_phys in resolved_rm:
-                        drop_target(target_phys)
-                        modified_keys.add(landing_key(target_phys))
-                    continue
+                if any("r" in option.lower() for option in rm_raw[:rm_i]):
+                    prefixes = tuple(landing_key(p).rstrip(os.sep) + os.sep for p in resolved_rm)
+                    for key, target in (proven_keys | inplace_keys | filter_keys).items():
+                        if key.startswith(prefixes):
+                            drop_target(target)
+                for target_phys in resolved_rm:
+                    drop_target(target_phys)
+                    modified_keys.add(landing_key(target_phys))
+            else:
+                mark_unknown()
+            continue
 
         # Class 1e: Literal touch (no flags, no stdout redirect) when no unknown command ran
         if not windows_paths and cmd_base == "touch" and redirect is None and not has_unknown:
@@ -953,10 +988,16 @@ def prove_command_outputs(command: str, cwd: str, *, shell: str = "shell") -> Li
                 continue
 
         # Class 2: Pure filters (cat, head, tail, sort, wc) -> > P
-        if not windows_paths and redirect is not None and redirect[0] == ">" and not has_unknown:
-            filter_inputs = _extract_filter_inputs(cmd_base, args)
+        if not windows_paths and redirect is not None and redirect[0] == ">":
+            filter_inputs = filter_operands(cmd_base, [arg for arg, _ in args])
             if filter_inputs is not None:
                 resolved_inputs = tuple(_resolve_raw(raw_cwd, inp)[1] for inp in filter_inputs)
+                filter_sources.update(dict.fromkeys(resolved_inputs))
+                if has_unknown:
+                    # Continue collecting literal reads without admitting
+                    # any output proof from this unsupported chain.
+                    inputs_only = True
+                    continue
                 raw_p, phys = _resolve_raw(raw_cwd, redirect[1])
                 key = landing_key(phys)
                 external_inputs = tuple(inp for inp in resolved_inputs if landing_key(inp) not in proven_keys)
@@ -1002,7 +1043,15 @@ def prove_command_outputs(command: str, cwd: str, *, shell: str = "shell") -> Li
 
         # These operations cannot supply new bytes to a previously proven
         # regular file. The final version still has to match its expected bytes.
-        if not windows_paths and redirect is None and cmd_base in ("chmod", "mkdir", "rm"):
+        if not windows_paths and redirect is None and cmd_base in ("chmod", "mkdir"):
+            if cmd_base == "mkdir" and possible_dirs is not None:
+                for name, _ in args:
+                    # A nested operand can also create intermediate directories (-p).
+                    if "/" in name.rstrip("/"):
+                        possible_dirs = None
+                        break
+                    if name:
+                        possible_dirs.add(spelling_key(resolve_physical_target(raw_cwd, name)))
             continue
 
         # Class 4: Modeled POSIX external mutators (never shell builtins; cannot spawn arbitrary scripts)
@@ -1016,6 +1065,8 @@ def prove_command_outputs(command: str, cwd: str, *, shell: str = "shell") -> Li
         # Any unmodeled command fails closed for the entire chain.
         return EMPTY_PROOF
 
+    if inputs_only:
+        mark_unknown()
     return LiteralProof(
         proven_outputs=proven_outputs,
         proven_inplace_edits=proven_inplace_edits,
@@ -1024,4 +1075,5 @@ def prove_command_outputs(command: str, cwd: str, *, shell: str = "shell") -> Li
         expected=expected,
         substitutions=substitutions,
         filters=filters,
+        filter_sources=tuple(filter_sources),
     )

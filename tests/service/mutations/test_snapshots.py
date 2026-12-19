@@ -48,6 +48,67 @@ class TestSnapshotStore:
         assert snap.content_hash is None
         assert store.read_content(snap) is None
 
+    @pytest.mark.parametrize("original", [None, b"original"])
+    def test_rechecks_parent_before_unconditional_restore(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, original: bytes | None
+    ) -> None:
+        parent = tmp_path / "work"
+        parent.mkdir()
+        target = parent / "note"
+        if original is not None:
+            target.write_bytes(original)
+        store = SnapshotStore(tmp_path / "session")
+        snap = store.save(str(target), 1)
+        target.write_bytes(b"agent")
+        old = tmp_path / "moved"
+        check = mutation_store.restore_parent_unchanged
+
+        def swap_after_check(path, expected=None):
+            eligible = check(path, expected)
+            if not old.exists():
+                assert eligible
+                parent.rename(old)
+                parent.mkdir()
+                target.write_bytes(b"peer")
+            return eligible
+
+        monkeypatch.setattr(mutation_store, "restore_parent_unchanged", swap_after_check)
+        result = store.restore(snap)
+        assert target.read_bytes() == b"peer"
+        assert (old / "note").read_bytes() == b"agent"
+        assert result.outcome is RestoreOutcome.FAILED
+
+    @pytest.mark.parametrize("hard_link", [True, False])
+    def test_rechecks_links_before_in_place_restore(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hard_link: bool
+    ) -> None:
+        from tests.support.symlinks import symlink_or_skip
+
+        target = tmp_path / "note"
+        peer = tmp_path / "peer"
+        target.write_bytes(b"old")
+        store = SnapshotStore(tmp_path / "session")
+        snap = store.save(str(target), 1)
+        target.write_bytes(b"new")
+        read = Path.read_bytes
+
+        def link_after_comparison(path: Path) -> bytes:
+            data = read(path)
+            if path == target:
+                if hard_link:
+                    peer.hardlink_to(target)
+                else:
+                    peer.write_bytes(b"new")
+                    target.unlink()
+                    symlink_or_skip(target, peer)
+            return data
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "read_bytes", link_after_comparison)
+            result = store.restore(snap)
+        assert peer.read_bytes() == b"new"
+        assert result.outcome is RestoreOutcome.FAILED
+
     def test_restore_existing_file(self, tmp_path: Path) -> None:
         f = tmp_path / "restore_me.txt"
         f.write_text("original", encoding="utf-8")
@@ -173,9 +234,9 @@ class TestSnapshotStore:
         real_symlink = os.symlink
         forwarded: dict[str, bool] = {}
 
-        def _spy(src: str, dst: str, target_is_directory: bool = False) -> None:
+        def _spy(src: str, dst: str, target_is_directory: bool = False, *, dir_fd: int | None = None) -> None:
             forwarded["target_is_directory"] = target_is_directory
-            real_symlink(src, dst)
+            real_symlink(src, dst, dir_fd=dir_fd)
 
         monkeypatch.setattr(os, "symlink", _spy)
         assert store.restore(snap).ok
@@ -224,9 +285,9 @@ class TestSnapshotStore:
         real_symlink = os.symlink
         forwarded: dict[str, bool] = {}
 
-        def _spy(src: str, dst: str, target_is_directory: bool = False) -> None:
+        def _spy(src: str, dst: str, target_is_directory: bool = False, *, dir_fd: int | None = None) -> None:
             forwarded["target_is_directory"] = target_is_directory
-            real_symlink(src, dst)
+            real_symlink(src, dst, dir_fd=dir_fd)
 
         monkeypatch.setattr(os, "symlink", _spy)
         assert store.restore(dsnap).ok
@@ -735,13 +796,15 @@ async def test_external_parent_is_not_owned_by_a_later_write(tmp_path: Path, whe
 
 
 @pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
-@pytest.mark.parametrize("operation", ["rm -r dir", "mv dir moved"])
+@pytest.mark.parametrize("operation", ["rm -r dir", "mv dir moved", "mv Dir moved"])
 @pytest.mark.parametrize("scope", ["same", "split", "workflow"])
 @pytest.mark.parametrize("external", [False, True])
 async def test_parent_continuity_survives_absence(tmp_path: Path, operation: str, scope: str, external: bool) -> None:
     root = tmp_path / "repo"
     directory = root / "dir"
     directory.mkdir(parents=True)
+    if "Dir" in operation and (not (root / "Dir").exists() or not directory.samefile(root / "Dir")):
+        pytest.skip("requires a case-insensitive directory")
     source = directory / "f"
     source.write_bytes(b"prior")
     note = root / "note"
@@ -835,7 +898,9 @@ async def test_recreated_directories_are_private(
 @pytest.mark.skipif(get_platform().is_windows, reason="POSIX permissions")
 @pytest.mark.parametrize("workflow", [False, True])
 @pytest.mark.parametrize("command", ["chmod 644 B/x && echo changed > B/x", "cp -p public B/x"])
-@pytest.mark.parametrize("case", ["full", "partial", "extra", "substitute", "fail", "edit", "mode", "anchor"])
+@pytest.mark.parametrize(
+    "case", ["full", "partial", "extra", "substitute", "fail", "edit", "mode", "anchor", "staged_anchor", "probe_edit"]
+)
 async def test_restrictive_hardlink_restore(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workflow: bool, command: str, case: str
 ) -> None:
@@ -866,6 +931,8 @@ async def test_restrictive_hardlink_restore(
     replace = mutation_store.replace_with_retry
 
     def install(src: str | Path, dst: Path, *, before_write: Callable[[], None] | None = None) -> None:
+        if installed and case == "staged_anchor":
+            installed[0].write_bytes(b"user")
         if installed and case == "fail":
             raise OSError("injected second replacement failure")
         replace(src, dst, before_write=before_write)
@@ -879,8 +946,17 @@ async def test_restrictive_hardlink_restore(
             elif case == "anchor":
                 dst.write_bytes(b"user")
 
+    probe = tracker.store.probe
+
+    def edit_during_probe(path: str):
+        if installed and Path(path) == installed[0] and any(directory.glob("*.chrys-link-tmp")):
+            (x if installed[0] == y else y).write_bytes(b"user")
+        return probe(path)
+
     selection = {str(x)} if case == "partial" else None
     with x.open("rb") as old, monkeypatch.context() as patch:
+        if case == "probe_edit":
+            patch.setattr(tracker.store, "probe", edit_during_probe)
         patch.setattr(mutation_store, "replace_with_retry", install)
         results = (
             tracker.restore_files(plan, selection)
@@ -903,10 +979,10 @@ async def test_restrictive_hardlink_restore(
     assert len(installed) == 1 and any(not r.ok for r in results)
     first = installed[0]
     other = x if first == y else y
-    assert other.read_bytes() == (b"user" if case == "edit" else initial)
+    assert other.read_bytes() == (b"user" if case in ("edit", "probe_edit") else initial)
     if case == "mode":
         assert other.stat().st_mode & 0o777 == 0o400
-    if case == "anchor":
+    if case in ("anchor", "staged_anchor"):
         assert first.read_bytes() == b"user"
     else:
         assert first.read_bytes() == b"private"
@@ -914,7 +990,7 @@ async def test_restrictive_hardlink_restore(
         tracker = MutationTracker.deserialize(json.loads(json.dumps(tracker.serialize())), tracker.store)
         retry = tracker.restore_files(tracker.get_rollback_plan_for_periods(scope))
         assert retry and any(not r.ok for r in retry)
-        assert other.read_bytes() == (b"user" if case == "edit" else initial)
+        assert other.read_bytes() == (b"user" if case in ("edit", "probe_edit") else initial)
 
 
 @pytest.mark.skipif(get_platform().is_windows, reason="POSIX mode change triggers staged replacement")
@@ -1206,3 +1282,267 @@ async def test_workflow_reports_both_swap_and_source_recovery(tmp_path: Path, mo
         b"y",
         b"a",
     }
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+def test_no_change_baseline_cannot_follow_replacement_parent(tmp_path: Path, cancelled: bool, split: bool) -> None:
+    from chrys.service.mutations.types import MutationOp, MutationSource, RollbackExclusionReason
+
+    parent = tmp_path / "sub"
+    parent.mkdir()
+    target = parent / "f"
+    path = str(target)
+    target.write_bytes(b"private")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    first = tracker.record(path, MutationOp.MODIFY, MutationSource.WRITE_FILE, "first")
+    if cancelled:
+        tracker.settle_unexecuted(first)
+    else:
+        target.write_bytes(b"private")
+        tracker.record_after(first, settled=True)
+    assert first.proves_no_change
+    parent.rename(tmp_path / "archived")
+    parent.mkdir()
+    target.write_bytes(b"unrelated")
+    if split:
+        tracker.cleanup_unused_snapshots()
+        tracker = MutationTracker.deserialize(json.loads(json.dumps(tracker.serialize())), tracker.store)
+        tracker.start_turn(2)
+    second = tracker.record(path, MutationOp.MODIFY, MutationSource.WRITE_FILE, "second")
+    target.write_bytes(b"changed")
+    tracker.record_after(second, settled=True)
+    tracker.cleanup_unused_snapshots()
+    tracker = MutationTracker.deserialize(json.loads(json.dumps(tracker.serialize())), tracker.store)
+    turns = {1, 2} if split else {1}
+    plan = tracker.get_rollback_plan_for_turns(turns)
+    assert path not in plan.paths
+    assert (path, RollbackExclusionReason.UNRESTORABLE) in plan.exclusions
+    recovery = []
+    tracker.rollback_turns(turns, only_paths=plan.paths, recovery_paths=recovery)
+    assert target.read_bytes() == b"changed"
+    assert (tmp_path / "archived/f").read_bytes() == b"private"
+    assert any(
+        (Path(folder) / key).read_bytes() == b"private"
+        for folder in recovery
+        for key, item in json.loads((Path(folder) / "index.json").read_bytes()).items()
+        if item["path"] == path
+    )
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_file_tool_parent_replaced_before_completion(tmp_path: Path, existing: bool) -> None:
+    from chrys.service.mutations.types import MutationOp, MutationSource, RollbackExclusionReason
+
+    parent = tmp_path / "sub"
+    parent.mkdir()
+    target = parent / "f"
+    if existing:
+        target.write_bytes(b"private")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    operation = MutationOp.MODIFY if existing else MutationOp.CREATE
+    row = tracker.record(str(target), operation, MutationSource.WRITE_FILE, "write")
+    parent.rename(tmp_path / "archived")
+    parent.mkdir()
+    target.write_bytes(b"changed")
+    tracker.record_after(row, settled=True)
+    tracker = MutationTracker.deserialize(json.loads(json.dumps(tracker.serialize())), tracker.store)
+    plan = tracker.get_rollback_plan_for_turns({1})
+    assert (str(target), RollbackExclusionReason.UNRESTORABLE) in plan.exclusions
+    recovery = []
+    tracker.rollback_turns({1}, recovery_paths=recovery)
+    assert target.read_bytes() == b"changed"
+    if existing:
+        assert any(p.read_bytes() == b"private" for folder in recovery for p in Path(folder).glob("[0-9]*"))
+
+
+@pytest.mark.parametrize("swap", [True, False])
+def test_file_tool_creating_parents_keeps_existing_ancestor(tmp_path: Path, swap: bool) -> None:
+    from chrys.service.mutations.types import MutationOp, MutationSource
+
+    parent = tmp_path / "sub"
+    parent.mkdir()
+    target = parent / "new/deep/f"
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    row = tracker.record(str(target), MutationOp.CREATE, MutationSource.WRITE_FILE, "create")
+    if swap:
+        parent.rename(tmp_path / "archived")
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"new")
+    tracker.record_after(row, settled=True)
+    tracker.rollback_turns({1})
+    if swap:
+        assert target.read_bytes() == b"new"
+    else:
+        assert not target.exists()
+
+
+@pytest.mark.parametrize("move", [False, True])
+def test_source_without_after_parent_cannot_follow_replacement(tmp_path: Path, move: bool) -> None:
+    from chrys.service.mutations.types import MutationOp, MutationSource
+
+    parent = tmp_path / "sub"
+    parent.mkdir()
+    target = parent / "f"
+    target.write_bytes(b"private")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    if move:
+        tracker.pre_snapshot([str(target)])
+        dest = tmp_path / "moved"
+        target.rename(dest)
+        tracker.record(str(dest), MutationOp.MOVE, MutationSource.SHELL, "mv", old_path=str(target))
+    else:
+        tracker.record(str(target), MutationOp.MODIFY, MutationSource.WRITE_FILE, "interrupted")
+    tracker.start_turn(2)
+    parent.rename(tmp_path / "archived")
+    parent.mkdir()
+    target.write_bytes(b"unrelated")
+    row = tracker.record(str(target), MutationOp.MODIFY, MutationSource.WRITE_FILE, "write")
+    target.write_bytes(b"changed")
+    tracker.record_after(row, settled=True)
+    tracker = MutationTracker.deserialize(json.loads(json.dumps(tracker.serialize())), tracker.store)
+    assert str(target) not in tracker.get_rollback_plan_for_turns({1, 2}).paths
+    tracker.rollback_turns({1, 2})
+    assert target.read_bytes() == b"changed"
+
+
+def test_legacy_file_restore_binds_its_recreated_directory(tmp_path: Path) -> None:
+    from chrys.service.mutations.types import MutationOp, MutationSource
+
+    target = tmp_path / "sub/f"
+    target.parent.mkdir()
+    target.write_bytes(b"before")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    row = tracker.record(str(target), MutationOp.MODIFY, MutationSource.WRITE_FILE, "write")
+    target.write_bytes(b"after")
+    tracker.record_after(row, settled=True)
+    data = tracker.serialize()
+    for snap in data["snapshots"].values():
+        snap.pop("parent_id", None)
+    data["turns"][0]["mutations"][0].pop("after_parent")
+    tracker = MutationTracker.deserialize(data, tracker.store)
+    target.unlink()
+    target.parent.rmdir()
+    results = tracker.rollback_turns({1})
+    assert len(results) == 1 and results[0].ok
+    assert target.read_bytes() == b"before"
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+async def test_directory_exchange_does_not_adopt_unobserved_child(tmp_path: Path) -> None:
+    from chrys.service.mutations.types import MutationOp, MutationSource
+
+    root = tmp_path / "repo"
+    target = root / "dir/f"
+    target.parent.mkdir(parents=True)
+    (root / "incoming").mkdir()
+    target.write_bytes(b"private")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    row = tracker.record(str(target), MutationOp.MODIFY, MutationSource.WRITE_FILE, "edit")
+    target.write_bytes(b"changed")
+    tracker.record_after(row, settled=True)
+    target.unlink()
+    tracker.start_turn(2)
+    command = "mv dir prev && mv incoming dir"
+    ctx = await prepare_mutation_tracking(tracker, "bash", {"command": command}, "swap", True, str(root))
+    await asyncio.to_thread(subprocess.run, ["/bin/sh", "-ec", command], cwd=root, check=True)
+    await finalize_mutation_tracking(tracker, ctx, "swap")
+    tracker.rollback_turns({2})
+    tracker = MutationTracker.deserialize(json.loads(json.dumps(tracker.serialize())), tracker.store)
+    recovery = []
+    tracker.rollback_turns({1}, recovery_paths=recovery)
+    assert not target.exists()
+    assert any(p.read_bytes() == b"private" for folder in recovery for p in Path(folder).glob("[0-9]*"))
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+async def test_rollback_observes_directory_rebuilt_via_workspace_alias(tmp_path: Path) -> None:
+    from tests.support.symlinks import symlink_or_skip
+
+    root = tmp_path / "work"
+    alias = tmp_path / "alias"
+    source = root / "dir/f"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"prior")
+    symlink_or_skip(alias, root)
+    tracker = await run_and_reopen(alias, ("mv dir moved", "mkdir dir", "echo new > dir/f"))
+    tracker.rollback_turns({1})
+    assert source.read_bytes() == b"prior"
+    assert not (root / "moved/f").exists()
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+async def test_workflow_swap_export_error_survives_absent_temporary_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "work"
+    root.mkdir()
+    first, second = root / "c", root / "d"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    tracker = await run_and_reopen(root, ("mv c a", "mv d c", "mv a d"), workflow=True)
+    plan = tracker.get_rollback_plan_for_periods({WorkflowRunScope("run")})
+
+    def fail_export(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(tracker.store, "preserve_swap", fail_export)
+    results = tracker.restore_files(plan)
+    assert any(row.recovery_error == "disk full" and not row.ok for row in results)
+    assert first.read_bytes() == b"second" and second.read_bytes() == b"first"
+    assert not (root / "a").exists()
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+async def test_recreated_parent_shared_by_different_spellings_in_one_batch(tmp_path: Path) -> None:
+    root = tmp_path / "work"
+    parent = root / "dir"
+    parent.mkdir(parents=True)
+    alias = root / "Dir"
+    if not alias.exists() or not alias.samefile(parent):
+        pytest.skip("requires a case-insensitive directory")
+    first, second = parent / "a", parent / "b"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    tracker = await run_and_reopen(root, ("rm dir/a", "rm Dir/b", "rmdir dir"), split_turns=True)
+    tracker.rollback_turns({1, 2, 3})
+    assert first.read_bytes() == b"first"
+    assert second.read_bytes() == b"second"
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+@pytest.mark.parametrize("split", [False, True])
+async def test_rebuilt_nested_parent_after_ancestor_move(tmp_path: Path, split: bool) -> None:
+    root = tmp_path / "repo"
+    target = root / "dir/sub/f"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"prior")
+    steps = ("rm dir/sub/f", "mv dir moved", "mkdir -p dir/sub && printf new > dir/sub/f")
+    tracker = await run_and_reopen(root, steps, split_turns=True)
+    for turns in [{3}, {2}, {1}] if split else [{1, 2, 3}]:
+        tracker.rollback_turns(turns)
+        tracker = MutationTracker.deserialize(json.loads(json.dumps(tracker.serialize())), tracker.store)
+    assert target.read_bytes() == b"prior"
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+@pytest.mark.parametrize("command", ["rm *.txt", "cd notes && rm *.txt"])
+async def test_removal_glob_via_workspace_alias(tmp_path: Path, command: str) -> None:
+    from tests.support.symlinks import symlink_or_skip
+
+    root = tmp_path / "work"
+    alias = tmp_path / "alias"
+    (root / "notes").mkdir(parents=True)
+    symlink_or_skip(alias, root)
+    target = (root / "notes" if "cd" in command else root) / "a.txt"
+    target.write_bytes(b"prior")
+    tracker = await run_and_reopen(alias, command)
+    assert not target.exists()
+    tracker.rollback_turns({1})
+    assert target.read_bytes() == b"prior"

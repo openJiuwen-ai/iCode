@@ -289,6 +289,10 @@ async def test_empty_turn_missing_original_snapshot_is_recreated(tmp_path, monke
         "full",
         "source",
         "destination",
+        "edited-move",
+        "edited-source-only",
+        "edited-output",
+        "intervening",
         "copy-delete",
         "copy-external",
         "redirect",
@@ -337,10 +341,14 @@ async def test_move_across_checkpoints(tmp_path, monkeypatch, agent_engine, mode
             cmd = "cd sub && mv src tmp && mv tmp/nested/a b" if mode == "deep" else "cd sub && mv a b"
             if mode == "redirect":
                 cmd = "cd sub && cat a >b && rm a"
+            if mode == "edited-output":
+                cmd = "cd sub && printf unique >b"
             capture = await prepare_mutation_tracking(tracker, "bash", {"command": cmd}, value, True, str(work))
             if mode == "deep":
                 (sub / "src").rename(sub / "tmp")
                 (sub / "tmp/nested/a").replace(dest)
+            elif mode == "edited-output":
+                dest.write_bytes(b"unique")
             elif mode == "redirect":
                 dest.write_bytes(src.read_bytes())
                 src.unlink()
@@ -362,11 +370,15 @@ async def test_move_across_checkpoints(tmp_path, monkeypatch, agent_engine, mode
     client = SpecClient(responses)
     engine = await start_engine(agent_engine, monkeypatch, work, store, client)
     for value in ("1", "2", "move"):
+        if mode == "intervening" and value == "move":
+            dest.write_bytes(b"user draft")
         await ask(engine, value)
         expected = b"2" if value == "move" else b"1"
         if mode != "alias":
             expected = b"unique" if value == "move" else value.encode()
         assert dest.read_bytes() == expected
+    if mode.startswith("edited-"):
+        dest.write_bytes(b"user draft")
     if mode == "failed":
         src.mkdir()
     if mode == "noop":
@@ -399,6 +411,8 @@ async def test_move_across_checkpoints(tmp_path, monkeypatch, agent_engine, mode
         monkeypatch.setattr(rollback, "write_checkpoint", fail_release)
 
     selection = {"destination": [str(dest)], "source": [str(src)], "release-error": [str(src)], "empty": []}.get(mode)
+    if mode == "edited-source-only":
+        selection = [str(src)]
     if mode.startswith("copy-"):
         selection = [str(dest)]
     restored = mode in ("full", "source", "noop", "alias")
@@ -421,6 +435,9 @@ async def test_move_across_checkpoints(tmp_path, monkeypatch, agent_engine, mode
                 assert dest.read_bytes() == (b"unique" if mode == "source" and target == 2 else str(target).encode())
             else:
                 assert not dest.exists()
+        elif mode.startswith("edited-") or mode == "intervening":
+            assert src.read_bytes() == b"unique"
+            assert dest.read_bytes() == b"user draft"
         else:
             assert dest.read_bytes() == b"unique"
         if target:
@@ -614,7 +631,7 @@ async def test_chat_mixed_recovery_excludes_already_restored_guarded_backups(
 
 
 @pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
-@pytest.mark.parametrize("failure", ["changed", "clear", "stop"])
+@pytest.mark.parametrize("failure", ["changed", "clear", "stop", "checkpoint", "partial_cleanup"])
 @pytest.mark.parametrize("mixed", [False, True])
 async def test_chat_swap_failure_separates_originals_and_outputs_and_localizes_notices(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_engine, mixed: bool, failure: str
@@ -652,7 +669,24 @@ async def test_chat_swap_failure_separates_originals_and_outputs_and_localizes_n
     engine = await start_engine(agent_engine, monkeypatch, work, store, client)
     await ask(engine, "base")
     await ask(engine, "edit")
-    if failure == "stop":
+    if failure in ("checkpoint", "partial_cleanup"):
+        if failure == "partial_cleanup":
+            from chrys.service.mutations.store import SwapCleanup
+
+            clear = engine.mutation_tracker.store.clear_swap
+
+            def retain_original(directory: Path, count: int) -> SwapCleanup:
+                if (directory / "0").read_bytes() == b"prior-b":
+                    return SwapCleanup.COPIES_REMAIN
+                return clear(directory, count)
+
+            monkeypatch.setattr(engine.mutation_tracker.store, "clear_swap", retain_original)
+
+        def fail_write(path: Path, payload: str) -> None:
+            raise OSError("cannot publish checkpoint")
+
+        monkeypatch.setattr("chrys.orchestration.engine.rollback.write_checkpoint", fail_write)
+    elif failure == "stop":
 
         async def fail_stop(target: int) -> None:
             raise OSError("cannot stop background commands")
@@ -670,6 +704,21 @@ async def test_chat_swap_failure_separates_originals_and_outputs_and_localizes_n
     event = UserRollback(target_turn=1, revert_changes=True)
     await engine.event_bus.publish(event, raise_handler_errors=True)
     result = event.result.rollback
+    if failure in ("checkpoint", "partial_cleanup"):
+        assert not event.result.committed and event.result.error.code == "rollback_swap_failed"
+        assert (work / "b.txt").read_bytes() == b"changed"
+        retained = list((get_platform().config_dir / "rollback-recovery").iterdir())
+        if failure == "partial_cleanup":
+            assert retained == [Path(result.recovery_path)]
+            assert not result.swap_recovery_path
+            assert [s for s in result.warnings if "index.json" in s] == [
+                f"Rollback recovery files remain in {retained[0]}, so check index.json against the original paths."
+            ]
+            return
+        assert retained == []
+        assert not result.recovery_path and not result.swap_recovery_path
+        assert all("index.json" not in message for message in result.warnings)
+        return
     if failure == "stop":
         assert event.result.error is not None
         assert (work / "b.txt").read_bytes() == b"changed"
@@ -766,22 +815,25 @@ async def test_shell_rollback_preserves_user_version_across_wait(tmp_path, monke
         assert target.read_bytes() == b"USER_UNIQUE"
 
 
-async def test_rollback_recreated_directory_survives_checkpoint_reload(tmp_path, monkeypatch, agent_engine):
+@pytest.mark.parametrize("source", ["sub", "Sub"])
+async def test_rollback_recreated_directory_survives_checkpoint_reload(tmp_path, monkeypatch, agent_engine, source):
     from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
 
     store = JsonFileStateStore(tmp_path / "state")
     work = tmp_path / "work"
     sub = work / "sub"
     sub.mkdir(parents=True)
+    if source != "sub" and (not (work / source).exists() or not sub.samefile(work / source)):
+        pytest.skip("requires a case-insensitive directory")
     path = sub / "a"
     path.write_bytes(b"private")
 
     async def change(value: str) -> str:
         tracker = engine.mutation_tracker
-        command = "mv sub moved" if value == "move" else f"printf {value} > sub/a"
+        command = f"mv {source} moved" if value == "move" else f"printf {value} > sub/a"
         capture = await prepare_mutation_tracking(tracker, "bash", {"command": command}, value, True, str(work))
         if value == "move":
-            sub.rename(work / "moved")
+            (work / source).rename(work / "moved")
         else:
             path.write_bytes(value.encode())
         await finalize_mutation_tracking(tracker, capture, value)

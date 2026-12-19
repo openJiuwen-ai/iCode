@@ -47,6 +47,7 @@ from chrys.service.mutations.snapshot_files import (
 from chrys.service.mutations.snapshot_files import (
     turn_prompt_previews as collect_turn_prompt_previews,
 )
+from chrys.service.mutations.store import SwapCleanup
 from chrys.service.mutations.types import (
     RollbackFileWarning,
     recovery_notices,
@@ -74,6 +75,8 @@ if TYPE_CHECKING:
     from chrys.orchestration.engine.state.session_writer import SessionWriter
     from chrys.orchestration.engine.trajectory import TrajectoryRecorder
     from chrys.service.mutations.snapshot_files import RollbackSnapshot
+    from chrys.service.mutations.store import SnapshotStore
+    from chrys.service.mutations.types import FileSnapshot
     from chrys.service.mutations.workspace_changes import WorkspaceChangeTracker
     from chrys.service.session.history import SessionHistoryManager
     from chrys.service.state.store import StateStore
@@ -183,6 +186,48 @@ class _RollbackLockLease:
         self.lock = None
         if lock is not None:
             lock.release()
+
+
+def _forget_recovery(result: RollbackResult, directory: Path) -> None:
+    """Keep ACP warnings and TUI paths aligned with the copies still on disk."""
+    for warning in recovery_notices([], str(directory)):
+        result.warnings.remove(warning)
+    if result.recovery_path == str(directory):
+        result.recovery_path = result.swap_recovery_path
+    result.swap_recovery_path = ""
+
+
+async def _stage_recovery(
+    store: SnapshotStore,
+    group: list[FileSnapshot],
+    contents: dict[str, bytes],
+    result: RollbackResult,
+    pending: contextlib.ExitStack,
+) -> Path:
+    """Withdraw a provisional recovery notice only when cleanup removes its copies."""
+    export = asyncio.get_running_loop().run_in_executor(None, store.preserve_swap, group, contents)
+    try:
+        directory = await asyncio.shield(export)
+    except asyncio.CancelledError:
+
+        def discard_cancelled(done: asyncio.Future[Path]) -> None:
+            if not done.cancelled() and done.exception() is None:
+                store.clear_swap(done.result(), len(group))
+
+        export.add_done_callback(discard_cancelled)
+        raise
+
+    def discard_uncommitted() -> None:
+        if store.clear_swap(directory, len(group)) is not SwapCleanup.COPIES_REMAIN:
+            _forget_recovery(result, directory)
+
+    pending.callback(discard_uncommitted)
+    if result.recovery_path:
+        result.swap_recovery_path = str(directory)
+    else:
+        result.recovery_path = str(directory)
+    result.warnings.extend(recovery_notices([], str(directory)))
+    return directory
 
 
 def _read_envelope_meta(path: Path) -> dict[str, Any]:
@@ -601,9 +646,6 @@ class RollbackController:
             retained_notice = RETAINED_CHANGES_FALLBACK_NOTICE
         apply_file_rollback: Callable[[], None] | None = None
         files = None
-        move_sources: dict[str, tuple[str, ...]] = {}
-        excluded_paths: list[str] = []
-        live_copy_paths: list[str] = []
         workspace_cwd = self._session.workspace_cwd()
         if event.revert_changes and tracker is not None:
             try:
@@ -641,6 +683,7 @@ class RollbackController:
                     # reconstructed afterwards — execute from the pre-built
                     # plan and thread its report into the result event.
                     plan = await loop.run_in_executor(None, tracker.get_rollback_plan_for_turns, rollback_turn_ids)
+                    local_plan = plan
                     if coordinator is not None:
                         plan = await loop.run_in_executor(
                             None,
@@ -648,8 +691,7 @@ class RollbackController:
                                 tracker, plan, scope_paths=[workspace_cwd], fallback_root=workspace_cwd
                             ),
                         )
-                    if only_paths:
-                        plan = plan.exclude_blocked_moves(only_paths).preserve_omitted_versions(only_paths)
+                    plan = plan.for_confirmation(only_paths, event.recovery_only, before_peer_check=local_plan)
                     # Selection only limits workspace writes. Even an empty selection
                     # can discard the last usable backup when the checkpoint changes.
                     blob_contents = await loop.run_in_executor(None, tracker.prepare_rollback, plan, only_paths)
@@ -682,43 +724,11 @@ class RollbackController:
                             protected.setdefault((source.path, source.content_hash), source)
                     swap_group = list(protected.values())
                     store = tracker.store if recovery_group or swap_group else None
-                    recovery_directory: Path | None = None
                     swap_directory: Path | None = None
                     if recovery_group and store is not None:
-                        export = loop.run_in_executor(None, store.preserve_swap, recovery_group, blob_contents)
-                        try:
-                            recovery_directory = await asyncio.shield(export)
-                        except asyncio.CancelledError:
-
-                            def discard_recovery(done: asyncio.Future[Path]) -> None:
-                                if not done.cancelled() and done.exception() is None:
-                                    store.clear_swap(done.result(), len(recovery_group))
-
-                            export.add_done_callback(discard_recovery)
-                            raise
-                        pending.callback(store.clear_swap, recovery_directory, len(recovery_group))
-                        result.recovery_path = str(recovery_directory)
-                        result.warnings.extend(recovery_notices([], result.recovery_path))
+                        await _stage_recovery(store, recovery_group, blob_contents, result, pending)
                     if swap_group and store is not None:
-                        swap_export = loop.run_in_executor(None, store.preserve_swap, swap_group, blob_contents)
-                        try:
-                            swap_directory = await asyncio.shield(swap_export)
-                        except asyncio.CancelledError:
-
-                            def discard_swap(done: asyncio.Future[Path]) -> None:
-                                if not done.cancelled() and done.exception() is None:
-                                    store.clear_swap(done.result(), len(swap_group))
-
-                            swap_export.add_done_callback(discard_swap)
-                            raise
-                        pending.callback(store.clear_swap, swap_directory, len(swap_group))
-                        # Both exports survive a committed checkpoint even if
-                        # stopping background commands prevents file restore.
-                        if result.recovery_path:
-                            result.swap_recovery_path = str(swap_directory)
-                        else:
-                            result.recovery_path = str(swap_directory)
-                        result.warnings.extend(recovery_notices([], str(swap_directory)))
+                        swap_directory = await _stage_recovery(store, swap_group, blob_contents, result, pending)
                     if recovery_group or swap_group:
                         plan = replace(plan, recovery_snapshots=(), prepared_recovery=True)
                     for w in plan.warnings:
@@ -728,12 +738,13 @@ class RollbackController:
                         ):
                             continue
                         result.warnings.append(w.message)
-                    move_sources = plan.move_sources
-                    excluded_paths = [path for path, _ in plan.exclusions]
-                    live_copy_paths = list(plan.live_copies.keys())
                     paths = plan.paths
                     selected = paths if only_paths is None else paths & {plan.path_for(path) for path in only_paths}
-                    entries = [(path, snap) for path, snap in plan.entries if path in selected]
+                    entries = (
+                        await asyncio.to_thread(tracker.projected_restores, plan, only_paths, blob_contents)
+                        if selected and plan.endpoints
+                        else [(path, snap) for path, snap in plan.entries if path in selected]
+                    )
                     if entries:
                         files = RollbackFiles(entries, blob_contents, tracker.store.read_content)
                     result.untouched_paths = sorted(paths)
@@ -762,12 +773,7 @@ class RollbackController:
                                     if all(s.path in restored for s in guarded) and store.release_restored_swap(
                                         swap_directory, swap_group
                                     ):
-                                        for warning in recovery_notices([], str(swap_directory)):
-                                            result.warnings.remove(warning)
-                                        if result.swap_recovery_path:
-                                            result.swap_recovery_path = ""
-                                        else:
-                                            result.recovery_path = ""
+                                        _forget_recovery(result, swap_directory)
                                 result.warnings.extend(recovery_notices(result.restore_results))
                                 if selected.difference(row.path for row in result.restore_results):
                                     result.warnings.append(RollbackFileWarning.RESTORE_UNKNOWN)
@@ -951,15 +957,7 @@ class RollbackController:
             with self._session.saves_suppressed():
                 try:
                     await restore_working_files()
-                    self._settle_checkpoint_moves(
-                        snapshot,
-                        result,
-                        move_sources,
-                        sid,
-                        lock_timeout_seconds,
-                        excluded=excluded_paths,
-                        live_copies=live_copy_paths,
-                    )
+                    self._settle_checkpoint_moves(snapshot, result, sid, lock_timeout_seconds)
                     for path in rollback_snapshot_paths(session_dir):
                         turn = snapshot_target_turn(path)
                         if turn is not None and turn > target_turn:
@@ -1096,19 +1094,13 @@ class RollbackController:
         self,
         snapshot: RollbackSnapshot,
         result: RollbackResult,
-        move_sources: dict[str, tuple[str, ...]],
         sid: str,
         timeout: float,
-        *,
-        excluded: list[str] | tuple[str, ...] = (),
-        live_copies: list[str] | tuple[str, ...] = (),
     ) -> None:
         if RollbackFileWarning.RESTORE_UNKNOWN.reported_in(result.warnings):
             return
         try:
-            keys = snapshot.moves.released_keys(
-                result.restore_results, move_sources, excluded=excluded, live_copies=live_copies
-            )
+            keys = snapshot.moves.released_keys(result.restore_results)
             tracker = self._session.mutation_tracker
             parents = tracker.restored_chat_parents() if tracker else {}
             if not keys and not parents:

@@ -227,6 +227,108 @@ def test_rollback_across_entry_spellings_after_resume(tmp_path: Path, ending: st
         assert target.read_bytes() == b"original"
 
 
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("shell", [False, True])
+@pytest.mark.parametrize("undo", [False, True])
+async def test_reused_spelling_compares_with_latest_alias_write(
+    tmp_path: Path, resume: bool, shell: bool, undo: bool
+) -> None:
+    root = tmp_path / "work"
+    root.mkdir()
+    path, alternate = root / "note", root / "NOTE"
+    path.write_bytes(b"initial")
+    aliases = alternate.exists() and alternate.samefile(path)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+
+    def write(target: Path, data: bytes) -> None:
+        row = tracker.record(str(target), MutationOp.MODIFY, MutationSource.WRITE_FILE, "write")
+        assert row is not None
+        target.write_bytes(data)
+        tracker.record_after(row, settled=True)
+
+    write(path, b"first")
+    write(alternate, b"second")
+    if resume:
+        tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    if undo:
+        # The user undoes the second write before the original spelling is reused.
+        path.write_bytes(b"first")
+    if shell:
+        ctx = await prepare_mutation_tracking(
+            tracker, "bash", {"command": "printf final >note"}, "replace", True, str(root)
+        )
+        path.write_bytes(b"final")
+        await finalize_mutation_tracking(tracker, ctx, "replace")
+    else:
+        write(path, b"final")
+
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    exports: list[str] = []
+    results = tracker.rollback_turns({1}, recovery_paths=exports)
+    versions = {p.read_bytes() for folder in exports for p in Path(folder).glob("[0-9]*")}
+    if aliases and undo and shell:
+        # An intervening user edit invalidates the command's proof of origin.
+        assert not results and path.read_bytes() == b"final"
+        assert b"initial" in versions
+    else:
+        assert results and all(result.ok for result in results)
+        assert path.read_bytes() == b"initial"
+    assert (b"first" in versions) == (aliases and undo)
+    assert b"second" not in versions
+
+
+@pytest.mark.parametrize("distinct", [False, True])
+@pytest.mark.parametrize("link", [False, True])
+def test_same_turn_drafts_across_entry_spellings_survive_reload(tmp_path: Path, link: bool, distinct: bool) -> None:
+    import json
+
+    from tests.support.symlinks import symlink_or_skip
+
+    names = ("note", "second", "third") if distinct else ("note", "NOTE", "Note")
+    paths = [tmp_path / name for name in names]
+    paths[0].write_bytes(b"original")
+    aliases = paths[1].exists() and paths[1].samefile(paths[0])
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    for index, path in enumerate(paths):
+        if index == 1:
+            path.write_bytes(b"draft")
+        elif index == 2:
+            if link:
+                # Same bytes as the preceding draft, different entry type.
+                path.unlink(missing_ok=True)
+                symlink_or_skip(path, Path("draft"))
+            else:
+                path.write_bytes(b"later")
+        row = tracker.record(str(path), MutationOp.MODIFY, MutationSource.WRITE_FILE, str(index))
+        assert row is not None
+        path.unlink()
+        path.write_bytes(f"agent{index}".encode())
+        tracker.record_after(row, settled=True)
+
+    tracker = MutationTracker.deserialize(json.loads(json.dumps(tracker.serialize())), tracker.store)
+    exports: list[str] = []
+    results = tracker.rollback_turns({1}, recovery_paths=exports)
+    assert all(result.ok for result in results)
+    assert paths[0].read_bytes() == b"original"
+    if aliases:
+        (folder,) = map(Path, exports)
+        index_data = json.loads((folder / "index.json").read_bytes())
+        versions = [((folder / key).read_bytes(), item.get("is_symlink", False)) for key, item in index_data.items()]
+        assert versions == [
+            (b"draft", False),
+            (b"draft" if link else b"later", link),
+        ]
+    else:
+        assert not exports
+        assert paths[1].read_bytes() == b"draft"
+        if link:
+            assert paths[2].readlink() == Path("draft")
+        else:
+            assert paths[2].read_bytes() == b"later"
+
+
 @pytest.mark.parametrize("kind", ["file", "hardlink", "symlink"])
 def test_case_sensitive_twins_remain_separate_entries(tmp_path: Path, kind: str) -> None:
     # Full Unicode folding collides even for distinct directory entries on APFS.

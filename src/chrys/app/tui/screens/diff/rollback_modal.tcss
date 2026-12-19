@@ -154,6 +154,15 @@ RollbackProgressModal {
     height: 1fr;
 }
 
+#rollback-move-note {
+    width: 3fr;
+    height: 1fr;
+    padding: 1;
+    border: round $tui-border-primary $border-opacity;
+    color: $warning;
+    overflow-y: auto;
+}
+
 #rollback-notices {
     height: auto;
     max-height: 45%;
@@ -168,8 +177,7 @@ RollbackProgressModal {
     color: $text-muted;
 }
 
-#rollback-move-note,
-#rollback-recovery-note,
+#rollback-move-summary,
 #rollback-warnings-note {
     width: 100%;
     height: auto;
@@ -257,6 +265,10 @@ RollbackProgressModal {
     height: 1;
 }
 
+#rollback-container #rollback-buttons #btn-rollback {
+    min-width: 24;
+}
+
 #rollback-buttons > Button {
     margin: 0 1;
 }
@@ -295,6 +307,16 @@ RollbackModal.compact #rollback-container {
     max-height: 100%;
 }
 
+RollbackModal.compact #rollback-container.empty {
+    height: auto;
+}
+
+RollbackModal.compact #rollback-container.empty > .rollback-content,
+RollbackModal.compact #rollback-container.empty #rollback-diff-wrapper {
+    height: auto;
+    overflow-y: auto;
+}
+
 RollbackModal.compact #rollback-container > .rollback-content {
     height: 1fr;
     overflow-y: hidden;
@@ -316,6 +338,11 @@ RollbackModal.compact #rollback-container #rollback-diff-wrapper {
 
 RollbackModal.compact #rollback-container #rollback-backup-removed-note {
     padding: 0 1;
+}
+
+RollbackModal.compact #rollback-diff-wrapper .diff-changelist {
+    min-width: 18;
+    max-width: 40%;
 }
 
 RollbackModal.compact #rollback-buttons {

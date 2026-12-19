@@ -346,8 +346,9 @@ If client synchronization raises a non-disconnect error
 after the rollback reached its target while the connection can still reply (for
 example, history replay fails to read the checkpoint with `PermissionError`),
 stale answer message IDs are cleared and the RPC returns `internal_error`
-(`-32603`) whose `data.details` reports the target turn, any rollback error
-details, and the synchronization failure; if no checkpoint is found or the
+(`-32603`). Its `data.details` reports the target turn, any rollback error,
+per-file outcomes, recovery warnings and the synchronization failure, even
+when the client missed the notification. If no checkpoint is found or the
 client disconnects (`ConnectionError`), stale answer message IDs are still
 cleared without failing the RPC. A failed reset that recovered the original
 conversation sends no rollback notification or replay and keeps the existing

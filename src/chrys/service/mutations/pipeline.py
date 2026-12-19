@@ -15,10 +15,12 @@ import fnmatch
 import glob
 import logging
 import os
+import re
 import stat
 import threading
 import time
 from bisect import bisect_left
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -49,6 +51,7 @@ from chrys.service.mutations.types import (
     MutationOp,
     MutationProvenance,
     MutationSource,
+    ShellEndpoint,
     SnapshotSkipReason,
 )
 from chrys.service.tools.background import BACKGROUND_DIR_NAME
@@ -254,16 +257,45 @@ def _track_shell_scan_before(
     removed_children = evidence.removed_children
     if truncated:
         tracker.note_shell_detection_truncated(capture)
-    resolved = {path: entry_display_path(path) for path, _ in targets if not _is_background_task_file(tracker, path)}
+    resolved = {
+        path: entry_display_path(path)
+        for path, _ in targets
+        if path not in evidence.removal_globs and not _is_background_task_file(tracker, path)
+    }
+    # A quoted sh -c body is opaque to the detector. The prover can still
+    # identify an exact inner redirect. Capture its pre-image even without
+    # Git, leaving the ordinary after-scan and byte checks in force.
+    detected = set(resolved.values())
+    for writer in (*proof.proven_outputs, *proof.proven_inplace_edits):
+        if (
+            writer not in detected
+            and landing_key(writer) in proof.expected
+            and not os.path.isdir(writer)
+            and not _is_background_task_file(tracker, writer)
+        ):
+            targets.append((writer, MutationOp.MODIFY))
+            resolved[writer] = writer
     target_paths = list(dict.fromkeys(resolved.values()))
     directory_targets = {path for path in target_paths if os.path.isdir(path)}
     # Operands select directories to observe. Only an actual identity
     # transition during a completed operation can advance an older record.
-    evidence.directories.update(t.destination for t in transfers if t.move and t.source in directory_targets)
-    evidence.directories.update(directory_targets)
-    watched = directory_states(evidence.directories) if not truncated else {}
+    watched = {}
+    if not truncated:
+        # Use the same physical parent route as the captured children, even
+        # when the workspace itself was opened through a directory alias.
+        directories = {entry_display_path(path) for path in evidence.directories}
+        directories.update(
+            entry_display_path(t.destination)
+            for t in transfers
+            if t.move and resolved.get(t.source) in directory_targets
+        )
+        watched = directory_states(directories | directory_targets)
     if (
         not target_paths
+        and not evidence.link_replacements
+        and not evidence.git_revisions
+        and not evidence.git_removals
+        and not evidence.removal_globs
         and not watched
         and not proof.proven_outputs
         and not proof.proven_inplace_edits
@@ -271,7 +303,8 @@ def _track_shell_scan_before(
     ):
         return None
 
-    moves, expanded, incomplete = _capture_transfers(transfers, tracker)
+    transfer_budget = iter(range(_MAX_TRANSFER_NAMES))
+    moves, expanded, incomplete = _capture_transfers(transfers, tracker, transfer_budget)
     if incomplete:
         tracker.note_shell_detection_truncated(capture)
     # Wildcards describe a selection, not an entry. Passing one to lstat
@@ -284,6 +317,7 @@ def _track_shell_scan_before(
     # Reserve the original directory budget before adding relative paths
     # discovered under another cwd. A physical root is charged at most once.
     roots = {path: os.path.realpath(path) for path in directory_targets}
+    removed_dirs = {resolved[p] for p in evidence.removals if p in resolved and resolved[p] in directory_targets}
     direct_roots = {roots[path] for raw, path in resolved.items() if raw in evidence.direct_targets and path in roots}
     extra_roots = set(roots.values()) - direct_roots
     scan_targets = [path for path in target_paths if path not in directory_targets]
@@ -322,7 +356,8 @@ def _track_shell_scan_before(
         nonlocal spare_files, spare_bytes
         ordered = sorted(roots)
         links_found: dict[str, int] = {}
-        extra = scanner.scan_paths(ordered, links=links_found if moves else None)
+        watch_links = bool(moves) or not roots.isdisjoint(removed_dirs)
+        extra = scanner.scan_paths(ordered, links=links_found if watch_links else None)
         additional = {path for path in extra.keys() | probes if path not in scan and path not in pre_snapshot_targets}
         cost = sum(
             extra[path].size if path in extra else os.lstat(path).st_size if os.path.islink(path) else 0
@@ -346,6 +381,63 @@ def _track_shell_scan_before(
         try:
             extend_scan({root}, set())
         except OSError:
+            tracker.note_shell_detection_truncated(capture)
+    manual_removals: set[str] = set()
+    if evidence.git_removals or evidence.git_revisions or evidence.removal_globs:
+        from chrys.service.mutations.git_calibrator import git_worktree_targets
+        from chrys.service.mutations.path_identity import restore_parent_unchanged
+
+        # Expanded names share the remaining child budget. A speculative
+        # match must never authorize deleting a previously verified copy.
+        tracked, limited = git_worktree_targets(
+            evidence.git_removals, evidence.git_revisions, spare_files, workspace_cwd or cwd
+        )
+        inputs: set[str] = set()
+        if evidence.removal_globs:
+            expanded_globs, glob_limited = _visible_glob_targets(
+                evidence.removal_globs, workspace_cwd or cwd, spare_files - len(tracked)
+            )
+            limited |= glob_limited
+            inputs = tracker.with_locked_log(
+                lambda log: {
+                    landing_key(name)
+                    for period in log.periods
+                    for row in period.mutations
+                    for name in (row.copy_source, *row.move_sources, *(row.read_inputs or ()))
+                    if name
+                }
+            )
+            inputs.intersection_update(landing_key(path) for path in expanded_globs)
+            tracked.extend(expanded_globs)
+        for path in tracked:
+            if (
+                path in pre_snapshot_targets
+                or path in scan
+                or path in manual_removals
+                or _is_background_task_file(tracker, path)
+            ):
+                continue
+            if not restore_parent_unchanged(path):
+                limited = True
+                continue
+            try:
+                entry = os.lstat(path)
+            except FileNotFoundError, NotADirectoryError:
+                continue
+            except OSError:
+                limited = True
+                continue
+            if not (stat.S_ISREG(entry.st_mode) or stat.S_ISLNK(entry.st_mode)) or entry.st_size > spare_bytes:
+                limited = True
+                continue
+            spare_files -= 1
+            spare_bytes -= entry.st_size
+            if landing_key(path) in inputs:
+                manual_removals.add(path)
+            else:
+                pre_snapshot_targets[path] = None
+                evidence.removals.add(path)
+        if limited:
             tracker.note_shell_detection_truncated(capture)
     if expanded:
         try:
@@ -391,12 +483,11 @@ def _track_shell_scan_before(
         tracker.note_shell_detection_truncated(capture)
     # Observe sibling names for explicit writers independently of proof.
     # Never infer a proof for a second independently targeted path.
-    from chrys.service.mutations.store import shared_names
+    from chrys.service.mutations.store import FileProbe, shared_names
 
     siblings: dict[str, tuple[str, tuple[int, int]]] = {}
-    writers = {
-        resolved[path] for path, op in targets if path in resolved and op in (MutationOp.CREATE, MutationOp.MODIFY)
-    }
+    raw_writers = {path for path, op in targets if path in resolved and op in (MutationOp.CREATE, MutationOp.MODIFY)}
+    writers = {resolved[path] for path in raw_writers}
     for writer in sorted(writers | proof.proven_outputs.keys()):
         if not spare_files or writer not in pre_snapshot_targets:
             continue
@@ -434,10 +525,306 @@ def _track_shell_scan_before(
         probe_paths.update(path for path in (*scan, *copy_sources) if path in capture.hashes)
         probe_paths.update(relocated.keys() & scan.keys())
     probes = {path: tracker.store.probe(path) for path in probe_paths}
+    indirect: dict[str, FileProbe] = {}
     if capture is not None:
+        for path in manual_removals:
+            observed = tracker.store.probe(path)
+            if observed.content_hash:
+                tracker.capture_interrupted_version(capture, path, observed.content_hash)
+                indirect[path] = observed
+            else:
+                tracker.note_shell_detection_truncated(capture)
+        # A glob or directory transfer can replace a child without changing
+        # size, mode or mtime. Its bounded pre-scan already saved the bytes.
+        if moves:
+            for path in scan.keys() - probes.keys():
+                saved = capture.before.get(path)
+                if saved and saved.content_hash:
+                    probes[path] = FileProbe(True, saved.content_hash, is_symlink=saved.is_symlink)
         for path, probe in probes.items():
-            if probe.content_hash and path in capture.hashes and probe.content_hash != capture.hashes[path]:
+            if (
+                probe.content_hash
+                and path in capture.hashes
+                and (probe.content_hash != capture.hashes[path] or probe.is_symlink != (path in capture.cached_links))
+            ):
                 tracker.capture_interrupted_version(capture, path, probe.content_hash)
+
+    # Reuse exact matches for input hints. The more permissive route
+    # inventory can include dotfiles and case-only near matches.
+    copy_inputs: list[tuple[ShellTransfer, str]] = []
+    recursive_inputs: set[str] = set()
+    recursive_aliases = dict(evidence.recursive_aliases)
+
+    def add_children(root: str, names: set[str], follow_stamps: dict[str, tuple[int, ...]] | None) -> None:
+        # Only -L follows links below a command-line directory.
+        for name in names:
+            if not name:
+                continue
+            path = os.path.join(root, name)
+            recursive_inputs.add(path)
+            if follow_stamps and (stamp := follow_stamps.get(fold_case(name))) and stat.S_ISLNK(stamp[-1]):
+                recursive_aliases[path] = True
+
+    for move in moves:
+        operand = move.copy_operand
+        if operand is None or move.implicit_dotfile:
+            continue
+        if operand.pattern:
+            copy_inputs.append((operand, move.source))
+        # A transient copy may leave no landing to identify its inputs.
+        follow = evidence.recursive_copies.get(operand)
+        follow_children = operand in evidence.dereference_copies
+        if follow and operand.pattern and os.path.islink(move.source):
+            recursive_aliases[move.source] = follow_children or recursive_aliases.get(move.source, False)
+        elif follow is not None and move.names:
+            add_children(move.source, move.names, move.stamps if follow_children else None)
+
+    links_by_name: dict[str, set[str]] = {}
+    routes = _MAX_EXPANDED_ROUTES
+
+    def link_destinations(path: str, *, follow_leaf: bool = False) -> set[str]:
+        # A previous ln may redirect the parent. The subsequent
+        # writer can spell the resulting entry by either name.
+        nonlocal routes
+        destinations = {entry_display_path(path)}
+        operand = Path(path)
+        for parent in (operand, *operand.parents) if follow_leaf else operand.parents:
+            sources = links_by_name.get(landing_key(str(parent)))
+            if not sources:
+                continue
+            if len(sources) > routes:
+                tracker.note_shell_detection_truncated(capture)
+                break
+            routes -= len(sources)
+            suffix = operand.relative_to(parent)
+            for source in sources:
+                directory, leaf = os.path.split(parent.parent / source / suffix)
+                destinations.add(os.path.join(os.path.realpath(directory), leaf))
+        return destinations
+
+    if capture is not None and (
+        evidence.link_sources or evidence.link_copies or any(p.is_symlink for p in probes.values())
+    ):
+        # An output may name a file link, including one created and removed
+        # within this command. Save its original bytes for manual recovery
+        # only. An alias is never authority to restore its referent in place.
+        scope = Path(os.path.realpath(workspace_cwd or cwd))
+
+        link_replacements = set()
+        for operand, sources in evidence.link_sources.items():
+            for destination in link_destinations(operand):
+                links_by_name.setdefault(landing_key(destination), set()).update(sources)
+                if operand in evidence.link_replacements:
+                    link_replacements.add(destination)
+
+        possible = {writer for writer in writers if writer in probes and probes[writer].is_symlink}
+        # Trace each writer back through renames of either the leaf or a
+        # parent. Only inspect link entries admitted to the bounded scan.
+        existing = {
+            landing_key(path): path
+            for path, probe in probes.items()
+            if probe.is_symlink and Path(path).is_relative_to(scope)
+        }
+        origins: dict[Path, list[Path]] = {}
+        # cp -P/-R may carry a symlink to a different parent. Use only
+        # literal operands and entries from the bounded source inventory.
+        # This is a hint for manual recovery, never proof of a move.
+        copy_origins: dict[Path, list[Path]] = {}
+        copy_roots = set()
+        copies = {item for item in evidence.link_copies if not item.pattern}
+        copies.update(
+            pattern._replace(source=name)
+            for pattern, name in copy_inputs
+            if pattern in evidence.link_copies and not glob.has_magic(os.path.dirname(pattern.source))
+        )
+        glob_children: set[str] = set()
+        for item in sorted(copies):
+            src = Path(entry_display_path(item.source))
+            if not src.is_relative_to(scope):
+                continue
+            for dst in sorted(map(Path, link_destinations(item.destination))):
+                # A directory operand can itself be a symlink. Use the
+                # same physical parent as the subsequent writer probes.
+                child = Path(entry_display_path(str(dst / src.name)))
+                landings = (dst,) if item.contents else (dst, child)
+                if item.pattern:
+                    glob_children.add(landing_key(str(child)))
+                    if dst.is_dir():
+                        landings = (child,)
+                for target in landings:
+                    copy_origins.setdefault(Path(landing_key(str(target))), []).append(src)
+            copy_roots.add(str(src))
+            if src.is_symlink():
+                existing[landing_key(str(src))] = str(src)
+        for move in moves:
+            if move.source in copy_roots and move.stamps:
+                for child in move.names or ():
+                    stamp = move.stamps.get(fold_case(child))
+                    if child and stamp and stat.S_ISLNK(stamp[-1]):
+                        source = os.path.join(move.source, child)
+                        existing[landing_key(source)] = source
+            if move.copy or move.pattern:
+                continue
+            for landing in move.landings():
+                origins.setdefault(Path(landing_key(landing)), []).append(Path(move.source))
+        # A redirected move is opaque to the automatic restore pass.
+        # Its literal operand still identifies a possible source route.
+        for transfer in transfers:
+            if transfer.move and transfer.may_redirect and not transfer.pattern:
+                src = Path(transfer.source)
+                dst = Path(transfer.destination)
+                for target in (dst, dst / src.name):
+                    origins.setdefault(Path(landing_key(str(target))), []).append(src)
+        # A command can replace a directory alias that was already
+        # resolved to a different parent by the pre-command scan.
+        names = writers | raw_writers | {os.path.realpath(path) for path in possible}
+        # rm and mv replace a directory entry without following its
+        # final symlink. A destination that becomes a directory link
+        # during execution may also receive a child by basename.
+        entries = {path for path, op in targets if path in resolved and op in (MutationOp.DELETE, MutationOp.MOVE)}
+        entries.update(link_replacements)
+
+        def may_cross_link(destination: str) -> bool:
+            if not links_by_name and not existing:
+                return False
+            key = Path(landing_key(destination))
+            return any(
+                parent in origins or str(parent) in links_by_name or str(parent) in existing
+                for parent in (key, *key.parents)
+            )
+
+        name_budget = iter(range(_MAX_TRANSFER_NAMES))
+        for move in moves:
+            if move.contents:
+                # A contents copy (cp -R src/.) includes dotfiles. Use
+                # only the shallow names already admitted to its inventory.
+                if may_cross_link(move.destination):
+                    if move.names is None or len(move.names) > _MAX_EXPANDED_ROUTES:
+                        tracker.note_shell_detection_truncated(capture)
+                        continue
+                    names.update(
+                        os.path.join(move.destination, name) for name in move.names if name and os.sep not in name
+                    )
+                continue
+            if move.pattern:
+                # A copy glob near a new alias cannot establish its
+                # source identity. Its visible basenames are still
+                # bounded hints for displaced destination children.
+                if (
+                    move.copy_parent
+                    and move.copy_parent == move.alias
+                    and may_cross_link(move.destination)
+                    and not glob.has_magic(move.copy_parent)
+                    and Path(move.copy_parent).is_relative_to(scope)
+                ):
+                    children = _inventory(move.copy_parent, name_budget, move.pattern)
+                    if children is None or len(children) > _MAX_EXPANDED_ROUTES:
+                        tracker.note_shell_detection_truncated(capture)
+                        continue
+                    names.update(
+                        os.path.join(move.destination, name)
+                        for name in children
+                        if (move.pattern.startswith(".") or not name.startswith("."))
+                        and fnmatch.fnmatchcase(name, move.pattern)
+                    )
+                continue
+            if move.implicit_dotfile:
+                continue
+            child = move.landings()[1]
+            if move.copy:
+                names.add(child)
+            else:
+                entries.add(child)
+        # A single path can be both unlinked and written through. Keep
+        # both probes so a later unlink cannot hide the original link.
+        writer_counts = Counter(
+            landing_key(destination)
+            for path, op in targets
+            if copy_origins and path in resolved and op in (MutationOp.MODIFY, MutationOp.CREATE)
+            for destination in link_destinations(path)
+        )
+        # Unlike an explicit copy, a glob contributes only its destination
+        # directory to targets. Count the child once, never as a later write.
+        writer_counts.update(glob_children)
+        pending = [(Path(path), Path(path), False, 0, True) for path in sorted(entries)]
+        pending.extend((Path(path), Path(path), True, 0, not copy_origins) for path in sorted(names))
+        candidates = {(path, True) for path in possible}
+        # ln -f unlinks the entry, including an existing symlink. Its
+        # referent is untouched unless another command writes through it.
+        candidates.update((path, False) for path in link_replacements)
+        visited: set[tuple[Path, Path, bool, int, bool]] = set()
+        while pending:
+            item = pending.pop()
+            if item in visited:
+                continue
+            visited.add(item)
+            writer, lookup, follow, moved_depth, trace_copy = item
+            key = Path(landing_key(str(lookup)))
+            for depth, parent in enumerate((key, *key.parents)):
+                if not depth and not follow:
+                    continue
+                # Links carried by a move resolve at their destination.
+                # A link above the moved entry stayed at the source.
+                route = writer if depth <= moved_depth else lookup
+                sources = links_by_name.get(str(parent), set())
+                if (old_link := existing.get(str(parent))) and old_link != str(route):
+                    try:
+                        sources = sources | {os.readlink(old_link)}
+                    except OSError:
+                        tracker.note_shell_detection_truncated(capture)
+                if sources and depth < len(route.parts):
+                    if len(sources) > routes:
+                        tracker.note_shell_detection_truncated(capture)
+                        break
+                    routes -= len(sources)
+                    link = route.parents[depth - 1] if depth else route
+                    suffix = route.relative_to(link)
+                    for source in sorted(sources):
+                        # A not-yet-created parent may precede ".." in the link.
+                        directory, leaf = os.path.split(link.parent / source / suffix)
+                        candidate = os.path.join(os.path.realpath(directory), leaf)
+                        candidates.add((candidate, follow))
+                        if Path(candidate).is_relative_to(scope):
+                            pending.append((Path(candidate), Path(candidate), follow, 0, trace_copy or not depth))
+                previous = origins.get(parent, [])
+                # Copying a symlink does not write through it. Trace the
+                # copy only for a child, a later alias or another writer.
+                if depth or trace_copy or writer_counts[str(parent)] > 1:
+                    previous = previous + copy_origins.get(parent, [])
+                if previous:
+                    if len(previous) > routes:
+                        tracker.note_shell_detection_truncated(capture)
+                        break
+                    routes -= len(previous)
+                    # The lookup retains the spelling of the source operand.
+                    suffix = lookup.relative_to(lookup.parents[depth - 1]) if depth else Path()
+                    pending.extend((route, src / suffix, follow, depth, True) for src in previous)
+        for candidate, follow in sorted(candidates):
+            try:
+                origin = os.path.realpath(candidate, strict=True) if follow else candidate
+                if origin in pre_snapshot_targets or origin in scan or origin in indirect:
+                    continue
+                if not Path(origin).is_relative_to(scope) or _is_background_task_file(tracker, origin):
+                    tracker.note_shell_detection_truncated(capture)
+                    continue
+                entry = os.lstat(origin)
+                if not stat.S_ISREG(entry.st_mode) and (follow or not stat.S_ISLNK(entry.st_mode)):
+                    continue
+                if not spare_files or entry.st_size > spare_bytes:
+                    tracker.note_shell_detection_truncated(capture)
+                    continue
+                spare_files -= 1
+                spare_bytes -= entry.st_size
+                observed = tracker.store.probe(origin)
+                if not observed.content_hash or observed.is_symlink != stat.S_ISLNK(entry.st_mode):
+                    tracker.note_shell_detection_truncated(capture)
+                    continue
+                tracker.capture_interrupted_version(capture, origin, observed.content_hash)
+                indirect[origin] = observed
+            except FileNotFoundError, NotADirectoryError:
+                continue
+            except OSError, ValueError:
+                tracker.note_shell_detection_truncated(capture)
     if any(probe.skip_reason is SnapshotSkipReason.UNREADABLE for probe in probes.values()):
         tracker.note_shell_detection_truncated(capture)
     remaining = _MAX_SHELL_CHILD_SNAPSHOT_BYTES
@@ -454,6 +841,150 @@ def _track_shell_scan_before(
                     input_versions[source] = tracker.store.probe(source).content_hash
             except OSError:
                 pass
+    # An output can disappear within one command (cp a b && rm b).
+    # Check inputs with a previous file-tool write using what remains
+    # of the ordinary scan and filter budgets.
+    observed_inputs: dict[str, ShellEndpoint] = {}
+    sources = set(proof.filter_sources)
+    sources.update(entry_display_path(path) for path in evidence.input_paths)
+    copy_inputs.extend(
+        (transfer, entry_display_path(transfer.source))
+        for transfer in transfers
+        if not transfer.pattern and not transfer.move and not transfer.contents
+    )
+
+    # A filter or copy may read through several links created and
+    # removed within the command. Reuse the remaining link-route budget.
+    def expand_links(inputs: set[str], *, follow_leaf: bool) -> None:
+        if not links_by_name:
+            return
+        pending_inputs = [(source, 0) for source in inputs]
+        while pending_inputs:
+            name, depth = pending_inputs.pop()
+            # A directory alias may expand to a descendant of itself.
+            if depth >= 40:
+                tracker.note_shell_detection_truncated(capture)
+                continue
+            for target in link_destinations(name, follow_leaf=follow_leaf):
+                if target not in inputs:
+                    inputs.add(target)
+                    pending_inputs.append((target, depth + 1))
+
+    # A new link can be a glob's parent or one of its matches. These
+    # additional input names cannot authorize a destination or a write.
+    glob_budget = iter(range(_MAX_TRANSFER_NAMES))
+
+    def glob_inputs(patterns: set[str]) -> set[str]:
+        expand_links(patterns, follow_leaf=False)
+        found: set[str] = set()
+        if links_by_name:
+            # A wildcard component can select a directory alias that
+            # does not exist until the preceding ln runs.
+            redirected: set[str] = set()
+            for pattern in sorted(patterns):
+                matcher = re.compile(glob.translate(pattern, recursive=True))
+                parts = Path(pattern).parts
+                for alias in evidence.link_sources:
+                    if next(glob_budget, None) is None:
+                        tracker.note_shell_detection_truncated(capture)
+                        return found
+                    if matcher.fullmatch(alias):
+                        found.add(alias)
+                    depth = len(Path(alias).parts)
+                    if depth < len(parts) and glob.has_magic(parts[depth - 1]):
+                        prefix = os.path.join(*parts[:depth])
+                        if re.fullmatch(glob.translate(prefix, recursive=True), alias):
+                            redirected.add(os.path.join(alias, *parts[depth:]))
+            expand_links(redirected, follow_leaf=False)
+            patterns.update(redirected)
+        physical = {entry_display_path(pattern) for pattern in patterns}
+        matches, limited = _visible_glob_targets(physical, workspace_cwd or cwd, spare_files, budget=glob_budget)
+        if limited:
+            tracker.note_shell_detection_truncated(capture)
+        found.update(matches)
+        return found
+
+    if evidence.filter_globs:
+        sources.update(glob_inputs(set(evidence.filter_globs)))
+    if links_by_name:
+        for transfer in transfers:
+            if not transfer.pattern or not transfer.may_redirect or transfer.move:
+                continue
+            matched = glob_inputs({transfer.source})
+            copy_inputs.extend((transfer, path) for path in matched)
+            follow = evidence.recursive_copies.get(transfer)
+            if follow is None:
+                continue
+            if follow:
+                expand_links(matched, follow_leaf=True)
+            for path in matched:
+                if (follow or not os.path.islink(path)) and os.path.isdir(path):
+                    recursive_aliases[path] = transfer in evidence.dereference_copies or recursive_aliases.get(
+                        path, False
+                    )
+
+    # Redirected sources lack a reliable transfer inventory. Spend only
+    # its remaining budget on possible inputs, never on inferred outputs.
+    if recursive_aliases:
+        workspace = Path(os.path.realpath(workspace_cwd or cwd))
+        seen_aliases: set[tuple[str, bool]] = set()
+        while recursive_aliases:
+            alias, follow_children = recursive_aliases.popitem()
+            root = os.path.realpath(alias)
+            if not Path(root).is_relative_to(workspace) or (root, follow_children) in seen_aliases:
+                continue
+            if len(seen_aliases) >= _MAX_EXPANDED_ROUTES:
+                tracker.note_shell_detection_truncated(capture)
+                break
+            seen_aliases.add((root, follow_children))
+            if not os.path.isdir(root):
+                recursive_inputs.add(root)
+                continue
+            stamps = {} if follow_children else None
+            names = _inventory(root, transfer_budget, stamps=stamps)
+            if names is None:
+                tracker.note_shell_detection_truncated(capture)
+                break
+            add_children(root, names, stamps)
+
+    link_entries: set[str] = set()
+    for transfer, source in copy_inputs:
+        # cp -P still resolves directory links, but copies the leaf itself.
+        if transfer in evidence.link_copies and transfer not in evidence.followed_copies:
+            link_entries.add(source)
+        else:
+            sources.add(source)
+    expand_links(sources, follow_leaf=True)
+    expand_links(link_entries, follow_leaf=False)
+    sources.update({os.path.realpath(source) for source in sources if os.path.islink(source)})
+    sources.update(link_entries)
+    if sources or recursive_inputs:
+        # Match against prior writes before probing any child. Direct
+        # operands get first use of the remaining snapshot budget.
+        tracked_inputs = tracker.file_tool_inputs(sources | recursive_inputs)
+        for source in sorted(tracked_inputs, key=lambda name: name not in sources):
+            if digest := input_versions.get(source):
+                observed_inputs[source] = ShellEndpoint(digest, False)
+                continue
+            if source in probes:
+                observed = probes[source]
+            else:
+                try:
+                    entry = os.lstat(source)
+                    if not (stat.S_ISREG(entry.st_mode) or stat.S_ISLNK(entry.st_mode)):
+                        continue
+                    if not spare_files or entry.st_size > min(spare_bytes, remaining):
+                        tracker.note_shell_detection_truncated(capture)
+                        continue
+                    spare_files -= 1
+                    spare_bytes -= entry.st_size
+                    remaining -= entry.st_size
+                    observed = tracker.store.probe(source)
+                except OSError:
+                    continue
+            if observed.content_hash:
+                observed_inputs[source] = ShellEndpoint(observed.content_hash, observed.is_symlink)
+
     # Bind lineage to a live version before the command can replace it.
     # Only this period's latest occurrence can supply a temporary input.
     lineage: dict[str, FileMutation] = {}
@@ -471,10 +1002,12 @@ def _track_shell_scan_before(
         "targets": scan_targets,
         "cwd": cwd,
         "probes": probes,
+        "indirect": indirect,
         "moves": moves,
         "copy_sources": copy_sources,
         "relocated": relocated,
         "input_versions": input_versions,
+        "observed_inputs": observed_inputs,
         "proof": proof,
         "proof_cwd_ids": proof_cwd_ids,
         "watched_dirs": watched,
@@ -504,6 +1037,8 @@ class _Transfer:
 
     alias: str | None = None
     contents: bool = False
+    implicit_dotfile: bool = False
+    copy_operand: ShellTransfer | None = None
 
     def landings(self) -> tuple[str, str]:
         # Directory contents land directly in the same physical root the
@@ -664,11 +1199,42 @@ def _inventory(
     return names
 
 
-def _glob_sources(parent: str, leaf: str, budget: Iterator[int]) -> tuple[str, set[str] | None]:
+def _visible_glob_targets(
+    patterns: set[str], cwd: str, limit: int, *, budget: Iterator[int] | None = None
+) -> tuple[list[str], bool]:
+    """Bound glob expansion to visible matches inside the workspace."""
+    scope = Path(os.path.realpath(cwd))
+    if budget is None:
+        budget = iter(range(_MAX_TRANSFER_NAMES))
+    paths: dict[str, None] = {}
+    limited = False
+    for pattern in sorted(patterns):
+        parent, leaf = os.path.split(pattern)
+        # Rebase only the workspace prefix. The suffix can contain shell
+        # wildcards or a directory link and must still pass the scope checks.
+        if Path(parent).is_relative_to(cwd):
+            parent = str(scope / Path(parent).relative_to(cwd))
+        if not Path(parent).is_relative_to(scope) or os.path.realpath(parent) != parent:
+            limited = True
+            continue
+        root, names = _glob_sources(parent, leaf, budget, visible_in=scope)
+        if names is None:
+            return list(paths), True
+        for name in sorted(names):
+            path = os.path.join(root, name)
+            paths[entry_display_path(path) if root != parent else path] = None
+            if len(paths) > limit:
+                return list(paths)[:limit], True
+    return list(paths), limited
+
+
+def _glob_sources(
+    parent: str, leaf: str, budget: Iterator[int], *, visible_in: Path | None = None
+) -> tuple[str, set[str] | None]:
     """Expand components under one shared name budget, including globstar directories."""
     root = parent
     patterns = [leaf]
-    while glob.has_magic(root):
+    while glob.has_magic(root) and (visible_in is None or Path(root) != visible_in):
         base, component = os.path.split(root)
         if base == root:
             return root, None
@@ -680,10 +1246,18 @@ def _glob_sources(parent: str, leaf: str, budget: Iterator[int]) -> tuple[str, s
     for pattern in reversed(patterns):
         found = names.copy() if pattern == "**" else set()
         for directory in names:
-            matches = _inventory(os.path.join(root, directory), budget, pattern)
+            current = os.path.join(root, directory)
+            if visible_in is not None and directory and not Path(os.path.realpath(current)).is_relative_to(visible_in):
+                continue
+            matches = _inventory(current, budget, pattern)
             if matches is None:
                 return root, None
-            found.update(os.path.join(directory, name) for name in matches)
+            for name in matches:
+                if visible_in is not None and (
+                    (name.startswith(".") and not pattern.startswith(".")) or not fnmatch.fnmatchcase(name, pattern)
+                ):
+                    continue
+                found.add(os.path.join(directory, name))
         names = found
     return root, names
 
@@ -847,13 +1421,12 @@ def _relocated_children(
 
 
 def _capture_transfers(
-    transfers: list[ShellTransfer], tracker: MutationTracker
+    transfers: list[ShellTransfer], tracker: MutationTracker, budget: Iterator[int]
 ) -> tuple[list[_Transfer], set[str], bool]:
     """Keep source evidence separate from speculative destination scan hints."""
     pending = []
     expanded: set[str] = set()
     incomplete = False
-    budget = iter(range(_MAX_TRANSFER_NAMES))
     # Scan hints are never authoritative about a later intermediate path.
     last_glob = max((i for i, item in enumerate(transfers) if item.pattern), default=-1)
     for index, (source, destination, pattern, move, contents, may_redirect, hint) in enumerate(transfers):
@@ -930,8 +1503,11 @@ def _capture_transfers(
             for name in sorted(incoming.keys() - matches):
                 intermediate = os.path.join(root, name)
                 pending.append(_Transfer(intermediate, dst, None, incoming[name], directory=directory, copy=not move))
-        # The backup budget controls content reads, never source identity.
+        # Match actual copy inputs before resolving links in wildcard
+        # parents. Route hints can include hidden or case-only near matches.
+        copy_pattern = re.compile(glob.translate(src, recursive=True)) if pattern and not move else None
         for path in sources:
+            operand = None if move or (copy_pattern and not copy_pattern.fullmatch(path)) else transfers[index]
             if pattern:
                 path = entry_display_path(path)
             identity = _entry_id(path)
@@ -964,6 +1540,10 @@ def _capture_transfers(
                     stamps=stamps,
                     copy=not move,
                     contents=contents,
+                    copy_operand=operand,
+                    implicit_dotfile=(
+                        pattern and os.path.basename(path).startswith(".") and not os.path.basename(src).startswith(".")
+                    ),
                     container_id=container_id,
                 )
             )
@@ -1127,7 +1707,7 @@ def _move_sources(
                     original = os.path.join(transfer.source, tail) if tail else transfer.source
                     stamp = transfer.stamps.get(fold_case(tail)) if transfer.stamps else None
                     if inspect_files and transfer.copy:
-                        if redundant_copy(original, path):
+                        if not transfer.implicit_dotfile and redundant_copy(original, path):
                             continue
                         # An unchanged operand rules out its own loss but
                         # cannot identify what was written at this path.
@@ -1221,6 +1801,13 @@ def _track_shell_scan_after(before_info: dict, tracker: MutationTracker) -> tupl
     def same_parent(path: str) -> bool:
         return _observation_key(path) == fold_case(path)
 
+    # Do not pass these candidates to the ordinary mutation detector.
+    # A redirected parent also leaves this version in need of recovery.
+    indirect = before_info.get("indirect", {})
+    for path, probe in list(indirect.items()):
+        if same_parent(path) and tracker.store.probe(path) == probe:
+            del indirect[path]
+
     roots = [path for path in target_paths if not os.path.islink(path) and same_parent(path)]
     # A previously absent destination may now contain the moved directory.
     # Only enter the original directory, never a same-named replacement.
@@ -1254,7 +1841,7 @@ def _track_shell_scan_after(before_info: dict, tracker: MutationTracker) -> tupl
             survivors.add(path)
     if survivors:
         changes = [(path, op) for path, op in changes if op is not MutationOp.DELETE or path not in survivors]
-    truncated = False
+    truncated = bool(indirect)
 
     # A copied file may have become a directory containing unrelated
     # entries. Only a confirmed deletion needs the optional backup.
@@ -1351,7 +1938,9 @@ async def _track_git_capture_before(
         )
         dirty_files = cal.capture_before()
         if capture is not None and dirty_files:
-            tracker.pre_snapshot(dirty_files, capture=capture)
+            # Git-only paths have no explicit shell probe. An editor may
+            # have replaced the last observed bytes since the preceding call.
+            tracker.pre_snapshot(dirty_files, capture=capture, refresh_cached=True)
         return cal
 
     try:
@@ -1649,14 +2238,28 @@ async def prepare_mutation_tracking(
     # pre-scan, or any snapshot — so the published window is a superset
     # of the observation.  A peer write in a pre-scan gap would be
     # attributed by the diff yet never overlap our interval otherwise.
-    if coordinator is not None and (is_shell or tool_name in _IMPLICIT_WRITE_TOOLS):
-        raw_cwd = args.get("workdir") or args.get("cwd") or workspace_cwd
+    window_scope: list[str] = []
+
+    async def advertise(arguments: dict) -> None:
+        nonlocal window_scope
+        if coordinator is None:
+            return
+        raw_cwd = arguments.get("workdir") or arguments.get("cwd") or workspace_cwd
         cwd = resolve_workspace_path(raw_cwd, base_cwd=workspace_cwd) if raw_cwd else resolve_workspace_path(".")
         scope = _git_calibration_scope_paths(cwd, workspace_cwd)
+        if scope == window_scope:
+            return
+        previous = ctx.window_id
         ctx.window_opened_at = time.time()
         ctx.window_id = await _acquire_for_prepare(
             partial(coordinator.open_window, scope, fallback_root=workspace_cwd), coordinator.close_window
         )
+        window_scope = scope
+        if previous is not None:
+            await loop.run_in_executor(None, coordinator.close_window, previous)
+
+    if ctx.implicit_detection:
+        await advertise(args)
 
     # Everything below the window open runs guarded: a cancellation
     # landing on any of these awaits would propagate before the caller
@@ -1703,6 +2306,9 @@ async def prepare_mutation_tracking(
         if ctx.implicit_detection:
 
             async def scan(approved: dict) -> None:
+                # An approval may redirect execution to a different repository.
+                if defer_shell_scan:
+                    await advertise(approved)
                 ctx.git_calibrator = await _track_git_capture_before(tracker, approved, ctx)
                 if is_shell:
                     ctx.shell_scan_before = await loop.run_in_executor(
@@ -1754,9 +2360,15 @@ async def finalize_mutation_tracking(
     # Capture after-content for file mutations (for DiffView replay)
     if ctx.file_mutation is not None:
         if not ctx.file_mutation.settled:
-            await loop.run_in_executor(
-                None, ctx.observe(partial(tracker.record_after, ctx.file_mutation, settled=True))
-            )
+            # Atomic publication stamps t_end before snapshotting. If a tool
+            # failed earlier, any intervening disk change belongs to another
+            # writer. Do not adopt it as a rollback endpoint.
+            if tool_errored and ctx.file_mutation.t_end is None:
+                tracker.settle_failed_publication(ctx.file_mutation)
+            else:
+                await loop.run_in_executor(
+                    None, ctx.observe(partial(tracker.record_after, ctx.file_mutation, settled=True))
+                )
             ctx.file_mutation.t_end = time.time()
         result.file_changed_at = ctx.file_mutation.changed_at
         before_text, after_text, before_missing, after_missing = await loop.run_in_executor(
@@ -1901,6 +2513,8 @@ def _bind_output_versions(
     proven_outputs: set[str],
     proven_inplace_edits: set[str],
     opaque: bool,
+    *,
+    completed: bool,
 ) -> None:
     """Flatten only verified temporary inputs, without relying on ledger row order."""
     lineage: dict[str, FileMutation] = {} if opaque else before["lineage"]
@@ -1912,6 +2526,7 @@ def _bind_output_versions(
 
     expanded: dict[int, dict[str, str]] = {}
     merged: dict[tuple[int, int], dict[str, str]] = {}
+    observed_inputs: dict[str, ShellEndpoint] = before["observed_inputs"]
     moves = {move.source: move for move in before["moves"]}
     copied = {target: move.source for move in before["moves"] if move.copy for target in move.landings()}
     for row in mutations:
@@ -1919,6 +2534,8 @@ def _bind_output_versions(
             continue
         path = row.path
         source = copies.get(path)
+        if source:
+            observed_inputs[source] = ShellEndpoint(row.after_hash, row.after_symlink)
         prior = live(source) if source else None
         if source and not prior and source in copied and copied.get(path) == source:
             prior = live(copied[source])
@@ -1935,6 +2552,21 @@ def _bind_output_versions(
                     or (move.copy and not os.path.lexists(move.source) and len(moves) == 1)
                 ):
                     prior = candidate
+            else:
+                # A directory rename preserves its children. Carry a child's
+                # verified inputs only through the same physical parent.
+                child = row.move_sources[0]
+                parent = moves.get(os.path.dirname(child))
+                candidate = lineage.get(child)
+                if (
+                    parent
+                    and not parent.copy
+                    and candidate
+                    and os.path.basename(child) == os.path.basename(path)
+                    and _same_entry(os.path.dirname(path), parent.identity)
+                    and tracker.store.same_revision(path, candidate.output_revision)
+                ):
+                    prior = candidate
         if not source and not before["moves"] and path in before["metadata"] and path not in reads:
             prior = lineage.get(path)
         if prior and prior.after_hash == row.after_hash:
@@ -1945,6 +2577,7 @@ def _bind_output_versions(
         elif path in reads:
             inputs = reads[path]
             if id(inputs) not in expanded:
+                observed_inputs.update((name, ShellEndpoint(digest, False)) for name, digest in inputs.items())
                 versions = {}
                 for name, digest in inputs.items():
                     original = live(name)
@@ -1983,7 +2616,12 @@ def _bind_output_versions(
         if row.read_inputs and len(row.read_inputs) > _MAX_EXPANDED_ROUTES:
             row.read_inputs = {"": ""}
             tracker.mark_detection_truncated()
-        row.output_revision = tracker.store.revision(path)
+        # Keep source dependencies even for an unfinished copy. Its output
+        # cannot certify the input of a later command while writes may continue.
+        if completed and not opaque:
+            row.output_revision = tracker.store.revision(path)
+    if observed_inputs:
+        tracker.protect_changed_inputs(observed_inputs)
 
 
 def _settle_shell_observations(
@@ -2038,7 +2676,7 @@ def _settle_shell_observations(
     protected: set[str] = set()
     copies: dict[str, str] = {}
     sources_for = _move_sources(transfers, candidates, renames, tracker.store, unchanged, copies, independent)
-    dropped_paths: set[str] = set()
+    dropped_paths = set(ctx.shell_scan_before.get("indirect", ())) if ctx.shell_scan_before else set()
     if redirected:
         implicit = {row.path for row in observations if row.calibrated and row.operation is not MutationOp.DELETE}
         protected.update(landing_key(path) for path in implicit)
@@ -2197,6 +2835,30 @@ def _settle_shell_observations(
             )
             trace_paths = {path: canonical_key(path) for path in paths}
         trace_hits = _trace_write_keys(ctx, set(trace_paths.values()))
+        # Git can take seconds. Verify staged versions before taking the ledger
+        # lock shared with UI readers, then match each proof to the published row.
+        candidates: dict[str, tuple[str, bool]] = {}
+        committed: set[str] = set()
+        indexed: set[str] = set()
+        if backups and ctx.git_calibrator is not None:
+            proven = (
+                verified_proven_outputs | verified_proven_inplace_edits | verified_proven_filters.keys() | copies.keys()
+            )
+            candidates = {
+                backup.path: (backup.after.content_hash, backup.after.is_symlink)
+                for backup in backups.values()
+                if backup.after.content_hash is not None and backup.path not in proven
+            }
+            if candidates:
+                committed = ctx.git_calibrator.committed_copies(candidates, _MAX_SHELL_CHILD_SNAPSHOT_BYTES)
+                if allow_literal_proof and not tool_errored and not ctx.opaque_writer:
+                    indexed = {
+                        path
+                        for path, (digest, link) in candidates.items()
+                        if not link
+                        and path not in committed
+                        and ctx.git_calibrator.restored_from_index(path, digest, tracker.store)
+                    }
         with tracker.shell_recording(capture) as owns_period:
             if not owns_period:
                 tracker.note_shell_detection_truncated(capture)
@@ -2206,6 +2868,7 @@ def _settle_shell_observations(
             if ctx.shell_scan_before and (watched := ctx.shell_scan_before.get("watched_dirs")):
                 tracker.observe_directories(
                     watched,
+                    observed={row.path for row in observations},
                     completed=(
                         not truncated
                         and not tool_errored
@@ -2296,36 +2959,18 @@ def _settle_shell_observations(
                 # Proof 1b: content-hash-verified live copy.
                 return row.path in copies
 
-            unproven_hashes: dict[str, str] = {}
-            unproven_rows: list[FileMutation] = []
-            for row in mutations:
-                if row.operation is MutationOp.DELETE:
-                    continue
-                if not _has_local_proof(row):
-                    unproven_rows.append(row)
-                    if row.after_hash is not None and row.path not in stale and stale.isdisjoint(row.move_sources):
-                        unproven_hashes[row.path] = row.after_hash
-            committed: set[str] = set()
-            if unproven_hashes and ctx.git_calibrator is not None:
-                committed = ctx.git_calibrator.committed_copies(unproven_hashes, _MAX_SHELL_CHILD_SNAPSHOT_BYTES)
-            # A restore may have read the index, not HEAD. Verify the
-            # captured bytes against its pre-command object ID. Rollback
-            # exports the result before writing, even after an unstage.
-            if ctx.git_calibrator is not None and allow_literal_proof and not tool_errored and not ctx.opaque_writer:
-                for row in unproven_rows:
-                    if (
-                        row.path in committed
-                        or row.path not in unproven_hashes
-                        or row.after_symlink
-                        or row.move_sources
-                        or row.after_hash is None
-                    ):
-                        continue
-                    if ctx.git_calibrator.restored_from_index(row.path, row.after_hash, tracker.store):
-                        committed.add(row.path)
             unverified: set[str] = set()
-            for row in unproven_rows:
-                if row.path in committed:
+            for row in mutations:
+                if row.operation is MutationOp.DELETE or _has_local_proof(row):
+                    continue
+                # An index entry is evidence for a direct restore only. Rollback
+                # exports this output even when the user later unstages it.
+                if (
+                    row.path not in stale
+                    and stale.isdisjoint(row.move_sources)
+                    and candidates.get(row.path) == (row.after_hash, row.after_symlink)
+                    and (row.path in committed or (not row.move_sources and row.path in indexed))
+                ):
                     continue
                 if (
                     row.after_skip is SnapshotSkipReason.UNREADABLE
@@ -2359,6 +3004,7 @@ def _settle_shell_observations(
                     verified_proven_outputs,
                     verified_proven_inplace_edits,
                     tool_errored or ctx.opaque_writer,
+                    completed=allow_literal_proof,
                 )
             if mutations:
                 logger.debug("Mutation detection: %d file changes from shell command", len(mutations))

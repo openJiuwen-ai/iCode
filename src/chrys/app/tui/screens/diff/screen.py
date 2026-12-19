@@ -155,6 +155,7 @@ _CHECK_SEGMENTS: dict[str, tuple[str, str]] = {
     "on": ("[x]", "bold green"),
     "off": ("[ ]", "bold white"),
     "mixed": ("[~]", "bold yellow"),
+    "blocked": ("[!]", "bold yellow"),
 }
 
 
@@ -645,6 +646,7 @@ class DiffPeriodPane(Widget):
         self._diff_cache: dict[str, DiffView] = {}  # path → DiffView widget
         self._active_path: str | None = None
         self._blocked_previews: set[str] = set()
+        self._hide_previews = False
         self._view_overrides: dict[str, bool] = {}  # path → user-set split mode
         self._cwd_entries = [e for e in self._entries if is_within_cwd(e.rel_path)]
         self._ext_entries = [e for e in self._entries if not is_within_cwd(e.rel_path)]
@@ -843,6 +845,8 @@ class DiffPeriodPane(Widget):
         operation, note = entry_label_parts(entry, self._render_message)
         parts: list[Text | str] = []
         if self._checkable:
+            if entry.path in self._blocked_previews and entry.path not in self._unchecked:
+                return Text.assemble(_checkbox_text("blocked"), " ", self._leaf_display(entry), note)
             parts += [_checkbox_text("off" if entry.path in self._unchecked else "on"), " "]
         return Text.assemble(*parts, operation, self._leaf_display(entry), note)
 
@@ -1086,10 +1090,17 @@ class DiffPeriodPane(Widget):
         """
         return [e.path for e in self._entries if e.path not in self._unchecked]
 
+    def has_entry(self, path: str) -> bool:
+        """Whether the file appears in this preview, including unchecked files."""
+        return any(entry.path == path for entry in self._entries)
+
     def set_blocked_previews(self, paths: set[str], *, hide_all: bool = False) -> None:
         """Do not display a proposed result that cannot be applied."""
-        self._blocked_previews = {entry.path for entry in self._entries} if hide_all else paths
-        self.query_one(".diff-content", VerticalGroup).display = self._active_path not in self._blocked_previews
+        if self._blocked_previews != paths:
+            self._blocked_previews = paths
+            self._relabel_all()
+        self._hide_previews = hide_all
+        self.query_one(".diff-content", VerticalGroup).display = not hide_all and self._active_path not in paths
 
     def set_change_list_visible(self, visible: bool) -> None:
         """Show or hide the left-side file change tree."""
@@ -1231,14 +1242,14 @@ class DiffPeriodPane(Widget):
         """Update the diff-content border title with file path + stats and subtitle metadata."""
         from chrys.app.tui.widgets.diff_view import DiffView
 
-        content_box.display = entry.path not in self._blocked_previews
-        title = entry.path
+        content_box.display = not self._hide_previews and entry.path not in self._blocked_previews
+        title = entry.rel_path if self._checkable else entry.path
         if counts is not None:
             adds, rems = counts
-            title = f"{entry.path} (+{adds}, -{rems})"
+            title = f"{title} (+{adds}, -{rems})"
         elif isinstance(dv, DiffView):
             adds, rems = dv.counts
-            title = f"{entry.path} (+{adds}, -{rems})"
+            title = f"{title} (+{adds}, -{rems})"
         content_box.border_title = Text(title)
         content_box.border_subtitle = _entry_content_subtitle(entry, self._render_message)
 

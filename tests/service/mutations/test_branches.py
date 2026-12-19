@@ -11,6 +11,7 @@ wildcard excludes, shallow directory walks, stat errors).
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 from pathlib import Path
@@ -214,6 +215,184 @@ def test_restore_write_branch_creates_parent_dirs(store: SnapshotStore, tmp_path
     result = store.restore(snap)
     assert result.outcome is RestoreOutcome.APPLIED
     assert nested.read_text() == "hello"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_restore_missing_mode_failure_allows_retry(
+    store: SnapshotStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "script"
+    target.write_bytes(b"original")
+    target.chmod(0o750)
+    snap = store.save(str(target), period_index=1)
+    target.unlink()
+
+    def fail_mode(fd: int, mode: int) -> None:
+        assert os.fstat(fd).st_mode & 0o077 == 0
+        raise OSError("mode failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fchmod", fail_mode)
+        result = store.restore(snap)
+    assert result.outcome is RestoreOutcome.FAILED
+    assert "mode failed" in (result.reason or "")
+    assert set(tmp_path.iterdir()) == {store.mutations_dir}
+    assert store.restore(snap).outcome is RestoreOutcome.APPLIED
+    assert target.read_bytes() == b"original"
+    assert target.stat().st_mode & 0o777 == 0o750
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX open file rename and modes")
+@pytest.mark.parametrize("existing", [False, True])
+def test_restore_cleans_staging_in_moved_parent(
+    store: SnapshotStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool
+) -> None:
+    parent = tmp_path / "work"
+    parent.mkdir()
+    moved = tmp_path / "moved"
+    target = parent / "note"
+    target.write_bytes(b"original")
+    target.chmod(0o644)
+    snap = store.save(str(target), 1)
+    if existing:
+        target.write_bytes(b"changed")
+        target.chmod(0o666)
+    else:
+        target.unlink()
+    sync = os.fsync
+
+    def move_parent(fd: int) -> None:
+        sync(fd)
+        (staged,) = set(parent.iterdir()) - {target}
+        parent.rename(moved)
+        parent.mkdir()
+        staged.write_bytes(b"unrelated")
+        staged.chmod(0o600)
+
+    monkeypatch.setattr(os, "fsync", move_parent)
+    assert store.restore(snap).outcome is RestoreOutcome.FAILED
+    assert {p.name: p.read_bytes() for p in moved.iterdir()} == ({"note": b"changed"} if existing else {})
+    (other,) = parent.iterdir()
+    assert other.read_bytes() == b"unrelated"
+    assert other.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_restore_rechecks_restricted_target_after_staging(
+    store: SnapshotStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "note"
+    target.write_bytes(b"original")
+    target.chmod(0o644)
+    snap = store.save(str(target), 1)
+    target.write_bytes(b"changed")
+    target.chmod(0o666)
+    sync = os.fsync
+
+    def restrict(fd: int) -> None:
+        sync(fd)
+        target.chmod(0o600)
+
+    monkeypatch.setattr(os, "fsync", restrict)
+    assert store.restore(snap).outcome is RestoreOutcome.FAILED
+    assert target.read_bytes() == b"changed"
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert set(tmp_path.iterdir()) == {store.mutations_dir, target}
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("competitor", [False, True])
+def test_restore_missing_flush_failure_preserves_competitor(
+    store: SnapshotStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fallback: bool, competitor: bool
+) -> None:
+    from chrys.service.mutations import store as store_module
+
+    target = tmp_path / "note"
+    target.write_bytes(b"original")
+    snap = store.save(str(target), period_index=1)
+    target.unlink()
+    sync = os.fsync
+    publishing = False
+
+    def unsupported(source: Path, destination: Path) -> None:
+        nonlocal publishing
+        publishing = True
+        raise OSError(errno.ENOTSUP, "no exclusive publication")
+
+    def fail_sync(fd: int) -> None:
+        if fallback and not publishing:
+            sync(fd)
+            return
+        if competitor:
+            if fallback:
+                target.unlink()
+            target.write_bytes(b"concurrent")
+        raise OSError(errno.ENOSPC, "disk full")
+
+    if fallback and competitor and sys.platform == "win32":
+        pytest.skip("Windows cannot unlink an open file")
+    if fallback:
+        monkeypatch.setattr(store_module, "publish_file_no_replace", unsupported)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_sync)
+        result = store.restore(snap)
+    assert result.outcome is RestoreOutcome.FAILED
+    assert "disk full" in (result.reason or "")
+    if competitor:
+        assert target.read_bytes() == b"concurrent"
+        assert set(tmp_path.iterdir()) == {store.mutations_dir, target}
+    else:
+        assert set(tmp_path.iterdir()) == {store.mutations_dir}
+        assert store.restore(snap).outcome is RestoreOutcome.APPLIED
+        assert target.read_bytes() == b"original"
+
+
+def test_restore_missing_refuses_competing_file(store: SnapshotStore, tmp_path: Path) -> None:
+    target = tmp_path / "note"
+    target.write_bytes(b"original")
+    snap = store.save(str(target), period_index=1)
+    target.unlink()
+
+    def create_competitor() -> None:
+        target.write_bytes(b"concurrent")
+
+    assert store.restore(snap, before_write=create_competitor).outcome is RestoreOutcome.FAILED
+    assert target.read_bytes() == b"concurrent"
+    assert set(tmp_path.iterdir()) == {store.mutations_dir, target}
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_restore_symlink_rechecks_after_sharing_conflict(
+    store: SnapshotStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: bool
+) -> None:
+    from tests.support.windows_replace import briefly_locked_rename
+
+    target = tmp_path / "note"
+    destination = tmp_path / "destination"
+    destination.write_bytes(b"original")
+    symlink_or_skip(target, destination)
+    snap = store.save(str(target), period_index=1)
+    target.unlink()
+    target.write_bytes(b"replacement")
+    locked = briefly_locked_rename(monkeypatch, failures=1)
+    checks = []
+
+    def check_write() -> None:
+        checks.append(len(locked.attempts))
+        if changed and locked.attempts:
+            raise OSError("changed during retry")
+
+    result = store.restore(snap, before_write=check_write)
+    assert checks == [0, 1]
+    if changed:
+        assert result.outcome is RestoreOutcome.FAILED
+        assert target.read_bytes() == b"replacement"
+        assert locked.attempts == [str(target)]
+    else:
+        assert result.outcome is RestoreOutcome.APPLIED
+        assert target.is_symlink() and target.resolve() == destination
+        assert locked.attempts == [str(target), str(target)]
+    assert set(tmp_path.iterdir()) == {store.mutations_dir, target, destination}
 
 
 def test_restore_write_branch_refuses_directory(store: SnapshotStore, tmp_path: Path) -> None:
@@ -892,3 +1071,33 @@ def test_diff_detects_delete() -> None:
 def test_default_excludes_contains_common_entries() -> None:
     for name in {".git", "node_modules", "__pycache__", "target", ".venv"}:
         assert name in DEFAULT_EXCLUDES
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory handles")
+def test_restore_link_cleanup_follows_moved_parent(
+    store: SnapshotStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.service.mutations import store as store_module
+
+    parent = tmp_path / "work"
+    parent.mkdir()
+    target = parent / "note"
+    dest = tmp_path / "destination"
+    dest.write_bytes(b"private")
+    symlink_or_skip(target, dest)
+    snap = store.save(str(target), period_index=1)
+    target.unlink()
+    target.write_bytes(b"keep")
+    moved = tmp_path / "moved"
+    replace = store_module.replace_with_retry
+
+    def move_parent(src: Path, dst: Path, **kwargs) -> None:
+        parent.rename(moved)
+        parent.mkdir()
+        Path(src).write_bytes(b"unrelated")
+        replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(store_module, "replace_with_retry", move_parent)
+    assert store.restore(snap).outcome is RestoreOutcome.FAILED
+    assert [p.read_bytes() for p in parent.iterdir()] == [b"unrelated"]
+    assert {p.name: p.read_bytes() for p in moved.iterdir()} == {"note": b"keep"}

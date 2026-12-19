@@ -472,8 +472,8 @@ async def test_concurrent_model_switches_resolve_independently(tmp_path) -> None
     assert sorted(seen) == ["a", "b"]
 
 
-@pytest.mark.parametrize("reached", [False, True])
-async def test_rollback_error_contains_readable_files_and_syncs_only_a_reached_target(tmp_path, reached):
+@pytest.mark.parametrize(("reached", "sync_failure"), [(False, False), (True, False), (True, True)])
+async def test_rollback_error_contains_readable_files_and_syncs_only_a_reached_target(tmp_path, reached, sync_failure):
     from chrys.service.mutations.types import RestoreOutcome, RestoreResult
 
     manager = _manager(str(tmp_path), _StaticListStore([]))
@@ -489,7 +489,7 @@ async def test_rollback_error_contains_readable_files_and_syncs_only_a_reached_t
             request_id=command.event_id,
             committed=True,
             runtime_session_id="s1",
-            error=Error(code="session_restore_failed", message="late failure"),
+            error=None if sync_failure else Error(code="session_restore_failed", message="late failure"),
             rollback=RollbackResult(
                 target_turn=1,
                 reached_target=reached,
@@ -499,18 +499,24 @@ async def test_rollback_error_contains_readable_files_and_syncs_only_a_reached_t
                 ],
                 exclusions=[("/peer.txt", "peer_modified_since")],
                 untouched_paths=["/kept.txt"],
+                warnings=["Rollback recovery files remain in /recovery."],
             ),
         )
 
     async def synchronize(original, result):
         assert original is session
         synchronized.append(result)
+        if sync_failure:
+            raise OSError("notification failed")
 
     await bus.subscribe(UserRollback, on_rollback)
-    with pytest.raises(AcpSessionError) as caught:
+    with pytest.raises(RuntimeError if sync_failure else AcpSessionError) as caught:
         await manager.rollback("s1", target_turn=1, revert_changes=True, selected_paths=None, synchronize=synchronize)
     detail = str(caught.value)
     assert detail.startswith("Rolled back to turn 1, but") is reached
+    if sync_failure:
+        assert "notification failed" in detail
+    assert "/recovery" in detail
     assert "/file.txt: failed — blob missing" in detail
     assert "/matched.txt: already matched" in detail
     assert "/kept.txt: left unchanged" in detail

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from chrys.app.tui.i18n import render_str
 from chrys.app.tui.screens.diff.rollback_modal import (
     ROLLBACK_TITLE,
+    RollbackChoice,
     RollbackLoadCancelled,
     plan_for_target,
 )
@@ -434,7 +435,7 @@ class RollbackController:
             projected_workspace_cwd = state.workspace_cwd if state is not None else None
             return state
 
-        def _on_dismiss(choice: tuple[int, bool, list[str] | None] | None) -> None:
+        def _on_dismiss(choice: RollbackChoice | None) -> None:
             if choice is None:
                 on_complete()
                 return
@@ -447,7 +448,7 @@ class RollbackController:
                 self._notify_picker_conversation_changed()
                 on_complete()
                 return
-            target_turn, revert_changes, selected_paths = choice
+            target_turn, revert_changes, selected_paths = choice[:3]
             event = UserRollback(
                 target_turn=target_turn,
                 expected_current_turn=projected_current_turn,
@@ -456,6 +457,7 @@ class RollbackController:
                 expected_workspace_cwd=projected_workspace_cwd,
                 revert_changes=revert_changes,
                 selected_paths=selected_paths,
+                recovery_only=choice[3] if len(choice) == 4 else (),
                 session_id=request_owner.session_id,
             )
 

@@ -162,6 +162,9 @@ async def test_unobserved_transfer_into_output_survives_rollback(
         "echo new > out && cmp out out",
         "echo new > out && file out",
         "sh -c 'printf ordinary' > out",
+        "sh -c 'printf ordinary > out'",
+        "sh -c 'printf ordinary >> out'",
+        "sh -c 'printf ordinary > out' && mv out renamed",
         "echo changed > out && rm out",
     ],
 )
@@ -1727,6 +1730,17 @@ async def test_copy_of_moved_version_waits_for_both_restores(
             assert source.read_bytes() == b"user"
 
 
+@pytest.mark.parametrize("source", ["src/.", "src/./"])
+def test_git_bash_directory_contents_with_forward_slashes(tmp_path: Path, source: str) -> None:
+    from chrys.service.mutations.detector import ShellMutationDetector
+
+    targets, transfers, _ = ShellMutationDetector.inspect_command(
+        f"cp -R {source} out/", str(tmp_path), shell="git_bash"
+    )
+    assert [path for path, _ in targets] == [str(tmp_path / "out")]
+    assert len(transfers) == 1 and transfers[0].contents
+
+
 @pytest.mark.parametrize("verb", ["Copy-Item", "Move-Item"])
 @pytest.mark.parametrize("shell", ["powershell", "pwsh"])
 async def test_pipeline_destination_is_observed_without_guessing_source(tmp_path: Path, shell: str, verb: str) -> None:
@@ -1866,3 +1880,19 @@ async def test_copy_checks_both_versions_at_write(
         assert target.read_bytes() == (b"USER" if edit == "target" else b"agent")
         if existing:
             assert any(f.read_bytes() == b"original" for folder in recovery for f in Path(folder).glob("[0-9]*"))
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+@pytest.mark.parametrize("edited", [False, True])
+async def test_copy_through_renamed_directory_keeps_original_dependency(tmp_path: Path, edited: bool) -> None:
+    root = tmp_path / "work"
+    (root / "before").mkdir(parents=True)
+    source, out = root / "source", root / "out"
+    source.write_bytes(b"unique")
+    out.write_bytes(b"old")
+    tracker = await _run_and_reopen(root, ("cp source before/f", "mv before after", "cp after/f out", "rm after/f"))
+    if edited:
+        source.write_bytes(b"later")
+    tracker.rollback_turns({1})
+    assert out.read_bytes() == (b"unique" if edited else b"old")
+    assert source.read_bytes() == (b"later" if edited else b"unique")

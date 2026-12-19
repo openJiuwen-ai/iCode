@@ -22,7 +22,6 @@ from chrys.foundation.models.plugins import (
     ScopeEntity,
     path_safe_key,
 )
-from chrys.foundation.platform import get_platform
 from chrys.service.plugins.errors import ManifestError, PlanError
 from chrys.service.profiles.agents.loader import parse_agent_mapping, parse_mcp_server
 from chrys.service.profiles.agents.schema import MCPServerConfig
@@ -325,11 +324,7 @@ def _pin_input(spec: InputSpec, value: Any, *, files: RollbackFiles | None = Non
                 f"{spec.key} requires a regular file.",
             )
             if spec.input_type == "interpreter":
-                if snapshot and files and not files.writes_in_place(path):
-                    # Windows X_OK checks existence. A new POSIX file has no execute bits.
-                    executable = get_platform().is_windows
-                else:
-                    executable = os.access(resolved, os.X_OK)
+                executable = files.executable(path, snapshot) if snapshot and files else os.access(resolved, os.X_OK)
                 _check(
                     executable and resolved.suffix.lower() not in (".bat", ".cmd"),
                     f"{spec.key} is not an executable interpreter.",

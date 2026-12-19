@@ -923,8 +923,10 @@ async def test_copy_then_remove_rejects_stale_same_turn_backup(tmp_path: Path) -
     (root / "out").mkdir()
     (root / "src/x").write_bytes(b"original")
     tracker = await _run_and_reopen(
-        root, ("chmod 644 src/x", "sh -c 'printf external > src/x'", "cp -R src/. out/ && rm src/*")
+        root, ("chmod 644 src/x", """sh -c 'printf %s "$1" > src/x' sh external""", "cp -R src/. out/ && rm src/*")
     )
+    turn = tracker.get_turn_mutations(1)
+    assert turn is not None and all(row.tool_call_id != "1" for row in turn.mutations)
     tracker.rollback_turns({1})
     assert (root / "out/x").read_bytes() == b"external"
 
@@ -1934,3 +1936,64 @@ async def test_only_restore_absence_recorded_at_command_end(
         assert f.read_bytes() == b"before"
     if command.startswith("mv"):
         assert (root / "g").exists() is (partial or later)
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+@pytest.mark.parametrize(
+    "command", ["rm -r src", "rm src/*.txt", "rm src/?.txt", "cd src && rm *.txt", "(cd src && rm a* && rm b*)"]
+)
+async def test_shell_removal_restores_shallow_files_and_link_entries(tmp_path: Path, command: str) -> None:
+    root = tmp_path / "work"
+    src = root / "src"
+    src.mkdir(parents=True)
+    (src / "a.txt").write_bytes(b"original")
+    (root / "outside").write_bytes(b"outside")
+    link = src / "b.txt"
+    symlink_or_skip(link, Path("../outside"))
+    tracker = await _run_and_reopen(root, command)
+    assert not link.is_symlink() and not (src / "a.txt").exists()
+    plan = tracker.get_rollback_plan()
+    assert plan.paths == {str(src / "a.txt"), str(link)}
+    assert not plan.warnings
+    tracker.rollback_turns({1}, plan=plan)
+    assert (src / "a.txt").read_bytes() == b"original"
+    assert link.readlink() == Path("../outside")
+    assert (root / "outside").read_bytes() == b"outside"
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+async def test_glob_removal_preserves_earlier_copy_and_exports_filter_input(tmp_path: Path) -> None:
+    root = tmp_path / "work"
+    root.mkdir()
+    (root / "a.txt").write_bytes(b"only")
+    (root / "b.txt").write_bytes(b"long source")
+    tracker = await _run_and_reopen(root, ("cp a.txt copy", "head -c 1 b.txt > first", "rm *.txt"))
+    recovery = []
+    tracker.rollback_turns({1}, recovery_paths=recovery)
+    assert (root / "copy").read_bytes() == b"only"
+    assert (root / "first").read_bytes() == b"l"
+    assert any(p.read_bytes() == b"long source" for folder in recovery for p in Path(folder).glob("[0-9]*"))
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+@pytest.mark.parametrize("budget", ["files", "bytes"])
+async def test_glob_removal_respects_direct_backup_priority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: str
+) -> None:
+    root = tmp_path / "work"
+    root.mkdir()
+    for name in ("keep", "a.txt", "b.txt", ".hidden.txt"):
+        (root / name).write_bytes(b"data")
+    monkeypatch.setattr(
+        pipeline,
+        "_MAX_SHELL_CHILD_SNAPSHOT_FILES" if budget == "files" else "_MAX_SHELL_CHILD_SNAPSHOT_BYTES",
+        1 if budget == "files" else 4,
+    )
+    tracker = await _run_and_reopen(root, "rm keep *.txt")
+    plan = tracker.get_rollback_plan()
+    assert plan.paths == {str(root / "keep"), str(root / "a.txt")}
+    assert "detection_incomplete" in {warning.code for warning in plan.warnings}
+    tracker.rollback_turns({1}, plan=plan)
+    assert (root / "keep").read_bytes() == b"data"
+    assert (root / "a.txt").read_bytes() == b"data"
+    assert (root / ".hidden.txt").read_bytes() == b"data"

@@ -159,6 +159,69 @@ class TestRollbackFileRevert:
         assert "selected.txt" not in notice
         assert engine_services(engine).workspace_change_tracker.take_pending_notice() is None
 
+    @pytest.mark.parametrize("select_other", [False, True])
+    @pytest.mark.parametrize("export_fails", [False, True])
+    async def test_welcome_keeps_backup_for_unselected_stale_shell_output(
+        self,
+        tmp_path: Path,
+        select_other: bool,
+        export_fails: bool,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        engine_services,
+    ) -> None:
+        from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
+
+        engine = _make_engine(tmp_path, engine_services=engine_services)
+        engine.session.install_workspace(plan_workspace(Workspace.from_cwd(str(tmp_path))))
+        engine_services(engine).history.bind(_state_after_turns(1))
+        engine.lifecycle.reset_session_to_welcome = fake_reset(engine, engine_services=engine_services)  # type: ignore[assignment]
+        tracker = MutationTracker(SnapshotStore(tmp_path / "mutation_store"))
+        tracker.start_turn(1)
+        engine.session.mutation_tracker = tracker
+        target = tmp_path / "target"
+        target.write_bytes(b"original")
+        ctx = await prepare_mutation_tracking(
+            tracker, "bash", {"command": "printf mine > target"}, "call", True, str(tmp_path)
+        )
+        target.write_bytes(b"mine")
+        await finalize_mutation_tracking(tracker, ctx, "call")
+        target.write_bytes(b"later edit")
+        paths = []
+        other = tmp_path / "other"
+        if select_other:
+            other.write_bytes(b"other original")
+            self._record_modify(tracker, other)
+            paths.append(str(other))
+
+        # The preview offered the old version for recovery only. Even if
+        # the output matches again, the picker never authorized writing it.
+        if select_other:
+            target.write_bytes(b"mine")
+        if export_fails:
+
+            def fail_export(*args: object) -> None:
+                raise OSError("Recovery directory full")
+
+            monkeypatch.setattr(tracker.store, "preserve_swap", fail_export)
+
+        event = UserRollback(target_turn=0, revert_changes=True, selected_paths=paths, recovery_only=(str(target),))
+        await engine._on_user_rollback(event)
+        if export_fails:
+            assert not event.result.committed and event.result.error.code == "rollback_files_failed"
+            assert tracker.get_turn_mutations(1) is not None
+            assert target.read_bytes() == (b"mine" if select_other else b"later edit")
+            if select_other:
+                assert other.read_bytes() == b"after-other"
+            return
+        assert event.result.committed and event.result.error is None
+        result = event.result.rollback
+        assert target.read_bytes() == (b"mine" if select_other else b"later edit")
+        if select_other:
+            assert other.read_bytes() == b"other original"
+        assert result.recovery_path
+        assert any(p.read_bytes() == b"original" for p in Path(result.recovery_path).glob("[0-9]*"))
+
     async def test_welcome_failed_restore_reports_retained_paths(self, tmp_path: Path, *, engine_services) -> None:
         engine = _make_engine(tmp_path, engine_services=engine_services)
         engine.session.install_workspace(plan_workspace(Workspace.from_cwd(str(tmp_path))))
@@ -174,12 +237,17 @@ class TestRollbackFileRevert:
         target.unlink()
         target.mkdir()
 
-        await engine._on_user_rollback(UserRollback(target_turn=0, revert_changes=True))
+        event = UserRollback(target_turn=0, revert_changes=True)
+        await engine._on_user_rollback(event)
 
         notice = engine_services(engine).workspace_change_tracker.take_pending_notice()
         assert notice is not None
         assert notice.startswith("Files not reverted by the rollback")
         assert '"blocked.txt"' in notice
+        assert target.is_dir()
+        assert event.result.rollback.recovery_path
+        folder = Path(event.result.rollback.recovery_path)
+        assert [p.read_bytes() for p in folder.glob("[0-9]*")] == [b"before"]
 
     async def test_welcome_full_file_rollback_queues_no_partial_notice(
         self, tmp_path: Path, *, engine_services
@@ -198,8 +266,10 @@ class TestRollbackFileRevert:
         engine.session.mutation_tracker = tracker
         engine.lifecycle.reset_session_to_welcome = fake_reset(engine, engine_services=engine_services)  # type: ignore[assignment]
 
-        await engine._on_user_rollback(UserRollback(target_turn=0, revert_changes=True))
+        event = UserRollback(target_turn=0, revert_changes=True)
+        await engine._on_user_rollback(event)
 
+        assert not event.result.rollback.recovery_path
         assert first.read_text(encoding="utf-8") == "before-first"
         assert second.read_text(encoding="utf-8") == "before-second"
         assert engine_services(engine).workspace_change_tracker.take_pending_notice() is None
@@ -750,7 +820,15 @@ async def test_welcome_reset_loads_actual_project_settings(replaced_workspace, c
     assert restored.ok
     expected = load_settings(workdir=root).settings.max_transient_retries
     assert engine.settings.max_transient_retries == expected
-    assert expected == (1 if change in {"hardlink", "replace_user_link"} else None)
+    if change == "hardlink":
+        # Only the separately selected source is restored. Reload settings
+        # through the untouched project name, which keeps the edited bytes.
+        assert source.read_bytes() == b"llm.retry.max_transient: 1\n"
+        assert path.read_bytes() == b"llm.retry.max_transient: 3\n"
+        assert not source.samefile(path)
+        assert expected == 3
+    else:
+        assert expected == (1 if change == "replace_user_link" else None)
 
 
 async def test_welcome_reset_refreshes_user_settings_recovery(replaced_workspace) -> None:

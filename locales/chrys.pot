@@ -1108,8 +1108,8 @@ msgstr ""
 msgid "rollback.exclusion.foreign"
 msgstr ""
 
-#. English: move source unrecoverable
-#. chrys-meta={"fingerprint":"4e8476059f2019606105c04ddc5a46ce6291066bc23c747e8f959ece6d1c54fb","multiline":false,"placeholders":[]}
+#. English: to avoid losing files
+#. chrys-meta={"fingerprint":"07488f90577f10e9e6a967ce04027138fbcb40e432f6a2f45d08caa4d88475be","multiline":false,"placeholders":[]}
 #: src/chrys/service/mutations/types.py
 msgid "rollback.exclusion.move_poisoned"
 msgstr ""
@@ -1132,8 +1132,8 @@ msgstr ""
 msgid "rollback.exclusion.unrestorable"
 msgstr ""
 
-#. English: kept as is, safe revert unverified
-#. chrys-meta={"fingerprint":"150a84f41a140c0c09009bef32e1287aca6df3265a605065c229e64abaef3be5","multiline":false,"placeholders":[]}
+#. English: cannot verify that undoing this change is safe
+#. chrys-meta={"fingerprint":"b05bcf2329fa0c54aea8a8f2d4a3b548f5beb2aa160d128440b11dd17a850954","multiline":false,"placeholders":[]}
 #: src/chrys/service/mutations/types.py
 msgid "rollback.exclusion.unverified_content"
 msgstr ""
@@ -11389,8 +11389,8 @@ msgstr ""
 msgid "tui.rollback.button.close"
 msgstr ""
 
-#. English: Discard conversation only
-#. chrys-meta={"fingerprint":"c034a547c2004f8b4d73fae023e9ef740395451997d45f4da829e78e351e6aa8","multiline":false,"placeholders":[]}
+#. English: Discard chat only
+#. chrys-meta={"fingerprint":"a9448977288e196ff540fe4332893d409291183f97ceb1dd7eef36649fb03666","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.button.conversation_only"
 msgstr ""
@@ -11401,16 +11401,28 @@ msgstr ""
 msgid "tui.rollback.button.discard_after_turn"
 msgstr ""
 
-#. English: Discard all turns
-#. chrys-meta={"fingerprint":"a82b180139bb72a8e0c6ddfd07c1c8259ca354cfc3fb2f655b6f898019ec108d","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/diff/rollback_modal.py
-msgid "tui.rollback.button.discard_all"
-msgstr ""
-
 #. English: Discard turn {turn}
 #. chrys-meta={"fingerprint":"1d700424b7ef1bad653f9215ec7cf0271502e0e3303be81b2d40bf540d4c81e5","multiline":false,"placeholders":["turn"]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.button.discard_turn"
+msgstr ""
+
+#. English: Discard & restore
+#. chrys-meta={"fingerprint":"6bc41746361a94396cc5755554d09d4cd0127440af261ddaf121d2e97203576c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.button.restore"
+msgstr ""
+
+#. English: Discard & save copies
+#. chrys-meta={"fingerprint":"eabf853588c7aabfd4ac7cdbd431d652e1d534941a632b41204e0634511689d8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.button.save"
+msgstr ""
+
+#. English: To undo this change, also check {source}.
+#. chrys-meta={"fingerprint":"77a5e0d97e7643fc3430a6b3cbd23a64e0c54de5b75fd60d59eb0370b4fe23f0","multiline":false,"placeholders":["source"]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.check_source"
 msgstr ""
 
 #. English: Discard turn {turn}? It is the latest turn and has no files to
@@ -11456,23 +11468,26 @@ msgstr ""
 msgid "tui.rollback.failed"
 msgstr ""
 
-#. English: {count} file excluded from revert: {preview}
-#. English-plural: {count} files excluded from revert: {preview}
-#. chrys-meta={"fingerprint":"f7a39ea5909d61145aff180c557bee4bf77f6e55444453902aaac8dd6da6225e","multiline":false,"placeholders":["preview"]}
+#. English: Leaving {paths} unchanged ({reason})
+#. chrys-meta={"fingerprint":"39ed301cf556b547ace9b101f0caa171f27a006aacce4b5b0b143de4b9e23e07","multiline":false,"placeholders":["paths","reason"]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.files_excluded_note"
-msgid_plural "tui.rollback.files_excluded_note#plural"
-msgstr[0] ""
-msgstr[1] ""
+msgstr ""
 
-#. English: Keep file backups
-#. chrys-meta={"fingerprint":"28e1887543daf8f3dfb52f65d1f0bc9a1cf4c613ae54fda0ff59006ce1c96b4d","multiline":false,"placeholders":[]}
+#. English: {paths} will stay unchanged.
+#. chrys-meta={"fingerprint":"c5962a7dd9660eb3cb8d956e493ce7ed314105627e1953761a5ef21aa7da4325","multiline":false,"placeholders":["paths"]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.files_stay"
+msgstr ""
+
+#. English: Save file copies
+#. chrys-meta={"fingerprint":"a1286f6f7621f9243f0d0f504a796017d8ee57112ade509999616cd69778c359","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.keep_backups"
 msgstr ""
 
-#. English: Target files are kept if you don't restore move sources
-#. chrys-meta={"fingerprint":"3194662d4bf47055afa61663766754192306c889a595d51454bb74ca978f1337","multiline":false,"placeholders":[]}
+#. English: Some related files aren't checked.
+#. chrys-meta={"fingerprint":"cda405322aaa4522e3cb14334f36c88e4fd1c19e56b38cac7fcc181f4324fe59","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.move_note"
 msgstr ""
@@ -11487,6 +11502,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"55b32450b589d828afddbbac2af831d7d21c844ebc69d2836f9059fba0458039","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.no_snapshots"
+msgstr ""
+
+#. English: Backup limit reached. Some files may be skipped in {paths}.
+#. chrys-meta={"fingerprint":"b15bdc4fa5826f81284def8dbbf5d5ea64c547688a17b9f1019f418c1c51df82","multiline":false,"placeholders":["paths"]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.partial_scan"
 msgstr ""
 
 #. English: Discard starting from
@@ -11531,23 +11552,25 @@ msgstr ""
 msgid "tui.rollback.preview.refresh_error"
 msgstr ""
 
-#. English: {range}; files stay as they are
-#. chrys-meta={"fingerprint":"9b5ec21916b8c63e8b43f6f3d9d4f9577bc0c33c590ec1b29f4eb08ffd2874fe","multiline":false,"placeholders":["range"]}
+#. English: {range}, files stay as they are
+#. chrys-meta={"fingerprint":"d722c47dcc82d0bd9d7d9b63b08149fdc305d77ee59d643e8981cb4f04307131","multiline":false,"placeholders":["range"]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.range.keep_files"
 msgstr ""
 
-#. English: {range}; checked files go back to before turn {turn}
-#. chrys-meta={"fingerprint":"c42dbd68e2a99aa3308650f1593163e8dfd488481e8ad506e4704b7f8db36ef5","multiline":false,"placeholders":["range","turn"]}
+#. English: {range}, restore {count} file
+#. English-plural: {range}, restore {count} files
+#. chrys-meta={"fingerprint":"02ae43e2f15156bd8e159594d732a9a096d08fafbcde029fded7bbcedca754be","multiline":false,"placeholders":["range"]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.range.restore"
-msgstr ""
+msgid_plural "tui.rollback.range.restore#plural"
+msgstr[0] ""
+msgstr[1] ""
 
-#. English: File rollback saves backups and post-command versions as needed,
-#. showing the path afterward, while conversation-only discard saves nothing.
-#. chrys-meta={"fingerprint":"815dc6c0b4491c41291df0886bffa550dacf0ab7fa5050dcb4a97a5a28741129","multiline":false,"placeholders":[]}
+#. English: Also restore all files
+#. chrys-meta={"fingerprint":"9175455cf0d1b688eadd032969c777e3ce9240269316f7a25fdaed3e19a08742","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
-msgid "tui.rollback.recovery_note"
+msgid "tui.rollback.restore_all"
 msgstr ""
 
 #. English: {count} file reverted
@@ -11586,9 +11609,9 @@ msgid_plural "tui.rollback.result.warnings_count#plural"
 msgstr[0] ""
 msgstr[1] ""
 
-#. English: Also restore {count} checked file
-#. English-plural: Also restore {count} checked files
-#. chrys-meta={"fingerprint":"06a791ec9bdd52deefb4582e9d7cf95a83b6272c1daeb93162c90fa6a3225b4b","multiline":false,"placeholders":[]}
+#. English: Also restore {count} file
+#. English-plural: Also restore {count} files
+#. chrys-meta={"fingerprint":"55297799fbada4db250ec91e5dead60a2adffbc24b272b5ce53af3280b08047a","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.revert_file_changes"
 msgid_plural "tui.rollback.revert_file_changes#plural"
