@@ -10,7 +10,14 @@ def split_on_operators(command: str) -> list[str]:
 
     Respects single and double quotes so that ``echo 'a|b'`` is not split.
     """
-    segments: list[str] = []
+    return [segment for segment, _ in split_with_operators(command)]
+
+
+def split_with_operators(
+    command: str, *, keep_clobber: bool = False, backslash_escapes: bool = True
+) -> list[tuple[str, str]]:
+    """Return each non-empty segment with its following unquoted separator."""
+    segments: list[tuple[str, str]] = []
     current: list[str] = []
     i = 0
     in_single = False
@@ -20,7 +27,7 @@ def split_on_operators(command: str) -> list[str]:
         ch = command[i]
 
         # Backslash escape (not inside single quotes)
-        if ch == "\\" and not in_single and i + 1 < len(command):
+        if backslash_escapes and ch == "\\" and not in_single and i + 1 < len(command):
             current.append(ch)
             current.append(command[i + 1])
             i += 2
@@ -40,48 +47,33 @@ def split_on_operators(command: str) -> list[str]:
 
         # Operators (only outside quotes)
         if not in_single and not in_double:
-            if ch == "|":
-                if i + 1 < len(command) and command[i + 1] == "|":
-                    # ||
-                    segments.append("".join(current))
-                    current = []
-                    i += 2
-                    continue
-                # |
-                segments.append("".join(current))
-                current = []
-                i += 1
-                continue
-            if ch == "&" and i + 1 < len(command) and command[i + 1] == "&":
-                # &&
-                segments.append("".join(current))
-                current = []
+            if keep_clobber and command.startswith(">|", i):
+                current.append(">|")
                 i += 2
                 continue
-            if ch == "&":
-                prev_ch = command[i - 1] if i > 0 else ""
-                next_ch = command[i + 1] if i + 1 < len(command) else ""
-                if prev_ch in "><" or next_ch == ">":
-                    current.append(ch)
-                    i += 1
-                    continue
-                segments.append("".join(current))
-                current = []
+            # Keep redirection operators (>&, <&, &>) intact.
+            if (
+                ch == "&"
+                and not command.startswith("&&", i)
+                and ((i > 0 and command[i - 1] in "><") or command.startswith("&>", i))
+            ):
+                current.append(ch)
                 i += 1
                 continue
-            if ch in ";\r\n":
-                segments.append("".join(current))
+            if ch in "|&;\r\n":
+                operator = ch * 2 if ch in "|&" and command.startswith(ch * 2, i) else ch
+                segments.append(("".join(current), operator))
                 current = []
-                i += 1
+                i += len(operator)
                 continue
 
         current.append(ch)
         i += 1
 
     if current:
-        segments.append("".join(current))
+        segments.append(("".join(current), ""))
 
-    return [s for s in segments if s.strip()]
+    return [(part, operator) for part, operator in segments if part.strip()]
 
 
 _split_on_operators = split_on_operators

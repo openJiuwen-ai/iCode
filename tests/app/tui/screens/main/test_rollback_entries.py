@@ -246,6 +246,11 @@ async def test_interrupt_card_discard_asks_before_it_discards(tmp_path: Path, de
     complete: list[bool] = []
     await _controller(engine, view, bus).rollback_from_message(None, on_complete=lambda: complete.append(True))
     assert view.progress == []
+    if detection_cut_short:
+        # Incomplete detection surfaces a warning, so it opens the rollback dialog rather than silently discarding.
+        assert view.confirms == []
+        assert len(view.pickers) == 1
+        return
     [(message, answer)] = view.confirms
     assert message == (
         "Discard turn 3? It is the latest turn and has no files to restore. A discarded turn cannot be recovered."

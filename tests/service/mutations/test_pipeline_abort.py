@@ -253,10 +253,28 @@ async def test_git_does_not_observe_backups_written_by_the_targeted_detector(
         cwd = workspace.with_name("WORK")
         if not cwd.is_dir():
             pytest.skip("The workspace filesystem is case-sensitive")
-    await _shell_call(tracker, cwd, "touch README.md", command)
+    await _shell_call(tracker, cwd, "printf changed > README.md", command)
 
     plan = tracker.get_rollback_plan(1)
     (path,) = plan.paths
     assert Path(path).samefile(target)
     assert all(result.ok for result in tracker.rollback(1))
     assert target.read_bytes() == contents
+
+
+def test_rejected_shell_releases_capture_without_adopting_it(tmp_path: Path) -> None:
+    target = tmp_path / "a"
+    target.write_bytes(b"before")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    capture = tracker.begin_shell_capture()
+    assert capture is not None
+    tracker.pre_snapshot([str(target)], capture=capture)
+    assert capture in tracker._pending_shell_captures and capture.pinned
+    ctx = MutationContext(implicit_detection=True, shell_capture=capture)
+    abort_mutation_tracking(ctx, None, tracker=tracker, may_have_run=False)
+    assert capture not in tracker._pending_shell_captures
+    assert not tracker.log.snapshots
+    assert not tracker.get_turn_mutations(1).detection_truncated
+    tracker.cleanup_discarded_shell_captures()
+    assert all(tracker.store.read_blob(digest) is None for digest in capture.pinned)

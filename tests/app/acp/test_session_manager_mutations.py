@@ -231,11 +231,16 @@ async def test_rollback_ignores_non_fatal_restore_warnings(tmp_path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("code", ["rollback_refused", "rollback_backup_removed"])
-async def test_rollback_refusal_warning_fails_request(tmp_path, code: str) -> None:
+@pytest.mark.parametrize(("revert", "selection"), [(False, None), (True, None), (True, [])])
+async def test_rollback_refusal_warning_fails_request(
+    tmp_path, code: str, revert: bool, selection: list[str] | None
+) -> None:
     manager = _manager(str(tmp_path), _StaticListStore([]))
     bus = EventBus()
 
     async def _on_rollback(event: UserRollback) -> None:
+        assert event.revert_changes is revert
+        assert event.selected_paths == selection
         # A genuine refusal (rollback_* code) emits no RollbackResult and must
         # surface as an error rather than hanging until the timeout.
         event.result = SessionTransitionResult(
@@ -254,7 +259,7 @@ async def test_rollback_refusal_warning_fails_request(tmp_path, code: str) -> No
     )
 
     with pytest.raises(AcpSessionError, match="cannot roll back"):
-        await manager.rollback("s1", target_turn=1, revert_changes=False, selected_paths=None)
+        await manager.rollback("s1", target_turn=1, revert_changes=revert, selected_paths=selection)
 
 
 @pytest.mark.asyncio

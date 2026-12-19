@@ -370,9 +370,11 @@ asyncio.run(run())
         ("shell", False),
         ("shell_sibling", False),
         ("shell_git", False),
+        ("shell_git_inline", False),
         ("shell_configured", False),
         ("shell_sibling", True),
         ("shell_git", True),
+        ("shell_git_inline", True),
         ("shell_configured", True),
         ("shell_workspace", True),
         ("shell", True),
@@ -394,7 +396,7 @@ def test_approved_external_file_rolls_back_each_turn(sandbox: Sandbox, tool: str
             f"sandbox:\n  files:\n    commands:\n      write_paths: [{json.dumps(str(sandbox.granted))}]\n",
             encoding="utf-8",
         )
-    if tool == "shell_git":
+    if tool in {"shell_git", "shell_git_inline"}:
         from .test_write_control import _git
 
         (sandbox.granted / "update.sh").write_bytes(b"printf done > second.txt\n")
@@ -430,6 +432,8 @@ async def main():
         if tool == "shell_git":
             # The script's target is invisible to the command-line detector.
             args.update(command="sh update.sh", workdir=command_dir)
+        elif tool == "shell_git_inline":
+            args.update(command="sh -c 'printf done > second.txt'", workdir=command_dir)
         calls[1] = (get_platform().shell.name, "second", args)
     responses = [response for call in calls for response in (MockResponse(tool_calls=[call]), MockResponse(text="ok"))]
     with pytest.MonkeyPatch.context() as patch:
@@ -443,6 +447,8 @@ async def main():
             choice = "EXACT_SESSION" if event.presentation_kind == "sandbox.write" else ""
             await host.event_bus.publish(ApprovalResponse(request_id=event.request_id, approved=True, remember_choice=choice))
         async def reverted(event):
+            if event.recovery_path:
+                results.setdefault("saved", []).append(event.recovery_path)
             results["rollbacks"].append([event.reached_target, event.files_reverted, len(event.exclusions)])
         await host.event_bus.subscribe(ApprovalRequest, approve)
         await host.event_bus.subscribe(RollbackResult, reverted)
@@ -478,6 +484,26 @@ asyncio.run(main())
     second_kind = "shell" if tool.startswith("shell") else "filesystem.write"
     sandbox_prompts = ["sandbox.write"] if external_grant else []
     assert results["prompts"] == [*sandbox_prompts, "filesystem.write", second_kind]
+    if tool == "shell_git":
+        assert results["plans"] == [[0, ["unverified_content"]], [1, ["unverified_content"]]]
+        assert results["rollbacks"] == [[True, 0, 1], [True, 1, 0]]
+        assert results["sizes"] == [7, 4, 4, 8]
+        assert target.read_bytes() == b"original"
+        assert sibling.read_bytes() == b"done"
+        (folder,) = map(Path, results["saved"])
+        index = json.loads((folder / "index.json").read_bytes())
+        ((key, entry),) = index.items()
+        assert Path(entry["path"]).samefile(sibling)
+        assert (folder / key).read_bytes() == b"untouched"
+        return
+    if tool.startswith("shell"):
+        (folder,) = map(Path, results["saved"])
+        ((key, entry),) = json.loads((folder / "index.json").read_bytes()).items()
+        assert entry["shell_output"] is True
+        assert Path(entry["path"]).samefile(sibling if tool.startswith("shell_") else target)
+        assert (folder / key).read_bytes() == b"done"
+    else:
+        assert "saved" not in results
     separate_files = tool.startswith("shell_")
     assert results["plans"] == [[1, []], [2 if separate_files else 1, []]]
     if alternate_case and not separate_files:

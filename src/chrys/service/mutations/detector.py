@@ -9,18 +9,22 @@ for targeted pre-snapshotting.
 Detection coverage::
 
     rm, del, Remove-Item, unlink          -> DELETE
-    mv, move, Move-Item, rename           -> MOVE
+    mv, git mv, move, Move-Item, rename   -> MOVE
     cp, copy, Copy-Item                   -> CREATE (destination)
     touch, New-Item                       -> CREATE
     sed -i, chmod, chown, chgrp, tee      -> MODIFY
     Set-Content, Add-Content, Out-File    -> MODIFY
     Output redirections: > file, >> file  -> CREATE / MODIFY
 
-Inherent limitations (not detected)::
+Explicit directory changes and transfer operands are hints for the
+bounded pre-command scan. The pipeline matches move and copy patterns
+against the observed names, including names from earlier transfers.
+
+Inherent limitations::
 
     - File writes inside scripts (``python script.py``)
     - Commands behind aliases or shell functions
-    - Complex glob expansions (``rm *.log``)
+    - Arbitrary shell expansion and recursive removal of deep trees
     - Here-documents (``cat <<EOF > file``)
 
 These limitations are why WorkspaceScanner is the primary detection
@@ -29,10 +33,43 @@ mechanism.  ShellMutationDetector serves as a fast supplementary hint.
 
 from __future__ import annotations
 
+import contextlib
+import glob
 import os
+import re
 import shlex
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import NamedTuple
 
+from chrys.foundation.platform import get_platform
+from chrys.service.mutations.coordination import landing_key
+from chrys.service.mutations.git_state import entry_display_path
 from chrys.service.mutations.types import MutationOp
+
+_QUOTED = r"""'[^']*'|"(?:\\.|[^"\\])*"|\\."""
+_WINDOWS_QUOTED = r"""'[^']*'|"[^"]*"|\\"""
+
+
+@dataclass(slots=True)
+class ShellEvidence:
+    """Keep scan priority separate from evidence of the last writer."""
+
+    directories: set[str] = field(default_factory=set)
+    direct_targets: set[str] = field(default_factory=set)
+    removed_children: set[str] = field(default_factory=set)
+    removals: set[str] = field(default_factory=set)
+    metadata: set[str] = field(default_factory=set)
+
+
+class ShellTransfer(NamedTuple):
+    source: str
+    destination: str
+    pattern: bool
+    move: bool
+    contents: bool = False
+    may_redirect: bool = False
+    source_hint: str | None = None
 
 
 class ShellMutationDetector:
@@ -91,34 +128,63 @@ class ShellMutationDetector:
         command: str,
         cwd: str | None = None,
     ) -> list[tuple[str, MutationOp]]:
-        """Parse a shell command and return likely mutation targets.
+        """Return likely mutation targets for a shell command."""
+        return cls.inspect_command(command, cwd)[0]
 
-        Leverages ``shell_tokens.split_on_operators()`` for command
-        splitting, then applies per-command heuristics to extract
-        file arguments.
+    @classmethod
+    def inspect_command(
+        cls,
+        command: str,
+        cwd: str | None = None,
+        *,
+        shell: str = "shell",
+        evidence: ShellEvidence | None = None,
+    ) -> tuple[list[tuple[str, MutationOp]], list[ShellTransfer], bool]:
+        """Return candidate paths, ordered transfers and whether any scope was dropped."""
+        from chrys.foundation.util.shell_tokens import split_with_operators
 
-        Args:
-            command: The raw shell command string.
-            cwd: Working directory for resolving relative paths.
-                 Defaults to ``os.getcwd()``.
-
-        Returns:
-            List of ``(absolute_path, expected_operation)`` tuples.
-        """
-        from chrys.foundation.util.shell_tokens import split_on_operators
-
-        resolve_cwd = cwd or os.getcwd()
         targets: list[tuple[str, MutationOp]] = []
+        transfers: list[ShellTransfer] = []
+        hardlinks: set[int] = set()
+        removes_entries = False
+        # Git Bash uses POSIX escapes even on Windows. Only callers without
+        # a specific shell need the platform default.
+        windows_paths = get_platform().is_windows if shell == "shell" else shell in ("powershell", "pwsh", "cmd")
+        if not windows_paths:
+            # Keep quoted and escaped hashes in operands. A comment cannot
+            # establish a write, even when it contains a command separator.
+            command = re.sub(rf"{_QUOTED}|(?P<comment>(?<!\S)#[^\n]*)", lambda m: "" if m["comment"] else m[0], command)
+        # The body of a single quoted here-document is literal data, not
+        # additional commands. Never skip a suffix after the closing line.
+        if not windows_paths and "\n" in command:
+            header, _, body = command.partition("\n")
+            delimiter = re.fullmatch(r"""\s*cat\s+<<\s*(['"])(\w+)\1\s*>\s*[\w./-]+\s*""", header)
+            if delimiter:
+                lines = body.removesuffix("\n").split("\n")
+                if lines[-1] == delimiter[2] and delimiter[2] not in lines[:-1]:
+                    command = header
+        segments = split_with_operators(command, keep_clobber=not windows_paths, backslash_escapes=not windows_paths)
+        type Location = tuple[str, str | None]
 
-        segments = split_on_operators(command)
-        for segment in segments:
-            segment = segment.strip()
-            if not segment:
-                continue
+        evidence = evidence or ShellEvidence()
 
-            # Check for output redirections: ... > file or ... >> file
-            targets.extend(cls._detect_redirections(segment, resolve_cwd))
+        links: dict[Path, set[Path]] = {}
+        uncertain_names: set[str] = set()
 
+        def crosses_link(directory: Path) -> bool:
+            return not uncertain_names.isdisjoint(directory.parts) or not links.keys().isdisjoint(
+                (directory, *directory.parents)
+            )
+
+        def redirects_for(text: str, directory: str) -> str:
+            return cls._strip_redirects(text, directory, targets, windows_paths)
+
+        def inspect(segment: str, location: Location) -> Location:
+            nonlocal removes_entries, truncated
+            resolve_cwd, previous_cwd = location
+            start_targets = len(targets)
+            segment_text = segment
+            segment = redirects_for(segment, resolve_cwd)
             # Parse tokens. PowerShell uses backslash as a path separator,
             # so keep a non-POSIX parse alongside the normal POSIX one for
             # cmdlet-specific extraction.
@@ -130,31 +196,259 @@ class ShellMutationDetector:
                 powershell_tokens = [cls._strip_powershell_quotes(token) for token in shlex.split(segment, posix=False)]
             except ValueError:
                 powershell_tokens = [cls._strip_powershell_quotes(token) for token in segment.split()]
+            if windows_paths and "\\" in segment:
+                tokens = powershell_tokens
             if not tokens:
-                continue
+                return location
 
             # Skip env var assignments
             idx = 0
             while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("="):
                 idx += 1
             if idx >= len(tokens):
-                continue
+                return location
 
             cmd_name = tokens[idx]
             args = tokens[idx + 1 :]
             # Strip path prefix (e.g. /usr/bin/rm -> rm)
             cmd_base = os.path.basename(cmd_name).lower()
 
-            powershell_targets = cls._detect_from_powershell(powershell_tokens, resolve_cwd)
+            # Budget priority uses only original, unexpanded operands.
+            # Wrappers, subshells and new cwd semantics can add observations
+            # but must not consume an existing directory's reservation.
+            direct = not subshells and cmd_base != "command"
+            raw_args = args
+            if segment_text != segment:
+                try:
+                    raw_args = shlex.split(segment_text)[idx + 1 :]
+                except ValueError:
+                    direct = False
+            if cmd_base == "command" and args and not args[0].startswith("-"):
+                cmd_base, args = os.path.basename(args[0]).lower(), args[1:]
+            if cmd_base == "cd":
+                physical_cd = False
+                while args and args[0] in ("-P", "-L", "--"):
+                    option = args.pop(0)
+                    if option == "--":
+                        break
+                    physical_cd = option == "-P"
+                operand = args[-1] if args else "~"
+                if not args or re.search(r"(?:^|\s)~(?:[/\\]|$)", segment.rstrip()):
+                    operand = os.path.expanduser(operand)
+                if args == ["-"]:
+                    directory = previous_cwd
+                    if directory is None:
+                        truncated = True
+                elif any(c in operand for c in "$`{}") or glob.has_magic(operand) or operand.startswith("~"):
+                    truncated = True
+                    directory = None
+                elif physical_cd:
+                    directory = os.path.realpath(os.path.join(resolve_cwd, operand))
+                else:
+                    directory = cls._resolve_shell_path(resolve_cwd, operand)
+                # A previous segment can create the directory at runtime.
+                # The failure branch keeps the old location.
+                return (directory, resolve_cwd) if directory else location
+            command_cwd = resolve_cwd
+            git_command = cmd_base == "git"
+            if git_command:
+                while len(args) >= 2 and args[0] == "-C":
+                    command_cwd = cls._resolve_shell_path(command_cwd, args[1])
+                    args = args[2:]
+                if args[:1] == ["mv"]:
+                    cmd_base, args = "mv", args[1:]
+
+            if cmd_base == "ln":
+                operands = cls._transfer_operands(args)
+                is_symbolic = any(
+                    a == "--symbolic" or (a.startswith("-") and not a.startswith("--") and "s" in a) for a in args
+                )
+                if not is_symbolic:
+                    if len(operands) == 1:
+                        src = cls._resolve_file_path(command_cwd, operands[0])
+                        dst = os.path.normpath(os.path.join(command_cwd, os.path.basename(src)))
+                        hardlinks.add(len(transfers))
+                        transfers.append(ShellTransfer(src, dst, False, False))
+                    elif len(operands) == 2:
+                        # A hard link followed by unlink transfers the same
+                        # content as a copy followed by deletion.
+                        src, dst = (cls._resolve_file_path(command_cwd, a) for a in operands)
+                        hardlinks.add(len(transfers))
+                        transfers.append(ShellTransfer(src, dst, False, False))
+                    elif len(operands) > 2:
+                        dest = cls._resolve_file_path(command_cwd, operands[-1])
+                        for arg in operands[:-1]:
+                            src = cls._resolve_file_path(command_cwd, arg)
+                            landing = os.path.normpath(os.path.join(dest, os.path.basename(src)))
+                            hardlinks.add(len(transfers))
+                            transfers.append(ShellTransfer(src, landing, False, False))
+                if operands:
+                    # ln can replace the named entry or create a child
+                    # inside it. With no destination it uses the cwd.
+                    target = Path(operands[-1])
+                    if len(operands) == 1:
+                        candidates = [(Path(command_cwd) / target.name, target)]
+                    else:
+                        dest = Path(cls._resolve_file_path(command_cwd, operands[-1]))
+                        candidates = [(dest / Path(arg).name, Path(arg)) for arg in operands[:-1]]
+                        if target.name not in ("", "..") and len(operands) == 2:
+                            candidates.append((dest, Path(operands[0])))
+                    for path, referent in candidates:
+                        link = Path(landing_key(str(path)))
+                        # A previous link can change the spelling of the parent.
+                        if crosses_link(link.parent):
+                            uncertain_names.add(link.name)
+                        # Resolve relative targets at the link, even if a later
+                        # command removes the alias before the after-scan.
+                        physical = Path(entry_display_path(str(path)))
+                        for key in (link, Path(landing_key(str(physical)))):
+                            links.setdefault(key, set()).add(physical.parent / referent)
+                return location
+
+            if cmd_base == "mkdir":
+                evidence.directories.update(
+                    cls._resolve_file_path(command_cwd, arg) for arg in args if arg and not arg.startswith("-")
+                )
+            if cmd_base in cls._DELETE_CMDS:
+                removes_entries = True
+                evidence.removals.update(
+                    cls._resolve_file_path(command_cwd, arg) for arg in cls._transfer_operands(args)
+                )
+            if cmd_base == "rm" and not windows_paths and transfers:
+                operands = cls._transfer_operands(args)
+                masks = cls._transfer_operands(cls._glob_masks(segment, args))
+                for arg, mask in zip(operands, masks, strict=True):
+                    if os.path.basename(mask) == "*":
+                        evidence.removed_children.add(os.path.realpath(os.path.join(command_cwd, os.path.dirname(arg))))
+
+            start = len(transfers)
+            operand_start = len(targets)
+            powershell_targets = cls._detect_from_powershell(powershell_tokens, resolve_cwd, transfers)
             if powershell_targets is not None:
                 targets.extend(powershell_targets)
-                continue
-            targets.extend(cls._detect_from_command(cmd_base, args, resolve_cwd))
+            else:
+                targets.extend(
+                    cls._detect_from_command(cmd_base, args, command_cwd, transfers, None if windows_paths else segment)
+                )
+            if cmd_base in {"touch", "chmod", "chown", "chgrp"} and len(segments) == 1:
+                evidence.metadata.update(p for p, _ in targets[operand_start:])
+            # Classify by role before resolving relative and absolute names.
+            baseline = {path for path, _ in targets[start_targets:operand_start]}
+            if len(transfers) == start:
+                baseline.update(path for path, _ in targets[operand_start:])
+            elif not git_command and direct:
+                files = [arg for arg in raw_args if not arg.startswith("-")]
+                if len(files) >= 2:
+                    src, dst = (os.path.normpath(os.path.join(initial[0], f)) for f in files[-2:])
+                    if transfers[-1].move:
+                        baseline.add(src)
+                    baseline.update((dst, os.path.join(dst, os.path.basename(src))))
+            if not direct:
+                baseline.clear()
+            if command_cwd != initial[0]:
+                baseline.intersection_update(os.path.normpath(arg) for arg in args if os.path.isabs(arg))
+            evidence.direct_targets.update(baseline)
+            # A later source can cross a new or replaced link, even
+            # when the shell removes it before the after-scan.
+            if links:
+                for i in range(start, len(transfers)):
+                    item = transfers[i]
+                    source = Path(landing_key(item.source))
+                    # A copy can dereference the final link itself (cp -L).
+                    directory = source.parent if item.move else source
+                    if (
+                        (item.pattern and glob.has_magic(str(directory)))
+                        or crosses_link(directory)
+                        or crosses_link(Path(landing_key(os.path.realpath(directory))))
+                    ):
+                        hint = None
+                        alias = source if item.contents else source.parent
+                        parents = links.get(alias)
+                        if parents and len(parents) == 1 and not os.path.lexists(alias):
+                            parent = next(iter(parents))
+                            if item.contents or item.pattern:
+                                hint = str(parent)
+                            elif item.move:
+                                hint = str(parent / Path(item.source).name)
+                        item = transfers[i] = item._replace(may_redirect=True, source_hint=hint)
+                    # Extra routes only constrain rollback. They never authorize
+                    # scanning or writing an inferred destination.
+                    dst = Path(item.destination)
+                    for parent in (dst, *dst.parents):
+                        for target in links.get(Path(landing_key(str(parent))), ()):
+                            transfers.append(
+                                item._replace(destination=str(target / dst.relative_to(parent)), may_redirect=True)
+                            )
+            return location
 
-        return targets
+        # Carry both exit possibilities until the next operator selects
+        # them. A skipped cd cannot change the shell's directory.
+        initial: Location = (cwd or os.getcwd(), None)
+
+        truncated = False
+
+        def bounded(locations: list[Location]) -> list[Location]:
+            nonlocal truncated
+            unique = list(dict.fromkeys(locations))
+            if len(unique) <= 8:
+                return unique
+            truncated = True
+            return [*unique[:7], initial]
+
+        quoted = _WINDOWS_QUOTED if windows_paths else _QUOTED
+        success = failure = [initial]
+        previous = ""
+        subshells: list[tuple[list[Location], list[Location], list[Location], str]] = []
+        for segment, operator in segments:
+            if previous == "&&":
+                active = success
+            elif previous == "||":
+                active = failure
+            else:
+                active = bounded(success + failure)
+            segment = segment.strip()
+            # A subshell inherits the current directory, but not branches
+            # that skipped it. Restore those at the matching close.
+            while segment.startswith("(") and not segment.startswith("(("):
+                subshells.append((active, success, failure, previous))
+                success = failure = active
+                previous = ""
+                segment = segment[1:].lstrip()
+            ends: list[int] = []
+            if subshells:
+                depth = 0
+                for match in re.finditer(rf"{quoted}|(?P<paren>[()])", segment):
+                    if match["paren"] == "(":
+                        depth += 1
+                    elif match["paren"] == ")":
+                        if depth:
+                            depth -= 1
+                        else:
+                            ends.append(match.start())
+                            if len(ends) == len(subshells):
+                                break
+            body = segment[: ends[0]].rstrip() if ends else segment
+            changed = [inspect(body, location) for location in active]
+            for i, end in enumerate(ends):
+                active, success, failure, previous = subshells.pop()
+                changed = active
+                redirects = segment[end + 1 : ends[i + 1] if i + 1 < len(ends) else None]
+                for outer, _ in active:
+                    redirects_for(redirects, outer)
+            if operator in ("|", "&") or previous == "|":
+                changed = active
+            success = bounded(changed + (success if previous == "||" else []))
+            failure = bounded(active + (failure if previous == "&&" else []))
+            previous = operator
+
+        if hardlinks and not removes_entries:
+            transfers = [item for i, item in enumerate(transfers) if i not in hardlinks]
+        return targets, transfers, truncated
 
     @classmethod
-    def _detect_from_powershell(cls, tokens: list[str], cwd: str) -> list[tuple[str, MutationOp]] | None:
+    def _detect_from_powershell(
+        cls, tokens: list[str], cwd: str, transfers: list[ShellTransfer]
+    ) -> list[tuple[str, MutationOp]] | None:
         """Extract targets from PowerShell file-writing cmdlets.
 
         The generic POSIX token parse corrupts unquoted Windows paths such
@@ -181,10 +475,8 @@ class ShellMutationDetector:
             if not paths:
                 paths = cls._powershell_positional_args(args, cls._POWERSHELL_VALUE_PARAMS)
             return cls._powershell_path_targets(paths, cwd, MutationOp.DELETE)
-        if cmd in cls._POWERSHELL_MOVE_CMDS:
-            return cls._detect_powershell_move_targets(args, cwd)
-        if cmd in cls._POWERSHELL_COPY_CMDS:
-            return cls._detect_powershell_copy_targets(args, cwd)
+        if cmd in cls._POWERSHELL_MOVE_CMDS or cmd in cls._POWERSHELL_COPY_CMDS:
+            return cls._detect_powershell_transfer_targets(args, cwd, cmd in cls._POWERSHELL_MOVE_CMDS, transfers)
         if cmd in cls._POWERSHELL_CREATE_CMDS:
             return cls._detect_powershell_create_targets(args, cwd)
         return []
@@ -208,41 +500,24 @@ class ShellMutationDetector:
         return cls._powershell_path_targets(paths, cwd, MutationOp.MODIFY)
 
     @classmethod
-    def _detect_powershell_move_targets(cls, args: list[str], cwd: str) -> list[tuple[str, MutationOp]]:
-        """Extract src/dst targets from Move-Item."""
-        src_paths = cls._powershell_named_values(args, cls._POWERSHELL_PATH_PARAMS)
-        dst_paths = cls._powershell_named_values(args, cls._POWERSHELL_DESTINATION_PARAMS)
-        positionals = cls._powershell_positional_args(args, cls._POWERSHELL_VALUE_PARAMS)
-        src_raw, dst_raw = cls._powershell_source_destination(src_paths, dst_paths, positionals)
-        if not src_raw or not dst_raw:
-            return []
-
-        src = cls._resolve_shell_path(cwd, src_raw)
-        dst = cls._resolve_shell_path(cwd, dst_raw)
-        results = [(dst, MutationOp.MOVE), (src, MutationOp.DELETE)]
-        synth = cls._synth_dir_target(src, dst, dst_raw)
-        if synth is not None:
-            results.append((synth, MutationOp.MOVE))
-        return results
-
-    @classmethod
-    def _detect_powershell_copy_targets(cls, args: list[str], cwd: str) -> list[tuple[str, MutationOp]]:
-        """Extract destination targets from Copy-Item."""
+    def _detect_powershell_transfer_targets(
+        cls, args: list[str], cwd: str, move: bool, transfers: list[ShellTransfer]
+    ) -> list[tuple[str, MutationOp]]:
+        """Extract transfer evidence and independent scan targets."""
         src_paths = cls._powershell_named_values(args, cls._POWERSHELL_PATH_PARAMS)
         dst_paths = cls._powershell_named_values(args, cls._POWERSHELL_DESTINATION_PARAMS)
         positionals = cls._powershell_positional_args(args, cls._POWERSHELL_VALUE_PARAMS)
         src_raw, dst_raw = cls._powershell_source_destination(src_paths, dst_paths, positionals)
         if not dst_raw:
             return []
-
+        if not src_raw:
+            # A pipeline can supply the source. Observe the destination
+            # without claiming that any particular file was transferred.
+            return cls._powershell_path_targets([dst_raw], cwd, MutationOp.CREATE)
         dst = cls._resolve_shell_path(cwd, dst_raw)
-        results = [(dst, MutationOp.CREATE)]
-        if src_raw:
-            src = cls._resolve_shell_path(cwd, src_raw)
-            synth = cls._synth_dir_target(src, dst, dst_raw)
-            if synth is not None:
-                results.append((synth, MutationOp.CREATE))
-        return results
+        src = cls._resolve_shell_path(cwd, src_raw)
+        literal = any(cls._powershell_param(arg)[0] == "-literalpath" for arg in args)
+        return cls._transfer_targets(src, dst, dst_raw, move, transfers, not literal and glob.has_magic(src_raw))
 
     @classmethod
     def _detect_powershell_create_targets(cls, args: list[str], cwd: str) -> list[tuple[str, MutationOp]]:
@@ -327,6 +602,23 @@ class ShellMutationDetector:
         return os.path.normpath(os.path.join(cwd, path))
 
     @staticmethod
+    def _resolve_file_path(cwd: str, path: str) -> str:
+        """Resolve a file operand without lexically collapsing '..' across symlinks."""
+        joined = os.path.join(cwd, path)
+        if ".." not in Path(joined).parts:
+            return os.path.normpath(joined)
+        stripped = joined.rstrip(os.sep)
+        if os.sep != "/":
+            stripped = stripped.rstrip("/")
+        parent, name = os.path.split(stripped)
+        if name in ("", ".", ".."):
+            return os.path.realpath(joined)
+        try:
+            return os.path.join(os.path.realpath(parent), name)
+        except OSError, ValueError:
+            return os.path.normpath(joined)
+
+    @staticmethod
     def _strip_powershell_quotes(token: str) -> str:
         """Remove one layer of PowerShell-style single/double quotes."""
         if len(token) >= 2 and token[0] == token[-1] and token[0] in {"'", '"'}:
@@ -354,6 +646,8 @@ class ShellMutationDetector:
         cmd: str,
         args: list[str],
         cwd: str,
+        transfers: list[ShellTransfer],
+        posix_segment: str | None,
     ) -> list[tuple[str, MutationOp]]:
         """Extract mutation targets from a parsed command + args."""
         results: list[tuple[str, MutationOp]] = []
@@ -361,98 +655,144 @@ class ShellMutationDetector:
         file_args = [a for a in args if not a.startswith("-")]
 
         if cmd in cls._DELETE_CMDS:
-            results.extend((os.path.normpath(os.path.join(cwd, f)), MutationOp.DELETE) for f in file_args)
+            results.extend((cls._resolve_file_path(cwd, f), MutationOp.DELETE) for f in file_args)
 
-        elif cmd in cls._MOVE_CMDS:
-            if len(file_args) >= 2:
-                src = os.path.normpath(os.path.join(cwd, file_args[-2]))
-                dst = os.path.normpath(os.path.join(cwd, file_args[-1]))
-                results.append((dst, MutationOp.MOVE))
-                results.append((src, MutationOp.DELETE))
-                synth = cls._synth_dir_target(src, dst, file_args[-1])
-                if synth is not None:
-                    results.append((synth, MutationOp.MOVE))
-
-        elif cmd in cls._COPY_CMDS:
-            if len(file_args) >= 2:
-                src = os.path.normpath(os.path.join(cwd, file_args[-2]))
-                dst = os.path.normpath(os.path.join(cwd, file_args[-1]))
-                results.append((dst, MutationOp.CREATE))
-                synth = cls._synth_dir_target(src, dst, file_args[-1])
-                if synth is not None:
-                    results.append((synth, MutationOp.CREATE))
+        elif cmd in cls._MOVE_CMDS or cmd in cls._COPY_CMDS:
+            file_args = cls._transfer_operands(args)
+            if len(file_args) < 2:
+                return []
+            dst = cls._resolve_file_path(cwd, file_args[-1])
+            dst_raw = file_args[-1]
+            masks = cls._transfer_operands(cls._glob_masks(posix_segment, args))
+            for argument, mask in zip(file_args[:-1], masks[:-1], strict=True):
+                pattern = glob.has_magic(mask)
+                if pattern and argument != mask:
+                    argument = "".join(glob.escape(c) if c != m else c for c, m in zip(argument, mask, strict=True))
+                move = cmd in cls._MOVE_CMDS
+                src = os.path.join(cwd, argument)
+                contents = not move and (
+                    os.path.basename(src.rstrip(os.sep)) == "." or (get_platform().is_macos and src.endswith(os.sep))
+                )
+                resolved_src = os.path.normpath(src) if pattern else cls._resolve_file_path(cwd, argument)
+                results.extend(cls._transfer_targets(resolved_src, dst, dst_raw, move, transfers, pattern, contents))
+            return list(dict.fromkeys(results))
 
         elif cmd in cls._CREATE_CMDS:
-            results.extend((os.path.normpath(os.path.join(cwd, f)), MutationOp.CREATE) for f in file_args)
+            results.extend((cls._resolve_file_path(cwd, f), MutationOp.CREATE) for f in file_args)
 
         elif cmd in cls._MODIFY_CMDS:
-            results.extend((os.path.normpath(os.path.join(cwd, f)), MutationOp.MODIFY) for f in file_args)
+            results.extend((cls._resolve_file_path(cwd, f), MutationOp.MODIFY) for f in file_args)
 
         return results
 
     @staticmethod
-    def _synth_dir_target(src: str, dst: str, dst_raw: str) -> str | None:
-        """If ``dst`` is a directory destination, return ``dst/basename(src)``.
+    def _glob_masks(segment: str | None, args: list[str]) -> list[str]:
+        # shlex removes quoting. Mask only quoted metacharacters in
+        # a parallel parse so mixed words retain their active globs.
+        if segment and args and glob.has_magic(segment):
+            masked = re.sub(_QUOTED, lambda m: re.sub(r"[*?[]", "_", m[0]), segment)
+            with contextlib.suppress(ValueError):
+                return shlex.split(masked)[-len(args) :]
+        return args
 
-        Handles ``mv A B/`` / ``cp A B/`` (trailing slash) and bare
-        ``mv A B`` / ``cp A B`` where ``B`` exists as a directory.  The
-        primary dst target that callers already emit points at the
-        directory, so the scanner's post-exec walk finds the file — but
-        without this synthesised inner path the tracker has no
-        pre-snapshot for its final location and falls back to the
-        post-exec content (fix #1 in ``MutationTracker.record``).
-        Returns ``None`` when ``dst`` is just a file rename.
-        """
-        if not (dst_raw.endswith(("/", os.sep)) or os.path.isdir(dst)):
-            return None
-        synth = os.path.normpath(os.path.join(dst, os.path.basename(src)))
-        return synth if synth != dst else None
+    @staticmethod
+    def _transfer_operands(args: list[str]) -> list[str]:
+        """Normalize mv/cp target-directory syntax to sources followed by destination."""
+        operands = []
+        directory = None
+        tokens = iter(args)
+        for token in tokens:
+            if token == "--":
+                operands.extend(tokens)
+                break
+            if token in ("--target-directory", "--suffix"):
+                value = next(tokens, None)
+                if token == "--target-directory":
+                    directory = value
+            elif token.startswith("--target-directory="):
+                directory = token.partition("=")[2]
+            elif len(token) > 1 and token.startswith("-") and not token.startswith("--"):
+                # A value-taking option consumes the rest of its cluster
+                # or the next token. A suffix can itself contain "t".
+                for index, flag in enumerate(token[1:], 1):
+                    if flag in ("t", "S"):
+                        value = token[index + 1 :] or next(tokens, None)
+                        if flag == "t":
+                            directory = value
+                        break
+            elif token == "-" or not token.startswith("-"):
+                operands.append(token)
+        if directory:
+            operands.append(os.path.join(directory, ""))
+        return operands
 
     @classmethod
-    def _detect_redirections(
+    def _transfer_targets(
         cls,
+        src: str,
+        dst: str,
+        dst_raw: str,
+        move: bool,
+        transfers: list[ShellTransfer],
+        pattern: bool,
+        contents: bool = False,
+    ) -> list[tuple[str, MutationOp]]:
+        destination_op = MutationOp.MOVE if move else MutationOp.CREATE
+        results = [(dst, destination_op)]
+        if move and not pattern:
+            results.append((src, MutationOp.DELETE))
+        transfers.append(ShellTransfer(src, dst, pattern, move, contents))
+        if not pattern and not contents and (dst_raw.endswith(("/", os.sep)) or os.path.isdir(dst)):
+            # Back up the existing child before overwriting it.
+            inner = os.path.normpath(os.path.join(dst, os.path.basename(src)))
+            if inner != dst:
+                results.append((inner, destination_op))
+        return results
+
+    @staticmethod
+    def _strip_redirects(
         segment: str,
         cwd: str,
-    ) -> list[tuple[str, MutationOp]]:
-        """Detect output redirections (> file, >> file) in a command segment."""
-        results: list[tuple[str, MutationOp]] = []
-        i = 0
-        in_single = False
-        in_double = False
+        targets: list[tuple[str, MutationOp]],
+        windows_paths: bool,
+    ) -> str:
+        """Keep output targets but never feed a redirect to mv/cp as an operand."""
+        if ">" not in segment and "<" not in segment:
+            return segment
 
-        while i < len(segment):
-            ch = segment[i]
-            if ch == "\\" and not in_single and i + 1 < len(segment):
-                i += 2
-                continue
-            if ch == "'" and not in_double:
-                in_single = not in_single
-                i += 1
-                continue
-            if ch == '"' and not in_single:
-                in_double = not in_double
-                i += 1
-                continue
+        def replace(match: re.Match[str]) -> str:
+            raw = match["target"]
+            if raw is None:
+                return match[0]  # Quoted or escaped text
+            op = match["op"]
+            if not raw.startswith("&"):
+                try:
+                    # A PowerShell path uses backslashes as separators.
+                    filename = (
+                        ShellMutationDetector._strip_powershell_quotes(raw)
+                        if windows_paths or re.match(r"""^["']?(?:[A-Za-z]:\\|\\\\)""", raw)
+                        else shlex.split(raw)[0]
+                    )
+                except ValueError, IndexError:
+                    filename = raw
+                if op.endswith("<>"):
+                    if filename:
+                        targets.append((ShellMutationDetector._resolve_file_path(cwd, filename), MutationOp.MODIFY))
+                    return " "
+                if "<" in op:
+                    return " "
+                # Bash also uses >& for a file when redirecting both output streams.
+                if op.endswith(">&") and (
+                    windows_paths or op not in (">&", "1>&") or re.fullmatch(r"[0-9]+-?|-", filename)
+                ):
+                    return " "
+                if filename:
+                    targets.append((ShellMutationDetector._resolve_file_path(cwd, filename), MutationOp.MODIFY))
+            return " "
 
-            if not in_single and not in_double and ch == ">":
-                # Skip >> (append) or > (overwrite) — both are mutations
-                j = i + 1
-                if j < len(segment) and segment[j] == ">":
-                    j += 1  # >>
-                # Skip whitespace after > or >>
-                while j < len(segment) and segment[j] == " ":
-                    j += 1
-                # Collect the filename token
-                fname_chars: list[str] = []
-                while j < len(segment) and segment[j] not in (" ", "\t", "|", "&", ";", ">", "<"):
-                    fname_chars.append(segment[j])
-                    j += 1
-                if fname_chars:
-                    fname = "".join(fname_chars)
-                    results.append((os.path.normpath(os.path.join(cwd, fname)), MutationOp.MODIFY))
-                i = j
-                continue
-
-            i += 1
-
-        return results
+        quoted = _WINDOWS_QUOTED if windows_paths else _QUOTED
+        return re.sub(
+            rf"""{quoted}|(?P<op>(?:(?<!\S)(?:\d+|&))?(?:<>|>[>|&]?|<{{1,3}}))\s*(?P<target>(?:{quoted}|[^\s<>'"\\])+)""",
+            replace,
+            segment,
+        )

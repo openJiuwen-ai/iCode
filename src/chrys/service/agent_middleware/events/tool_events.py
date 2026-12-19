@@ -25,6 +25,7 @@ from chrys.foundation.tool_execution_stamp import write_execution_stamp
 from chrys.foundation.tool_kinds import KIND_SHELL, KIND_SUB_AGENT, KIND_WEB_FETCH, KIND_WEB_SEARCH, get_tool_kind
 from chrys.foundation.tool_result_metadata import (
     HOOK_RESULT_PENDING_KEY,
+    SHELL_BACKGROUND_TASK_METADATA_KEY,
     TOOL_ERROR_KIND_METADATA_KEY,
     TOOL_ERRORED_METADATA_KEY,
     TOOL_INTERRUPTED_METADATA_KEY,
@@ -368,6 +369,7 @@ class ToolEventMiddleware(FunctionMiddleware):
                 coordinator=self._mutation_coordinator,
                 session_id=self._session_id,
                 tool_operation_id=tool_operation_id(_meta),
+                defer_shell_scan=True,
             )
             if mut_ctx.shell_capture is not None:
                 _meta[_SHELL_CAPTURE_KEY] = mut_ctx.shell_capture
@@ -652,6 +654,8 @@ class ToolEventMiddleware(FunctionMiddleware):
                                 call_id,
                                 coordinator=self._mutation_coordinator,
                                 tool_errored=tool_failed,
+                                allow_literal_proof=not tool_failed
+                                and SHELL_BACKGROUND_TASK_METADATA_KEY not in metadata,
                             )
                         except BaseException:
                             # Finalization can fail or re-raise cancellation after

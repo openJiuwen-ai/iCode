@@ -339,7 +339,9 @@ class WorkspaceScanner:
 
         return result
 
-    def scan_paths(self, paths: list[str], *, shallow_depth: int = 1) -> dict[str, FileStat]:
+    def scan_paths(
+        self, paths: list[str], *, shallow_depth: int = 1, links: dict[str, int] | None = None
+    ) -> dict[str, FileStat]:
         """Stat specific files or shallow-scan specific directories.
 
         Unlike :meth:`scan`, this does NOT walk the full workspace tree.
@@ -356,6 +358,7 @@ class WorkspaceScanner:
                 are resolved against the scanner's root.
             shallow_depth: When a path is a directory, how many levels
                 deep to walk (default 1 = immediate children only).
+            links: Optional separate inventory of child link entries and their sizes.
 
         Returns:
             ``{abs_path: stat}`` for all discovered regular files.
@@ -395,11 +398,18 @@ class WorkspaceScanner:
                         continue
                     # Still respect excludes within the shallow walk
                     dirnames[:] = [d for d in dirnames if d not in self._excludes]
+                    if links is not None:
+                        for name in dirnames:
+                            path = os.path.join(dirpath, name)
+                            if os.path.islink(path):
+                                self._stat_file(path, links)
+                    if depth + 1 >= shallow_depth:
+                        dirnames.clear()
                     for fname in filenames:
                         if fname in self._excludes:
                             continue
                         fpath = os.path.join(dirpath, fname)
-                        fs = self._stat_file(fpath)
+                        fs = self._stat_file(fpath, links)
                         if fs is not None:
                             result[fpath] = fs
 
@@ -408,10 +418,12 @@ class WorkspaceScanner:
         return result
 
     @staticmethod
-    def _stat_file(fpath: str) -> FileStat | None:
+    def _stat_file(fpath: str, links: dict[str, int] | None = None) -> FileStat | None:
         """Stat a regular file; return None only for absent or excluded entries."""
         try:
             st = os.lstat(fpath)
+            if links is not None and stat.S_ISLNK(st.st_mode):
+                links[fpath] = st.st_size
             if not stat.S_ISREG(st.st_mode):
                 return None
             return FileStat(

@@ -154,6 +154,11 @@ RollbackProgressModal {
     height: 1fr;
 }
 
+#rollback-notices {
+    height: auto;
+    max-height: 45%;
+}
+
 /* Non-checkable note listing files the rollback plan excluded
    (no restorable backup, move-poisoned, foreign/contested, ...). */
 #rollback-exclusions-note {
@@ -163,6 +168,8 @@ RollbackProgressModal {
     color: $text-muted;
 }
 
+#rollback-move-note,
+#rollback-recovery-note,
 #rollback-warnings-note {
     width: 100%;
     height: auto;

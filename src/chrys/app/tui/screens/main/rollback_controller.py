@@ -244,7 +244,9 @@ class RollbackController:
                     target == state.current_turn - 1
                     and not plan.blocked_by_missing_backup
                     and not plan.entries
+                    and not plan.recovery_snapshots
                     and not plan.exclusions
+                    and not plan.warnings
                 ):
                     command = _RollbackCommand(
                         target_turn=target_turn, relative_turns=1 if target_turn is None else None
@@ -833,8 +835,15 @@ class RollbackController:
                     lines.append(hint)
         failed_count = sum(not result.ok for result in event.restore_results)
         notice = "\n".join(lines)
-        if error is not None:
+        has_recovery = bool(event.recovery_path) or any(row.recovery_path for row in event.restore_results)
+        if (
+            error is not None
+            or (has_recovery and failed_count)
+            or any(row.recovery_error for row in event.restore_results)
+        ):
             await self._view.add_error_notice(notice)
+        elif has_recovery:
+            await self._view.add_system(notice)
         severity = (
             "error"
             if error is not None

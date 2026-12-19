@@ -355,6 +355,11 @@ def _refuse_change_outside(path: Any, *, dir_fd: int | None = None, follow: bool
         raise sandbox_client.SandboxDenied(target, writing=True)
 
 
+def check_entry_write(path: str) -> None:
+    """Apply the ordinary entry-change policy without opening the path."""
+    _refuse_change_outside(path, follow=False)
+
+
 def _patched_link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
     _refuse_change_outside(dst, dir_fd=dst_dir_fd, follow=False)
     return _original_link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks)
