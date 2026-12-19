@@ -2,14 +2,8 @@
 
 """Tests for ``DiffPeriodPane``'s checkable mode (used by ``RollbackModal``).
 
-These cover the parts of the checkbox UX that can be exercised without
-real mouse-coordinate targeting:
-
 - Checkbox labels carry the click-toggle meta so :class:`CheckableTree`
   can intercept clicks on them.
-- Dispatching :class:`CheckableTree.CheckToggled` — the message
-  ``CheckableTree`` posts when it detects a checkbox click — flips the
-  pane's internal selection state and re-renders the labels.
 - Folder cascade via ``toggle_check_node`` respects tri-state rules.
 - ``selected_paths()`` reflects the current state.
 """
@@ -40,6 +34,7 @@ from chrys.app.tui.widgets import ChrysLoadingIndicator
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource
+from tests.support.tui_helpers import click_when_settled
 from tests.support.waiting import wait_for, wait_until
 
 
@@ -689,13 +684,8 @@ async def test_external_tree_rebuild_does_not_duplicate_leaves() -> None:
 
 
 @pytest.mark.asyncio
-async def test_leaf_toggle_via_check_toggled_message() -> None:
-    """Simulating ``CheckToggled`` on a leaf flips its state.
-
-    This is the exact code path that a real mouse click ends up
-    exercising — the tree subclass posts ``CheckToggled``, the pane's
-    handler mutates ``_unchecked``, and the labels re-render.
-    """
+async def test_leaf_toggle_via_checkbox_click() -> None:
+    """Clicking the checkbox flips only that leaf and updates its marker."""
     entries = [
         _entry("/w/a.txt", "a.txt"),
         _entry("/w/b.txt", "b.txt"),
@@ -715,9 +705,7 @@ async def test_leaf_toggle_via_check_toggled_message() -> None:
         # Defaults: all checked.
         assert pane.selected_paths() == ["/w/a.txt", "/w/b.txt"]
 
-        # Post the message the Tree subclass would post on a checkbox click.
-        pane.post_message(CheckableTree.CheckToggled(leaf_a))
-        await pilot.pause()
+        await click_when_settled(pilot, tree, offset=(1, 0))
 
         assert "/w/a.txt" not in pane.selected_paths()
         assert "/w/b.txt" in pane.selected_paths()
@@ -727,8 +715,7 @@ async def test_leaf_toggle_via_check_toggled_message() -> None:
         assert "[x]" not in leaf_a.label.plain
 
         # Toggle back.
-        pane.post_message(CheckableTree.CheckToggled(leaf_a))
-        await pilot.pause()
+        await click_when_settled(pilot, tree, offset=(1, 0))
         assert pane.selected_paths() == ["/w/a.txt", "/w/b.txt"]
         assert "[x]" in leaf_a.label.plain
 
@@ -855,14 +842,14 @@ async def test_folder_toggle_cascades_to_descendants() -> None:
         assert set(pane.selected_paths()) == {"/w/src/a.py", "/w/src/b.py", "/w/other.txt"}
 
         # Toggle folder — cascades to uncheck both src leaves.
-        pane.post_message(CheckableTree.CheckToggled(src_folder))
-        await pilot.pause()
+        await click_when_settled(pilot, tree, offset=(3, src_folder.line))
+        assert src_folder.is_expanded
         assert set(pane.selected_paths()) == {"/w/other.txt"}
         assert "[ ]" in src_folder.label.plain
 
         # Toggle again — cascade re-checks both leaves.
-        pane.post_message(CheckableTree.CheckToggled(src_folder))
-        await pilot.pause()
+        await click_when_settled(pilot, tree, offset=(3, src_folder.line))
+        assert src_folder.is_expanded
         assert set(pane.selected_paths()) == {"/w/src/a.py", "/w/src/b.py", "/w/other.txt"}
         assert "[x]" in src_folder.label.plain
 
@@ -885,32 +872,28 @@ async def test_partial_selection_shows_mixed_state_on_folder() -> None:
             if isinstance(child.data, DiffFileEntry) and child.data.rel_path.endswith("a.py")
         )
 
-        pane.post_message(CheckableTree.CheckToggled(leaf_a))
-        await pilot.pause()
+        pane.toggle_check_node(leaf_a)
 
         # Folder should now render the mixed (tri-state) glyph.
         assert "[~]" in src_folder.label.plain
 
 
 @pytest.mark.asyncio
-async def test_selection_changed_message_fires_with_counts() -> None:
-    """``DiffPeriodPane.SelectionChanged`` fires on every toggle with the
-    right counts.  The rollback modal relies on this message to drive
-    the "Revert N file changes" label.
-    """
+async def test_selection_callback_observes_each_toggle_synchronously() -> None:
+    """Listeners see the updated selection before another input can change it."""
     entries = [
         _entry("/w/a.txt", "a.txt"),
         _entry("/w/b.txt", "b.txt"),
         _entry("/w/c.txt", "c.txt"),
     ]
-    captured: list[tuple[int, int]] = []
+    captured: list[list[str]] = []
 
     class _ListenerApp(App):
         def compose(self) -> ComposeResult:
-            yield DiffPeriodPane(entries, checkable=True)
+            yield DiffPeriodPane(entries, checkable=True, on_selection_changed=self.capture)
 
-        def on_diff_period_pane_selection_changed(self, event: DiffPeriodPane.SelectionChanged) -> None:
-            captured.append((event.selected_count, event.total_count))
+        def capture(self) -> None:
+            captured.append(self.query_one(DiffPeriodPane).selected_paths())
 
     async with _ListenerApp().run_test() as pilot:
         pane = pilot.app.query_one(DiffPeriodPane)
@@ -918,13 +901,10 @@ async def test_selection_changed_message_fires_with_counts() -> None:
         leaves = [child for child in tree.root.children if isinstance(child.data, DiffFileEntry)]
 
         # Uncheck a; then uncheck b.
-        pane.post_message(CheckableTree.CheckToggled(leaves[0]))
-        await pilot.pause()
-        pane.post_message(CheckableTree.CheckToggled(leaves[1]))
-        await pilot.pause()
+        pane.toggle_check_node(leaves[0])
+        pane.toggle_check_node(leaves[1])
 
-        # Counts track the selection: 3 -> 2 -> 1, total always 3.
-        assert captured == [(2, 3), (1, 3)]
+        assert captured == [["/w/b.txt", "/w/c.txt"], ["/w/c.txt"]]
 
 
 async def test_badge_alignment_after_pane_removed_is_noop() -> None:

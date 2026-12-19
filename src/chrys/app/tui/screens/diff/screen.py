@@ -34,11 +34,11 @@ from weakref import ref
 from rich.style import Style
 from rich.text import Text
 from textual import events, on
+from textual.binding import Binding
 from textual.containers import HorizontalGroup, VerticalGroup
 from textual.content import Content
 from textual.css.query import NoMatches
 from textual.geometry import Size
-from textual.message import Message
 from textual.screen import Screen
 from textual.widget import Widget
 from textual.widgets import Static, TabbedContent, TabPane, Tree
@@ -93,7 +93,7 @@ if TYPE_CHECKING:
 # Key used in Rich ``Style.meta`` to mark the ``[x]``/``[ ]``/``[~]``
 # span of a tree node label as "click here to toggle the checkbox".
 # Rich merges ``meta`` dicts on style addition, so this key survives
-# Textual's line-level stylize pass — see ``CheckableTree._on_click``.
+# Textual's line-level stylize pass — see ``CheckableTree._forward_event``.
 _CHECK_TOGGLE_META_KEY = "chrys_check_toggle"
 _CHECK_TOGGLE_META = {_CHECK_TOGGLE_META_KEY: True}
 
@@ -251,7 +251,7 @@ _SKIP_REASON_LABELS: dict[str, MessageDef] = {
 def _checkbox_text(state: str) -> Text:
     """Build the Rich ``Text`` for a checkbox glyph carrying toggle meta.
 
-    The meta key is inspected by :class:`CheckableTree._on_click` to
+    The meta key is inspected by :class:`CheckableTree._forward_event` to
     detect mouse clicks that land on the ``[x]`` span so they can be
     routed to a toggle action instead of the default node-select.
     """
@@ -268,61 +268,49 @@ class _FolderNodeData:
 
 
 class CheckableTree(Tree):
-    """``Tree`` subclass that posts a :class:`CheckToggled` message when
-    the user clicks on a checkbox span in a node label.
+    """Route checkbox clicks before Textual queues input on separate widget pumps."""
 
-    The checkbox span is identified by the
-    :data:`_CHECK_TOGGLE_META_KEY` entry in the Rich ``Style.meta`` of
-    the clicked character.  When detected we:
+    def __init__(self, label: str, *, classes: str, toggle: Callable[[TreeNode], None]) -> None:
+        super().__init__(label, classes=classes)
+        self._toggle_check = toggle
 
-    1. Move ``cursor_line`` to the clicked row (for visual feedback —
-       the cursor "follows" the checkbox the user toggled).
-    2. Post the message so the owning widget can mutate its own
-       selection state.
-    3. Stop propagation so the base Tree does **not** also run
-       ``select_cursor`` — we don't want a checkbox click to also
-       switch which diff is shown in the preview pane.
-
-    Clicks that land outside the checkbox span fall through to the
-    default Tree click handler (select + show diff / expand / collapse).
-    """
-
-    class CheckToggled(Message):
-        """Posted when the user clicks a checkbox span."""
-
-        def __init__(self, node: TreeNode) -> None:  # type: ignore[type-arg]
-            super().__init__()
-            self.node = node
-
-    async def _on_click(self, event: events.Click) -> None:
-        # ``prevent_default`` is critical here: Textual dispatches
-        # ``_on_click`` for *every* class in the MRO, so without it the
-        # base ``Tree._on_click`` would run in addition to ours.  That
-        # caused two bugs:
-        #   1. Clicking ``[x]`` also fired ``select_cursor`` →
-        #      ``NodeSelected`` → ``_expand_node_on_select`` (auto_expand
-        #      is True by default), collapsing/expanding the folder.
-        #   2. Clicking the ▼/▶ guide toggled the node twice — once
-        #      via our explicit ``super()._on_click`` call below and
-        #      once via the MRO dispatch — so the visible state never
-        #      changed.
-        # ``event.stop()`` only halts bubbling to parents; it does not
-        # stop sibling MRO handlers from being invoked on this widget.
-        event.prevent_default()
-        meta = event.style.meta
-        line = meta.get("line")
-        if meta.get(_CHECK_TOGGLE_META_KEY) and line is not None:
-            node = self.get_node_at_line(line)
-            if node is not None:
-                # Move the cursor so the user sees which row they just
-                # toggled; skip scrolling so it's a pure visual hint.
+    def _forward_event(self, event: events.Event) -> None:
+        if isinstance(event, events.Click) and event.style.meta.get(_CHECK_TOGGLE_META_KEY):
+            line = event.style.meta.get("line")
+            if not self.is_disabled and line is not None and (node := self.get_node_at_line(line)) is not None:
                 self.cursor_line = line
-                self.post_message(self.CheckToggled(node))
-                event.stop()
+                self._toggle_check(node)
+            return
+        super()._forward_event(event)
+
+
+class _RollbackTree(CheckableTree):
+    """Apply native cursor moves in the same input order as the priority X binding."""
+
+    BINDINGS: ClassVar[list] = [
+        Binding("enter", "select_cursor", show=False, priority=True),
+        Binding("up", "cursor_up", show=False, priority=True),
+        Binding("down", "cursor_down", show=False, priority=True),
+        Binding("pageup", "page_up", show=False, priority=True),
+        Binding("pagedown", "page_down", show=False, priority=True),
+        Binding("home", "scroll_home", show=False, priority=True),
+        Binding("end", "scroll_end", show=False, priority=True),
+        Binding("shift+up", "cursor_previous_sibling", show=False, priority=True),
+        Binding("shift+down", "cursor_next_sibling", show=False, priority=True),
+        Binding("shift+left", "cursor_parent", show=False, priority=True),
+        Binding("shift+right", "cursor_parent_next_sibling", show=False, priority=True),
+    ]
+
+    def _forward_event(self, event: events.Event) -> None:
+        if isinstance(event, events.Click):
+            if self.is_disabled:
                 return
-        # Not a checkbox click — let the base class do its thing
-        # (select + fire NodeSelected, or expand/collapse the guide).
-        await super()._on_click(event)
+            meta = event.style.meta
+            if "line" in meta and not meta.get("toggle") and not meta.get(_CHECK_TOGGLE_META_KEY):
+                self.cursor_line = meta["line"]
+                self.action_select_cursor()
+                return
+        super()._forward_event(event)
 
 
 # ---------------------------------------------------------------------------
@@ -614,26 +602,12 @@ class DiffPeriodPane(Widget):
     flat list for external files, and a DiffView panel on the right.
     """
 
-    class SelectionChanged(Message):
-        """Posted whenever the set of checked leaves changes.
-
-        Only fires in checkable mode — the ``/diff`` screen never sees
-        this.  Consumers (currently the rollback modal) use it to keep
-        a "Revert N files" affordance in sync with the tree.  Both
-        totals are included so the consumer doesn't have to track
-        ``len(entries)`` separately.
-        """
-
-        def __init__(self, selected_count: int, total_count: int) -> None:
-            super().__init__()
-            self.selected_count = selected_count
-            self.total_count = total_count
-
     def __init__(
         self,
         entries: list[DiffFileEntry],
         *,
         checkable: bool = False,
+        on_selection_changed: Callable[[], None] | None = None,
         lazy: bool = False,
         initial_display_key: str | None = None,
         column_titles: tuple[str, str] | None = None,
@@ -652,6 +626,7 @@ class DiffPeriodPane(Widget):
         # deselected; default empty = all checked.  Toggled in place via
         # ``toggle_check_node`` and re-rendered via ``_relabel_all``.
         self._checkable = checkable
+        self._on_selection_changed = on_selection_changed
         self._unchecked: set[str] = set()
         # path → spaces between the label body and its badge column
         # (computed per tree in ``_assign_badge_pads``).
@@ -669,18 +644,17 @@ class DiffPeriodPane(Widget):
             changelist = VerticalGroup(classes="diff-changelist")
             changelist.border_title = self._render_message(_CHANGE_LIST.bind())
             with changelist:
-                # ``CheckableTree`` is a drop-in Tree that routes clicks
-                # on checkbox spans to a ``CheckToggled`` message.  Its
-                # custom path is dormant unless labels carry the toggle
-                # meta, so using it in non-checkable mode too is safe.
-                workspace_tree: CheckableTree = CheckableTree("Workspace", classes="workspace-tree")
+                tree_type = _RollbackTree if self._checkable else CheckableTree
+                workspace_tree = tree_type("Workspace", classes="workspace-tree", toggle=self.toggle_check_node)
                 workspace_tree.show_root = False
                 workspace_tree.show_guides = True
                 workspace_tree.guide_depth = 2
                 yield workspace_tree
                 if self._ext_entries:
-                    ext_tree: CheckableTree = CheckableTree(
-                        self._render_message(_EXTERNAL_TREE.bind()), classes="external-tree"
+                    ext_tree: CheckableTree = tree_type(
+                        self._render_message(_EXTERNAL_TREE.bind()),
+                        classes="external-tree",
+                        toggle=self.toggle_check_node,
                     )
                     ext_tree.show_root = True
                     ext_tree.show_guides = False
@@ -933,17 +907,10 @@ class DiffPeriodPane(Widget):
         """
         return list(self.query(Tree))
 
-    @on(CheckableTree.CheckToggled)
-    def _on_check_toggled(self, event: CheckableTree.CheckToggled) -> None:
-        """Mouse-click-to-toggle path — mirrors the ``x`` key action.
-
-        The tree subclass identifies which node the user clicked via
-        its checkbox meta; we just dispatch to the same cascade logic
-        the keyboard binding uses.  Event is stopped so the message
-        doesn't bubble out past this pane.
-        """
-        event.stop()
-        self.toggle_check_node(event.node)
+    def _selection_changed(self) -> None:
+        self._relabel_all()
+        if self._on_selection_changed is not None:
+            self._on_selection_changed()
 
     def _relabel_all(self) -> None:
         """Recompute every leaf + folder label from ``self._unchecked``.
@@ -996,53 +963,23 @@ class DiffPeriodPane(Widget):
         uncheck them all; otherwise check them all (completing from
         ``[ ]`` or ``[~]``).  No-op when the pane isn't checkable.
 
-        Emits :class:`SelectionChanged` on every successful toggle so
-        outside widgets (e.g. the rollback modal's "Revert N files"
-        checkbox) can stay in sync.
+        Update the labels and notify the owner before handling the next input.
         """
         if not self._checkable:
             return
-
-        data = node.data
-        if isinstance(data, DiffFileEntry):
-            if data.path in self._unchecked:
-                self._unchecked.discard(data.path)
-            else:
-                self._unchecked.add(data.path)
-            self._relabel_all()
-            self._post_selection_changed()
-            return
-
-        # Folder / root: gather descendant leaves.
         leaves = self._collect_descendant_leaves(node)
         if not leaves:
             return
-        all_checked = all(p not in self._unchecked for p in leaves)
-        if all_checked:
+        if self._unchecked.isdisjoint(leaves):
             self._unchecked.update(leaves)
         else:
-            for p in leaves:
-                self._unchecked.discard(p)
-        self._relabel_all()
-        self._post_selection_changed()
-
-    def _post_selection_changed(self) -> None:
-        """Fire :class:`SelectionChanged` with the current totals."""
-        self.post_message(
-            self.SelectionChanged(
-                selected_count=len(self.selected_paths()),
-                total_count=len(self._entries),
-            )
-        )
+            self._unchecked.difference_update(leaves)
+        self._selection_changed()
 
     def set_all_checked(self, checked: bool) -> None:
         """Bulk check or uncheck every leaf in the pane.
 
-        Used by the rollback modal's footer checkbox to mirror the
-        "select all / select none" intent onto the tree.  Emits a
-        :class:`SelectionChanged` message once at the end so consumers
-        don't see intermediate per-leaf transitions.  No-op when the
-        pane isn't checkable or the request matches current state.
+        Notify the owner once after the entire selection has changed.
         """
         if not self._checkable:
             return
@@ -1055,12 +992,7 @@ class DiffPeriodPane(Widget):
             if self._unchecked == all_paths:
                 return  # already all-unchecked
             self._unchecked = all_paths
-        self._relabel_all()
-        self._post_selection_changed()
-
-    def selection_counts(self) -> tuple[int, int]:
-        """Return ``(selected_count, total_count)`` for checkable consumers."""
-        return (len(self.selected_paths()), len(self._entries))
+        self._selection_changed()
 
     def _collect_descendant_leaves(self, node: TreeNode) -> list[str]:  # type: ignore[type-arg]
         """Return every file path under ``node``."""

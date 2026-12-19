@@ -399,6 +399,41 @@ _TUI_BINDING_CONSTRUCTION_ALLOWLIST = {
         None,
         False,
     ),
+    # Rollback: native footer navigation and activation, tree cursor steps.
+    # These order existing keys without adding any displayed commands.
+    *{
+        (Path("src/chrys/app/tui/screens/diff/rollback_modal.py"), owner, "Binding", key, action, None, False)
+        for owner, key, action in (
+            ("RollbackModal", "tab", "cycle_focus(1)"),
+            ("RollbackModal", "shift+tab", "cycle_focus(-1)"),
+            ("_RollbackButton", "enter", "press"),
+            ("_TurnPicker", "enter,down,up", "show_overlay"),
+            ("_TurnOverlay", "up", "cursor_up"),
+            ("_TurnOverlay", "down", "cursor_down"),
+            ("_TurnOverlay", "home", "first"),
+            ("_TurnOverlay", "end", "last"),
+            ("_TurnOverlay", "pageup", "page_up"),
+            ("_TurnOverlay", "pagedown", "page_down"),
+            ("_TurnOverlay", "enter", "select"),
+            ("_RevertCheckbox", "enter", "toggle_button"),
+        )
+    },
+    *{
+        (Path("src/chrys/app/tui/screens/diff/screen.py"), "_RollbackTree", "Binding", key, action, None, False)
+        for key, action in (
+            ("enter", "select_cursor"),
+            ("up", "cursor_up"),
+            ("down", "cursor_down"),
+            ("pageup", "page_up"),
+            ("pagedown", "page_down"),
+            ("home", "scroll_home"),
+            ("end", "scroll_end"),
+            ("shift+up", "cursor_previous_sibling"),
+            ("shift+down", "cursor_next_sibling"),
+            ("shift+left", "cursor_parent"),
+            ("shift+right", "cursor_parent_next_sibling"),
+        )
+    },
     (
         Path("src/chrys/app/tui/screens/diff/rollback_modal.py"),
         "RollbackProgressModal",
@@ -672,7 +707,7 @@ def test_tui_binding_display_guard_allowlist_entries_are_live_and_unambiguous() 
                 if isinstance(item, ast.Tuple) and len(item.elts) in {2, 3}
             )
 
-    assert len(_TUI_BINDING_CONSTRUCTION_ALLOWLIST) == 57
+    assert len(_TUI_BINDING_CONSTRUCTION_ALLOWLIST) == 80
     assert len(observed) == len(set(observed))
     assert set(observed) == _TUI_BINDING_CONSTRUCTION_ALLOWLIST
 
