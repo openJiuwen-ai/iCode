@@ -12,15 +12,20 @@ from collections import deque
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.models.execution_validity import ALWAYS_VALID, ExecutionValidity
 from chrys.foundation.platform.runtime_paths import build_shell_subprocess_env
+from chrys.foundation.util.abandonable import run_abandonable
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from chrys.foundation.platform import ShellInfo
 
 _BASH_DIALECTS = frozenset({"bash", "git_bash"})
+_INVALIDATED = "The structured approval no longer binds this shell launch."
 type _Identity = tuple[int, int]
 type _Locations = tuple[tuple[str, _PathState], ...]
 type _LaunchSnapshot = tuple[_Locations, _Locations, _Locations]
@@ -129,7 +134,7 @@ def _trusted_lookup(search_path: _Locations, executables: tuple[str, ...], roots
 
 
 def _launch_snapshot(
-    locations: tuple[str, ...], env: dict[str, str], executables: tuple[str, ...], roots: tuple[str, ...]
+    locations: tuple[str, ...], env: Mapping[str, str], executables: tuple[str, ...], roots: tuple[str, ...]
 ) -> _LaunchSnapshot | None:
     required = _trusted_locations(locations, roots)
     if required is None or any(not stat.S_ISREG(state.mode) for _, state in required):
@@ -143,12 +148,25 @@ def _launch_snapshot(
     return None if lookup is None else (required, search_path, lookup)
 
 
+def _prepare_launch(
+    locations: tuple[str, ...], executables: tuple[str, ...], roots: tuple[str, ...]
+) -> tuple[dict[str, str], _LaunchSnapshot] | None:
+    env = build_shell_subprocess_env()
+    snapshot = _launch_snapshot(locations, env, executables, roots)
+    if snapshot is None:
+        return None
+    for key in tuple(env):
+        if key in {"BASH_ENV", "ENV"} or key.startswith("BASH_FUNC_"):
+            del env[key]
+    return env, snapshot
+
+
 @dataclass(slots=True)
 class ApprovedShell:
     dialect: str
     source: str
     owner: asyncio.Task[Any]
-    environment: dict[str, str] = field(default_factory=dict)
+    environment: Mapping[str, str] = field(default_factory=dict)
     locations: tuple[str, ...] = ()
     roots: tuple[str, ...] = ()
     executables: tuple[str, ...] = ()
@@ -174,20 +192,23 @@ class ApprovedShell:
         self.claimed = True
         return True
 
-    def require_launch(self, shell: ShellInfo, source: str) -> None:
+    def _require_claim(self, shell: ShellInfo, source: str) -> None:
         self.validity.require_valid()
-        if (
-            not self.claimed
-            or self.issued
-            or not self._matches(shell, source)
-            or self.snapshot is None
-            or _launch_snapshot(self.locations, self.environment, self.executables, self.roots) != self.snapshot
-        ):
-            raise ApprovalInvalidatedError("The structured approval no longer binds this shell launch.")
+        if not self.claimed or self.issued or not self._matches(shell, source):
+            raise ApprovalInvalidatedError(_INVALIDATED)
+
+    async def require_launch(self, shell: ShellInfo, source: str) -> None:
+        self._require_claim(shell, source)
+        snapshot = await run_abandonable(
+            "icode-prejudge-recheck", _launch_snapshot, self.locations, self.environment, self.executables, self.roots
+        )
+        self._require_claim(shell, source)
+        if snapshot is None or snapshot != self.snapshot:
+            raise ApprovalInvalidatedError(_INVALIDATED)
         self.issued = True
 
 
-def prepare_shell(
+async def prepare_shell(
     shell: ShellInfo,
     source: str,
     executables: tuple[str, ...],
@@ -199,27 +220,29 @@ def prepare_shell(
     owner = asyncio.current_task()
     if owner is None or not supports_isolated_launch(shell):
         return None
-    env = build_shell_subprocess_env()
+    validity.require_valid()
+    shell_path, shell_args = shell.path, tuple(shell.args)
     locations = (
-        shell.path,
+        shell_path,
         *(word for word in executables if "/" in word or "\\" in word),
     )
-    snapshot = _launch_snapshot(locations, env, executables, roots)
-    if snapshot is None:
+    # Both preparation and revalidation use a daemon thread per read. Cancellation
+    # stops the wait, so repeated calls on a hung mount can leave blocked threads.
+    prepared = await run_abandonable("icode-prejudge-prepare", _prepare_launch, locations, executables, roots)
+    validity.require_valid()
+    if prepared is None:
         return None
-    for key in tuple(env):
-        if key in {"BASH_ENV", "ENV"} or key.startswith("BASH_FUNC_"):
-            del env[key]
+    env, snapshot = prepared
     return ApprovedShell(
         shell.name,
         source,
         owner,
-        env,
+        MappingProxyType(env),
         locations,
         roots,
         executables,
-        shell_path=shell.path,
-        shell_args=tuple(shell.args),
+        shell_path=shell_path,
+        shell_args=shell_args,
         snapshot=snapshot,
         validity=validity,
     )

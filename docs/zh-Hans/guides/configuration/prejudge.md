@@ -61,6 +61,7 @@ rules:
 只有当命令语法完整、不涉及敏感目标且**每一条可执行命令**都匹配 `ALLOW` 规则时，才会触发结构化放行：
 
 - 动态展开、重定向、通配符、多数控制流、包装命令（如 `command`、`env`、`time`、`eval`、子 Shell）以及改变目录的复合命令（如 `cd sub && git status`）均会 `DEFER` 到原有审批流程（原有只读快捷放行在 `DEFER` 后仍照常生效）。
+- 对于分隔符带引号且边界明确的 Bash here-document，Pre-Judge 将正文视为字面输入，仍会检查命令头和后续命令。
 - 符合条件的命令会以 `bash --noprofile --norc` 执行，并从子进程环境中移除 `BASH_ENV`、`ENV` 和 `BASH_FUNC_*`，因此依赖 Shell 启动脚本或继承函数的命令可能表现不同。
 - 如果 `PATH` 中包含相对路径或位于工作区内的目录（例如已激活的项目 `.venv`，或将用户主目录作为工作区），或目标可执行文件位于工作区内，结构化放行会被禁用（诊断中记为 `reason=untrusted_launch_context`）并回退到常规审批。请将可信程序和搜索目录放在智能体无法修改的位置。
 
@@ -78,4 +79,4 @@ rules:
 - **TUI**：在配置目录的 `logs/debug.log` 中搜索 `shadow route=`。
 - **ACP**：开启 `CHRYS_OTEL=true`（保持遥测端点和敏感数据采集未配置），在会话目录的 `otel/logs.jsonl` 中查看。
 
-日志中的 `policy_candidate` 表示规则本身是否匹配，`route` 表示最终是否符合结构化放行，`decoded_sensitive_target=true` 或 `unresolved_carrier=true` 表示发现敏感目标或无法确认的子命令来源（在 `enforce` 模式下会要求常规审批）。
+日志中的 `policy_candidate` 表示规则本身是否匹配，`route` 表示最终是否符合结构化放行，`decoded_sensitive_target=true` 或 `unresolved_carrier=true` 表示发现敏感目标或无法确认的子命令来源（在 `enforce` 模式下会要求常规审批）。`shell_review` 表示 Shell 命令需要审批的原因，`launch` 表示是否已准备好隔离启动，或仅在 Shadow 模式下进行预演。

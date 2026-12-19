@@ -8,6 +8,7 @@ import pytest
 
 from chrys.service.approval.safety_classifier import (
     ShellReviewReason,
+    _blank_source_spans,
     path_arg_may_access_sensitive_data,
     prejudge_source_may_access_sensitive_data,
     shell_arg_may_access_sensitive_data,
@@ -557,7 +558,16 @@ def test_review_p2_leading_redirection_source(command, expected):
     analysis = analyze(command)
     assert not analysis.executable_nodes
     assert analysis.unsupported == ("unsupported_input",)
-    assert prejudge_source_may_access_sensitive_data(command, shell_name="bash", missing_ast=True) is expected
+    assert prejudge_source_may_access_sensitive_data(command, shell_name="bash", analysis=analysis) is expected
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [((4, 8), (2, 6)), ((2, 8), (3, 5)), ((2, 8), (2, 8))],
+    ids=["overlapping-out-of-order", "nested", "duplicate"],
+)
+def test_blank_source_spans_preserves_newlines_and_later_offsets(spans):
+    assert _blank_source_spans("ab12\n345cd\nprintf later", spans) == "ab  \n   cd\nprintf later"
 
 
 def test_uncertified_child_source_preserves_approval_on_parser_failure(monkeypatch):

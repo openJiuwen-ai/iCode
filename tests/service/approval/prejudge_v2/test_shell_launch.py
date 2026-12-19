@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import shutil
+import threading
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
@@ -20,13 +21,14 @@ from chrys.foundation import guard
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse
+from chrys.foundation.models.execution_validity import ExecutionValidityLatch, PassExecutionBinding
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.platform import ShellInfo, get_platform
 from chrys.foundation.tool_result_metadata import TOOL_ERROR_KIND_METADATA_KEY
 from chrys.kernel.middleware import FunctionInvocationContext
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
-from chrys.service.approval.prejudge_v2 import Route, load_policy, route
+from chrys.service.approval.prejudge_v2 import Route, execution, load_policy, route
 from chrys.service.approval.prejudge_v2.execution import (
     ApprovalInvalidatedError,
     _trusted_locations,
@@ -43,7 +45,7 @@ from tests.support.symlinks import junction_or_skip, symlink_or_skip
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Mapping
 
     from chrys.kernel.tools import FunctionTool
 
@@ -156,8 +158,8 @@ async def test_certified_bash_source_uses_the_configured_shell(bash_tool, source
     original_launch = shell_module._shell_launch
     seen: list[tuple[str, ...]] = []
 
-    def capture(shell: ShellInfo, command: str, *, pipe: bool = False):
-        variants, env = original_launch(shell, command, pipe=pipe)
+    async def capture(shell: ShellInfo, command: str, *, pipe: bool = False):
+        variants, env = await original_launch(shell, command, pipe=pipe)
         seen.extend(variants)
         return variants, env
 
@@ -221,8 +223,8 @@ async def test_bash_startup_isolation_is_local_to_an_approved_call_and_retry(bas
     original_launch = shell_module._shell_launch
     observed: dict[str, tuple[list[tuple[str, ...]], dict[str, str]]] = {}
 
-    def capture(shell: ShellInfo, command: str, *, pipe: bool = False):
-        variants, env = original_launch(shell, command, pipe=pipe)
+    async def capture(shell: ShellInfo, command: str, *, pipe: bool = False):
+        variants, env = await original_launch(shell, command, pipe=pipe)
         observed[command] = (variants, env.copy())
         return variants, env
 
@@ -456,6 +458,135 @@ async def test_bash_approval_binding_is_cleared_on_interrupted_execution(bash_to
 
 
 @pytest.mark.parametrize(
+    ("blocked_check", "action"),
+    [
+        (1, "resume"),
+        (1, "cancel"),
+        (1, "invalidate"),
+        (2, "resume"),
+        (2, "cancel"),
+        (2, "invalidate"),
+        (2, "change-shell-args"),
+    ],
+    ids=[
+        "prepare-resume",
+        "prepare-cancel",
+        "prepare-invalidate",
+        "recheck-resume",
+        "recheck-cancel",
+        "recheck-invalidate",
+        "recheck-shell-args-changed",
+    ],
+)
+async def test_slow_launch_checks_keep_the_loop_responsive(bash_tool, blocked_check, action, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="chrys.service.agent_middleware.control.approval.prejudge")
+    source = "echo approved-source"
+    await _write_policy([{"argv_exact": source.split()}])
+    shell = replace(bash_tool.shell, args=bash_tool.shell.args.copy())
+    tool = ShellTools(SessionEnvironment.capture(), shell=shell).tools()[0]
+    context = FunctionInvocationContext(tool, {"command": source, "reason": "Check in-flight authorization"})
+    latch = ExecutionValidityLatch()
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    finished = asyncio.Event()
+    release = threading.Event()
+    original_snapshot = execution._launch_snapshot
+    checks = 0
+
+    def slow_snapshot(
+        locations: tuple[str, ...], env: Mapping[str, str], executables: tuple[str, ...], roots: tuple[str, ...]
+    ):
+        nonlocal checks
+        checks += 1
+        if checks != blocked_check:
+            return original_snapshot(locations, env, executables, roots)
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            if not release.wait(timeout=ENGINE_TURN_TIMEOUT):
+                raise AssertionError("The event loop did not release the launch check")
+            return original_snapshot(locations, env, executables, roots)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    monkeypatch.setattr(execution, "_launch_snapshot", slow_snapshot)
+    bindings = []
+    launches = []
+    original_argv = shell_module._shell_argv_variants
+
+    def record_argv(shell: ShellInfo, command: str, *, startup_args: tuple[str, ...] = ()):
+        launches.append(command)
+        return original_argv(shell, command, startup_args=startup_args)
+
+    monkeypatch.setattr(shell_module, "_shell_argv_variants", record_argv)
+
+    async def execute() -> None:
+        binding = isolated_shell_call.get()
+        assert binding is not None and binding.owner is asyncio.current_task()
+        bindings.append(binding)
+        context.result = await tool.invoke(context=context, skip_parsing=True)
+
+    async with _approval(tool) as (middleware, requests):
+        middleware.bind_pass(PassExecutionBinding(latch.validity))
+        task = asyncio.create_task(middleware.process(context, execute))
+        try:
+            await wait_for(lambda: entered.is_set() or task.done())
+            assert entered.is_set() and not finished.is_set() and not task.done()
+            assert not launches
+            assert len(bindings) == blocked_check - 1
+            if action == "cancel":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert not finished.is_set()
+            else:
+                if action == "invalidate":
+                    latch.invalidate("launch check invalidated")
+                if action == "change-shell-args":
+                    shell.args.append("-e")
+                release.set()
+                if action == "invalidate":
+                    with pytest.raises(asyncio.CancelledError, match="launch check invalidated"):
+                        await task
+                else:
+                    await task
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+            if entered.is_set():
+                await wait_for(finished.is_set)
+
+        assert not requests
+        assert all(not binding.active for binding in bindings)
+        assert "pre-judge evaluation failed" not in caplog.text
+        assert ("reason=invalidated" in caplog.text) is (blocked_check == 1 and action == "invalidate")
+        if action == "resume":
+            assert _stdout(context.result) == "approved-source"
+            assert len(launches) == 1 and bindings[0].issued
+            assert [entry["status"] for entry in middleware.drain_decisions()] == ["prejudge_approved"]
+        else:
+            assert not launches
+            assert all(not binding.issued for binding in bindings)
+            assert not middleware.drain_decisions()
+            if action == "change-shell-args":
+                assert "structured approval no longer binds this shell launch" in context.result
+
+
+async def test_bash_launch_permit_is_consumed_once(bash_tool):
+    source = "echo fixture"
+    approved = await prepare_shell(bash_tool.shell, source, ("echo",), ())
+    assert approved is not None and approved.owner is asyncio.current_task()
+    assert approved.claim(bash_tool.shell, source)
+    await approved.require_launch(bash_tool.shell, source)
+    assert approved.issued
+    assert not approved.claim(bash_tool.shell, source)
+    with pytest.raises(ApprovalInvalidatedError):
+        await approved.require_launch(bash_tool.shell, source)
+
+
+@pytest.mark.parametrize(
     ("source", "decision", "location"),
     [
         ("echo approved", Route.ALLOW, "outside"),
@@ -523,10 +654,10 @@ async def test_custom_shell_args_defer_before_launch(bash_tool, mode, caplog, mo
     normal_launch = shell_module._shell_launch
     launches = []
 
-    def record(shell: ShellInfo, command: str, *, pipe: bool = False):
+    async def record(shell: ShellInfo, command: str, *, pipe: bool = False):
         assert isolated_shell_call.get() is None
         launches.append((shell.args, command))
-        return normal_launch(shell, command, pipe=pipe)
+        return await normal_launch(shell, command, pipe=pipe)
 
     monkeypatch.setattr(shell_module, "_shell_launch", record)
     async with _approval(tool) as (middleware, requests):
@@ -597,7 +728,7 @@ async def test_case_insensitive_workspace_path_alias_defers(bash_tool, tmp_path,
     roots = (str(workspace),)
     assert _trusted_locations((str(alias),), roots) is None
     monkeypatch.setenv("PATH", str(alias))
-    assert prepare_shell(bash_tool.shell, "echo fixture", ("echo",), roots) is None
+    assert await prepare_shell(bash_tool.shell, "echo fixture", ("echo",), roots) is None
 
 
 async def test_explicit_workspace_executable_defers_and_unavailable_path_invalidates(bash_tool, tmp_path, monkeypatch):
@@ -609,14 +740,14 @@ async def test_explicit_workspace_executable_defers_and_unavailable_path_invalid
     await asyncio.to_thread(executable.touch)
     monkeypatch.setenv("PATH", str(directory))
     roots = (str(workspace),)
-    assert prepare_shell(bash_tool.shell, str(executable), (str(executable),), roots) is None
-    approved = prepare_shell(bash_tool.shell, "echo fixture", ("echo",), roots)
+    assert await prepare_shell(bash_tool.shell, str(executable), (str(executable),), roots) is None
+    approved = await prepare_shell(bash_tool.shell, "echo fixture", ("echo",), roots)
     assert approved is not None
     assert approved.claim(bash_tool.shell, "echo fixture")
     await asyncio.to_thread(directory.rmdir)
-    assert prepare_shell(bash_tool.shell, "echo fixture", ("echo",), roots) is not None
+    assert await prepare_shell(bash_tool.shell, "echo fixture", ("echo",), roots) is not None
     with pytest.raises(ApprovalInvalidatedError):
-        approved.require_launch(bash_tool.shell, "echo fixture")
+        await approved.require_launch(bash_tool.shell, "echo fixture")
 
 
 async def test_bash_approval_uses_realistic_path_with_missing_and_inert_entries(
@@ -632,7 +763,7 @@ async def test_bash_approval_uses_realistic_path_with_missing_and_inert_entries(
     source = "echo configured-bash"
     await _write_policy([{"argv_exact": source.split()}])
     roots = [str(workspace)]
-    assert prepare_shell(bash_tool.shell, source, ("echo",), tuple(roots)) is not None
+    assert await prepare_shell(bash_tool.shell, source, ("echo",), tuple(roots)) is not None
     tool = bash_tool.tools()[0]
     async with _approval(tool, workspace_roots=roots) as (middleware, requests):
         result = await _invoke(middleware, tool, source)
@@ -659,13 +790,13 @@ async def test_bash_path_tolerance_excludes_workspace_and_required_locations(bas
     source = "echo fixture"
     for path in ("", "relative", str(workspace), str(workspace / "missing" / "bin"), str(workspace_link / "missing")):
         monkeypatch.setenv("PATH", os.pathsep.join((str(outside), path)))
-        assert prepare_shell(bash_tool.shell, source, ("echo",), roots) is None
+        assert await prepare_shell(bash_tool.shell, source, ("echo",), roots) is None
     monkeypatch.setenv("PATH", str(outside))
     missing = str(outside / "missing")
     for required in (missing, str(outside)):
-        assert prepare_shell(replace(bash_tool.shell, path=required), source, ("echo",), roots) is None
-        assert prepare_shell(bash_tool.shell, required, (required,), roots) is None
-    assert prepare_shell(bash_tool.shell, source, ("echo",), (missing,)) is None
+        assert await prepare_shell(replace(bash_tool.shell, path=required), source, ("echo",), roots) is None
+        assert await prepare_shell(bash_tool.shell, required, (required,), roots) is None
+    assert await prepare_shell(bash_tool.shell, source, ("echo",), (missing,)) is None
 
     lstat = Path.lstat
 
@@ -676,7 +807,7 @@ async def test_bash_path_tolerance_excludes_workspace_and_required_locations(bas
 
     monkeypatch.setattr(Path, "lstat", uninspectable)
     monkeypatch.setenv("PATH", os.pathsep.join((str(outside), missing)))
-    assert prepare_shell(bash_tool.shell, source, ("echo",), roots) is None
+    assert await prepare_shell(bash_tool.shell, source, ("echo",), roots) is None
 
 
 @pytest.mark.parametrize("change", ["missing-created", "inert-replaced", "candidate-added", "ancestor-replaced"])

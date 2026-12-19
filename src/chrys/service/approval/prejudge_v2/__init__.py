@@ -20,17 +20,20 @@ import yaml
 from yaml.resolver import BaseResolver
 
 from chrys.service.approval.safety_classifier import (
+    AST_LITERAL_HEREDOC_PATTERN,
     BUSYBOX_SOURCE_CARRIER_APPLETS,
     PREJUDGE_SHELL_NAMES,
     busybox_applet_name,
     normalize_executable_name,
     prejudge_source_may_access_sensitive_data,
+    scan_heredoc_header_end,
     shell_argv_may_access_sensitive_data,
 )
 
 from ._analysis import Analysis as Analysis
 from ._analysis import CommandNode as CommandNode
-from ._analysis import covered
+from ._analysis import LiteralHeredoc, covered
+from ._analysis import SourceCoverage as SourceCoverage
 
 logger = logging.getLogger(__name__)
 
@@ -64,14 +67,23 @@ class Route(StrEnum):
     DEFER = "defer"
 
 
+_MATCH_DIAGNOSTIC_LIMIT = 32
+
+
+@dataclass(frozen=True, slots=True)
+class CommandMatch:
+    source_span: tuple[int, int]
+    rule_ids: tuple[str, ...]
+
+
 @dataclass(frozen=True, slots=True)
 class PreJudgeResult:
     route: Route
     reason_code: str
-    matched_rule_ids: tuple[str, ...]
-    matched_node_spans: tuple[tuple[int, int], ...]
+    matches: tuple[CommandMatch, ...]
     policy_id: str
     analysis_digest: str
+    matches_truncated: bool = False
     executables: tuple[str, ...] = ()
     sensitive: bool = False
     decoded_sensitive_target: bool = False
@@ -93,7 +105,6 @@ class Matcher:
 @dataclass(frozen=True, slots=True)
 class Rule:
     id: str
-    effect: Literal[Route.ALLOW]
     match: Matcher
 
 
@@ -178,6 +189,8 @@ _HORIZONTAL = b" \t"
 _LAYOUT = b" \t\n"
 _CONTROL = re.compile(rb"[^\x20-\x7e\t\n]")
 _ESCAPED_LAYOUT = re.compile(rb"\\[ \t\n]")
+# The AST redirect span includes an optional file descriptor before the opener.
+_QUOTED_HEREDOC = re.compile(rb"[0-9]*" + AST_LITERAL_HEREDOC_PATTERN.encode("ascii"))
 _CONTAINER_PUNCTUATION = {
     "program": {b";"},
     "list": {b"&&", b"||"},
@@ -344,12 +357,35 @@ def _bash_word_shape(node: Any, data: bytes) -> bool:
     return True
 
 
-def _parse_command(node: Any, data: bytes) -> CommandNode:
-    text = data[node.start_byte : node.end_byte].decode("utf-8")
+def _end_before_fd_close(node: Any, data: bytes) -> int:
+    """Tree-sitter can attach the zero in 0<&- or 0>&- to the previous command or redirect."""
+    end = node.end_byte
+    if data[end - 1 : end + 3] not in {b"0<&-", b"0>&-"} or node.child_count < 2:
+        return end
+    previous, zero = node.children[-2:]
+    following = node.next_sibling
+    if (
+        zero.type == "number"
+        and zero.start_byte == end - 1
+        and previous.end_byte < zero.start_byte
+        and following is not None
+        and following.type == "file_redirect"
+        and following.start_byte == end
+        and following.end_byte == end + 3
+    ):
+        return previous.end_byte
+    return end
+
+
+def _parse_command(node: Any, data: bytes, heredoc_arguments: list[Any] | None) -> CommandNode:
+    command_end = _end_before_fd_close(node, data)
+    end = heredoc_arguments[-1].end_byte if heredoc_arguments else command_end
+    text = data[node.start_byte : end].decode("utf-8")
     head = node.child_by_field_name("name")
     if head is None:
         return CommandNode((node.start_byte, node.end_byte), None, (), text)
-    children = node.children
+    argv_children = node.children if command_end == node.end_byte else node.children[:-1]
+    children = argv_children + (heredoc_arguments or [])
     complete = bool(children and children[0].id == head.id and covered(node, data, _HORIZONTAL))
     prefix: list[str] = []
     trailing_literals: list[str] = []
@@ -358,7 +394,7 @@ def _parse_command(node: Any, data: bytes) -> CommandNode:
         if (
             not word.is_named
             or word.type not in _QUOTED
-            or node.field_name_for_child(index) != field
+            or (index < len(argv_children) and node.field_name_for_child(index) != field)
             or (index and word.start_byte <= children[index - 1].end_byte)
             or not _bash_word_shape(word, data)
         ):
@@ -373,12 +409,118 @@ def _parse_command(node: Any, data: bytes) -> CommandNode:
         else:
             trailing_literals.append(token)
     return CommandNode(
-        (node.start_byte, node.end_byte),
-        tuple(prefix) if complete else None,
+        (node.start_byte, end),
+        tuple(prefix) if complete and heredoc_arguments is not None else None,
         tuple(prefix),
         text,
         tuple(trailing_literals),
     )
+
+
+def _simple_file_redirect(node: Any, data: bytes) -> bool:
+    if node.type != "file_redirect" or not covered(node, data, _HORIZONTAL):
+        return False
+    end = _end_before_fd_close(node, data)
+    if any(child.type in {">&-", "<&-"} for child in node.children):
+        return re.fullmatch(rb"[0-9]*[<>]&-", data[node.start_byte : end]) is not None
+    # The grammar also labels arguments after a redirect as destinations.
+    destinations = node.children_by_field_name("destination")
+    if end != node.end_byte:
+        destinations = destinations[:-1]
+    if len(destinations) != 1 or not _bash_word_shape(destinations[0], data):
+        return False
+    destination = destinations[0]
+    return _literal_word(data[destination.start_byte : destination.end_byte].decode("ascii")) is not None
+
+
+def _heredoc_file_redirects(node: Any) -> list[Any]:
+    """Collect sibling redirects before the opener and nested redirects after it."""
+    return node.parent.children[1:-1] + node.children_by_field_name("redirect")
+
+
+def _command_suffix(node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc]) -> tuple[int, int] | None:
+    """Map a simple command's argv end to the end of its verified segment."""
+    command_end = _end_before_fd_close(node, data)
+    parent = node.parent
+    if parent is not None and parent.type in {"subshell", "negated_command"}:
+        expected = ["(", "command", ")"] if parent.type == "subshell" else ["!", "command"]
+        if parent.child_count != len(expected) or [child.type for child in parent.children] != expected:
+            return None
+        if not covered(parent, data, _HORIZONTAL):
+            return None
+        node = parent
+        parent = node.parent
+    if parent is None or parent.type != "redirected_statement":
+        return (command_end, node.end_byte) if node.type == "subshell" else None
+    if parent.children[0].id != node.id or not covered(parent, data, _HORIZONTAL):
+        return None
+    redirects = parent.children[1:]
+    if redirects and redirects[-1].id in heredocs:
+        # The fallback blanks the verified opener and body, leaving the file redirects.
+        redirects = _heredoc_file_redirects(redirects[-1])
+    if not redirects or not all(_simple_file_redirect(redirect, data) for redirect in redirects):
+        return None
+    return command_end, redirects[-1].end_byte
+
+
+def _literal_heredoc(node: Any, data: bytes, command: str) -> LiteralHeredoc | None:
+    """Require the AST and the physical lines to agree on the quoted body."""
+    children = node.children
+    if len(children) < 4:
+        return None
+    opener = next((child for child in children if child.type == "heredoc_start"), None)
+    body, end = children[-2:]
+    if opener is None or body.type != "heredoc_body" or body.children or end.type != "heredoc_end":
+        return None
+    opener_end = opener.end_byte
+    match = _QUOTED_HEREDOC.fullmatch(data, node.start_byte, opener_end)
+    if (
+        match is None
+        or opener_end >= len(data)
+        or data[opener_end] not in b" \t\n;&|()<>"
+        or data[end.end_byte : end.end_byte + 1] not in {b"", b"\n"}
+    ):
+        return None
+    # The first unquoted newline must follow the entire AST header, including
+    # any multiline arguments. analyze() has already established ASCII offsets.
+    header_end = scan_heredoc_header_end(command, opener_end)
+    if header_end is None or not children[-3].end_byte <= header_end < end.start_byte:
+        return None
+    body_start = header_end + 1
+    *lines, closing = data[body_start : end.end_byte].split(b"\n")
+    delimiter = match["qdelim"] or match["edelim"]
+    if match["tabs"]:
+        lines = [line.lstrip(b"\t") for line in lines]
+        closing = closing.lstrip(b"\t")
+    if closing != delimiter or delimiter in lines:
+        return None
+    return LiteralHeredoc((node.start_byte, opener_end), (body_start, end.end_byte))
+
+
+def _heredoc_arguments(node: Any, literal: LiteralHeredoc, data: bytes) -> list[Any] | None:
+    """Return verified header arguments, or None when the argv would be incomplete."""
+    statement = node.parent
+    if (
+        statement.children[-1].id != node.id
+        or not covered(statement, data, _HORIZONTAL)
+        or not all(_simple_file_redirect(child, data) for child in _heredoc_file_redirects(node))
+    ):
+        return None
+    offset = literal.redirect_span[1]
+    arguments = node.children_by_field_name("argument")
+    if not arguments:
+        return []
+    for argument in arguments:
+        if offset >= argument.start_byte or data[offset : argument.start_byte].strip(_HORIZONTAL):
+            return None
+        offset = argument.end_byte
+    header_end = literal.body_span[0] - 1
+    last = node.children[-3]  # Last header child before the verified body and terminator.
+    if last.type == "comment" and last.end_byte == header_end and last.start_byte > offset:
+        header_end = last.start_byte
+    if data[offset:header_end].strip(_HORIZONTAL):
+        return None
+    return arguments
 
 
 @lru_cache(maxsize=1)
@@ -391,19 +533,19 @@ def _language() -> Any:
 
 def analyze(command: str, *, dialect: str = "bash") -> Analysis:
     if dialect not in _BASH_DIALECTS:
-        return Analysis(False, False, (), ("unsupported_dialect",))
+        return Analysis(SourceCoverage.UNPARSED, (), ("unsupported_dialect",))
     try:
         data = command.encode("utf-8")
     except UnicodeError:
-        return Analysis(False, False, (), ("parse_error",))
+        return Analysis(SourceCoverage.UNPARSED, (), ("parse_error",))
     if len(data) > 65536:
-        return Analysis(False, False, (), ("limit_exceeded",))
+        return Analysis(SourceCoverage.UNPARSED, (), ("limit_exceeded",))
     if _CONTROL.search(data):
-        return Analysis(False, False, (), ("unsupported_input",))
+        return Analysis(SourceCoverage.UNPARSED, (), ("unsupported_input",))
     if _ESCAPED_LAYOUT.search(data):
-        return Analysis(False, False, (), ("line_continuation",))
+        return Analysis(SourceCoverage.UNPARSED, (), ("line_continuation",))
     if b'$"' in data:
-        return Analysis(False, False, (), ("locale_translation",))
+        return Analysis(SourceCoverage.UNPARSED, (), ("locale_translation",))
     try:
         from tree_sitter import Parser
     except ImportError as exc:
@@ -411,9 +553,13 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
     tree = Parser(_language()).parse(data)
     root = tree.root_node
     if root.has_error:
-        return Analysis(False, False, (), ("parse_error",))
+        return Analysis(SourceCoverage.UNPARSED, (), ("parse_error",))
     nodes: list[CommandNode] = []
     unsupported: list[str] = []
+    literal_heredocs: dict[int, LiteralHeredoc] = {}
+    command_suffixes: list[tuple[int, int]] = []
+    arithmetic_shift_spans: list[tuple[int, int]] = []
+    heredoc_arguments: dict[int, list[Any] | None] = {}
     if (data[: root.start_byte] + data[root.end_byte :]).strip(_LAYOUT):
         unsupported.append("unaccounted_source")
     pending = [(root, 0)]
@@ -422,7 +568,7 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
         node, depth = pending.pop()
         count += 1
         if count > 20000 or depth > 128:
-            return Analysis(True, False, tuple(nodes), ("limit_exceeded",))
+            return Analysis(SourceCoverage.PARTIAL, tuple(nodes), ("limit_exceeded",))
         if node.type in {"ERROR", "MISSING"} or node.is_missing:
             # Recovered syntax is not reliable executable evidence.
             continue
@@ -430,12 +576,29 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
             if node.has_error:
                 unsupported.append("parse_error")
                 continue
-            nodes.append(_parse_command(node, data))
+            nodes.append(_parse_command(node, data, heredoc_arguments.get(node.id, [])))
+            if (suffix := _command_suffix(node, data, literal_heredocs)) is not None:
+                command_suffixes.append(suffix)
             continue
         if node.type not in _CONTAINERS:
             unsupported.append(node.type)
         elif not covered(node, data, _LAYOUT):
             unsupported.append("unaccounted_source")
+        if node.type == "redirected_statement":
+            body = node.child_by_field_name("body")
+            for redirect in node.children_by_field_name("redirect"):
+                if (
+                    redirect.type != "heredoc_redirect"
+                    or (literal := _literal_heredoc(redirect, data, command)) is None
+                ):
+                    continue
+                literal_heredocs[redirect.id] = literal
+                if body is not None and body.type == "command":
+                    heredoc_arguments[body.id] = _heredoc_arguments(redirect, literal, data)
+        elif node.type == "binary_expression":
+            operator = node.child_by_field_name("operator")
+            if operator is not None and operator.type in {"<<", "<<="}:
+                arithmetic_shift_spans.append((operator.start_byte, operator.end_byte))
         allowed = _CONTAINER_PUNCTUATION.get(node.type, ())
         for child in reversed(node.children):
             if child.is_named:
@@ -447,9 +610,17 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
         unsupported.append("no_commands")
     if any(n.argv is None for n in nodes):
         unsupported.append("dynamic_word")
+    coverage = SourceCoverage.PARTIAL if unsupported else SourceCoverage.COMPLETE
     if any(_opaque(n.prefix) for n in nodes):
         unsupported.append("opaque_carrier")
-    return Analysis(not root.has_error, not unsupported, tuple(nodes), tuple(dict.fromkeys(unsupported)))
+    return Analysis(
+        coverage,
+        tuple(nodes),
+        tuple(dict.fromkeys(unsupported)),
+        literal_heredocs=tuple(literal_heredocs.values()),
+        command_suffixes=tuple(command_suffixes),
+        arithmetic_shift_spans=tuple(arithmetic_shift_spans),
+    )
 
 
 def _ensure_bash_parser() -> None:
@@ -503,7 +674,7 @@ def _compile_enabled_policy(content: dict[str, Any], mode: str) -> Policy:
         except _PolicyValidationError as exc:
             raise _PolicyValidationError(f"rule {position}: {exc}") from None
         seen.add(rid)
-        rules.append(Rule(rid, Route.ALLOW, matcher))
+        rules.append(Rule(rid, matcher))
     return Policy(mode, ident, tuple(rules))
 
 
@@ -580,30 +751,35 @@ def _opaque(argv: tuple[str, ...]) -> bool:
 def route(command: str, dialect: str, policy: Policy) -> PreJudgeResult:
     digest = _digest(command, dialect)
     if policy.mode == "off":
-        return PreJudgeResult(Route.DEFER, "off", (), (), policy.policy_id, digest)
+        return PreJudgeResult(Route.DEFER, "off", (), policy.policy_id, digest)
     analysis = analyze(command, dialect=dialect)
     if dialect not in _BASH_DIALECTS:
         _warn_unsupported_dialect(dialect)
-    matched: list[str] = []
-    spans: list[tuple[int, int]] = []
+    matches: list[CommandMatch] = []
+    remaining_hits = _MATCH_DIAGNOSTIC_LIMIT
+    matches_truncated = False
     all_allowed = analysis.coverage_complete
     reason = analysis.unsupported[0] if analysis.unsupported else "unmatched_unit"
-    raw = prejudge_source_may_access_sensitive_data(
-        command, shell_name=dialect, missing_ast=not analysis.executable_nodes
-    )
+    raw = prejudge_source_may_access_sensitive_data(command, shell_name=dialect, analysis=analysis)
     raw_sensitive = raw is True
     argv_sensitive = False
     unresolved_carrier = raw is None
     for node in analysis.executable_nodes:
+        node_rule_ids: list[str] = []
         allowed = False
         for rule in policy.rules:
             # ALLOW requires complete argv, never only a static prefix.
             if _matches(rule.match, node):
-                matched.append(rule.id)
-                spans.append(node.source_span)
                 allowed = True
-        if not allowed:
-            all_allowed = False
+                if remaining_hits == 0:
+                    # Further matches on this node cannot change its coverage.
+                    matches_truncated = True
+                    break
+                node_rule_ids.append(rule.id)
+                remaining_hits -= 1
+        if node_rule_ids:
+            matches.append(CommandMatch(node.source_span, tuple(node_rule_ids)))
+        all_allowed &= allowed
         classified = shell_argv_may_access_sensitive_data(
             node.argv or node.prefix,
             shell_name=dialect,
@@ -618,15 +794,15 @@ def route(command: str, dialect: str, policy: Policy) -> PreJudgeResult:
         all_allowed = False
         reason = "sensitive_target" if sensitive else "unresolved_carrier"
     return PreJudgeResult(
-        Route.ALLOW if all_allowed else Route.DEFER,
-        "all_units_allowed" if all_allowed else reason,
-        tuple(matched),
-        tuple(spans),
-        policy.policy_id,
-        digest,
-        tuple(node.argv[0] for node in analysis.executable_nodes if node.argv) if all_allowed else (),
-        sensitive,
-        argv_sensitive and not raw_sensitive,
-        policy_candidate,
-        unresolved_carrier,
+        route=Route.ALLOW if all_allowed else Route.DEFER,
+        reason_code="all_units_allowed" if all_allowed else reason,
+        matches=tuple(matches),
+        policy_id=policy.policy_id,
+        analysis_digest=digest,
+        matches_truncated=matches_truncated,
+        executables=tuple(node.argv[0] for node in analysis.executable_nodes if node.argv) if all_allowed else (),
+        sensitive=sensitive,
+        decoded_sensitive_target=argv_sensitive and not raw_sensitive,
+        policy_candidate=policy_candidate,
+        unresolved_carrier=unresolved_carrier,
     )
