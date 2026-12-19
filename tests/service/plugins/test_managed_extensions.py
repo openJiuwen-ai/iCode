@@ -23,6 +23,7 @@ from chrys.service.plugins.resolver import resolve_effective_view, verify_manage
 from chrys.service.plugins.runtime import read_catalog
 from chrys.service.profiles.agents.schema import ToolsConfig
 from chrys.service.tools.packs import ToolBuild, assemble_extensions
+from tests.service.plugins._extensions import attach_conflicting_tools
 
 _MANIFEST = """\
 plugin_api: 1
@@ -599,27 +600,6 @@ async def test_new_session_rechecks_required_plugin_state_during_build(
         await host.shutdown()
 
 
-def _attach_conflicting_tools(tmp_path: Path, tool: str, consumer: str = "Code") -> None:
-    package = tmp_path / "package"
-    package.mkdir()
-    names = ["first", "second"] if tool == "check" else ["first"]
-    manifest = "plugin_api: 1\nid: acme/tools\nversion: 1.0.0\ncomponents:\n"
-    for name in names:
-        manifest += f"  extension/{name}: {{path: {name}.py, runtime: host, exports: {{tools: [{tool}]}}}}\n"
-        (package / f"{name}.py").write_text(
-            "from chrys.extensions import Extension, ToolContext\nextension = Extension()\n"
-            f"@extension.tool\nasync def {tool}(ctx: ToolContext) -> str:\n    'Check.'\n    return 'ok'\n",
-            encoding="utf-8",
-        )
-    (package / "icode.plugin.yaml").write_text(manifest, encoding="utf-8")
-    directory = get_platform().config_dir
-    plan, source = plan_install(directory, str(package), scope="user", inactive=True)
-    apply_plan(directory, plan, fetched_source=source, confirm_digest=plan.plan_digest)
-    edit = BindingEdit(consumer=consumer, attach=tuple(f"extensions=extension/{name}" for name in names))
-    change = plan_configure(directory, "acme/tools", scope="user", bindings=edit)
-    apply_plan(directory, change, confirm_digest=change.plan_digest)
-
-
 @pytest.mark.parametrize(
     ("target", "conflict"),
     [
@@ -667,7 +647,7 @@ async def test_session_transition_checks_plugin_state_before_discarding_history(
             update, source = plan_update(directory, "acme/check", scope="user")
             apply_plan(directory, update, fetched_source=source, confirm_digest=update.plan_digest)
         else:
-            await asyncio.to_thread(_attach_conflicting_tools, tmp_path, conflict)
+            await asyncio.to_thread(attach_conflicting_tools, tmp_path, conflict)
         if target == "clear":
             event = SessionClear(session_id=host.session_id)
         elif target == "new":
@@ -695,7 +675,7 @@ def test_rollback_only_reserves_active_web_tools(tmp_path: Path, name: str, targ
     from chrys.service.profiles.models.registry import ModelProfileRegistry
     from chrys.service.profiles.models.schema import ModelProfile
 
-    _attach_conflicting_tools(tmp_path, name, "Code" if target == "Code" else "chat:Code/sub_agents:Explore")
+    attach_conflicting_tools(tmp_path, name, "Code" if target == "Code" else "chat:Code/sub_agents:Explore")
     agents = AgentProfileRegistry()
     agents.load_builtins()
     code = agents.get("Code")
@@ -723,7 +703,7 @@ def test_rollback_only_reserves_registered_acp_tool_names(tmp_path: Path, monkey
     from chrys.service.profiles.agents.registry import AgentProfileRegistry
     from chrys.service.profiles.agents.schema import AcpAgentConfig, AgentProfile, SubAgentRef
 
-    _attach_conflicting_tools(tmp_path, "external")
+    attach_conflicting_tools(tmp_path, "external")
     agents = AgentProfileRegistry()
     agents.load_builtins()
     code = agents.get("Code")

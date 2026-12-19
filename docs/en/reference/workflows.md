@@ -30,7 +30,7 @@ Syntax errors, top-level exceptions, build validation failures, or a missing `wo
 
 ### File discovery
 
-A workflow is either a single `.py` file or a workflow folder containing an entry file of the same name (e.g., `code-review/code-review.py`). The workflow ID is the filename without `.py`, or the folder name—independent of the `WorkflowBuilder` title.
+A native workflow is either a single `.py` file or a workflow folder containing an entry file of the same name (e.g., `code-review/code-review.py`). The workflow ID is the filename without `.py`, or the folder name—independent of the `WorkflowBuilder` title.
 
 iCode searches these locations:
 
@@ -39,6 +39,9 @@ iCode searches these locations:
 | `.chrys/workflows/` in the current working directory | `workdir` |
 | Under the iCode config directory: `%APPDATA%\chrys\workflows\` (Windows); `~/.chrys/workflows/` (Linux/macOS) | `global` |
 | Built-in examples shipped with iCode | `builtin` |
+| Plugins enabled in the primary working directory | `plugin` |
+
+Use the full ID from `icode workflow list` for a [packaged workflow](../guides/extensions/plugins.md#package-a-workflow), such as `acme/review-kit:workflow/check`. It can coexist with a native workflow named `check`.
 
 When multiple workflows share an ID, the first readable one wins in this order:
 
@@ -232,8 +235,8 @@ agent(
 
 - `profile` matches in this order: ID → exact name → exact display name → case-insensitive name → case-insensitive display name; missing or ambiguous matches raise an error.
 - `model` matches in this order: ID → exact name → case-insensitive name; missing or ambiguous matches raise an error.
-- Workflow nodes and sub-agents cannot use plugin agents. Use Chat to run plugin agents with their bound MCP servers and extensions. Selecting a native model or separately enabling a sub-agent does not change this limit.
-- Workflows cannot use plugin models. If Chat uses one, choose a non-plugin model in **Run Settings** for nodes that rely on the workflow default. If the approval judge resolves to a plugin model, the workflow requests manual approval.
+- A packaged workflow resolves its declared agent and model aliases first. Other nodes can use authorized plugin profiles by qualified name. Each workflow uses the plugins enabled in its primary working directory.
+- Select the workflow default in **Run Settings**. Chat attachments do not carry over. Review the workflow bindings before running. If the approval judge resolves to a plugin model, the workflow requests manual approval.
 - Regular iCode agents resolve models in priority order:
   1. Explicit `model` argument to `agent()` (errors if unavailable).
   2. Model bound to the agent profile (falls back if missing).
@@ -614,7 +617,7 @@ List available workflows using [file discovery](#file-discovery) rules without e
 icode workflow list [--json]
 ```
 
-Text mode displays `ID`, `Source`, `Title`, and `Path` (`-` for unknown titles; custom titles come from saved trust records). `--json` outputs an object with a `workflows` array containing `id`, `source` (`builtin`/`global`/`workdir`), `layout` (`file`/`package`), `title`, and `path`. Warnings for skipped files go to stderr.
+Text mode displays `ID`, `Source`, `Title`, and `Path` (`-` for unknown titles; custom titles come from saved trust records). `--json` outputs an object with a `workflows` array containing `id`, `source` (`builtin`/`global`/`workdir`/`plugin`), `layout` (`file`/`package`), `title`, and `path`. Warnings for skipped files go to stderr.
 
 ### `icode workflow validate`
 
@@ -684,7 +687,7 @@ Run a workflow and print its outputs.
 #### Arguments
 
 ```shell
-icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--timeout SECONDS] [--json] [-q]
+icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--confirm-bindings DIGEST] [--timeout SECONDS] [--json] [-q]
 ```
 
 | Argument | Description |
@@ -693,6 +696,7 @@ icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--timeou
 | `--input TEXT` | Input `WorkflowValue.text` for the start node, default `""` (see [Multi-line input](#multi-line-input)) |
 | `-s` / `--session` | Start a new run in an existing workflow session (does not resume prior runs); `<workflow-id>` must match the session's workflow |
 | `--trust` | Confirm trust for custom source and environment (not needed for built-ins) |
+| `--confirm-bindings DIGEST` | Confirm the plugin bindings shown by `--trust`. Plugins must also be enabled and authorized |
 | `--timeout SECONDS` | Overall run timeout in seconds (finite positive number); unlimited by default |
 | `--json` | Emit single-line JSON output |
 | `-q` / `--quiet` | Suppress progress logs on stderr while keeping warnings, errors, load output, output outside nodes, and final output |

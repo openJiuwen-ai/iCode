@@ -84,6 +84,19 @@ def test_workflow_validate_starts_guard_in_launch_folder(monkeypatch, tmp_path, 
     assert launches == [([*command, "--json"], "cli", (cwd,))]
 
 
+@pytest.mark.parametrize("command", ["plugin", "plugins"])
+def test_plugin_probe_sandbox_json(monkeypatch, command, capsys):
+    _user_settings("sandbox.files.enabled: true\n")
+
+    def missing():
+        raise LookupError("test guard unavailable")
+
+    monkeypatch.setattr(guard, "_load_process_guard", missing)
+    with pytest.raises(SystemExit):
+        app._enable_sandbox([command, "--", "test", "acme/kit", "mcp/git", "--json"])
+    assert json.loads(capsys.readouterr().err)["code"] == "sandbox_unavailable"
+
+
 def test_explicit_run_directory_overrides_saved_session_root(monkeypatch, tmp_path):
     _saved_session(tmp_path)
     selected = tmp_path / "selected"
@@ -124,6 +137,8 @@ def test_registered_workspace_overrides_stale_session_directory(monkeypatch, tmp
         ["--sandbox", "--version"],
         ["--sandbox", "--help"],
         ["workflow", "list"],
+        ["plugin", "install", "kit", "--scope", "user"],
+        ["plugins", "inspect", "kit"],
         ["workflow"],
         ["workflows", "--json"],
         ["workflow", "validate", "--help"],
@@ -145,6 +160,8 @@ def test_information_commands_do_not_require_guard(monkeypatch, argv):
     "argv",
     [
         ["workflow", "validate", "example.py"],
+        ["plugin", "test", "acme/kit", "mcp/git"],
+        ["plugins", "--", "test", "acme/kit", "workflow/review"],
         ["workflow", "run", "example"],
         ["run", "-a", "Code", "--", "--help"],
         ["run", "-qahelp", "--", "-qh"],

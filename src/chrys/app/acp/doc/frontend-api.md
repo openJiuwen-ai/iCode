@@ -455,6 +455,34 @@ A sub-agent pauses only for a client that declared `subAgentPause` (see
 | `settings/reload` | `sessionId`, optional `scope` | Reload registries + soft-restart. Awaits the rebuild: a failed reload returns an error, success pushes `chrys/runtime_update`. Without `scope` (also what `session/set_config_option` runs) it returns `{}`, and an MCP server whose configuration is unchanged keeps its connection. `scope: "full"` is described below; any other `scope` is an invalid-params error. |
 | `mcp/test` | `server` | One-shot HTTP MCP connection test. Client-supplied stdio is rejected. |
 
+### Plugin management
+
+Check `agentCapabilities._meta.chrys.plugins` for `{"version": 1, "method": "chrys/plugins", "test": true}`.
+All requests to `chrys/plugins` require an active `sessionId`. The session supplies
+the primary directory for local sources and execution.
+
+1. Send `{"sessionId":"…","action":"preview","argv":["install","./kit","--scope","workdir"]}`.
+   Pass each CLI argument separately, omitting the command prefix. Reads
+   (`list`, `show`, `inspect`, `plan`) return `{result}`. A `plan` previews
+   installation without issuing a confirmation handle. For changes (`install`,
+   `enable`, `disable`, `configure`, `update`, `rollback` or `uninstall`)
+   specify `--scope workdir` or `--scope user`. Leave out directory selectors,
+   `--out` and `--confirm`.
+2. Changes and tests return `{handle, purpose, digest, preview}`. Display the
+   preview, including the target, grants and diagnostics. After user confirmation
+   send `{sessionId, action: purpose, handle, digest}`. The `apply` response
+   contains `receipt`. Use `["show","--receipt","<digest>"]` to recover a receipt.
+   To discard a preview send `{sessionId, action: "cancel", handle}`.
+3. For a separate dynamic test preview `["test","acme/kit","mcp/git"]` or
+   `["test","acme/kit","workflow/review"]`. Confirming with action `test`
+   returns the probe result. It can connect to MCP and list tools or load
+   a workflow graph without running nodes.
+
+A handle is valid for five minutes on the same connection, session and directory.
+Confirmation consumes it once. A later change or test preview replaces it.
+Session cancellation and closure also invalidate it. Plugin errors include a
+machine-readable code and diagnostics in the JSON-RPC error data.
+
 ### Model discovery
 
 Call `_providers/models/list` on the wire when `initialize` advertises

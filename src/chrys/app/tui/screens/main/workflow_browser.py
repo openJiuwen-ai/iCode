@@ -36,7 +36,9 @@ from chrys.orchestration.workflows.preview import (
     WorkflowPreview,
     WorkflowPreviewError,
     WorkflowTrustDeclined,
+    bind_preview,
 )
+from chrys.service.profiles.models.resolver import is_managed_model_id
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -60,6 +62,15 @@ class DraftSettings:
 class LoadedPreview:
     preview: WorkflowPreview
     catalog: WorkflowCatalog
+    model: WorkflowModelSelection | None = None
+    managed_models: tuple[WorkflowModelSelection, ...] = ()
+    model_error: str = ""
+
+    def needs_binding_review(self, model: WorkflowModelSelection | None) -> bool:
+        return self.model != model and (
+            bool(self.model_error or self.preview.binding_digest)
+            or any(choice and is_managed_model_id(choice.profile_id) for choice in (self.model, model))
+        )
 
 
 class WorkflowBrowser:
@@ -130,8 +141,9 @@ class WorkflowBrowser:
             from chrys.service.workflows.admission import AdmissionError
 
             try:
-                nodes = await preview_bindings(
+                admitted = await preview_bindings(
                     loaded.preview.manifest,
+                    workflow=loaded.preview.source.route,
                     workspace=workspace,
                     selected=model,
                     agent_registry=registry,
@@ -139,6 +151,7 @@ class WorkflowBrowser:
                     settings_handle=handle,
                     startup=startup,
                 )
+                nodes = admitted.resolved_nodes()
             except AdmissionError:
                 nodes = []
             if (
@@ -329,7 +342,7 @@ class WorkflowBrowser:
 
     def delete_selected(self) -> None:
         row = self._picker.selection.selected_row() if self._picker is not None else None
-        if row is None or row.source.source_kind == "builtin":
+        if row is None or row.source.source_kind in ("builtin", "plugin"):
             return
         if self._delete_busy(row):
             self.host.show_error(text.DELETE_ACTIVE.bind())
@@ -454,7 +467,7 @@ class WorkflowBrowser:
                     bus=self.host.services.bus,
                 )
                 try:
-                    preview = await self._load_confirmed_preview(
+                    candidate = await self._load_preview(
                         catalog,
                         loaded.preview.source.workflow_id,
                         current,
@@ -471,7 +484,7 @@ class WorkflowBrowser:
                     return False
                 self.draft = replace(self.draft, workspace=workspace, follows_workspace=not bind_workspace)
                 self._catalog = catalog
-                self._show_preview(preview, catalog)
+                self._show_preview(candidate)
             else:
                 self.draft = replace(self.draft, workspace=workspace, follows_workspace=not bind_workspace)
             return True
@@ -480,7 +493,7 @@ class WorkflowBrowser:
                 self._workspace_task = None
                 self.host.request_refresh()
 
-    async def _load_confirmed_preview(
+    async def _load_preview(
         self,
         catalog: WorkflowCatalog,
         workflow_id: str,
@@ -489,13 +502,13 @@ class WorkflowBrowser:
         expected_identity: WorkflowIdentity | None = None,
         request_id: str = "",
         input_dialog: WorkflowInputDialog | None = None,
-    ) -> WorkflowPreview:
+    ) -> LoadedPreview:
         source_approved = False
 
         async def authorize(inspection: WorkflowInspection) -> bool:
             nonlocal source_approved
             self.host.feedback.close_loading()
-            source_approved = await self._confirm(inspection, catalog, current, input_dialog=input_dialog)
+            source_approved = await self._confirm(inspection, current, input_dialog=input_dialog)
             if source_approved and request_id:
                 self.host.feedback.show_loading(
                     title=text.LOAD_WORKFLOW.bind(name=workflow_id),
@@ -514,29 +527,76 @@ class WorkflowBrowser:
         if not current():
             raise WorkflowTrustDeclined
         self.host.feedback.close_loading()
-        if source_approved:
-            # The user authorized these exact bytes before loading; pin the resulting facts.
-            await asyncio.to_thread(catalog.confirm, preview)
-        elif not await self._confirm(preview, catalog, current, input_dialog=input_dialog):
+        candidate = LoadedPreview(preview, catalog, self.host.model)
+        handle = self.host.services.settings_handle
+        registry = self.host.services.agent_registry
+        if (
+            handle is not None
+            and registry is not None
+            and (preview.source.plugin or await asyncio.to_thread(catalog.has_plugins))
+        ):
+            from chrys.orchestration.workflows.settings import preview_bindings
+            from chrys.service.plugins.runtime import profile_catalog
+            from chrys.service.profiles.models.schema import is_model_profile_selectable
+            from chrys.service.workflows.admission import REJECT_MODEL_UNRESOLVABLE, AdmissionError
+
+            try:
+                admitted = await preview_bindings(
+                    preview.manifest,
+                    workspace=WorkspaceSnapshot(str(catalog.workdir)),
+                    selected=self.host.model,
+                    agent_registry=registry,
+                    model_registry=self.host.services.model_registry,
+                    settings_handle=handle,
+                    startup=self.startup_settings or handle.loaded,
+                    workflow=preview.source.route,
+                )
+            except AdmissionError as exc:
+                if exc.code != REJECT_MODEL_UNRESOLVABLE or self.host.session_id:
+                    raise WorkflowPreviewError(exc.code, exc.message) from exc
+                # Let the draft picker repair a missing default. No graph can be approved until it resolves.
+                candidate = replace(candidate, model_error=exc.message)
+                plugins = await asyncio.to_thread(profile_catalog, catalog.workdir)
+            else:
+                preview = bind_preview(preview, admitted)
+                plugins = admitted.catalog
+            if plugins and not self.host.session_id:
+                candidate = replace(
+                    candidate,
+                    managed_models=tuple(
+                        WorkflowModelSelection(model.id, model.name, model.model_id)
+                        for model in plugins.models.values()
+                        if is_model_profile_selectable(model)
+                    ),
+                )
+        if not current():
             raise WorkflowTrustDeclined
-        return preview
+        if candidate.model_error:
+            return candidate
+        candidate = replace(candidate, preview=preview)
+        if preview.source.source_kind == "builtin" and not preview.binding_digest:
+            return candidate
+        if not source_approved or preview.binding_digest:
+            confirmed = await asyncio.to_thread(lambda: catalog.ledger().is_confirmed(preview.ledger_entry()))
+            if confirmed and not source_approved:
+                return candidate
+            if not confirmed and not await self._confirm(preview, current, input_dialog=input_dialog):
+                raise WorkflowTrustDeclined
+        # Fresh source approval must supersede a newer cross-directory record even for an already reviewed binding.
+        if not current():
+            raise WorkflowTrustDeclined
+        await asyncio.to_thread(catalog.confirm, preview)
+        return candidate
 
     async def _confirm(
         self,
         preview: WorkflowPreview | WorkflowInspection,
-        catalog: WorkflowCatalog,
         current: Callable[[], bool],
         *,
         input_dialog: WorkflowInputDialog | None = None,
     ) -> bool:
         if not current():
             return False
-        if isinstance(preview, WorkflowPreview):
-            confirmed = await asyncio.to_thread(lambda: catalog.ledger().is_confirmed(preview.ledger_entry()))
-            if not current():
-                return False
-            if preview.source.source_kind == "builtin" or confirmed:
-                return True
         accepted = asyncio.get_running_loop().create_future()
 
         def answered(value: bool | None) -> None:
@@ -557,11 +617,7 @@ class WorkflowBrowser:
             self.host.feedback.pending_action = present
             self.host.request_refresh()
         try:
-            if not await accepted or not current():
-                return False
-            if isinstance(preview, WorkflowPreview):
-                await asyncio.to_thread(catalog.confirm, preview)
-            return current()
+            return bool(await accepted) and current()
         finally:
             self._dismiss_confirmation()
 
@@ -664,7 +720,7 @@ class WorkflowBrowser:
             return self.preview_flow.current(token) and self.host.workflow_mode and self.host.panel.is_attached
 
         try:
-            preview = await self._load_confirmed_preview(
+            candidate = await self._load_preview(
                 catalog,
                 workflow_id,
                 current,
@@ -673,14 +729,14 @@ class WorkflowBrowser:
             )
             if not current():
                 return
-            if selection is not None and selection.identity != preview.source.identity:
+            if selection is not None and selection.identity != candidate.preview.source.identity:
                 self.host.feedback.notify(text.SESSION_LOCKED.bind())
                 return
             self.host.feedback.close_loading()
 
             def show() -> None:
                 if current():
-                    self._show_preview(preview, catalog)
+                    self._show_preview(candidate)
                     if input_text is not None:
                         self.host.run_control.start(input_text)
 
@@ -709,13 +765,15 @@ class WorkflowBrowser:
                 self.host.panel.end_preview()
                 self.host.request_refresh()
 
-    def _show_preview(self, preview: WorkflowPreview, catalog: WorkflowCatalog) -> None:
+    def _show_preview(self, candidate: LoadedPreview) -> None:
+        preview = candidate.preview
         if self.loaded is None or self.loaded.preview.source.identity != preview.source.identity:
             self.host.run_control.clear_input()
-        self.loaded = LoadedPreview(preview, catalog)
+        self.loaded = candidate
         panel = self.host.panel
         panel.show_preview(preview, run_id=panel.run_id)
-        self.refresh_preview_models()
+        if not preview.resolved_nodes and panel.definition.agents and not candidate.model_error:
+            self.refresh_preview_models()
         self.host.session_view.content.reset()
         self.check_preview(force=True)
         self.host.session_view.content.view_changed()

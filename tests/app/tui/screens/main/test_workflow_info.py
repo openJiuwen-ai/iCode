@@ -153,6 +153,12 @@ async def test_info_uses_selected_runs_saved_environment_and_discards_late_reads
                 "python_version": f"3.9.{number}",
                 "executable": f"/saved/[literal]/{number}/python",
             }
+            if number == 1:
+                spec["plugin_bindings"] = {
+                    "workspace": "/saved/workdir",
+                    "root": None,
+                    "components": {"hooks": ["acme/review:hook/check"]},
+                }
             spec_path.write_text(json.dumps(spec))
         await save_workflow_session(state_store, session_id, project)
         await main._workflow.session_view.restore_session(session_id, run_ids[0])
@@ -178,7 +184,14 @@ async def test_info_uses_selected_runs_saved_environment_and_discards_late_reads
             await main._workflow.session_view.select_run(run_ids[1])
             info = main._workflow_panel.query_one(WorkflowInfo)
             # New data recomposes the view, and its sections mount one after another.
-            expected = {"/saved/[literal]/1/python", "Archived 1", "3.9.1", "e" * 64}
+            expected = {
+                "/saved/[literal]/1/python",
+                "Archived 1",
+                "3.9.1",
+                "e" * 64,
+                "/saved/workdir",
+                "acme/review:hook/check",
+            }
             await wait_for(
                 lambda: expected <= set(_values(info)) and bool(info.query("#workflow-info-nodes")), pilot=pilot
             )
@@ -189,6 +202,7 @@ async def test_info_uses_selected_runs_saved_environment_and_discards_late_reads
                 await asyncio.gather(*tasks)
             assert info.data is not None and info.data.title == "Archived 1"
             assert info.data.interpreter == "/saved/[literal]/1/python"
+            assert info.query_one(Collapsible).collapsed
             await select_workflow_view(main, pilot, "code")
             await select_workflow_view(main, pilot, "info")
             assert read.call_count == 2  # Successful reads are reused when switching tabs.

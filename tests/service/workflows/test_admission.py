@@ -118,7 +118,7 @@ def test_a_node_level_model_overrides_the_profile_binding() -> None:
 
 
 @pytest.mark.parametrize("source", ["default", "agent", "node", "child", "missing-child"])
-def test_plugin_model_is_rejected_before_workflow_execution(source: str) -> None:
+def test_plugin_model_is_rejected_without_a_workflow_directory(source: str) -> None:
     from chrys.service.profiles.models.schema import BoundModelProfile
     from chrys.service.workflows.model_selection import resolve_workflow_model
 

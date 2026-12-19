@@ -29,7 +29,6 @@ from chrys.app.tui.widgets.workflow import text
 from chrys.app.tui.workspace_text import MORE_REFERENCE_FOLDERS, display_folder, tooltip_folders
 from chrys.foundation.models.workflow_session import WorkflowModelSelection
 from chrys.service.profiles.models.resolver import is_managed_model_id
-from chrys.service.profiles.models.schema import is_model_profile_selectable
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult
@@ -37,7 +36,6 @@ if TYPE_CHECKING:
     from chrys.app.tui.i18n import LocaleController
     from chrys.app.tui.screens.dialogs.file_picker import RecentPaths
     from chrys.foundation.i18n import MessageRef
-    from chrys.service.profiles.models.registry import ModelProfileRegistry
 
 
 @dataclass(frozen=True)
@@ -50,6 +48,7 @@ class WorkflowInputContext:
     can_change_directory: bool
     directory_notice: MessageRef | None = None
     reference_directories: tuple[str, ...] = ()
+    models: tuple[WorkflowModelSelection, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -71,7 +70,6 @@ class WorkflowInputDialog(BaseDialog[WorkflowInputResult]):
         change_directory: Callable[[str], Awaitable[WorkflowInputContext | None]] | None = None,
         recent_paths: RecentPaths | None = None,
         model: WorkflowModelSelection | None = None,
-        model_registry: ModelProfileRegistry | None = None,
         locale_controller: LocaleController | None = None,
     ) -> None:
         super().__init__(dismiss_on_backdrop=False)
@@ -81,27 +79,21 @@ class WorkflowInputDialog(BaseDialog[WorkflowInputResult]):
         self._recent_paths = recent_paths
         self._changing_directory = False
         self._locale = locale_controller
-        if model is not None and is_managed_model_id(model.profile_id):
-            model = None
         self._model = model
-        self._profiles = (
-            [
-                profile
-                for profile in model_registry.list_profiles(include_managed=False)
-                if is_model_profile_selectable(profile)
-            ]
-            if model_registry is not None
-            else []
-        )
-        self._initial_model = next(
-            (
-                profile.id
-                for profile in self._profiles
-                if model is not None
-                and (profile.id, profile.name, profile.model_id) == (model.profile_id, model.name, model.model_id)
-            ),
-            "",
-        )
+
+    @property
+    def _initial_model(self) -> str:
+        return self._model.profile_id if self._model and self._model in self._input_context.models else ""
+
+    def _model_options(self) -> list[tuple[Content, str]]:
+        models = [(Content.from_text(p.name, markup=False), p.profile_id) for p in self._input_context.models]
+        if self._model is not None and not self._initial_model:
+            label = self._model.name
+            # A different directory may expose the same plugin route under a different profile ID.
+            if models and is_managed_model_id(self._model.profile_id):
+                label = text.render(text.SELECT_MODEL.bind(), self._locale)
+            models.insert(0, (Content.from_text(label, markup=False), ""))
+        return models
 
     def compose(self) -> ComposeResult:
         with Vertical(id="workflow-input-dialog") as container:
@@ -113,20 +105,17 @@ class WorkflowInputDialog(BaseDialog[WorkflowInputResult]):
                 yield Static(id="workflow-input-description")
                 with Vertical(classes="workflow-input-section") as settings:
                     settings.border_title = Text(text.render(text.RUN_SETTINGS.bind(), self._locale))
-                    models = [(Content.from_text(profile.name, markup=False), profile.id) for profile in self._profiles]
-                    if self._model is not None and not self._initial_model:
-                        models.insert(0, (Content.from_text(self._model.name, markup=False), ""))
                     with Horizontal(id="workflow-input-model-row", classes="workflow-input-setting"):
                         yield Static(
                             Text(text.render(text.MODEL_LABEL.bind(), self._locale)),
                             classes="workflow-input-setting-label",
                         )
                         yield Select(
-                            models,
+                            self._model_options(),
                             value=self._initial_model if self._model is not None else Select.NULL,
                             prompt=text.render(text.SELECT_MODEL.bind(), self._locale),
                             allow_blank=self._model is None,
-                            disabled=not self._profiles,
+                            disabled=not self._input_context.models,
                             id="workflow-input-model",
                         )
                     with Horizontal(classes="workflow-input-setting"):
@@ -235,7 +224,17 @@ class WorkflowInputDialog(BaseDialog[WorkflowInputResult]):
         try:
             context = await self._change_directory(path)
             if context is not None:
+                previous = self._input_context
                 self._input_context = context
+                if context.models != previous.models:
+                    picker = self.query_one(Select)
+                    selected = picker.value
+                    picker.set_options(self._model_options())
+                    picker.disabled = not context.models
+                    if any(p.profile_id == selected for p in context.models):
+                        picker.value = selected
+                    else:
+                        picker.value = self._initial_model if self._model else Select.NULL
                 self._refresh_context()
         except (OSError, ValueError) as exc:
             error.update(Text(str(exc)))

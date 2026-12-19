@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import secrets
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -578,8 +578,10 @@ def derive_data_domain(plugin_id: str, origin_canonical: str) -> str:
 @contextmanager
 def state_lock(config_dir: Path, *, timeout: float = _STATE_LOCK_TIMEOUT_SECONDS) -> Generator[None]:
     """Acquire the exclusive cross-process lock on ``plugins/state.lock``."""
-    ensure_owner_dir(plugins_root_dir(config_dir))
-    with FileLock(state_lock_path(config_dir), timeout=timeout):
+    with ExitStack() as stack:
+        with guard.host_storage():
+            ensure_owner_dir(plugins_root_dir(config_dir))
+            stack.enter_context(FileLock(state_lock_path(config_dir), timeout=timeout))
         yield
 
 
@@ -637,6 +639,7 @@ def load_state(config_dir: Path) -> PluginState:
     return PluginState()
 
 
+@guard.host_storage()
 def save_state_locked(config_dir: Path, state: PluginState) -> None:
     """Persist *state* atomically under ``state.lock``, updating ``state.json.bak`` first."""
     state.check_writable()

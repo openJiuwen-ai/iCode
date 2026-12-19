@@ -200,7 +200,7 @@ def _check_revisions(items: Sequence[ManagedExtension]) -> None:
             raise ValueError(f"{item.plugin_id} already loaded at another revision. Restart iCode.")
 
 
-def _prepare(items: Sequence[ManagedExtension], cwd: str, cancelled: threading.Event) -> None:
+def _prepare(items: Sequence[ManagedExtension], cwd: str, cancelled: threading.Event, *, workflow: bool) -> None:
     from chrys.service.plugins.runtime import read_catalog
 
     with _lock:
@@ -212,7 +212,7 @@ def _prepare(items: Sequence[ManagedExtension], cwd: str, cancelled: threading.E
             if cancelled.is_set():
                 return
             root, files = PluginStore(get_platform().config_dir).read_verified_tree(item.tree)
-            current = read_catalog(cwd)
+            current = read_catalog(cwd, workflow=workflow, required=True)
             if not any(item in entries for entries in current.extensions.values()):
                 raise ValueError("Plugin authorization changed before import. Reload the agent.")
             if cancelled.is_set():
@@ -221,12 +221,12 @@ def _prepare(items: Sequence[ManagedExtension], cwd: str, cancelled: threading.E
             _modules[key] = _import(item, root, files)
 
 
-async def prepare_extensions(items: Sequence[ManagedExtension], cwd: str) -> None:
+async def prepare_extensions(items: Sequence[ManagedExtension], cwd: str, *, workflow: bool = False) -> None:
     if not items:
         return
     cancelled = threading.Event()
     try:
-        await asyncio.to_thread(_prepare, items, cwd, cancelled)
+        await asyncio.to_thread(_prepare, items, cwd, cancelled, workflow=workflow)
     finally:
         cancelled.set()
 

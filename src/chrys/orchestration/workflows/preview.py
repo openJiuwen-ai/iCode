@@ -13,12 +13,13 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Final
 
 from chrys.foundation import guard
 from chrys.foundation.events.types import WorkflowRunRequest
+from chrys.foundation.models.plugins import canonical_sha256
 from chrys.foundation.models.workflow_session import WorkflowPins, WorkflowTarget
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.util.once_close import finish_close
@@ -35,7 +36,7 @@ from chrys.orchestration.workflows.worker_client import (
     WorkflowWorkerClient,
     load_diagnostics,
 )
-from chrys.service.workflows.admission import spec_digest
+from chrys.service.workflows.admission import AdmittedManifest, spec_digest
 from chrys.service.workflows.discovery import WORKFLOWS_DIR_NAME, WorkflowSource, read_entry_bytes
 from chrys.service.workflows.environment import (
     ByoPlan,
@@ -102,8 +103,7 @@ class WorkflowInspection:
     @classmethod
     def read(cls, source: WorkflowSource) -> WorkflowInspection:
         try:
-            request = parse_environment_request(source.source)
-            return cls(source, plan_environment(request, entry_path=Path(source.canonical_path)))
+            return cls(source, _environment_plan(source))
         except WorkflowEnvironmentError as exc:
             raise WorkflowPreviewError(PREVIEW_ENVIRONMENT_ERROR, _located(exc)) from exc
 
@@ -133,6 +133,13 @@ class WorkflowPreview:
     spec_digest: str
     workspace: Path
 
+    plugin_bindings: dict[str, Any] | None = None
+    resolved_nodes: tuple[dict[str, Any], ...] = ()
+
+    @property
+    def binding_digest(self) -> str:
+        return canonical_sha256(self.plugin_bindings) if self.plugin_bindings else ""
+
     def read_current_source(self) -> bytes:
         """Re-read the entry in the workspace this preview captured, even if chat is elsewhere."""
         with guard.current().workspace_reads((str(self.workspace),)):
@@ -148,7 +155,22 @@ class WorkflowPreview:
         return manifest_warnings(self.manifest)
 
     def ledger_entry(self) -> LedgerEntry:
-        return ledger_entry_for(self.source, self.load, self.spec_digest, self.environment, title=self.title)
+        return LedgerEntry(
+            title=self.title,
+            canonical_path=self.source.canonical_path,
+            source_kind=self.source.source_kind,
+            workflow_id=self.source.workflow_id,
+            entry_digest=self.source.source_digest,
+            manifest_digest=self.load.manifest_digest,
+            schema_version=self.manifest["schema_version"],
+            spec_digest=self.spec_digest,
+            environment_fingerprint=self.environment.environment_fingerprint,
+            # An unbound native workflow keeps its existing source, graph and environment trust across directories.
+            execution_scope=self.source.confirmation_scope(self.workspace)
+            if self.source.plugin or self.plugin_bindings
+            else "",
+            binding_digest=self.binding_digest,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,7 +185,10 @@ class PreparedWorkflow:
         return WorkflowRunRequest(
             target=self.target,
             pins=WorkflowPins(
-                preview.source.identity, preview.spec_digest, preview.environment.environment_fingerprint
+                preview.source.identity,
+                preview.spec_digest,
+                preview.environment.environment_fingerprint,
+                preview.binding_digest,
             ),
             input_text=input_text,
             request_id=request_id,
@@ -171,20 +196,20 @@ class PreparedWorkflow:
         )
 
 
-def ledger_entry_for(
-    source: WorkflowSource, load: LoadResult, digest: str, environment: PreparedEnvironment, *, title: str
-) -> LedgerEntry:
-    return LedgerEntry(
-        title=title,
-        canonical_path=source.canonical_path,
-        source_kind=source.source_kind,
-        workflow_id=source.workflow_id,
-        entry_digest=source.source_digest,
-        manifest_digest=load.manifest_digest,
-        schema_version=load.manifest["schema_version"],
-        spec_digest=digest,
-        environment_fingerprint=environment.environment_fingerprint,
-    )
+def bind_preview(preview: WorkflowPreview, admitted: AdmittedManifest) -> WorkflowPreview:
+    pins = admitted.plugin_pins
+    root = preview.source.plugin
+    bindings = None
+    if root or pins:
+        bindings = {
+            "workspace": str(preview.workspace.resolve()),
+            "root": asdict(root) if root else None,
+            "nodes": pins,
+            "components": admitted.binding_summary,
+            "spec": preview.spec_digest,
+            "environment": preview.environment.environment_fingerprint,
+        }
+    return replace(preview, plugin_bindings=bindings, resolved_nodes=tuple(admitted.resolved_nodes()))
 
 
 def sdk_artifact_dir(config_dir: Path) -> Path:
@@ -201,16 +226,32 @@ async def materialize_runtime_sdk(config_dir: Path) -> SdkArtifact:
     return await asyncio.to_thread(materialize_sdk_artifact, sdk_artifact_dir(config_dir))
 
 
+def _environment_plan(source: WorkflowSource) -> EnvironmentPlan:
+    request = parse_environment_request(source.source)
+    if source.plugin:
+        request = replace(request, python=source.plugin.interpreter)
+    return plan_environment(request, entry_path=Path(source.canonical_path))
+
+
+def _worker_env(source: WorkflowSource) -> dict[str, str] | None:
+    if not source.plugin:
+        return None
+    return {
+        key: os.environ[key]
+        for key in ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL")
+        if key in os.environ
+    }
+
+
 async def prepare_workflow_environment(
     source: WorkflowSource, *, sdk: SdkArtifact, workspace: Path
 ) -> PreparedEnvironment:
     """Parse the file's environment request, choose the interpreter, and probe it."""
     try:
-        request = parse_environment_request(source.source)
-        plan = plan_environment(request, entry_path=Path(source.canonical_path))
+        plan = _environment_plan(source)
         reads = venv_read_paths(plan.interpreter) if isinstance(plan, ByoPlan) else ()
         with guard.current().launching_configured(reads=reads, workspace_roots=(str(workspace),)):
-            return await WorkflowEnvironmentManager(sdk_digest=sdk.digest).prepare(plan)
+            return await WorkflowEnvironmentManager(sdk_digest=sdk.digest).prepare(plan, env=_worker_env(source))
     except WorkflowEnvironmentError as exc:
         raise WorkflowPreviewError(PREVIEW_ENVIRONMENT_ERROR, _located(exc)) from exc
 
@@ -236,6 +277,8 @@ async def load_workflow(
         client = await WorkflowWorkerClient.launch(
             environment=environment,
             sdk=sdk,
+            env=_worker_env(source),
+            plugin_directory=str(Path(source.canonical_path).parent) if source.plugin else None,
             workspace=workspace,
             bytecode_cache=bytecode_cache,
             ask_handler=ask_handler,

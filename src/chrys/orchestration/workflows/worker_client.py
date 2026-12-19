@@ -392,6 +392,7 @@ class WorkflowWorkerClient:
         workspace: Path,
         bytecode_cache: Path,
         env: Mapping[str, str] | None = None,
+        plugin_directory: str | None = None,
         ask_handler: AskHandler | None = None,
         emit_handler: EmitHandler | None = None,
         host_path: Path = HOST_PATH,
@@ -412,7 +413,7 @@ class WorkflowWorkerClient:
             raise WorkerStartError(
                 f"Cannot prepare the workflow bytecode cache {str(bytecode_cache)!r}: {exc}"
             ) from exc
-        child_env = dict(os.environ)
+        child_env = {} if plugin_directory else dict(os.environ)
         child_env.update(env or {})
         child_env[BYTECODE_CACHE_ENV] = str(bytecode_cache)
         from chrys.foundation import guard
@@ -420,6 +421,8 @@ class WorkflowWorkerClient:
         try:
             # Its compiled bytecode: this worker's alone, no command the model starts may change it.
             reads = venv_read_paths(environment.executable) if environment.mode == "byo" else ()
+            if plugin_directory:
+                reads = (*reads, plugin_directory)
             with guard.current().launching_configured(
                 reads=reads, writes=[str(bytecode_cache)], workspace_roots=(str(workspace),)
             ):

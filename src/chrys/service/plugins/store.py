@@ -162,6 +162,7 @@ class PluginStore:
         ensure_owner_dir(self._root)
         ensure_owner_dir(self._store_dir)
 
+    @guard.host_storage()
     def promote_preview(self, digest: str) -> Path:
         """A saved plan may publish its cached tree only after confirmation."""
         live = self.tree_container(digest)
@@ -175,6 +176,7 @@ class PluginStore:
             self._read_tree(staged, digest)
             return self._publish_locked(staged, live, digest)
 
+    @guard.host_storage()
     def publish_tree(self, tree: CanonicalTree, *, preview: bool = False) -> Path:
         """Stage and verify a tree. A preview may reuse a live tree but never replace it."""
         self._ensure_store()
@@ -236,6 +238,7 @@ class PluginStore:
             if stage_dir.exists():
                 shutil.rmtree(stage_dir, ignore_errors=True)
 
+    @guard.host_storage()
     def put_blob(self, data: dict[str, Any]) -> str:
         """Persist an immutable credential-free JSON blob and return its SHA-256 digest."""
         ensure_owner_dir(self._root)

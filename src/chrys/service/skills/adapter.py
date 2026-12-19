@@ -44,6 +44,7 @@ from chrys.service.skills.runner import SubprocessScriptRunner
 
 if TYPE_CHECKING:
     from chrys.foundation.models.session_env import SessionEnvironment
+    from chrys.service.plugins.resolver import ManagedSkillEntry
     from chrys.service.profiles.agents.schema import SkillConfig, SkillsConfig
     from chrys.service.skills.discovery import SkillDiscoveryScope
 
@@ -312,8 +313,12 @@ def _load_managed_text_skills(
         if diag.severity == "error"
     )
 
+    return _managed_skills(view.skills), warnings
+
+
+def _managed_skills(entries: tuple[ManagedSkillEntry, ...]) -> list[Skill]:
     loaded: list[Skill] = []
-    for entry in view.skills:
+    for entry in entries:
         resources = [SkillResource(name=name, content=data) for name, data in entry.resources]
         loaded.append(
             Skill(
@@ -324,7 +329,7 @@ def _load_managed_text_skills(
                 plugin_pin=entry.pin,
             )
         )
-    return loaded, warnings
+    return loaded
 
 
 async def create_skills_provider(
@@ -335,6 +340,7 @@ async def create_skills_provider(
     workdir_skills_enabled: bool = False,
     discovery_scope: SkillDiscoveryScope | None = None,
     include_managed: bool = False,
+    managed_snapshot: tuple[ManagedSkillEntry, ...] = (),
 ) -> tuple[ChrysSkillsProvider | None, list[SkillProviderWarning]]:
     """Create a ChrysSkillsProvider from chrys SkillsConfig.
 
@@ -343,6 +349,7 @@ async def create_skills_provider(
         runtime: Optional ``SessionEnvironment`` used by the script runner as the
             default subprocess cwd when the agent does not supply ``cwd``.
         session_dir: Current session directory for recoverable script-output spills.
+        managed_snapshot: Fixed workflow skills, shared by its nodes and their children.
         workdir_skills_enabled: The user's ``workdir.skills_enabled`` setting;
             the working directory and workspace reference folders' ``.agents/skills`` load only when it is on.
         discovery_scope: Optional build-local initial file discovery. It is
@@ -374,7 +381,7 @@ async def create_skills_provider(
             inline_skills.append(skill)
             warnings.extend(inline_warnings)
 
-    managed_skills: list[Skill] = []
+    managed_skills = _managed_skills(managed_snapshot)
     if include_managed:
         from chrys.foundation.platform import get_platform
 
@@ -429,7 +436,7 @@ async def create_skills_provider(
             instruction_template=SKILLS_STATIC_PROMPT,
             script_runner=runner,
             warning_drain=tracker.drain,
-            include_managed=include_managed,
+            include_managed=include_managed or bool(managed_snapshot),
         )
     except Exception as exc:
         msg = f"Failed to initialize skills provider: {exc}"

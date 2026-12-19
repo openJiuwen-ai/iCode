@@ -35,7 +35,6 @@ from chrys.orchestration.workflows.preview import (
 from chrys.orchestration.workflows.settings import admission_settings
 from chrys.orchestration.workflows.worker_client import CapturedOutput, LoadDiagnostic, LoadNote
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
-from chrys.service.profiles.diagnostics import selectable_model_labels
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.workflows.admission import (
     REJECT_AGENT_PROFILE_MISSING,
@@ -609,10 +608,13 @@ def _check_graph(check: _Check, preview: WorkflowPreview) -> WorkflowSummary:
 
 async def _check_bindings(preview: WorkflowPreview, settings: Settings) -> None:
     agents, models = await asyncio.to_thread(_registries)
-    admitted_settings, _model = admission_settings(settings, None, models)
+    admitted_settings = admission_settings(settings, None, models)
     try:
-        admit_manifest(
+        await asyncio.to_thread(
+            admit_manifest,
             preview.manifest,
+            cwd=str(preview.workspace),
+            workflow=preview.source.route,
             agent_registry=agents,
             model_registry=models,
             settings=admitted_settings,
@@ -622,9 +624,9 @@ async def _check_bindings(preview: WorkflowPreview, settings: Settings) -> None:
     except AdmissionError as exc:
         hint = None
         if exc.code == REJECT_AGENT_PROFILE_MISSING:
-            hint = "agent profiles here: " + ", ".join(sorted(agents.list_names()))
+            hint = "agent profiles here: " + ", ".join(sorted(exc.available))
         elif exc.code == REJECT_MODEL_UNRESOLVABLE:
-            hint = _model_hint(models)
+            hint = _model_hint(exc.available)
         file, line, text = _site(preview, exc.node_id)
         raise _StageFailed(
             _error(
@@ -633,8 +635,7 @@ async def _check_bindings(preview: WorkflowPreview, settings: Settings) -> None:
         ) from exc
 
 
-def _model_hint(models: ModelProfileRegistry) -> str:
-    labels = selectable_model_labels(models.list_profiles())
+def _model_hint(labels: tuple[str, ...]) -> str:
     if not labels:
         return "set up a model profile on this machine"
     return "model= takes one of the model profiles here: " + ", ".join(labels)

@@ -12,6 +12,7 @@ from unittest.mock import create_autospec
 import pytest
 from textual.widgets import Select, Static
 
+from chrys.app.tui.screens.dialogs.workflow_confirm import WorkflowConfirmDialog
 from chrys.app.tui.screens.dialogs.workflow_input import WorkflowInputDialog
 from chrys.app.tui.screens.main.model_indicator import ModelIndicatorState
 from chrys.app.tui.widgets.chrome.status_bar import StatusBar
@@ -21,18 +22,20 @@ from chrys.foundation.events import types as events
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.models.execution import ExecutionSnapshot
 from chrys.foundation.models.workflow_session import WorkflowModelSelection
+from chrys.foundation.platform import get_platform
 from chrys.foundation.trajectory.ids import new_analytics_id
+from chrys.service.plugins.state import ensure_empty_state_initialized
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.state.workflow import WorkflowSessionState
 from chrys.service.workflows.layout import run_dir
 from chrys.service.workflows.store import RunHeader, RunSpec, WorkflowRunStore
-from tests.orchestration.workflows._hosting import make_profile, make_workdir, write_workflow
+from tests.orchestration.workflows._hosting import install_workflow_model, make_profile, make_workdir, write_workflow
 from tests.support.event_capture import capture_event_sequence
 from tests.support.tui_app_harness import make_chrys_app
-from tests.support.tui_helpers import click_when_settled
-from tests.support.waiting import wait_for
+from tests.support.tui_helpers import click_when_settled, rich_plain
+from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 
 from ._workflow_support import WorkflowEngine, dismiss_workflow_notice, open_workflow, switch_mode, workflow_selection
 
@@ -109,6 +112,8 @@ async def test_unset_workflow_model_waits_for_a_usable_chat_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chat_selector: str
 ) -> None:
     monkeypatch.chdir(workdir_workflow(tmp_path))
+    if chat_selector:
+        ensure_empty_state_initialized(get_platform().config_dir)
     agents, models = registries()
     if ":model/" in chat_selector:
         from chrys.service.profiles.models.schema import BoundModelProfile
@@ -141,11 +146,66 @@ async def test_unset_workflow_model_waits_for_a_usable_chat_model(
         assert workflow.model == MODEL_A
         assert workflow.browser.draft.model == MODEL_A
         graph = main._workflow_panel.query_one(WorkflowGraph)
-        assert graph.diagram is not None and MODEL_A.model_id in "\n".join(graph.diagram.rows)
+        await wait_for(
+            lambda: graph.diagram is not None and MODEL_A.model_id in "\n".join(graph.diagram.rows), pilot=pilot
+        )
         await switch_mode(main, pilot)
         main._set_active_model_profile_id(MODEL_B.profile_id)
         await switch_mode(main, pilot)
         assert workflow.model == MODEL_A
+
+
+async def test_draft_reviews_a_model_from_the_workflow_directory_before_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = workdir_workflow(tmp_path)
+    monkeypatch.chdir(project)
+    profile_id = install_workflow_model(tmp_path, project)
+    agents, models = registries()
+    bus = EventBus()
+    app = make_chrys_app(
+        tmp_path / "sessions",
+        settings=Settings(model_profile=MODEL_A.profile_id),
+        engine=WorkflowEngine(),
+        event_bus=bus,
+        model_registry=models,
+    )
+    async with app.run_test(size=(140, 44)) as pilot:
+        main = app._main_screen
+        assert main is not None
+        main._services.agent_registry = agents
+        await open_workflow(main, pilot, "review")
+        async with capture_event_sequence(bus, events.WorkflowRunRequest) as requests:
+            main._workflow.run_control.collect_input()
+            await wait_for(lambda: isinstance(app.screen, WorkflowInputDialog) and app.screen.is_mounted, pilot=pilot)
+            app.screen.query_one(Select).value = profile_id
+            await click_when_settled(pilot, "#workflow-input-start")
+            await wait_for(
+                lambda: isinstance(app.screen, WorkflowConfirmDialog) and app.screen.is_mounted,
+                pilot=pilot,
+                timeout=ENGINE_TURN_TIMEOUT,
+            )
+            assert not requests
+            bindings = app.screen.query_one("#workflow-info-bindings")
+            summary = " ".join(str(item.content) for item in bindings.query(Static))
+            assert "reviewer" in summary and "acme/kit:model/local" in summary
+            assert "node:reviewer" not in summary and "{" not in summary
+            assert "mock-local" in rich_plain(app.screen.query_one("#workflow-info-nodes", Static).content)
+            await click_when_settled(pilot, "#workflow-confirm-yes")
+            await wait_for(lambda: bool(requests), pilot=pilot)
+            request = requests[0]
+            assert request.target.model and request.target.model.profile_id == profile_id
+            assert request.pins and request.pins.binding_digest
+            await bus.publish(events.WorkflowRunRejected(request_id=request.request_id, error="test"))
+            await dismiss_workflow_notice(main, pilot, "test")
+
+        # A later unbound confirmation saw a different revision. Reapproving the old source must
+        # make it runnable even though its directory-specific binding is already confirmed.
+        catalog = main._workflow.browser.catalog
+        bound = main._workflow.browser.loaded.preview.ledger_entry()
+        catalog.ledger().confirm(replace(bound, execution_scope="", binding_digest="", entry_digest="0" * 64))
+        await open_workflow(main, pilot, "review")
+        assert catalog.ledger().recorded(bound.canonical_path, bound.source_kind, bound.execution_scope) == bound
 
 
 async def test_model_picker_is_workflow_local_and_locked_through_run_drain(
@@ -187,7 +247,9 @@ async def test_model_picker_is_workflow_local_and_locked_through_run_drain(
         assert not reloads
         assert workflow.model == MODEL_A
         graph = main._workflow_panel.query_one(WorkflowGraph)
-        assert graph.diagram is not None and MODEL_A.model_id in "\n".join(graph.diagram.rows)
+        await wait_for(
+            lambda: graph.diagram is not None and MODEL_A.model_id in "\n".join(graph.diagram.rows), pilot=pilot
+        )
         # Chat updates remain cached independently of the Workflow model.
         status.set_model(ModelIndicatorState("Chat changed", "", "select", "chat-next", True))
         assert workflow.model == MODEL_A

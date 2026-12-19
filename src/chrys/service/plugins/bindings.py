@@ -212,8 +212,8 @@ def model_target(profile: ModelProfile) -> dict[str, Any]:
     }
 
 
-def consumer_name(parent: str, child: str = "") -> str:
-    return f"chat:{parent}/sub_agents:{child}" if child else f"chat:{parent}"
+def consumer_name(parent: str, child: str = "", *, role: str = "chat") -> str:
+    return f"{role}:{parent}/sub_agents:{child}" if child else f"{role}:{parent}"
 
 
 def native_consumers(*, attaching: str = "") -> dict[str, dict[str, Any]]:
@@ -228,30 +228,31 @@ def native_consumers(*, attaching: str = "") -> dict[str, dict[str, Any]]:
             "Cannot read agent profiles to verify plugin attachments.", code="consumer_unavailable"
         ) from exc
     result = {}
-    for agent in agents.list_profiles():
+    for agent in agents.list_profiles(include_sub_agent_only=True):
         if agent.acp is not None:
             continue
         for child in [None, *agent.sub_agents.agents]:
             target = agents.get(child.profile) if child else agent
             if not target or target.acp is not None:
                 continue
-            name = consumer_name(agent.name, child.profile if child else "")
-            if not agent.id or not target.id:
-                if name == attaching:
-                    missing = agent if not agent.id else target
-                    raise ManifestError(
-                        f"Agent {missing.name!r} needs a stable ID before attachment. "
-                        "Start the TUI to migrate the agent YAML or add an explicit id.",
-                        code="invalid_binding",
-                    )
-                continue
-            result[name] = {
-                "root": name,
-                "hops": [],
-                "profile": target.id,
-                "parent": agent.id,
-                "slots": list(ATTACHMENTS),
-            }
+            for role in ("workflow",) if agent.sub_agent_only else ("chat", "workflow"):
+                name = consumer_name(agent.name, child.profile if child else "", role=role)
+                if not agent.id or not target.id:
+                    if name == attaching:
+                        missing = agent if not agent.id else target
+                        raise ManifestError(
+                            f"Agent {missing.name!r} needs a stable ID before attachment. "
+                            "Start the TUI to migrate the agent YAML or add an explicit id.",
+                            code="invalid_binding",
+                        )
+                    continue
+                result[name] = {
+                    "root": name,
+                    "hops": [],
+                    "profile": target.id,
+                    "parent": agent.id,
+                    "slots": list(ATTACHMENTS),
+                }
     return result
 
 
@@ -435,7 +436,7 @@ def edit_choices(
     _check(bool(change.consumer) == bool(change.attach), "Use --consumer and --attach together.")
     if change.attach:
         consumer = change.consumer
-        if not consumer.startswith("chat:"):
+        if not consumer.startswith(("chat:", "workflow:")):
             consumer = consumer_name(consumer)
         native = native_consumers(attaching=consumer).get(consumer)
         own = consumer.removeprefix(f"chat:{manifest.plugin_id}:")
@@ -473,7 +474,25 @@ def edit_choices(
     return Choices(inputs, mounts, tuple(sorted(hidden)))
 
 
-def _input(expr: Any, manifest: PluginManifest, inputs: dict[str, Any], expected: str, *, prefix: bool = False) -> Any:
+def validate_workflow_bindings(manifest: PluginManifest, slots: dict[str, Any]) -> None:
+    if "interpreter" in slots:
+        _input_spec(slots["interpreter"], manifest, "interpreter")
+    for slot, kind in (("agents", "agent"), ("models", "model")):
+        aliases = slots.get(slot, {})
+        _check(isinstance(aliases, dict), f"Expected a workflow {slot} mapping.")
+        for name, entry in aliases.items():
+            ref = entry.get("ref") if isinstance(entry, dict) else None
+            if not (
+                name.strip()
+                and isinstance(ref, str)
+                and set(entry) == {"ref"}
+                and ref in manifest.components
+                and manifest.components[ref].kind == kind
+            ):
+                raise ManifestError(f"Invalid workflow {slot} binding for {name!r}.", code="invalid_binding")
+
+
+def _input_spec(expr: Any, manifest: PluginManifest, expected: str, *, prefix: bool = False) -> InputSpec:
     _check(
         isinstance(expr, dict)
         and set(expr) <= ({"input", "prefix"} if prefix else {"input"})
@@ -486,6 +505,12 @@ def _input(expr: Any, manifest: PluginManifest, inputs: dict[str, Any], expected
         spec.input_type == expected or (expected == "dir" and spec.input_type == "path" and spec.kind == "dir"),
         f"Input {key!r} is not a {expected} input.",
     )
+    return spec
+
+
+def _input(expr: Any, manifest: PluginManifest, inputs: dict[str, Any], expected: str, *, prefix: bool = False) -> Any:
+    spec = _input_spec(expr, manifest, expected, prefix=prefix)
+    key = spec.key
     value = inputs.get(key)
     _check(value is not None or spec.optional, f"Bind required input {key!r} before enabling this component.")
     if expected == "secret":
@@ -622,8 +647,18 @@ def compile_bindings(
                 node["api_key"] = _input(slots["api_key"], manifest, inputs, "secret")
                 _check(node["api_key"], "Missing model API key reference.")
             node["endpoint"] = model_target(parse_model_mapping(dict(comp.profile or {}), Path(comp.path)))
+        elif comp.kind == "workflow":
+            if "interpreter" in slots:
+                node["interpreter"] = _input(slots["interpreter"], manifest, inputs, "interpreter")
+                _check(node["interpreter"], "Missing workflow interpreter.")
+            for slot in ("agents", "models"):
+                for name, entry in slots.get(slot, {}).items():
+                    ref = entry["ref"]
+                    hop = ConsumerHop(slot, name, ComponentRef(pid, origin, ref))
+                    prefix = "chat:" if slot == "agents" else ""
+                    visit(ref, ConsumerPath(path.root, (hop,)), f"{prefix}{pid}:{cid}/{slot}:{name}")
         elif comp.kind == "agent":
-            if path.hops:
+            if path.hops and path.hops[-1].slot == "sub_agents":
                 _check(not slots.get("sub_agents"), "Nested sub-agent dispatch is not supported.")
             for slot, entries in slots.items():
                 if slot.startswith("x-"):
@@ -677,7 +712,7 @@ def compile_bindings(
     # Hook short-circuiting makes declaration order observable, independent of --select order.
     selected = set(roots)
     for cid in manifest.components:
-        if cid in selected and cid.startswith(("agent/", "model/", "hook/")):
+        if cid in selected and cid.startswith(("agent/", "model/", "hook/", "workflow/")):
             route = f"{pid}:{cid}"
             visit(cid, ConsumerPath(f"discovery:{route}"), "*" if cid.startswith("hook/") else consumer_name(route))
     native = None

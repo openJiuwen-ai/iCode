@@ -6375,6 +6375,12 @@ msgstr ""
 msgid "tui.commands.description.new"
 msgstr ""
 
+#. English: Inspect plugins, preview changes and run confirmed tests
+#. chrys-meta={"fingerprint":"c00b9068e1c153156b635b28f26e604aee68def6e19df7a2fcf20b7bc1719947","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/commands.py
+msgid "tui.commands.description.plugins"
+msgstr ""
+
 #. English: Set or clear a custom session title
 #. chrys-meta={"fingerprint":"ce608ff632e8e9ccf20d24eb8c1f229e44e14e668a53fd4fa8f5e3619e937c61","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/commands.py
@@ -9145,6 +9151,16 @@ msgstr ""
 msgid "tui.man.options.supports_subcommands"
 msgstr ""
 
+#. English: Use /plugins to list plugins or /plugins show <id> for settings and
+#. bindings. Use /plugins install <source> --scope workdir for this folder or
+#. --scope user for all folders. Changes require confirmation. /plugins test
+#. <id> <component> asks separately before connecting to MCP or loading a
+#. workflow.
+#. chrys-meta={"fingerprint":"7fdbc6a555507858c13fb710b1dd07ca2acb88f772b7b50bc40a7c8ca7c2739f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/commands.py
+msgid "tui.man.plugins.body"
+msgstr ""
+
 #. English: Read settings, agent profiles, model profiles, hooks, themes and
 #. prompt shortcuts from disk, reconnect MCP servers, then rebuild the current
 #. agent with its memory and skills. Run this command when the current turn or
@@ -11123,6 +11139,367 @@ msgstr ""
 #. chrys-meta={"fingerprint":"4f5a72fa2720eb99a32fdf149c7d187cccf9caea16123aeeeb610f9dd7d7d9f5","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/page_navigator.py
 msgid "tui.page_navigator.previous"
+msgstr ""
+
+#. English: Active
+#. chrys-meta={"fingerprint":"de565b5530e089bbed4a7b0ae6e6a24401dce2d15f3110b69cc86bd39b5b97a6","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.active"
+msgstr ""
+
+#. English: Apply plugin changes?
+#. chrys-meta={"fingerprint":"d3a6e52081c400ae32fba505cab52ac7f3ca113c56e08da8f1a127b09cf512b9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.plugins.apply"
+msgstr ""
+
+#. English: Attachments
+#. chrys-meta={"fingerprint":"d330ed5f16e94560a45df8b6ae2167595d43d84529933114a3566af841d94e3e","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.attachments"
+msgstr ""
+
+#. English: Blocked
+#. chrys-meta={"fingerprint":"9bfbf440a2a52b053cbb3d4154fb54a906344856fe36863889c1cbaaadb7ef76","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.blocked"
+msgstr ""
+
+#. English: Bound components
+#. chrys-meta={"fingerprint":"82c668805e23ad681a5fec5bc9eb2ef59071a7c73e088f1adf09a07e45fd144a","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.bound"
+msgstr ""
+
+#. English: Command
+#. chrys-meta={"fingerprint":"180cbf26608709f9462f7e642540ea644be7a0bb5a78f5cfcc24eaadd9ff1a62","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.command"
+msgstr ""
+
+#. English: Components
+#. chrys-meta={"fingerprint":"2f9b1c814fc83b2490c9cba1b7cd65d8042b5356f93c7194a68aab717a590d83","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.components"
+msgstr ""
+
+#. English: Configure
+#. chrys-meta={"fingerprint":"8795f73c2b355641c5fdc66bf3e7dce65fb638ff128a11d37c43cddd0a6715fc","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.configure"
+msgstr ""
+
+#. English: Used by
+#. chrys-meta={"fingerprint":"280c83570e417174a7c21219a18d67325c93fe7c6ed9a230c5d6730229ab9bfb","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.consumer"
+msgstr ""
+
+#. English: Damaged
+#. chrys-meta={"fingerprint":"8416cc86697237f71da15909b6dff41f5a16e01ee4738106a281c98502f78989","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.corrupted"
+msgstr ""
+
+#. English: Credential variables
+#. chrys-meta={"fingerprint":"2fdd206b621452d477b2be155d5d183183d0edeeafc9d83102d63f87be81d95f","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.credentials"
+msgstr ""
+
+#. English: Dependencies
+#. chrys-meta={"fingerprint":"26d568bbdf2e107744e5bbf3f479ab13b7dd6dedf08986ebabc94efd778cf812","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.depends"
+msgstr ""
+
+#. English: Disable
+#. chrys-meta={"fingerprint":"b92f2788548850e57a25041b4c2164c5b78be0533a802e8e615569244ade8f30","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.disable"
+msgstr ""
+
+#. English: Changes saved
+#. chrys-meta={"fingerprint":"235f24b8c0f5461c72a250d95e5ebec12e62913972c6f4a97caa59bf3caf1ba7","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.done"
+msgstr ""
+
+#. English: No plugins in this scope.
+#. chrys-meta={"fingerprint":"9baff80a3d21d322ca4a4f2e931f131d430ac9d909c9f7372c34decf50cd29ea","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.empty"
+msgstr ""
+
+#. English: Enable
+#. chrys-meta={"fingerprint":"a90a03b01e5e335effcdd4435035b638db7756a7a36489d8a5d87ed9ebbc82f4","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.enable"
+msgstr ""
+
+#. English: Enabled components
+#. chrys-meta={"fingerprint":"5df638ce0d7dbf4c6e6acf46bae50aab4cf8cfc8085705a4fbac428735ade37a","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.enabled"
+msgstr ""
+
+#. English: Endpoint
+#. chrys-meta={"fingerprint":"5d0e919c276a8493510164f70a534ac5368b7c24ad10f912e380a26ada7a4fad","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.endpoint"
+msgstr ""
+
+#. English: Runs in the host process
+#. chrys-meta={"fingerprint":"8858e6642dad97269ee2d3c6ecc794d5ca775bf1dd42bb973f920cece3e7ad85","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.extension"
+msgstr ""
+
+#. English: Current source
+#. chrys-meta={"fingerprint":"25361e447896c801870d1b59038c6fde69738c6161a1006ce89ff07b6dae3898","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.from"
+msgstr ""
+
+#. English: All working directories
+#. chrys-meta={"fingerprint":"2b3c1b0da130053a5af347ea79d20606d8aed82475a2399d26ad3dcf8a1449a3","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.global_scope"
+msgstr ""
+
+#. English: New authorizations
+#. chrys-meta={"fingerprint":"a082410c2c0699dcd3ef40ecb0f434304a6990cfcf926bcb94b03c8bbb41839c","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.grant"
+msgstr ""
+
+#. English: Hidden attachments
+#. chrys-meta={"fingerprint":"de28db277728e25b72ecaf2c52df694db7a27d6f66dbadae235ebbaf70be9957","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.hidden"
+msgstr ""
+
+#. English: Hooks
+#. chrys-meta={"fingerprint":"bc590033958e925397df73037927d0966b3d6b872ec389277b25224deed0ebd3","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.hooks"
+msgstr ""
+
+#. English: Inactive
+#. chrys-meta={"fingerprint":"152d9723cbfedde8c35d9d7e36ce2fcd14b06e6b30671cf881bfe667ca263fda","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.inactive"
+msgstr ""
+
+#. English: This directory will use the global installation again.
+#. chrys-meta={"fingerprint":"48cedf6ec1f64100c97fcf59d183586b0e7d19180d28c7c4d49cd37540c33bb0","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.inherit"
+msgstr ""
+
+#. English: Inputs
+#. chrys-meta={"fingerprint":"fd3a3911500f301fd3ced50eceb776d1cdba80cb794015a06f2eb6cff49cb5bf","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.inputs"
+msgstr ""
+
+#. English: Install
+#. chrys-meta={"fingerprint":"f88f9b45265810fbddee9268fa9d017311e4021f3080eae331fa0fa4a9ec3d3d","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.install"
+msgstr ""
+
+#. English: Installed here
+#. chrys-meta={"fingerprint":"4ded89cce0e23b0a89b8af69a48186a8d70222c97c83e6cffeef35992dde0dcd","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.installed"
+msgstr ""
+
+#. English: Interpreter
+#. chrys-meta={"fingerprint":"05c1940549f31b1e9a616991cb358138da7aa691ab889196fdafe379ff77645c","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.interpreter"
+msgstr ""
+
+#. English: Takes effect on the next turn or reload.
+#. chrys-meta={"fingerprint":"8c0fb32fd1b410bf719c921e2c7bec8934eaa87803ae70eb0397a6f91118ef41","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.later"
+msgstr ""
+
+#. English: Workflow loaded
+#. chrys-meta={"fingerprint":"403c7f8c128b61df3202b7528ae0ae6411a107495169c2f235194a0efc1c3039","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.loaded"
+msgstr ""
+
+#. English: This directory will block the global plugin.
+#. chrys-meta={"fingerprint":"9736eee0e0252b2570cbfc1a6189bede9d17b2a515d6e434995178cf0c22f644","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.mask"
+msgstr ""
+
+#. English: Hidden here
+#. chrys-meta={"fingerprint":"eb1655b4a3d76473cf01dc98a661559b915ed78ccc4be9e9c0114a693bc7baff","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.masked"
+msgstr ""
+
+#. English: Model
+#. chrys-meta={"fingerprint":"c820b93516ff203603ed60a227ea14ad662f6ca472bb143e0987a574f55d0eba","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.model"
+msgstr ""
+
+#. English: No changes are needed.
+#. chrys-meta={"fingerprint":"bba3b8541b72b25d3cb2eafc2a20ebaef56b9d53787ec1af3f650754bfdeb4cd","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.no_changes"
+msgstr ""
+
+#. English: Nodes
+#. chrys-meta={"fingerprint":"3bf9e0595c130fafb8dd6ed79db827e0a6c4ba00f77866f05831b48566870511","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.nodes"
+msgstr ""
+
+#. English: Settings take effect when the plugin is enabled.
+#. chrys-meta={"fingerprint":"5bc7e9bb56e218a404b6a18f8f11edae8ddf047c48845f9c9088b5a055a9aae7","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.pending"
+msgstr ""
+
+#. English: Preview only. Nothing has been installed.
+#. chrys-meta={"fingerprint":"ffde09ebf22dbbfd74bb0cfb93a2505dd61ad306f81c24aba719f5908dd16d89","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.preview_only"
+msgstr ""
+
+#. English: Read access
+#. chrys-meta={"fingerprint":"424cffb31806c8f93914d932c04f5a4239d94f73edaab8ec966e1abc2bb2778c","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.read"
+msgstr ""
+
+#. English: Remove
+#. chrys-meta={"fingerprint":"5ab83d83e77d1fd96ebcc0b0ecc9ce26afa1a54d844f2763f4d3e8f8a8903075","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.remove"
+msgstr ""
+
+#. English: Replaces the installation or overrides in this directory.
+#. chrys-meta={"fingerprint":"fa7ccd37f9b70e2ccf5451275d45e21e18a049d58fcd3c13596a4aea73ff4045","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.replace"
+msgstr ""
+
+#. English: Revoked authorizations
+#. chrys-meta={"fingerprint":"ebdd8c321bed0bc22894fdb51afbc3cdb07adacb8c7c2a4648f4833d1ec4e656","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.revoke"
+msgstr ""
+
+#. English: Roll back
+#. chrys-meta={"fingerprint":"eb231f2fa58bd3043b09574cd323a88c5b05f2612335ad0dc0c588403ac99a32","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.rollback"
+msgstr ""
+
+#. English: Applies to
+#. chrys-meta={"fingerprint":"7d20829560373fb3d1d89f2ef4eef3654c3f15b284b0c53a912602e57a36a248","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.scope"
+msgstr ""
+
+#. English: Settings
+#. chrys-meta={"fingerprint":"794bd89198036b3c90e32bf50e53ce88b6a35addcd9b6f537e1d1fb9a161d83e","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.settings"
+msgstr ""
+
+#. English: Source
+#. chrys-meta={"fingerprint":"8a23381b73255be7becb386ff5bf8b4846f3fcba4f6d5404413d16d72d5ed687","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.source"
+msgstr ""
+
+#. English: Run this plugin test once?
+#. chrys-meta={"fingerprint":"a87d20f8c3e48eb5a14b72cf4071dd64861585b148062e8252be16eaf8bd53e2","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.plugins.test"
+msgstr ""
+
+#. English: Loads the module and runs its top-level code once. No nodes run and
+#. no trust decision is saved.
+#. chrys-meta={"fingerprint":"dcd398f2c50f94f98b73e35ac53a3db7db5d48bcf253fd6197d58837ae81fa81","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.test_load"
+msgstr ""
+
+#. English: Connects once to list tools. No tools will be called.
+#. chrys-meta={"fingerprint":"b2690c4087efea384dacf802c3a968f434b32bf980ce6803be809caa678624ec","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.test_tools"
+msgstr ""
+
+#. English: Applied at
+#. chrys-meta={"fingerprint":"232133b72e7e2a01db0b3b814169dc0b7c88d5dad0b996f46cce9d0cbc6a26cb","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.time"
+msgstr ""
+
+#. English: Plugins
+#. chrys-meta={"fingerprint":"aa084dee0e997c4fdd32b398d9102b41f752c61b573484f93b61c740175b48a0","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.plugins.title"
+msgstr ""
+
+#. English: Available tools
+#. chrys-meta={"fingerprint":"bd3b1e30a85e56b17bcac900a32efe71dff7fe515d45c4f36f5f93316380e2c1","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.tools"
+msgstr ""
+
+#. English: Git ref
+#. chrys-meta={"fingerprint":"077e31b010d5be73be17ee368ed9b515eedaef5d3e00232743fc200a26aab21d","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.tracking"
+msgstr ""
+
+#. English: Unavailable
+#. chrys-meta={"fingerprint":"02a7b5f1aa8359bc94a15b22d5a8919c8cbcdfd03bd97ad78c3f62d3190c8d0d","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.unavailable"
+msgstr ""
+
+#. English: Uninstall
+#. chrys-meta={"fingerprint":"2b3022065d3761897b569909fdf3245b33405c1ff99401359f13e0e97eeb8997","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.uninstall"
+msgstr ""
+
+#. English: Update
+#. chrys-meta={"fingerprint":"d292d89dbd8eb8346dcb4554a1f687882b79a8438a77d92885aa55b2cf969741","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.update"
+msgstr ""
+
+#. English: This extension can call the current model.
+#. chrys-meta={"fingerprint":"973b3037c29da91fbe89933368e8a84b27ad0192c13705e36a730543a7bae510","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.uses_model"
+msgstr ""
+
+#. English: Working directory
+#. chrys-meta={"fingerprint":"346d3f271ad750bbf4adb1c857d83e23c6d3deadb9759af7c530d0a5df1f4633","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.workdir"
+msgstr ""
+
+#. English: Write access
+#. chrys-meta={"fingerprint":"158e49db13e43939798596ba601a574d7ea1a0cafb2bd0215b347617859a8ce8","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.write"
 msgstr ""
 
 #. English: Add and Save
@@ -17722,6 +18099,12 @@ msgstr ""
 msgid "tui.workflow.confirm.button"
 msgstr ""
 
+#. English: Components
+#. chrys-meta={"fingerprint":"2f9b1c814fc83b2490c9cba1b7cd65d8042b5356f93c7194a68aab717a590d83","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/info.py
+msgid "tui.workflow.confirm.components"
+msgstr ""
+
 #. English: Configuration
 #. chrys-meta={"fingerprint":"6d3d3d4ff12b2fefdd9f79237c734864eff3d312d98da323b50d421dba1b26c9","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/info.py
@@ -17744,6 +18127,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"f7464e99492d17c6e7a22a05506531a85c5729e539d6c550d557ae0431646a7e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/info.py
 msgid "tui.workflow.confirm.entry_digest"
+msgstr ""
+
+#. English: Entry file
+#. chrys-meta={"fingerprint":"86e0ed5c316145ef9675f42a4dffffbcef60a4b5d258a5345278ed7c5c674838","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/info.py
+msgid "tui.workflow.confirm.entry_path"
 msgstr ""
 
 #. English: Execution Environment
@@ -17771,6 +18160,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"62845d1572deb9a8852301173ca80a5572d74cd185bb27d5ecea2fc926fe4c6e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/info.py
 msgid "tui.workflow.confirm.fingerprints"
+msgstr ""
+
+#. English: Hooks
+#. chrys-meta={"fingerprint":"bc590033958e925397df73037927d0966b3d6b872ec389277b25224deed0ebd3","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/info.py
+msgid "tui.workflow.confirm.hooks"
 msgstr ""
 
 #. English: Info
@@ -17850,6 +18245,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"309e0a7b5ad584613f1265e78006269869cd8ee1b281f690620f875ff72f1dc1","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/info.py
 msgid "tui.workflow.confirm.python"
+msgstr ""
+
+#. English: Skills
+#. chrys-meta={"fingerprint":"668b020a24aa380b78a6dd8481470ccf4b24e5a7665d6f3e72725b1d180b3437","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/info.py
+msgid "tui.workflow.confirm.skills"
 msgstr ""
 
 #. English: Workflow SHA-256
@@ -18301,6 +18702,12 @@ msgstr ""
 msgid "tui.workflow.pick_hint"
 msgstr ""
 
+#. English: Plugin bindings
+#. chrys-meta={"fingerprint":"bbf76bc39d1aca4e3a50f55a984f510144806527634451dc4d4f2cadf123afa6","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/text.py
+msgid "tui.workflow.plugin_bindings"
+msgstr ""
+
 #. English: Workflow preview timed out.
 #. chrys-meta={"fingerprint":"60c2a1ebdd9d519bd357eeae7053ee9937c8b1ad59471a17d1a751dc559257cf","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/text.py
@@ -18397,6 +18804,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"c477ba92dd6e4e1569eaaad77b0cb8810d43d0a5f8114a41ac6b41779c6b5ec5","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/text.py
 msgid "tui.workflow.source.global"
+msgstr ""
+
+#. English: plugin
+#. chrys-meta={"fingerprint":"64446e3ca459154470f4b7c6917c9d94fa1e59466902cc7e141001010012c1d7","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/text.py
+msgid "tui.workflow.source.plugin"
 msgstr ""
 
 #. English: working directory

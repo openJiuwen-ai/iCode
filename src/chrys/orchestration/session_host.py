@@ -907,7 +907,28 @@ class ChrysSessionHost:
             trust=trust,
             expected_identity=target.identity if isinstance(target, WorkflowSessionSelection) else None,
         )
-        return PreparedWorkflow(target, preview)
+        if not preview.source.plugin and not await asyncio.to_thread(catalog.has_plugins):
+            return PreparedWorkflow(target, preview)
+
+        from chrys.orchestration.workflows.preview import WorkflowPreviewError, bind_preview
+        from chrys.orchestration.workflows.settings import preview_bindings
+        from chrys.service.workflows.admission import AdmissionError
+
+        self._load_registries_if_needed()
+        try:
+            admitted = await preview_bindings(
+                preview.manifest,
+                workspace=target.workspace,
+                selected=target.model,
+                agent_registry=self._agent_registry,
+                model_registry=self._model_registry,
+                settings_handle=self._engine.settings_handle,
+                startup=self._engine.loaded_settings,
+                workflow=preview.source.route,
+            )
+        except AdmissionError as exc:
+            raise WorkflowPreviewError(exc.code, exc.message) from exc
+        return PreparedWorkflow(target, bind_preview(preview, admitted))
 
     def confirm_workflow(self, prepared: PreparedWorkflow) -> None:
         """Confirm a prepared definition independently of the current browsing selection."""

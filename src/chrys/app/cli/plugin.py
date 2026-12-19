@@ -13,205 +13,25 @@ from typing import Any
 from chrys.app.cli import headless
 from chrys.app.cli.headless import EXIT_INTERRUPTED
 from chrys.app.cli.launch_cwd import resolve_workspace_selector
-from chrys.app.parsing import (
-    WORKDIR_OPTIONS,
-    SanitizingArgumentParser,
-    WorkspaceHelpFormatter,
-    add_help_option,
-    normalize_plugin_argv,
-)
-from chrys.foundation.branding import APP_COMMAND, APP_DISPLAY_NAME
+from chrys.app.parsing import normalize_plugin_argv
+from chrys.app.plugin_management import build_parser, describe_source, list_plugins, preview_change
+from chrys.app.plugin_summary import PluginSummary
 from chrys.foundation.i18n.formatting import sanitize_legacy_scalar
-from chrys.foundation.models.plugins import CanonicalOrigin, PluginDiagnostic, ScopeKind, load_plugin_json
+from chrys.foundation.models.plugins import CanonicalOrigin, PluginDiagnostic, ScopeKind
 from chrys.foundation.platform import get_platform
-from chrys.service.plugins.bindings import BindingEdit, model_reference, native_consumers, native_models
 from chrys.service.plugins.errors import AuthorizationError, PluginError
-from chrys.service.plugins.manifest import component_support_problem, parse_package_manifest
+from chrys.service.plugins.manifest import component_support_problem
 from chrys.service.plugins.plan import (
     PlanDocument,
     apply_plan,
-    plan_configure,
-    plan_disable,
-    plan_enable,
-    plan_install,
-    plan_rollback,
-    plan_uninstall,
-    plan_update,
     read_plan_file,
     write_plan_file,
 )
-from chrys.service.plugins.resolver import resolve_scope_view, select_mount_source
 from chrys.service.plugins.sources import FetchedSource, fetch_source
 from chrys.service.plugins.state import load_state, recover_corrupted_state
-from chrys.service.plugins.store import PluginStore, validate_export_path
+from chrys.service.plugins.store import validate_export_path
 from chrys.service.plugins.tree import pack_canonical_tree_to_zip, validate_relative_member_path
 from chrys.service.workspaces.registry import WorkspaceRegistryError
-
-
-def _add_target_args(parser: argparse.ArgumentParser, *, allow_scope_id: bool = False) -> None:
-    parser.formatter_class = WorkspaceHelpFormatter
-    parser.add_argument(
-        "--scope",
-        choices=("user", "workdir"),
-        default=None,
-        help="Target scope: 'user' (global) or 'workdir' (current primary working directory)",
-    )
-    if allow_scope_id:
-        parser.add_argument(
-            "--scope-id",
-            dest="scope_id",
-            default=None,
-            help="Registered scope key for offline management (mutually exclusive with --scope/-C/--workspace)",
-        )
-    parser.add_argument(
-        *WORKDIR_OPTIONS,
-        dest="workdir",
-        metavar="DIR",
-        default=None,
-        help="Target working directory for workdir scope",
-    )
-    parser.add_argument(
-        "--workspace",
-        dest="workspace",
-        metavar="WORKSPACE",
-        default=None,
-        help="Select primary working directory from a named workspace",
-    )
-
-
-def _add_write_args(parser: argparse.ArgumentParser, *, allow_scope_id: bool = False) -> None:
-    output = parser.add_mutually_exclusive_group()
-    output.add_argument("--out", "-o", help="Save a plan without applying it")
-    output.add_argument("--confirm", help="Confirm the previewed digest non-interactively")
-    _add_target_args(parser, allow_scope_id=allow_scope_id)
-    _add_json_arg(parser)
-
-
-def _add_json_arg(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--json", action="store_true", help="Emit JSON output")
-
-
-def _add_source_args(parser: argparse.ArgumentParser, *, directory_only: bool = False) -> None:
-    parser.add_argument(
-        "source", help="Plugin directory" if directory_only else "Directory, ZIP, HTTPS ZIP URL, or Git repository"
-    )
-    parser.add_argument("--subdir", help="Subdirectory containing icode.plugin.yaml")
-    if not directory_only:
-        parser.add_argument("--ref", help="Git branch, tag or commit")
-
-
-def build_parser() -> argparse.ArgumentParser:
-    """Build the ``icode plugin`` CLI parser."""
-    parser = SanitizingArgumentParser(
-        prog=f"{APP_COMMAND} plugin",
-        description=f"Manage {APP_DISPLAY_NAME} plugins and bundles. With no subcommand, list plugins.",
-        formatter_class=WorkspaceHelpFormatter,
-        add_help=False,
-    )
-    add_help_option(parser)
-    sub = parser.add_subparsers(dest="command", metavar="command", required=True, parser_class=SanitizingArgumentParser)
-
-    # list
-    p_list = sub.add_parser("list", help="List installed and active plugins for the effective scope", add_help=False)
-    add_help_option(p_list)
-    _add_target_args(p_list, allow_scope_id=True)
-    _add_json_arg(p_list)
-
-    # show
-    p_show = sub.add_parser("show", help="Show detailed plugin status, grants, and settings", add_help=False)
-    add_help_option(p_show)
-    p_show.add_argument("plugin_id", nargs="?", default=None, help="Plugin ID ('publisher/name')")
-    p_show.add_argument("--receipt", default=None, help="Look up a commit receipt by plan digest")
-    _add_target_args(p_show, allow_scope_id=True)
-    _add_json_arg(p_show)
-
-    # scopes
-    p_scopes = sub.add_parser("scopes", help="List registered plugin scopes and directory health", add_help=False)
-    add_help_option(p_scopes)
-    _add_json_arg(p_scopes)
-
-    for name, help_text in (
-        ("validate", "Statically validate a plugin directory, archive, or repository"),
-        ("inspect", "Inspect a plugin source without executing code"),
-        ("pack", "Build a deterministic .icode-plugin.zip bundle"),
-    ):
-        child = sub.add_parser(name, help=help_text, add_help=False)
-        add_help_option(child)
-        _add_source_args(child, directory_only=name == "pack")
-        if name == "pack":
-            child.add_argument("--out", "-o", help="Output ZIP file outside the source tree")
-        _add_json_arg(child)
-
-    # plan
-    p_plan = sub.add_parser("plan", help="Create a verifiable install plan without applying it", add_help=False)
-    add_help_option(p_plan)
-    p_plan.add_argument("--out", "-o", default=None, help="Write plan JSON to file")
-    _add_target_args(p_plan)
-    _add_json_arg(p_plan)
-
-    # apply
-    p_apply = sub.add_parser("apply", help="Apply a saved plan JSON file", add_help=False)
-    add_help_option(p_apply)
-    p_apply.add_argument("plan_file", help="Path to plan JSON file")
-    p_apply.add_argument("--confirm", default=None, help="Expected plan digest to confirm non-interactively")
-    _add_json_arg(p_apply)
-
-    p_inst = sub.add_parser("install", help="Fetch, plan, confirm, and install a plugin", add_help=False)
-    add_help_option(p_inst)
-    _add_write_args(p_inst)
-    for source_parser in (p_plan, p_inst):
-        _add_source_args(source_parser)
-        selection = source_parser.add_mutually_exclusive_group()
-        selection.add_argument("--inactive", action="store_true", help="Install without activating components")
-        selection.add_argument("--select", action="append", help="Component ID to activate (repeatable)")
-
-    for command, help_text in (
-        ("enable", "Enable an installed plugin in the target scope"),
-        ("disable", "Disable a plugin or mask it in a workdir"),
-        ("update", "Update from the recorded origin"),
-        ("uninstall", "Remove a plugin from the target scope"),
-        ("rollback", "Restore the previous installed revision"),
-    ):
-        child = sub.add_parser(command, help=help_text, add_help=False)
-        add_help_option(child)
-        child.add_argument("plugin_id", help="Plugin ID ('publisher/name')")
-        if command == "enable":
-            child.add_argument("--select", action="append", help="Component ID to activate (repeatable)")
-        if command == "update":
-            child.add_argument("--ref", help="Git ref to track on this and subsequent updates")
-        _add_write_args(child, allow_scope_id=command in ("disable", "uninstall"))
-
-    # configure
-    p_cfg = sub.add_parser("configure", help="Configure declared plugin settings in a scope", add_help=False)
-    add_help_option(p_cfg)
-    p_cfg.add_argument("plugin_id", help="Plugin ID ('publisher/name')")
-    p_cfg.add_argument("--set", dest="set_items", action="append", default=[], help="Set key=<JSON> (repeatable)")
-    p_cfg.add_argument("--unset", dest="unset_keys", action="append", default=[], help="Unset key (repeatable)")
-    p_cfg.add_argument("--reset-settings", action="store_true", help="Clear all setting overrides in this scope")
-    p_cfg.add_argument("--consumer", default="", help="Main agent name or consumer path from show --json")
-    for flag, description in (
-        ("bind-input", "Bind key=<JSON reference>"),
-        ("unset-input", "Restore an inherited input by key"),
-        ("clear-input", "Mask an inherited or default input by key"),
-        ("attach", "Attach mcp=mcp/<id> or extensions=extension/<id> to the selected agent"),
-        ("detach", "Remove a local attachment by ID"),
-        ("hide-binding", "Hide an inherited attachment by ID"),
-        ("unhide-binding", "Restore an inherited attachment by ID"),
-    ):
-        p_cfg.add_argument(f"--{flag}", action="append", default=[], help=f"{description} (repeatable)")
-    _add_write_args(p_cfg)
-
-    # recover
-    p_rec = sub.add_parser(
-        "recover", help="Explicitly recover corrupted plugin state with a fresh generation", add_help=False
-    )
-    add_help_option(p_rec)
-    p_rec.add_argument(
-        "--confirm-recover", action="store_true", help="Confirm creating a new state generation (clears grants)"
-    )
-    _add_json_arg(p_rec)
-
-    return parser
 
 
 def _write_json(data: Any) -> None:
@@ -332,16 +152,8 @@ def _show_plan(plan: PlanDocument) -> None:
         for kind in ("inputs", "mounts", "hidden"):
             if removed := op.get(f"removed_{kind}"):
                 sys.stdout.write(f"  remove {kind}: {', '.join(removed)}\n")
-        graph = op.get("config_snapshot", {}).get("bindings", {})
-        if (choices := op.get("choices")) and any(choices.values()):
-            sys.stdout.write(
-                f"  local bindings after apply: {sanitize_legacy_scalar(json.dumps(choices, ensure_ascii=False))}\n"
-            )
-        for node in graph.get("nodes", []):
-            detail = {k: v for k, v in node.items() if k != "path"}
-            sys.stdout.write(f"  binding: {sanitize_legacy_scalar(json.dumps(detail, ensure_ascii=False))}\n")
-        for message in graph.get("skipped", []):
-            sys.stdout.write(f"  skip optional: {sanitize_legacy_scalar(message)}\n")
+        if bindings := PluginSummary().bindings(op, plan.plugin_id):
+            sys.stdout.write(bindings.plain + "\n")
     for grant in plan.grants_to_issue:
         component = grant["component_ref"]["component_id"]
         sys.stdout.write(f"  grant: {component} from {grant['origin']!r} at {grant['revision']!r}\n")
@@ -397,109 +209,17 @@ def _confirm_and_apply(
     return 0
 
 
-def _parse_set_items(raw_items: list[str], option: str = "--set") -> dict[str, Any]:
-    parsed: dict[str, Any] = {}
-    for item in raw_items:
-        if "=" not in item:
-            raise PluginError(f"Expected {option} key=<JSON>.", code="invalid_set_argument")
-        key, raw_val = item.split("=", 1)
-        key = key.strip()
-        if not key:
-            raise PluginError(f"Empty key for {option}.", code="invalid_set_argument")
-        if key in parsed:
-            raise PluginError(f"Duplicate {option} for {key!r}.", code="conflicting_settings")
-        try:
-            parsed[key] = load_plugin_json(raw_val)
-        except (ValueError, RecursionError) as exc:
-            raise PluginError(
-                f"Value for {option} {key}=... must be valid JSON.",
-                code="invalid_set_value",
-            ) from exc
-    return parsed
-
-
 def _show_plugins(config_dir: Path, args: argparse.Namespace, *, as_json: bool) -> None:
-    """Show effective choices and records the next write would actually modify."""
-    detail = args.command == "show"
-    if detail and not args.plugin_id:
-        raise PluginError("Provide a plugin_id or --receipt <digest>.", code="invalid_arguments")
-    state = load_state(config_dir)
     cwd = None if args.scope_id or args.scope == "user" else _resolve_primary_cwd(args)
-    scope = state.resolve_scope("workdir" if cwd is not None else args.scope, cwd, scope_id=args.scope_id)
-    key = scope.scope_key
+    listing = list_plugins(config_dir, args, cwd, candidates=as_json)
+    if as_json:
+        _write_json(listing.data)
+        return
     offline = args.scope_id is not None
-    view = (
-        None if offline else resolve_scope_view(config_dir, state, key, only_plugin=args.plugin_id if detail else None)
-    )
-    effective = {p.plugin_id: p for p in view.plugins} if view else {}
-    diagnostics = view.diagnostics if view else ()
-    installs = state.installations.get(key, {})
-    activations = state.activations.get(key, {})
-    ids = effective.keys() | installs.keys() | activations.keys()
-    if detail:
-        if args.plugin_id not in ids:
-            raise PluginError(f"Plugin {args.plugin_id!r} not found.", code="plugin_not_found")
-        ids = {args.plugin_id}
-
-    rows = []
-    for pid in sorted(ids):
-        current = effective.get(pid)
+    detail = args.command == "show"
+    for row, current, local, act in listing.entries:
+        pid, status = row["plugin_id"], row["status"]
         inst = current.installation if current else None
-        local = installs.get(pid)
-        act = activations.get(pid)
-        if offline:
-            status = "offline"
-        elif current:
-            status = current.status
-        else:
-            status = "masked" if act and act.masked else "blocked"
-        row: dict[str, Any] = {
-            "plugin_id": pid,
-            "status": status,
-            "auth_scope": current.auth_scope if current else None,
-            "version": inst.display_version if inst else None,
-            "revision": inst.revision if inst else None,
-            "active_roots": list(current.active_roots) if current else [],
-            "installed_version": local.display_version if local else None,
-            "settings_pending_enable": bool(not offline and act and act.settings_overrides and not act.enabled),
-        }
-        if detail:
-            row.update(
-                bindings=current.bindings if current else {},
-                binding_grants=[g.to_dict() for g in current.binding_grants] if current else [],
-                target_scope=key,
-                effective_scope=None if offline else key,
-                active_grants=[grant.to_dict() for grant in current.active_grants] if current else [],
-                installation=inst.to_dict() if inst else None,
-                activation=current.activation.to_dict() if current and current.activation else None,
-                effective_settings=current.effective_settings if current else {},
-                diagnostics=[d.to_dict() for d in current.diagnostics] if current else [],
-                target_installation=local.to_dict() if local else None,
-                target_activation=act.to_dict() if act else None,
-            )
-        if as_json:
-            if detail and not offline and (target := local or inst):
-                # A dormant directory install can differ from the running user package.
-                manifest = current.manifest if current and current.installation == target else None
-                if manifest is None:
-                    try:
-                        _, files = PluginStore(config_dir).read_verified_tree(target.tree_sha256)
-                        manifest = parse_package_manifest(files)
-                    except PluginError, OSError, ValueError:
-                        manifest = None
-                if manifest and any(c.kind in ("mcp", "extension") for c in manifest.components.values()):
-                    consumers = native_consumers()
-                    parent = None if local else state.activations.get(target.scope_key, {}).get(pid)
-                    selection = select_mount_source(act, parent)
-                    for cid in selection.selected_roots if selection else ():
-                        if cid.startswith("agent/") and cid in manifest.components:
-                            name = f"chat:{pid}:{cid}"
-                            consumers[name] = {"root": name, "hops": [], "slots": ["mcp", "extensions"]}
-                    row["consumers"] = consumers
-                if manifest and any(i.input_type == "host_ref" and i.kind == "model" for i in manifest.inputs.values()):
-                    row["model_refs"] = [model_reference(m) for m in native_models().values()]
-            rows.append(row)
-            continue
         roots = ", ".join(row["active_roots"]) or "-"
         if current and (mounts := current.bindings.get("mounts")):
             roots += f" attachments={len(mounts)}"
@@ -527,22 +247,9 @@ def _show_plugins(config_dir: Path, args: argparse.Namespace, *, as_json: bool) 
                 )
             if act and act.settings_overrides:
                 sys.stdout.write(f"  local settings: {', '.join(sorted(act.settings_overrides))}\n")
-    if as_json:
-        _write_json(
-            rows[0]
-            if detail
-            else {
-                "target_scope": key,
-                "execution_scope": None if offline else key,
-                "state_generation": state.generation if state.persisted else "",
-                "state_revision": state.revision,
-                "plugins": rows,
-                "diagnostics": [d.to_dict() for d in diagnostics],
-            }
-        )
-    elif not detail:
-        _show_diagnostics(diagnostics)
-        if not ids:
+    if not detail:
+        _show_diagnostics(listing.diagnostics)
+        if not listing.entries:
             sys.stdout.write("No plugins installed.\n")
 
 
@@ -559,6 +266,33 @@ def main(argv: list[str] | None = None) -> int:
         config_dir = get_platform().config_dir
         _validate_scope_exclusivity(args)
         cmd = args.command
+
+        if cmd == "test":
+            import asyncio
+
+            from chrys.orchestration.plugin_test import preview_test, run_test
+
+            headless.report_sandbox(as_json=as_json)
+            cwd = _resolve_primary_cwd(args).absolute()
+            digest = args.confirm
+            if digest is None:
+                preview = preview_test(config_dir, cwd, args.plugin_id, args.component_id)
+                if as_json:
+                    _write_json({"status": "confirmation_required", "test": preview})
+                    return 2
+                sys.stdout.write(PluginSummary().probe(preview, args.plugin_id).plain + "\n")
+                if not (sys.stdin.isatty() and sys.stdout.isatty()):
+                    sys.stdout.write(f"Confirm this test with --confirm {preview['digest']}\n")
+                    return 2
+                if input("Run this test once? [y/N] ").strip().lower() not in ("y", "yes"):
+                    raise AuthorizationError("Aborted by user.", code="aborted")
+                digest = preview["digest"]
+            result = asyncio.run(run_test(config_dir, cwd, args.plugin_id, args.component_id, digest))
+            if as_json:
+                _write_json(result)
+            else:
+                sys.stdout.write(PluginSummary().result(result, cwd).plain + "\n")
+            return 0
 
         if cmd == "validate":
             fetched = fetch_source(args.source, ref=args.ref, subdir=args.subdir, allow_unsupported_api=False)
@@ -615,14 +349,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if cmd == "inspect":
             fetched = fetch_source(args.source, ref=args.ref, subdir=args.subdir, allow_unsupported_api=True)
-            payload = {
-                "origin": fetched.origin.to_dict(),
-                "revision": fetched.revision,
-                "tree_sha256": fetched.tree.tree_sha256,
-                "transport_sha256": fetched.transport_sha256,
-                "manifest": fetched.manifest.to_summary_dict(),
-                "diagnostics": [d.to_dict() for d in fetched.diagnostics],
-            }
+            payload = describe_source(fetched)
             if as_json:
                 _write_json(payload)
             else:
@@ -706,57 +433,7 @@ def main(argv: list[str] | None = None) -> int:
         scope_id = getattr(args, "scope_id", None)
         primary_cwd = None if scope_id or args.scope == "user" else _resolve_primary_cwd(args)
         scope = None if scope_id else _resolve_write_scope(args, primary_cwd)
-        fetched = None
-        if cmd in ("disable", "uninstall"):
-            planner = plan_disable if cmd == "disable" else plan_uninstall
-            plan = planner(config_dir, args.plugin_id, scope=scope, primary_cwd=primary_cwd, scope_id=scope_id)
-        elif scope is None:
-            raise PluginError("Select --scope user or workdir.", code="missing_scope")
-        elif cmd in ("plan", "install"):
-            plan, fetched = plan_install(
-                config_dir,
-                args.source,
-                scope=scope,
-                primary_cwd=primary_cwd,
-                ref=args.ref,
-                subdir=args.subdir,
-                inactive=args.inactive,
-                selected_roots=tuple(args.select) if args.select else None,
-            )
-        elif cmd == "enable":
-            plan = plan_enable(
-                config_dir,
-                args.plugin_id,
-                scope=scope,
-                primary_cwd=primary_cwd,
-                selected_roots=tuple(args.select) if args.select else None,
-            )
-        elif cmd == "update":
-            plan, fetched = plan_update(config_dir, args.plugin_id, scope=scope, primary_cwd=primary_cwd, ref=args.ref)
-        elif cmd == "rollback":
-            plan = plan_rollback(config_dir, args.plugin_id, scope=scope, primary_cwd=primary_cwd)
-        elif cmd == "configure":
-            plan = plan_configure(
-                config_dir,
-                args.plugin_id,
-                scope=scope,
-                primary_cwd=primary_cwd,
-                set_values=_parse_set_items(args.set_items),
-                unset_keys=tuple(args.unset_keys),
-                reset_settings=args.reset_settings,
-                bindings=BindingEdit(
-                    inputs=_parse_set_items(args.bind_input, "--bind-input"),
-                    unset=tuple(args.unset_input),
-                    clear=tuple(args.clear_input),
-                    consumer=args.consumer,
-                    attach=tuple(args.attach),
-                    detach=tuple(args.detach),
-                    hide=tuple(args.hide_binding),
-                    unhide=tuple(args.unhide_binding),
-                ),
-            )
-        else:
-            raise PluginError(f"Unknown plugin subcommand: {cmd!r}.", code="unknown_command")
+        plan, fetched = preview_change(config_dir, args, scope, primary_cwd)
 
         if cmd == "plan" or args.out is not None:
             write_plan_file(
