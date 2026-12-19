@@ -1,0 +1,244 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Tests for the ``icode usage`` CLI command."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from datetime import date
+
+import pytest
+
+from chrys.app.cli import usage as cli_usage
+from chrys.foundation.trajectory.envelope import ActorRole
+from chrys.service.analytics.usage_report import UsageCall, UsageReport
+
+
+def _sample_report() -> UsageReport:
+    today = date(2026, 4, 15)  # Wednesday
+    calls = (
+        UsageCall(
+            day=date(2026, 4, 15),
+            hour=10,
+            model="claude-sonnet",
+            profile="prof-a",
+            source=ActorRole.MAIN,
+            workdir="/work/alpha",
+            new_input=1000,
+            cache_read=3000,
+            output=500,
+            duration_ms=6000,
+            first_chunk_ms=1000,
+            reported=True,
+            failed=False,
+        ),
+        UsageCall(
+            day=date(2026, 4, 14),
+            hour=11,
+            model="claude-sonnet",
+            profile="prof-b",
+            source=ActorRole.SUB_AGENT,
+            workdir="/work/beta",
+            new_input=400,
+            cache_read=0,
+            output=200,
+            duration_ms=2500,
+            first_chunk_ms=500,
+            reported=True,
+            failed=False,
+        ),
+        UsageCall(
+            day=date(2026, 4, 1),
+            hour=9,
+            model="gpt-5",
+            profile="prof-c",
+            source=ActorRole.WORKFLOW_NODE,
+            workdir="/work/alpha",
+            new_input=200,
+            cache_read=200,
+            output=100,
+            duration_ms=1500,
+            first_chunk_ms=None,
+            reported=True,
+            failed=False,
+        ),
+        UsageCall(
+            day=date(2026, 3, 1),
+            hour=8,
+            model="old-model",
+            profile="",
+            source=ActorRole.COMPACTION,
+            workdir="",
+            new_input=0,
+            cache_read=0,
+            output=0,
+            duration_ms=1000,
+            first_chunk_ms=None,
+            reported=False,
+            failed=True,
+        ),
+    )
+    return UsageReport(
+        calls=calls,
+        today=today,
+        unreadable_logs=2,
+        new_tokens_by_day={
+            date(2026, 3, 1): 0,
+            date(2026, 4, 1): 300,
+            date(2026, 4, 14): 600,
+            date(2026, 4, 15): 1500,
+        },
+        profile_names={"prof-a": "Primary", "prof-b": "Backup", "prof-c": "OpenAI"},
+    )
+
+
+def test_usage_json_default_30d_splits_model_by_profile_and_warns_unreadable(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(cli_usage, "_load_report", _sample_report)
+
+    rc = cli_usage.main(["--json"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "Warning: skipped 2 session logs" in captured.err
+
+    data = json.loads(captured.out)
+    assert data["version"] == 1
+    assert data["range"] == {"start": "2026-03-17", "end": "2026-04-15"}
+    assert data["group"] == "model"
+    assert data["unreadable_logs"] == 2
+    assert data["total"]["calls"] == 3
+    assert data["total"]["new_tokens"] == 2400
+    assert data["total"]["cache_read"] == 3200
+    assert data["total"]["speed_tps"] == 100.0
+
+    # claude-sonnet ran across two profiles, so it splits by profile.
+    labels = [row["label"] for row in data["rows"]]
+    assert labels == ["claude-sonnet · Primary", "claude-sonnet · Backup", "gpt-5"]
+    assert data["rows"][0]["profile_id"] == "prof-a"
+    assert data["rows"][0]["profile_name"] == "Primary"
+    assert "profile_id" not in data["rows"][2]
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_range", "expected_calls"),
+    [
+        (["--range", "today", "--json"], ("2026-04-15", "2026-04-15"), 1),
+        (["--range", "week", "--json"], ("2026-04-13", "2026-04-15"), 2),
+        (["--range", "month", "--json"], ("2026-04-01", "2026-04-15"), 3),
+        (["--range", "all", "--json"], ("2026-03-01", "2026-04-15"), 4),
+        (["--since", "2026-04-01", "--until", "2026-04-14", "--json"], ("2026-04-01", "2026-04-14"), 2),
+        (["--since", "2026-05-01", "--json"], ("2026-05-01", "2026-05-01"), 0),
+        (["--until", "2026-01-01", "--json"], ("2026-01-01", "2026-01-01"), 0),
+    ],
+)
+def test_usage_date_ranges_and_custom_bounds(
+    monkeypatch,
+    capsys,
+    argv: list[str],
+    expected_range: tuple[str, str],
+    expected_calls: int,
+) -> None:
+    monkeypatch.setattr(cli_usage, "_load_report", _sample_report)
+
+    assert cli_usage.main(argv) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert (data["range"]["start"], data["range"]["end"]) == expected_range
+    assert data["total"]["calls"] == expected_calls
+
+
+@pytest.mark.parametrize(
+    ("group", "expected_first_label"),
+    [
+        ("profile", "Primary"),
+        ("source", "Main agent"),
+        ("workdir", "/work/alpha"),
+    ],
+)
+def test_usage_grouping_modes(monkeypatch, capsys, group: str, expected_first_label: str) -> None:
+    monkeypatch.setattr(cli_usage, "_load_report", _sample_report)
+
+    assert cli_usage.main(["--group", group, "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["group"] == group
+    assert data["rows"][0]["label"] == expected_first_label
+
+
+def test_usage_human_table_and_empty_state(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(cli_usage, "_load_report", _sample_report)
+
+    assert cli_usage.main(["--range", "all"]) == 0
+    out = capsys.readouterr().out
+    assert "Range: 2026-03-01..2026-04-15" in out
+    assert "Failed: 1" in out
+    assert "Unreported: 1" in out
+    assert "claude-sonnet" in out
+
+    empty = UsageReport(calls=(), today=date(2026, 4, 15))
+    monkeypatch.setattr(cli_usage, "_load_report", lambda: empty)
+    assert cli_usage.main([]) == 0
+    assert "No model calls recorded" in capsys.readouterr().out
+
+
+def test_usage_preserves_json_keys_and_sanitizes_labels(monkeypatch, capsys) -> None:
+    dirty = UsageReport(
+        calls=(
+            UsageCall(
+                day=date(2026, 4, 15),
+                hour=12,
+                model="evil\x1b[31m\nmodel",
+                profile="p1",
+                source=ActorRole.MAIN,
+                workdir="/tmp/dir\udce2\nline",
+                new_input=10,
+                cache_read=0,
+                output=5,
+                duration_ms=500,
+                first_chunk_ms=100,
+                reported=True,
+                failed=False,
+            ),
+        ),
+        today=date(2026, 4, 15),
+        new_tokens_by_day={date(2026, 4, 15): 15},
+        profile_names={"p1": "Clean"},
+    )
+    monkeypatch.setattr(cli_usage, "_load_report", lambda: dirty)
+
+    assert cli_usage.main(["--group", "workdir", "--json"]) == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert "\x1b" not in parsed["rows"][0]["label"]
+    assert "\n" not in parsed["rows"][0]["label"]
+    assert parsed["rows"][0]["workdir"] == dirty.calls[0].workdir
+
+    assert cli_usage.main(["--group", "model", "--json"]) == 0
+    model_parsed = json.loads(capsys.readouterr().out)
+    assert model_parsed["rows"][0]["model"] == dirty.calls[0].model
+    assert "\x1b" not in model_parsed["rows"][0]["label"]
+
+
+@pytest.mark.parametrize(
+    "bad_argv",
+    [
+        ["--range", "today", "--since", "2026-04-01"],
+        ["--range", "week", "--until", "2026-04-15"],
+        ["--since", "not-a-date"],
+        ["--since", "20260401"],
+        ["--until", "2026-W15-3"],
+        ["--until", "2026-99-99"],
+        ["--since", "2026-04-20", "--until", "2026-04-10"],
+    ],
+)
+def test_usage_rejects_invalid_date_arguments(bad_argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        cli_usage.main(bad_argv)
+    assert exc_info.value.code == 2
+
+
+def test_usage_all_range_with_only_future_records(monkeypatch, capsys) -> None:
+    report = _sample_report()
+    future = replace(report.calls[0], day=date(2026, 4, 16))
+    report = UsageReport(calls=(future,), today=report.today, new_tokens_by_day={future.day: 1})
+    monkeypatch.setattr(cli_usage, "_load_report", lambda: report)
+
+    assert cli_usage.main(["--range", "all", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["range"] == {"start": "2026-04-15", "end": "2026-04-15"}
