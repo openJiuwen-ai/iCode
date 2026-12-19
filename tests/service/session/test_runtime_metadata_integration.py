@@ -50,7 +50,7 @@ from chrys.service.hooks.schema import HookDecision
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import AgentProfile, ApprovalConfig, CompactionConfig, ToolsConfig
-from chrys.service.session.runtime_metadata import SessionRuntimeMetadata
+from chrys.service.session.runtime_metadata import CONTEXT_CALIBRATION_VERSION, SessionRuntimeMetadata
 from chrys.service.state.store import JsonFileStateStore
 from tests.support.async_tasks import wait_for_completion, wait_for_started
 from tests.support.event_capture import collect_events
@@ -352,7 +352,7 @@ async def test_publish_usage_writes_calibration_only_when_initialized_with_cache
     )
 
     assert engine.session.runtime_meta.context_calibration == {
-        "v": 2,
+        "v": CONTEXT_CALIBRATION_VERSION,
         "system_overhead_tokens": 7,
         "calibration_ratio": 1.2,
         "model_profile_fingerprint": engine.current.manifest.model_profile_fingerprint,

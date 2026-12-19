@@ -431,7 +431,7 @@
       ],
       "BaseChatClient._prepare_wire_call": [
         ["awaitable", "await delivery.owner.source.collect(plan, messages)", "unresolved"],
-        ["wrapper", "await self._prepare_messages_for_model_call(messages, context=call_context, **compaction_overrides)", "unresolved", "chrys.kernel.client.BaseChatClient._prepare_messages_for_model_call"]
+        ["wrapper", "await self._prepare_messages_for_model_call([] if call_context.continuation_poll else messages, context=call_context, **compaction_overrides)", "unresolved", "chrys.kernel.client.BaseChatClient._prepare_messages_for_model_call"]
       ],
       "BaseChatClient._validate_options": [
         ["wrapper", "await validate_chat_options(dict(options))", "unresolved", "chrys.kernel._types.validate_chat_options"]
@@ -1747,7 +1747,7 @@
         ["wrapper", "await run_abandonable('icode-workspace-retarget', self._workspace_change_tracker.resolve_retarget, workspace_plan.workspace, resolve_scope=staged_loaded.settings.workspace_change_notice, freeze_baseline=True)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["awaitable", "await commit_workspace.save_async(validate_restore)", "unresolved"],
         ["awaitable", "await self._bus.publish(replace(warning, session_id=self._session.session_id))", "unresolved"],
-        ["awaitable", "await self._bus.publish(Warning(code='service_session_incompatible', message=f'This session was saved with an OpenAI Responses service session. The active agent/model profile, workspace, service endpoint, or storage mode is not compatible, so {APP_DISPLAY_NAME} will continue from local history only.', display_message=_RESTORE_SERVICE_SESSION_INCOMPATIBLE.bind(app=APP_DISPLAY_NAME), session_id=event.session_id))", "unresolved"],
+        ["awaitable", "await self._bus.publish(Warning(code='service_session_incompatible', message=format_message(service_warning), display_message=service_warning, session_id=event.session_id))", "unresolved"],
         ["awaitable", "await self._bus.publish(Warning(code='sub_agents_reload_discarded', message=f'{len(paused_records)} paused sub-agent(s) from a previous session were discarded: {tool_names}', display_message=_RESTORE_SUB_AGENTS_DISCARDED.bind(discarded=len(paused_records), names=DisplaySequence(tuple(discarded_tools))), session_id=event.session_id))", "unresolved"],
         ["awaitable", "await self._writer.save_current_session(raise_on_error=bool(paused_records))", "unresolved"],
         ["awaitable", "await store.load_session_for_replay(event.session_id)", "unresolved"],
@@ -2310,7 +2310,7 @@
       ],
       "SessionWriter.save_current_session": [
         ["wrapper", "await self.flush()", "unresolved", "chrys.orchestration.engine.state.session_writer.SessionWriter.flush"],
-        ["awaitable", "await self._persistence.save_session(identity.session_id, self._current.loaded.bindings.backend.history_state, **identity.metadata, service_session_id=service_session_id, raise_on_error=raise_on_error)", "unresolved"],
+        ["awaitable", "await self._persistence.save_session(identity.session_id, history, **identity.metadata, service_session_id=service_session_id, raise_on_error=raise_on_error)", "unresolved"],
         ["awaitable", "await self._persistence.recovery_session_wins(self._session.session_id)", "unresolved"]
       ]
     },
@@ -4694,12 +4694,12 @@
         ["awaitable", "await self._strategy._notify_compress(CompressInfo(compressed_context_id=pending.compressed_context_id, summary=pending.summary_text, freed_messages=len(fold_range), turn_range=_compressed_turn_range(self._state, pending.compressed_context_id), source='agent'), trigger='agent_request', tokens_before=tokens_before, tokens_after=running_tokens)", "unresolved"]
       ],
       "CompressionEngine.run_queued": [
-        ["awaitable", "await self._strategy._notify_compress(CompressInfo(compressed_context_id=pending.compressed_context_id, summary=pending.summary_text, freed_messages=len(fold_range), turn_range=_compressed_turn_range(self._state, pending.compressed_context_id), source='agent'), trigger='agent_request', tokens_before=tokens_before, tokens_after=included_token_count(messages))", "unresolved"]
+        ["awaitable", "await self._strategy._notify_compress(CompressInfo(compressed_context_id=pending.compressed_context_id, summary=pending.summary_text, freed_messages=len(fold_range), turn_range=_compressed_turn_range(self._state, pending.compressed_context_id), source='agent'), trigger='agent_request', tokens_before=tokens_before, tokens_after=running_tokens)", "unresolved"]
       ]
     },
     "chrys.service.context.compaction.current_turn_drop": {
       "CurrentTurnDropRound._generate_last_words": [
-        ["awaitable", "await generator.generate(timeline_groups, previous, degraded_opener=degraded_opener, has_continuation_nudges=has_continuation_nudges, completer=context.last_words_completer if context is not None else None, tokenizer=self._strategy.tokenizer, system_overhead_tokens=self._strategy.system_overhead_tokens, request_overhead_tokens=request_overhead_tokens, calibration_ratio=self._strategy.calibration_ratio, spend_side_call_tokens=self._breaker.spend_side_call_tokens, affords_side_call_tokens=self._breaker.affords_side_call_tokens, entry_messages=self._strategy._entry_request)", "unresolved"]
+        ["awaitable", "await generator.generate(timeline_groups, previous, degraded_opener=degraded_opener, has_continuation_nudges=has_continuation_nudges, completer=context.last_words_completer if context is not None else None, tokenizer=self._strategy.tokenizer, system_overhead_tokens=self._strategy.system_overhead_tokens, request_overhead_tokens=request_overhead_tokens, calibration_ratio=self._strategy.calibration_ratio, spend_side_call_tokens=self._breaker.spend_side_call_tokens, affords_side_call_tokens=self._breaker.affords_side_call_tokens, entry_messages=self._strategy._entry_request, entry_overhead_overlap_tokens=self._strategy._plan.entry_memory_overlap_tokens)", "unresolved"]
       ],
       "CurrentTurnDropRound._spill_drop_groups": [
         ["wrapper", "await _write_spill_batch_in_worker(self._strategy._spill_root, self._strategy._spill_quota, drop_groups, record_dir=record_dir, absolute_turn=absolute_turn, round_number=round_number, session_id=self._strategy._spill_session_id, superseded_note=previous or None)", "unresolved", "chrys.service.context.compaction.current_turn_drop._write_spill_batch_in_worker"],
@@ -4726,8 +4726,8 @@
         ["awaitable", "await completer.complete_last_words(messages, instruction, max_output_tokens=max_output_tokens, on_usage=self._report_side_call_usage, **{'keep_tool_choice': True} if keep_tool_choice else {})", "unresolved"]
       ],
       "LastWordsGenerator._generate": [
-        ["wrapper", "await self._generate_via_extension(completer, entry_messages, tokenizer=tokenizer, opener=_timeline_opener(scoped_groups, degraded_opener=degraded_opener), has_continuation_nudges=has_continuation_nudges, fixed_request_overhead_tokens=max(0, system_overhead_tokens, request_overhead_tokens, tool_definition_tokens), calibration_ratio=calibration_ratio, spend_side_call_tokens=spend_side_call_tokens, affords_side_call_tokens=affords_side_call_tokens, format_state=format_state, progress=progress)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate_via_extension"],
-        ["wrapper", "await self._generate_via_completer(completer, scoped_groups, tokenizer=tokenizer, has_continuation_nudges=has_continuation_nudges, system_overhead_tokens=system_overhead_tokens, tool_definition_tokens=tool_definition_tokens, request_overhead_tokens=request_overhead_tokens, calibration_ratio=calibration_ratio, spend_side_call_tokens=spend_side_call_tokens, format_state=format_state, progress=progress)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate_via_completer"],
+        ["wrapper", "await self._generate_via_extension(completer, entry_messages, tokenizer=tokenizer, opener=_timeline_opener(scoped_groups, degraded_opener=degraded_opener), has_continuation_nudges=has_continuation_nudges, fixed_request_overhead_tokens=max(0, system_overhead_tokens, request_overhead_tokens, tool_definition_tokens), entry_overhead_overlap_tokens=entry_overhead_overlap_tokens, calibration_ratio=calibration_ratio, spend_side_call_tokens=spend_side_call_tokens, affords_side_call_tokens=affords_side_call_tokens, format_state=format_state, progress=progress)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate_via_extension"],
+        ["wrapper", "await self._generate_via_completer(completer, scoped_groups, tokenizer=tokenizer, has_continuation_nudges=has_continuation_nudges, system_overhead_tokens=max(0, system_overhead_tokens - entry_overhead_overlap_tokens), tool_definition_tokens=tool_definition_tokens, request_overhead_tokens=request_overhead_tokens, calibration_ratio=calibration_ratio, spend_side_call_tokens=spend_side_call_tokens, format_state=format_state, progress=progress)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate_via_completer"],
         ["wrapper", "await self._generate_via_fallback(scoped_groups, previous_last_words, degraded_opener=degraded_opener, has_continuation_nudges=has_continuation_nudges, spend_side_call_tokens=spend_side_call_tokens, format_state=format_state, progress=progress)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate_via_fallback"]
       ],
       "LastWordsGenerator._generate_once": [
@@ -4777,7 +4777,7 @@
       ],
       "LastWordsGenerator.generate": [
         ["wrapper", "await self._publish_status_cancellable(CompactionStatus(compaction_id=compaction_id, stage='started'))", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._publish_status_cancellable"],
-        ["wrapper", "await self._generate(scoped_groups, previous_last_words, progress=_NoteProgress(compaction_id, self._publish_status_cancellable if self._publish_status else None), degraded_opener=degraded_opener, has_continuation_nudges=has_continuation_nudges, completer=completer, tokenizer=tokenizer or MixedLanguageTokenizer(), system_overhead_tokens=system_overhead_tokens, tool_definition_tokens=tool_definition_tokens, request_overhead_tokens=request_overhead_tokens, calibration_ratio=calibration_ratio, spend_side_call_tokens=spend_side_call_tokens, affords_side_call_tokens=affords_side_call_tokens, entry_messages=entry_messages)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate"],
+        ["wrapper", "await self._generate(scoped_groups, previous_last_words, progress=_NoteProgress(compaction_id, self._publish_status_cancellable if self._publish_status else None), degraded_opener=degraded_opener, has_continuation_nudges=has_continuation_nudges, completer=completer, tokenizer=tokenizer or MixedLanguageTokenizer(), system_overhead_tokens=system_overhead_tokens, tool_definition_tokens=tool_definition_tokens, request_overhead_tokens=request_overhead_tokens, calibration_ratio=calibration_ratio, spend_side_call_tokens=spend_side_call_tokens, affords_side_call_tokens=affords_side_call_tokens, entry_messages=entry_messages, entry_overhead_overlap_tokens=entry_overhead_overlap_tokens)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._generate"],
         ["wrapper", "await self._publish_status_cancellable(finished)", "unresolved", "chrys.service.context.compaction.last_words.LastWordsGenerator._publish_status_cancellable"]
       ],
       "LastWordsGenerator.publish_breaker_trip": [
@@ -4805,7 +4805,7 @@
       ],
       "UnifiedContextStrategy._compact": [
         ["wrapper", "await self._run_queued_compressions(messages)", "unresolved", "chrys.service.context.compaction.strategy.UnifiedContextStrategy._run_queued_compressions"],
-        ["awaitable", "await run.started(trigger=mode.value, tokens_before=tokens_before, estimated_input_tokens=self._calibration.estimated_tokens(tokens_before), trigger_tokens=self._trigger_tokens(), max_context_tokens=self.max_context_tokens)", "unresolved"],
+        ["awaitable", "await run.started(trigger=mode.value, tokens_before=tokens_before, estimated_input_tokens=self._estimated_tokens(tokens_before), trigger_tokens=self._trigger_tokens(), max_context_tokens=self.max_context_tokens)", "unresolved"],
         ["wrapper", "await self._run_phase1(messages, previous_count=previous_count, usage=usage, tokens_before=tokens_before)", "unresolved", "chrys.service.context.compaction.strategy.UnifiedContextStrategy._run_phase1"],
         ["wrapper", "await self._run_phase2(messages)", "unresolved", "chrys.service.context.compaction.strategy.UnifiedContextStrategy._run_phase2"],
         ["wrapper", "await self._run_phase3(messages)", "unresolved", "chrys.service.context.compaction.strategy.UnifiedContextStrategy._run_phase3"],

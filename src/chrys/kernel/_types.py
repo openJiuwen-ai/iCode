@@ -522,6 +522,8 @@ def _process_update(
             response.conversation_id = update.conversation_id
             response._chrys_tool_continuation_id = update._chrys_tool_continuation_id
             response._chrys_conversation_model = update._chrys_conversation_model
+            if update._chrys_retains_reasoning is not None:
+                response._chrys_retains_reasoning = update._chrys_retains_reasoning
         if update.finish_reason is not None:
             response.finish_reason = update.finish_reason
         if update.model is not None:
@@ -851,6 +853,8 @@ class ChatResponse(SerializationMixin, Generic[ResponseModelT]):
         # Live routing metadata for a stored handle. The served model can be a different alias.
         self._chrys_conversation_model: str | None = None
         self._chrys_tool_continuation_id: str | None = None
+        # None means the provider left the effective retention mode unspecified.
+        self._chrys_retains_reasoning: bool | None = None
         self.model = model
         self.created_at = created_at
         self.finish_reason = finish_reason
@@ -1185,6 +1189,7 @@ class ChatResponseUpdate(SerializationMixin):
         self.conversation_id = conversation_id
         self._chrys_conversation_model: str | None = None
         self._chrys_tool_continuation_id: str | None = None
+        self._chrys_retains_reasoning: bool | None = None
         self.model = model
         self.created_at = created_at
         self.finish_reason = finish_reason

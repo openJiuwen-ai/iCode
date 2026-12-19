@@ -998,6 +998,14 @@ msgstr ""
 msgid "restore.service_session_incompatible"
 msgstr ""
 
+#. English: This session has no saved context size for the OpenAI Responses
+#. conversation. {app} will use local history to calculate the space available
+#. for the next reply.
+#. chrys-meta={"fingerprint":"5f7d7e42753d96b65e5ae05e23e83224e3d9209413b4230c7b04a37ee799f8a3","multiline":false,"placeholders":["app"]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "restore.service_usage_unknown"
+msgstr ""
+
 #. English: Cannot restore because the active session changed before
 #. installation.
 #. chrys-meta={"fingerprint":"20d28fe846ebe1e72479865204619f269fe570257a2b7822604ee70b087b7740","multiline":false,"placeholders":[]}
@@ -2825,10 +2833,11 @@ msgstr ""
 msgid "tui.agent_config.memory.current_path"
 msgstr ""
 
-#. English: Pre-load reference content into the agent's system prompt at
-#. session start. Files and folders can be absolute or relative to the working
-#. directory. Only .md and .txt files. Combined cap: 35,000 tokens.
-#. chrys-meta={"fingerprint":"17ca8e90d3648bfd171cdb535499db1d0a8b0b325a7c786707fa5be635e4ab5c","multiline":false,"placeholders":[]}
+#. English: When the agent loads, it reads the configured memory files and
+#. folders. Only .md and .txt files are supported. Paths may be absolute or
+#. relative to the working directory, with a combined limit of 35,000 estimated
+#. tokens. Loaded text is saved in local session history.
+#. chrys-meta={"fingerprint":"03c7000490c9f5bb64d8e05bbbba3cecf0a50044f351503acffd5b0bff370e26","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/memory.py
 msgid "tui.agent_config.memory.description"
 msgstr ""

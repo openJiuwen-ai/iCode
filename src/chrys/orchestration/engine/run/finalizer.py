@@ -211,6 +211,7 @@ class TurnFinalizer:
             self._fsm.try_transition(Trigger.SUB_AGENT_RESOLVED)
         # The provider state the pass left is incomplete: the next pass sends local history.
         loaded.bindings.backend.service_session_id = ""
+        loaded.reminder_middleware.clear_service_catalogs()
         # The next pass's recovered messages go after this one's settled work.
         self._turn_state.history_start_index = len(self._history.messages)
         if withdrawn:
@@ -329,6 +330,9 @@ class TurnFinalizer:
         if loaded.consumed_injections:
             self._history.persist_consumed_injections(loaded.consumed_injections)
             loaded.consumed_injections.clear()
+        # A poll can confirm a rolled-back input before a later tool call
+        # fails. Restore its record even when the service handle is discarded.
+        loaded.reminder_middleware.reapply_confirmed_deliveries(self._history.messages)
         self._history.backfill_missing_created_at(start_index=metadata_start_index)
         _clear_post_compaction_history_start_index(self._current)
 
@@ -358,6 +362,10 @@ class TurnFinalizer:
             # holding a service id from an incomplete provider-side state. Drop it
             # so retry/resume replays local recovery history instead of skipping it.
             loaded.bindings.backend.service_session_id = ""
+            # A bare retry can still poll a pending response without replaying the input.
+            loaded.reminder_middleware.clear_service_catalogs(
+                pending_token=loaded.bindings.inputs.pending_continuation_token
+            )
         else:
             self._history.remove_all_status_markers()
             self._fsm.try_transition(Trigger.RUN_COMPLETED)

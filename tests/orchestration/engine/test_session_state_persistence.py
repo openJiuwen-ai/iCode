@@ -211,6 +211,82 @@ async def test_recovery_checkpoint_persists_last_words_note(tmp_path: Path) -> N
     assert loaded["last_words"] == "[LAST_WORDS] mid-turn progress"
 
 
+@pytest.mark.parametrize("wire_retry", [False, True])
+async def test_recovery_checkpoint_includes_poll_confirmed_reminders(tmp_path: Path, wire_retry: bool) -> None:
+    """An empty-input retry can reach a tool checkpoint before finalization restores its opener."""
+    from copy import copy
+
+    from chrys.foundation.retry import restore_message_properties, snapshot_message_properties
+    from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
+    from chrys.kernel import ChatResponse, Content
+    from chrys.kernel.middleware import ChatContext
+    from chrys.service.agent_middleware.reminders.memory import MemorySource
+    from chrys.service.llm.openai_responses.decode import OpenAIContinuationToken
+    from tests.support.reminder_calls import establish_request
+
+    engine = _seed_checkpoint_engine(JsonFileStateStore(tmp_path), "poll_checkpoint")
+    install_loaded_agent(engine, **reminder_resources(memory_text=""))
+    engine.turns.turn_state.clear_current_input()
+    loaded = engine.current.require_loaded()
+    reminder = loaded.reminder_middleware
+    reminder.prepare_turn()
+    [user] = loaded.bindings.backend.history_state["messages"]
+    ensure_analytics_item_id(user.additional_properties)
+    key = HistoryMarkerKind.SYSTEM_REMINDERS_KEY
+    # The files disappeared once before, then returned on the same retried opener.
+    withdrawal = {"kind": "memory", "name": "memory", "text": MemorySource.withdrawn}
+    previous = [withdrawal, {"kind": "memory", "name": "memory", "text": "old instructions"}]
+    user.additional_properties[key] = previous
+    before = snapshot_message_properties([user])
+    token = OpenAIContinuationToken(response_id="resp_1")
+
+    async def create(*, fail: bool) -> None:
+        context = ChatContext(client=None, messages=[copy(user)], options={})
+
+        async def send() -> None:
+            await establish_request(context)
+            if fail:
+                raise RuntimeError("retry creation")
+            context.result = ChatResponse(messages=[], continuation_token=token)
+
+        await reminder.process(context, send)
+
+    if wire_retry:
+        with pytest.raises(RuntimeError, match="retry creation"):
+            await create(fail=True)
+    await create(fail=False)
+    sent = user.additional_properties[key]
+    assert sent[-1] == withdrawal
+    restore_message_properties([user], before)
+    poll = ChatContext(client=None, messages=[], options={"continuation_token": token})
+
+    async def answer() -> None:
+        await establish_request(poll)
+        poll.result = ChatResponse(
+            messages=[Message("assistant", [Content.from_function_call("c1", "read_file", arguments={})])],
+            response_id="resp_1",
+            conversation_id="resp_1",
+        )
+
+    await reminder.process(poll, answer)
+    # The wire wrapper still has the old properties after rollback. An
+    # empty view cannot confirm that the live message has been repaired.
+    assert reminder.catalog_checkpoint("resp_1") is not None
+    reminder.reapply_confirmed_deliveries([])
+    transcript = [user]
+    reminder.reapply_confirmed_deliveries(transcript, snapshot=True)
+    assert transcript[0].additional_properties[key] == sent
+    assert user.additional_properties[key] == previous
+    for _ in range(2):
+        snapshot = engine.writer.build_recovery_snapshot()
+        assert snapshot is not None
+        [opener] = [message for message in snapshot["messages"] if message.role == "user"]
+        assert opener.additional_properties[key] == sent
+        assert user.additional_properties[key] == previous
+    reminder.reapply_confirmed_deliveries([user])
+    assert user.additional_properties[key] == sent
+
+
 async def test_recovery_checkpoint_carries_manifest_and_breaker(tmp_path: Path) -> None:
 
     store = JsonFileStateStore(tmp_path)

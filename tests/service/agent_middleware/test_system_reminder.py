@@ -57,6 +57,59 @@ def _user(text: str) -> Message:
     return Message(role="user", contents=[Content.from_text(text)])
 
 
+async def test_repeated_memory_cost_is_cached_per_tokenizer() -> None:
+    middleware = SystemReminderMiddleware(memory_text="project instructions")
+    middleware.prepare_turn()
+    user = _user("first")
+    count = MagicMock(return_value=100)
+    other = MagicMock(return_value=50)
+
+    async def send() -> None:
+        assert middleware.active_memory_tokens(count) == 100
+        await establish_request(context)
+
+    for _ in range(2):
+        context = ChatContext(client=None, messages=[user], options={})
+        await middleware.process(context, send)
+    count.assert_called_once()
+
+    async def recount() -> None:
+        assert middleware.active_memory_tokens(other) == 50
+
+    await middleware.process(ChatContext(client=None, messages=[user], options={}), recount)
+    other.assert_called_once()
+
+
+@pytest.mark.parametrize("stateless", [False, True])
+async def test_only_creation_renders_history_and_observes_delivery(stateless: bool) -> None:
+    """A GET ignores history, while a client that strips the token still sends its input."""
+
+    class Client:
+        FORCES_STATELESS = stateless
+
+    async def send(context: ChatContext) -> None:
+        await establish_request(context)
+
+    middleware = SystemReminderMiddleware(memory_text="project instructions")
+    middleware.prepare_turn()
+    user = _user("original")
+    create = ChatContext(client=Client(), messages=[user], options={})
+    await middleware.process(create, lambda: send(create))
+    assert create.messages[0] is not user
+
+    delivered = MagicMock()
+    middleware.on_request_delivery = delivered
+    context = ChatContext(client=Client(), messages=[user], options={"continuation_token": {"response_id": "resp_1"}})
+    await middleware.process(context, lambda: send(context))
+    if stateless:
+        assert context.messages[0] is not user
+        assert context.messages[0].text == create.messages[0].text
+        assert delivered.called
+    else:
+        assert context.messages[0] is user
+        delivered.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # Workspace file-change notices
 # ---------------------------------------------------------------------------

@@ -1254,6 +1254,10 @@ class TurnCoordinator:
         """Drain the owned cleanup's trajectory, save, and frontend result together."""
         try:
             loaded = self._current.loaded
+            if loaded is not None and (cleanup.retired_previous_turn or cleanup.removed_item_ids):
+                # Restore may have seen a replacement or withdrawal on the
+                # unanswered input we just retired. Only surviving records count.
+                loaded.reminder_middleware.note_archived_memory(self._history.state)
             if loaded is not None and cleanup.removed_item_ids:
                 scope = loaded.conversation.extension_scope
                 if scope is not None:

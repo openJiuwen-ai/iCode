@@ -338,7 +338,8 @@ async def test_workflow_can_shut_down_while_node_memory_is_blocked(tmp_path, mon
 async def test_a_node_sees_its_profile_skills_and_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Profile skills and memory reach the node along with the installed reference folders."""
     node_client = MockChatClient(responses=[MockResponse(text="node done")])
-    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
+    next_client = MockChatClient(responses=[MockResponse(text="node done again")])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client, next_client])
     project = make_workdir(tmp_path)
     (project / "NOTES.md").write_text("Remember: the build is green.", encoding="utf-8")
     skill_dir = tmp_path / "skills" / "review"
@@ -365,16 +366,34 @@ async def test_a_node_sees_its_profile_skills_and_memory(tmp_path: Path, monkeyp
         await host.engine.event_bus.publish(change, raise_handler_errors=True)
         assert model_path(str(related)) in runtime_reminder(host.engine)
         result, _events = await run(host, "skilled", input_text="Go")
+        (project / "NOTES.md").write_text("Remember: the build is paused.", encoding="utf-8")
+        next_result, _events = await run(host, "skilled", input_text="Go again")
     finally:
         await host.shutdown()
 
     assert result.outcome.value == "completed"
     ((messages, options),) = node_client.call_history
-    assert "Remember: the build is green." in options["instructions"]
+    assert "Remember: the build is green." not in options["instructions"]
+    assert "## System reminders" in options["instructions"]
+    assert "## Memory" in options["instructions"]
+    assert "## Context self-management" not in options["instructions"]
+    assert (messages[-1].text or "").startswith("Go")
+    assert "<system-reminder>\n# Auto-loaded memory\n" in (messages[-1].text or "")
+    assert "## File: NOTES.md\n\nRemember: the build is green.\n\n</system-reminder>" in (messages[-1].text or "")
     assert "<name>review</name>" in (messages[-1].text or "")
     assert "Project:" not in (messages[-1].text or "")
     assert model_path(str(related)) in (messages[-1].text or "")
     assert {"load_skill", "read_skill_resource", "run_skill_script"} <= {tool.name for tool in options["tools"]}
+
+    assert next_result.outcome.value == "completed"
+    ((next_messages, next_options),) = next_client.call_history
+    assert next_options["instructions"] == options["instructions"]
+    assert next_messages[-1].role == "user"
+    next_text = next_messages[-1].text or ""
+    assert next_text.startswith("Go again")
+    assert "## File: NOTES.md\n\nRemember: the build is paused.\n" in next_text
+    assert "Remember: the build is green." not in next_text
+    assert "These memory files replace" not in next_text
 
 
 async def test_extension_contexts_follow_parallel_invocations_of_the_same_sub_agent(

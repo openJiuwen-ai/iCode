@@ -818,7 +818,9 @@ async def test_manual_reload_next_provider_request(
             await engine.start(profile, workspace=Workspace.from_cwd(str(tmp_path)))
 
             manual = SettingsReload(manual=True, session_id=engine.session.session_id)
-            await ask(engine, "first turn")
+            first = await ask(engine, "first turn")
+            assert b"manual-reload-server-instructions" in first
+            assert b"manual-reload-memory-one" in first
             if reload_first:
                 hook_manager = engine.session.hook_manager
                 assert hook_manager is not None
@@ -847,8 +849,8 @@ async def test_manual_reload_next_provider_request(
                 assert b"reload-example" in await ask(engine, "fourth turn")
         control, refreshed = (json.loads(raw) for raw in payloads)
         assert b"probe" in payloads[1]
-        assert b"manual-reload-server-instructions" in payloads[1]
         if style == "chat_completions":
+            assert b"manual-reload-server-instructions" in payloads[1]
             assert payloads[0] == payloads[1]
         else:
             for payload in (control, refreshed):
@@ -859,6 +861,9 @@ async def test_manual_reload_next_provider_request(
             assert control["wire_system"] == refreshed["wire_system"]
             assert control["tools"] == refreshed["tools"]
             assert control["previous_response_id"] == refreshed["previous_response_id"] == "resp_fixed"
+            for marker in ("manual-reload-memory-one", "manual-reload-server-instructions", "[Runtime Environment]"):
+                assert marker not in str(control["input"])
+                assert marker not in str(refreshed["input"])
     finally:
         for client in clients_created:
             await client.aclose()

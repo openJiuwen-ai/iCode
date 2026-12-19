@@ -416,6 +416,11 @@ def bind_response_route(
     else:
         return
     result._chrys_conversation_model = model
+    # The service resolves an omitted or automatic mode for the actual model.
+    # Keep the result separate from caller-supplied response metadata.
+    mode = getattr(getattr(response, "reasoning", None), "context", None)
+    if mode in ("all_turns", "current_turn"):
+        result._chrys_retains_reasoning = mode == "all_turns"
     if not terminal and response.status in RUNNING_STATUSES:
         token = OpenAIContinuationToken(response_id=response.id)
         if model:

@@ -274,9 +274,12 @@ async def test_background_create_poll_and_terminal_tool_batch_retain_creation_sn
         )
         r3 = ChatResponse(messages=[Message("assistant", [Content.from_text("all done")])], conversation_id="conv-bg-2")
 
-    client = _ScriptedPreparedClient([r1, r2, r3])
+    next_answer = ChatResponse(messages=[Message("assistant", ["next answer"])], conversation_id="conv-bg-3")
+    client = _ScriptedPreparedClient([r1, r2, r3, next_answer])
     capture = _CapturingToolMiddleware()
-    loop = InvariantCheckedToolLoopLayer(ChatMiddlewareLayer(client), middleware=[capture])
+    memory = "# Auto-loaded memory\n\n## File: AGENTS.md\n\nProject guidance\n"
+    reminder = SystemReminderMiddleware(memory_text=memory)
+    loop = InvariantCheckedToolLoopLayer(ChatMiddlewareLayer(client, middleware=[reminder]), middleware=[capture])
     session = AgentSession(session_id="sess-bg")
     session.scope_fingerprint = "fp-bg"
 
@@ -307,6 +310,11 @@ async def test_background_create_poll_and_terminal_tool_batch_retain_creation_sn
     assert token in observed_tokens
     assert observed_tokens[-1] is None
     assert session.response_continuation is None  # cleared at terminal poll!
+    create, poll, followup = client.seen_requests
+    assert memory in create[0][0].text
+    assert poll[1]["continuation_token"] == token
+    assert followup[1]["conversation_id"] == "conv-bg-1"
+    assert all(message.role != "user" for message in followup[0])
 
     # Both tool calls in the batch STILL received the creation snapshot (with response_id bound).
     assert len(capture.captured) == 2
@@ -328,6 +336,17 @@ async def test_background_create_poll_and_terminal_tool_batch_retain_creation_sn
     assert session.service_prefix is not None
     assert session.service_prefix.handle == "conv-bg-2"
     assert any(m.occurrence_id == u1_id for m in session.service_prefix.confirmed_snapshot.messages)
+
+    reminder.prepare_turn()
+    await loop.get_response(
+        [Message("user", ["next"])],
+        stream=False,
+        options={"store": True, "conversation_id": "conv-bg-2"},
+        client_kwargs={"session": session},
+    )
+    [opener], _ = client.seen_requests[-1]
+    assert opener.role == "user" and opener.text.startswith("next")
+    assert memory not in opener.text
 
 
 async def test_whole_run_retry_history_rollback_preserves_live_response_continuation() -> None:

@@ -760,6 +760,11 @@ class AgentLoader:
             if self._current.loaded is not None and old_service_session_id
             else None
         )
+        old_catalogs = (
+            self._current.loaded.reminder_middleware.confirmed_prefix(old_service_session_id)
+            if self._current.loaded is not None and old_service_session_id
+            else None
+        )
         old_service_prefix = (
             self._current.loaded.bindings.backend.service_prefix if self._current.loaded is not None else None
         )
@@ -885,12 +890,13 @@ class AgentLoader:
                 # so the new ApprovalMiddleware and AskUserMiddleware keep the same instance.
                 old_ask_user_evidence.copy_into(completed.loaded.bindings.backend.ask_user_evidence)
             replaced = await self._install_candidate(completed, owner=owner, commit_workspace=commit_workspace)
-            await self._finish_workspace_install(replaced, announce=announce_workspace, commit=commit_workspace)
-            if staged_hook_manager is not old_hook_manager:
-                await self.commit_hook_manager_replacement(old_hook_manager)
-                hook_manager_replacement_committed = True
-            if old_service_session_id and self._current.loaded is not None:
-                if _can_reuse_responses_service_session(
+            # The successor can be saved or run even if cleanup of the old
+            # build is cancelled. Its prefix and memory must already agree.
+            loaded = completed.loaded
+            try:
+                backend = loaded.bindings.backend
+                reminders = loaded.reminder_middleware
+                reuse = bool(old_service_session_id) and _can_reuse_responses_service_session(
                     old_agent_profile_fingerprint=old_agent_profile_fingerprint,
                     new_agent_profile_fingerprint=self._current.manifest.agent_profile_fingerprint,
                     old_model_profile_fingerprint=old_model_profile_fingerprint,
@@ -902,32 +908,43 @@ class AgentLoader:
                     old_workspace=old_workspace,
                     new_workspace=self._session.workspace,
                     old_storage_enabled=old_service_session_storage_enabled,
-                    new_storage_enabled=self._current.loaded.bindings.backend.service_session_storage_enabled,
-                ):
-                    backend = self._current.loaded.bindings.backend
+                    new_storage_enabled=backend.service_session_storage_enabled,
+                )
+                if reuse:
                     backend.restore_service_session(
                         old_service_session_id, old_service_prefix, model=old_service_session_model
                     )
-                else:
-                    self._current.loaded.bindings.backend.service_session_id = ""
-                    await self._bus.publish(
-                        Warning(
-                            code="service_session_incompatible",
-                            message=(
-                                "The previous OpenAI Responses service session is not compatible with "
-                                "the active agent profile, workspace, model profile, service endpoint, "
-                                "or storage is disabled. "
-                                f"{APP_DISPLAY_NAME} will continue from local history only."
-                            ),
-                            display_message=_CONSTRUCTION_SERVICE_SESSION_INCOMPATIBLE.bind(
-                                app_name=APP_DISPLAY_NAME,
-                            ),
-                            session_id=self._session.session_id,
-                        )
+                    reminders.restore_prefix(old_catalogs)
+                elif old_service_session_id:
+                    backend.service_session_id = ""
+                reminders.note_archived_memory(
+                    preserved_state or {},
+                    fallback=old_catalogs.versions.get("memory") if old_catalogs is not None and not reuse else None,
+                )
+            finally:
+                await self._finish_workspace_install(replaced, announce=announce_workspace, commit=commit_workspace)
+            if staged_hook_manager is not old_hook_manager:
+                await self.commit_hook_manager_replacement(old_hook_manager)
+                hook_manager_replacement_committed = True
+            if old_service_session_id and not reuse and self._current.loaded is loaded:
+                await self._bus.publish(
+                    Warning(
+                        code="service_session_incompatible",
+                        message=(
+                            "The previous OpenAI Responses service session is not compatible with "
+                            "the active agent profile, workspace, model profile, service endpoint, "
+                            "or storage is disabled. "
+                            f"{APP_DISPLAY_NAME} will continue from local history only."
+                        ),
+                        display_message=_CONSTRUCTION_SERVICE_SESSION_INCOMPATIBLE.bind(
+                            app_name=APP_DISPLAY_NAME,
+                        ),
+                        session_id=self._session.session_id,
                     )
-            if new_profile.name != old_profile_name and self._current.loaded is not None:
+                )
+            if new_profile.name != old_profile_name and self._current.loaded is loaded:
                 new_label = new_profile.display_name or new_profile.name
-                set_profile_switch = self._current.loaded.reminder_middleware.sources.profile_switch.set_profile_switch
+                set_profile_switch = loaded.reminder_middleware.sources.profile_switch.set_profile_switch
                 if is_consecutive and old_pending_switch is not None:
                     if old_pending_switch["from"] != new_label:
                         set_profile_switch(old_pending_switch["from"], new_label)

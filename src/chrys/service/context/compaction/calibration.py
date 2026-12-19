@@ -29,8 +29,8 @@ class TokenCalibration:
         self._system_overhead: int = 0
         self._request_overhead_floor: int = 0
 
-    def calibrate(self, api_input_tokens: int, *, local_included: int) -> None:
-        """Update calibration using an already-selected local baseline."""
+    def calibrate(self, api_input_tokens: int, *, local_included: int, admission_included: int) -> None:
+        """Learn drift outside the range explained by memory and fixed costs."""
         if local_included <= 0 or api_input_tokens <= 0:
             return
         # First call: learn system overhead.
@@ -43,11 +43,13 @@ class TokenCalibration:
                 # so the very first usage event reports a corrected value.
                 self._calibration_ratio = api_input_tokens / local_included
             return
-        # Subsequent calls: calibrate ratio against known overhead.
-        estimated = local_included + self._system_overhead
-        if estimated > 0:
-            ratio = api_input_tokens / estimated
-            self._calibration_ratio = min(ratio, _MAX_CALIBRATION_RATIO)
+        # New tools can raise the admission estimate above the learned
+        # baseline. Within this range neither charge the growth twice nor
+        # let an overestimated memory body discount future conversation.
+        baseline = local_included + self._system_overhead
+        admission = admission_included + self._effective_overhead()
+        estimated = max(baseline, min(api_input_tokens, admission))
+        self._calibration_ratio = min(api_input_tokens / estimated, _MAX_CALIBRATION_RATIO)
 
     def restore(self, system_overhead_tokens: object, calibration_ratio: object) -> bool:
         """Restore validated calibration values from provenance-gated state."""
@@ -71,7 +73,9 @@ class TokenCalibration:
         """Compute effective context usage from live strategy configuration."""
         return self.estimated_tokens(included) / self._strategy.max_context_tokens
 
+    def _effective_overhead(self) -> int:
+        return max(self._system_overhead, self._request_overhead_floor)
+
     def estimated_tokens(self, included: int) -> int:
         """Estimate provider-visible input tokens from a local message count."""
-        overhead = max(self._system_overhead, self._request_overhead_floor)
-        return math.ceil((included + overhead) * self._calibration_ratio)
+        return math.ceil((included + self._effective_overhead()) * self._calibration_ratio)

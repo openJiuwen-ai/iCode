@@ -245,20 +245,23 @@ class ContextAttempt:
 
     def _remote(self, resolution: EffectiveConversationHandle, count: Callable[[str], int]) -> RemotePrefix:
         if not resolution.is_continuation:
-            return RemotePrefix()
+            return RemotePrefix(placements=(), placement_tokens=0)
         prefix = _complete_prefix(self.prefix, resolution.handle, self.scope)
         if prefix is None:
             raise ValueError("Unknown context prefix")
         snapshot = prefix.confirmed_snapshot
         placements = {p.occurrence: p for p in self.baseline.placements}
         remote = []
+        placement_tokens = 0
         native_tokens = 0
         image_tokens = 0
         for entry in snapshot.messages:
             if entry.source == "extension_context":
                 if entry.occurrence_id not in placements:
                     raise ValueError("Unknown context prefix")
-                remote.append(placements[entry.occurrence_id])
+                placement = placements[entry.occurrence_id]
+                remote.append(placement)
+                placement_tokens += placement.cost(count)
                 continue
             # A service delta omits prior native input and replies. Estimate the
             # confirmed prefix separately, without spending the extension budget.
@@ -277,7 +280,13 @@ class ContextAttempt:
         if isinstance(prefix, ContextPrefix):
             image_tokens = prefix.image_tokens
             calls = prefix.pairing_calls()
-        return RemotePrefix(tuple(remote), native_tokens + image_tokens, image_tokens, calls)
+        return RemotePrefix(
+            placements=tuple(remote),
+            native_tokens=native_tokens + image_tokens,
+            image_tokens=image_tokens,
+            calls=calls,
+            placement_tokens=placement_tokens,
+        )
 
 
 class ContextSlot(dict[str, Any]):

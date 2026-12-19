@@ -461,6 +461,7 @@ class _FailsBeforeCommit(StubLastWordsGenerator):
         spend_side_call_tokens: object | None = None,
         affords_side_call_tokens: object | None = None,
         entry_messages: object | None = None,
+        entry_overhead_overlap_tokens: int = 0,
     ) -> str:
         raise self.failure
 

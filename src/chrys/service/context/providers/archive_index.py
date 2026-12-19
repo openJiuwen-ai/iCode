@@ -40,7 +40,9 @@ from chrys.kernel import EXCLUDE_REASON_KEY, EXCLUDED_KEY, Message, set_excluded
 from chrys.service.context.providers.fold_summary import first_user_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
+
+    from chrys.service.context.providers.history import CompressedBlock
 
 ARCHIVE_INDEX_KEY: Final[str] = HistoryMarkerKind.ARCHIVE_INDEX_KEY
 
@@ -162,21 +164,117 @@ def _visible(message: Message) -> bool:
     return not message.additional_properties.get(EXCLUDED_KEY, False)
 
 
-def _entry_for(summary: Message, state: dict[str, Any]) -> ArchiveEntry | None:
-    """The index line of the block *summary* stands for, or None when the block is gone."""
-    block_id = summary.additional_properties.get(_BLOCK_ID_KEY)
-    for block in state.get("compressed_msgs", []):
-        if block.compressed_context_id == block_id:
-            turn_from, turn_to = block.turn_range
-            return ArchiveEntry(
-                first_id=block.compressed_context_id,
-                last_id=block.compressed_context_id,
-                turn_from=turn_from,
-                turn_to=turn_to,
-                blocks=1,
-                label=first_user_text(block.messages, _LABEL_CHARS),
-            )
-    return None
+def _entry_for(block: CompressedBlock) -> ArchiveEntry:
+    turn_from, turn_to = block.turn_range
+    return ArchiveEntry(
+        first_id=block.compressed_context_id,
+        last_id=block.compressed_context_id,
+        turn_from=turn_from,
+        turn_to=turn_to,
+        blocks=1,
+        label=first_user_text(block.messages, _LABEL_CHARS),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Detail:
+    """A visible summary. Queued summaries gain their block when the fold executes."""
+
+    tokens: int
+    message: Message | None = None
+
+
+def _archive_head(
+    messages: Iterable[Message], count_tokens: Callable[[str], int]
+) -> tuple[Message | None, list[_Detail]]:
+    """Find the visible index and size the remaining summaries in a single pass."""
+    index = None
+    details: list[_Detail] = []
+    for message in messages:
+        if not _visible(message):
+            continue
+        if is_archive_index(message):
+            if index is None:
+                index = message
+        elif _is_summary(message):
+            details.append(_Detail(count_tokens(message.text or ""), message))
+    return index, details
+
+
+def _archive_blocks(state: dict[str, Any], details: list[_Detail]) -> dict[str, CompressedBlock]:
+    # Only a merge needs block lookups. A summary without a saved block must
+    # stay visible: the index would have nothing to point at.
+    wanted = {
+        key
+        for d in details
+        if d.message is not None and isinstance(key := d.message.additional_properties.get(_BLOCK_ID_KEY), str)
+    }
+    by_id: dict[str, CompressedBlock] = {}
+    if wanted:
+        for block in state.get("compressed_msgs", []):
+            if block.compressed_context_id in wanted:
+                by_id.setdefault(block.compressed_context_id, block)
+                if len(by_id) == len(wanted):
+                    break
+    return by_id
+
+
+def _archive_plan(
+    details: list[_Detail], total: int, by_id: dict[str, CompressedBlock]
+) -> dict[int, CompressedBlock | None]:
+    """Positions to merge and their blocks, if already committed."""
+    # Take the oldest half by size to leave room for future folds. Always
+    # keep the newest, even when that one summary alone exceeds the budget.
+    selected: dict[int, CompressedBlock | None] = {}
+    merged_tokens = 0
+    for i, detail in enumerate(details):
+        if i == len(details) - 1 or (selected and merged_tokens * 2 >= total):
+            break
+        if detail.message is None:
+            selected[i] = None
+        else:
+            key = detail.message.additional_properties.get(_BLOCK_ID_KEY)
+            if not isinstance(key, str) or key not in by_id:
+                continue
+            selected[i] = by_id[key]
+        merged_tokens += detail.tokens
+    return selected
+
+
+def archive_message_reduction(
+    state: dict[str, Any],
+    head: Iterable[Message],
+    pending_tokens: Iterable[int],
+    *,
+    max_context_tokens: int,
+    count_tokens: Callable[[str], int],
+) -> int:
+    """Net messages removed by archiving after each queued fold, without writing history."""
+    if max_context_tokens <= 0:
+        return 0
+    index, details = _archive_head(head, count_tokens)
+    has_index = index is not None
+    reduction = 0
+    total = sum(d.tokens for d in details)
+    budget = int(max_context_tokens * _DETAIL_WINDOW_SHARE)
+    blocks = None
+    for tokens in pending_tokens:
+        details.append(_Detail(tokens))
+        total += tokens
+        if total <= budget:
+            continue
+        # Queued summaries have no saved block yet. The first lookup covers
+        # every committed summary the remaining simulation might merge.
+        if blocks is None:
+            blocks = _archive_blocks(state, details)
+        plan = _archive_plan(details, total, blocks)
+        if plan:
+            # The first merge adds an index. Later merges replace that one message.
+            reduction += len(plan) - int(not has_index)
+            has_index = True
+            details = [d for i, d in enumerate(details) if i not in plan]
+            total = sum(d.tokens for d in details)
+    return reduction
 
 
 def _fit_index(
@@ -209,14 +307,11 @@ def merge_fold_summaries(
     """
     if max_context_tokens <= 0:
         return None
-    detail_budget_tokens = int(max_context_tokens * _DETAIL_WINDOW_SHARE)
     index_budget_tokens = int(max_context_tokens * _INDEX_WINDOW_SHARE)
     messages: list[Message] = state.get("messages", [])
-    previous_index = next((m for m in messages if is_archive_index(m) and _visible(m)), None)
-    detailed = [m for m in messages if _is_summary(m) and not is_archive_index(m) and _visible(m)]
-    sizes = [count_tokens(m.text or "") for m in detailed]
-    total = sum(sizes)
-    if total <= detail_budget_tokens or not detailed:
+    previous_index, details = _archive_head(messages, count_tokens)
+    total = sum(d.tokens for d in details)
+    if total <= int(max_context_tokens * _DETAIL_WINDOW_SHARE):
         # The summaries fit, but the window may have shrunk since the index
         # was built: its own share is checked on its own, or an index written
         # under a larger window stays over the cap for the session's life.
@@ -227,25 +322,17 @@ def merge_fold_summaries(
             return None
         return _replace_index(state, messages, previous_index, fitted)
 
-    # The oldest half by size, at least one: merging only the excess would
-    # bring the next merge, and its rewritten head, one fold later.  The
-    # newest summary always stays: it is the fold the model has just seen.
-    merged: list[Message] = []
-    merged_tokens = 0
-    new_entries: list[ArchiveEntry] = []
-    for summary, size in zip(detailed[:-1], sizes[:-1], strict=True):
-        if merged and merged_tokens * 2 >= total:
-            break
-        entry = _entry_for(summary, state)
-        if entry is None:
-            # No block to point at: keep the summary, it is all that is left of the fold.
-            continue
-        merged.append(summary)
-        merged_tokens += size
-        new_entries.append(entry)
-    if not merged:
+    plan = _archive_plan(details, total, _archive_blocks(state, details))
+    if not plan:
         return None
-
+    merged: list[Message] = []
+    new_entries: list[ArchiveEntry] = []
+    for i, block in plan.items():
+        summary = details[i].message
+        if summary is None or block is None:
+            raise RuntimeError("Only committed summaries can be added to the archive index.")
+        merged.append(summary)
+        new_entries.append(_entry_for(block))
     entries = archive_entries(previous_index) if previous_index is not None else []
     entries = _fit_index([*entries, *new_entries], index_budget_tokens, count_tokens)
 

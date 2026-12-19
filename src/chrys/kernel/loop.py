@@ -368,13 +368,12 @@ def _invalidate_service_continuation_state(
 # --------------------------------------------------------------------------- #
 
 
-def _extract_function_calls(response: ChatResponse) -> list[Content]:
+def unresolved_function_calls(response: ChatResponse) -> list[Content]:
     """Collect unresolved, deduplicated function calls from a response.
 
-    Skips calls that already carry a result
-    in the same response and duplicate ``call_id``\\ s. Echoed calls never
-    reach this filter — ``_land_response_contents`` removes them from
-    the response before anything else observes it.
+    The tool loop and stored-context accounting use the same response-wide
+    pairing rule. Skip calls already answered anywhere in the response and
+    keep only the first unresolved call for each nonempty id.
     """
     function_results = {
         item.call_id
@@ -532,14 +531,14 @@ def _land_response_contents(
 def _prepare_function_calls(response: ChatResponse) -> list[Content]:
     """Assign one tool operation to each unresolved call the loop may dispatch.
 
-    ``_extract_function_calls`` is the response-scoped pairing authority: a
+    ``unresolved_function_calls`` is the response-scoped pairing authority: a
     call already answered in the same response is provider-owned history, not
     a Chrys tool operation. Repeated unresolved ``call_id`` contents describe
     the same dispatch (the extractor keeps the first), so they share that
     first call's operation id rather than opening operations nobody executes.
     Empty ids are not deduplicated and therefore keep one operation per call.
     """
-    function_calls = _extract_function_calls(response)
+    function_calls = unresolved_function_calls(response)
     operation_by_identity: dict[int, str] = {}
     operation_by_call_id: dict[str, str] = {}
     for function_call in function_calls:

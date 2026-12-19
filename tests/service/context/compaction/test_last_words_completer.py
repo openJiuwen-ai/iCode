@@ -596,8 +596,10 @@ async def test_completer_slice_budget_does_not_double_count_calibrated_tool_over
     )
 
 
+@pytest.mark.parametrize("memory", [0, 12000])
 async def test_completer_slice_budget_is_solved_in_calibrated_space(
     tmp_path,
+    memory: int,
     slice_budget_capture: dict[str, int],
 ) -> None:
     profile = ModelProfile(
@@ -619,6 +621,9 @@ async def test_completer_slice_budget_is_solved_in_calibrated_space(
         completer=completer,
         tokenizer=tokenizer,
         request_overhead_tokens=456,
+        system_overhead_tokens=456 + memory,
+        entry_overhead_overlap_tokens=memory,
+        spend_side_call_tokens=lambda cost: cost < 12000,
         calibration_ratio=1.5,
     )
 

@@ -13,6 +13,25 @@ from tests.service.context.compaction._compaction_helpers import _build_single_t
 # ---------------------------------------------------------------------------
 
 
+async def test_non_hosted_usage_reports_the_prepared_input_estimate() -> None:
+    from unittest.mock import Mock
+
+    from chrys.kernel import CompactionCallContext, Message
+    from chrys.service.context.middleware.usage import UsageTrackingMiddleware
+
+    strategy = _make_strategy()
+    callback = Mock()
+    middleware = UsageTrackingMiddleware(on_usage=callback, compaction_strategy=strategy)
+    await strategy([Message("user", ["delta"])], CompactionCallContext(partial_input=True, request_overhead_tokens=800))
+    middleware._handle_usage({"output_token_count": 5})
+    assert callback.call_args.args[3] == strategy.raw_included_tokens + 800
+
+    strategy._poll_input_tokens = 50029
+    middleware._handle_usage({"input_token_count": 50030, "output_token_count": 5})
+    assert callback.call_args.args[3] == 50029
+    assert not strategy.calibration_initialized
+
+
 async def test_middleware_calibrates_strategy():
     """UsageTrackingMiddleware calls calibrate() on the strategy."""
     from unittest.mock import MagicMock

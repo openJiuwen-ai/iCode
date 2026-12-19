@@ -17,7 +17,11 @@ from chrys.foundation.models.plugins import MANAGED_PLUGIN_BINDINGS_KEY, MANAGED
 from chrys.kernel import HistoryProvider, Message
 from chrys.kernel.context_delivery import STATE_KEY
 from chrys.service.agent_middleware.reminders.archive_pointer import CATALOG_POINTER_RECORD_COUNT_STATE_KEY
-from chrys.service.context.compaction.budgets import BOUNDARY_SUSPENDED_STATE_KEY, TURN_BOUNDARY_PENDING_STATE_KEY
+from chrys.service.agent_middleware.system_reminder import SERVICE_CATALOGS_KEY
+from chrys.service.context.compaction.budgets import (
+    BOUNDARY_SUSPENDED_STATE_KEY,
+    TURN_BOUNDARY_PENDING_STATE_KEY,
+)
 from chrys.service.context.providers.history import CompressedBlock
 from chrys.service.session.runtime_metadata import (
     BASELINE_REPLY_COUNT_KEY,
@@ -35,6 +39,7 @@ from chrys.service.trajectory.state import TRAJECTORY_STATE_KEY
 # rehydration reads it from the persisted state (an allowlist miss here would
 # silently disable rehydration while in-memory round-trip tests stay green).
 _COPY_AS_DICT_KEYS = (
+    SERVICE_CATALOGS_KEY,
     LAST_USAGE_KEY,
     CONTEXT_CALIBRATION_KEY,
 )
