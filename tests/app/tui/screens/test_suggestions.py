@@ -141,7 +141,7 @@ def test_managed_shortcuts_resolve_aliases_for_the_current_agent(monkeypatch: py
         return resolver.ManagedShortcutEntry("check", Path(plugin) / "check.md", "", plugin, pin, uses)
 
     route = "acme/lint:extension/checks"
-    lint = entry("acme/lint", ((route, ("lint_check",)),))
+    lint = entry("acme/lint", ((route, "", ("lint_check",)),))
     other = entry("acme/review", ())
     view = SimpleNamespace(shortcuts=(lint, other))
     monkeypatch.setattr(
@@ -166,6 +166,11 @@ def test_managed_shortcuts_resolve_aliases_for_the_current_agent(monkeypatch: py
         typed = handler.resolve_typed_name(f"/{name} file")
         assert handler.expand_typed_name(typed)
         assert "lint_check" in screen.notifications[-1]
+    screen.state.runtime.details.extensions = {
+        f"{route}@other": RuntimeExtensionDetails(binding_id="other", instance_id="audit", tools=["lint_check"])
+    }
+    refresh()
+    assert handler._prompt_shortcuts_matching("check") == []
     screen.state.runtime.details.extensions = {
         f"{route}@binding": RuntimeExtensionDetails(binding_id="binding", tools=["lint_check"])
     }

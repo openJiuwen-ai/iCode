@@ -229,7 +229,12 @@ def _hook(target: mh.ManagedTarget) -> mh.ManagedHookConfig:
 
 
 def _effective(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, active: bool, counter: list[int] | None = None
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    active: bool,
+    counter: list[int] | None = None,
+    bindings: dict[str, Any] | None = None,
 ) -> None:
     """Fake the resolver: *active* says whether g1 is in the effective, unmasked activation."""
     monkeypatch.setattr(mh, "get_platform", lambda: SimpleNamespace(config_dir=tmp_path))
@@ -249,7 +254,7 @@ def _effective(
         status = SimpleNamespace(
             plugin_id="acme/tools",
             status="active" if active else "masked",
-            bindings={},
+            bindings=bindings or {},
             binding_grants=(grant,) if active else (),
             active_grants=(),
         )
@@ -302,13 +307,18 @@ def test_authorize_refuses_masked_activation_and_changed_script(
         mh._authorize(target, hook, {})
 
 
-def test_effective_check_is_cached_per_state_revision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("bindings", "checks"), [({}, 1), ({"providers": {"acme/shared": {"inputs": {"file": "input.txt"}}}}, 2)]
+)
+def test_effective_check_is_cached_per_state_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bindings, checks
+) -> None:
     target = _target(tmp_path)
     calls: list[int] = []
-    _effective(monkeypatch, tmp_path, active=True, counter=calls)
+    _effective(monkeypatch, tmp_path, active=True, counter=calls, bindings=bindings)
     mh._verify_effective(target)
     mh._verify_effective(target)
-    assert len(calls) == 1
+    assert len(calls) == checks
 
 
 async def test_manager_reports_refusal_instead_of_spawning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

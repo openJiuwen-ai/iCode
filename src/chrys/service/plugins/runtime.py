@@ -177,6 +177,18 @@ def workflow_model_id(workflow: str, alias: str) -> str:
     return f"{consumer_name(workflow)}:model/{alias}"
 
 
+def session_group(node: dict[str, Any]) -> str:
+    """Group main-chat bindings within one activation, for both preview and runtime."""
+    if node.get("exports", {}).get("runtime") != "session":
+        return ""
+    consumer = node["consumer"]
+    # Only a direct chat binding has one hop. Native sub-agent mounts name the child in the root.
+    hops = node["path"]["hops"]
+    if len(hops) != 1 or not consumer.startswith("chat:") or "/sub_agents:" in consumer:
+        return ""
+    return canonical_sha256([hops[0], node.get("settings"), node.get("inputs")])
+
+
 def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False, workflow: bool = False) -> Catalog:
     catalog = Catalog(skills=view.skills, workflow=workflow)
     for item in view.plugins:
@@ -206,21 +218,34 @@ def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False, w
         if not manifest:
             continue
         agents = {}
+        # Membership is confined to a single activation. Every member appeared in the
+        # confirmed graph and must still have its own matching grant.
+        sessions: dict[str, list[tuple[str, int, str]]] = {}
         for node, grant in zip(item.bindings["nodes"], item.binding_grants, strict=True):
             ref = grant.component_ref
             cid = ref.component_id
             route = ref.qualified_route
-            comp = manifest.components[cid]
+            provider = item.providers.get(ref.plugin_id)
+            owner = provider.manifest if provider else manifest
+            comp = owner.components[cid]
             path = grant.consumer_path
             consumer = node["consumer"]
             optional = node["optional"]
-            if (consumer, cid) in chat_mounts:
+            if (consumer, cid) in chat_mounts and not provider and not path.hops[-1].instance_id:
                 # Chat merges an explicit mount with the agent's own binding, making it required.
                 # Workflows use only the manifest declaration, including its original optionality.
-                owner = manifest.components.get(consumer.removeprefix(f"chat:{item.plugin_id}:"))
-                if not owner or cid not in owner.binding_refs:
+                parent_id = consumer.removeprefix(f"chat:{item.plugin_id}:")
+                declared = [
+                    entry
+                    for entry in manifest.bindings.get(parent_id, {}).get(path.hops[-1].slot, ())
+                    if entry.get("ref") == cid and not entry.get("as") and not entry.get("import")
+                ]
+                if not declared:
                     continue
-                optional = cid not in owner.required_refs and cid not in owner.requires
+                optional = (
+                    all(entry.get("optional") for entry in declared)
+                    and cid not in manifest.components[parent_id].requires
+                )
             identity = canonical_sha256([view.execution_scope, grant.to_dict()])
             root = not path.hops
             # The route is a selectable name. Saved model IDs and admission also identify the origin.
@@ -234,7 +259,9 @@ def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False, w
                 elif workflow:
                     # A node can explicitly override its agent's private model.
                     target = f"{consumer}:{route}"
-            catalog.identities.setdefault(target, []).append((route, identity))
+            instance = path.hops[-1].instance_id if comp.kind in ("extension", "mcp") else ""
+            label = f"{route} as {instance}" if instance else route
+            catalog.identities.setdefault(target, []).append((label, identity))
             if comp.kind == "agent":
                 raw = parse_agent_mapping(dict(comp.profile or {}), Path(comp.path))
                 raw.id = path_safe_key(ref.to_dict(), prefix="agent_")
@@ -263,27 +290,40 @@ def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False, w
                 )
                 (catalog.models if root else catalog.private_models)[mid] = model
             elif comp.kind == "extension":
+                installation = provider.installation if provider else item.installation
+                settings = provider.settings if provider else item.effective_settings
+                pins = (item.bindings["providers"][ref.plugin_id] if provider else item.bindings).get("pins", {})
+                resources = {}
+                for name, resource in node.get("resources", {}).items():
+                    source = item.providers.get(resource["plugin_id"])
+                    resources[name] = (source.root if source else item.payload_dir) / resource["path"]
                 catalog.extensions.setdefault(consumer, []).append(
                     ManagedExtension(
-                        plugin_id=item.plugin_id,
-                        origin=grant.origin,
-                        revision=grant.revision,
-                        tree=grant.tree_sha256,
+                        plugin_id=ref.plugin_id,
+                        origin=ref.origin,
+                        revision=installation.revision,
+                        tree=installation.tree_sha256,
+                        resources=resources,
                         component=cid,
                         path=comp.path,
                         binding=BindingRef(view.execution_scope, path).safe_key,
                         authorization=identity,
+                        instance_id=path.hops[-1].instance_id,
                         partition=path_safe_key(
-                            [view.execution_scope, item.installation.data_domain, cid, comp.data_format]
+                            [view.execution_scope, installation.data_domain, cid, comp.data_format]
                         ),
                         data_format=comp.data_format,
-                        settings={k: item.effective_settings[k] for k in comp.settings if k in item.effective_settings},
-                        inputs={k: item.bindings["pins"][k]["path"] for k in comp.inputs if k in item.bindings["pins"]},
+                        settings=node.get("settings", {k: settings[k] for k in comp.settings if k in settings}),
+                        inputs=node.get("inputs", {k: pins[k]["path"] for k in comp.inputs if k in pins}),
                         exports=node["exports"],
                         optional=optional,
                         uses_model=node["uses_model"],
                     )
                 )
+                if not workflow and (group := session_group(node)):
+                    entries = catalog.extensions[consumer]
+                    domain = canonical_sha256([entries[-1].partition, group])
+                    sessions.setdefault(domain, []).append((consumer, len(entries) - 1, identity))
             elif comp.kind == "hook":
                 scope = "workdir" if item.auth_scope == view.workdir_scope_key else "user"
                 hook = {**node["hook"], "scope": scope, "execution_scope": view.execution_scope}
@@ -305,6 +345,12 @@ def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False, w
                     authorization="",
                 )
                 catalog.servers.setdefault(consumer, []).append(server)
+        for domain, members in sessions.items():
+            session_key = canonical_sha256([domain, sorted(identity for _, _, identity in members)])
+            for consumer, index, _ in members:
+                entries = catalog.extensions[consumer]
+                entries[index] = replace(entries[index], session_key=session_key)
+                catalog.identities[consumer].append((entries[index].id, session_key))
         for node, grant in zip(item.bindings["nodes"], item.binding_grants, strict=True):
             cid = node["component"]
             consumer = node["consumer"]
@@ -312,9 +358,7 @@ def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False, w
             if hops and hops[-1].slot == "sub_agents":
                 parent = agents[consumer.rsplit("/sub_agents:", 1)[0]]
                 parent.sub_agents.agents.append(
-                    SubAgentRef(
-                        profile=grant.component_ref.qualified_route, tool_name=manifest.components[cid].local_id
-                    )
+                    SubAgentRef(profile=grant.component_ref.qualified_route, tool_name=cid.split("/", 1)[1])
                 )
             elif hops and hops[-1].slot == "model":
                 agents[consumer].model = ModelConfig(f"{consumer}:{grant.component_ref.qualified_route}")

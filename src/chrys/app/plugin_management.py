@@ -136,6 +136,32 @@ def build_parser(parser_class: type[SanitizingArgumentParser] = SanitizingArgume
             child.add_argument("--out", "-o", help="Output ZIP file outside the source tree")
         _add_json_arg(child)
 
+    p_export = sub.add_parser("export", help="Share a pinned plugin selection or offline archive", add_help=False)
+    add_help_option(p_export)
+    p_export.add_argument("plugin_id")
+    p_export.add_argument("--setting", action="append", default=[], help="Include an ordinary setting by name")
+    p_export.add_argument("--offline", action="store_true", help="Include the plugin and all pinned dependencies")
+    p_export.add_argument("--out", "-o", required=True, help="Destination YAML file or offline ZIP")
+    _add_target_args(p_export)
+    _add_json_arg(p_export)
+
+    p_import = sub.add_parser("import", help="Preview a project suggestion or shared plugin", add_help=False)
+    add_help_option(p_import)
+    p_import.add_argument("plugin_id")
+    p_import.add_argument("--from", dest="document", help="YAML file or offline ZIP (default: .chrys/plugins.yaml)")
+    p_import.add_argument("--source", help="Authorize the exact remote URL in an exported file")
+    p_import.add_argument("--bind-input", action="append", default=[], help="Supply a local key=<JSON reference>")
+    p_import.add_argument("--inactive", action="store_true", help="Register without enabling")
+    _add_write_args(p_import)
+
+    p_verify = sub.add_parser("verify", help="Check an offline origin against an independent fetch", add_help=False)
+    add_help_option(p_verify)
+    p_verify.add_argument("plugin_id")
+    p_verify.add_argument("source", help="Original remote URL")
+    p_verify.add_argument("--subdir", help="Original remote subdirectory")
+    _add_target_args(p_verify)
+    _add_json_arg(p_verify)
+
     # plan
     p_plan = sub.add_parser("plan", help="Create a verifiable install plan without applying it", add_help=False)
     add_help_option(p_plan)
@@ -330,6 +356,13 @@ def list_plugins(config_dir: Path, args: argparse.Namespace, cwd: Path | None, *
                 row["consumers"] = consumers
             if manifest and any(i.input_type == "host_ref" and i.kind == "model" for i in manifest.inputs.values()):
                 row["model_refs"] = [model_reference(m) for m in native_models().values()]
+    project = {}
+    if not detail and not offline and cwd:
+        from chrys.service.plugins.sharing import PROJECT_FILE
+
+        folder = cwd / ".chrys"
+        if not folder.is_symlink() and not folder.is_junction() and (cwd / PROJECT_FILE).is_file(follow_symlinks=False):
+            project["project_suggestions"] = PROJECT_FILE
     return Listing(
         rows[0]
         if detail
@@ -339,6 +372,7 @@ def list_plugins(config_dir: Path, args: argparse.Namespace, cwd: Path | None, *
             "state_generation": state.generation if state.persisted else "",
             "state_revision": state.revision,
             "plugins": rows,
+            **project,
             "diagnostics": [d.to_dict() for d in diagnostics],
         },
         entries,
@@ -357,6 +391,19 @@ def preview_change(
         plan = planner(config_dir, args.plugin_id, scope=scope, primary_cwd=primary_cwd, scope_id=scope_id)
     elif scope is None:
         raise PluginError("Select --scope user or workdir.", code="missing_scope")
+    elif cmd == "import":
+        from chrys.service.plugins.sharing import plan_import
+
+        plan, fetched = plan_import(
+            config_dir,
+            args.plugin_id,
+            scope=scope,
+            primary_cwd=primary_cwd,
+            document=Path(args.document).expanduser() if args.document is not None else None,
+            inputs=_parse_set_items(args.bind_input, "--bind-input"),
+            inactive=args.inactive,
+            url=args.source,
+        )
     elif cmd in ("plan", "install"):
         plan, fetched = plan_install(
             config_dir,
@@ -487,7 +534,9 @@ def preview_command(config_dir: Path, cwd: Path, argv: list[str]) -> Preview | d
             return describe_source(
                 fetch_source(args.source, ref=args.ref, subdir=args.subdir, allow_unsupported_api=True)
             )
-    if cmd not in ("install", "plan", "enable", "disable", "configure", "uninstall", "update", "rollback"):
+    if cmd == "import" and args.document:
+        args.document = str(cwd / Path(args.document).expanduser())
+    if cmd not in ("install", "import", "plan", "enable", "disable", "configure", "uninstall", "update", "rollback"):
         raise PluginError("Use the CLI for this command.", code="unsupported_command")
     plan, fetched = preview_change(config_dir, args, args.scope, target)
     if cmd == "plan":

@@ -152,7 +152,7 @@ def checkpoint(state: dict[str, Any], instances: dict[BoundRuntime, Any], events
     if events and events.invalid_context:
         Ledger.withdraw(state, events.invalid_context.keys())
     for bound, instance in instances.items():
-        if events and bound.extension_id in events.pending_resets:
+        if bound.is_session or (events and bound.extension_id in events.pending_resets):
             continue
         try:
             snapshot = getattr(instance, "snapshot", None)

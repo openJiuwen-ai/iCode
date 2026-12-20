@@ -984,13 +984,29 @@ async def test_separately_enabled_plugin_judge_rechecks_its_grant(installed: Pat
         await judge.aclose()
 
 
-def test_dotted_sub_agent_id_only_blocks_the_parent(tmp_path: Path) -> None:
-    manifest = _MANIFEST.replace("agent/helper", "agent/code.review").replace(
+def test_attach_to_disabled_provider_waits_for_enable(tmp_path: Path) -> None:
+    manifest = _MANIFEST.replace("components:", "public: [mcp/git]\ncomponents:").replace(
+        "path: reviewer.yaml", "path: reviewer.yaml, default_enabled: false"
+    )
+    directory = _install(tmp_path, manifest)
+    _apply(directory, plan_enable(directory, _PID, scope="user"))
+    _apply(directory, plan_disable(directory, _PID, scope="user"))
+    pending = plan_configure(directory, _PID, scope="user", bindings=_ATTACH)
+    assert not pending.grants_to_issue
+    _apply(directory, pending)
+    assert not read_catalog(tmp_path).servers
+    _apply(directory, plan_enable(directory, _PID, scope="user"))
+    assert set(read_catalog(tmp_path).servers) == {"chat:Code"}
+
+
+@pytest.mark.parametrize("child", ["agent/code.review", "agent/sleep"])
+def test_invalid_sub_agent_tool_name_only_blocks_the_parent(tmp_path: Path, child: str) -> None:
+    manifest = _MANIFEST.replace("agent/helper", child).replace(
         "path: helper.yaml, default_enabled: false", "path: helper.yaml"
     )
     directory = _install(tmp_path, manifest)
     plan = plan_enable(directory, _PID, scope="user")
-    assert plan.operation and tuple(plan.operation["selected_roots"]) == ("agent/code.review",)
+    assert plan.operation and tuple(plan.operation["selected_roots"]) == (child,)
 
 
 def test_nested_dispatch_skips_only_the_outer_agent(tmp_path: Path) -> None:

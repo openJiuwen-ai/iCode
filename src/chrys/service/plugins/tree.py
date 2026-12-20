@@ -218,8 +218,8 @@ def build_canonical_tree(raw_files: Mapping[str, bytes], executable_files: Itera
     )
 
 
-def pack_canonical_tree_to_zip(tree: CanonicalTree, output_path: Path) -> str:
-    """Write *tree* as a deterministic ``.icode-plugin.zip`` and return its transport SHA-256."""
+def canonical_zip_bytes(tree: CanonicalTree) -> bytes:
+    """Encode the same deterministic ZIP for standalone and offline packages."""
     import io
 
     buffer = io.BytesIO()
@@ -234,6 +234,12 @@ def pack_canonical_tree_to_zip(tree: CanonicalTree, output_path: Path) -> str:
     payload = buffer.getvalue()
     if len(payload) > MAX_ARCHIVE_BYTES:
         raise SourceError("Packed ZIP exceeds the archive size limit.", code="archive_size_limit_exceeded")
+    return payload
+
+
+def pack_canonical_tree_to_zip(tree: CanonicalTree, output_path: Path) -> str:
+    """Write *tree* as a deterministic ``.icode-plugin.zip`` and return its transport SHA-256."""
+    payload = canonical_zip_bytes(tree)
     transport_sha256 = hashlib.sha256(payload).hexdigest()
     atomic_write_owner_only_bytes(output_path, payload)
     return transport_sha256
@@ -251,6 +257,7 @@ __all__ = [
     "CanonicalFileEntry",
     "CanonicalTree",
     "build_canonical_tree",
+    "canonical_zip_bytes",
     "compute_tree_sha256",
     "count_tree_member",
     "is_excluded_path",
