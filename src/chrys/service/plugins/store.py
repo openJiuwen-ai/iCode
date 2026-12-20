@@ -46,7 +46,7 @@ def plugins_root_dir(config_dir: Path) -> Path:
 
 
 def validate_export_path(config_dir: Path, output: Path, *origins: CanonicalOrigin) -> None:
-    """Keep an export out of the plugin store and the local source it was built from."""
+    """Keep exports out of the plugin store and local package sources."""
     target = output.resolve()
     if output.is_symlink() or target.is_dir():
         raise PluginError("Choose a regular output file.", code="invalid_output_path")
@@ -55,7 +55,7 @@ def validate_export_path(config_dir: Path, output: Path, *origins: CanonicalOrig
         if origin.carrier == "dir" or (origin.carrier == "git" and Path(origin.locator).is_absolute()):
             roots.append((Path(origin.locator) / origin.subdir).resolve())
         elif origin.carrier == "zip" and path_identity(target) == path_identity(origin.locator):
-            raise PluginError("A plan cannot replace its source ZIP.", code="invalid_output_path")
+            raise PluginError("An export cannot replace a source ZIP.", code="invalid_output_path")
     parents = {path_identity(parent) for parent in target.parents}
     for root in roots:
         if target.is_relative_to(root) or path_identity(root) in parents:

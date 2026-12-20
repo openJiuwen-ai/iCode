@@ -415,10 +415,15 @@ def resolve_scope_view(
                         bound.append(grant)
         except (StoreCorruptionError, ManifestError, PlanError, OSError, ValueError) as exc:
             layer = "user" if repair_scope == USER_SCOPE_KEY else "workdir"
+            if repair == "update" and inst.origin.carrier == "offline":
+                repair = "reinstall"
+                hint = f"Uninstall {plugin_id} in the {layer} scope and import it again from the offline archive."
+            else:
+                hint = f"Try 'icode plugin {repair} {plugin_id} --scope {layer}'."
             diag = PluginDiagnostic(
-                code="store_or_manifest_invalid" if repair == "update" else "settings_snapshot_invalid",
+                code="settings_snapshot_invalid" if repair == "enable" else "store_or_manifest_invalid",
                 stage="resolve",
-                message=f"Cannot verify {plugin_id}: {exc} Try 'icode plugin {repair} {plugin_id} --scope {layer}'.",
+                message=f"Cannot verify {plugin_id}: {exc} {hint}",
                 scope=repair_scope,
                 blocking_action=repair,
             )

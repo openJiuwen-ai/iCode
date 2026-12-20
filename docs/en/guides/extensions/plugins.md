@@ -64,7 +64,7 @@ By default, installation skips unsupported components and explains why. This inc
 
 ## Reuse components and resources
 
-Enable the provider first. It can publish only a `public` list of components and resources with no default agent. Copy the exact origin, revision and tree from the provider's installation into the consuming manifest. The example assumes `acme/common` publishes `mcp/db` and `file/rules`. A private dependency stays in its provider's scope. A provider change or revocation blocks the old binding until you confirm the consumer again.
+Enable the provider first. It can publish only a `public` list of components and resources with no default agent. When a provider publishes components without enabling any roots, updates and re-enabling preserve the empty selection. Use `--select` to enable a new root. Copy the exact origin, revision and tree from the provider's installation into the consuming manifest. The example assumes `acme/common` publishes `mcp/db` and `file/rules`. A private dependency stays in its provider's scope. A provider change or revocation blocks the old binding until you confirm the consumer again.
 
 If the provider has settings in the current working directory, run `icode plugin enable <consumer-id> --scope workdir` there to confirm the bindings of an inherited consumer. It keeps following the user-level component selection.
 
@@ -135,7 +135,7 @@ icode plugin enable acme/review-kit --scope workdir --select agent/reviewer
 icode run --agent acme/review-kit:agent/reviewer "Review the current changes"
 ```
 
-- Find attachment IDs in `/plugins show acme/review-kit` or in the CLI JSON field `bindings.mounts`. Use `configure --detach ID` for a local attachment. If removing the last attachment leaves no selected roots in the workdir, check the preview for global components that will become active again. Use `--hide-binding ID` or `--unhide-binding ID` in a workdir for an inherited attachment. These actions preserve declared dependencies. When a workdir inherits a plugin, attaching or hiding a server also preserves the selected roots. After `disable`, use `enable` to restore saved choices. Reload a running chat to pick up changes.
+- Find attachment IDs in `/plugins show acme/review-kit` or in the CLI JSON field `bindings.mounts`. Use `configure --detach ID` for a local attachment. If removing the last attachment leaves no selected roots in the workdir, check the preview for global components that will become active again. Use `--hide-binding ID` or `--unhide-binding ID` in a workdir for an inherited attachment. These actions preserve declared dependencies. When a workdir inherits a plugin, attaching or hiding a server also preserves the selected roots. After `disable`, new attachments stay inactive until you run `enable`, even for a provider with no selected roots. Reload a running chat to pick up changes.
 - If an update or rollback removes a mounted component, the preview lists the affected attachments. Each stale attachment blocks its consumer even if a later version restores the ID. Use `configure --detach ID` to remove it or attach the restored component again.
 - Use `configure --bind-input 'token={"env":"MY_GIT_TOKEN"}'` to change the reference. `--unset-input token` restores inheritance. `--clear-input token` masks inherited and default values. After changing or clearing a global input, run `enable` in the affected workdirs listed in the preview to renew their grants. If a required input is now missing, run `disable` in that workdir, supply the reference with `configure --bind-input`, then run `enable`. Keep secret values out of settings, arguments and package files.
 - For stdio, bind `command` to an `interpreter` input. Use `path` inputs for arguments and `path` with `kind: dir` for `cwd`, `read_paths` and `write_paths`. Unset optional paths are omitted from the argument list without changing the order of the remaining arguments. An unset optional `cwd` uses the default working directory. Workdir paths can be relative to the primary directory. Global paths must be absolute. Use `env` for secret references.
@@ -244,6 +244,33 @@ Use `--subdir plugins/review` to select the directory containing `icode.plugin.y
 
 `icode plugin pack .` writes a ZIP in the parent directory. For a custom destination, use `--out` with a `.zip` path outside the package and the plugin store. If iCode detects a file added, removed, replaced or edited during a local read, retry after the directory settles. All sources skip `.git` and `__pycache__` regardless of case and include other dotfiles. Only `executable_files` in the manifest sets executable bits.
 
+## Share a project selection
+
+In the project's primary directory, save suggestions in `.chrys/plugins.yaml`. Both `icode plugin list` and `/plugins list` show a hint when the file is present. In a session, use `/plugins import acme/review-text --scope workdir` to preview a selection. Cloning the project never installs anything.
+
+```yaml
+plugins:
+  acme/review-text:
+    source: review-text
+    select: [shortcut/summary]
+    settings: {max_findings: 5}
+```
+
+Run `icode plugin import acme/review-text --scope workdir` to review and confirm one entry. The source must be a relative directory or ZIP inside the primary directory, without links or `..`. Supply local references with `--bind-input` as for `configure`. To register first, add `--inactive`, then configure and enable locally. Each import requires confirmation. Use `--out plan.json` to review the plan before `apply`.
+
+To share an installed version, run `icode plugin export acme/review-text --scope workdir --setting max_findings --out review.yaml`. This writes one entry with the exact revision, tree digest, selected roots and only the settings you name. Choose an output path outside installed package directories and avoid source ZIPs in both the target and user scopes. Check the file before sharing. Local inputs, attachments, grants and data stay on your machine. For a remote source, use `import` with `--from review.yaml --source <exact-URL>` to authorize a fetch. Use URLs without credentials or query parameters.
+
+### Transfer offline
+
+```bash
+icode plugin export acme/review-text --scope workdir --offline --out review.zip
+icode plugin import acme/review-text --scope workdir --from review.zip
+```
+
+Take the ZIP to the target machine. If the package imports other plugins, run the second command for each ID in the printed order, dependencies first. Every import checks the whole archive, including cached dependencies. It can contain up to 32 plugins sharing the file count and size limits above. A local root travels by content. Each dependency must use a portable remote origin and declare at least one `public` entry. Importing a dependency leaves its default roots off. Review package files and ordinary settings for secrets before distribution.
+
+Offline installations use separate data directories. To check a claimed remote origin, run `icode plugin verify <id> <original-URL> --scope workdir` with the original `--subdir` if applicable. This fetches the source again and checks its ID, revision and tree. The result applies to this check only. Existing bindings and data stay separate. To change the source, uninstall and reinstall with fresh confirmation.
+
 ## Common commands
 
 `icode plugin` defaults to `list`, and `icode plugins` is accepted as an alias.
@@ -267,7 +294,7 @@ icode plugin configure acme/review-text --scope workdir --set max_findings=20 --
 
 After installation, launch the TUI in the same directory and enter `/acme/review-text:shortcut/summary` to use the shortcut. The last command only previews the settings change. Run `icode plugin apply ./settings.json` to save it.
 
-Use `--out` with `install`, `enable`, `disable`, `update`, `rollback`, `uninstall` or `configure` to save a plan without applying it. `icode plugin plan` also previews an installation and exports a file only with `--out`. Before confirming, check the source, target directory, selected components and any overrides being removed. If a workdir installation is inactive, the command may change a different version from the one in use. Use `--json` to inspect setting values.
+Use `--out` with `install`, `import`, `enable`, `disable`, `update`, `rollback`, `uninstall` or `configure` to save a plan without applying it. `icode plugin plan` also previews an installation and exports a file only with `--out`. Before confirming, check the source, target directory, selected components and any overrides being removed. If a workdir installation is inactive, the command may change a different version from the one in use. Use `--json` to inspect setting values.
 
 Each plan has its own digest. For automation, run `icode plugin apply ./install.json --confirm <reviewed-digest>` under the same local configuration that generated it. Direct commands accept interactive confirmation or `--confirm`. You cannot combine `--out` with `--confirm`. An inactive installation can skip confirmation if it changes no grants and replaces no workdir override.
 

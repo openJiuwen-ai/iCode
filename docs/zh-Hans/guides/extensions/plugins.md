@@ -64,7 +64,7 @@ description: 评审代码变更，查找影响用户的行为变化。
 
 ## 复用组件和资源
 
-先启用提供方。它可以只在 `public` 列出对外提供的组件和资源，无需默认 Agent。把安装记录中的来源、revision 和 tree 原样填入使用方清单。下例假设 `acme/common` 公开了 `mcp/db` 和 `file/rules`。私有依赖沿用提供方自己的配置和权限。提供方变更或撤权后，旧绑定失效，需要重新确认使用方。
+先启用提供方。它可以只在 `public` 列出对外提供的组件和资源，无需默认 Agent。只提供组件、未启用任何根组件的插件，更新或重新启用后仍会保留空选择。要启用新增的根组件，请用 `--select` 明确指定。把安装记录中的来源、revision 和 tree 原样填入使用方清单。下例假设 `acme/common` 公开了 `mcp/db` 和 `file/rules`。私有依赖沿用提供方自己的配置和权限。提供方变更或撤权后，旧绑定失效，需要重新确认使用方。
 
 如果提供方在当前工作目录有单独的配置，请在该目录运行 `icode plugin enable <使用方插件ID> --scope workdir`，重新确认继承的绑定。使用方仍会跟随全局组件选择。
 
@@ -135,7 +135,7 @@ icode plugin enable acme/review-kit --scope workdir --select agent/reviewer
 icode run --agent acme/review-kit:agent/reviewer "Review the current changes"
 ```
 
-- 在 `/plugins show acme/review-kit` 或 CLI 的 JSON 字段 `bindings.mounts` 中查看挂载 ID。用 `configure --detach ID` 删除本层挂载。移除最后一个挂载后，如果目录没有选中的根组件，预览会列出将恢复的全局组件。在工作目录中用 `--hide-binding ID` 或 `--unhide-binding ID` 屏蔽或恢复继承的挂载。这些操作会保留清单声明的依赖。目录继承全局插件时，挂载或隐藏服务也会保留已选的根组件。执行过 `disable` 后，用 `enable` 恢复保存的选择。已有会话需要重新加载才能使用新配置。
+- 在 `/plugins show acme/review-kit` 或 CLI 的 JSON 字段 `bindings.mounts` 中查看挂载 ID。用 `configure --detach ID` 删除本层挂载。移除最后一个挂载后，如果目录没有选中的根组件，预览会列出将恢复的全局组件。在工作目录中用 `--hide-binding ID` 或 `--unhide-binding ID` 屏蔽或恢复继承的挂载。这些操作会保留清单声明的依赖。目录继承全局插件时，挂载或隐藏服务也会保留已选的根组件。执行 `disable` 后，新增挂载会保存到下次 `enable` 时才生效。没有选中根组件的提供方也遵循这一规则。已有会话需要重新加载才能使用新配置。
 - 更新或回滚移除了已挂载的组件时，预览会列出失效挂载。对应的消费者将被阻塞，即使之后恢复同名组件也不会自动启用。用 `configure --detach ID` 撤挂，或在组件恢复后重新挂载。
 - 用 `configure --bind-input 'token={"env":"MY_GIT_TOKEN"}'` 更换引用。`--unset-input token` 恢复继承，`--clear-input token` 屏蔽继承值和默认值。更改或清空全局输入后，在预览列出的受影响目录中用 `enable` 重新确认授权。若缺少必需输入，先在该目录运行 `disable`，用 `configure --bind-input` 补齐引用，再运行 `enable`。不要把密钥写入设置、参数或包内文件。
 - stdio 服务的 `command` 绑定 `interpreter` 输入，参数可引用 `path` 输入，`cwd`、`read_paths` 和 `write_paths` 绑定 `kind: dir` 的目录输入。未绑定的可选路径会从参数列表中省略，其余参数保持原顺序。可选的 `cwd` 未绑定时使用默认工作目录。工作目录层允许相对主目录的路径，全局层需使用绝对路径。用 `env` 注入凭据。
@@ -244,6 +244,33 @@ bindings:
 
 `icode plugin pack .` 默认把 ZIP 写到上级目录。用 `--out` 自定义输出时，请选择包目录和插件存储区之外的 `.zip` 文件。读取本地目录时若检测到文件增删、替换或改写，请等目录稳定后重试。所有来源均忽略 `.git` 和 `__pycache__`（不区分大小写），其余点文件会随包发布。执行位只由清单中的 `executable_files` 决定。
 
+## 共享项目插件选择
+
+在项目主目录的 `.chrys/plugins.yaml` 中列出推荐插件。运行 `icode plugin list` 或 `/plugins list` 会提示此文件的存在。会话中可用 `/plugins import acme/review-text --scope workdir` 预览选项。克隆项目不会自动安装任何插件。
+
+```yaml
+plugins:
+  acme/review-text:
+    source: review-text
+    select: [shortcut/summary]
+    settings: {max_findings: 5}
+```
+
+用 `icode plugin import acme/review-text --scope workdir` 预览并确认一项。来源须是主目录内的相对目录或 ZIP 路径，不允许链接或 `..`。用与 `configure` 相同的 `--bind-input` 补充本机引用。也可加 `--inactive` 先登记，再在本机配置和启用。每次导入都须确认。用 `--out plan.json` 保存计划，核对后执行 `apply`。
+
+要分享已安装的版本，运行 `icode plugin export acme/review-text --scope workdir --setting max_findings --out review.yaml`。导出的单条记录固定版本、内容树摘要和根组件选择，只包含点名的普通设置。导出路径须避开目标范围和全局范围内已安装插件的源目录与源 ZIP 文件。分享前请检查文件。本机输入、挂载、授权和业务数据留在本机。远端来源须在 `import` 时加 `--from review.yaml --source <原始网址>` 明确允许拉取。网址不得包含凭据或查询参数。
+
+### 离线传输
+
+```bash
+icode plugin export acme/review-text --scope workdir --offline --out review.zip
+icode plugin import acme/review-text --scope workdir --from review.zip
+```
+
+把 ZIP 复制到目标机器。若有跨包依赖，按导出时列出的顺序逐个替换第二条命令的包 ID，先导入依赖。每次导入都会核验全部随附包，包括已有缓存的依赖。最多可包含 32 个包，共用上文的文件数量和大小限制。根包可随附本地内容，依赖须固定到可移植的远端来源，并至少声明一项 `public`。导入依赖时不会启用其默认根组件。分发前请检查包文件和普通设置中是否含有秘密。
+
+离线安装使用独立数据目录。要核实包自报的远端来源，可运行 `icode plugin verify <包ID> <原始网址> --scope workdir`，按需带上原来的 `--subdir`。该命令重新拉取来源，核对包 ID、版本和内容树。结果仅适用于本次核验，已有绑定和数据仍各自独立。换源须卸载后重新安装并确认。
+
 ## 常用命令
 
 `icode plugin` 默认执行 `list`，并接受复数别名 `icode plugins`。
@@ -267,7 +294,7 @@ icode plugin configure acme/review-text --scope workdir --set max_findings=20 --
 
 安装后，在同一目录启动 TUI，输入 `/acme/review-text:shortcut/summary` 使用快捷指令。最后一条命令只预览设置，执行 `icode plugin apply ./settings.json` 才会保存。
 
-`install`、`enable`、`disable`、`update`、`rollback`、`uninstall` 和 `configure` 都支持 `--out`。`icode plugin plan` 也可预览安装，加 `--out` 才会导出计划文件。确认前核对来源、目标目录、组件选择及要清除的设置。若目录里另有未启用的安装，请留意当前使用的版本和本次修改的版本。用 `--json` 查看具体设置值。
+`install`、`import`、`enable`、`disable`、`update`、`rollback`、`uninstall` 和 `configure` 都支持 `--out`。`icode plugin plan` 也可预览安装，加 `--out` 才会导出计划文件。确认前核对来源、目标目录、组件选择及要清除的设置。若目录里另有未启用的安装，请留意当前使用的版本和本次修改的版本。用 `--json` 查看具体设置值。
 
 每份计划有自己的摘要。自动化执行时，用生成计划的本机配置运行 `icode plugin apply ./install.json --confirm <已核对的摘要>`。也可直接运行写命令，交互确认或传 `--confirm`。`--out` 和 `--confirm` 不能同用。没有任何授权变动、也不替换目录覆盖的未启用安装可以免确认。
 

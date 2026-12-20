@@ -16,6 +16,7 @@ from chrys.foundation import guard
 from chrys.foundation.models.plugins import (
     PLUGIN_PLAN_SCHEMA_VERSION,
     USER_SCOPE_KEY,
+    CanonicalOrigin,
     ComponentRef,
     ConsumerPath,
     PlanPurpose,
@@ -156,6 +157,7 @@ class PlanDocument:
             or self.grants_to_revoke
             or op["op"] != "install"
             or op["enabled"]
+            or op.get("imported")
             or op["replaces_override"]
         )
 
@@ -313,13 +315,7 @@ def write_plan_file(
     state = load_state(config_dir)
     _check_baseline(state, plan)
     if output_path is not None:
-        # A plan must never overwrite a source ZIP or modify a package tree.
-        # Include both layers even when a no-op or removal carries no graph.
-        origins = {
-            inst.origin
-            for key in {plan.target_scope, USER_SCOPE_KEY}
-            for inst in state.installations.get(key, {}).values()
-        }
+        origins = state.installed_origins(plan.target_scope)
         if fetched_source is not None:
             origins.add(fetched_source.origin)
         validate_export_path(config_dir, output_path, *origins)
@@ -424,7 +420,7 @@ def _snapshot(
     state: PluginState,
     store: PluginStore,
     manifest: PluginManifest,
-    origin: str,
+    origin: CanonicalOrigin,
     scope: str,
     settings: dict[str, Any],
     roots: tuple[str, ...],
@@ -440,11 +436,12 @@ def _snapshot(
         return snapshot, set()
     if manifest.public or any(cid in manifest.resources for cid in roots):
         manifest.check_host_features()
-    providers = resolve_imports(manifest, state, store, scope)
+    distribution = origin.locator if origin.carrier == "offline" and manifest.imports else ""
+    providers = resolve_imports(manifest, state, store, scope, distribution=distribution)
     unavailable: dict[str, str] = {}
     bindings = compile_bindings(
         manifest,
-        origin,
+        origin.canonical,
         roots,
         settings,
         local or Choices(),
@@ -465,6 +462,8 @@ def _snapshot(
         )
         if unavailable.keys() >= set(roots) and not manifest.public and not bindings.get("mounts"):
             return snapshot, set(unavailable)
+    if distribution:
+        bindings["distribution"] = distribution
     if manifest.public:
         bindings["public"] = list(manifest.public)
     for pid, provider in providers.items():
@@ -582,6 +581,24 @@ def plan_install(
     if inactive and selected_roots is not None:
         raise PlanError("Cannot combine --inactive and --select.", code="invalid_arguments")
     fetched = fetch_source(source, ref=ref, subdir=subdir, allow_unsupported_api=False)
+    return plan_fetched_install(
+        config_dir, fetched, scope=scope, primary_cwd=primary_cwd, inactive=inactive, selected_roots=selected_roots
+    )
+
+
+def plan_fetched_install(
+    config_dir: Path,
+    fetched: FetchedSource,
+    *,
+    scope: ScopeKind,
+    primary_cwd: str | Path | None,
+    inactive: bool,
+    selected_roots: tuple[str, ...] | None,
+    imported: bool = False,
+    settings: dict[str, Any] | None = None,
+    inputs: dict[str, Any] | None = None,
+) -> tuple[PlanDocument, FetchedSource]:
+    """Use the normal installation transaction for checked, immutable source bytes."""
     manifest = fetched.manifest
     # Ensure state generation exists (short init transaction if brand-new)
     state = ensure_empty_state_initialized(config_dir)
@@ -595,6 +612,15 @@ def plan_install(
     next_act_gen = state.revision + 1
 
     diagnostics: list[PluginDiagnostic] = list(fetched.diagnostics)
+    if fetched.origin.carrier == "offline":
+        diagnostics.append(
+            PluginDiagnostic(
+                code="unverified_origin",
+                stage="plan",
+                severity="warning",
+                message="This offline package has an unverified origin and a separate data directory.",
+            )
+        )
     replaces_override = existing_act is not None and (existing_act.enabled or existing_act.has_choices)
     if replaces_override:
         diagnostics.append(
@@ -606,15 +632,25 @@ def plan_install(
                 message="A workdir installation replaces this directory's inherited selection and setting overrides.",
             )
         )
-    chosen_roots, _ = _select_roots_for_activation(manifest, () if inactive else selected_roots)
+    # Inactive imports can retain an explicit selection until local inputs are ready.
+    requested = (selected_roots or ()) if inactive else selected_roots
+    chosen_roots, _ = _select_roots_for_activation(manifest, requested)
+    choices = (
+        edit_choices(
+            manifest, fetched.origin.canonical, scope_entity, Choices(), Choices(), BindingEdit(inputs=inputs or {})
+        )
+        if inputs
+        else Choices()
+    )
     config_snapshot, unavailable = _snapshot(
         state,
         PluginStore(config_dir),
         manifest,
-        fetched.origin.canonical,
+        fetched.origin,
         scope_key,
-        compute_effective_settings(manifest),
+        compute_effective_settings(manifest, settings),
         chosen_roots,
+        choices,
         enabled=not inactive and bool(chosen_roots or manifest.public),
         skipped=diagnostics if selected_roots is None else None,
     )
@@ -630,7 +666,9 @@ def plan_install(
     diagnostics.extend(restored)
     config_digest = canonical_sha256(config_snapshot)
 
-    grants_to_issue = _build_grants(fetched, scope_key, manifest.plugin_id, chosen_roots, next_act_gen, config_snapshot)
+    grants_to_issue = _build_grants(
+        fetched, scope_key, manifest.plugin_id, chosen_roots if enabled else (), next_act_gen, config_snapshot
+    )
     grants_to_revoke = _active_grant_ids_for_plugin(state, auth_scope=scope_key, plugin_id=manifest.plugin_id)
 
     op = {
@@ -651,7 +689,11 @@ def plan_install(
         "config_snapshot": config_snapshot,
         "config_digest": config_digest,
     }
-    changes_runtime = bool(grants_to_issue or grants_to_revoke or restored or (existing_act and existing_act.enabled))
+    if imported:
+        if selected_roots == ():
+            op["explicit_empty_selection"] = True
+        op.update(imported=True, settings_overrides=settings or {}, choices=choices.to_dict())
+    changes_runtime = bool(enabled or grants_to_revoke or restored or (existing_act and existing_act.enabled))
     plan = _make_plan(
         state,
         scope_entity,
@@ -832,7 +874,11 @@ def plan_enable(
         return _clear_override(state, scope_entity, plugin_id, "enable", diagnostics)
 
     selection = user_act if follow_user else retained
-    retaining = selected_roots is None and selection is not None and bool(selection.selected_roots)
+    retaining = (
+        selected_roots is None
+        and selection is not None
+        and bool(selection.selected_roots or selection.explicit_empty_selection)
+    )
     if selected_roots is None and (choices.mounts or follow_user) and not retaining:
         selected_roots = ()
     if retaining and selection is not None:
@@ -849,7 +895,7 @@ def plan_enable(
         state,
         store,
         manifest,
-        inst.origin.canonical,
+        inst.origin,
         scope_key,
         effective_settings,
         chosen_roots,
@@ -1015,6 +1061,8 @@ def plan_update(
     if inst is None:
         raise PlanError(f"Plugin {plugin_id!r} is not installed in scope {scope_key!r}.", code="plugin_not_installed")
 
+    if inst.origin.carrier == "offline":
+        raise PlanError("Reinstall an offline package to change its source.", code="unverified_origin")
     fetched = fetch_source(
         inst.origin.locator,
         carrier=inst.origin.carrier,
@@ -1206,7 +1254,7 @@ def _plan_revision_change(
         state,
         store,
         manifest,
-        inst.origin.canonical,
+        inst.origin,
         scope.scope_key,
         settings,
         roots,
@@ -1249,6 +1297,9 @@ def _plan_revision_change(
         "config_snapshot": snapshot,
         "config_digest": digest,
     }
+    # Disabled providers have no binding snapshot to distinguish a lost selection from a first enable.
+    if manifest.public and retained and not roots:
+        op["explicit_empty_selection"] = True
     return _make_plan(
         state,
         scope,
@@ -1413,7 +1464,12 @@ def plan_configure(
     dormant_selection = (
         existing_act
         and not existing_act.enabled
-        and (existing_act.masked or existing_act.selected_roots or previous_choices.mounts)
+        and (
+            existing_act.masked
+            or existing_act.selected_roots
+            or existing_act.explicit_empty_selection
+            or previous_choices.mounts
+        )
     )
     if bindings.attach and dormant_selection:
         diagnostics.append(
@@ -1434,7 +1490,7 @@ def plan_configure(
         state,
         store,
         manifest,
-        inst.origin.canonical,
+        inst.origin,
         scope_key,
         effective_settings,
         chosen_roots,
@@ -1682,6 +1738,17 @@ def _apply_operation(state: PluginState, op: dict[str, Any], now: str) -> None:
     elif op_kind not in ("enable", "configure"):
         raise PlanError(f"Unsupported operation {op_kind!r}.", code="invalid_plan")
 
+    # An active provider may publish components without selecting any roots.
+    # Keep that choice across updates, even if a later revision adds default roots.
+    empty_selection = (
+        op.get("explicit_empty_selection", False)
+        or (op_kind != "install" and previous is not None and previous.explicit_empty_selection)
+        or (
+            op["enabled"]
+            and op["config_snapshot"].get("bindings", {}).get("public")
+            and not op.get("selection_inherited")
+        )
+    )
     activation = ActivationRecord(
         plugin_id=plugin_id,
         scope_key=scope_key,
@@ -1689,6 +1756,7 @@ def _apply_operation(state: PluginState, op: dict[str, Any], now: str) -> None:
         masked=op["masked"],
         activation_generation=op["activation_generation"],
         selected_roots=tuple(op["selected_roots"]),
+        explicit_empty_selection=bool(not op["selected_roots"] and empty_selection),
         selection_inherited=op.get("selection_inherited", False),
         excluded_roots=previous.excluded_roots if previous and op_kind in ("configure", "update", "rollback") else (),
         settings_overrides=dict(op.get("settings_overrides", {})),
@@ -1899,6 +1967,7 @@ __all__ = [
     "plan_configure",
     "plan_disable",
     "plan_enable",
+    "plan_fetched_install",
     "plan_install",
     "plan_rollback",
     "plan_uninstall",

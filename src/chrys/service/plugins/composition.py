@@ -7,7 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from chrys.foundation.models.plugins import USER_SCOPE_KEY
+from chrys.foundation.models.plugins import USER_SCOPE_KEY, CanonicalOrigin
 from chrys.service.plugins.errors import ManifestError, PlanError
 from chrys.service.plugins.manifest import PluginManifest, parse_package_manifest
 
@@ -51,6 +51,7 @@ def resolve_imports(
     store: PluginStore,
     scope: str,
     *,
+    distribution: str = "",
     rollback: RollbackFiles | None = None,
 ) -> dict[str, Provider]:
     """Verify the closure once. A private edge uses its owner's imports and configuration."""
@@ -70,8 +71,10 @@ def resolve_imports(
             if pid in visiting:
                 raise ManifestError(f"Cyclic plugin import via {pid}.", code="dependency_cycle")
             inst, act = select_activation(state, scope, pid)
+            # Archive claims never resolve to an independently installed package.
+            expected = CanonicalOrigin("offline", distribution, spec.origin).canonical if distribution else spec.origin
             if not inst or (inst.origin.canonical, inst.revision, inst.tree_sha256) != (
-                spec.origin,
+                expected,
                 spec.revision,
                 spec.tree,
             ):
@@ -146,7 +149,9 @@ def verify_graph(
     *,
     files: RollbackFiles | None = None,
 ) -> dict[str, Provider]:
-    providers = resolve_imports(manifest, state, store, scope, rollback=files)
+    providers = resolve_imports(
+        manifest, state, store, scope, distribution=graph.get("distribution", ""), rollback=files
+    )
     _check_pins(manifest, graph, providers, files)
     return providers
 

@@ -272,8 +272,8 @@ class PluginSummary:
         keys = op.get("changed_settings", overrides)
         if keys:
             self.line({k: overrides[k] for k in keys}, _SETTINGS)
-        if op.get("enabled") and op["selected_roots"]:
-            self.line(op["selected_roots"], _ENABLED)
+        if op.get("selected_roots"):
+            self.line(op["selected_roots"], _ENABLED if op["enabled"] else _COMPONENTS)
         if plan.grants_to_issue:
             components = dict.fromkeys(
                 _binding_label(plan.plugin_id, g["component_ref"]["component_id"], g["consumer_path"])
@@ -336,6 +336,8 @@ class PluginSummary:
                 self.line(self.label(_EMPTY))
             self.line("")
             self.line("/plugins show <id>    /man plugins")
+            if suggestion := data.get("project_suggestions"):
+                self.line(f"{suggestion}  →  /plugins import <id> --scope workdir", _SOURCE)
             self.line("/plugins install <source> --scope workdir")
         elif "receipt" in data or "committed_revision" in data:
             receipt = data.get("receipt", data)
