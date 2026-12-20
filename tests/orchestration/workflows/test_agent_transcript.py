@@ -24,6 +24,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.kernel import ChatResponseUpdate, Content
 from chrys.orchestration.workflows.agent_archive import AgentNodeArchive, CoalescedCheckpoint
+from chrys.orchestration.workflows.agent_node import WorkflowAgentShell
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.workflows.layout import run_dir
 from chrys.service.workflows.store import read_node_value
@@ -265,6 +266,27 @@ async def test_prose_of_a_failed_pass_reaches_the_node_transcript(
             result, _events = await run(host, "archive", input_text="Check")
         assert result.outcome.value == "node_failed"
         assert transcript.shown() == ["Let me check. "]
+    finally:
+        await host.shutdown()
+
+
+async def test_unexpected_agent_failure_is_redacted_in_the_archived_attempt(tmp_path, monkeypatch) -> None:
+    async def unexpected_failure(*_args, **_kwargs):
+        raise RuntimeError("provider unavailable at https://example.test/api?token=fixture-value")
+
+    project = make_workdir(tmp_path)
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), MockChatClient(responses=[])])
+    monkeypatch.setattr(WorkflowAgentShell, "_run", unexpected_failure)
+    write_workflow(project, "archive", source())
+    host = make_host(tmp_path, project=project)
+    try:
+        await confirm(host, "archive")
+        result, _ = await run(host, "archive", input_text="Check")
+        assert host.workflow_session_dir is not None
+        directory = run_dir(host.workflow_session_dir, result.run_id)
+        stored = read_node_transcript(directory, "node@iter#1", 1)
+        assert stored is not None and stored.status == "failed"
+        assert stored.error == "RuntimeError: provider unavailable at https://example.test/api?<redacted>"
     finally:
         await host.shutdown()
 

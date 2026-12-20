@@ -111,6 +111,11 @@ class AnthropicMessagesClient(WireClient):
         """The endpoint this client's thinking comes from, and the only one it replays to."""
         return ReasoningOrigin.of(REASONING_PROTOCOL, self.sdk_client.base_url)
 
+    @override
+    def _request_model(self, options: Mapping[str, Any], client_kwargs: Mapping[str, Any]) -> str | None:
+        # Messages overlays call fields on the options before the SDK merges extra_body.
+        return super()._request_model({**options, **client_kwargs}, client_kwargs)
+
     def _build_request(
         self,
         messages: Sequence[Message],
@@ -137,7 +142,7 @@ class AnthropicMessagesClient(WireClient):
             origin=self.reasoning_origin(),
             skip_thinking=skip_thinking,
         )
-        self._finalize_request(built.request)
+        self._finalize_projection(built.request, messages, _context_item)
         return built
 
     async def _create(
@@ -256,3 +261,7 @@ async def _close_event_stream(events: Any) -> None:
             await closing
     except Exception:
         logger.debug("Failed to close Anthropic message stream", exc_info=True)
+
+
+def _context_item(text: str) -> dict[str, Any]:
+    return {"role": "user", "content": [{"type": "text", "text": text}]}

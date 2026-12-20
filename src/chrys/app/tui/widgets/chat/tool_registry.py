@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
     from chrys.app.tui.widgets import PromptDraft
     from chrys.app.tui.widgets.chat.process_controller import ProcessController
+    from chrys.foundation.events.types import CompactionSample
     from chrys.foundation.models.ask_user import AskUserQuestion
 
 
@@ -605,6 +606,10 @@ class ToolGroupRegistry:
         widget = self._resolve_sub_agent(invocation_id)
         if widget is not None:
             widget.add_compaction_start(compaction_id)
+
+    def update_compaction(self, compaction_id: str, sample: CompactionSample, invocation_id: str) -> None:
+        if (widget := self._sub_agent_widgets.get(invocation_id)) is not None:
+            widget.update_compaction(compaction_id, sample)
 
     def complete_sub_agent_compaction(
         self,

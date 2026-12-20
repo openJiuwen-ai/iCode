@@ -41,6 +41,7 @@ from chrys.service.llm.clients import (
 )
 from chrys.service.llm.openai_responses import ResponsesApiClient
 from chrys.service.profiles.models.schema import ModelProfile
+from tests.support.loopback_http import LOOPBACK_TIMEOUT, assert_certificate_verification_failed
 from tests.support.network_faults import SimulatedWindowsError
 
 
@@ -215,16 +216,29 @@ async def test_create_client_rejects_outer_space_provider_fallback_key(monkeypat
     assert "sk-fallback" not in message
 
 
-async def test_create_client_rejects_non_ascii_model_id() -> None:
+async def test_create_client_rejects_model_id_with_a_control_character() -> None:
     with pytest.raises(ValueError) as info:
-        await create_client(_profile(provider="openai", api_key="sk-ok", model_id="gpt▼4o"))
+        await create_client(_profile(provider="openai", api_key="sk-ok", model_id="gpt▼\x004o"))
 
     message = str(info.value)
     assert "Model ID" in message
-    assert "U+25BC" in message
+    assert "U+0000" in message
     # Reported once under its own field name, not again as the
     # Chrys-Model-Id header value.
     assert MODEL_ID_HEADER not in message
+
+
+async def test_create_client_accepts_a_non_ascii_model_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A gateway's non-ASCII model name rides the body verbatim and the header encoded."""
+    _patch_sdks(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-ok")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    client = await create_client(_profile(provider="openai", model_id="opus55-中文-012"))
+    raw_client = client.inner.inner
+
+    assert raw_client.model == "opus55-中文-012"
+    assert raw_client.sdk_client.kwargs["default_headers"][MODEL_ID_HEADER] == "opus55-%E4%B8%AD%E6%96%87-012"
 
 
 async def test_create_client_rejects_empty_model_id() -> None:
@@ -631,10 +645,8 @@ async def test_provider_sdk_does_not_retry_real_anyio_tls_verification_failure(
     self_signed_server_ssl_context,
 ) -> None:
     """Exercise the production AnyIO/httpcore TLS chain against a live server."""
-    import httpcore
     import httpx
 
-    timeout = httpx.Timeout(connect=10, read=5, write=5, pool=5)
     attempts = 0
 
     async def _count(request: httpx.Request) -> None:
@@ -646,7 +658,7 @@ async def test_provider_sdk_does_not_retry_real_anyio_tls_verification_failure(
         scheme="https",
         ssl_context=self_signed_server_ssl_context,
     ) as server:
-        http_client = httpx.AsyncClient(timeout=timeout, trust_env=False, event_hooks={"request": [_count]})
+        http_client = httpx.AsyncClient(timeout=LOOPBACK_TIMEOUT, trust_env=False, event_hooks={"request": [_count]})
         base_url = f"{server.url}/v1" if provider == "openai" else server.url
         client = _create_real_provider_client(provider, http_client, max_retries=2, base_url=base_url)
         client._calculate_retry_timeout = lambda *_args, **_kwargs: 0.0
@@ -658,10 +670,7 @@ async def test_provider_sdk_does_not_retry_real_anyio_tls_verification_failure(
             await client.close()
 
     error = _surfaced_transport_error(provider, info.value)
-    assert isinstance(error, httpx.ConnectError)
-    core_error = error.__cause__
-    assert isinstance(core_error, httpcore.ConnectError)
-    assert any(isinstance(arg, ssl.SSLCertVerificationError) for arg in core_error.args)
+    assert_certificate_verification_failed(error)
     assert attempts == 1
 
 
@@ -1047,7 +1056,6 @@ async def test_profile_http_client_bypass_proxy_reaches_origin_when_proxy_env_is
     import httpx
 
     clear_proxy_env()
-    timeout = httpx.Timeout(connect=1, read=1, write=1, pool=1)
 
     async with (
         local_http_server(b"origin") as origin,
@@ -1055,13 +1063,13 @@ async def test_profile_http_client_bypass_proxy_reaches_origin_when_proxy_env_is
     ):
         monkeypatch.setenv("HTTP_PROXY", proxy.url)
 
-        control = httpx.AsyncClient(timeout=timeout)
+        control = httpx.AsyncClient(timeout=LOOPBACK_TIMEOUT)
         try:
             proxied = await control.get(f"{origin.url}/model")
         finally:
             await control.aclose()
 
-        client = _build_profile_http_client(_profile(bypass_proxy=True), timeout)
+        client = _build_profile_http_client(_profile(bypass_proxy=True), LOOPBACK_TIMEOUT)
         assert client is not None
         try:
             bypassed = await client.get(f"{origin.url}/model")
@@ -1076,34 +1084,27 @@ async def test_profile_http_client_bypass_proxy_reaches_origin_when_proxy_env_is
 
 @pytest.mark.asyncio
 async def test_profile_http_client_verify_ssl_false_accepts_self_signed_https(
-    monkeypatch: pytest.MonkeyPatch,
-    clear_proxy_env,
+    direct_route,
     local_http_server,
     self_signed_server_ssl_context,
 ) -> None:
     """Owned model HTTP clients thread verify=False into actual TLS handshakes."""
     import httpx
 
-    clear_proxy_env()
-    monkeypatch.setenv("NO_PROXY", "*")
-    # Connect covers TCP + TLS handshake; freshly-started asyncio TLS servers
-    # on Windows CI can take >1s for the first request, so a 1s connect floor
-    # caused ConnectTimeout to leak past the ConnectError assertion below.
-    timeout = httpx.Timeout(connect=10, read=5, write=5, pool=5)
-
     async with local_http_server(
         b"self-signed",
         scheme="https",
         ssl_context=self_signed_server_ssl_context,
     ) as server:
-        control = httpx.AsyncClient(timeout=timeout, trust_env=False)
+        control = httpx.AsyncClient(timeout=LOOPBACK_TIMEOUT, trust_env=False)
         try:
-            with pytest.raises(httpx.ConnectError):
+            with pytest.raises(httpx.ConnectError) as info:
                 await control.get(f"{server.url}/tls")
+            assert_certificate_verification_failed(info.value)
         finally:
             await control.aclose()
 
-        client = _build_profile_http_client(_profile(verify_ssl=False), timeout)
+        client = _build_profile_http_client(_profile(verify_ssl=False), LOOPBACK_TIMEOUT)
         assert client is not None
         try:
             response = await client.get(f"{server.url}/tls")

@@ -40,8 +40,10 @@ from chrys.foundation.models.history_markers import EXECUTION_INTERRUPTED_MESSAG
 if TYPE_CHECKING:
     from textual.widget import Widget
 
+    from chrys.app.tui.util.stream_tokens import StreamTokens
     from chrys.app.tui.widgets.chat.process_controller import ProcessController
     from chrys.app.tui.widgets.chat.tool_call import ToolGroup
+    from chrys.foundation.events.types import CompactionSample
     from chrys.foundation.i18n import MessageRef
     from chrys.foundation.models.invocations import ContentChannel
 
@@ -183,6 +185,8 @@ class LiveTranscriptRenderer:
             if preview is not None and preview.is_attached and preview.is_provisional:
                 # This text belongs above a boundary that already sealed its live process.
                 preview.settle_intermediate(folded=self._fold_passed_text)
+                if self._process is not None and self._process.owner_of(preview) is not None:
+                    return preview
             return None
         # What follows it starts now: it folds at once, as what it went past does.
         message.settle_intermediate(folded=self._fold_passed_text)
@@ -347,7 +351,12 @@ class LiveTranscriptRenderer:
             return
         for message in reversed(self._query.mounted_user_messages()):
             if message.client_message_id == note_message_id:
-                message.history_item_id = opening_item_id
+                if opening_item_id is None:
+                    # The backend refused this queued note before creating a history item.
+                    self._toc.remove_failed_prompt(message.id)
+                    message.app.call_later(remove_shielded, message)
+                else:
+                    message.history_item_id = opening_item_id
                 return
 
     async def add_answer_delta(self, segment_id: str, text: str) -> None:
@@ -360,6 +369,13 @@ class LiveTranscriptRenderer:
         if current is None and self._streamed_answer is not None and self._streamed_answer.is_provisional:
             current = self._streamed_answer
         if current is not None and segment_id in current.segment_ids:
+            if (
+                self._current_agent_msg is None
+                and self._process is not None
+                and text.strip()
+                and await self._process.resume_answer_after_injection(current)
+            ):
+                self._current_agent_msg = current
             current.append_text(text)
             self._ui.schedule_anchor_sync()
             return
@@ -637,7 +653,7 @@ class LiveTranscriptRenderer:
         elif self._process is not None and previous is not None:
             self._process.begin_segment(previous)
 
-    async def add_compaction_start(self, compaction_id: str) -> None:
+    async def add_compaction_start(self, compaction_id: str, *, progress: StreamTokens | None = None) -> None:
         """Mount a live Phase-4 compaction card, closing the open tool group.
 
         Compaction runs between model calls, so every tool in the current
@@ -650,10 +666,14 @@ class LiveTranscriptRenderer:
         if self._tools.current_tool_group is not None:
             self._tools.current_tool_group.collapsed = True
         self._tools.end_group()
-        card = CompactionCard(compaction_id)
+        card = CompactionCard(compaction_id, progress=progress)
         self._compaction_cards[compaction_id] = card
         await self._mount_segment_start(card)
         self._ui.schedule_anchor_sync()
+
+    def update_compaction(self, compaction_id: str, sample: CompactionSample) -> None:
+        if (card := self._compaction_cards.get(compaction_id)) is not None and card.progress is not None:
+            card.progress.observe(sample.units, sample.arrived_at)
 
     def complete_compaction(
         self,
@@ -696,7 +716,7 @@ class LiveTranscriptRenderer:
                 card.show_retry_notice(message, attempt, max_attempts, delay_seconds)
                 return
 
-    def _finalize_dangling_compactions(self) -> None:
+    def finalize_dangling_compactions(self) -> None:
         """Mark still-running compaction cards interrupted (run ended first)."""
         for card in self._compaction_cards.values():
             card.set_complete(outcome="canceled")
@@ -708,7 +728,14 @@ class LiveTranscriptRenderer:
         msg = SystemMessage(text, warning=warning)
         if key is not None:
             msg.id = key
-        await self._mount.mount_transcript_widget(msg)
+        process = self._process if key is None and not warning else None
+        if process is not None:
+            process.add_live_notice(msg)
+        try:
+            await self._mount.mount_transcript_widget(msg)
+        finally:
+            if process is not None and not msg.is_attached:
+                process.forget_live_notice(msg)
 
     async def update_system(self, key: str, new_text: str) -> None:
         """Update the first system message matching ``key``."""
@@ -816,6 +843,8 @@ class LiveTranscriptRenderer:
 
     async def prepare_retry(self, *, stopped_at: float | None = None, steered: bool = False) -> None:
         """Finalize pending widgets before a main-agent stream retry."""
+        # A pass boundary carries no compaction outcome. Its matching finish
+        # can still deliver a note before the turn ends.
         self._tools.cancel_running_and_end_group(stopped_at=stopped_at)
         if steered:
             self._pause_answer_at_boundary()
@@ -825,4 +854,4 @@ class LiveTranscriptRenderer:
     async def cancel_running_tools(self, *, stopped_at: float | None = None) -> None:
         """Cancel all in-progress tool calls, stopped at *stopped_at* (``time.monotonic()``), now if not given."""
         self._tools.cancel_running_and_end_group(stopped_at=stopped_at)
-        self._finalize_dangling_compactions()
+        self.finalize_dangling_compactions()

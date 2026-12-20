@@ -26,6 +26,9 @@ _REJECTION_MESSAGE_KEY = "_rejection_message"
 _APPROVAL_MODIFIED_ARGS_KEY = "_approval_modified_args"
 """Metadata key carrying approval-edited tool arguments."""
 
+_SHELL_CAPTURE_KEY = "_chrys_shell_capture"
+"""Prepared file observations passed to the execution commit gate. Never persisted."""
+
 _HOOK_OPERATION_KEY = "_chrys_hook_operation"
 """Metadata key carrying the call's ``HookOperation``: the version ``before_tool_call`` hooks
 checked, which the innermost commit middleware takes before the tool runs. Never persisted."""

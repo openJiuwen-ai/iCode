@@ -384,6 +384,23 @@ async def test_interleaved_parallel_tool_calls_are_assembled_by_content_block_in
 
 
 @pytest.mark.asyncio
+async def test_distinct_tool_blocks_with_a_reused_call_id_stay_separate() -> None:
+    calls = await _stream_function_calls(
+        [
+            _tool_start(0, "same", "lookup"),
+            _json_delta(0, '{"city":'),
+            _json_delta(0, '"Paris"}'),
+            _block_stop(0),
+            _tool_start(1, "same", "lookup"),
+            _json_delta(1, '{"city":"Rome"}'),
+            _block_stop(1),
+            _message_stop(),
+        ]
+    )
+    assert [call.parse_arguments() for call in calls] == [{"city": "Paris"}, {"city": "Rome"}]
+
+
+@pytest.mark.asyncio
 async def test_parallel_tool_calls_preserve_block_order_when_stops_are_reversed() -> None:
     """Tool execution order follows content-block indices, not interleaved stop-event order."""
     events: list[BetaRawMessageStreamEvent] = [

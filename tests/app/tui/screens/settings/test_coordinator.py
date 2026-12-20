@@ -223,6 +223,16 @@ async def test_the_approval_deferral_choice_applies_at_once_and_saves_without_a_
     assert h.coordinator.reload_dirty() is False
 
 
+async def test_baseline_interval_updates_the_running_handle_and_persists(monkeypatch: pytest.MonkeyPatch) -> None:
+    h = _Harness(monkeypatch)
+    await h.install_engine()
+    h.coordinator.apply_live("approval.baseline_learning_interval_replies", 3)
+    assert h.handle.settings.approval_baseline_learning_interval_replies == 3
+    await h.close_and_settle()
+    assert h.recorder.calls == [({"approval.baseline_learning_interval_replies": 3}, ())]
+    assert h.reloads == 0
+
+
 async def test_written_values_project_until_the_live_settings_catch_up(monkeypatch: pytest.MonkeyPatch) -> None:
     h = _Harness(monkeypatch)
     assert h.coordinator.projected_value(_RELOAD_KEY) is True
@@ -516,17 +526,12 @@ async def test_reopening_during_the_final_flush_defers_the_reload_too(monkeypatc
 
 async def test_confirm_pushes_a_warning_confirm_dialog_and_relays_the_answer(monkeypatch: pytest.MonkeyPatch) -> None:
     from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog
+    from chrys.app.tui.screens.settings.rows import confirm_message_for
 
     h = _Harness(monkeypatch)
     answers: list[bool] = []
 
-    message = msg(
-        "tui.settings.confirm.raw_http_capture",
-        fallback=(
-            "This writes raw model HTTP requests and responses in plain text to <session>/llm_raw_http.jsonl,"
-            " including sensitive data in the requests such as API keys. Continue?"
-        ),
-    ).bind()
+    message = confirm_message_for("log.raw_http_capture")
     h.coordinator.confirm(message, answers.append)
 
     assert len(h.view.pushed) == 1
@@ -534,7 +539,7 @@ async def test_confirm_pushes_a_warning_confirm_dialog_and_relays_the_answer(mon
     assert isinstance(dialog, ConfirmDialog)
     assert dialog._title == "确认设置"
     assert dialog._message == (
-        "这会将模型的原始 HTTP 请求和响应以明文写入 <session>/llm_raw_http.jsonl，包括请求中的 API 密钥等敏感信息。是否继续？"  # noqa: RUF001
+        "将以明文把提示词、输出及 URL/请求头/请求体凭据写入 <session>/llm_raw_http.jsonl。是否继续？"  # noqa: RUF001
     )
     assert dialog._confirm_label == "继续"
     assert dialog._cancel_label == "取消"
@@ -624,3 +629,209 @@ async def test_an_external_reload_prunes_desired_but_keeps_the_dirty_flag(monkey
     assert h.coordinator._desired == {}
     assert h.coordinator.reload_dirty() is True
     assert h.dialog.reprojections == 2
+
+
+async def test_projection_includes_debounced_cleanup_edit(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = _Harness(monkeypatch)
+    harness.coordinator.schedule_persist({"mutations.snapshot.max_idle_days": 7})
+    assert harness.coordinator.projected_value("mutations.snapshot.max_idle_days") == 7
+    await harness.queue.flush()
+
+
+async def test_cleanup_edit_uses_write_receipt_and_rechecks_after_confirmation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from chrys.foundation.config.settings_store import persist
+    from chrys.foundation.config.user_settings import user_settings_path
+    from chrys.foundation.config.yaml_store import lock_path_for
+    from chrys.foundation.util.lock import FileLock
+
+    h = _Harness(monkeypatch)
+    monkeypatch.setattr(settings_persistence, "persist", persist)
+    monkeypatch.delenv("CHRYS_SESSION_ROOT_DIR", raising=False)
+    settings = user_settings_path()
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    original = tmp_path / "old"
+    replacement = tmp_path / "new"
+    assert persist({"storage.session_root_dir": str(original)}).ok
+
+    update = {"mutations.snapshot.max_idle_days": 7}
+    receipts: list[PersistResult | None] = []
+    with FileLock(lock_path_for(settings), timeout=0.1):
+        h.coordinator.schedule_cleanup_edit(update, receipts.append)
+        await asyncio.sleep(0)
+        assert receipts == []
+        assert h.failures == []
+
+    assert await h.queue.flush()
+    first = receipts[-1]
+    assert first is not None
+    expected = (7, str(original.resolve() / "sessions"))
+    assert first.cleanup_confirmation == (expected,)
+    assert "max_idle_days" not in settings.read_text(encoding="utf-8")
+
+    # A different writer changes the target while the confirmation is visible.
+    assert (await asyncio.to_thread(persist, {"storage.session_root_dir": str(replacement)})).ok
+    h.coordinator.schedule_persist({"ui.theme": "textual-dark"})
+    h.coordinator.schedule_cleanup_edit(update, receipts.append, confirmed=first.cleanup_confirmation)
+    assert await h.queue.flush()
+    second = receipts[-1]
+    assert second is not None
+    assert second.cleanup_confirmation == ((7, str(replacement.resolve() / "sessions")),)
+    content = settings.read_text(encoding="utf-8")
+    assert "textual-dark" in content
+    assert "max_idle_days" not in content
+
+    h.coordinator.schedule_cleanup_edit(update, receipts.append, confirmed=second.cleanup_confirmation)
+    assert await h.queue.flush()
+    saved = receipts[-1]
+    assert saved is not None and saved.ok
+    assert saved.written == update
+    assert h.failures == [] and h.rejected == []
+
+
+@pytest.mark.parametrize("submitted_before_close", [False, True])
+async def test_cleanup_edit_that_needs_confirmation_reports_unsaved_on_close(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, submitted_before_close: bool
+) -> None:
+    from chrys.foundation.config.settings_store import persist
+    from chrys.foundation.config.user_settings import user_settings_path
+
+    h = _Harness(monkeypatch)
+    monkeypatch.setattr(settings_persistence, "persist", persist)
+    monkeypatch.delenv("CHRYS_SESSION_ROOT_DIR", raising=False)
+    settings = user_settings_path()
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    assert persist({"storage.session_root_dir": str(tmp_path / "sessions-root")}).ok
+    original = settings.read_bytes()
+    receipts: list[PersistResult | None] = []
+    # The eager write may return a receipt before schedule_cleanup_edit returns.
+    # Hold its transaction until the close epoch has advanced: this case owns
+    # the receipt-after-close ordering, independent of disk-thread scheduling.
+    async with h.queue._write_lock:
+        h.coordinator.schedule_cleanup_edit(
+            {"mutations.snapshot.max_idle_days": 7}, receipts.append, allow_confirm=submitted_before_close
+        )
+        assert receipts == []
+        h.coordinator.on_dialog_closed()
+        closing = h.coordinator._finalize_task
+        assert closing is not None
+    await closing
+
+    [rejected] = h.rejected
+    assert rejected.cleanup_confirmation_message() is not None
+    assert receipts == [None]
+    assert not h.view.pushed
+    assert settings.read_bytes() == original
+
+
+async def test_cleanup_receipt_before_close_remains_available_for_confirmation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from chrys.foundation.config.settings_store import persist
+    from chrys.foundation.config.user_settings import user_settings_path
+
+    h = _Harness(monkeypatch)
+    monkeypatch.setattr(settings_persistence, "persist", persist)
+    monkeypatch.delenv("CHRYS_SESSION_ROOT_DIR", raising=False)
+    settings = user_settings_path()
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    assert persist({"storage.session_root_dir": str(tmp_path / "sessions-root")}).ok
+    original = settings.read_bytes()
+    receipts: list[PersistResult | None] = []
+    h.coordinator.schedule_cleanup_edit({"mutations.snapshot.max_idle_days": 7}, receipts.append)
+    assert await h.queue.flush()
+
+    [receipt] = receipts
+    assert receipt is not None and receipt.cleanup_confirmation
+    await h.close_and_settle()
+    assert receipts == [receipt]
+    assert h.rejected == [] and h.failures == []
+    assert settings.read_bytes() == original
+
+
+@pytest.mark.parametrize("initial", ["", "process", "jiuwenbox"])
+async def test_sandbox_changes_project_the_saved_choice_until_restart(monkeypatch, initial):
+    h = _Harness(monkeypatch, Settings(sandbox_backend=initial))
+    h.coordinator.on_written(_written(**{"sandbox.backend": "process", "sandbox.enabled": True}))
+    assert h.coordinator.restart_pending_keys() == {"sandbox.backend"}
+    assert not h.coordinator.reload_dirty()
+    h.coordinator.on_reloaded()
+    assert h.coordinator.projected_value("sandbox.enabled") is True
+    assert h.coordinator.projected_value("sandbox.backend") == "process"
+    assert not h.handle.loaded.settings.sandbox_enabled
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("workdir", [False, True])
+async def test_sandbox_panel_follows_reloaded_selection_and_origin_as_a_unit(monkeypatch, reverse, workdir):
+    from chrys.app.tui.screens.settings.provenance import provenance_view
+    from chrys.foundation.config.process_settings import install_process_settings, route_restart_settings
+
+    user = SettingOrigin(layer=Source.USER, path=Path("user/settings.yaml"))
+    project = SettingOrigin(layer=Source.WORKDIR, path=Path("project/.chrys/settings.yaml"))
+    old = LoadedSettings(
+        settings=Settings(sandbox_files_enabled=True),
+        provenance={"sandbox.files.enabled": project if workdir else user},
+    )
+    new = LoadedSettings(
+        settings=Settings(sandbox_backend="process", sandbox_enabled=not workdir),
+        provenance={"sandbox.backend": user, "sandbox.enabled": user},
+    )
+    current, candidate = (new, old) if reverse else (old, new)
+    h = _Harness(monkeypatch, current.settings, provenance=current.provenance)
+    install_process_settings(current)
+    routed, _ = route_restart_settings(candidate, current)
+    h.handle.install(routed)
+    h.coordinator.on_reloaded()
+    h.coordinator.attach_dialog(h.dialog)
+    assert h.handle.settings.sandbox_selection() == current.settings.sandbox_selection()
+    for key, expected in (
+        ("sandbox.backend", candidate.settings.sandbox_backend),
+        ("sandbox.enabled", candidate.settings.sandbox_enabled),
+        ("sandbox.files.enabled", candidate.settings.sandbox_files_enabled),
+    ):
+        assert h.coordinator.projected_value(key) == expected
+    assert bool(h.coordinator.restart_pending_keys()) is workdir
+    assert provenance_view(routed, "sandbox.files.enabled").editable is not (workdir and reverse)
+
+
+async def test_same_shell_backend_toggle_still_reloads(monkeypatch):
+    h = _Harness(monkeypatch, Settings(sandbox_backend="jiuwenbox"))
+    h.coordinator.on_written(_written(**{"sandbox.backend": "jiuwenbox", "sandbox.enabled": True}))
+    assert not h.coordinator.restart_pending_keys()
+    assert h.coordinator.reload_dirty()
+
+
+async def test_undo_sandbox_reload_preserves_other_pending_edits(monkeypatch):
+    h = _Harness(monkeypatch, Settings(sandbox_backend="jiuwenbox"))
+    for other_edit in (False, True):
+        if other_edit:
+            h.coordinator.on_written(_written(**{_RELOAD_KEY: False}))
+        for enabled in (True, False):
+            h.coordinator.on_written(_written(**{"sandbox.backend": "jiuwenbox", "sandbox.enabled": enabled}))
+            assert h.coordinator.reload_dirty() is (enabled or other_edit)
+        assert not h.coordinator.restart_pending_keys()
+
+
+@pytest.mark.parametrize("running,other", [("jiuwenbox", "process"), ("process", "jiuwenbox")])
+async def test_reopening_after_undo_keeps_off_over_a_previous_reload(monkeypatch, running, other):
+    from chrys.foundation.config.process_settings import install_process_settings, route_restart_settings
+
+    h = _Harness(monkeypatch, Settings(sandbox_backend=running))
+    initial = h.handle.loaded
+    install_process_settings(initial)
+    pending = LoadedSettings(settings=Settings(sandbox_backend=other, sandbox_enabled=True), provenance={})
+    routed, _ = route_restart_settings(pending, initial)
+    h.handle.install(routed)
+    h.coordinator.on_reloaded()
+    assert h.coordinator.restart_pending_keys()
+    h.coordinator.on_written(
+        _written(**{"sandbox.backend": running, "sandbox.enabled": False, "sandbox.files.enabled": False})
+    )
+    await h.close_and_settle()
+    h.coordinator.attach_dialog(h.dialog)
+    assert h.coordinator.projected_value("sandbox.backend") == running
+    assert h.coordinator.projected_value("sandbox.enabled") is False
+    assert not h.coordinator.restart_pending_keys()
+    assert not h.coordinator.reload_dirty()

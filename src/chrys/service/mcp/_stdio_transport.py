@@ -27,6 +27,7 @@ from contextvars import ContextVar
 from types import TracebackType
 from typing import Any, TextIO, cast
 
+from chrys.foundation.errors import format_exception_log_summary, format_exception_traceback_for_log
 from chrys.foundation.i18n.formatting import sanitize_legacy_block
 from chrys.foundation.platform.runtime_paths import (
     is_windows_store_python_stub,
@@ -60,15 +61,16 @@ MAX_BANNER_LINE_CHARS = 200
 MAX_STDIO_STDERR_BYTES_CAPTURED = 16 * 1024
 
 # The full tail lives on ``MCPConnectionError.stderr_tail`` (structured
-# consumers and tests read it there); the error *message* — which is what the
-# warning toast, the MCP Test dialog and runtime details currently show —
-# previews only the last few lines, each capped like banner lines.
+# consumers and tests read it there). The MCP Test dialog and runtime details
+# preview the last few lines; the warning toast reports only their count.
 MAX_STDIO_STDERR_PREVIEW_LINES = 10
 
 # Display cap for filesystem-derived paths (executable, cwd) in error messages.
 MAX_STDIO_PATH_DISPLAY_CHARS = 512
 _STDIO_ENV_OVERRIDE: ContextVar[dict[str, str] | None] = ContextVar("mcp_stdio_env_override", default=None)
-_STDIO_CWD_OVERRIDE: ContextVar[str | None] = ContextVar("mcp_stdio_cwd_override", default=None)
+_STDIO_CWD_OVERRIDE: ContextVar[tuple[str | None, tuple[str, ...]]] = ContextVar(
+    "mcp_stdio_cwd_override", default=(None, ())
+)
 _STDIO_ENV_IS_COMPLETE: ContextVar[bool] = ContextVar("mcp_stdio_env_is_complete", default=False)
 
 
@@ -403,6 +405,10 @@ async def tolerant_stdio_client(
     dropped_banner_lines: list[str] | None = None,
     process_diagnostics: _StdioProcessDiagnostics | None = None,
     inherit_env: bool = True,
+    literal_env: bool = False,
+    sandbox_read_paths: list[str] | None = None,
+    sandbox_write_paths: list[str] | None = None,
+    workspace_roots: tuple[str, ...] = (),
 ) -> AsyncGenerator[tuple[Any, Any]]:
     """``mcp.client.stdio.stdio_client`` variant that ignores banner lines.
 
@@ -478,11 +484,28 @@ async def tolerant_stdio_client(
         server = server.model_copy(update={"command": anchored_command})
 
     # A child keeps the environment it starts with, so each launch gets a token just fetched.
-    if server.env and command_handles_in(server.env.values()):
+    if not literal_env and server.env and command_handles_in(server.env.values()):
         from chrys.service.command_credentials import refresh, substitute
 
         await refresh(server.env.values())
         server = server.model_copy(update={"env": {name: substitute(value) for name, value in server.env.items()}})
+
+    def launch(command: str, env: Mapping[str, str] | None) -> contextlib.AbstractContextManager[object]:
+        from chrys.foundation import guard
+
+        def server_paths(paths: list[str] | None) -> list[str]:
+            # Preserve link/.. semantics by joining without lexical normalization.
+            return [os.path.join(server.cwd or ".", os.path.expanduser(path)) for path in paths or () if path]
+
+        return guard.current().launching_configured(
+            command,
+            list(server.args),
+            str(server.cwd) if server.cwd else None,
+            env=env,
+            reads=server_paths(sandbox_read_paths),
+            writes=server_paths(sandbox_write_paths),
+            workspace_roots=workspace_roots,
+        )
 
     try:
         from mcp.client.stdio import (
@@ -493,6 +516,8 @@ async def tolerant_stdio_client(
         )
         from mcp.shared.message import SessionMessage
     except ImportError:
+        if literal_env:
+            raise RuntimeError("The installed MCP transport cannot preserve a managed child environment.") from None
         logger.warning(
             "Tolerant stdio MCP reader is disabled because MCP SDK stdio internals changed; "
             "falling back to the stock stdio client (stdout banner and process diagnostics lost).",
@@ -503,7 +528,10 @@ async def tolerant_stdio_client(
         stock_server = (
             server.model_copy(update={"env": _inherited_stdio_environment(server.env)}) if inherit_env else server
         )
-        async with stdio_client(stock_server, errlog=errlog) as streams:
+        # Limit this server's paths to creation of its child, not the client's lifetime.
+        async with contextlib.AsyncExitStack() as stack:
+            with launch(stock_server.command, stock_server.env):
+                streams = await stack.enter_async_context(stdio_client(stock_server, errlog=errlog))
             yield streams
         return
 
@@ -515,18 +543,22 @@ async def tolerant_stdio_client(
 
     try:
         env = _inherited_stdio_environment(server.env) if inherit_env else dict(server.env or {})
-        command = _past_store_python_stub(server.command, _get_executable_command(server.command), env, server.cwd)
-        diagnostics.record_spawn(resolved_executable=_resolve_spawn_executable(command, env), cwd=server.cwd)
-        # The SDK types ``errlog`` as ``TextIO`` but hands it straight to
-        # ``anyio.open_process`` / ``subprocess.Popen(stderr=...)`` on every
-        # platform path, so the ``PIPE`` sentinel is accepted at runtime.
-        process = await _create_platform_compatible_process(
-            command=command,
-            args=server.args,
-            env=env,
-            errlog=cast("TextIO", subprocess.PIPE),
-            cwd=server.cwd,
+        command = (
+            server.command
+            if literal_env
+            else _past_store_python_stub(server.command, _get_executable_command(server.command), env, server.cwd)
         )
+        diagnostics.record_spawn(resolved_executable=_resolve_spawn_executable(command, env), cwd=server.cwd)
+        with launch(command, env):
+            # The SDK annotates errlog as TextIO, but passes it to the subprocess
+            # API which also accepts the PIPE sentinel.
+            process = await _create_platform_compatible_process(
+                command=command,
+                args=server.args,
+                env=env,
+                errlog=cast("TextIO", subprocess.PIPE),
+                cwd=server.cwd,
+            )
     except OSError:
         await read_stream.aclose()
         await write_stream.aclose()
@@ -565,12 +597,13 @@ async def tolerant_stdio_client(
                             if not warned_once:
                                 warned_once = True
                                 logger.warning(
-                                    "MCP stdio server emitted non-JSON line on stdout (dropped): %r",
-                                    line[:200],
+                                    "MCP stdio server emitted non-JSON line on stdout (dropped, %d chars)",
+                                    len(line),
                                 )
                             else:
                                 logger.debug(
-                                    "MCP stdio server emitted non-JSON line on stdout (dropped): %r", line[:200]
+                                    "MCP stdio server emitted non-JSON line on stdout (dropped, %d chars)",
+                                    len(line),
                                 )
                             continue
 
@@ -583,7 +616,13 @@ async def tolerant_stdio_client(
                             # it (in practice — once the pending request
                             # times out under our injected
                             # ``request_timeout`` floor).
-                            logger.exception("Failed to parse JSONRPC message from server")
+                            summary = format_exception_log_summary(exc)
+                            logger.error("Failed to parse JSONRPC message from server: %s", summary)
+                            if logger.isEnabledFor(logging.DEBUG):
+                                logger.debug(
+                                    "JSONRPC parse failure traceback:\n%s",
+                                    format_exception_traceback_for_log(exc, summary=summary),
+                                )
                             await read_stream_writer.send(exc)
                             continue
 
@@ -719,11 +758,24 @@ class _SafeStdioTool(_NoPrePagePingMixin, _StructuredContentFallbackMixin, MCPSt
        surface them in error messages.
     """
 
-    def __init__(self, *args: Any, env_is_complete: bool = False, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        env_is_complete: bool = False,
+        literal_env: bool = False,
+        sandbox_read_paths: list[str] | None = None,
+        sandbox_write_paths: list[str] | None = None,
+        workspace_roots: tuple[str, ...] = (),
+        **kwargs: Any,
+    ) -> None:
         self._errlog_file: io.TextIOWrapper | None = None
         self.dropped_banner_lines: list[str] = []
         self._process_diagnostics = _StdioProcessDiagnostics()
         self._env_is_complete = env_is_complete
+        self._literal_env = literal_env
+        self._sandbox_read_paths = sandbox_read_paths
+        self._sandbox_write_paths = sandbox_write_paths
+        self._workspace_roots = workspace_roots
         super().__init__(*args, **kwargs)
 
     def get_mcp_client(self) -> Any:
@@ -748,6 +800,10 @@ class _SafeStdioTool(_NoPrePagePingMixin, _StructuredContentFallbackMixin, MCPSt
             dropped_banner_lines=self.dropped_banner_lines,
             process_diagnostics=self._process_diagnostics,
             inherit_env=not self._env_is_complete,
+            literal_env=self._literal_env,
+            sandbox_read_paths=self._sandbox_read_paths,
+            sandbox_write_paths=self._sandbox_write_paths,
+            workspace_roots=self._workspace_roots,
         )
 
     def _devnull_errlog(self) -> io.TextIOWrapper:

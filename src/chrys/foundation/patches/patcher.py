@@ -260,6 +260,7 @@ def apply_all() -> list[PatchResult]:
     import chrys.foundation.patches.textual_removed_screen_callbacks as textual_removed_screen_callbacks
     import chrys.foundation.patches.textual_selection_extract as textual_selection_extract
     import chrys.foundation.patches.textual_strip_cycles as textual_strip_cycles
+    import chrys.foundation.patches.textual_stylesheet as textual_stylesheet
     import chrys.foundation.patches.textual_tab_selection as textual_tab_selection
     import chrys.foundation.patches.textual_timer_skip as textual_timer_skip
     import chrys.foundation.patches.textual_utf8_decoder as textual_utf8_decoder
@@ -303,6 +304,7 @@ def apply_all() -> list[PatchResult]:
             # After the reusing reflow: it wraps the NodeList.updated that patch installs.
             ("textual_box_model_children", textual_box_model_children.apply_runtime_patch),
             ("textual_strip_cycles", textual_strip_cycles.apply_runtime_patch),
+            ("textual_stylesheet", textual_stylesheet.apply_runtime_patch),
             ("textual_lru_acyclic", textual_lru_acyclic.apply_runtime_patch),
             ("textual_node_diet", textual_node_diet.apply_runtime_patch),
             ("textual_option_list", textual_option_list.apply_runtime_patch),

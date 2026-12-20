@@ -9,6 +9,7 @@ scheduled on it.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -169,8 +170,9 @@ class GraphSpec:
     def from_manifest(cls, manifest: Mapping[str, Any]) -> GraphSpec:
         if not isinstance(manifest, Mapping):
             raise ManifestError("manifest must be an object.")
-        if manifest.get("schema_version") != SCHEMA_VERSION:
-            raise ManifestError(f"manifest schema_version {manifest.get('schema_version')!r} is not {SCHEMA_VERSION}.")
+        schema_version = manifest.get("schema_version")
+        if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version != SCHEMA_VERSION:
+            raise ManifestError(f"manifest schema_version {schema_version!r} is not {SCHEMA_VERSION}.")
         title = _string(manifest, "title")
         start = _string(manifest, "start")
         outputs = tuple(_string_list(manifest, "outputs"))
@@ -268,10 +270,15 @@ def _edge_from(raw: Mapping[str, Any]) -> EdgeSpec:
             raise ManifestError("edge.switch must be an object or null.")
         group = _string(switch, "group")
         raw_position = switch.get("position")
-        if raw_position is not None and (isinstance(raw_position, bool) or not isinstance(raw_position, int)):
-            raise ManifestError("edge.switch.position must be an int or null.")
+        if raw_position is not None and (
+            isinstance(raw_position, bool) or not isinstance(raw_position, int) or raw_position < 0
+        ):
+            raise ManifestError("edge.switch.position must be a non-negative int or null.")
         position = raw_position
-        default = switch.get("default") is True
+        raw_default = switch.get("default", False)
+        if not isinstance(raw_default, bool):
+            raise ManifestError("edge.switch.default must be a bool.")
+        default = raw_default
         if default == (position is not None):
             raise ManifestError("edge.switch must be either a positioned case or the default.")
     conditional = raw.get("conditional")
@@ -288,6 +295,13 @@ def _edge_from(raw: Mapping[str, Any]) -> EdgeSpec:
         switch_position=position,
         switch_default=default,
     )
+
+
+def _is_finite_number(value: int | float) -> bool:
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _node_from(
@@ -310,11 +324,21 @@ def _node_from(
     backoff = retry_raw.get("backoff")
     if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
         raise ManifestError(f"node {node_id!r} retry.max_attempts must be an int >= 1.")
-    if isinstance(backoff, bool) or not isinstance(backoff, int | float) or backoff < 0:
-        raise ManifestError(f"node {node_id!r} retry.backoff must be a non-negative number.")
+    if (
+        isinstance(backoff, bool)
+        or not isinstance(backoff, int | float)
+        or backoff < 0
+        or not _is_finite_number(backoff)
+    ):
+        raise ManifestError(f"node {node_id!r} retry.backoff must be a finite non-negative number.")
     timeout = raw.get("timeout")
-    if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, int | float) or timeout <= 0):
-        raise ManifestError(f"node {node_id!r} timeout must be a positive number or null.")
+    if timeout is not None and (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, int | float)
+        or timeout <= 0
+        or not _is_finite_number(timeout)
+    ):
+        raise ManifestError(f"node {node_id!r} timeout must be a finite positive number or null.")
     callable_raw = raw.get("callable")
     has_combine = kind == KIND_JOIN and callable_raw is not None
     agent: AgentSpec | None = None
@@ -335,7 +359,7 @@ def _node_from(
         on_exhausted = loop_raw.get("on_exhausted")
         if isinstance(max_iterations, bool) or not isinstance(max_iterations, int) or max_iterations < 1:
             raise ManifestError(f"loop node {node_id!r} max_iterations must be an int >= 1.")
-        if on_exhausted not in ON_EXHAUSTED_VALUES:
+        if not isinstance(on_exhausted, str) or on_exhausted not in ON_EXHAUSTED_VALUES:
             raise ManifestError(f"loop node {node_id!r} on_exhausted must be continue|fail.")
         if entry not in body or exit_ not in body:
             raise ManifestError(f"loop node {node_id!r} entry/exit must be body nodes.")

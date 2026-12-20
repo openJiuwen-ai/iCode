@@ -93,11 +93,22 @@ def test_save_failures_toast_and_snap_the_panel_back(monkeypatch) -> None:
     monkeypatch.setattr(screen, "set_timer", lambda _seconds, _callback: None)
 
     screen._notify_settings_failure(RuntimeError("disk full"))
-    screen._notify_settings_rejected(PersistResult(written={}, rejected={"ui.theme": object()}))  # type: ignore[dict-item]
+    from chrys.foundation.config.coercion import CoerceReason, invalid
 
-    assert [severity for _message, severity in notifications] == ["error", "error"]
+    screen._notify_settings_rejected(
+        PersistResult(written={}, rejected={"ui.theme": invalid(None, CoerceReason.EXPECTED_TEXT)})
+    )
+    screen._notify_settings_rejected(
+        PersistResult(
+            written={},
+            rejected={"storage.session_root_dir": invalid(None, CoerceReason.IDLE_CLEANUP_CONFIRMATION_REQUIRED)},
+        )
+    )
+
+    assert [severity for _message, severity in notifications] == ["error", "error", "error"]
     assert notifications[0][0] == "disk full"
-    assert coordinator.failed == 2
+    assert "settings.save_idle_cleanup_confirmation_required" in notifications[-1][0]
+    assert coordinator.failed == 3
 
 
 def test_inline_question_preference_follows_the_panel_before_the_reload_lands(monkeypatch) -> None:
@@ -278,6 +289,7 @@ async def test_human_approval_timeout_from_settings_rejects_and_closes_the_real_
         assert responses[0].request_id == "timeout"
         assert responses[0].approved is False
         assert responses[0].reason == "Human approval request timed out."
+        assert responses[0].outcome == "timeout"
         await wait_for(lambda: app.screen is main, pilot=pilot, description="timed-out approval closes")
         assert main._events._approval()._timeouts == {}
         assert main._events._approval().open_dialogs == {}
@@ -326,6 +338,7 @@ async def test_after_a_timeout_the_next_approval_still_delivers_the_users_answer
                 ("expires", False),
                 ("answered", True),
             ]
+            assert [event.outcome for event in responses] == ["timeout", "user"]
             await wait_for(lambda: showing("next"), pilot=pilot, description="third approval is shown")
     finally:
         await bus.unsubscribe(ApprovalResponse, collect)

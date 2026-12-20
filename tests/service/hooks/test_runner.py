@@ -424,6 +424,18 @@ async def test_extra_env_passed_through(runner: HookRunner) -> None:
     assert result.decision == {"extra_context": "set-via-Code"}
 
 
+def test_expand_template_does_not_double_expand_substituted_values() -> None:
+    """Placeholder syntax inside a substituted value must not be expanded again."""
+    expanded = runner_mod._expand_template(
+        "${workspace_cwd}/out:${profile}:${unknown}",
+        workspace_cwd="/tmp/${chrys_home}",
+        chrys_home=Path("/home/user/.chrys"),
+        session_id="sess-1",
+        profile="Code-${session_id}",
+    )
+    assert expanded == "/tmp/${chrys_home}/out:Code-${session_id}:${unknown}"
+
+
 @pytest.mark.asyncio
 async def test_script_path_resolves_relative_to_hooks_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
@@ -701,3 +713,14 @@ async def test_a_shell_script_hook_with_no_bash_fails_without_running(
 
     assert result.exit_code is None
     assert script_commands._NO_WINDOWS_BASH in result.stderr
+
+
+def test_read_result_file_isolates_oversized_json_integer(tmp_path: Path) -> None:
+    from chrys.service.hooks.runner import _read_result_file
+
+    path = tmp_path / "result.json"
+    path.write_text(f'{{"placeholder": {"9" * 5000}}}', encoding="utf-8")
+
+    parsed, status = _read_result_file(path)
+    assert parsed == {}
+    assert status == "invalid"

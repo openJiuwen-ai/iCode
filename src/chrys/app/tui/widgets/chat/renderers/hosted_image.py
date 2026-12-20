@@ -47,6 +47,7 @@ class HostedImageToolCall(HostedToolCall):
 
     def update_progress(self, lines: list[str]) -> None:
         """Refresh partial text/images while preserving the running state."""
+        self._progress_display_state = self.merge_progress_display_state(None, lines)
         preview = sanitize_legacy_block(_bounded_text("\n".join(lines)))
         if not preview and self.image_contents:
             count = len(self.image_contents)

@@ -494,6 +494,43 @@ async def test_prompt_hooks_check_the_typed_text_before_the_commands_run(
 # ---------------------------------------------------------------------------
 
 
+def test_managed_shortcut_attaches_only_typed_images_in_draft_order() -> None:
+    from chrys.orchestration.engine.run.coordinator import _shortcut_attachment_text
+
+    invocation = '/compare @before.png @"after image.png" @removed.png'
+    draft = 'Compare @"after image.png" with @before.png @extra.png @before.png'
+    assert _shortcut_attachment_text(invocation, draft) == '@"after image.png"\n@before.png'
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_only_qualified_routes_are_reserved(
+    agent_engine: AgentEngineFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    paths = ["/api/users/:id/orders", "/usr/bin:/usr/local/bin", "/host/data:/app/data"]
+    started = await _start(agent_engine, monkeypatch, tmp_path, [MockResponse(text="ok") for _ in paths])
+    for path in paths:
+        message = UserMessage(text=f"{path} explain")
+        await _send(started, message)
+        assert message.started_turn
+    for route in ("/acme/review-kit:skill/code.review", "/Acme/review-kit:shortcut/Summary"):
+        message = UserMessage(text=f"{route} explain")
+        await _send(started, message)
+        assert not message.started_turn
+    assert started.error_codes() == ["plugin_route_unavailable"] * 2
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_local_shortcut_body_is_not_a_plugin_invocation(
+    agent_engine: AgentEngineFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    started = await _start(agent_engine, monkeypatch, tmp_path, [MockResponse(text="ok")])
+    body = "/acme/review-kit:skill/code.review !`echo explain`"
+    message = _shortcut_message(body, _user_shortcut(started, "explain", body))
+    await _send(started, message)
+    assert message.started_turn
+    assert "/acme/review-kit:skill/code.review explain" in _request_users(started, 0)[0].text
+
+
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_the_model_history_and_replay_get_the_sent_text_and_the_opener_records_the_typed_text(
     agent_engine: AgentEngineFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

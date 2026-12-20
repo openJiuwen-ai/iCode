@@ -23,6 +23,7 @@ from chrys.app.parsing import (
     WorkspaceHelpFormatter,
     add_startup_session_option,
 )
+from chrys.foundation import guard
 from chrys.foundation.branding import APP_COMMAND, APP_DISPLAY_NAME
 from chrys.foundation.config.settings_store import LoadedSettings
 from chrys.foundation.config.spec import Source
@@ -44,6 +45,7 @@ from chrys.orchestration.session_host import (
     SessionNotFoundError,
     collect_workspace_warnings,
 )
+from chrys.orchestration.startup import start_idle_mutation_cleanup
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.profiles.file_scan import ProfileDirScan, unreadable_notes
 from chrys.service.profiles.models.registry import ModelProfileRegistry
@@ -166,6 +168,7 @@ class ModelProfileNotFoundError(KeyError):
 def _apply_active_model_selection(
     loaded: LoadedSettings,
     model_profile: str | None,
+    cwd: str | Path | None = None,
 ) -> tuple[LoadedSettings, ModelProfileRegistry | None]:
     model = (model_profile or "").strip()
     if not model:
@@ -173,8 +176,13 @@ def _apply_active_model_selection(
     registry = ModelProfileRegistry()
     target, scan = registry.read_profiles()
     registry.install_profiles(target, scan)
+    managed = ":model/" in model.casefold()
+    if managed:
+        from chrys.service.plugins.runtime import discover_profiles
+
+        discover_profiles(cwd or Path.cwd(), None, registry)
     profile = resolve_profile_selector(registry, model)
-    if profile is None:
+    if profile is None or (managed and registry.managed.get(profile.id) is not profile):
         raise _model_profile_not_found(model, registry, scan)
     return loaded_with_active_model_profile(loaded, profile, Source.CLI), registry
 
@@ -273,7 +281,9 @@ def _read_task_file(task: str) -> str:
         raise TaskFileError(message, code="task_file_not_file")
 
     try:
-        raw = resolved.read_bytes()
+        # Only the task file was selected, not its directory or subsequent tools.
+        with guard.current().user_reads():
+            raw = resolved.read_bytes()
     except FileNotFoundError as exc:
         message = f"Task file does not exist: {task}"
         raise TaskFileError(message, code="task_file_not_found") from exc
@@ -312,7 +322,12 @@ async def run_command(args: argparse.Namespace, holder: PreparedRuntimeHolder) -
         prepared = headless.prepare_runtime(restoring_session=bool(session_id))
     holder.runtime = prepared
     headless.write_pending_warnings(prepared, as_json=args.json)
-    loaded, model_registry = _apply_active_model_selection(prepared.loaded, args.model)
+    model_cwd = cwd
+    if session_id and not cwd and args.model and ":model/" in args.model.casefold():
+        from chrys.foundation.guard import startup_session_workdir
+
+        model_cwd = startup_session_workdir()
+    loaded, model_registry = _apply_active_model_selection(prepared.loaded, args.model, model_cwd)
     host = ChrysSessionHost(
         profile_name=args.agent,
         session_id=session_id or None,
@@ -355,6 +370,12 @@ async def run_command(args: argparse.Namespace, holder: PreparedRuntimeHolder) -
             else:
                 progress.warnings(delta)
                 progress.restored(host.session_id or "")
+        # A fresh run has no session backups yet. A restored run has already taken its active lock.
+        start_idle_mutation_cleanup(
+            prepared.loaded,
+            host.sessions_root,
+            opened_identity=host.sessions_root_identity,
+        )
         try:
 
             def workspace_warning(event: Event) -> None:
@@ -423,6 +444,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if (args.prompt is None) == (args.task is None):
         parser.error("provide either a prompt or --task FILE, not both")
+    headless.report_sandbox(as_json=args.json)
     if (
         args.workspace is None
         and (missing_cwd := launch_cwd_missing_message(workdir_flag=True, workdir=args.cwd)) is not None

@@ -45,6 +45,8 @@ class _TableHookManager:
         return event in self._decisions
 
     async def fire(self, event: HookEvent, payload: dict[str, Any], **_kwargs: object) -> HookDecision:
+        if _kwargs.get("phase") == "nonblocking":
+            return HookDecision()
         if event not in self._decisions:
             raise AssertionError(f"unscripted hook fired: {event}")
         self._record(event, payload)

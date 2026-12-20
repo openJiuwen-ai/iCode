@@ -11,9 +11,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.config.settings_store import SettingsHandle
+from chrys.foundation.errors import format_exception_log_summary
 from chrys.foundation.events.types import UserInjectResult
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.history_markers import EXECUTION_FAILED_MESSAGE, HistoryMarkerKind
+from chrys.foundation.platform import get_platform
 from chrys.foundation.recovery import RecoveryPersistOutcome
 from chrys.foundation.trajectory.context import trajectory_scope
 from chrys.foundation.trajectory.event_types import TurnEndReason
@@ -21,6 +23,7 @@ from chrys.orchestration.engine.execution import CurrentRunScope
 from chrys.orchestration.engine.run import sub_agent_coordination as sub_agents
 from chrys.orchestration.engine.run.turn_hooks import TurnHookDispatcher
 from chrys.orchestration.engine.state.machine import Trigger
+from chrys.service.approval.auto_learning import save_counted_reply
 from chrys.service.context.providers.history import PRE_OUTPUT_HISTORY_LEN_STATE_KEY
 from chrys.service.trajectory.preparation import PreparationOutcome
 
@@ -98,7 +101,8 @@ class TurnFinalizer:
         partial_answer, loaded.bindings.state.partial_answer = loaded.bindings.state.partial_answer, ()
 
         if failed:
-            self._repair_ended_pass(approval_decisions, partial_answer, metadata_start_index)
+            retained = self._repair_ended_pass(approval_decisions, partial_answer, metadata_start_index)
+            loaded.bindings.backend.finish_interrupted_context(retained=retained)
             approval_decisions = []
 
         await self._drain_abandoned_injections()
@@ -109,6 +113,9 @@ class TurnFinalizer:
         )
         self._clear_parent_sub_agent_state()
         self._apply_terminal_history_state(failed=failed, interrupted=interrupted)
+        edit, self._turn_state.extension_edit = self._turn_state.extension_edit, None
+        if failed and edit is not None:
+            edit.commit(self._history.state)
         turn_close_cancelled = await self._record_trajectory_turn_finished(failed=failed, interrupted=interrupted)
         response_outcome = "partial"
         drained_scopes: list[str] = []
@@ -196,6 +203,7 @@ class TurnFinalizer:
         self._repair_ended_pass(approval_decisions, partial_answer, metadata_start_index)
         self._persist_history_metadata(approval_decisions=[], metadata_start_index=metadata_start_index, failed=True)
         withdrawn = self._history.remove_trailing_answer()
+        loaded.bindings.backend.cancel_context_delivery()
         # History now holds the pass's loop messages: a checkpoint must not merge copies of them again.
         recorder.reset()
         self._clear_parent_sub_agent_state()
@@ -203,6 +211,7 @@ class TurnFinalizer:
             self._fsm.try_transition(Trigger.SUB_AGENT_RESOLVED)
         # The provider state the pass left is incomplete: the next pass sends local history.
         loaded.bindings.backend.service_session_id = ""
+        loaded.reminder_middleware.clear_service_catalogs()
         # The next pass's recovered messages go after this one's settled work.
         self._turn_state.history_start_index = len(self._history.messages)
         if withdrawn:
@@ -216,8 +225,8 @@ class TurnFinalizer:
 
     def _repair_ended_pass(
         self, approval_decisions: list[Any], partial_answer: Sequence[Content], metadata_start_index: int
-    ) -> None:
-        """Keep what a pass that ended early committed, and the answer it showed."""
+    ) -> bool:
+        """Keep committed work and report whether history also retained a partial answer."""
         # The pass-start boundary keeps a retried/resumed pass's recovered
         # messages AFTER retained work from an earlier same-turn pass.
         # A failed pass can finalize only after construction installs its recorder.
@@ -231,7 +240,7 @@ class TurnFinalizer:
         )
         self._history.trim_to_last_complete_tool_results()
         # What the pass showed stays, also an answer cut off mid-stream.
-        self._history.keep_partial_answer(partial_answer)
+        return self._history.keep_partial_answer(partial_answer)
 
     async def _capture_workspace_baseline(self) -> tuple[bool, bool]:
         """Capture after the terminal transition and before the persisted save.
@@ -259,9 +268,9 @@ class TurnFinalizer:
             tracker.capture_timed_out(self._session.turn_number)
             logger.debug("Workspace baseline capture exceeded its deadline")
             return False, True
-        except Exception:
+        except Exception as exc:
             tracker.invalidate()
-            logger.debug("Workspace baseline capture failed", exc_info=True)
+            logger.debug("Workspace baseline capture failed: %s", format_exception_log_summary(exc))
             return False, True
         return False, False
 
@@ -321,6 +330,9 @@ class TurnFinalizer:
         if loaded.consumed_injections:
             self._history.persist_consumed_injections(loaded.consumed_injections)
             loaded.consumed_injections.clear()
+        # A poll can confirm a rolled-back input before a later tool call
+        # fails. Restore its record even when the service handle is discarded.
+        loaded.reminder_middleware.reapply_confirmed_deliveries(self._history.messages)
         self._history.backfill_missing_created_at(start_index=metadata_start_index)
         _clear_post_compaction_history_start_index(self._current)
 
@@ -350,6 +362,10 @@ class TurnFinalizer:
             # holding a service id from an incomplete provider-side state. Drop it
             # so retry/resume replays local recovery history instead of skipping it.
             loaded.bindings.backend.service_session_id = ""
+            # A bare retry can still poll a pending response without replaying the input.
+            loaded.reminder_middleware.clear_service_catalogs(
+                pending_token=loaded.bindings.inputs.pending_continuation_token
+            )
         else:
             self._history.remove_all_status_markers()
             self._fsm.try_transition(Trigger.RUN_COMPLETED)
@@ -364,8 +380,8 @@ class TurnFinalizer:
             return True
         try:
             self._on_successful_turn()
-        except Exception:
-            logger.debug("Failed to run successful turn callback", exc_info=True)
+        except Exception as exc:
+            logger.debug("Failed to run successful turn callback: %s", format_exception_log_summary(exc))
             return False
         return True
 
@@ -377,10 +393,36 @@ class TurnFinalizer:
         waited_hook_operation_ids: list[str],
     ) -> bool:
         """Save the session, fire after-turn hooks, then drain turn hooks."""
-        saved = await self._writer.save_current_session()
+        interval = self._settings_handle.settings.approval_baseline_learning_interval_replies
+        # A pause during the save or trajectory flush also invalidates this trigger.
+        paused = self._turn_state.baseline_learner.pause_signal
+        session_id = self._session.session_id
+        due = False
+        if not failed and interval > 0 and session_id is not None:
+            saved, due = await save_counted_reply(
+                self._history.state, session_id, interval, self._writer.save_current_session
+            )
+        else:
+            saved = await self._writer.save_current_session()
         if saved:
             self._turn_state.lease.record_current_run_final_save()
+        # Capture the triggering save before yielding, then let trajectory events flush as usual.
+        checkpoint = self._persistence.checkpoint_for(session_id) if due else None
+        profile = self._current.manifest.active_profile if due else None
         await self._record_trajectory_after_save()
+        if session_id is not None and checkpoint is not None and profile is not None and not paused.is_set():
+            store = self._persistence.state_store
+            if store is not None:
+                try:
+                    self._turn_state.baseline_learner.submit(
+                        get_platform().config_dir,
+                        store.session_dir(session_id),
+                        session_id,
+                        profile,
+                        content_hash=checkpoint.content_hash,
+                    )
+                except Exception:
+                    logger.exception("Could not schedule baseline learning for session %s", session_id)
         with trajectory_scope(self._trajectory_recorder.finished_turn_context()):
             await self._hooks.fire_after_turn(failed=failed)
         if self._session.hook_manager is not None:
@@ -424,8 +466,12 @@ class TurnFinalizer:
         if tracker is not None:
             try:
                 summary = tracker.get_turn_file_summary(self._session.turn_number)
-            except Exception:
-                logger.debug("Mutation summary unavailable for turn %d", self._session.turn_number, exc_info=True)
+            except Exception as exc:
+                logger.debug(
+                    "Mutation summary unavailable for turn %d: %s",
+                    self._session.turn_number,
+                    format_exception_log_summary(exc),
+                )
                 summary = {}
             await recorder.mutation_summary(
                 summary, checkpoint=self._persistence.checkpoint_for(self._session.session_id)

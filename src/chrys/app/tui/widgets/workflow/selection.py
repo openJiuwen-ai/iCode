@@ -130,9 +130,7 @@ class WorkflowSelection(Vertical):
             options.append(MenuOption(label, detail, current=current, dim=row.shadowed))
         picker.set_items(options)
         if selected is not None:
-            highlighted = next(
-                (index for index, row in enumerate(rows) if row.canonical_path == selected.canonical_path), highlighted
-            )
+            highlighted = next((index for index, row in enumerate(rows) if row.source == selected.source), highlighted)
         picker.highlighted = min(highlighted, len(rows) - 1) if rows else None
         self._warnings_widget.display = bool(warnings)
         self._warnings_widget.update(Text(text.shown(warnings, block=True)))

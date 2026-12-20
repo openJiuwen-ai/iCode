@@ -32,6 +32,12 @@ from chrys.foundation.errors.route import origin_of
 REASONING_ORIGIN_KEY = "_chrys_reasoning_origin"
 """Content ``additional_properties`` key of the stamp; Chat Completions also sets it on the message."""
 
+TOOL_CALL_EXTRA_CONTENT_KEY = "openai_tool_call_extra_content"
+"""``additional_properties`` key for opaque Chat Completions tool-call ``extra_content`` replay metadata."""
+
+TOOL_CALL_EXTRA_CONTENT_PROVIDER_KEY = "openai_tool_call_extra_content_provider"
+"""``additional_properties`` key naming the Chat Completions provider that issued ``extra_content``."""
+
 _VERSION = 1
 
 

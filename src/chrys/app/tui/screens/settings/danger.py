@@ -15,8 +15,8 @@ APPROVAL_MODE_KEY = "approval.default_mode"
 def is_dangerous_transition(key: str, old: Any, new: Any) -> bool:
     """Whether changing *key* from *old* to *new* lowers a safety posture.
 
-    Turning a ``DANGEROUS`` boolean on, or moving the default approval mode
-    onto ``auto`` (fewer human approvals), asks first; the reverse never does.
+    Turning a ``DANGEROUS`` boolean on or entering ``auto`` approval mode asks
+    first. File-backup cleanup is guarded by the settings write transaction.
     """
     if key == APPROVAL_MODE_KEY:
         return new == "auto" and old != "auto"

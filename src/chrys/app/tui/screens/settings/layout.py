@@ -11,10 +11,12 @@ that are persisted but deliberately not rendered yet are listed in
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from enum import Enum, auto
 
 from chrys.foundation.i18n import MessageDef, msg
+from chrys.foundation.sandbox.selection import SANDBOX_KEYS, SandboxBackend
 
 # ── Tab titles ─────────────────────────────────────────────────────────
 _TAB_GENERAL = msg("tui.settings.tab.general", fallback="General")
@@ -33,12 +35,18 @@ _SECTION_AGENT = msg("tui.settings.section.agent", fallback="Agent")
 _SECTION_MODEL_ROLES = msg("tui.settings.section.model_roles", fallback="Model roles")
 _SECTION_LLM = msg("tui.settings.section.llm", fallback="LLM")
 _SECTION_APPROVAL = msg("tui.settings.section.approval", fallback="Approval")
+_SECTION_SANDBOX = msg("tui.settings.section.sandbox", fallback="Sandbox")
+_HINT_SANDBOX = msg(
+    "tui.settings.hint.sandbox",
+    fallback="Restart after switching backends or changing process protection.",
+)
 _SECTION_WORKDIR_TRUST = msg("tui.settings.section.workdir_trust", fallback="Working directory trust")
 _SECTION_CREDENTIALS = msg("tui.settings.section.credentials", fallback="Credentials")
 _SECTION_DIAGNOSTICS = msg("tui.settings.section.diagnostics", fallback="Diagnostics")
 _SECTION_TELEMETRY = msg("tui.settings.section.telemetry", fallback="Telemetry")
 _SECTION_LOCATION = msg("tui.settings.section.location", fallback="Location")
 _SECTION_ROLLBACK = msg("tui.settings.section.rollback", fallback="Rollback")
+_SECTION_FILE_BACKUPS = msg("tui.settings.section.file_backups", fallback="File backups")
 _SECTION_DISPLAY = msg("tui.settings.section.display", fallback="Display preferences")
 _SECTION_WORKSPACE_NOTICE = msg("tui.settings.section.workspace_notice", fallback="File changes")
 _SECTION_NOTIFICATIONS = msg("tui.settings.section.notifications", fallback="Notifications")
@@ -152,7 +160,7 @@ _HINT_LOG_RAW_HTTP_CAPTURE = msg(
     "tui.settings.hint.log.raw_http_capture",
     fallback=(
         "Writes raw model HTTP requests and responses in plain text to <session>/llm_raw_http.jsonl,"
-        " including sensitive data in the requests such as API keys."
+        " including prompts, model output, and any credentials in URLs, custom headers, or request bodies."
     ),
 )
 _HINT_OTEL_ENABLED = msg(
@@ -174,6 +182,15 @@ _HINT_STORAGE_SESSION_ROOT_DIR = msg(
 _HINT_ROLLBACK_SNAPSHOTS_KEEP = msg(
     "tui.settings.hint.rollback.snapshots_keep",
     fallback="Per-turn snapshots kept for /rollback; default {default}.",
+)
+_HINT_MUTATIONS_SNAPSHOT_MAX_IDLE_DAYS = msg(
+    "tui.settings.hint.mutations.snapshot.max_idle_days",
+    fallback=(
+        "Delete file backups of idle sessions at startup. "
+        "Conversations and turn /rollback stay intact, only file restore and diff previews are removed. "
+        "Cleanup requires an absolute session storage path and a sessions folder without a symlink or junction. "
+        "Default {default} disables."
+    ),
 )
 _HINT_SEARCH_RESPECT_GITIGNORE = msg(
     "tui.settings.hint.tools.search.respect_gitignore",
@@ -296,6 +313,15 @@ class SettingsSection:
     rows: tuple[SettingRowSpec, ...]
 
 
+def sandbox_backends() -> tuple[SandboxBackend, ...]:
+    """Choices offered by this build's platform in Settings."""
+    if sys.platform == "linux":
+        return (SandboxBackend.PROCESS, SandboxBackend.JIUWENBOX)
+    if sys.platform == "darwin":
+        return (SandboxBackend.PROCESS,)
+    return ()
+
+
 @dataclass(frozen=True, slots=True)
 class SettingsTab:
     id: str
@@ -304,6 +330,13 @@ class SettingsTab:
     sections: tuple[SettingsSection, ...]
     custom_pane: bool = False
     """Rendered by a dedicated pane rather than the generic row renderer."""
+
+    @property
+    def visible_sections(self) -> tuple[SettingsSection, ...]:
+        """Mount and relabel the same sections without changing the persisted settings schema."""
+        if sandbox_backends():
+            return self.sections
+        return tuple(section for section in self.sections if section.title is not _SECTION_SANDBOX)
 
 
 GENERAL_TAB_ID = "general"
@@ -397,6 +430,7 @@ TABS: tuple[SettingsTab, ...] = (
                     SettingRowSpec("ui.approval.defer_while_judging", hint=_HINT_APPROVAL_DEFER_WHILE_JUDGING),
                 ),
             ),
+            SettingsSection(_SECTION_SANDBOX, (SettingRowSpec("sandbox.backend", hint=_HINT_SANDBOX),)),
             SettingsSection(
                 _SECTION_WORKDIR_TRUST,
                 (
@@ -448,6 +482,16 @@ TABS: tuple[SettingsTab, ...] = (
                     SettingRowSpec(
                         "rollback.snapshots_keep",
                         hint=_HINT_ROLLBACK_SNAPSHOTS_KEEP,
+                        hint_args=HintArgs.FIELD_DEFAULT,
+                    ),
+                ),
+            ),
+            SettingsSection(
+                _SECTION_FILE_BACKUPS,
+                (
+                    SettingRowSpec(
+                        "mutations.snapshot.max_idle_days",
+                        hint=_HINT_MUTATIONS_SNAPSHOT_MAX_IDLE_DAYS,
                         hint_args=HintArgs.FIELD_DEFAULT,
                     ),
                 ),
@@ -545,6 +589,7 @@ DEFERRED_KEYS: frozenset[str] = frozenset(
         "context.warn_threshold_pct",
         # Keep the backend/config surface while its product UX is undecided.
         "trajectory.verify_commands",
+        "approval.baseline_learning_interval_replies",
         # Web-tool tuning knobs settable via the user settings file; the panel
         # keeps only the common web controls (modes, results, proxy, search grants).
         "tools.web_search.timeout_seconds",
@@ -561,8 +606,13 @@ DEFERRED_KEYS: frozenset[str] = frozenset(
         "mutations.coordination.enabled",
         "mutations.parallel_implicit_tools",
         "workspace.change_notice.max_entries",
-        # Sandbox controls are not in the panel yet.
-        "sandbox.enabled",
+        # Advanced sandbox policy stays in the user YAML.
+        "sandbox.files.on_unavailable",
+        "sandbox.files.audit.redact_paths",
+        "sandbox.files.main.allow_paths",
+        "sandbox.files.commands.allow_paths",
+        "sandbox.files.floor.extra",
+        "sandbox.files.commands.write_paths",
         "sandbox.url",
         "sandbox.token",
         "sandbox.network",
@@ -578,7 +628,7 @@ def rendered_row_specs() -> tuple[SettingRowSpec, ...]:
 
 
 def rendered_keys() -> frozenset[str]:
-    return frozenset(row.key for row in rendered_row_specs())
+    return frozenset(row.key for row in rendered_row_specs()) | frozenset(SANDBOX_KEYS)
 
 
 def tab_by_id(tab_id: str) -> SettingsTab | None:

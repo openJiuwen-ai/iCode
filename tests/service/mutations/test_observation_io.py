@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import ntpath
 import os
@@ -317,15 +318,22 @@ def test_delete_candidates_always_observe_the_after_endpoint(
     assert summary.content_unavailable is (after == "unreadable")
 
 
-async def test_directory_scan_snapshots_child_before_actual_edit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("explicit", [True, False])
+async def test_directory_scan_snapshots_child_before_actual_edit(tmp_path: Path, explicit: bool) -> None:
     repo = tmp_path / "workspace"
     repo.mkdir()
     target = repo / "file.txt"
     target.write_bytes(b"before")
     tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
     tracker.start_turn(1)
+    edit = "printf 'changed inside directory' > file.txt" if explicit else "sh update.sh"
     context = await prepare_mutation_tracking(
-        tracker, "shell", {"command": "chmod +x .", "workdir": str(repo)}, "shell", True, str(repo)
+        tracker,
+        "git_bash",
+        {"command": f"chmod +x . && {edit}", "workdir": str(repo)},
+        "shell",
+        True,
+        str(repo),
     )
     target.write_bytes(b"changed inside directory")
     await finalize_mutation_tracking(tracker, context, "shell")
@@ -333,9 +341,13 @@ async def test_directory_scan_snapshots_child_before_actual_edit(tmp_path: Path)
     assert summary.before == SnapshotStore.content_hash(b"before")
     assert summary.after == SnapshotStore.content_hash(b"changed inside directory")
     turn = tracker.get_turn_mutations(1)
-    assert turn is not None and not turn.detection_truncated
-    tracker.rollback_turns({1})
-    assert target.read_bytes() == b"before"
+    assert turn is not None and turn.detection_truncated is (not explicit)
+    recovery = []
+    tracker.rollback_turns({1}, recovery_paths=recovery)
+    changed = b"changed inside directory"
+    assert target.read_bytes() == (b"before" if explicit else changed)
+    exported = changed if explicit else b"before"
+    assert any(p.read_bytes() == exported for folder in recovery for p in Path(folder).glob("[0-9]*"))
 
 
 @pytest.mark.skipif(get_platform().is_windows, reason="symlinks require privileges on Windows")
@@ -367,3 +379,29 @@ def test_failed_after_blob_persistence_does_not_publish_a_half_calibrated_row(
         tracker.record_calibrated(str(target), MutationOp.DELETE, b"before")
     assert tracker.get_turn_file_summary(1) == {}
     assert tracker.get_rollback_plan().entries == []
+
+
+@pytest.mark.parametrize("source_arg", ["locked", "*.txt", "folder"])
+async def test_recovered_read_access_must_not_let_undo_delete_an_unbacked_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_arg: str
+) -> None:
+    source = tmp_path / {"locked": "locked", "*.txt": "locked.txt", "folder": "folder/locked.txt"}[source_arg]
+    await asyncio.to_thread(source.parent.mkdir, exist_ok=True)
+    await asyncio.to_thread(source.write_bytes, b"only copy")
+    destination = tmp_path / "destination"
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    with monkeypatch.context() as patch:
+        _block_read(patch, source)
+        context = await prepare_mutation_tracking(
+            tracker, "shell", {"command": f"mv {source_arg} destination"}, "move", True, str(tmp_path)
+        )
+    if source_arg == "folder":
+        await asyncio.to_thread(source.parent.rename, destination)
+        destination = destination / source.name
+    else:
+        await asyncio.to_thread(source.rename, destination)
+    await finalize_mutation_tracking(tracker, context, "move")
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    await asyncio.to_thread(tracker.rollback_turns, {1})
+    assert await asyncio.to_thread(destination.read_bytes) == b"only copy"

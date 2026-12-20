@@ -281,3 +281,28 @@ def test_crlf_is_not_tolerated_as_line_ending(tmp_path: Path) -> None:
     assert [e.sequence for e in result.events] == [1, 2]
     assert result.corrupt_lines == []  # json.loads tolerates trailing whitespace
     assert b"\r\n" not in _line(1)
+
+
+def test_verify_accounted_prefix_rejects_boolean_gap_sequence_bounds() -> None:
+    """Boolean values in gap payloads must not be treated as integer sequence bounds."""
+    from chrys.foundation.trajectory.envelope import Actor, TrajectoryEvent
+    from chrys.foundation.trajectory.event_types import EventType
+
+    gap_with_bools = TrajectoryEvent(
+        schema_version=1,
+        event_id="evt_1",
+        sequence=2,
+        runtime_id="run_1",
+        coverage_id="cov_1",
+        session_id="sess_1",
+        branch_id="br_1",
+        actor=Actor(kind="system", role="system"),
+        event_type=EventType.GAP,
+        occurred_at="2026-01-01T00:00:00Z",
+        monotonic_ns=1,
+        payload={"first_sequence": True, "last_sequence": True},
+    )
+
+    assert verify_accounted_prefix([gap_with_bools]) == [
+        "sequence 1 is missing and not covered by an earlier gap",
+    ]

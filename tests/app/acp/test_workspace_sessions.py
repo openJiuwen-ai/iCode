@@ -31,6 +31,7 @@ from chrys.service.approval.policy import ApprovalMode
 from chrys.service.llm.clients import create_client
 from chrys.service.llm.mock import MockResponse
 from chrys.service.state.store import JsonFileStateStore
+from chrys.service.workspaces import paths as workspace_paths
 from chrys.service.workspaces import registry as registry_module
 from chrys.service.workspaces.registry import WorkspaceRegistry
 from tests.app.acp._workspace_fixtures import connected_acp as connected_acp
@@ -1583,7 +1584,7 @@ async def test_stop_and_close_do_not_wait_for_a_switch_planning_a_folder_that_ne
     session = await workspace_acp.new_session(cwd=str(primary), mcp_servers=None)
     before = registry.snapshot()
     entered, release = Event(), Event()
-    resolve = engine_workspaces.resolve_workspace_directory
+    resolve = workspace_paths.resolve_workspace_directory
 
     def hung_resolve(path):
         if path == str(reference):
@@ -1591,7 +1592,7 @@ async def test_stop_and_close_do_not_wait_for_a_switch_planning_a_folder_that_ne
             release.wait(ENGINE_TURN_TIMEOUT)
         return resolve(path)
 
-    monkeypatch.setattr(engine_workspaces, "resolve_workspace_directory", hung_resolve)
+    monkeypatch.setattr(workspace_paths, "resolve_workspace_directory", hung_resolve)
     prompt = [acp_schema.TextContentBlock(type="text", text="/workspace switch Target")]
     try:
         async with running_task(server.prompt(prompt, session.session_id)) as pending:

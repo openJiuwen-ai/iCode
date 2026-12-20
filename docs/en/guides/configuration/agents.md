@@ -1,6 +1,6 @@
 # Configure agents
 
-iCode uses agent profiles to define an agent's name, instructions, model, available tools, sub-agents, and other settings. This guide explains how to create, clone, edit, switch, and delete agent profiles in the terminal user interface (TUI), and how to configure models and sub-agents for an agent.
+Agent profiles define an agent's name, system instructions, model binding, available tools, and sub-agents. This guide explains how to create, clone, edit, switch, and delete agent profiles in the TUI, and how to configure models and sub-agents.
 
 ## Open the agent configuration window
 
@@ -8,11 +8,9 @@ Open the **Agent Configuration** window in any of these ways:
 
 - Press **F2**.
 - Click `f2 Agents` at the bottom of the interface.
-- Enter `/agents` in the input field, press **Space** or **Enter** to display the list of tabs, then select the tab to open.
+- Enter `/agents` in the input field and press **Space** or **Enter** to pick a tab.
 
-The **Agent Configuration** window lists existing agent profiles on the left. Tabs on the right show the settings for the selected agent.
-
-Add a tab name after `/agents` to open that tab directly:
+The list on the left shows existing agent profiles; tabs on the right display the selected agent's settings. You can also jump directly to a tab with `/agents <tab>`:
 
 | Command | Tab opened |
 | --- | --- |
@@ -25,142 +23,100 @@ Add a tab name after `/agents` to open that tab directly:
 | `/agents memory` | Memory |
 | `/agents compaction` | Compaction |
 
-While a task is running, the **Agent Configuration** window opens in read-only mode. You cannot edit or save profiles. Wait for the task to finish before changing the configuration.
+While a task is running, the window opens in read-only mode. Wait for the task to finish before making changes.
 
 ## Manage agent profiles
 
+All new, cloned, and edited profiles take effect only after you click **Save**; closing the window discards unsaved changes. Edits to the active agent apply to subsequent requests.
+
 ### Create an agent profile
 
-The following steps create an agent of the **Built-in** type. To connect an external program as a sub-agent, see [Configure external ACP agents](../extensions/external-acp-agents.md).
+These steps create a **Built-in** agent. To connect an external program as a sub-agent, see [Configure external ACP agents](../extensions/external-acp-agents.md).
 
 1. Click **New**.
-
-2. Configure the agent's basic information on the **Basic** tab:
-    - Enter a name, display name, and description. All three fields are required. **Name** identifies the agent profile; **Display Name** appears in agent selection lists and the main interface. **Name** must start with a letter or digit and contain only English letters, digits, hyphens (`-`), and underscores (`_`); it must be unique, ignoring case.
-    - Select **Sub-Agent only** if appropriate for your use case. For the distinction between main agents and sub-agents, see [Main agents and sub-agents](#main-agents-and-sub-agents).
-    - Set the model the agent uses as needed. By default, it uses the active model profile. To bind a specific model profile, see [Set the model an agent uses](#set-the-model-an-agent-uses).
-
-3. On the **Instructions** tab, enter system instructions to define the agent's behavior. System instructions cannot be empty.
-
-4. Configure the other tabs as needed:
-    - **Tools**: Select the built-in tools and the [Python extensions](../extensions/python-extensions.md) the agent can call. See [Configure tools](./tools.md).
-    - **Sub-Agents**: Add sub-agents this agent can call. See [Configure sub-agents for an agent](#configure-sub-agents-for-an-agent).
-    - **Skills**: Configure where the agent loads skills from. See [Install and use skills](../extensions/skills.md).
-    - **MCP**: Connect MCP servers and configure the MCP tools the agent can use. See [Connect MCP servers](../extensions/mcp.md).
-    - **Memory**: Add files or folders to load into context automatically. See [Configure memory](./memory.md).
-    - **Compaction**: Adjust how context is compacted as the conversation grows. New agent profiles use the default context compaction settings, which usually do not need changing. To change them, see [Configure context compaction](./compaction.md).
-
+2. Fill in the **Basic** tab:
+   - **Name**, **Display Name**, and **Description** (all required). **Name** must start with an ASCII letter or digit, contain only letters, digits, `-`, and `_`, and be unique (case-insensitive). **Display Name** appears in the UI.
+   - **Sub-Agent only**: Check if the agent should only be called by other agents (see [Main agents and sub-agents](#main-agents-and-sub-agents)).
+   - **Model**: Uses the active model profile by default; see [Set the model an agent uses](#set-the-model-an-agent-uses) to bind a fixed model.
+3. Enter non-empty system instructions on the **Instructions** tab.
+4. Configure additional tabs as needed:
+   - **Tools**: Enable built-in tools and [Python extensions](../extensions/python-extensions.md) (see [Configure tools](./tools.md)).
+   - **Sub-Agents**: Add sub-agents this agent can delegate to (see [Configure sub-agents for an agent](#configure-sub-agents-for-an-agent)).
+   - **Skills**: Choose where to load skills from (see [Install and use skills](../extensions/skills.md)).
+   - **MCP**: Manage MCP servers and tools (see [Connect MCP servers](../extensions/mcp.md)).
+   - **Memory**: Add files or folders loaded automatically into context (see [Configure memory](./memory.md)).
+   - **Compaction**: Adjust context compaction settings (see [Configure context compaction](./compaction.md); defaults work for most cases).
 5. Click **Save**.
 
 ### Clone an agent profile
 
-Use cloning to create a new profile based on an existing agent. Cloning creates an independent copy without changing the original profile. When you clone a built-in agent, iCode creates a custom agent copy that you can edit independently.
+Clone an existing agent (including built-in agents) to create an editable custom copy:
 
-1. Select the agent to clone in the list on the left.
-2. Click **Clone**.
-3. iCode copies the agent's configuration, generates unique values for its name and display name, and selects the new copy.
-4. Review and adjust the copy's name, display name, and other settings as needed.
-5. Click **Save** to finish creating it.
-
-**Notes:**
-
-- Clicking **Clone** creates a temporary copy for editing in the current configuration window. The profile is only created and retained when you click **Save**.
-- After editing a profile, click **Save** to apply the changes. Changes left unsaved when you close the agent configuration window do not take effect.
+1. Select the source agent in the left list and click **Clone**.
+2. iCode creates and selects a temporary copy with a unique name.
+3. Adjust the name and settings as needed, then click **Save**.
 
 ### Edit an agent profile
 
-1. Select the agent to edit in the list on the left.
-2. Adjust its settings on the relevant tabs.
-3. Click **Save** to apply the changes.
+1. Select an agent in the left list.
+2. Adjust its settings across tabs.
+3. Click **Save**.
 
-**Notes:**
-
-- You cannot change **Name** or **Agent Type** for the built-in agents included with iCode, such as Code Agent and Q&A Agent. Their system and compaction prompts are also read-only; clone the agent to customize these prompts. Other settings can be adjusted as needed.
-- After editing a profile, click **Save** to apply the changes. Changes left unsaved when you close the agent configuration window do not take effect.
-- If you edit the agent used by the current session, the saved configuration takes effect for subsequent requests.
+For built-in agents (such as Code Agent and Q&A Agent), **Name**, **Agent Type**, system prompts, and compaction prompts are read-only; all other settings can be customized.
 
 ### Delete a custom agent profile
 
-Deleting a custom agent also removes its configuration stored on your machine. This cannot be undone in iCode. Built-in agents cannot be deleted.
+Deleting a custom agent removes its local file and cannot be undone. Built-in agents cannot be deleted. Before deleting:
 
-Before deleting a custom agent, ensure that:
+- Keep at least one usable main agent.
+- Remove any references to this agent from other agents' sub-agent lists.
 
-- At least one usable main agent remains.
-- Any other agents that reference this agent as a sub-agent have had those references removed.
-
-To delete a custom agent:
-
-1. Select the custom agent to delete in the list on the left.
-2. Click **Delete**.
-3. Check the agent name in the confirmation window, then confirm deletion.
-
-If you delete the agent currently in use, iCode automatically switches to another available main agent when you close the configuration window.
+Select the custom agent, click **Delete**, and confirm. If you delete the active agent, iCode switches to another available main agent when you close the window.
 
 ### Built-in prompts and updates
 
-The system and compaction prompts of Code, QA, Explore, and General are read-only and update with iCode. Other settings, including models, tools, skills, MCP servers, memory files, and compaction token budgets, remain editable.
+The system and compaction prompts for Code, QA, Explore, and General are read-only and update with iCode. Models, tools, skills, MCP servers, memory files, and compaction budgets remain editable.
 
-You can drag to select and copy prompt text without opening a notice. A single click or an attempt to edit a built-in prompt opens a notice; choose **Clone and edit** to create an editable custom agent. The copy keeps the current settings and prompts; click **Save** to keep it. Custom agents do not receive built-in prompt updates.
-
-On upgrade, user configuration files for built-in agents containing nonempty system or compaction prompts are preserved as custom agents such as **Code Agent (Modified)**. If that name is taken, iCode adds a number. Built-in agents retain their other user settings and use the current built-in prompts. Empty or whitespace-only prompts do not create a backup. Backups are not selected automatically; select one if you want to keep using its previous prompts.
+To customize built-in prompts, clone the agent into a custom profile (clicking the read-only prompt area offers **Clone and edit**). Custom agents do not receive built-in prompt updates.
 
 ## Configure models and sub-agents
 
 ### Set the model an agent uses
 
-New agents use the active model profile by default. When you switch the active model, the agent's model changes with it.
+New agents follow the active model profile by default. To bind an agent to a specific model:
 
-To make an agent always use a specific model profile:
+1. Select the agent on the left and open the **Basic** tab.
+2. Clear **Use active model profile**.
+3. Pick a model profile from the dropdown (see [Configure models](./models.md)).
+4. Click **Save** and close the window.
 
-1. Select the agent in the list on the left, then open the **Basic** tab.
-2. Clear **Use active model profile** (the label also shows the current profile).
-3. Select the model profile to bind from the dropdown. To add or edit a model profile, see [Configure models](./models.md).
-4. Click **Save**, then close the configuration window.
-
-If the current main agent is bound to a specific model profile, the model profile name in the status bar is grayed out. Clicking it does not switch models; instead, a notice tells you which model the agent is bound to.
-
-To switch models through the status bar again, select **Use active model profile** on the agent's **Basic** tab, click **Save**, then close the configuration window.
+When the active main agent is bound to a specific model, the model name in the status bar is grayed out and cannot be switched from the status bar or with `$`. Re-enable **Use active model profile** and save to restore free switching.
 
 ### Main agents and sub-agents
 
-A main agent interacts directly with the user. A sub-agent is called by another agent to handle delegated tasks.
+Main agents interact directly with you; sub-agents are invoked by other agents for delegated work. An agent can fill both roles unless **Sub-Agent only** is checked, which hides it from the main-agent picker.
 
-An agent profile can be used both as a main agent and as a sub-agent called by other agents. Selecting **Sub-Agent only** prevents the agent from being selected as a main agent; it can only be called by other agents.
-
-The Code Agent and Q&A Agent included with iCode can serve as main agents. Explore and General are sub-agents only. External ACP agents are also sub-agents only. To configure them, see [Configure external ACP agents](../extensions/external-acp-agents.md).
+Code Agent and Q&A Agent can serve as main agents; Explore, General, and [external ACP agents](../extensions/external-acp-agents.md) are sub-agents only.
 
 ### Configure sub-agents for an agent
 
-After you add sub-agents to an agent, it can call them as needed to handle parts of a task.
+1. Select the agent on the left and open the **Sub-Agents** tab.
+2. Click **+ Add** and choose a sub-agent.
+3. Configure **Tool Name**, **Tool Description** (defaults to the sub-agent's own name and description if blank), and **Max Concurrency**.
+4. Adjust **Max Total Concurrency** at the top if needed.
+5. Click **Save**.
 
-In the agent configuration window:
+An agent cannot add itself or add the same sub-agent twice.
 
-1. Select the agent to configure in the list on the left.
-2. Open the **Sub-Agents** tab.
-3. Click **+ Add** and select the sub-agent to add.
-4. Set the sub-agent's **Tool Name**, **Tool Description**, and **Max Concurrency**.
-5. Adjust **Max Total Concurrency** at the top of the tab as needed.
-6. Click **Save**.
+During a task, the agent decides when to delegate based on each sub-agent's tool name and description; you can also invoke one explicitly, such as `Call <tool name> to complete <task>`.
 
-These settings work as follows:
-
-- **Tool Name** and **Tool Description** help the agent identify and use a sub-agent. When left blank, they default to the sub-agent's own profile name and description, respectively.
-- **Max Concurrency** limits simultaneous calls to a single sub-agent. **Max Total Concurrency** limits simultaneous calls across all sub-agents.
-
-During a task, the agent uses each sub-agent's tool name and description to decide whether to delegate work to it. You can also request a specific sub-agent in the input field, for example: `Call <tool name> to complete <task>`. A successful result from the corresponding sub-agent tool confirms that the configuration has taken effect.
-
-A sub-agent returns its final reply to the agent that called it. Text it writes between tool calls appears on its card but is not returned. The card shows each piece of text once the sub-agent has finished writing it. A model request that fails before any of its text has appeared on the card is retried as in the main conversation; once some has appeared, the card keeps it and shows the error. In `icode run`, ACP clients and workflows, a sub-agent's text is not shown as it is written, so text it has already written does not by itself stop such a retry. If the final reply has no text, all the text the sub-agent wrote is returned, in order. If the sub-agent fails, its card shows the reason; in the TUI the task waits for you to choose **Retry** or **Abort** on the card, while `icode run` and workflows end the sub-agent at once and return its error to the agent that called it. The bottom edge of the card shows how many tool calls the sub-agent made, its current context size, the tokens it has used and how long it ran; these stay on the card when you reopen the session, unless the sub-agent was interrupted. An external ACP agent returns what its **Result** setting selects; see [Set the result and timeouts](../extensions/external-acp-agents.md#set-the-result-and-timeouts). Click **View details** on the card to see everything the sub-agent did: the view opens at its newest content and keeps showing new tool calls and text as they arrive while you stay at the bottom; scroll up to read earlier content and it stays where you are until you scroll back to the bottom.
-
-**Notes:**
-
-- After adding, removing, or editing sub-agent settings, you must click **Save** for the changes to take effect. Closing the agent configuration window without saving discards the changes.
-- An agent cannot list itself as a sub-agent, and the same sub-agent cannot be added more than once to a profile.
+A sub-agent returns its final reply to the calling agent (for external ACP agents, output depends on its [Result setting](../extensions/external-acp-agents.md#set-the-result-and-timeouts)). In the TUI, click **View details** on a sub-agent card to inspect its steps and tool calls. If a sub-agent fails in the TUI, the task pauses so you can choose **Retry** or **Abort** on the card; in `icode run` and workflows, the error is returned directly to the calling agent.
 
 ## Switch the current agent
 
-You can switch the current agent through the input field or the status bar:
+Switch main agents in either way (the list includes only main-capable profiles):
 
-- **Through the input field**: Enter `#` to display a list of available agents above the input field. Click an agent, or select one with the up and down arrow keys and press **Enter** to confirm.
-- **Through the status bar**: Click the agent name in the status bar above the input field to open the agent picker, then select the agent to use.
+- **Input field**: Type `#`, select an agent with clicks or the Up/Down arrow keys, and press **Enter**.
+- **Status bar**: Click the agent name above the input field and pick another agent.
 
-After switching, iCode immediately uses the selected agent for subsequent requests. The current agent is grayed out in the list, with a hollow circle before its name. The list shows only profiles that can serve as main agents.
+The new agent handles subsequent requests immediately.

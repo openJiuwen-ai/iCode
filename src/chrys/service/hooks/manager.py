@@ -22,26 +22,29 @@ import contextlib
 import copy
 import itertools
 import logging
+import os
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
+from chrys.foundation import guard
 from chrys.foundation.models.hook_executions import HookExecutionView, HookWaitPoint
 from chrys.foundation.models.hook_runs import HookRunApplied, HookRunEffect
 from chrys.foundation.tool_execution_stamp import encode_json_like
 from chrys.foundation.trajectory.context import TrajectoryContext
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.service.hooks.confirmation import HookConfirmationResult
-from chrys.service.hooks.events import GATED_EVENTS, HookEvent
+from chrys.service.hooks.events import GATED_EVENTS, RESULT_OVERRIDE_EVENTS, HookEvent
+from chrys.service.hooks.loader import same_hooks_file
 from chrys.service.hooks.matcher import matches
 from chrys.service.hooks.operation import args_key
 from chrys.service.hooks.outbox import Outbox, OutboxJob
 from chrys.service.hooks.retired_shell_args import renamed_override, with_new_names, with_retired_names
 from chrys.service.hooks.run_log import indented_json
-from chrys.service.hooks.runner import HookResult, HookRunner
+from chrys.service.hooks.runner import DetachedAttemptClaimed, HookResult, HookRunner
 from chrys.service.hooks.schema import HookConfig, HookDecision, HooksFile, MergedHooksFile
 from chrys.service.trajectory.hooks import HookOperationTrace, HookOutcome, TrajectoryContextProvider
 
@@ -58,7 +61,6 @@ _SYSTEM_REMINDER_EVENTS = frozenset({HookEvent.USER_PROMPT_SUBMIT})
 # ``before_tool_call`` context does not change whether the call runs: it is a note for the
 # model, delivered with this call's result once the call has run (see ``hook_dispatch``).
 _EXTRA_CONTEXT_EVENTS = frozenset({HookEvent.BEFORE_TOOL_CALL, HookEvent.AFTER_TOOL_CALL, HookEvent.TOOL_ERROR})
-_RESULT_OVERRIDE_EVENTS = frozenset({HookEvent.AFTER_TOOL_CALL, HookEvent.TOOL_ERROR})
 MAX_CONFIRMED_RECHECKS = 3
 """Passes after the first that one dispatch runs because an argument changed after the user approved an ask."""
 ASK_REASON_MAX_CHARS = 1000
@@ -116,6 +118,7 @@ class _Run:
         "key",
         "output",
         "payload_text",
+        "private_result",
         "recorded",
         "retry",
         "run_id",
@@ -139,6 +142,7 @@ class _Run:
         self.key: int | None = None
         """Its entry in the runs in flight; None until queued, and for a detached run."""
         self.recorded = recorded
+        self.private_result = False
         """Whether the run log records it."""
         self.payload_text = payload_text
         """The payload file's text, serialized once when the run is made; None when the
@@ -204,10 +208,12 @@ class HookManager:
         *,
         file: HooksFile | MergedHooksFile,
         hooks_dir: Path,
+        failed_sources: Iterable[tuple[str, str]] = (),
     ) -> None:
         if isinstance(file, HooksFile):
             file = MergedHooksFile.from_single(file)
         self._file = file
+        self._failed_sources: frozenset[tuple[str, str]] = frozenset(failed_sources)
         self._hook_sources = _hook_sources(file)
         self._hook_source_paths = _hook_source_paths(file)
         self._hooks_by_id = _hooks_by_id(file.hooks)
@@ -260,6 +266,10 @@ class HookManager:
     @property
     def hooks_dir(self) -> Path:
         return self._hooks_dir
+
+    @property
+    def failed_sources(self) -> frozenset[tuple[str, str]]:
+        return self._failed_sources
 
     @property
     def file(self) -> MergedHooksFile:
@@ -315,8 +325,12 @@ class HookManager:
         trajectory_context: TrajectoryContext | None = None,
         origin: InvocationOrigin | None = None,
         operation: HookOperation | None = None,
+        phase: Literal["all", "blocking", "nonblocking"] = "all",
     ) -> HookDecision:
         """Fire every matching hook for *event*.
+
+        *phase* limits the run to the blocking or the non-blocking hooks, so a caller can
+        finish every blocking review of one result before any non-blocking hook sees it.
 
         Args:
             event: The lifecycle point.
@@ -374,8 +388,10 @@ class HookManager:
         if event == HookEvent.BEFORE_TOOL_CALL:
             # Tells a hook its ``extra_context`` reaches the model; absent on an iCode that drops it.
             envelope["extra_context_available"] = True
-        if event in _RESULT_OVERRIDE_EVENTS:
-            envelope["result_override_available"] = True
+        if event in RESULT_OVERRIDE_EVENTS:
+            result = envelope.get("result")
+            envelope["result_override_available"] = not (isinstance(result, dict) and result.get("withheld"))
+            envelope["withhold_result_available"] = envelope["result_override_available"]
 
         # Two passes: blocking hooks run sequentially so the first
         # ``block`` short-circuits; non-blocking hooks then spawn in
@@ -384,8 +400,8 @@ class HookManager:
         # which fires first.  Blocking ``modify`` decisions update the
         # envelope immediately so later blocking hooks can validate the
         # rewritten arguments.
-        blocking = [hook for hook in candidates if hook.execution.mode == "blocking"]
-        nonblocking = [hook for hook in candidates if hook.execution.mode != "blocking"]
+        blocking = [hook for hook in candidates if hook.execution.mode == "blocking" and phase != "nonblocking"]
+        nonblocking = [hook for hook in candidates if hook.execution.mode != "blocking" and phase != "blocking"]
         dispatch = _Dispatch(
             event=event,
             scope=scope,
@@ -428,9 +444,10 @@ class HookManager:
         if event == HookEvent.BEFORE_TOOL_CALL:
             # Nor can it add context: its result file is not read.
             envelope["extra_context_available"] = False
-        if event in _RESULT_OVERRIDE_EVENTS:
+        if event in RESULT_OVERRIDE_EVENTS:
             # An ``async`` or ``fire_and_forget`` run returns after the model read the result: it cannot replace it.
             envelope["result_override_available"] = False
+            envelope["withhold_result_available"] = False
         for hook in nonblocking:
             if operation is not None and not operation.pending:
                 # Withdrawn meanwhile (while an earlier one started, say): no later one starts.
@@ -477,6 +494,8 @@ class HookManager:
         seen = {args_key(_tool_args(envelope))}
         while True:
             decision = HookDecision()
+            if envelope.get("result_override_available") is False and dispatch.event in RESULT_OVERRIDE_EVENTS:
+                decision.withhold_result()
             recheck = False
             if rechecks and operation is not None:
                 # A later pass is a later check of the operation: the hooks it runs
@@ -626,6 +645,7 @@ class HookManager:
         event = dispatch.event
         result.unusable = _unusable_result(event, result)
         blocked_before = decision.blocked
+        withheld_before = decision.withheld
         override_before = decision.args_override
         reminders_before = len(decision.system_reminders)
         contexts_before = len(decision.extra_context)
@@ -658,6 +678,7 @@ class HookManager:
                 result,
                 decision,
                 blocked=blocked,
+                withheld=decision.withheld and not withheld_before,
                 asked=ask is not None,
                 args_changed=args_changed,
                 args_after=_tool_args(envelope),
@@ -729,13 +750,14 @@ class HookManager:
         """Add *run* to the run log, queued for a slot."""
         if self._run_log is None or not run.recorded:
             return _Changed()
+        run.private_result = hook.execution.mode == "blocking" and hook.event in RESULT_OVERRIDE_EVENTS
         self._run_log.register(
             run_id=run.run_id,
             session_id=self._run_log_session_id,
             hook=hook,
             source=self._hook_sources.get(id(hook), ""),
             source_path=self._hook_source_paths.get(id(hook), ""),
-            payload_text=run.payload_text or "",
+            payload_text="" if run.private_result else (run.payload_text or ""),
             tool_name=run.tool_name,
             tool_call_id=run.tool_call_id,
             sub_agent=run.sub_agent,
@@ -788,7 +810,15 @@ class HookManager:
         removed = run.key is not None and self._executions.pop(run.key, None) is not None
         if self._run_log is None or not run.recorded:
             return _Changed(executions=removed)
-        if result is None:
+        if run.private_result:
+            ended = self._run_log.finish(
+                run.run_id,
+                outcome=outcome,
+                exit_code=result.exit_code if result else None,
+                effect=effect,
+                applied=HookRunApplied(not_applied=applied.not_applied) if applied else None,
+            )
+        elif result is None:
             ended = self._run_log.finish(
                 run.run_id,
                 outcome=outcome,
@@ -1005,6 +1035,24 @@ class HookManager:
         for job in stale:
             if self._outbox.skip_pending(job.job_id):
                 continue
+            # A global outbox spans workspaces. Leave foreign jobs untouched,
+            # including their retry budget, until their owning workspace opens.
+            if guard.current().active and isinstance(job.payload, dict) and "cwd" in job.payload:
+                cwd = job.payload["cwd"]
+                if not isinstance(cwd, str) or not os.path.isabs(cwd) or "\x00" in cwd:
+                    with contextlib.suppress(OSError):
+                        self._outbox.force_fail(job, reason="invalid hook working directory")
+                    continue
+                if not guard.matches_workspace(cwd):
+                    continue
+            if self._is_deferred_recovery_job(job):
+                logger.debug(
+                    "Deferring outbox job %s (hook=%s, source=%s) while its hooks config failed to load",
+                    job.job_id,
+                    job.hook_id,
+                    job.hook_source or "legacy",
+                )
+                continue
             if job.retries >= max_retries:
                 logger.warning(
                     "Outbox job %s (hook=%s) exceeded max_retries=%d; moving to failed/",
@@ -1049,6 +1097,22 @@ class HookManager:
             queued += 1
         return queued
 
+    def _is_deferred_recovery_job(self, job: OutboxJob) -> bool:
+        if not self._failed_sources:
+            return False
+        if not job.hook_source:
+            return True
+        for failed_scope, failed_path in self._failed_sources:
+            if job.hook_source != failed_scope:
+                continue
+            if failed_scope == "global":
+                return True
+            if not failed_path or not job.hook_source_path:
+                return True
+            if _matches_failed_source_path(Path(job.hook_source_path), Path(failed_path)):
+                return True
+        return False
+
     def _resolve_recovery_hook(self, job: OutboxJob) -> tuple[HookConfig | None, str]:
         """Return the hook a pending outbox job should retry, plus a failure label."""
         if job.hook_source:
@@ -1084,6 +1148,10 @@ class HookManager:
 
     # ── internals ────────────────────────────────────────────────────
 
+    async def _prepare_hook(self, hook: HookConfig, payload: dict[str, Any]) -> HookConfig | HookResult:
+        """Resolve a queued hook just before launch, or return its refusal."""
+        return hook
+
     async def _run_blocking(
         self,
         hook: HookConfig,
@@ -1114,11 +1182,16 @@ class HookManager:
             # quick store (the TUI defers its render), or it delays every
             # run queued behind this one.
             await self._report(self._take_slot(run))
-            # Checked last, with no wait before the start: nothing can withdraw it in between.
             if operation is not None and not operation.pending:
                 return None
+            prepared = await self._prepare_hook(hook, payload)
+            # The session may have ended while a managed hook verified its grant.
+            if operation is not None and not operation.pending:
+                return None
+            if isinstance(prepared, HookResult):
+                return prepared
             run.output = HookResult(hook_id=hook.id, exit_code=None)
-            return await self._runner.run_and_wait(hook, payload, payload_text=run.payload_text, result=run.output)
+            return await self._runner.run_and_wait(prepared, payload, payload_text=run.payload_text, result=run.output)
 
     def _drop_withdrawn_job(self, job: OutboxJob | None, operation: HookOperation | None) -> None:
         """End *job*, written for *operation* and never handed to a run, when the operation was withdrawn.
@@ -1220,6 +1293,10 @@ class HookManager:
                         trace.finished_soon(outcome=HookOutcome.ABANDONED)
                     return
                 log_path = await self._runner.spawn_detached(hook, payload, job=job, payload_text=run.payload_text)
+            except DetachedAttemptClaimed:
+                if trace is not None:
+                    trace.finished_soon(outcome=HookOutcome.ABANDONED)
+                return
             except asyncio.CancelledError:
                 if trace is not None:
                     trace.finished_soon(outcome=HookOutcome.CANCELLED)
@@ -1339,10 +1416,14 @@ class HookManager:
                     if trace is not None:
                         trace.finished_soon(outcome=HookOutcome.CANCELLED)
                     return HookResult(hook_id=hook.id, exit_code=None)
-                run.output = HookResult(hook_id=hook.id, exit_code=None)
-                result = await self._runner.run_and_wait(
-                    hook, payload, payload_text=run.payload_text, result=run.output
-                )
+                prepared = await self._prepare_hook(hook, payload)
+                if isinstance(prepared, HookResult):
+                    result = prepared
+                else:
+                    run.output = HookResult(hook_id=hook.id, exit_code=None)
+                    result = await self._runner.run_and_wait(
+                        prepared, payload, payload_text=run.payload_text, result=run.output
+                    )
         except asyncio.CancelledError:
             if job is not None and hook.execution.delivery == "durable":
                 logger.info(
@@ -1440,6 +1521,31 @@ def _hooks_by_recovery_key(
     return keyed
 
 
+def _matches_failed_source_path(job_path: Path, failed_path: Path) -> bool:
+    if str(job_path) == str(failed_path) or job_path == failed_path or failed_path in job_path.parents:
+        return True
+    try:
+        if same_hooks_file(job_path, failed_path):
+            return True
+    except RuntimeError:
+        pass
+    try:
+        resolved_failed = failed_path.resolve()
+        resolved_job = job_path.resolve()
+    except OSError, RuntimeError:
+        return False
+    if resolved_job == resolved_failed or resolved_failed in resolved_job.parents:
+        return True
+    if failed_path.exists():
+        for parent in job_path.parents:
+            try:
+                if same_hooks_file(parent, failed_path):
+                    return True
+            except RuntimeError:
+                continue
+    return False
+
+
 def _hooks_by_id(hooks: list[HookConfig]) -> dict[str, list[HookConfig]]:
     """Group hooks by id while preserving merged order within each id."""
     grouped: dict[str, list[HookConfig]] = {}
@@ -1489,10 +1595,12 @@ def _unusable_result(event: HookEvent, result: HookResult) -> str:
     a newer hook expects). Taken as allow, either would let the operation through
     unchecked, though the hook meant to decide it; counted as failed, ``on_error`` decides.
     """
-    if event not in GATED_EVENTS or _result_failed(result):
+    if _result_failed(result):
         return ""
-    if result.result_file == "invalid":
+    if result.result_file == "invalid" and (event in GATED_EVENTS or event in RESULT_OVERRIDE_EVENTS):
         return "invalid_result_file"
+    if event not in GATED_EVENTS:
+        return ""
     action = result.decision.get("action")
     if action not in (None, "") and not (isinstance(action, str) and action.lower() in _KNOWN_ACTIONS):
         return "unknown_action"
@@ -1513,14 +1621,20 @@ def _asks_unsupported(event: HookEvent, decision: dict[str, Any], *, unusable: s
         or (action == "modify" and event not in _ARGS_OVERRIDE_EVENTS)
         or (bool(decision.get("system_reminder")) and event not in _SYSTEM_REMINDER_EVENTS)
         or (bool(decision.get("extra_context")) and event not in _EXTRA_CONTEXT_EVENTS)
-        or (decision.get("result_override") is not None and event not in _RESULT_OVERRIDE_EVENTS)
+        or (
+            (decision.get("result_override") is not None or decision.get("withhold_result") is True)
+            and event not in RESULT_OVERRIDE_EVENTS
+        )
     )
 
 
 def _asks_anything(decision: dict[str, Any]) -> bool:
     action = _decision_action(decision)
     return action in ("block", "modify", "ask") or bool(
-        decision.get("system_reminder") or decision.get("extra_context") or decision.get("result_override") is not None,
+        decision.get("system_reminder")
+        or decision.get("extra_context")
+        or decision.get("result_override") is not None
+        or decision.get("withhold_result") is True,
     )
 
 
@@ -1530,6 +1644,7 @@ def _blocking_effect(
     decision: HookDecision,
     *,
     blocked: bool,
+    withheld: bool,
     asked: bool,
     args_changed: bool,
     args_after: Any,
@@ -1542,6 +1657,9 @@ def _blocking_effect(
     *args_changed* when its override changed the arguments, *args_after*.
     """
     failed = _result_failed(result)
+    if withheld:
+        # Only the first withholding hook replaces the result with the safety notice.
+        return "replaced_result", HookRunApplied()
     if blocked:
         return "blocked", HookRunApplied(
             block_reason=decision.block_reason, not_applied="failed_blocked" if failed else None
@@ -1560,7 +1678,7 @@ def _blocking_effect(
     # Attribute an explicit replacement to the run that wrote it, even if two
     # consecutive hooks chose the same text (including the empty string).
     override = result.decision.get("result_override")
-    if event in _RESULT_OVERRIDE_EVENTS and isinstance(override, str):
+    if event in RESULT_OVERRIDE_EVENTS and isinstance(override, str) and decision.result_override == override:
         extra = decision.extra_context[-1] if len(decision.extra_context) > contexts_before else ""
         return "replaced_result", HookRunApplied(result_override=override, extra_context=extra)
     if len(decision.extra_context) > contexts_before:
@@ -1591,11 +1709,18 @@ def _apply_args_override_to_envelope(envelope: dict[str, Any], args_override: di
     args.update(args_override)
 
 
-def _apply_result_override_to_envelope(envelope: dict[str, Any], result_override: str) -> None:
+def _apply_result_override_to_envelope(
+    envelope: dict[str, Any], result_override: str, *, withheld: bool = False
+) -> None:
     """Write a blocking hook's result replacement into the envelope's ``result``."""
     result = envelope.get("result")
     if isinstance(result, dict):
         result["text"] = result_override
+        if withheld:
+            result.update(image_count=0, withheld=True)
+    if withheld:
+        envelope["result_override_available"] = False
+        envelope["withhold_result_available"] = False
 
 
 def _merge_blocking_result(
@@ -1617,6 +1742,14 @@ def _merge_blocking_result(
     on_error = hook.execution.on_error
     failed = _result_failed(result)
 
+    if event in RESULT_OVERRIDE_EVENTS:
+        if decision.withheld:
+            return None
+        if (on_error == "block" and failed) or (not failed and result.decision.get("withhold_result") is True):
+            decision.withhold_result()
+            if envelope is not None:
+                _apply_result_override_to_envelope(envelope, "", withheld=True)
+            return None
     if failed:
         msg_kind = _result_failure_label(result)
         if on_error == "block" and event in GATED_EVENTS:
@@ -1672,7 +1805,7 @@ def _merge_blocking_result(
     if event in _EXTRA_CONTEXT_EVENTS and isinstance(extra, str) and extra:
         decision.extra_context.append(extra)
     override = result.decision.get("result_override")
-    if event in _RESULT_OVERRIDE_EVENTS and isinstance(override, str):
+    if event in RESULT_OVERRIDE_EVENTS and isinstance(override, str):
         decision.result_override = override
         # Write it back so the next hook reads the text this one produced, as an
         # argument override already does for ``tool.args``. Without this each hook

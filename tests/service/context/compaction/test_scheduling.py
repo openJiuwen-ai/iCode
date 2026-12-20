@@ -48,6 +48,7 @@ from tests.service.context.compaction._compaction_helpers import (
     _wire_view,
 )
 from tests.service.trajectory._fakes import FakeSink, make_context
+from tests.support.reminder_stack import reminder_pair
 
 # The helper's defaults: trigger 0.85 and target 0.50 put the satisfied line
 # near 0.617 and the force line near 0.733.
@@ -120,6 +121,33 @@ def test_lines_out_of_order_are_rejected(satisfied_pct: float, force_pct: float)
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("projected", [0, 90000])
+async def test_remote_history_limits_output_without_triggering_local_folds(projected: int) -> None:
+    from tests.support.phase4_stubs import StubReminderMiddleware
+
+    class Stored(StubReminderMiddleware):
+        def held_context(self, count_tokens) -> tuple[int, int, int]:
+            return 92000, 32000, 0
+
+    strategy = _make_strategy(max_context_tokens=100000)
+    middleware = Stored()
+    strategy.bind_reminder(middleware, middleware.last_words)
+    context = CompactionCallContext(
+        partial_input=True,
+        request_overhead_tokens=1000 + projected,
+        projected_prefix_tokens=projected,
+        uncalibrated_overhead_tokens=1000,
+    )
+    sink = FakeSink()
+    with trajectory_scope(make_context(sink)):
+        strategy.request_turn_boundary_pass()
+        assert not await strategy([_user("next")], context)
+        if projected:
+            strategy.record_context_projection(projected, fixed_overhead=1000)
+    assert _started_triggers(sink) == []
+    assert 92000 < strategy.estimated_context_input_tokens < 93000
+
+
 async def test_below_the_trigger_nothing_runs_until_a_pass_is_booked() -> None:
     messages = _build_multi_turn(4)
     strategy = _make_strategy(max_context_tokens=_window(messages, 0.80))
@@ -130,6 +158,9 @@ async def test_below_the_trigger_nothing_runs_until_a_pass_is_booked() -> None:
         assert _started_triggers(sink) == []
 
         assert strategy.request_turn_boundary_pass() is True
+        poll = CompactionCallContext(partial_input=True, continuation_poll=True)
+        assert not await strategy([], poll)
+        assert _started_triggers(sink) == []
         assert await strategy(messages) is True
         # The booking is spent: the next request is back to the trigger.
         assert await strategy(messages) is False
@@ -389,7 +420,8 @@ async def test_a_fold_after_the_run_counts_the_summary_that_replaces_the_turn() 
     assert 0 <= next_request - finished["tokens_after"] <= _ID_TOKENS
 
 
-async def test_folds_after_the_run_each_start_from_what_the_one_before_left() -> None:
+@pytest.mark.parametrize("flush", [False, True], ids=["same-request", "after-run"])
+async def test_queued_folds_each_start_from_what_the_one_before_left(flush: bool) -> None:
     state = _empty_state()
     marker_ids: list[str] = []
     for turn in (1, 2):
@@ -403,27 +435,41 @@ async def test_folds_after_the_run_each_start_from_what_the_one_before_left() ->
     with trajectory_scope(make_context(sink)):
         for turn, marker_id in enumerate(marker_ids, start=1):
             strategy.queue_compression(marker_id, f"Turn {turn} summary. " * 40)
-        assert await strategy.flush_pending_compressions()
+        if flush:
+            assert await strategy.flush_pending_compressions()
+        else:
+            await strategy(wire)
 
     first, second = (event.payload for event in sink.of_type(EventType.COMPACTION_FINISHED))
     assert first["tokens_after"] == second["tokens_before"]
     assert first["tokens_before"] > first["tokens_after"] > second["tokens_after"]
-    next_request = _estimate_tokens([*_wire_view(state), wire[-1]])
-    assert 0 <= next_request - second["tokens_after"] <= 2 * _ID_TOKENS
+    if flush:
+        next_request = _estimate_tokens([*_wire_view(state), wire[-1]])
+        assert 0 <= next_request - second["tokens_after"] <= 2 * _ID_TOKENS
+    else:
+        assert second["tokens_after"] == included_token_count(wire)
 
 
-async def test_a_fold_after_the_run_keeps_the_catalog_it_sends_again() -> None:
+@pytest.mark.parametrize(
+    ("name", "catalog"),
+    [
+        ("skills", "<available_skills>\n  <name>review</name>\n</available_skills>"),
+        ("memory", "# Auto-loaded memory\n\n## File: AGENTS.md\n\nRule.\n"),
+    ],
+)
+async def test_a_fold_after_the_run_keeps_the_catalog_it_sends_again(name: str, catalog: str) -> None:
     """The catalog rides the folded user message, and the next request puts it back: those tokens were not freed."""
-    catalog = "<available_skills>\n  <name>review</name>\n</available_skills>"
     opener = _user("Turn one request")
     opener.additional_properties[HistoryMarkerKind.SYSTEM_REMINDERS_KEY] = [
-        {"kind": "catalog", "text": catalog, "name": "skills"}
+        {"kind": "catalog", "text": catalog, "name": name}
     ]
     state = _empty_state()
     state["messages"].extend([opener, _assistant_text("Turn one answer " * 100)])
     marker_id = CompressibleHistoryProvider.insert_marker(state, 1)
     wire = [*_wire_view(state), _user("Turn two request")]
-    strategy = _bound(_make_strategy(max_context_tokens=100 * _estimate_tokens(list(wire))), state)
+    # A rebuild may offer a different version. The flush estimates from the last request.
+    reminder, last_words = reminder_pair(memory_text="new memory " * 100, skill_catalog_provider=lambda: "new skills")
+    strategy = _bound(_make_strategy(reminder_middleware=reminder, last_words=last_words), state)
     assert await strategy(wire) is False
     sink = FakeSink()
 
@@ -433,8 +479,8 @@ async def test_a_fold_after_the_run_keeps_the_catalog_it_sends_again() -> None:
 
     finished = sink.only(EventType.COMPACTION_FINISHED).payload
     # What the fold really left: the summary in place of the turn, plus the catalog re-sent beside it, counted as
-    # the serialized text content it rides on.
-    catalog_tokens = strategy.tokenizer.count_tokens(json.dumps(wrap_system_reminder(catalog), ensure_ascii=False))
+    # the decoded text the provider receives.
+    catalog_tokens = strategy.tokenizer.count_tokens(wrap_system_reminder(catalog))
     assert catalog_tokens > 0
     [summary_message] = _wire_view(state)
     summary_tokens = estimate_message_tokens(summary_message, strategy.tokenizer)
@@ -442,6 +488,46 @@ async def test_a_fold_after_the_run_keeps_the_catalog_it_sends_again() -> None:
     assert (
         freed == _estimate_tokens([opener, _assistant_text("Turn one answer " * 100)]) - summary_tokens - catalog_tokens
     )
+
+
+async def test_flush_after_calibrated_memory_matches_request_time_fold_counts() -> None:
+    """Post-run flush reports raw message token counts matching request-time folds even after memory calibration."""
+    from chrys.kernel import included_token_count, project_included_messages
+    from tests.support.reminder_calls import request_views
+
+    async def _run(*, flush: bool) -> dict[str, int]:
+        memory = "# Auto-loaded memory\n\n" + "abcd" * 4000
+        reminder, last_words = reminder_pair(memory_text=memory)
+        strategy = _make_strategy(reminder_middleware=reminder, last_words=last_words)
+        state = _empty_state()
+        strategy.bind_state(state)
+
+        async def _prepare(messages: list[Message]) -> list[Message]:
+            await strategy(messages)
+            return project_included_messages(messages)
+
+        opener = _user("hello")
+        reminder.prepare_turn()
+        sent = await request_views(reminder, [opener], prepare=_prepare)
+        strategy.calibrate(included_token_count(sent) + 2000)
+        state["messages"].extend([opener, _assistant_text("yes" * 400)])
+        marker_id = CompressibleHistoryProvider.insert_marker(state, 1)
+        wire = [*state["messages"][:2], _user("again")]
+        reminder.prepare_turn()
+        await request_views(reminder, wire, prepare=_prepare)
+        sink = FakeSink()
+        with trajectory_scope(make_context(sink)):
+            strategy.queue_compression(marker_id, "summary")
+            if flush:
+                assert await strategy.flush_pending_compressions()
+            else:
+                await request_views(reminder, wire, prepare=_prepare)
+        return sink.only(EventType.COMPACTION_FINISHED).payload
+
+    flushed = await _run(flush=True)
+    prepared = await _run(flush=False)
+    assert abs(flushed["tokens_before"] - prepared["tokens_before"]) < 100
+    assert abs(flushed["tokens_after"] - prepared["tokens_after"]) < 100
 
 
 async def test_a_fold_after_the_run_frees_a_catalog_a_later_message_has_replaced() -> None:

@@ -29,14 +29,15 @@ _VERSION_HELP_ARGS_BY_COMMAND = {
     "yq": frozenset({("--version",), ("-V",), ("--help",), ("-h",)}),
 }
 _PIP_READONLY_SUBCOMMANDS = frozenset({"freeze", "show"})
-_PIP_LIST_BLOCKED_ARGS = frozenset({"--outdated", "-o", "--uptodate", "-u"})
+_PIP_LOG_BLOCKED_LONG_ARGS = frozenset({"--log", "--log-file", "--local-log"})
 _PIP_LIST_BLOCKED_LONG_ARGS = frozenset({"--outdated", "--uptodate"})
-_PIP_WRITE_OR_EXEC_OPTIONS = ("--log", "--log-file", "--python")
-"""``--log*`` writes an arbitrary path; ``--python`` runs an arbitrary program."""
-_RUFF_MUTATING_ARGS = frozenset({"--fix", "--fix-only", "--add-noqa", "--unsafe-fixes"})
-_RUFF_MUTATING_PREFIXES = ("--fix=", "--fix-only=", "--add-noqa=", "--unsafe-fixes=")
+_PIP_LIST_BLOCKED_SHORT_CHARS = frozenset({"o", "u"})
+_PIP_LIST_SHORT_OPTIONS_WITH_VALUE = frozenset({"f", "i"})
+_RUFF_MUTATING_ARGS = frozenset({"--fix", "--fix-only", "--add-noqa", "--add-ignore", "--unsafe-fixes"})
+_RUFF_MUTATING_PREFIXES = ("--fix=", "--fix-only=", "--add-noqa=", "--add-ignore=", "--unsafe-fixes=")
 _RUFF_NO_CACHE_ARGS = frozenset({"--no-cache", "-n"})
 _RUFF_NON_FIXING_CHECK_ARGS = frozenset({"--no-fix", "--diff"})
+_RUFF_NON_WRITING_FORMAT_ARGS = frozenset({"--check", "--diff"})
 _UNIQ_OPTIONS_NO_VALUE = frozenset(
     {
         "-c",
@@ -59,9 +60,35 @@ _UNIQ_OPTIONS_WITH_VALUE = frozenset({"-f", "--skip-fields", "-s", "--skip-chars
 _PS_SAFE_ARGS = frozenset({(), ("aux",), ("-f",), ("-l",)})
 """``ps`` forms that only list process metadata; ``e``/``E``/``-o`` can print environments."""
 _UNIQ_OPTION_PREFIXES_WITH_VALUE = ("-f", "-s", "-w", "--skip-fields=", "--skip-chars=", "--check-chars=")
+_LESS_BLOCKED_LONG_ARGS = frozenset({"--log-file", "--LOG-FILE"})
+_LESS_BLOCKED_SHORT_CHARS = frozenset({"o", "O"})
+_LESS_SHORT_OPTIONS_WITH_VALUE = frozenset(
+    {"b", "D", "h", "H", "j", "k", "p", "P", "t", "T", "x", "y", "z", "#", "+", '"'}
+)
+_LESS_LONG_OPTIONS_WITH_VALUE = frozenset(
+    {
+        "--buffers",
+        "--color",
+        "--header",
+        "--jump-target",
+        "--lesskey-content",
+        "--lesskey-file",
+        "--max-back-scroll",
+        "--max-forw-scroll",
+        "--pattern",
+        "--prompt",
+        "--quotes",
+        "--shift",
+        "--tabs",
+        "--tag",
+        "--tag-file",
+        "--window",
+    }
+)
 _SED_PRINT_SCRIPT_RE = re.compile(r"^(?:\d+|\$)?(?:,(?:\d+|\$))?[p=]$")
 _SED_SAFE_SUBSTITUTION_FLAGS = frozenset("0123456789gpiImM")
 _AWK_FIELD_PRINT_SCRIPT_RE = re.compile(r"^\{\s*print\s+\$[0-9]+\s*\}$")
+_AWK_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)?=")
 _FIND_BLOCKED_ACTIONS = frozenset({"-delete", "-execdir", "-ok", "-okdir"})
 _FIND_BLOCKED_WRITE_ACTIONS = frozenset({"-fls", "-fprint", "-fprint0", "-fprintf"})
 _FIND_EXEC_TERMINATORS = frozenset({";", "+"})
@@ -73,11 +100,8 @@ _XARGS_OPTIONS_WITH_VALUE = frozenset(
         "-d",
         "--delimiter",
         "-E",
-        "--eof",
         "-I",
-        "--replace",
         "-L",
-        "--max-lines",
         "-n",
         "--max-args",
         "-P",
@@ -105,26 +129,46 @@ def _is_safe_version_help_command(command: str, args: list[str]) -> bool:
     return tuple(args) in _VERSION_HELP_ARGS_BY_COMMAND.get(command, frozenset())
 
 
+def _is_pip_log_arg(arg: str) -> bool:
+    name = _option_name(arg)
+    if name == "--local":
+        return False
+    return any(_is_long_option_abbreviation(arg, blocked) for blocked in _PIP_LOG_BLOCKED_LONG_ARGS)
+
+
+def _pip_list_short_cluster_is_blocked(arg: str) -> bool:
+    if not arg.startswith("-") or arg.startswith("--") or arg == "-":
+        return False
+    for ch in arg[1:]:
+        if ch in _PIP_LIST_BLOCKED_SHORT_CHARS:
+            return True
+        if ch in _PIP_LIST_SHORT_OPTIONS_WITH_VALUE:
+            return False
+    return False
+
+
 def _is_pip_blocked_option(arg: str) -> bool:
     """Return whether *arg* can write a file or launch another program through pip."""
-    name = _option_name(arg)
-    return name.startswith("--") and any(option.startswith(name) for option in _PIP_WRITE_OR_EXEC_OPTIONS)
+    return _is_pip_log_arg(arg) or _is_long_option_abbreviation(arg, "--python")
 
 
 def _is_safe_pip(args: list[str]) -> bool:
     if not args:
         return False
     subcommand = args[0]
-    if any(_is_pip_blocked_option(arg) for arg in args[1:]):
+    if subcommand != "list" and subcommand not in _PIP_READONLY_SUBCOMMANDS:
         return False
-    if subcommand == "list":
-        return not any(
-            arg in _PIP_LIST_BLOCKED_ARGS
-            or _has_single_dash_option_char(arg, frozenset({"o", "u"}))
+    for arg in args[1:]:
+        if arg == "--":
+            break
+        if _is_pip_blocked_option(arg):
+            return False
+        if subcommand == "list" and (
+            _pip_list_short_cluster_is_blocked(arg)
             or any(_is_long_option_abbreviation(arg, blocked) for blocked in _PIP_LIST_BLOCKED_LONG_ARGS)
-            for arg in args[1:]
-        )
-    return subcommand in _PIP_READONLY_SUBCOMMANDS
+        ):
+            return False
+    return True
 
 
 def _is_safe_ruff(args: list[str]) -> bool:
@@ -144,7 +188,7 @@ def _is_safe_ruff(args: list[str]) -> bool:
             sub_args, _RUFF_NON_FIXING_CHECK_ARGS
         )
     if subcommand == "format":
-        return _has_any_ruff_arg(sub_args, frozenset({"--check", "--diff"})) and _has_any_ruff_arg(
+        return _has_any_ruff_arg(sub_args, _RUFF_NON_WRITING_FORMAT_ARGS) and _has_any_ruff_arg(
             sub_args, _RUFF_NO_CACHE_ARGS
         )
     return False
@@ -225,6 +269,10 @@ def _is_safe_uniq(args: list[str]) -> bool:
     i = 0
     while i < len(args):
         arg = args[i]
+        if positionals > 0:
+            # macOS/BSD uniq stops parsing options at the first file operand, so any
+            # later argument (including `--` or flags like `-c`) can become an output file.
+            return False
         if arg == "--":
             positionals += len(args) - i - 1
             break
@@ -403,8 +451,36 @@ def _is_safe_awk(args: list[str]) -> bool:
     return (
         _AWK_FIELD_PRINT_SCRIPT_RE.fullmatch(script) is not None
         and not script.startswith("-")
-        and all(not file_arg.startswith("-") for file_arg in args[1:])
+        and all(not file_arg.startswith("-") and _AWK_ASSIGNMENT_RE.match(file_arg) is None for file_arg in args[1:])
     )
+
+
+def _less_short_cluster_status(arg: str) -> tuple[bool, bool]:
+    """Return ``(is_blocked, consumes_next_arg)`` for a single-dash ``less`` option cluster."""
+    if not arg.startswith("-") or arg.startswith("--") or arg == "-":
+        return False, False
+    for idx, ch in enumerate(arg[1:]):
+        if ch in _LESS_BLOCKED_SHORT_CHARS:
+            return True, False
+        if ch in _LESS_SHORT_OPTIONS_WITH_VALUE:
+            return False, idx == len(arg) - 2
+    return False, False
+
+
+def _is_safe_less(args: list[str]) -> bool:
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            return True
+        is_blocked, consumes_next_arg = _less_short_cluster_status(arg)
+        if is_blocked or any(_is_long_option_abbreviation(arg, blocked) for blocked in _LESS_BLOCKED_LONG_ARGS):
+            return False
+        if consumes_next_arg or arg in _LESS_LONG_OPTIONS_WITH_VALUE:
+            i += 2
+            continue
+        i += 1
+    return True
 
 
 def _is_safe_special_command(command: str, args: list[str]) -> bool:
@@ -416,6 +492,8 @@ def _is_safe_special_command(command: str, args: list[str]) -> bool:
         return _is_safe_find(args)
     if command == "git":
         return _is_safe_git(args)
+    if command == "less":
+        return _is_safe_less(args)
     if command in {"pip", "pip3"}:
         return _is_safe_version_help_command(command, args) or _is_safe_pip(args)
     if command == "ps":

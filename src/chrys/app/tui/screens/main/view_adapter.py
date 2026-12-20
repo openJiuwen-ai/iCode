@@ -59,6 +59,7 @@ from chrys.app.tui.widgets.chrome.status_bar import (
     STATUS_AGENT_LOAD_FAILED,
     STATUS_INTERACTIVE_MODE,
     STATUS_INTERRUPTED,
+    STATUS_RESUMING,
     STATUS_RETRYING,
     STATUS_RUNNING_TOOL,
     STATUS_SHELL_MODE,
@@ -96,6 +97,7 @@ if TYPE_CHECKING:
     from chrys.app.tui.screens.main.state import MainScreenState
     from chrys.app.tui.util.diff_entries import DiffFileEntry, DiffFocus, DiffLoadResult
     from chrys.app.tui.widgets.chrome.commands import ManPageSpec
+    from chrys.foundation.events.types import CompactionSample
     from chrys.foundation.i18n import MessageRef
     from chrys.foundation.models.background_tasks import BackgroundTaskView
     from chrys.foundation.models.hook_executions import HookExecutionView
@@ -347,6 +349,11 @@ class MainScreenViewAdapter:
     def capture_settled_status(self) -> None:
         self._screen.query_one(ChatPanel).capture_settled_status()
 
+    async def start_resume_status(self) -> None:
+        # Paint the status while an earlier transcript update can still hold the lock.
+        self.start_run_status(STATUS_RESUMING.bind())
+        await self._screen.query_one(ChatPanel).resume_stopped_activity()
+
     async def clear_settled_status(self) -> None:
         await self._screen.query_one(ChatPanel).clear_settled_status()
 
@@ -358,7 +365,10 @@ class MainScreenViewAdapter:
 
     def set_retry_pending(self, pending: bool) -> None:
         self._screen.query_one(InputBar).retry_pending = pending
-        self._screen.query_one(ChatPanel).set_trailing_status_action_disabled(pending or self._state.transition_busy)
+        panel = self._screen.query_one(ChatPanel)
+        panel.set_trailing_status_action_disabled(pending or self._state.transition_busy)
+        panel.set_retry_admission_status(STATUS_RESUMING.bind() if pending else None)
+        self._screen.query_one(StatusBar).set_retry_admission_waiting(pending)
 
     def clear_ask_user_inline_prompts(self) -> None:
         self._screen.query_one(ChatPanel).clear_ask_user_inline_prompts()
@@ -412,8 +422,10 @@ class MainScreenViewAdapter:
         with contextlib.suppress(NoMatches):
             self._screen.query_one(StatusBar).set_tool_info(with_background_count(trail, self._background_running))
 
-    def show_status(self, text: StatusMessage) -> None:
-        self._screen.query_one(StatusBar).show(text)
+    def show_status(self, text: StatusMessage, *, unless_resuming: bool = False) -> None:
+        status_bar = self._screen.query_one(StatusBar)
+        if not unless_resuming or not status_bar.resuming:
+            status_bar.show(text)
 
     def note_output_text(self, text: str) -> None:
         self._screen.query_one(StatusBar).note_output_text(text)
@@ -924,7 +936,10 @@ class MainScreenViewAdapter:
             await self._screen.query_one(ChatPanel).add_error_notice(message, action_label=action_label)
 
     async def add_system(self, text: str, *, key: str | None = None) -> None:
-        await self._screen.query_one(ChatPanel).add_system(text, key=key)
+        if not self._screen.is_mounted:
+            return
+        with contextlib.suppress(NoMatches):
+            await self._screen.query_one(ChatPanel).add_system(text, key=key)
 
     async def update_system(self, key: str, text: str) -> None:
         await self._screen.query_one(ChatPanel).update_system(key, text)
@@ -1112,6 +1127,9 @@ class MainScreenViewAdapter:
 
     async def add_compaction_start(self, compaction_id: str) -> None:
         await self._screen.query_one(ChatPanel).add_compaction_start(compaction_id)
+
+    def update_compaction(self, compaction_id: str, sample: CompactionSample, invocation_id: str | None) -> None:
+        self._screen.query_one(ChatPanel).update_compaction(compaction_id, sample, invocation_id)
 
     def complete_compaction(
         self,

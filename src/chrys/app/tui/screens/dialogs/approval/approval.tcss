@@ -195,11 +195,17 @@ App:ansi #approval-separator {
     margin: 1 0 0 3;
 }
 
+#reuse-folder {
+    width: 100%;
+    height: auto;
+    text-wrap: wrap;
+    text-overflow: fold;
+}
+
 #reuse-scope {
     layout: horizontal;
-    width: auto;
-    max-width: 100%;
-    height: 1;
+    width: 100%;
+    height: auto;
     border: none;
     padding: 0;
     background: transparent;
@@ -207,9 +213,20 @@ App:ansi #approval-separator {
     overflow: hidden hidden;
 }
 
+#reuse-scope.-stacked {
+    layout: vertical;
+}
+
 #reuse-scope > RadioButton {
     width: auto;
     margin-right: 3;
+}
+
+#reuse-scope.-stacked > RadioButton {
+    width: 100%;
+    height: auto;
+    text-wrap: wrap;
+    text-overflow: fold;
 }
 
 #reuse-scope > RadioButton .toggle--button {

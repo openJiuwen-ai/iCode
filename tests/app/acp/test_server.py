@@ -484,6 +484,26 @@ async def test_settings_reload_tells_the_client_which_values_were_dropped() -> N
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("call_id", ["", "tool-23"])
+async def test_sandbox_denial_notification_preserves_optional_tool_call_id(call_id: str) -> None:
+    from chrys.app.acp.bridge import AcpEventBridge
+    from chrys.foundation.events.types import SandboxAccessDenied
+
+    client = _FakeClient()
+    server = ChrysAcpServer(_FakeManager(_FakeHost(event_bus=EventBus())), initial_vision=False)  # type: ignore[arg-type]
+    server.on_connect(client)
+    bridge = AcpEventBridge()
+    event = SandboxAccessDenied(session_id="s1", path="/sample.txt", tool="read_file", tool_call_id=call_id)
+
+    await server._handle_event("s1", event, bridge, {})
+
+    expected = {"sessionId": "s1", "path": "/sample.txt", "tool": "read_file", "outcome": "refused", "access": "read"}
+    if call_id:
+        expected["toolCallId"] = call_id
+    assert client.ext_notifications == [("chrys/sandbox_denied", expected)]
+
+
+@pytest.mark.anyio
 async def test_startup_migration_notifies_once_without_a_session() -> None:
     client = _FakeClient()
     warning = Warning(code="workdir_data_migrated", message="Migrated working directory data.")
@@ -883,3 +903,69 @@ async def test_settings_options_is_read_off_the_event_loop_thread() -> None:
     await server.ext_method("settings/options", {})
 
     assert read_threads and threading.get_ident() not in read_threads
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["new", "load"])
+async def test_cleanup_follows_first_successful_open(monkeypatch, kind):
+    calls = []
+    manager = _FakeManager(_FakeHost(event_bus=EventBus())) if kind == "new" else _FakeLoadManager()
+    server = ChrysAcpServer(manager, initial_vision=False, on_session_opened=lambda: calls.append("cleanup"))
+    server.on_connect(_FakeClient())
+    assert calls == []
+    if kind == "new":
+        await server.new_session(cwd="/workspace")
+        await server.new_session(cwd="/workspace")
+    else:
+        _stub_replay(monkeypatch)
+        await server.load_session(session_id="s1", cwd="/workspace")
+        await server.load_session(session_id="s1", cwd="/workspace")
+    assert calls == ["cleanup"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("error", [RuntimeError("replay failed"), asyncio.CancelledError()])
+async def test_failed_open_preserves_cleanup_opportunity(monkeypatch, error):
+    calls = []
+    manager = _FakeLoadManager(reused_existing=True)
+    server = ChrysAcpServer(manager, initial_vision=False, on_session_opened=lambda: calls.append("cleanup"))
+    server.on_connect(_FakeClient())
+    _stub_replay(monkeypatch, error=error)
+    with pytest.raises((RequestError, asyncio.CancelledError)):
+        await server.load_session(session_id="s1", cwd="/workspace")
+    assert calls == []
+    _stub_replay(monkeypatch)
+    await server.load_session(session_id="s1", cwd="/workspace")
+    assert calls == ["cleanup"]
+
+
+@pytest.mark.anyio
+async def test_cleanup_schedule_failure_does_not_fail_open():
+    def fail():
+        raise RuntimeError("scheduler failed")
+
+    server = ChrysAcpServer(_FakeManager(_FakeHost(event_bus=EventBus())), initial_vision=False, on_session_opened=fail)
+    server.on_connect(_FakeClient())
+    response = await server.new_session(cwd="/workspace")
+    assert response.session_id == "s1"
+
+
+@pytest.mark.anyio
+async def test_missing_backup_rollback_rpc_has_no_success_notification_or_replay(monkeypatch) -> None:
+    from chrys.app.acp.session_manager import AcpSessionError
+
+    manager = _FakeManager(_FakeHost(event_bus=EventBus()))
+
+    async def refuse(*args, **kwargs):
+        raise AcpSessionError("The rollback range includes backups removed by idle cleanup")
+
+    monkeypatch.setattr(manager, "rollback", refuse)
+    server = ChrysAcpServer(manager, initial_vision=False)
+    client = _FakeClient()
+    server.on_connect(client)
+    replays = _stub_replay(monkeypatch)
+    with pytest.raises(RequestError, match="idle cleanup"):
+        await server.ext_method("session/rollback", {"sessionId": "s1", "targetTurn": 0, "revertChanges": True})
+    assert replays == []
+    assert client.ext_notifications == []
+    assert client.updates == []

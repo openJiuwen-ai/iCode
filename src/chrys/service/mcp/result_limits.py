@@ -5,12 +5,20 @@
 from __future__ import annotations
 
 from copy import copy
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+from chrys.foundation.io.result_content import extract_result_text
 from chrys.foundation.text.tool_output import truncate_content_texts, truncate_output
 from chrys.kernel import Content
-from chrys.service.tools.spill import bound_result_text, discard_spill, run_spill_finalizer, try_spill_text
+from chrys.service.tools.spill import (
+    bound_result_text_deferred,
+    defer_spill,
+    discard_spill,
+    run_spill_finalizer,
+    try_spill_text,
+)
 
 DEFAULT_MCP_TOOL_RESULT_MAX_TOKENS = 8000
 MCP_BINARY_MAX_BYTES = 3 * 1024 * 1024
@@ -28,7 +36,7 @@ def resolve_mcp_result_cap(value: int | None) -> int | None:
 async def truncate_mcp_result(result: Any, budget: int, spill_dir: Path | None) -> Any:
     """Copy and bound the text-bearing MCP result shapes used by Chrys."""
     if isinstance(result, str):
-        return await bound_result_text(result, budget, spill_dir, "mcp")
+        return await bound_result_text_deferred(result, budget, spill_dir, "mcp")
 
     if not isinstance(result, list):
         return result
@@ -38,10 +46,14 @@ async def truncate_mcp_result(result: Any, budget: int, spill_dir: Path | None) 
     texts = [item.text for item in text_items]
     if not texts:
         return result
-    if truncate_content_texts(texts, budget) is None:
+    bounded = truncate_content_texts(texts, budget)
+    if bounded is None:
         return result
 
-    return await run_spill_finalizer(_truncate_mcp_list_result, result, texts, budget, spill_dir)
+    plain = _replace_texts(result, bounded)
+    shown = extract_result_text([item for item in plain if isinstance(item, Content) and item.type == "text"])
+    finalize = partial(_truncate_mcp_list_result, result, texts, budget, spill_dir)
+    return plain if defer_spill(shown, finalize) else await run_spill_finalizer(finalize)
 
 
 def _truncate_mcp_list_result(
@@ -64,6 +76,10 @@ def _truncate_mcp_list_result(
         if bounded is None:
             raise RuntimeError("MCP text truncation did not return bounded content.")
 
+    return _replace_texts(result, bounded)
+
+
+def _replace_texts(result: list[Any], bounded: list[str | None]) -> list[Content]:
     output: list[Content] = []
     text_index = 0
     for item in result:

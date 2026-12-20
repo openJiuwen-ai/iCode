@@ -33,7 +33,16 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from chrys.foundation.errors import ErrorKind, classify_error, clean_error_message, is_retryable
+from chrys.foundation.errors import (
+    ErrorKind,
+    classify_error,
+    clean_error_message,
+    format_exception_diagnostic,
+    format_exception_log_summary,
+    format_exception_traceback_for_log,
+    is_retryable,
+    redact_single_line_log_text,
+)
 from chrys.foundation.errors.display import display_fields
 from chrys.foundation.events.types import (
     InvocationAnswerWithdrawn,
@@ -45,8 +54,13 @@ from chrys.foundation.events.types import (
 from chrys.foundation.hosted_tools import HostedToolStatus
 from chrys.foundation.models.approval_evidence import stamp_message_source
 from chrys.foundation.models.execution_validity import ExecutionValidity, ExecutionValidityLatch
-from chrys.foundation.models.invocations import InvocationOrigin, current_invocation_origin
-from chrys.foundation.trajectory.context import TRAJECTORY_CONTEXT_KWARG, TrajectoryContext, workflow_node_actor
+from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.foundation.trajectory.context import (
+    TRAJECTORY_CONTEXT_KWARG,
+    TrajectoryContext,
+    trajectory_scope,
+    workflow_node_actor,
+)
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
 from chrys.foundation.util.once_close import finish_close
@@ -76,6 +90,7 @@ from chrys.orchestration.invoker.evidence import InvocationEvidence
 from chrys.orchestration.invoker.kernel import KernelConversation
 from chrys.orchestration.invoker.origin import BoundEmitter
 from chrys.orchestration.invoker.resources import Conversation, PassResources, PreparedAgent
+from chrys.orchestration.invoker.runtime import prepare_extensions
 from chrys.orchestration.workflows.agent_archive import CoalescedCheckpoint
 from chrys.orchestration.workflows.agent_node_build import (
     AcpNodeParts,
@@ -240,10 +255,17 @@ class WorkflowAgentShell:
         except WorkflowStorageFailed:
             raise
         except Exception as exc:
-            logger.warning("workflow node %s: agent could not reopen", self._node_id, exc_info=True)
+            summary = format_exception_log_summary(exc)
+            logger.warning("workflow node %s: agent could not reopen: %s", self._node_id, summary)
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "workflow node %s: agent reopen traceback:\n%s",
+                    self._node_id,
+                    format_exception_traceback_for_log(exc, summary=summary),
+                )
             # A partial open may have left parts over a rolled-back conversation; the next attempt reopens.
             await self._retire_backend()
-            return FailureReport(ErrorClass.AGENT_NON_TRANSIENT, f"{type(exc).__name__}: {exc}")
+            return FailureReport(ErrorClass.AGENT_NON_TRANSIENT, format_exception_diagnostic(exc))
         return None
 
     async def _retire_backend(self) -> None:
@@ -259,8 +281,15 @@ class WorkflowAgentShell:
             unbind()
         try:
             await self._prepared.aclose()
-        except Exception:
-            logger.warning("workflow node %s: retired agent did not close cleanly", self._node_id, exc_info=True)
+        except Exception as exc:
+            summary = format_exception_log_summary(exc)
+            logger.warning("workflow node %s: retired agent did not close cleanly: %s", self._node_id, summary)
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "workflow node %s: retired agent close traceback:\n%s",
+                    self._node_id,
+                    format_exception_traceback_for_log(exc, summary=summary),
+                )
         finally:
             self._prepared = PreparedAgent()
             self._parts = None
@@ -300,8 +329,10 @@ class WorkflowAgentShell:
         if isinstance(self._parts, KernelNodeParts):
             try:
                 await self._parts.events.flush_progress()
-            except Exception:
-                logger.debug("workflow node %s: progress flush failed", self._node_id, exc_info=True)
+            except Exception as exc:
+                logger.debug(
+                    "workflow node %s: progress flush failed: %s", self._node_id, format_exception_log_summary(exc)
+                )
 
     async def run(
         self,
@@ -322,12 +353,18 @@ class WorkflowAgentShell:
             if self._backend is None and (failure := await self._reopen_backend()) is not None:
                 result = AgentAttemptResult("failed", failure=failure)
                 return result
-            result = await self._run(prompt, timeout=timeout, trajectory_context=trajectory_context)
+            if trajectory_context is not None:
+                trajectory_context = trajectory_context.with_actor(
+                    workflow_node_actor(self._resources.session_id, self._invocation_id)
+                )
+            # Preparation, withdrawals and the pass task all belong to this node attempt.
+            with trajectory_scope(trajectory_context):
+                result = await self._run(prompt, timeout=timeout, trajectory_context=trajectory_context)
             return result
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
+            error = format_exception_diagnostic(exc)
             raise
         finally:
             await finish_close(asyncio.create_task(self._finish_attempt(result, error)))
@@ -367,10 +404,6 @@ class WorkflowAgentShell:
         if self._abort_cause is not None or not self._activation_latch.is_valid:
             return AgentAttemptResult("cancelled")
         self._prompt = prompt
-        if trajectory_context is not None:
-            trajectory_context = trajectory_context.with_actor(
-                workflow_node_actor(self._resources.session_id, self._invocation_id)
-            )
         if isinstance(self._parts, KernelNodeParts):
             self._parts.trace.context = trajectory_context
         if isinstance(backend, AcpConversation):
@@ -385,19 +418,22 @@ class WorkflowAgentShell:
                 **self._parts.run_kwargs.get("client_kwargs", {}),
                 TRAJECTORY_CONTEXT_KWARG: trajectory_context,
             }
+        intent = self._next_intent(backend)
         if isinstance(self._parts, KernelNodeParts):
-            # Once per run of the node, as its other reminders: a later attempt keeps their text, so the opener its
-            # kept work follows renders as first sent. Before the deadline starts, each under its own timeout: a
-            # deadline that cancelled them would cancel the run, not time the node out. The pass task inherits the
-            # turn they fill.
-            with current_invocation_origin.set(self.origin):
-                warnings = await self._parts.reminder.refresh_extension_context(prompt, keep=True)
+            if intent is RunIntent.FRESH:
+                await self._prepare_fresh_pass(self._parts)
+            # Prepare outside the pass deadline. A resumed pass keeps the original reminders.
+            warnings = await prepare_extensions(
+                self._parts.backend.owner, self.origin, self._parts.reminder, prompt, keep=True
+            )
             for warning in warnings:
                 await self._resources.bus.publish(warning)
             if self._abort_cause is not None or not self._activation_latch.is_valid:
                 return AgentAttemptResult("cancelled")
         # The pass's begin() withdraws what the retry input dropped, once its views carry the transcript on.
-        request, self._withdrawn = self._next_request(backend)
+        request, self._withdrawn = self._next_request(backend, intent)
+        if self._withdrawn and isinstance(self._parts, KernelNodeParts) and self._parts.backend.owner.extension_scope:
+            await self._parts.backend.owner.extension_scope.withdraw(self.origin, self._withdrawn)
         self._passes += 1
         run_task = asyncio.create_task(self._pass(backend, request))
         self._run_task = run_task
@@ -425,7 +461,7 @@ class WorkflowAgentShell:
         except (StaleContinuation, UnsupportedRequest, OverlappingRun, PreparedClosed) as exc:
             self._ticket = None
             return AgentAttemptResult(
-                "failed", failure=FailureReport(ErrorClass.AGENT_NON_TRANSIENT, f"{type(exc).__name__}: {exc}")
+                "failed", failure=FailureReport(ErrorClass.AGENT_NON_TRANSIENT, format_exception_diagnostic(exc))
             )
         finally:
             if timed_out and self._abort_cause is AbortCause.CALLER_TIMEOUT:
@@ -550,6 +586,8 @@ class WorkflowAgentShell:
                 self._parts.history.repair_after_failure(
                     self._active_run_input, self._pass_start_index, self._take_unlanded_answer()
                 )
+            if isinstance(self._parts, KernelNodeParts):
+                self._parts.reminder.reapply_confirmed_deliveries(self._parts.history.messages())
             # The pass's open segment ends with it, keeping the text it showed.
             if self._projector is not None:
                 await self._projector.finish("interrupted" if self._abort_cause is not None else self._pass_status)
@@ -672,28 +710,43 @@ class WorkflowAgentShell:
 
     # ------------------------------------------------------------------ passes
 
-    def _next_request(self, backend: KernelConversation | AcpConversation) -> tuple[RunRequest, tuple[str, ...]]:
-        """Resume what the last pass left: its live ticket, its repaired history, or nothing after a success.
+    def _next_intent(self, backend: KernelConversation | AcpConversation) -> RunIntent:
+        """Choose once for both extension preparation and request construction."""
+        if self._ticket is not None and (
+            isinstance(backend, AcpConversation) or backend.continuation_is_live(self._ticket, self.origin)
+        ):
+            return RunIntent.RETRY
+        if isinstance(backend, KernelConversation) and self._resume:
+            return RunIntent.CONTINUE
+        return RunIntent.FRESH
 
-        Also names the segments of the answer the retry input dropped from history to ask for it again.
-        """
+    async def _prepare_fresh_pass(self, parts: KernelNodeParts) -> None:
+        self._drop_service_continuation()
+        if not self._passes:
+            return
+        # An outgoing edge can fail after the body completed. Retire both the
+        # transcript and its recovery buffers before any cancellable setup:
+        # even an attempt that fails before begin() writes a terminal archive.
+        parts.backend.restart_history()
+        parts.history.recorder.reset()
+        self._active_run_input = []
+        self._pass_start_index = 0
+        scope = parts.backend.owner.extension_scope
+        if scope is not None:
+            await scope.restart()
+        parts.reminder.prepare_turn()
+
+    def _next_request(
+        self, backend: KernelConversation | AcpConversation, intent: RunIntent
+    ) -> tuple[RunRequest, tuple[str, ...]]:
+        """Consume the ticket and repair retry input only after preparation succeeds."""
         ticket, self._ticket = self._ticket, None
-        if isinstance(backend, AcpConversation):
-            # Every ACP pass runs a new session from the prompt; a ticket only names the failed one.
-            intent = RunIntent.RETRY if ticket is not None else RunIntent.FRESH
-            return RunRequest(self._seed_input(), intent, self.origin, ticket), ()
-        history = self._require_kernel_parts().history
-        if ticket is not None and backend.continuation_is_live(ticket, self.origin):
-            messages, withdrawn = history.retry_input(self._seed_input)
-            return RunRequest(messages, RunIntent.RETRY, self.origin, ticket), withdrawn
-        if self._resume:
-            messages, withdrawn = history.retry_input(self._seed_input)
-            return RunRequest(messages, RunIntent.CONTINUE, self.origin, None), withdrawn
-        # A completed body is run again from the prompt when a later phase of its attempt failed.
-        self._drop_continuation_token()
-        if self._passes:
-            backend.history_state = {}  # a fresh pass starts from the prompt, not from a stale transcript
-        return RunRequest(self._seed_input(), RunIntent.FRESH, self.origin, None), ()
+        if isinstance(backend, KernelConversation) and intent is not RunIntent.FRESH:
+            messages, withdrawn = self._require_kernel_parts().history.retry_input(self._seed_input)
+        else:
+            # ACP starts a new session from the prompt even when retrying a failed transport.
+            messages, withdrawn = self._seed_input(), ()
+        return RunRequest(messages, intent, self.origin, ticket if intent is RunIntent.RETRY else None), withdrawn
 
     async def _project(self, outcome: InvocationOutcome, *, timeout: float | None) -> AgentAttemptResult:
         self._evidence = self._evidence.add(outcome.effects)
@@ -727,7 +780,10 @@ class WorkflowAgentShell:
             approved = transient and not self._repeats_hosted_work(outcome)
             error_class = ErrorClass.AGENT_TRANSIENT if transient else ErrorClass.AGENT_NON_TRANSIENT
             return AgentAttemptResult(
-                "failed", failure=FailureReport(error_class, outcome.error, backend_approved=approved)
+                "failed",
+                failure=FailureReport(
+                    error_class, redact_single_line_log_text(outcome.error), backend_approved=approved
+                ),
             )
         if not isinstance(outcome, Aborted):
             raise TypeError("Expected an aborted agent outcome after handling success and failure.")
@@ -735,7 +791,7 @@ class WorkflowAgentShell:
         # An aborted request is abandoned, never polled again: its retry creates a new one. A response
         # still running at the provider may yet run hosted tools that the new request would repeat.
         abandoned_response = self._has_live_continuation_token()
-        self._drop_continuation_token()
+        self._drop_service_continuation()
         if outcome.cause is AbortCause.CALLER_TIMEOUT:
             # The pass's end repaired what the deadline cut off: the next attempt continues from it.
             self._resume = isinstance(self._parts, KernelNodeParts)
@@ -778,8 +834,9 @@ class WorkflowAgentShell:
     def _has_live_continuation_token(self) -> bool:
         return isinstance(self._parts, KernelNodeParts) and has_live_continuation_token(self._parts.run_kwargs)
 
-    def _drop_continuation_token(self) -> None:
+    def _drop_service_continuation(self) -> None:
         if isinstance(self._parts, KernelNodeParts):
+            self._parts.reminder.clear_service_catalogs()
             drop_continuation_token(
                 self._parts.run_kwargs,
                 session=self._backend.session if isinstance(self._backend, KernelConversation) else None,
@@ -843,6 +900,7 @@ class WorkflowAgentShell:
             manager.bind(state)
             manager.merge_loop_messages(self._parts.history.recorder, insert_index=self._pass_start_index)
             stamp_history_item_ids(state)
+            self._parts.reminder.reapply_confirmed_deliveries(state["messages"], snapshot=True)
         await self._archive.write(
             attempt=self._archive_attempt,
             status=status,

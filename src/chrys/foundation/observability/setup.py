@@ -146,7 +146,7 @@ def _create_otlp_exporters(
         return exporters
 
     if protocol == "grpc":
-        from opentelemetry.exporter.otlp.proto.grpc._log_exporter import (
+        from opentelemetry.exporter.otlp.proto.grpc.log_exporter import (
             OTLPLogExporter as GRPCLogExporter,
         )
         from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import (
@@ -165,8 +165,7 @@ def _create_otlp_exporters(
 
     elif protocol in ("http/protobuf", "http"):
         try:
-            # Version-pinned private exporter modules resolve at runtime but do not ship type stubs.
-            from opentelemetry.exporter.otlp.proto.http._log_exporter import (
+            from opentelemetry.exporter.otlp.proto.http.log_exporter import (
                 OTLPLogExporter as HTTPLogExporter,
             )
             from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
@@ -294,9 +293,9 @@ def _configure_providers(exporters: list[Any]) -> None:
     global _INSTALLED_ROOT_HANDLER, _INSTALLED_LOGGER_PROVIDER, _INSTALLED_TRACER_PROVIDER
 
     from opentelemetry import metrics, trace
-    from opentelemetry._logs import set_logger_provider
-    from opentelemetry.sdk._logs import LoggerProvider
-    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, LogRecordExporter
+    from opentelemetry.logs import set_logger_provider
+    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs.export import BatchLogRecordProcessor, LogRecordExporter
     from opentelemetry.sdk.metrics import MeterProvider
     from opentelemetry.sdk.metrics.export import MetricExporter, PeriodicExportingMetricReader
     from opentelemetry.sdk.trace import TracerProvider

@@ -154,6 +154,39 @@ _INPUT = _WaitChannel(
 _channels = pytest.mark.parametrize("channel", [_PERMISSION, _INPUT], ids=["permission", "input"])
 
 
+@pytest.mark.parametrize("outcome", ["timeout", "cancelled", "error", "user"])
+async def test_unanswered_permission_does_not_select_the_remote_reject_option(outcome) -> None:
+    bus = EventBus()
+    sink = FakeSink()
+    broker = make_broker(
+        bus,
+        [ApprovalMode.MANUAL],
+        trajectory_context=make_context(sink),
+        trajectory_boundary_operation_id=new_analytics_id(),
+    )
+
+    async def respond(request: ApprovalRequest) -> None:
+        await bus.publish(ApprovalResponse(request_id=request.request_id, session_id="parent", outcome=outcome))
+
+    await bus.subscribe(ApprovalRequest, respond)
+    try:
+        reject = PermissionOption(optionId="reject", name="Reject", kind="reject_once")
+        result = await broker.on_permission_request(
+            ToolCallUpdate(toolCallId="call", title="edit_file", kind="edit", rawInput={"path": "guide.md"}),
+            [_ALLOW, reject],
+        )
+        resolved = sink.only(EventType.APPROVAL_RESOLVED).payload
+        if outcome == "user":
+            assert result.action == "deny"
+            assert resolved["decider"] == "user" and resolved["decision"] == "rejected"
+        else:
+            assert result.action == "cancelled" and result.option_id is None
+            assert resolved["decider"] == "none" and resolved["decision"] == "interrupted"
+            assert resolved["reason_code"] == outcome
+    finally:
+        await broker.close()
+
+
 async def test_permission_polarity_preflight_runs_before_bypass() -> None:
     bus = EventBus()
     requests = await capture_events(bus, ApprovalRequest)

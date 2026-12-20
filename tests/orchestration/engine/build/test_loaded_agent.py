@@ -280,6 +280,9 @@ async def test_staged_refresh_can_finish_after_build_closes_without_changing_man
     )
 
     class Provider:
+        def managed_pins(self) -> None:
+            return None
+
         async def stage_context_refresh(self):
             entered.set()
             await release.wait()

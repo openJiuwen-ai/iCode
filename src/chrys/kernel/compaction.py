@@ -19,7 +19,7 @@ import json
 import logging
 import math
 import weakref
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -28,13 +28,18 @@ from typing import Any, Final, Literal, Protocol, cast, runtime_checkable
 
 from chrys.foundation.errors import ProviderResponseError
 from chrys.foundation.hosted_tools import HOSTED_WIRE_REPLAY_PROPERTY_KEYS
+from chrys.foundation.models.approval_evidence import read_content_provenance
 from chrys.foundation.models.history_markers import ANTHROPIC_THINKING_STRIPPED_KEY
-from chrys.foundation.reasoning_origin import REASONING_ORIGIN_KEY
+from chrys.foundation.reasoning_origin import (
+    REASONING_ORIGIN_KEY,
+    TOOL_CALL_EXTRA_CONTENT_KEY,
+    TOOL_CALL_EXTRA_CONTENT_PROVIDER_KEY,
+)
 from chrys.foundation.text.images import inspect_image_dimensions
 from chrys.foundation.tool_execution_stamp import EXECUTION_STAMP_KEY
 
 from ._content import Content
-from ._types import ChatResponse, Message
+from ._types import ChatResponse, ChatResponseUpdate, Message
 from .exchanges import (
     TOOL_CALL_CONTENT_TYPES,
     Exchange,
@@ -63,7 +68,7 @@ GROUP_TOKEN_ESTIMATOR_VERSION_KEY = "token_estimator_v"
 # excludes opaque Responses reasoning state, which providers do not tokenize as
 # ordinary prompt text. Version 5 counts Chat Completions ``reasoning_details``
 # once, as their replayed payload.
-TOKEN_ESTIMATOR_VERSION = 5
+TOKEN_ESTIMATOR_VERSION = 6
 EXCLUDED_KEY = "_excluded"
 EXCLUDE_REASON_KEY = "_exclude_reason"
 SUMMARY_OF_MESSAGE_IDS_KEY = "_summary_of_message_ids"
@@ -230,6 +235,24 @@ class LastWordsCompleter(Protocol):
         ...
 
 
+@runtime_checkable
+class LastWordsProgressCompleter(LastWordsCompleter, Protocol):
+    """A LAST_WORDS completer that also offers live response updates."""
+
+    async def complete_last_words_with_updates(
+        self,
+        base_messages: Sequence[Message],
+        instruction: str,
+        *,
+        max_output_tokens: int,
+        on_usage: Callable[[Mapping[str, Any]], None] | None = None,
+        on_update: Callable[[ChatResponseUpdate], Awaitable[None]] | None = None,
+        keep_tool_choice: bool = False,
+    ) -> LastWordsCompletion:
+        """Run the same side call, awaiting the observer for each streamed update."""
+        ...
+
+
 @dataclass(frozen=True)
 class CompactionCallContext:
     """Per-call capabilities a client passes into a compaction strategy.
@@ -254,6 +277,14 @@ class CompactionCallContext:
     """Estimate of all fixed request content outside the message list."""
     next_exchange_operation_id: str | None = None
     """Exchange operation already reserved for the request being compacted."""
+    partial_input: bool = False
+    """Provider usage can include a stored prefix absent from the request messages."""
+    projected_prefix_tokens: int = 0
+    """Stored history already counted in the context plan's reserve and final projection."""
+    uncalibrated_overhead_tokens: int | None = None
+    """Fixed request estimate before applying learned overhead and reserving the context projection."""
+    continuation_poll: bool = False
+    """This call retrieves an existing response and sends no new input."""
 
 
 @runtime_checkable
@@ -270,6 +301,19 @@ class CompactionAdmissionState(Protocol):
 
     @property
     def calibration_ratio(self) -> float: ...
+
+
+@runtime_checkable
+class ContextProjectionSink(Protocol):
+    """Account for actual request-only context separately from fixed overhead."""
+
+    @property
+    def tokenizer(self) -> TokenizerProtocol: ...
+
+    @property
+    def projected_prefix_overlap_tokens(self) -> int: ...
+
+    def record_context_projection(self, tokens: int, *, fixed_overhead: int) -> None: ...
 
 
 @runtime_checkable
@@ -840,6 +884,8 @@ def _serialize_content(content: Content) -> dict[str, Any]:
     if isinstance(additional_properties, dict):
         additional_properties.pop(EXECUTION_STAMP_KEY, None)
         additional_properties.pop(REASONING_ORIGIN_KEY, None)
+        additional_properties.pop(TOOL_CALL_EXTRA_CONTENT_KEY, None)
+        additional_properties.pop(TOOL_CALL_EXTRA_CONTENT_PROVIDER_KEY, None)
         additional_properties.pop(ANTHROPIC_THINKING_STRIPPED_KEY, None)
         for key in HOSTED_WIRE_REPLAY_PROPERTY_KEYS:
             additional_properties.pop(key, None)
@@ -902,12 +948,22 @@ def _serialized_arguments_are_text_budgeted(value: Mapping[Any, Any]) -> bool:
     return value.get("type") in _TEXT_BUDGETED_ARGUMENT_CONTENT_TYPES
 
 
-def _serialize_message(message: Message) -> str:
+def _serialize_message(message: Message, *, generated_text: list[str] | None = None) -> str:
     """Produce stable estimator serialization with sorted keys.
 
     Keep non-ASCII text literal for mixed-language token counting.
     """
     serialized_contents = [_serialize_content(content) for content in message.contents]
+    # The model receives generated text after JSON decoding. Keep structural
+    # overhead, but transport escaping is not part of the model's input.
+    if generated_text is not None and message.role == "user":
+        for content, serialized in zip(message.contents, serialized_contents, strict=True):
+            if content.type != "text" or not content.text:
+                continue
+            provenance = read_content_provenance(content.additional_properties)
+            if provenance is not None and provenance.source == "system_generated":
+                generated_text.append(content.text)
+                serialized["text"] = ""
     payload = {
         "role": message.role,
         "message_id": message.message_id,
@@ -916,10 +972,16 @@ def _serialize_message(message: Message) -> str:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
 
 
+def _text_token_estimate(message: Message, tokenizer: TokenizerProtocol) -> int:
+    generated: list[str] = []
+    structure = _serialize_message(message, generated_text=generated)
+    return tokenizer.count_tokens(structure) + sum(tokenizer.count_tokens(text) for text in generated)
+
+
 def _message_token_estimate(message: Message, tokenizer: TokenizerProtocol) -> int:
     """Return serialized text tokens plus image-content estimates."""
     image_tokens = estimate_message_image_tokens(message)
-    return tokenizer.count_tokens(_serialize_message(message)) + image_tokens
+    return _text_token_estimate(message, tokenizer) + image_tokens
 
 
 def estimate_message_tokens(message: Message, tokenizer: TokenizerProtocol) -> int:
@@ -932,7 +994,7 @@ def estimate_message_tokens(message: Message, tokenizer: TokenizerProtocol) -> i
     image_tokens = sum(
         _estimate_image_tokens_in_tree(content, set(), cache_dimensions=False) for content in message.contents
     )
-    return tokenizer.count_tokens(_serialize_message(message)) + image_tokens
+    return _text_token_estimate(message, tokenizer) + image_tokens
 
 
 def estimate_message_image_tokens(message: Message) -> int:
@@ -1132,7 +1194,7 @@ def recount_user_messages(messages: list[Message], *, tokenizer: TokenizerProtoc
             _write_token_count(message, _message_token_estimate(message, tokenizer))
 
 
-def included_messages(messages: list[Message]) -> list[Message]:
+def included_messages(messages: Sequence[Message]) -> list[Message]:
     """Return the messages not marked as excluded, preserving their order and identity."""
     return [message for message in messages if not message.additional_properties.get(EXCLUDED_KEY, False)]
 
@@ -1352,8 +1414,9 @@ async def apply_compaction(
         return project_included_messages(messages)
 
     working_messages = deepcopy(messages) if strict_projection_atomicity else messages
-    annotate_message_groups(working_messages)
-    if tokenizer is not None:
+    if tokenizer is None:
+        annotate_message_groups(working_messages)
+    else:
         annotate_token_counts(working_messages, tokenizer=tokenizer)
     preexisting_partial_snapshots = (
         [group.member_snapshot for group in _partial_tool_call_groups(working_messages)]

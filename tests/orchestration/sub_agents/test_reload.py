@@ -182,6 +182,7 @@ def test_reconcile_orphaned_running_logs_marks_unowned_running_log(tmp_path):
     data = json.loads((tmp_path / "sub_agents" / "sessions" / "Explore_a1b2c3d4e5f6.json").read_text(encoding="utf-8"))
     assert data["meta"]["status"] == "orphaned"
     assert data["meta"]["failure_reason"] == "process_terminated"
+    assert data["meta"]["last_error"] == "process_terminated"
 
 
 def test_reconcile_orphaned_running_logs_skips_parent_backlink(tmp_path):

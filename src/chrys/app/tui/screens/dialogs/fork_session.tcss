@@ -37,10 +37,14 @@ ForkSessionDialog {
     margin: 1 0;
 }
 
-#fork-session-tab-reason, #fork-session-command {
+#fork-session-tab-reason, #fork-session-resume-hint, #fork-session-command {
     height: auto;
     padding: 0 1;
     text-align: center;
+}
+
+#fork-session-resume-hint {
+    color: $text-muted;
 }
 
 #fork-session-command {

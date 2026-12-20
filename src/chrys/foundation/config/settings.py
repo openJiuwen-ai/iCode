@@ -27,10 +27,11 @@ from chrys.foundation.config.coercion import (
     int_coercer,
     invalid,
     optional_int_coercer,
+    render_raw,
     text_coercer,
 )
 from chrys.foundation.config.context import EvalContext
-from chrys.foundation.config.errors import INVALID_SETTING, ConfigValueError
+from chrys.foundation.config.errors import ConfigValueError
 from chrys.foundation.config.spec import (
     Apply,
     ChoiceProvider,
@@ -49,6 +50,7 @@ from chrys.foundation.config.web_values import (
 from chrys.foundation.i18n import msg
 from chrys.foundation.i18n.locale import SUPPORTED_LOCALES
 from chrys.foundation.platform.paths import real_path
+from chrys.foundation.sandbox.selection import BACKEND_CHOICES, SandboxSelection, sandbox_paths, select_backend
 
 logger = logging.getLogger(__name__)
 
@@ -534,6 +536,9 @@ def _session_root_dir_is_valid(path: Path, *, create: bool) -> bool:
 DEFAULT_ROLLBACK_SNAPSHOTS_KEEP = 20
 """Per-turn ``session.json`` snapshots retained for ``/rollback``."""
 
+DEFAULT_MUTATION_SNAPSHOT_MAX_IDLE_DAYS = 0
+"""Days unused before a session's ``mutations/`` file-backup blobs are pruned; 0 disables."""
+
 DEFAULT_FILE_SNAPSHOT_INLINE_CHARS = 128 * 1024
 """Combined before/after snapshot bytes chat tool records keep inline."""
 
@@ -565,6 +570,23 @@ def _trace_mode_env_coercer() -> Coercer:
         return Coerced(status=CoerceStatus.VALID, value="off" if off else DEFAULT_MUTATION_TRACE_MODE)
 
     return coerce
+
+
+def _sandbox_paths(raw: object) -> Coerced:
+    """Keep the settings field textual while comparing the same paths the startup guard uses."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return MISSING
+    if not isinstance(raw, (str, list, tuple)):
+        return invalid(raw, CoerceReason.EXPECTED_TEXT)
+    # Warn only about discarded entries. Startup still uses the valid paths,
+    # so changes to those paths must be reported as requiring a restart.
+    discarded: list[object] = []
+    value = "\n".join(sandbox_paths(raw, discarded=discarded))
+    if discarded:
+        return Coerced(
+            status=CoerceStatus.CLAMPED, value=value, raw=render_raw(discarded), reason=CoerceReason.EXPECTED_TEXT
+        )
+    return Coerced(status=CoerceStatus.VALID, value=value)
 
 
 def _theme_coercer() -> Coercer:
@@ -668,10 +690,39 @@ def probe_session_root(raw: str) -> Path | None:
     return real_path(sessions) if _session_storage_dir_is_valid(sessions, create=True) else None
 
 
+def absolute_session_root(raw: str) -> Path | None:
+    """Parse an explicit session root without probing the filesystem."""
+    candidate = _session_root_candidate(raw.strip())
+    return candidate if candidate is not None and candidate.is_absolute() else None
+
+
+def configured_sessions_dir(raw: str) -> Path | None:
+    """Return the existing sessions directory *raw* resolves to without creating or writing anything."""
+    raw = raw.strip()
+    if not raw:
+        from chrys.foundation.platform import get_platform
+
+        platform_info = get_platform()
+        logical = platform_info.logical_config_dir or platform_info.config_dir
+        sessions = logical / "sessions"
+    else:
+        if session_root_is_ruled_out(raw):
+            return None
+        candidate = absolute_session_root(raw)
+        if candidate is None:
+            return None
+        sessions = candidate / "sessions"
+    try:
+        if sessions.is_symlink() or sessions.is_junction() or not sessions.is_dir():
+            return None
+        return real_path(sessions)
+    except OSError, ValueError:
+        return None
+
+
 # ── Panel labels ─────────────────────────────────────────────────────
-# One per persisted field, keyed ``settings.<dotted key>.label``. Declared at
-# module level so extraction sees them; ``SettingSpec`` refuses a persisted
-# field without one.
+# Declare panel labels at module level for extraction. Settings reserved
+# for configuration files and environment variables have no panel copy.
 
 _LABEL_MODEL_PROFILE_ACTIVE = msg("settings.model.profile.active.label", fallback="Active model profile")
 _LABEL_AGENT_DEFAULT_PROFILE = msg("settings.agent.default_profile.label", fallback="Default agent")
@@ -733,6 +784,9 @@ _LABEL_WORKSPACE_CHANGE_NOTICE_MAX_ENTRIES = msg(
     "settings.workspace.change_notice.max_entries.label", fallback="File change notice entries"
 )
 _LABEL_ROLLBACK_SNAPSHOTS_KEEP = msg("settings.rollback.snapshots_keep.label", fallback="Rollback snapshots to keep")
+_LABEL_MUTATIONS_SNAPSHOT_MAX_IDLE_DAYS = msg(
+    "settings.mutations.snapshot.max_idle_days.label", fallback="Cleanup after (days)"
+)
 _LABEL_OTEL_ENABLED = msg("settings.otel.enabled.label", fallback="OpenTelemetry export")
 _LABEL_OTEL_ENDPOINT = msg("settings.otel.endpoint.label", fallback="Telemetry endpoint")
 _LABEL_OTEL_SENSITIVE_DATA = msg("settings.otel.sensitive_data.label", fallback="Include sensitive data in telemetry")
@@ -752,6 +806,25 @@ _LABEL_MUTATIONS_TRACE_FSATRACE_PATH = msg("settings.mutations.trace.fsatrace_pa
 _LABEL_WORKDIR_CONFIG_ENABLED = msg("settings.workdir.config_enabled.label", fallback="Load working directory settings")
 _LABEL_WORKDIR_HOOKS_ENABLED = msg("settings.workdir.hooks_enabled.label", fallback="Load working directory hooks")
 _LABEL_WORKDIR_SKILLS_ENABLED = msg("settings.workdir.skills_enabled.label", fallback="Load working directory skills")
+_LABEL_FILE_SANDBOX_ENABLED = msg("settings.sandbox.files.enabled.label", fallback="File-access sandbox (next start)")
+_LABEL_SANDBOX_ON_UNAVAILABLE = msg(
+    "settings.sandbox.files.on_unavailable.label", fallback="If the sandbox is unavailable"
+)
+_LABEL_SANDBOX_MAIN_ALLOW = msg(
+    "settings.sandbox.files.main.allow_paths.label", fallback="Sandbox: extra paths iCode may read"
+)
+_LABEL_SANDBOX_COMMANDS_ALLOW = msg(
+    "settings.sandbox.files.commands.allow_paths.label", fallback="Sandbox: extra paths commands may read"
+)
+_LABEL_SANDBOX_COMMANDS_WRITE = msg(
+    "settings.sandbox.files.commands.write_paths.label", fallback="Sandbox: extra paths commands may change"
+)
+_LABEL_SANDBOX_AUDIT_REDACT = msg(
+    "settings.sandbox.files.audit.redact_paths.label", fallback="Sandbox: hide paths in its logs and trajectories"
+)
+_LABEL_SANDBOX_FLOOR_EXTRA = msg(
+    "settings.sandbox.files.floor.extra.label", fallback="Sandbox: extra never-granted paths"
+)
 _LABEL_NOTIFICATIONS_ENABLED = msg("settings.notifications.enabled.label", fallback="Enable notifications")
 _LABEL_NOTIFICATIONS_DELIVERY_DESKTOP = msg("settings.notifications.delivery.desktop.label", fallback="Desktop popup")
 _LABEL_NOTIFICATIONS_DELIVERY_SOUND = msg("settings.notifications.delivery.sound.label", fallback="Sound")
@@ -803,7 +876,8 @@ _WEB_LABEL_WEB_FETCH_ALLOWED_ORIGINS = msg(
 _WEB_LABEL_WEB_FETCH_DENIED_ORIGINS = msg(
     "settings.tools.web_fetch.denied_origins.label", fallback="Web fetch denied origins"
 )
-_LABEL_SANDBOX_ENABLED = msg("settings.sandbox.enabled.label", fallback="Run shell in a sandbox")
+_LABEL_SANDBOX_BACKEND = msg("settings.sandbox.backend.label", fallback="Sandbox backend (next start)")
+_LABEL_SANDBOX_ENABLED = msg("settings.sandbox.enabled.label", fallback="Enable selected sandbox")
 _LABEL_SANDBOX_URL = msg("settings.sandbox.url.label", fallback="Sandbox URL")
 _LABEL_SANDBOX_TOKEN = msg("settings.sandbox.token.label", fallback="Sandbox token")
 _LABEL_SANDBOX_NETWORK = msg("settings.sandbox.network.label", fallback="Sandbox network")
@@ -1201,6 +1275,19 @@ class Settings:
         ),
     )
 
+    approval_baseline_learning_interval_replies: int = field(
+        default=0,
+        metadata=spec(
+            key="approval.baseline_learning_interval_replies",
+            config_only=True,
+            env="CHRYS_APPROVAL_BASELINE_LEARNING_INTERVAL_REPLIES",
+            coerce=int_coercer(minimum=0),
+            apply=Apply.LIVE,
+            group="approval",
+            kind=Kind.INT,
+        ),
+    )
+
     approval_timeout_seconds: int = field(
         default=DEFAULT_APPROVAL_TIMEOUT_SECONDS,
         metadata=spec(
@@ -1395,6 +1482,23 @@ class Settings:
             apply=Apply.RELOAD,
             group="rollback",
             kind=Kind.INT,
+        ),
+    )
+
+    # How many days a session may go unused before the next startup deletes its
+    # ``mutations/`` file-backup blobs; ``0`` never deletes.
+    mutation_snapshot_max_idle_days: int = field(
+        default=DEFAULT_MUTATION_SNAPSHOT_MAX_IDLE_DAYS,
+        metadata=spec(
+            key="mutations.snapshot.max_idle_days",
+            label=_LABEL_MUTATIONS_SNAPSHOT_MAX_IDLE_DAYS,
+            env="CHRYS_MUTATION_SNAPSHOT_MAX_IDLE_DAYS",
+            coerce=int_coercer(non_positive=0),
+            apply=Apply.RESTART,
+            group="mutations",
+            kind=Kind.INT,
+            # Permanently deletes file backups of idle sessions at startup.
+            invalid_policy=InvalidPolicy.SAFE_DEFAULT,
         ),
     )
 
@@ -1601,7 +1705,7 @@ class Settings:
             apply=Apply.RESTART,
             group="log",
             kind=Kind.BOOL,
-            # Captured exchanges contain API keys and full message content.
+            # Captured exchanges contain full message content and may still carry custom credentials.
             risk=Risk.DANGEROUS,
             invalid_policy=InvalidPolicy.SAFE_DEFAULT,
         ),
@@ -1679,6 +1783,104 @@ class Settings:
             # A working directory must not be able to switch its own hooks back on.
             workdir_merge=WorkdirMerge.DENY,
             risk=Risk.CAUTION,
+        ),
+    )
+
+    # File-access sandbox. Read once, at process start,
+    # straight from the user document by the sandbox startup code before
+    # this loader exists. A working directory can't
+    # touch them, except to switch the sandbox on: a repository must not be able
+    # to switch its own sandbox off.
+    sandbox_files_enabled: bool = field(
+        default=False,
+        metadata=spec(
+            key="sandbox.files.enabled",
+            env="CHRYS_FILE_SANDBOX",
+            label=_LABEL_FILE_SANDBOX_ENABLED,
+            coerce=bool_coercer(),
+            apply=Apply.RESTART,
+            group="approval",
+            kind=Kind.BOOL,
+            workdir_merge=WorkdirMerge.ENABLE_ONLY,
+            risk=Risk.CAUTION,
+        ),
+    )
+    sandbox_files_on_unavailable: str = field(
+        default="refuse",
+        metadata=spec(
+            key="sandbox.files.on_unavailable",
+            env="CHRYS_FILE_SANDBOX_ON_UNAVAILABLE",
+            label=_LABEL_SANDBOX_ON_UNAVAILABLE,
+            coerce=choice_coercer(choices=("refuse", "warn")),
+            choices=("refuse", "warn"),
+            apply=Apply.RESTART,
+            group="approval",
+            kind=Kind.ENUM,
+            workdir_merge=WorkdirMerge.DENY,
+        ),
+    )
+    sandbox_files_main_allow_paths: str = field(
+        default="",
+        metadata=spec(
+            key="sandbox.files.main.allow_paths",
+            label=_LABEL_SANDBOX_MAIN_ALLOW,
+            coerce=_sandbox_paths,
+            apply=Apply.RESTART,
+            group="approval",
+            kind=Kind.TEXT,
+            workdir_merge=WorkdirMerge.DENY,
+            risk=Risk.CAUTION,
+        ),
+    )
+    sandbox_files_commands_allow_paths: str = field(
+        default="",
+        metadata=spec(
+            key="sandbox.files.commands.allow_paths",
+            label=_LABEL_SANDBOX_COMMANDS_ALLOW,
+            coerce=_sandbox_paths,
+            apply=Apply.RESTART,
+            group="approval",
+            kind=Kind.TEXT,
+            workdir_merge=WorkdirMerge.DENY,
+            risk=Risk.CAUTION,
+        ),
+    )
+    sandbox_files_commands_write_paths: str = field(
+        default="",
+        metadata=spec(
+            key="sandbox.files.commands.write_paths",
+            label=_LABEL_SANDBOX_COMMANDS_WRITE,
+            coerce=_sandbox_paths,
+            apply=Apply.RESTART,
+            group="approval",
+            kind=Kind.TEXT,
+            workdir_merge=WorkdirMerge.DENY,
+            risk=Risk.CAUTION,
+        ),
+    )
+    sandbox_files_floor_extra: str = field(
+        default="",
+        metadata=spec(
+            key="sandbox.files.floor.extra",
+            label=_LABEL_SANDBOX_FLOOR_EXTRA,
+            coerce=_sandbox_paths,
+            apply=Apply.RESTART,
+            group="approval",
+            kind=Kind.TEXT,
+            workdir_merge=WorkdirMerge.DENY,
+        ),
+    )
+
+    sandbox_files_audit_redact_paths: bool = field(
+        default=False,
+        metadata=spec(
+            key="sandbox.files.audit.redact_paths",
+            label=_LABEL_SANDBOX_AUDIT_REDACT,
+            coerce=bool_coercer(),
+            apply=Apply.RESTART,
+            group="approval",
+            kind=Kind.BOOL,
+            workdir_merge=WorkdirMerge.DENY,
         ),
     )
 
@@ -2004,9 +2206,27 @@ class Settings:
 
     # ── Sandbox ───────────────────────────────────────────────────
     # Off: shell runs on the host. On: shell runs in the sandbox and a
-    # failure stays a failure. Takes effect when the agent is rebuilt.
+    # failure stays a failure. Backend changes need a restart; the same shell
+    # backend can still reload its enable switch when the agent is rebuilt.
     # A rejected value is sealed to off. That seal is not a choice to run
     # on the host: see sandbox_enabled_was_rejected.
+    sandbox_backend: str = field(
+        default="",
+        metadata=spec(
+            key="sandbox.backend",
+            label=_LABEL_SANDBOX_BACKEND,
+            env="CHRYS_SANDBOX_BACKEND",
+            coerce=choice_coercer(choices=BACKEND_CHOICES),
+            apply=Apply.RESTART,
+            group="sandbox",
+            kind=Kind.ENUM,
+            choices=BACKEND_CHOICES,
+            workdir_merge=WorkdirMerge.DENY,
+            risk=Risk.DANGEROUS,
+            invalid_policy=InvalidPolicy.SAFE_DEFAULT,
+        ),
+    )
+
     sandbox_enabled: bool = field(
         default=False,
         metadata=spec(
@@ -2114,8 +2334,8 @@ class Settings:
         # ``load_settings`` seals a rejected ``sandbox.enabled`` to False, then
         # builds this object. The seal is stored on the load, which the shell
         # does not hold, so a typo would otherwise run on the host.
-        if _sandbox_enabled_rejected_by_caller(self):
-            _remember_sandbox_enabled_rejection(self)
+        if rejected := _sandbox_rejected_by_caller(self):
+            _remember_sandbox_rejection(self, rejected)
 
     def sandbox_enabled_was_rejected(self) -> bool:
         """Whether the loader rejected ``sandbox.enabled`` and sealed it to the default.
@@ -2125,19 +2345,42 @@ class Settings:
         refused by ``WorkdirMerge.DENY`` and is not this: the user value, or the
         default, still stands, and the loader's own warning is unchanged.
         """
-        return id(self) in _SANDBOX_ENABLED_REJECTIONS
+        return "sandbox.enabled" in _SANDBOX_REJECTIONS.get(id(self), frozenset())
+
+    def sandbox_selection(self) -> SandboxSelection:
+        """The selected runtime, preserving rejected values instead of falling back to host execution."""
+        rejected = _SANDBOX_REJECTIONS.get(id(self), frozenset())
+        if rejected:
+            keys = ", ".join(sorted(rejected))
+            return SandboxSelection("", False, f"{keys} is invalid, so the command was not run.")
+        return select_backend(
+            backend=self.sandbox_backend, enabled=self.sandbox_enabled, files_enabled=self.sandbox_files_enabled
+        )
 
 
 # Object identity, not equality: a rejected load and a plain ``Settings()``
 # compare equal (both hold the default), and only the load must refuse the host.
-_SANDBOX_ENABLED_REJECTIONS: dict[int, None] = {}
-_SANDBOX_ENABLED_KEY = "sandbox.enabled"
+_SANDBOX_REJECTIONS: dict[int, frozenset[str]] = {}
+_SANDBOX_SELECTION_FIELDS = {"sandbox.enabled": "sandbox_enabled", "sandbox.backend": "sandbox_backend"}
 
 
-def _remember_sandbox_enabled_rejection(settings: Settings) -> None:
+def _remember_sandbox_rejection(settings: Settings, rejected: frozenset[str]) -> None:
     key = id(settings)
-    _SANDBOX_ENABLED_REJECTIONS[key] = None
-    weakref.finalize(settings, _SANDBOX_ENABLED_REJECTIONS.pop, key, None)
+    _SANDBOX_REJECTIONS[key] = rejected
+    weakref.finalize(settings, _SANDBOX_REJECTIONS.pop, key, None)
+
+
+def apply_sandbox_rejection_seals(settings: Settings, sealed: frozenset[str]) -> None:
+    """Align a newly routed settings object's selection with its effective loader seals.
+
+    Holding a restart-only value also holds the reason for that value. A
+    pending invalid value must not leave a rejection on the old valid choice.
+    """
+    rejected = sealed & _SANDBOX_SELECTION_FIELDS.keys()
+    if rejected:
+        _remember_sandbox_rejection(settings, frozenset(rejected))
+    else:
+        _SANDBOX_REJECTIONS.pop(id(settings), None)
 
 
 def _frame_is(frame: FrameType, function: str, filename: str) -> bool:
@@ -2146,25 +2389,28 @@ def _frame_is(frame: FrameType, function: str, filename: str) -> bool:
     return code.co_name == function and (path.endswith("/" + filename) or path == filename)
 
 
-def _sandbox_enabled_rejected_by_caller(settings: Settings) -> bool:
-    """Whether the load being built, or the settings being copied, rejected the key.
-
-    ``Settings`` is constructed before ``LoadedSettings`` exists, so the seal is
-    still the loader's local ``sealed`` set — the set later published as
-    ``sealed_keys``. ``dataclasses.replace`` builds a new object with no load on
-    the stack; the copy keeps the seal unless ``sandbox_enabled`` itself changed.
-    """
+def _sandbox_rejected_by_caller(settings: Settings) -> frozenset[str]:
+    """Carry a rejected selection through loading and unrelated dataclass copies."""
     frame = sys._getframe(1)
     while frame is not None:
         if _frame_is(frame, "_replace", "dataclasses.py"):
             donor = frame.f_locals.get("self")
             if isinstance(donor, Settings) and donor is not settings:
-                return donor.sandbox_enabled == settings.sandbox_enabled and id(donor) in _SANDBOX_ENABLED_REJECTIONS
+                rejected = _SANDBOX_REJECTIONS.get(id(donor), frozenset())
+                unchanged = {
+                    key
+                    for key, same in (
+                        ("sandbox.enabled", donor.sandbox_enabled == settings.sandbox_enabled),
+                        ("sandbox.backend", donor.sandbox_backend == settings.sandbox_backend),
+                    )
+                    if same
+                }
+                return rejected & unchanged
         elif _frame_is(frame, "load_settings", "settings_store.py"):
             sealed = frame.f_locals.get("sealed")
-            return isinstance(sealed, set) and _SANDBOX_ENABLED_KEY in sealed
+            return frozenset(sealed & _SANDBOX_SELECTION_FIELDS.keys()) if isinstance(sealed, set) else frozenset()
         frame = frame.f_back
-    return False
+    return frozenset()
 
 
 def _persist_one(key: str, value: Any, *, log_value: bool = True) -> Exception | None:
@@ -2190,7 +2436,10 @@ def _persist_one(key: str, value: Any, *, log_value: bool = True) -> Exception |
             logger.warning("Refusing to persist %s: %r", key, value)
         else:
             logger.warning("Refusing to persist %s: value rejected", key)
-        return ConfigValueError(INVALID_SETTING.bind(key=key))
+        try:
+            result.require_saved()
+        except ConfigValueError as exc:
+            return exc
     return None
 
 

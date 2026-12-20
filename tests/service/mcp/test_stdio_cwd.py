@@ -626,6 +626,34 @@ async def test_the_stock_fallback_reads_a_relative_command_from_the_cwd(tmp_path
     assert forwarded.cwd == str(tmp_path)
 
 
+async def test_stock_fallback_uses_server_paths_only_during_spawn(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    from mcp.client.stdio import StdioServerParameters
+
+    from chrys.foundation import guard
+
+    server = StdioServerParameters(command="example", cwd=str(tmp_path), args=["a"])
+    launch = MagicMock()
+    with patch.object(guard, "current", return_value=launch):
+        async with (
+            _stock_client_fallback(),
+            tolerant_stdio_client(
+                server, sandbox_read_paths=[os.path.join("..", "data")], sandbox_write_paths=["logs"], inherit_env=False
+            ),
+        ):
+            launch.launching_configured.assert_called_once_with(
+                "example",
+                ["a"],
+                str(tmp_path),
+                env=server.env,
+                reads=[str(tmp_path / ".." / "data")],
+                writes=[str(tmp_path / "logs")],
+                workspace_roots=(),
+            )
+            launch.launching_configured.return_value.__exit__.assert_called_once()
+
+
 async def test_the_stock_fallback_names_a_missing_cwd_before_spawning(tmp_path: Path) -> None:
     from mcp.client.stdio import StdioServerParameters
 
@@ -657,7 +685,7 @@ async def test_the_stock_fallback_names_a_missing_cwd_before_spawning(tmp_path: 
         ),
     ],
 )
-async def test_loading_logs_the_unusable_cwd_and_keeps_the_traceback(
+async def test_loading_logs_the_unusable_cwd_without_raw_exc_info(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, problem: str, detail: str
 ) -> None:
     target = tmp_path / "server-folder"
@@ -680,11 +708,13 @@ async def test_loading_logs_the_unusable_cwd_and_keeps_the_traceback(
         failure = adapter.failures["cwd"]
         records = [record for record in caplog.records if record.name == "chrys.service.mcp.adapter"]
         (record,) = records
-        assert f"MCP server 'cwd' (stdio) failed to connect: {detail}" in record.getMessage()
-        assert f"Working directory: {target}" in record.getMessage()
-        assert record.exc_info is not None
-        assert record.exc_info[1] is failure.cause
-        assert record.exc_info[2] is not None
+        assert failure.cause is not None
+        assert type(failure.cause).__name__ in record.getMessage()
+        assert "MCP server 'cwd' connection failed:" in record.getMessage()
+        assert "StdioWorkingDirectoryError" in record.getMessage()
+        assert str(target) not in record.getMessage()
+        assert detail in failure.log_summary_text()
+        assert record.exc_info is None
     finally:
         if problem == "inaccessible":
             await asyncio.to_thread(target.chmod, 0o700)

@@ -5,16 +5,31 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import create_autospec
 
 import pytest
 
+from chrys.foundation.events.bus import EventBus
+from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.foundation.tool_kinds import KIND_SHELL
+from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
+from chrys.service.agent_middleware.events.tool_events import ToolEventMiddleware
+from chrys.service.mutations import pipeline
 from chrys.service.mutations.coordination import MutationCoordinator
-from chrys.service.mutations.pipeline import MutationContext, abort_mutation_tracking
+from chrys.service.mutations.git_calibrator import GitDiffCalibrator
+from chrys.service.mutations.pipeline import (
+    MutationContext,
+    abort_mutation_tracking,
+    prepare_mutation_tracking,
+)
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource
+from tests.support.symlinks import symlink_or_skip
+from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 
 
 @pytest.mark.parametrize("may_have_run", [False, True])
@@ -73,3 +88,233 @@ def test_failed_endpoint_capture_does_not_prevent_window_cleanup(
     abort_mutation_tracking(MutationContext(file_mutation=row, window_id="window"), coordinator, tracker=tracker)
 
     coordinator.close_window.assert_called_once_with("window")
+
+
+async def _shell_call(tracker, cwd, command, body, *, approve=True, coordinator=None):
+    middleware = ToolEventMiddleware(
+        EventBus(),
+        session_id="s",
+        mutation_tracker=tracker,
+        mutation_coordinator=coordinator,
+        workspace_cwd=str(cwd),
+        origin=InvocationOrigin("turn", "s", "test-turn", None),
+    )
+    context = SimpleNamespace(
+        function=SimpleNamespace(name="shell", chrys_kind=KIND_SHELL),
+        arguments={"command": command},
+        result=None,
+        metadata={},
+    )
+
+    async def dispatch():
+        if not approve:
+            raise asyncio.CancelledError
+        await HookCommitMiddleware().process(context, body)
+
+    await middleware.process(context, dispatch)
+
+
+async def test_stale_shell_closes_its_observation_window(tmp_path: Path) -> None:
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    target = tmp_path / "original"
+    await asyncio.to_thread(target.write_text, "before", encoding="utf-8")
+    coordinator = create_autospec(MutationCoordinator, instance=True)
+    coordinator.open_window.return_value = "old-window"
+
+    async def command() -> None:
+        await asyncio.to_thread(target.replace, tmp_path / "moved")
+        tracker.start_turn(2)
+
+    await _shell_call(tracker, tmp_path, "mv original moved", command, coordinator=coordinator)
+
+    coordinator.close_window.assert_called_once_with("old-window")
+    prior = tracker.get_turn_mutations(1)
+    current = tracker.get_turn_mutations(2)
+    assert prior is not None and prior.detection_truncated
+    assert current is not None and not current.detection_truncated and not current.mutations
+
+
+async def test_cancelled_shell_does_not_own_originals_or_remove_shared_backup(tmp_path: Path, monkeypatch) -> None:
+    tmp_path = tmp_path.resolve()
+    session = tmp_path / "session"
+    tracker = MutationTracker(SnapshotStore(session))
+    tracker.start_turn(1)
+    target = tmp_path / "notes"
+    shared = tmp_path / "shared"
+    other = tmp_path / "another"
+    await asyncio.to_thread(target.write_bytes, b"cancelled original")
+    await asyncio.to_thread(shared.write_bytes, b"shared original")
+    await asyncio.to_thread(other.write_bytes, b"shared original")
+    committed = tracker.record(str(shared), MutationOp.MODIFY, MutationSource.EDIT_FILE, "shared")
+    assert committed is not None
+    await asyncio.to_thread(shared.write_bytes, b"edited")
+    tracker.record_after(committed, settled=True)
+    monkeypatch.setattr(pipeline, "allocate_trace_file", lambda _directory: None)
+
+    async def uncalled():
+        pytest.fail("the tool body ran without passing the execution commit")
+
+    with pytest.raises(asyncio.CancelledError):
+        await _shell_call(tracker, tmp_path, "touch notes another", uncalled, approve=False)
+
+    tracker.cleanup_unused_snapshots()
+    assert tracker.store.read_blob(tracker.store.content_hash(b"cancelled original")) is None
+    assert tracker.store.read_blob(committed.before_hash) == b"shared original"
+    assert tracker.get_snapshot(str(target), 1) is None
+    assert tracker.get_snapshot(str(other), 1) is None
+
+    await asyncio.to_thread(target.write_bytes, b"user edit after cancellation")
+    row = tracker.record(str(target), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+    assert row is not None
+    await asyncio.to_thread(target.write_bytes, b"agent edit")
+    tracker.record_after(row, settled=True)
+    assert all(result.ok for result in tracker.rollback(1))
+    assert await asyncio.to_thread(target.read_bytes) == b"user edit after cancellation"
+    assert await asyncio.to_thread(shared.read_bytes) == b"shared original"
+
+
+@pytest.mark.parametrize("reuse_number", [False, True])
+async def test_cancelled_git_capture_cannot_anchor_another_turn(tmp_path: Path, monkeypatch, reuse_number) -> None:
+    tmp_path = tmp_path.resolve()
+    target = tmp_path / "notes"
+    await asyncio.to_thread(target.write_bytes, b"original")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    monkeypatch.setattr(pipeline, "allocate_trace_file", lambda _directory: None)
+    monkeypatch.setattr(GitDiffCalibrator, "find_repo_root", staticmethod(lambda path: path))
+
+    entered = threading.Event()
+    release = threading.Event()
+    jobs = []
+    loop = asyncio.get_running_loop()
+    submit = loop.run_in_executor
+
+    def capture(calibrator):
+        entered.set()
+        if not release.wait(ENGINE_TURN_TIMEOUT):
+            raise TimeoutError("test did not release Git capture")
+        return [str(target)]
+
+    def keep_worker(executor, fn, *args):
+        work = submit(executor, fn, *args)
+        jobs.append(work)
+        return asyncio.shield(work)
+
+    monkeypatch.setattr(GitDiffCalibrator, "capture_before", capture)
+    monkeypatch.setattr(loop, "run_in_executor", keep_worker)
+    task = asyncio.create_task(
+        prepare_mutation_tracking(tracker, "shell", {"command": "git status"}, "old", True, str(tmp_path))
+    )
+    try:
+        await wait_for(lambda: entered.is_set() or task.done(), timeout=ENGINE_TURN_TIMEOUT)
+        if task.done():
+            await task
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        if reuse_number:
+            tracker.discard_empty_turn(1)
+        tracker.start_turn(1 if reuse_number else 2)
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(*jobs)
+
+    await asyncio.to_thread(target.write_bytes, b"user edit after cancellation")
+    row = tracker.record(str(target), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+    assert row is not None
+    await asyncio.to_thread(target.write_bytes, b"agent edit")
+    tracker.record_after(row, settled=True)
+    (restored,) = tracker.rollback(1)
+    assert restored.ok
+    assert await asyncio.to_thread(target.read_bytes) == b"user edit after cancellation"
+
+
+@pytest.mark.parametrize("cwd_kind", ["physical", "symlink", "case"])
+async def test_git_does_not_observe_backups_written_by_the_targeted_detector(
+    tmp_path, git_repo_factory, cwd_kind
+) -> None:
+    workspace = git_repo_factory(tmp_path / "work")
+    target = workspace / "README.md"
+    contents = target.read_bytes()
+    store = SnapshotStore(workspace / "local-session")
+    tracker = MutationTracker(store)
+    tracker.start_turn(1)
+
+    async def command():
+        await asyncio.to_thread(target.write_bytes, b"changed")
+
+    cwd = workspace
+    if cwd_kind == "symlink":
+        cwd = tmp_path / "alias"
+        symlink_or_skip(cwd, workspace, target_is_directory=True)
+    elif cwd_kind == "case":
+        cwd = workspace.with_name("WORK")
+        if not cwd.is_dir():
+            pytest.skip("The workspace filesystem is case-sensitive")
+    await _shell_call(tracker, cwd, "printf changed > README.md", command)
+
+    plan = tracker.get_rollback_plan(1)
+    (path,) = plan.paths
+    assert Path(path).samefile(target)
+    assert all(result.ok for result in tracker.rollback(1))
+    assert target.read_bytes() == contents
+
+
+def test_rejected_shell_releases_capture_without_adopting_it(tmp_path: Path) -> None:
+    target = tmp_path / "a"
+    target.write_bytes(b"before")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    capture = tracker.begin_shell_capture()
+    assert capture is not None
+    tracker.pre_snapshot([str(target)], capture=capture)
+    assert capture in tracker._pending_shell_captures and capture.pinned
+    ctx = MutationContext(implicit_detection=True, shell_capture=capture)
+    abort_mutation_tracking(ctx, None, tracker=tracker, may_have_run=False)
+    assert capture not in tracker._pending_shell_captures
+    assert not tracker.log.snapshots
+    assert not tracker.get_turn_mutations(1).detection_truncated
+    tracker.cleanup_discarded_shell_captures()
+    assert all(tracker.store.read_blob(digest) is None for digest in capture.pinned)
+
+
+async def test_approved_workdir_is_covered_before_deferred_scan(tmp_path: Path) -> None:
+    workspace = tmp_path / "project"
+    approved = tmp_path / "elsewhere"
+    workspace.mkdir()
+    approved.mkdir()
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    coordinator = create_autospec(MutationCoordinator, instance=True)
+    coordinator.open_window.side_effect = ["original", "approved"]
+    ctx = await prepare_mutation_tracking(
+        tracker, "bash", {"command": "true"}, "one", True, str(workspace), coordinator, defer_shell_scan=True
+    )
+    try:
+        assert ctx.shell_capture is not None and ctx.shell_capture.prepare is not None
+        await ctx.shell_capture.prepare({"command": "true", "workdir": str(approved)})
+        assert coordinator.open_window.call_args.args[0] == [str(workspace.resolve()), str(approved.resolve())]
+        coordinator.close_window.assert_called_once_with("original")
+    finally:
+        abort_mutation_tracking(ctx, coordinator, tracker=tracker, may_have_run=False)
+    assert coordinator.close_window.call_args.args == ("approved",)
+
+
+@pytest.mark.parametrize("completed", [False, True])
+async def test_unfinished_copy_cannot_certify_a_later_input(tmp_path: Path, completed: bool) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "source").write_bytes(b"original")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    ctx = await prepare_mutation_tracking(tracker, "bash", {"command": "cp source copy"}, "one", True, str(root))
+    (root / "copy").write_bytes(b"original")
+    await pipeline.finalize_mutation_tracking(tracker, ctx, "one", allow_literal_proof=completed)
+    row = next(row for row in tracker.get_turn_mutations(1).mutations if row.path == str(root / "copy"))
+    assert row.copy_source == str(root / "source")
+    assert bool(row.output_revision) is completed
+    (root / "source").write_bytes(b"later")
+    tracker.rollback_turns({1})
+    assert (root / "copy").read_bytes() == b"original"

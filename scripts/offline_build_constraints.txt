@@ -1,10 +1,13 @@
 # Build requirements for the locked sdists the offline distribution compiles
-# where PyPI has no wheel (watchdog on macOS; cryptography, grpcio and
-# setproctitle on Windows on Arm). build_offline_dist.sh and .ps1 pass this
+# where PyPI has no wheel (including cryptography on Intel Macs and grpcio
+# on Windows on Arm). build_offline_dist.sh and .ps1 pass this
 # file to uv, which verifies each hash; build requirements not listed here
 # resolve to their newest release.
 #
-# setuptools: 84 runs MSVC through call() instead of spawn(), skipping the
-# spawn patch grpcio uses to drop /std:c++17 from C files and /std:c11 from
-# C++ files, and cl.exe refuses the two together (D8016).
+# Keep the MSVC spawn() path until the newer call() path has been checked
+# on Windows Arm64 with grpcio's C and C++ flag filtering.
 setuptools==83.0.0 --hash=sha256:29b23c360f22f414dc7336bb39178cc7bcbf6021ed2733cde173f09dba19abb3
+
+# Only Windows Arm64 builds grpcio 1.86.1 from source. Match the Cython
+# version recorded in its cygrpc.cpp and pin the cp39-abi3-win_arm64 wheel.
+cython==3.2.8 --hash=sha256:4e9447d9b652396a285cdfbd4f9f0721842c63c6df281720e87dcc4b9ea65af5

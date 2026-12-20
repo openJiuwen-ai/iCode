@@ -698,6 +698,41 @@ def test_directory_error_outside_submit_keeps_the_existing_retry_surface(
     assert input_bar.retry_mode is initial_retry
 
 
+def test_rollback_backup_removed_transition_shows_persistent_chat_notice() -> None:
+    from unittest.mock import AsyncMock
+
+    from chrys.foundation.events.types import SessionTransitionResult, Warning
+
+    chat_errors: list[str] = []
+    notifications: list[tuple[object, object]] = []
+    state = MainScreenState()
+
+    def query_one(selector, *_args, **_kwargs):
+        if selector in ("#chat-panel", ChatPanel):
+            return SimpleNamespace(add_error_notice=AsyncMock(side_effect=lambda msg, **_kw: chat_errors.append(msg)))
+        if selector in ("#input-bar", InputBar):
+            return SimpleNamespace(locked=False, unlock_and_keep=lambda: None)
+        raise AssertionError(f"Unexpected selector: {selector}")
+
+    screen = SimpleNamespace(
+        _state=state,
+        _set_agent_running=lambda _running: None,
+        notify=lambda shown, **kwargs: notifications.append((shown, kwargs.get("severity"))),
+        query_one=query_one,
+        _debug=lambda *_args: None,
+    )
+    handler = make_backend_handler(screen)
+    handler._agent_load_dialog = None
+
+    warning = Warning(code="rollback_backup_removed", message="Backups removed by idle cleanup.")
+    asyncio.run(
+        handler.finish_transition(SessionTransitionResult(request_id="rb", runtime_session_id="current", error=warning))
+    )
+
+    assert chat_errors == ["Backups removed by idle cleanup."]
+    assert notifications == [("Backups removed by idle cleanup.", "error")]
+
+
 def test_pending_submit_error_display_localizes_chat_but_debug_keeps_protocol_english() -> None:
     from chrys.orchestration.engine.run.turn_hooks import _TURN_HOOKS_PROMPT_BLOCKED
 

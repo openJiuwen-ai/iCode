@@ -73,6 +73,13 @@ _DEFAULT_TIMEOUT_SECONDS = 30
 """Fallback shell timeout shown when replayed args contain an invalid value."""
 
 
+def accumulate_progress_lines(previous: list[str], lines: list[str]) -> list[str]:
+    """Keep the bounded shell output tail without constructing a renderer."""
+    return (
+        previous + [line[:_PROGRESS_MAX_CHARS] + "…" if len(line) > _PROGRESS_MAX_CHARS else line for line in lines]
+    )[-_PROGRESS_MAX_LINES:]
+
+
 def _coerce_display_text(value: Any) -> str:
     """Return a safe string for persisted shell argument values."""
     if value is None:
@@ -251,12 +258,12 @@ class ExecuteToolCall(BaseToolCard):
         yield ToolCardHeader(self._running_label_text(), id="exec-label")
 
         # Command input panel (dim border) — a single bordered Static.
-        if self._command:
-            cmd_panel = Static(Text(sanitize_source_text(self._command, tab_size=8)), id="exec-cmd")
-            reason = _coerce_display_text(self.args.get("reason", ""))
-            if reason:
-                cmd_panel.border_title = Text(sanitize_legacy_scalar(reason))
-            yield cmd_panel
+        cmd_panel = Static(Text(sanitize_source_text(self._command, tab_size=8)), id="exec-cmd")
+        cmd_panel.display = bool(self._command)
+        reason = _coerce_display_text(self.args.get("reason", ""))
+        if reason:
+            cmd_panel.border_title = Text(sanitize_legacy_scalar(reason))
+        yield cmd_panel
 
         # Output panel — a single bordered Static: streamed progress tail
         # while running, the final output once done.
@@ -306,14 +313,34 @@ class ExecuteToolCall(BaseToolCard):
         t.append(render_str(widget_localizer(self), TOOL_CARD_RUNNING.bind()), style="yellow")
         return t
 
+    def update_args(self, args: dict[str, Any]) -> None:
+        """Apply approval edits and argument changes arriving while the card mounts."""
+        self.args = dict(args)
+        self.args_summary = json.dumps(args, ensure_ascii=False) if args else ""
+        self._command = _coerce_display_text(self.args.get("command", ""))
+        self._timeout = _coerce_timeout_seconds(self.args.get("timeout", _DEFAULT_TIMEOUT_SECONDS))
+        with suppress(Exception):
+            command = self.query_one("#exec-cmd", Static)
+            command.display = bool(self._command)
+            reason = _coerce_display_text(self.args.get("reason", ""))
+            command.border_title = Text(sanitize_legacy_scalar(reason)) if reason else None
+            update_static_in_place(command, Text(sanitize_source_text(self._command, tab_size=8)))
+            if self.status == "running":
+                update_static_in_place(self.query_one("#exec-label", Static), self._running_label_text())
+
+    def restore_started_at(self, started_at: float) -> None:
+        """Count a lazily built running card from the tool's original start."""
+        self._start_time = started_at
+        if self.is_mounted and self.status == "running":
+            update_static_in_place(self.query_one("#exec-label", Static), self._running_label_text())
+
+    @classmethod
+    def merge_progress_display_state(cls, state: dict[str, Any] | None, lines: list[str]) -> dict[str, Any]:
+        return {"progress_lines": accumulate_progress_lines((state or {}).get("progress_lines", []), lines)}
+
     def update_progress(self, lines: list[str]) -> None:
         """Add streaming output lines (rolling window)."""
-        for line in lines:
-            if len(line) > _PROGRESS_MAX_CHARS:
-                line = line[:_PROGRESS_MAX_CHARS] + "…"
-            self._progress_lines.append(line)
-        if len(self._progress_lines) > _PROGRESS_MAX_LINES:
-            self._progress_lines = self._progress_lines[-_PROGRESS_MAX_LINES:]
+        self._progress_lines = accumulate_progress_lines(self._progress_lines, lines)
         self._paint_progress_tail()
 
     def _paint_progress_tail(self) -> None:

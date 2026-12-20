@@ -132,6 +132,22 @@ def register_dynamic_renderer(tool_name: str, cls: _ToolRendererFactory) -> None
     _REGISTRY.setdefault(tool_name, cls)
 
 
+def resolve_tool_widget_class(
+    tool_name: str, tool_kind: str, *, provider_hosted: bool = False, hosted_family: str = ""
+) -> _ToolRendererFactory:
+    """Resolve a renderer without constructing its widget subtree."""
+    _ensure_loaded()
+    from chrys.app.tui.widgets.chat.renderers.hosted_generic import HostedToolCall
+
+    if provider_hosted:
+        cls = _HOSTED_FAMILY_REGISTRY.get(hosted_family) or HostedToolCall
+    else:
+        name_opaque = tool_kind in _NAME_OPAQUE_KINDS or is_extension_kind(tool_kind)
+        named = _REGISTRY.get(tool_name) if not name_opaque else None
+        cls = named or _KIND_REGISTRY.get(tool_kind) or ToolCall
+    return cls
+
+
 def create_tool_widget(
     call_id: str,
     tool_name: str,
@@ -153,15 +169,7 @@ def create_tool_widget(
     Returns a specialized widget if one is registered for *tool_name*,
     falls back to *tool_kind* registry, otherwise returns the base ToolCall.
     """
-    _ensure_loaded()
-    from chrys.app.tui.widgets.chat.renderers.hosted_generic import HostedToolCall
-
-    if provider_hosted:
-        cls = _HOSTED_FAMILY_REGISTRY.get(hosted_family) or HostedToolCall
-    else:
-        name_opaque = tool_kind in _NAME_OPAQUE_KINDS or is_extension_kind(tool_kind)
-        named = _REGISTRY.get(tool_name) if not name_opaque else None
-        cls = named or _KIND_REGISTRY.get(tool_kind) or ToolCall
+    cls = resolve_tool_widget_class(tool_name, tool_kind, provider_hosted=provider_hosted, hosted_family=hosted_family)
     widget = cls(call_id, tool_name, args_summary, args=args)
     if isinstance(widget, BaseToolCard):
         widget.tool_kind = tool_kind

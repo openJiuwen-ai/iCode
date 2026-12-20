@@ -8,8 +8,8 @@ Both event middlewares and the approval recheck run them through
 after hooks once the call ended, ahead of the external ``after_tool_call``
 hooks. Each hook runs under its own timeout, in the profile's extension order,
 then declaration order. A hook that fails denies the call (before) or
-withholds its result (after): the text the model reads names the extension and
-hook but never carries the exception's own text, which goes to the log.
+withholds its result (after). The diagnostic names the extension and hook
+without exposing the exception's own text to the model.
 """
 
 from __future__ import annotations
@@ -17,13 +17,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from chrys.extensions import ToolCall, ToolError, ToolResult
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.tool_execution_stamp import encode_json_like
+from chrys.service.extension_callbacks import extension_callback
+from chrys.service.extension_model import model_context
 
 if TYPE_CHECKING:
     from chrys.service.extensions import BoundToolHook
@@ -39,7 +41,15 @@ class ExtensionToolHooks:
     before: tuple[BoundToolHook, ...] = ()
     after: tuple[BoundToolHook, ...] = ()
 
-    async def check_call(self, operation: HookOperation, *, name: str, kind: str, call_id: str) -> str | None:
+    async def check_call(
+        self,
+        operation: HookOperation,
+        *,
+        name: str,
+        kind: str,
+        call_id: str,
+        target_binding_id: str | None = None,
+    ) -> str | None:
         """Pass the call's current version through each before hook; why it must not run, or None.
 
         A hook's new arguments become the operation's next version, which the
@@ -52,7 +62,14 @@ class ExtensionToolHooks:
             arguments = _json_form(operation.arguments())
             if arguments is None:
                 return _denied(hook, "its arguments are not JSON")
-            call = ToolCall(name=name, kind=kind, call_id=call_id, arguments=arguments, context=hook.tool_context())
+            call = ToolCall(
+                name=name,
+                kind=kind,
+                call_id=call_id,
+                arguments=arguments,
+                context=hook.tool_context(),
+                target_binding_id=target_binding_id,
+            )
             try:
                 replacement = await _run(hook, call)
             except ToolError as exc:
@@ -75,36 +92,60 @@ class ExtensionToolHooks:
         return None
 
     async def review_result(
-        self, *, name: str, kind: str, call_id: str, arguments: dict[str, Any], result: ToolResult
+        self,
+        *,
+        name: str,
+        kind: str,
+        call_id: str,
+        arguments: dict[str, Any],
+        result: ToolResult,
+        target_binding_id: str | None = None,
     ) -> str | None:
         """The text the model reads once each after hook saw the result; None when none of them changed it."""
         text: str | None = None
+        withheld = False
         for hook in self.after:
             current = result.text if text is None else text
             # Each hook its own copy: one that edits it changes nothing for the next.
             shown = _json_form(arguments) or {}
-            call = ToolCall(name=name, kind=kind, call_id=call_id, arguments=shown, context=hook.tool_context())
+            call = ToolCall(
+                name=name,
+                kind=kind,
+                call_id=call_id,
+                arguments=shown,
+                context=hook.tool_context(),
+                target_binding_id=target_binding_id,
+            )
             seen = ToolResult(
-                text=current, failed=result.failed, rejected=result.rejected, duration_ms=result.duration_ms
+                text=current,
+                failed=result.failed,
+                rejected=result.rejected,
+                duration_ms=result.duration_ms,
+                image_count=0 if withheld else result.image_count,
             )
             try:
                 replacement = await _run(hook, call, seen)
             except _HookFailed as failure:
+                withheld = True
                 text = _withheld(hook, failure.reason)
                 continue
             except ToolError:
-                _log_failure(hook, "raised", "ToolError", exc_info=True)
+                _log_failure(hook, "raised", "ToolError")
+                withheld = True
                 text = _withheld(hook, "ToolError")
                 continue
-            if replacement is None:
+            if replacement is None or withheld:
                 continue
             if not isinstance(replacement, str):
                 _log_failure(hook, "returned", _returned(replacement))
+                withheld = True
                 text = _withheld(hook, f"it returned {_returned(replacement)}, not text")
                 continue
             # A lone surrogate (a POSIX file name that is not UTF-8) cannot be sent to the model as is.
             text = surrogate_safe_text(replacement)
-        return text
+            withheld = not text
+        # Later extension hooks see the diagnostic. The host commits its own notice.
+        return "" if withheld else text
 
 
 class _HookFailed(Exception):
@@ -113,13 +154,15 @@ class _HookFailed(Exception):
         self.reason = reason
 
 
-async def _run(hook: BoundToolHook, *args: Any) -> Any:
+async def _run(hook: BoundToolHook, call: ToolCall, *args: Any) -> Any:
     """The hook's return value; ``ToolError`` passes through, any other failure becomes ``_HookFailed``."""
     seconds = hook.declaration.timeout
     timeout = asyncio.timeout(seconds)
     try:
         async with timeout:
-            return await hook.declaration.func(*args)
+            source = "after_tool" if args else "before_tool"
+            with extension_callback(), model_context(call.context, hook.extension_id, source) as ctx:
+                return await hook.declaration.func(replace(call, context=ctx), *args)
     except ToolError:
         raise
     except Exception as exc:
@@ -128,7 +171,7 @@ async def _run(hook: BoundToolHook, *args: Any) -> Any:
             _log_failure(hook, "timed out", reason)
         else:
             reason = type(exc).__name__
-            _log_failure(hook, "raised", reason, exc_info=True)
+            _log_failure(hook, "raised", reason, exc_info=not args)
         raise _HookFailed(reason) from exc
 
 

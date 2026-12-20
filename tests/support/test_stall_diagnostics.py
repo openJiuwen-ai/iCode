@@ -114,6 +114,23 @@ def test_sampler_reports_a_failed_phase_however_short(monkeypatch: pytest.Monkey
     assert sampler.end_phase(failed=True) is None
 
 
+def test_sampler_only_attributes_a_gap_to_time_inside_the_open_phase(monkeypatch: pytest.MonkeyPatch) -> None:
+    reports: list[str] = []
+    sampler = StallSampler(loop_thread_ident=threading.get_ident(), sink=reports.append, report_after=0, freeze_gap=60)
+
+    phase = sampler.begin_phase("slow fixture", when="setup")
+    sampler._sample(phase.started_at - 120)  # The prior sample predates setup.
+    with monkeypatch.context() as patch:
+        patch.setenv("PYTEST_XDIST_WORKER", "probe-worker")
+        sampler.end_phase(failed=False)
+
+    assert phase.samples == 1
+    assert phase.freezes == []
+    (report,) = reports
+    assert "in the setup phase" in report
+    assert "pytest worker: probe-worker" in report
+
+
 def test_sampler_lists_the_collections_that_paused_the_phase() -> None:
     reports: list[str] = []
     # Any collection counts, so the one forced below is listed whatever this machine's speed.

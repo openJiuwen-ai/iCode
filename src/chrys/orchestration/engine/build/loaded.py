@@ -10,9 +10,11 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from chrys.foundation.events.types import AgentRuntimeDetails, RuntimeSkillDetails
+from chrys.foundation.events.types import AgentRuntimeDetails, AgentRuntimeUpdated, RuntimeSkillDetails
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from chrys.foundation.config.settings_store import PreparedSettings
     from chrys.foundation.models.session_env import SessionEnvironment
     from chrys.kernel import Agent, LoopRecorder
@@ -31,6 +33,7 @@ if TYPE_CHECKING:
     from chrys.service.mutations.coordination import MutationCoordinator
     from chrys.service.mutations.tracker import MutationTracker
     from chrys.service.mutations.workspace_changes import WorkspaceRetarget
+    from chrys.service.plugins.runtime import Admission, Catalog
     from chrys.service.profiles.models.schema import ModelProfile
     from chrys.service.skills.provider import ChrysSkillsProvider
     from chrys.service.todos.tracker import TodoTracker
@@ -55,15 +58,17 @@ class LoadedAgent:
     sub_agent_tools: SubAgentTools | None
     skills_provider: ChrysSkillsProvider | None
     mcp_adapter: MCPAdapter | None
+    plugin_admission: Admission | None = None
 
     async def aclose(self) -> None:
         """Close the owner of all resources in this build."""
         await self.prepared.aclose()
 
-    def set_approval_mode(self, mode: ApprovalMode) -> None:
-        self.bindings.approval.set_approval_mode(mode)
+    def set_approval_mode(self, mode: ApprovalMode) -> Path | None:
+        prejudge_path = self.bindings.approval.set_approval_mode(mode)
         if self.sub_agent_tools is not None:
             self.sub_agent_tools.set_approval_mode(mode)
+        return prejudge_path
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -75,9 +80,9 @@ class AgentManifest:
     skill_names: tuple[str, ...]
     memory_files: tuple[str, ...]
     instructions: str = ""
-    """The system prompt the installed build hands the model, kept so hooks can be shown it."""
+    """Profile and provider instructions at build time, without model-level instructions."""
     profile_instructions: str = ""
-    """The agent profile's own instructions, without memory or provider contributions."""
+    """The agent profile's own instructions, without provider contributions."""
     agent_profile_fingerprint: str
     model_profile_fingerprint: str
     runtime_details: AgentRuntimeDetails
@@ -113,6 +118,33 @@ class AgentManifest:
             active_profile=copy.deepcopy(result.active_profile),
         )
 
+    def with_extension_failures(self, failures: Mapping[str, str]) -> AgentManifest:
+        """Drop the unavailable extensions from this installed build's tool catalog."""
+        details = self.runtime_details
+        removed = {tool for name in failures for tool in details.extensions[name].tools}
+        return replace(
+            self,
+            tool_names=tuple(name for name in self.tool_names if name not in removed),
+            tool_kinds=MappingProxyType({name: kind for name, kind in self.tool_kinds.items() if name not in removed}),
+            runtime_details=replace(
+                details,
+                extensions={name: value for name, value in details.extensions.items() if name not in failures},
+                extension_failures={**details.extension_failures, **failures},
+            ),
+        )
+
+    def runtime_update(self, session_id: str | None) -> AgentRuntimeUpdated:
+        """A detached event for the current runtime catalog."""
+        return AgentRuntimeUpdated(
+            session_id=session_id,
+            model_profile_id=self.runtime_details.model.profile_id,
+            max_context_tokens=self.runtime_details.model.max_context_tokens,
+            tool_names=list(self.tool_names),
+            skill_names=list(self.skill_names),
+            memory_files=list(self.memory_files),
+            runtime_details=copy.deepcopy(self.runtime_details),
+        )
+
     def with_skill_refresh(
         self,
         *,
@@ -141,6 +173,7 @@ class CompletedBuild:
     compaction_strategy: UnifiedContextStrategy | None
     mutation_tracker: MutationTracker | None
     todo_tracker: TodoTracker | None
+    plugin_catalog: Catalog | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

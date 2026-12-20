@@ -10,7 +10,7 @@ import shlex
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from chrys.app.tui.terminal.launcher import (
     build_macos_fork_argv,
@@ -20,6 +20,9 @@ from chrys.app.tui.terminal.launcher import (
     run_macos_terminal_script,
 )
 from chrys.foundation.i18n import MessageRef, msg
+
+if TYPE_CHECKING:
+    from chrys.foundation.sandbox.selection import SandboxSelection
 
 TAB_UNAVAILABLE = msg(
     "tui.fork_session.tab.unavailable",
@@ -86,10 +89,16 @@ class ForkTabTarget:
     host: Literal["Ghostty", "Terminal"]
     tty: str
 
-    async def open(self, session_id: str, cwd: str) -> MessageRef | None:
+    async def open(
+        self, session_id: str, cwd: str, *, sandbox_selection: SandboxSelection | None = None
+    ) -> MessageRef | None:
         """Return only after the host acknowledges creating the tab or reports an error."""
         try:
-            argv = await asyncio.to_thread(build_macos_fork_argv, session_id)
+            argv = (
+                await asyncio.to_thread(build_macos_fork_argv, session_id, sandbox_selection=sandbox_selection)
+                if sandbox_selection is not None
+                else await asyncio.to_thread(build_macos_fork_argv, session_id)
+            )
             if self.host == "Ghostty":
                 command = shlex.join(macos_login_shell_argv(argv, cwd=cwd))
                 result = await run_macos_terminal_script(_GHOSTTY_SCRIPT, self.tty, cwd, command)

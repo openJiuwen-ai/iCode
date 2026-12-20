@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import functools
 import json
+import logging
 import re
 import uuid
 import weakref
@@ -15,6 +16,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from math import isfinite
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from acp import PROTOCOL_VERSION, RequestError
@@ -54,6 +56,7 @@ from chrys.foundation.events.types import (
     AgentLoadFinished,
     AgentLoadProgress,
     AgentLoadStarted,
+    AgentRuntimeDetails,
     AgentRuntimeUpdated,
     ApprovalCancelled,
     ApprovalModeUpdated,
@@ -74,6 +77,7 @@ from chrys.foundation.events.types import (
     InvocationCompactionFinished,
     InvocationCompactionStarted,
     InvocationContextPressure,
+    InvocationContextUpdate,
     InvocationEvent,
     InvocationPaused,
     InvocationProgress,
@@ -85,6 +89,7 @@ from chrys.foundation.events.types import (
     ProfileSwitched,
     QuestionToUser,
     RollbackResult,
+    SandboxAccessDenied,
     SessionReady,
     SessionRestored,
     SessionSaved,
@@ -97,8 +102,10 @@ from chrys.foundation.events.types import (
     Warning,
     WorkspaceUpdated,
 )
+from chrys.foundation.guard import status_report as sandbox_status_report
 from chrys.foundation.i18n import DisplayPath, MessageRef
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
+from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.ask_user import AskUserQuestion, validate_request_input_response
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.text.encoding import EncodingDetector, decode_bytes
@@ -106,11 +113,15 @@ from chrys.orchestration.session_host import Cancelled, EndTurn, Errored, Refuse
 from chrys.service.mutations.types import FileMutationTextSnapshot
 
 if TYPE_CHECKING:
+    from chrys.app.plugin_management import Preview
     from chrys.service.mutations.types import FileHashDiff
     from chrys.service.trajectory.state import TurnRecord
 
 _ALLOW_OPTION_ID = "allow"
 _REJECT_OPTION_ID = "reject"
+_ALLOW_SESSION_OPTION_ID = "allow_session"
+"""Only on a sandbox grant request: keep the folder available for the rest of the session."""
+_SANDBOX_GRANT_KINDS = frozenset({"sandbox.read", "sandbox.write"})
 
 # Approval modes surfaced as standard ACP session modes (id, name, description).
 _APPROVAL_MODES: tuple[tuple[str, str, str], ...] = (
@@ -128,6 +139,7 @@ _APPROVAL_MODE_IDS = frozenset(mode_id for mode_id, _, _ in _APPROVAL_MODES)
 ACP_EXTENSION_METHODS: tuple[str, ...] = (
     "session/delete",
     "chrys/session_runtime",
+    "chrys/plugins",
     "session/inject",
     "session/mutations",
     "session/diff",
@@ -160,6 +172,7 @@ ACP_EXTENSION_METHODS: tuple[str, ...] = (
 
 ACP_EXTENSION_NOTIFICATIONS: tuple[str, ...] = (
     "chrys/approval_reviewed",
+    "chrys/sandbox_denied",
     "chrys/agent_load_started",
     "chrys/agent_load_progress",
     "chrys/agent_load_finished",
@@ -182,6 +195,7 @@ ACP_EXTENSION_NOTIFICATIONS: tuple[str, ...] = (
     "chrys/tool_compacted",
     "chrys/context_compressed",
     "chrys/context_pressure",
+    "chrys/context_update",
     "chrys/sub_agent_invocation_start",
     "chrys/sub_agent_tool_call_start",
     "chrys/sub_agent_tool_call_result",
@@ -264,6 +278,8 @@ def _shell_snapshot_summary(path: str, snapshot: FileMutationTextSnapshot) -> di
             "after_hash": snapshot.after_hash,
             "before_skip": snapshot.before_skip,
             "after_skip": snapshot.after_skip,
+            "before_missing": snapshot.before_missing,
+            "after_missing": snapshot.after_missing,
             "provenance": snapshot.provenance,
             "contested": snapshot.contested,
             "last_changed_at": snapshot.last_changed_at,
@@ -333,6 +349,9 @@ class _TurnInFlight(Exception):
         self.data = data
 
 
+logger = logging.getLogger(__name__)
+
+
 class ChrysAcpServer:
     """ACP request handlers backed by ``ChrysSessionHost``."""
 
@@ -343,16 +362,19 @@ class ChrysAcpServer:
         initial_vision: bool,
         permission_timeout_seconds: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS,
         startup_warnings: tuple[Warning, ...] = (),
+        on_session_opened: Callable[[], None] | None = None,
     ) -> None:
         if not isfinite(permission_timeout_seconds) or permission_timeout_seconds < 0:
             raise ValueError("permission_timeout_seconds must be finite and non-negative.")
         self._manager = manager
         manager.release_waits = self._release_session_waits
         manager.clear_cancellation_state = self._clear_cancellation_state
+        self._on_session_opened = on_session_opened
         self._startup_warnings = startup_warnings
         self._initial_vision = initial_vision
         self._permission_timeout_seconds = permission_timeout_seconds
         self._client: Client | None = None
+        self._plugin_previews: dict[str, dict[str, Preview]] = {}
         self._pending_input_cancels: dict[tuple[str, str], asyncio.Future[None]] = {}
         self._pending_permission_cancels: dict[tuple[str, str], asyncio.Future[None]] = {}
         self._pending_permission_tasks: dict[tuple[str, str], asyncio.Task[acp_schema.RequestPermissionResponse]] = {}
@@ -366,8 +388,20 @@ class ChrysAcpServer:
         # vanish with the event itself, so a live warning is never forgotten.
         self._sent_warnings: dict[int, weakref.ref[Warning]] = {}
 
+    def _session_opened(self, session: ManagedSession) -> None:
+        """Schedule cleanup once, only after a response and an active session exist."""
+        if self._manager.get(session.session_id) is not session:
+            raise AcpSessionError(f"ACP session is not active: {session.session_id}")
+        callback, self._on_session_opened = self._on_session_opened, None
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                logger.warning("Could not schedule idle mutation cleanup", exc_info=True)
+
     def on_connect(self, conn: Client) -> None:
         """Capture the ACP client connection used for server-to-client requests."""
+        self._plugin_previews.clear()
         self._client = conn
 
     async def initialize(
@@ -419,6 +453,11 @@ class ChrysAcpServer:
                         "apiVersion": ACP_EXTENSION_API_VERSION,
                         "methods": list(ACP_EXTENSION_METHODS),
                         "notifications": list(ACP_EXTENSION_NOTIFICATIONS),
+                        # File-access sandbox of this server process; refusals reach
+                        # the client as the refused calls' results and as
+                        # ``chrys/sandbox_denied``.
+                        "sandbox": sandbox_status_report(),
+                        "plugins": {"version": 1, "method": "chrys/plugins", "test": True},
                     },
                 ),
             ),
@@ -512,15 +551,17 @@ class ChrysAcpServer:
             await self._send_runtime_update(session.session_id)
             await self._send_plan_update(session.session_id)
             await self._send_workspace_commands(session.session_id)
+            response = acp_schema.NewSessionResponse(
+                sessionId=session.session_id,
+                modes=self._session_mode_state(session.session_id),
+                models=self._session_model_state(session.session_id),
+            )
+            self._session_opened(session)
+            return response
         except BaseException:
             with contextlib.suppress(Exception):
                 await self._manager.close(session.session_id)
             raise
-        return acp_schema.NewSessionResponse(
-            sessionId=session.session_id,
-            modes=self._session_mode_state(session.session_id),
-            models=self._session_model_state(session.session_id),
-        )
 
     async def load_session(
         self,
@@ -584,10 +625,12 @@ class ChrysAcpServer:
                 check_active()
                 await self._send_workspace_commands(session.session_id)
             check_active()
-            return acp_schema.LoadSessionResponse(
+            response = acp_schema.LoadSessionResponse(
                 modes=self._session_mode_state(session.session_id),
                 models=self._session_model_state(session.session_id),
             )
+            self._session_opened(session)
+            return response
         except BaseException as exc:
             if not result.reused_existing:
                 with contextlib.suppress(Exception):
@@ -984,6 +1027,9 @@ class ChrysAcpServer:
                         sessionUpdate="current_mode_update", currentModeId=result.mode or mode_id
                     ),
                 )
+            if result.prejudge_warning is not None:
+                with contextlib.suppress(Exception):
+                    await self._send_warning(session_id, result.prejudge_warning)
         return acp_schema.SetSessionModeResponse()
 
     async def set_session_model(
@@ -1028,6 +1074,49 @@ class ChrysAcpServer:
         except Exception as exc:
             raise _request_error(exc) from exc
 
+    async def _manage_plugins(self, params: dict[str, Any]) -> dict[str, Any]:
+        from chrys.app.plugin_management import Preview, preview_command
+        from chrys.foundation.platform import get_platform
+
+        session_id = _string_param(params, "sessionId")
+        session = self._manager.get(session_id)
+        cwd = Path(session.cwd)
+        config_dir = get_platform().config_dir
+        action = _string_param(params, "action")
+        pending = self._plugin_previews.setdefault(session_id, {})
+        if action == "preview":
+            argv = _string_list_param(params, "argv") or []
+            result = await asyncio.to_thread(preview_command, config_dir, cwd, argv)
+            if (
+                self._plugin_previews.get(session_id) is not pending
+                or self._manager.get(session_id) is not session
+                or Path(session.cwd) != cwd
+            ):
+                raise invalid_params({"details": "Plugin session changed or cancelled."})
+            if not isinstance(result, Preview):
+                return {"result": result}
+            # One outstanding confirmation per session. Read-only requests leave it intact.
+            pending.clear()
+            pending[result.handle] = result
+            return {
+                "handle": result.handle,
+                "purpose": result.purpose,
+                "digest": result.digest,
+                "preview": result.payload,
+            }
+        handle = _string_param(params, "handle")
+        entry = pending.get(handle)
+        if entry is None or cwd != entry.cwd:
+            raise invalid_params({"details": "Preview is no longer valid for this session. Preview again."})
+        if action == "cancel":
+            del pending[handle]
+            return {}
+        if action != entry.purpose or _string_param(params, "digest") != entry.digest:
+            raise invalid_params({"details": "Plugin confirmation purpose or digest mismatch."})
+        # Claim before yielding so two clients cannot start the same test.
+        del pending[handle]
+        return await entry.confirm(config_dir)
+
     async def _dispatch_ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "session/delete":
             session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
@@ -1039,6 +1128,15 @@ class ChrysAcpServer:
                 additional_directories=additional_directories,
             )
             return {}
+        if method == "chrys/plugins":
+            from chrys.service.plugins.errors import PluginError
+
+            try:
+                return await self._manage_plugins(params)
+            except PluginError as exc:
+                raise invalid_params(
+                    {"details": str(exc), "code": exc.code, "diagnostics": [d.to_dict() for d in exc.diagnostics]}
+                ) from exc
         if method == "chrys/session_runtime":
             session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
             return self._runtime_payload(session_id)
@@ -1293,6 +1391,19 @@ class ChrysAcpServer:
             else:
                 await self._request_permission(session_id, event)
             return
+        if isinstance(event, SandboxAccessDenied):
+            await self._client_or_error().ext_notification(
+                "chrys/sandbox_denied",
+                {
+                    "sessionId": session_id,
+                    "path": event.path,
+                    "tool": event.tool,
+                    "outcome": event.outcome,
+                    "access": event.access,
+                    **({"toolCallId": event.tool_call_id} if event.tool_call_id else {}),
+                },
+            )
+            return
         if isinstance(event, ApprovalReviewed):
             cancel_key = (session_id, event.request_id)
             if cancel_key in self._permission_cancel_tombstones:
@@ -1483,7 +1594,7 @@ class ChrysAcpServer:
                         "skillNames": event.skill_names,
                         "subAgentToolNames": event.sub_agent_tool_names,
                         "memoryFiles": event.memory_files,
-                        "runtimeDetails": jsonable_dataclass(event.runtime_details),
+                        "runtimeDetails": _runtime_details_payload(event.runtime_details),
                     },
                 },
             )
@@ -1578,6 +1689,20 @@ class ChrysAcpServer:
                     **compressed_context_payload(
                         event.compressed_context_id, event.summary, event.freed_messages, event.turn_range, event.source
                     ),
+                },
+            )
+            return True
+        if isinstance(event, InvocationContextUpdate):
+            await client.ext_notification(
+                "chrys/context_update",
+                {
+                    "sessionId": event_session_id,
+                    "invocationId": event.origin.invocation_id,
+                    "extensionId": event.extension_id,
+                    "key": event.key,
+                    "version": event.version,
+                    "action": event.action,
+                    "display": event.display,
                 },
             )
             return True
@@ -1968,7 +2093,7 @@ class ChrysAcpServer:
             "localTokens": usage.local_tokens,
             "calibrationRatio": usage.calibration_ratio,
             "systemOverheadTokens": usage.system_overhead_tokens,
-            "runtimeDetails": jsonable_dataclass(details),
+            "runtimeDetails": _runtime_details_payload(details),
         }
 
     async def _refresh_mutation_attribution(self, session_id: str) -> None:
@@ -2172,18 +2297,24 @@ class ChrysAcpServer:
 
     async def _request_permission(self, session_id: str, event: ApprovalRequest, *, reason: str = "") -> None:
         client = self._client_or_error()
+        remember: ReuseChoice = ""
         event_bus = self._manager.get(session_id).host.event_bus
         if event.human_only and self._legacy_chrys_permission_client:
             await event_bus.publish(
                 ApprovalResponse(
                     request_id=event.request_id,
                     approved=False,
+                    outcome="error",
                     reason="This ACP client must be updated to handle requests that require human approval.",
                     session_id=event.session_id or session_id,
                 )
             )
             return
         display_args = event.args
+        folder = ""
+        if event.presentation_kind in _SANDBOX_GRANT_KINDS and event.reuse_offer and event.reuse_offer.targets:
+            folder = surrogate_safe_text(event.reuse_offer.targets[0])
+            display_args = {**display_args, "grant_folder": folder}
         if event.file_referent is not None:
             display_args = {**display_args, "symlink_referent": event.file_referent}
         tool_call = acp_schema.ToolCallUpdate(
@@ -2199,7 +2330,7 @@ class ChrysAcpServer:
                 None,
                 {
                     "toolName": event.tool_name,
-                    "toolKind": event.tool_kind,
+                    "toolKind": event.tool_kind or event.presentation_kind,
                     **({"humanOnly": True} if event.human_only else {}),
                 },
             ),
@@ -2220,6 +2351,7 @@ class ChrysAcpServer:
                 ApprovalResponse(
                     request_id=event.request_id,
                     approved=False,
+                    outcome="cancelled",
                     reason="ACP permission request was cancelled.",
                     session_id=event.session_id or session_id,
                 )
@@ -2235,6 +2367,17 @@ class ChrysAcpServer:
                         name="Allow once",
                         kind="allow_once",
                     ),
+                    *(
+                        [
+                            acp_schema.PermissionOption(
+                                optionId=_ALLOW_SESSION_OPTION_ID,
+                                name=f"Allow this folder for the session ({sanitize_legacy_scalar(folder)})",
+                                kind="allow_always",
+                            )
+                        ]
+                        if folder
+                        else []
+                    ),
                     acp_schema.PermissionOption(
                         optionId=_REJECT_OPTION_ID,
                         name="Reject once",
@@ -2244,6 +2387,7 @@ class ChrysAcpServer:
             )
         )
         self._pending_permission_tasks[cancel_key] = request_task
+        approved = False
         try:
             done, _pending = await asyncio.wait(
                 {request_task, cancel_future},
@@ -2252,32 +2396,44 @@ class ChrysAcpServer:
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if cancel_future in done:
-                approved = False
+                outcome = "cancelled"
                 reason_text = "ACP permission request was cancelled."
-            elif request_task in done:
+            elif request_task not in done:
+                outcome = "timeout"
+                reason_text = "ACP permission request timed out."
+            else:
                 try:
-                    response = request_task.result()
+                    choice = request_task.result().outcome
                 except asyncio.CancelledError:
-                    approved = False
+                    outcome = "cancelled"
                     reason_text = "ACP permission request failed or was cancelled."
                 else:
-                    approved = (
-                        isinstance(response.outcome, acp_schema.AllowedOutcome)
-                        and response.outcome.option_id == _ALLOW_OPTION_ID
-                    )
-                    if approved:
-                        reason_text = ""
-                    elif isinstance(response.outcome, acp_schema.DeniedOutcome):
+                    if isinstance(choice, acp_schema.DeniedOutcome):
+                        outcome = "cancelled"
                         reason_text = "ACP permission request was cancelled."
+                    elif (
+                        folder
+                        and isinstance(choice, acp_schema.AllowedOutcome)
+                        and choice.option_id == _ALLOW_SESSION_OPTION_ID
+                    ):
+                        outcome = "user"
+                        approved = True
+                        remember = "EXACT_SESSION"
+                        reason_text = ""
+                    elif isinstance(choice, acp_schema.AllowedOutcome) and choice.option_id in {
+                        _ALLOW_OPTION_ID,
+                        _REJECT_OPTION_ID,
+                    }:
+                        outcome = "user"
+                        approved = choice.option_id == _ALLOW_OPTION_ID
+                        reason_text = "" if approved else "Rejected by ACP client."
                     else:
-                        reason_text = "Rejected by ACP client."
-            else:
-                approved = False
-                reason_text = "ACP permission request timed out."
+                        outcome = "error"
+                        reason_text = "ACP client returned an unknown permission option."
         except asyncio.CancelledError:
             raise
         except Exception:
-            approved = False
+            outcome = "error"
             reason_text = "ACP permission request failed or was cancelled."
         finally:
             if self._pending_permission_cancels.get(cancel_key) is cancel_future:
@@ -2293,8 +2449,10 @@ class ChrysAcpServer:
             ApprovalResponse(
                 request_id=event.request_id,
                 approved=approved,
+                outcome=outcome,
                 reason=reason_text,
                 session_id=event.session_id or session_id,
+                remember_choice=remember,
             )
         )
 
@@ -2304,6 +2462,7 @@ class ChrysAcpServer:
         return self._client
 
     def _cancel_pending_waits(self, session_id: str) -> None:
+        self._plugin_previews.pop(session_id, None)
         self._resolve_pending_cancels(self._pending_input_cancels, session_id)
         self._resolve_pending_cancels(self._pending_permission_cancels, session_id)
 
@@ -2479,6 +2638,15 @@ def _observe_task_exception(task: asyncio.Task[Any]) -> None:
         task.exception()
 
 
+def _runtime_details_payload(details: AgentRuntimeDetails) -> dict[str, Any]:
+    """Preserve the native skill wire shape across snapshots and notifications."""
+    payload = jsonable_dataclass(details)
+    for skill in payload.get("skill_details", []):
+        if not skill.get("qualified_route"):
+            skill.pop("qualified_route", None)
+    return payload
+
+
 def _runtime_update_payload(event: AgentRuntimeUpdated) -> dict[str, Any]:
     return {
         "modelProfileId": event.model_profile_id,
@@ -2486,7 +2654,7 @@ def _runtime_update_payload(event: AgentRuntimeUpdated) -> dict[str, Any]:
         "toolNames": event.tool_names,
         "skillNames": event.skill_names,
         "memoryFiles": event.memory_files,
-        "runtimeDetails": jsonable_dataclass(event.runtime_details),
+        "runtimeDetails": _runtime_details_payload(event.runtime_details),
     }
 
 
@@ -2513,7 +2681,7 @@ def _rollback_result_payload(event: RollbackResult) -> dict[str, Any]:
         # Files the rollback plan dropped, with a RollbackExclusionReason
         # value ("unrestorable" / "move_poisoned" / ...) — never silent.
         "exclusions": [{"path": path, "reason": reason} for path, reason in event.exclusions],
-        # Advisory repo-level notices (plan warnings), plain strings.
+        # Include recovery notices as well as plan advisories.
         "warnings": list(event.warnings),
     }
 
@@ -2532,7 +2700,7 @@ def _profile_switched_payload(event: ProfileSwitched, *, session_id: str) -> dic
         "skillNames": event.skill_names,
         "subAgentToolNames": event.sub_agent_tool_names,
         "memoryFiles": event.memory_files,
-        "runtimeDetails": jsonable_dataclass(event.runtime_details),
+        "runtimeDetails": _runtime_details_payload(event.runtime_details),
     }
 
 
@@ -2574,13 +2742,16 @@ def _mutation_payload(mutation: Any) -> dict[str, Any]:
 def _diff_entry_payload(tracker: Any, path: str, diff: FileHashDiff) -> dict[str, Any]:
     before_bytes = tracker.store.read_blob(diff.before) if diff.before else None
     after_bytes = tracker.store.read_blob(diff.after) if diff.after else None
+    missing_blob = (diff.before is not None and before_bytes is None) or (
+        diff.after is not None and after_bytes is None
+    )
     is_binary = bool(
         (before_bytes and EncodingDetector.looks_binary(before_bytes))
         or (after_bytes and EncodingDetector.looks_binary(after_bytes))
     )
-    before_text = "" if before_bytes is None or is_binary else decode_bytes(before_bytes)
-    after_text = "" if after_bytes is None or is_binary else decode_bytes(after_bytes)
-    return {
+    before_text = "" if missing_blob or before_bytes is None or is_binary else decode_bytes(before_bytes)
+    after_text = "" if missing_blob or after_bytes is None or is_binary else decode_bytes(after_bytes)
+    payload: dict[str, Any] = {
         "path": path,
         "operation": _operation_from_hashes(diff.before, diff.after),
         "beforeHash": diff.before,
@@ -2595,6 +2766,9 @@ def _diff_entry_payload(tracker: Any, path: str, diff: FileHashDiff) -> dict[str
         "contested": diff.contested,
         "inferred": diff.inferred,
     }
+    if missing_blob:
+        payload["contentUnavailable"] = True
+    return payload
 
 
 def _operation_from_hashes(before_hash: str | None, after_hash: str | None) -> str:

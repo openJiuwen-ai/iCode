@@ -29,6 +29,9 @@ class _FakeExecutor:
     def drain_batch_records(self) -> list[Any]:
         return []
 
+    def end_turn(self) -> None:
+        pass
+
     def drain_decisions(self) -> list[Any]:
         return []
 

@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from chrys.foundation.models.session_env import SessionEnvironment
@@ -187,6 +189,20 @@ def test_subshell_in_quotes_not_blocked() -> None:
     assert result.allowed
 
 
+def test_subshell_in_double_quotes_blocked() -> None:
+    f = ShellCommandFilter(allow_subshells=False)
+    assert not f.validate('echo "$(whoami)"').allowed
+    assert not f.validate('echo "`whoami`"').allowed
+    assert not READONLY.validate('echo "$(rm -rf /)"').allowed
+    assert not READONLY.validate('echo "`rm -rf /`"').allowed
+    assert f.validate(r'echo "\$(literal)"').allowed
+    assert f.validate('Write-Output "line1`nline2"', shell_name="pwsh").allowed
+    assert f.validate('Write-Output "line1`nline2"', shell_name="powershell").allowed
+    assert f.validate('Write-Output "`$(literal)"', shell_name="pwsh").allowed
+    assert not f.validate('Write-Output "$(Remove-Item foo)"', shell_name="pwsh").allowed
+    assert f.validate('echo "$(literal)"', shell_name="cmd").allowed
+
+
 # ──────────────────── Predefined presets ──────────────────────────────
 
 
@@ -259,6 +275,25 @@ async def test_execute_without_filter() -> None:
     assert "unrestricted" in result
 
 
+async def test_execute_forwards_shell_name_to_command_filter(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = SessionEnvironment.capture()
+    shell = ShellTools(
+        runtime,
+        command_filter=ShellCommandFilter(whitelist=frozenset({"Write-Output"}), allow_subshells=False),
+    )
+    monkeypatch.setattr(shell, "_shell", SimpleNamespace(name="pwsh", path="pwsh", args=("-Command",), version=""))
+
+    async def _fake_run(*_args: object, **_kwargs: object) -> str:
+        return "line1\nline2\n[exit_code: 0]"
+
+    monkeypatch.setattr(shell, "_run", _fake_run)
+    allowed = await shell.execute('Write-Output "line1`nline2"', reason="test")
+    assert "[exit_code: 0]" in allowed
+
+    blocked = await shell.execute('Write-Output "$(Remove-Item foo)"', reason="test")
+    assert "blocked" in blocked.lower()
+
+
 # ──────────────────── Safe read-only detection ──────────────────────────
 
 
@@ -269,8 +304,6 @@ async def test_execute_without_filter() -> None:
         "rg --pre=./x.sh -e y .",
         "rg --pre$IFS./x.sh -e y .",
         "rg -n foo .",
-        "less README.md",
-        "more README.md",
         "tree -o out .",
         "date -s 2020-01-01",
         "hostname evil",
@@ -388,6 +421,11 @@ def test_safe_readonly_allows_readonly_git() -> None:
     assert is_safe_readonly_command("git branch --show-current")
     assert is_safe_readonly_command("git branch --list 'feature/*'")
     assert is_safe_readonly_command("git tag --list 'v*'")
+    assert is_safe_readonly_command("git tag --sort -v:refname")
+    assert is_safe_readonly_command("git tag -l --sort -v:refname 'v*'")
+    assert is_safe_readonly_command("git tag --format '%(refname:short)'")
+    assert is_safe_readonly_command("git tag --sort=-v:refname")
+    assert is_safe_readonly_command("git tag --format='%(refname:short)'")
     assert is_safe_readonly_command("git remote -v")
     assert is_safe_readonly_command("git stash list")
     assert is_safe_readonly_command("git stash show --stat")
@@ -411,6 +449,11 @@ def test_safe_readonly_rejects_mutating_git() -> None:
     assert not is_safe_readonly_command("git tag v1.0.0")
     assert not is_safe_readonly_command("git tag --list -d v1.0.0")
     assert not is_safe_readonly_command("git tag --list -f v1.0.0")
+    assert not is_safe_readonly_command("git tag --sort")
+    assert not is_safe_readonly_command("git tag --format")
+    assert not is_safe_readonly_command("git tag --format -l v1.0.0")
+    assert not is_safe_readonly_command("git tag --sort -l v1.0.0")
+    assert not is_safe_readonly_command("git tag --format --list v1.0.0")
     assert not is_safe_readonly_command("git --no-pager diff -- src/chrys/service/tools/builtins/shell_filter.py")
     assert not is_safe_readonly_command("git show HEAD")
     assert not is_safe_readonly_command("git log -p -1")
@@ -574,19 +617,46 @@ def test_safe_readonly_allows_ruff_check_only() -> None:
     assert not is_safe_readonly_command("ruff check --fix src")
     assert not is_safe_readonly_command("ruff check --fix-only src")
     assert not is_safe_readonly_command("ruff check --add-noqa src")
+    assert not is_safe_readonly_command("ruff check --no-cache --no-fix --add-ignore src")
+    assert not is_safe_readonly_command("ruff check --no-cache --no-fix --add-ignore=reason src")
     assert not is_safe_readonly_command("ruff check --output-file report.txt src")
     assert not is_safe_readonly_command("ruff format src")
+    assert is_safe_readonly_command("ruff format --check --no-cache -- src")
+    assert is_safe_readonly_command("ruff format --diff --no-cache -- src")
+    assert not is_safe_readonly_command("ruff format src -- --check")
+    assert not is_safe_readonly_command("ruff format src -- --diff")
+    assert not is_safe_readonly_command("ruff format -- --check src")
 
 
 def test_safe_readonly_allows_pip_readonly_inspection() -> None:
     assert is_safe_readonly_command("pip list")
+    assert is_safe_readonly_command("pip list --local")
+    assert is_safe_readonly_command("pip list -l")
+    assert is_safe_readonly_command("pip list --no-index -f ./local")
+    assert is_safe_readonly_command("pip list --no-index -f./local")
+    assert is_safe_readonly_command("pip list --no-index -lf./local")
+    assert is_safe_readonly_command("pip list -ihttps://example.org/simple")
     assert is_safe_readonly_command("pip list --format=json")
     assert is_safe_readonly_command("pip show chrys")
     assert is_safe_readonly_command("pip freeze")
+    assert is_safe_readonly_command("pip freeze --local")
     assert not is_safe_readonly_command("pip list --outdated")
     assert not is_safe_readonly_command("pip list --out")
     assert not is_safe_readonly_command("pip list --upt")
+    assert not is_safe_readonly_command("pip list -o")
+    assert not is_safe_readonly_command("pip list -u")
+    assert not is_safe_readonly_command("pip list -lo")
+    assert not is_safe_readonly_command("pip list -lu")
+    assert not is_safe_readonly_command("pip list -vo")
     assert not is_safe_readonly_command("pip list -ou")
+    assert not is_safe_readonly_command("pip list --no-index -of./local")
+    assert not is_safe_readonly_command("pip list --log /tmp/pip.log")
+    assert not is_safe_readonly_command("pip list --log=/tmp/pip.log")
+    assert not is_safe_readonly_command("pip list --log-file=/tmp/pip.log")
+    assert not is_safe_readonly_command("pip list --log-f=/tmp/pip.log")
+    assert not is_safe_readonly_command("pip list --local-log=/tmp/pip.log")
+    assert not is_safe_readonly_command("pip freeze --log /tmp/pip.log")
+    assert not is_safe_readonly_command("pip show --log-file /tmp/pip.log chrys")
     assert not is_safe_readonly_command("pip install chrys")
 
 
@@ -832,6 +902,21 @@ def test_safe_readonly_rejects_xargs_with_executing_commands() -> None:
     assert not is_safe_readonly_command("find . -name '*.py' | xargs python3 script.py")
 
 
+def test_safe_readonly_rejects_xargs_optional_arg_long_options_without_equals() -> None:
+    assert is_safe_readonly_command("find . -name '*.py' | xargs --eof=EOF wc -l")
+    assert is_safe_readonly_command("find . -name '*.py' | xargs --replace={} wc -l {}")
+    assert is_safe_readonly_command("find . -name '*.py' | xargs --max-lines=1 wc -l")
+    assert is_safe_readonly_command("find . -name '*.py' | xargs -E EOF wc -l")
+    assert is_safe_readonly_command("find . -name '*.py' | xargs -I {} wc -l {}")
+    assert is_safe_readonly_command("find . -name '*.py' | xargs -L 1 wc -l")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --eof sh")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --eof sh cat")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --replace sh")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --replace sh cat")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --max-lines sh")
+    assert not is_safe_readonly_command("find . -name '*.py' | xargs --max-lines python3 cat")
+
+
 def test_safe_readonly_rejects_file_commands() -> None:
     assert not is_safe_readonly_command("file README.md")
     assert not is_safe_readonly_command("file -C -m magic")
@@ -864,3 +949,93 @@ def test_safe_readonly_rejects_empty() -> None:
 
 def test_safe_readonly_rejects_whitespace() -> None:
     assert not is_safe_readonly_command("   ")
+
+
+def test_safe_readonly_requires_global_no_optional_locks_for_git_status() -> None:
+    assert is_safe_readonly_command("git --no-optional-locks status")
+    assert is_safe_readonly_command("git -C repo --no-optional-locks status")
+    assert not is_safe_readonly_command("git status -- --no-optional-locks")
+    assert not is_safe_readonly_command("git -C --no-optional-locks status")
+
+
+def test_safe_readonly_restricts_git_rev_list_options() -> None:
+    assert is_safe_readonly_command("git rev-list --count HEAD")
+    assert is_safe_readonly_command("git rev-list --first-parent -n 10 HEAD")
+    assert is_safe_readonly_command("git rev-list --max-count=5 --reverse HEAD")
+    assert is_safe_readonly_command("git rev-list -5 HEAD -- src")
+    assert not is_safe_readonly_command("git rev-list --output=/tmp/out.txt HEAD")
+    assert not is_safe_readonly_command("git rev-list --output /tmp/out.txt HEAD")
+    assert not is_safe_readonly_command("git rev-list --out=/tmp/out.txt HEAD")
+    assert not is_safe_readonly_command("git rev-list -p --ext-diff HEAD")
+    assert not is_safe_readonly_command("git rev-list --textconv HEAD")
+
+
+def test_safe_readonly_rejects_uniq_output_after_double_dash() -> None:
+    assert is_safe_readonly_command("uniq -- input.txt")
+    assert is_safe_readonly_command("uniq -c -- input.txt")
+    assert not is_safe_readonly_command("uniq -- input.txt output.txt")
+    assert not is_safe_readonly_command("uniq input.txt -- output.txt")
+    assert not is_safe_readonly_command("uniq input.txt --")
+    assert not is_safe_readonly_command("uniq input.txt -c")
+
+
+def test_safe_readonly_rejects_awk_variable_assignments() -> None:
+    assert is_safe_readonly_command("awk '{print $1}' file.txt")
+    assert is_safe_readonly_command("awk '{print $1}' ./FS=1")
+    assert not is_safe_readonly_command("awk '{print $1}' FS=: file.txt")
+    assert not is_safe_readonly_command("awk '{print $1}' OFS=,")
+    assert not is_safe_readonly_command("awk '{print $1}' 'FS=a\nb' file.txt")
+    assert not is_safe_readonly_command("awk '{print $1}' awk::FS=: file.txt")
+    assert not is_safe_readonly_command("awk '{print $1}' foo::bar=1 file.txt")
+    assert not is_safe_readonly_command("awk '{print $1}' 'foo::bar=a\nb' file.txt")
+
+
+def test_safe_readonly_rejects_git_config_name_only_without_read_action() -> None:
+    assert is_safe_readonly_command("git config --list --name-only")
+    assert is_safe_readonly_command("git config --get-regexp --name-only user")
+    assert not is_safe_readonly_command("git config --name-only user.name attacker")
+    assert not is_safe_readonly_command("git config --local --name-only core.fsmonitor /tmp/pwn")
+    assert not is_safe_readonly_command("git config --global --name-only core.editor /tmp/pwn")
+
+
+def test_safe_readonly_rejects_less_log_file_options() -> None:
+    assert is_safe_readonly_command("less README.md")
+    assert is_safe_readonly_command("less ~/README.md")
+    assert is_safe_readonly_command("less -N -S README.md")
+    assert is_safe_readonly_command("less -pfoo README.md")
+    assert is_safe_readonly_command("less -p foo README.md")
+    assert is_safe_readonly_command("less -N -p -O2 build.log")
+    assert is_safe_readonly_command("less -Np -O2 build.log")
+    assert is_safe_readonly_command("less -N --pattern -O2 build.log")
+    assert is_safe_readonly_command("less -- -o")
+    assert is_safe_readonly_command('less -- "$file"')
+    assert not is_safe_readonly_command("less -o /tmp/out.log README.md")
+    assert not is_safe_readonly_command("less -O /tmp/out.log README.md")
+    assert not is_safe_readonly_command("less -No /tmp/out.log README.md")
+    assert not is_safe_readonly_command("less -o/tmp/out.log README.md")
+    assert not is_safe_readonly_command("less -p-O2 -o /tmp/out.log build.log")
+    assert not is_safe_readonly_command("less -N --pattern=-O2 -o /tmp/out.log build.log")
+    assert not is_safe_readonly_command("less --log-file=/tmp/out.log README.md")
+    assert not is_safe_readonly_command("less --LOG-FILE /tmp/out.log README.md")
+    assert not is_safe_readonly_command("less --log-f=/tmp/out.log README.md")
+    assert not is_safe_readonly_command("less $OPTS README.md")
+    assert not is_safe_readonly_command('less "$OPTS" README.md')
+
+
+def test_safe_readonly_rejects_printf_variable_assignment() -> None:
+    assert is_safe_readonly_command("printf '%s\\n' hello")
+    assert is_safe_readonly_command("printf '%s\\n' \"$value\"")
+    assert is_safe_readonly_command("printf '%s\\n' -v")
+    assert is_safe_readonly_command("printf -- -v")
+    assert is_safe_readonly_command('printf -- "$value"')
+    assert not is_safe_readonly_command("printf -v PATH /tmp/evil && ls")
+    assert not is_safe_readonly_command("printf -vPATH /tmp/evil && ls")
+    assert not is_safe_readonly_command("printf $FMT PATH /tmp/evil")
+    assert not is_safe_readonly_command('printf "$FMT" PATH /tmp/evil')
+
+
+def test_leading_ampersand_does_not_bypass_blacklist() -> None:
+    flt = ShellCommandFilter(blacklist=frozenset({"rm"}))
+    result = flt.validate("& rm -rf foo")
+    assert not result.allowed
+    assert "rm" in (result.reason or "")

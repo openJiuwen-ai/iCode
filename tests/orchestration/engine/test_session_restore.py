@@ -889,6 +889,73 @@ async def test_session_restore_live_profile_fallback_is_sampled_after_transition
     assert stubbed.start_calls == [(new_profile, "restore")]
 
 
+@pytest.mark.parametrize("mode", ["cold", "rollback", "explicit"])
+async def test_saved_native_agent_name_can_look_like_a_plugin_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from chrys.service.mutations.snapshot_files import SnapshotAgent
+
+    profile = _profile("agent_0123456789abcdef01234567")
+    profile.id = "native-reviewer"
+    store = JsonFileStateStore(tmp_path)
+    await _seed_restorable_session(store, agent_profile=profile.name, agent_profile_id=profile.id)
+    engine = assemble_agent_engine(
+        EventBus(), settings=Settings(), state_store=store, agent_registry=_registry(_profile(), profile)
+    )
+    engine.session.surface = SessionSurface.TUI
+    stubbed = stub_engine_lifecycle(monkeypatch, engine)
+    event = SessionRestore(session_id="restore_me", profile_name=profile.name if mode == "explicit" else "")
+    try:
+        if mode == "rollback":
+            await engine.lifecycle.check_rollback_bindings(SnapshotAgent(profile.name, profile.id, ""))
+            await engine.lifecycle.on_session_restore(event, for_rollback=True)
+        else:
+            await engine.on_session_restore(event)
+    finally:
+        engine.session.guard.release()
+
+    if mode == "explicit":
+        # An explicitly requested plugin ID must never fall back to a matching native name.
+        assert not stubbed.start_calls
+        assert event.result is not None and isinstance(event.result.error, Error)
+        assert event.result.error.code == "requested_agent_profile_unresolved"
+    else:
+        assert stubbed.start_calls == [(profile, "restore")]
+
+
+@pytest.mark.parametrize("mode", ["cold", "rollback"])
+async def test_missing_native_agent_cannot_be_replaced_by_plugin_with_same_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from chrys.service.mutations.snapshot_files import SnapshotAgent
+    from chrys.service.plugins import runtime
+    from chrys.service.profiles.agents.schema import BoundAgentProfile
+
+    plugin = BoundAgentProfile(name="acme/review-kit:agent/reviewer", id="agent_" + "a" * 24, binding="review")
+    current = _profile("Code")
+    agents = _registry(current)
+    agents.managed[plugin.name] = plugin
+    store = JsonFileStateStore(tmp_path)
+    await _seed_restorable_session(store, agent_profile="Deleted", agent_profile_id=plugin.id)
+    engine = assemble_agent_engine(EventBus(), settings=Settings(), state_store=store, agent_registry=agents)
+    engine.session.surface = SessionSurface.TUI
+    engine.session.agent_profile = current
+    stubbed = stub_engine_lifecycle(monkeypatch, engine)
+    event = SessionRestore(session_id="restore_me")
+    try:
+        if mode == "rollback":
+            check = create_autospec(runtime.check_session_profiles)
+            monkeypatch.setattr(runtime, "check_session_profiles", check)
+            await engine.lifecycle.check_rollback_bindings(SnapshotAgent("Deleted", plugin.id, ""))
+            assert check.call_args.args[1] is current
+            await engine.lifecycle.on_session_restore(event, for_rollback=True)
+        else:
+            await engine.on_session_restore(event)
+    finally:
+        engine.session.guard.release()
+    assert stubbed.start_calls == [(current, "restore")]
+
+
 async def test_session_restore_resolves_saved_agent_by_id_after_rename(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

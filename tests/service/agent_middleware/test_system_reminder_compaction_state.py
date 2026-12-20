@@ -10,7 +10,6 @@ import logging
 from contextvars import Context
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -35,7 +34,7 @@ from chrys.service.context.compaction.spill import (
     NOTE_RECORD_TOOL_NAME,
     SpillQuota,
 )
-from tests.support.reminder_calls import enrich_call
+from tests.support.reminder_calls import enrich_call, establish_request
 from tests.support.reminder_stack import reminder_pair
 
 
@@ -258,23 +257,19 @@ class TestRefreshLastWordsReminder:
         original = _user("please do X")
         compacting = ChatContext(client=None, messages=[original], options=None)
 
-        async def _deliver_compact_and_send() -> None:
-            # The compacting call was enriched and delivered before the note
-            # existed; Phase 4 then sets it and refreshes the outgoing message
-            # before the provider request delivers it again.
-            for observer in compacting.request_message_observers:
-                observer(compacting.messages)
+        async def refresh(messages: list[Message]) -> list[Message]:
             lw.set_last_words("[phase4 note]")
-            assert mw.refresh_last_words_reminder(compacting.messages) == 0
-            for observer in compacting.request_message_observers:
-                observer(compacting.messages)
+            assert mw.refresh_last_words_reminder(messages) == 0
+            return messages
+
+        async def _deliver_compact_and_send() -> None:
+            await establish_request(compacting, prepare=refresh)
 
         await mw.process(compacting, _deliver_compact_and_send)
         next_call = ChatContext(client=None, messages=[original], options=None)
 
         async def _send() -> None:
-            for observer in next_call.request_message_observers:
-                observer(next_call.messages)
+            await establish_request(next_call)
 
         await mw.process(next_call, _send)
         refreshed = compacting.messages[0]
@@ -633,12 +628,14 @@ class TestDroppedRecordCatalogPointer:
         mw.prepare_turn()
         context = ChatContext(client=None, messages=[_user("continue")], options=None)
 
-        async def _deliver_and_refresh() -> None:
-            for observer in context.request_message_observers:
-                observer(context.messages)
+        async def refresh(messages: list[Message]) -> list[Message]:
             lw.set_last_words("[turn two note]")
             lw.append_manifest([_manifest_entry(2)])
-            assert mw.refresh_last_words_reminder(cast("list[Message]", context.messages)) == 0
+            assert mw.refresh_last_words_reminder(messages) == 0
+            return messages
+
+        async def _deliver_and_refresh() -> None:
+            await establish_request(context, prepare=refresh)
 
         await mw.process(context, _deliver_and_refresh)
 

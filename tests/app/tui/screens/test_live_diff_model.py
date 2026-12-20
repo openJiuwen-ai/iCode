@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 
 from chrys.app.tui.screens.diff import DiffFileEntry
 from chrys.app.tui.screens.main.live_diff import (
@@ -14,6 +15,8 @@ from chrys.app.tui.screens.main.live_diff import (
     merge_live_mutation,
     mutation_op_for_live_op,
 )
+from chrys.app.tui.util.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED
+from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.types import MutationOp, MutationSource
 
 
@@ -302,3 +305,59 @@ def test_merge_live_entries_into_all_keeps_skipped_create_then_skipped_modify() 
     assert len(merged) == 1
     assert merged[0].operation is MutationOp.CREATE
     assert merged[0].content_omitted == "too_large"
+
+
+def test_omitted_live_diff_does_not_claim_it_retained_before_text() -> None:
+    live = replace(_live("before", "", "modify"), after_missing=True)
+    [entry] = build_live_diff_entries({"/repo/x": live}, "/repo")
+
+    assert entry.content_omitted == CONTENT_OMITTED_BACKUP_REMOVED
+    assert entry.before_text == ""
+    assert not entry.before_available
+
+
+def test_merge_can_recover_an_unloaded_start_endpoint(tmp_path: Path) -> None:
+    store = SnapshotStore(tmp_path)
+    saved = store.save_data_as_blob(b"initial")
+    assert saved.content_hash is not None
+    old = _entry("/repo/x", "", "", before_hash=saved.content_hash)
+    live = replace(_live("", "final", "modify", before_hash="missing"), before_missing=True)
+    live_entries = build_live_diff_entries({old.path: live}, "/repo")
+    [merged] = merge_live_entries_into_all([old], live_entries, live_mutations={old.path: live}, store=store)
+
+    assert merged.before_text == "initial"
+    assert merged.after_text == "final"
+    assert merged.before_available
+    assert merged.content_omitted == ""
+
+
+def test_merge_live_mutation_preserves_create_and_delete_across_text_binary_transitions() -> None:
+    created_text = _live("", "0", "create", bytes_changed=True, after_hash="hash-text")
+    became_binary = _live("0", "", "modify", bytes_changed=True, before_hash="hash-text", content_omitted="binary")
+
+    net_create = merge_live_mutation(created_text, became_binary)
+    assert net_create is not None
+    assert net_create.operation == "create"
+    assert net_create.bytes_changed is True
+    assert net_create.content_omitted == "binary"
+    create_entries = build_live_diff_entries({"/repo/a.bin": net_create}, "/repo")
+    assert len(create_entries) == 1
+    assert create_entries[0].operation is MutationOp.CREATE
+
+    original_binary = _live("", "0", "modify", bytes_changed=True, after_hash="hash-text", content_omitted="binary")
+    deleted_after_text = _live("0", "", "delete", bytes_changed=True, before_hash="hash-text")
+
+    net_delete = merge_live_mutation(original_binary, deleted_after_text)
+    assert net_delete is not None
+    assert net_delete.operation == "delete"
+    assert net_delete.bytes_changed is True
+    assert net_delete.content_omitted == "binary"
+    delete_entries = build_live_diff_entries({"/repo/b.bin": net_delete}, "/repo")
+    assert len(delete_entries) == 1
+    assert delete_entries[0].operation is MutationOp.DELETE
+
+    empty_create = _live("", "", "create", bytes_changed=True)
+    empty_delete = _live("", "", "delete", bytes_changed=True)
+    assert merge_live_mutation(empty_create, empty_delete) is None
+    assert len(build_live_diff_entries({"/repo/empty-new": empty_create}, "/repo")) == 1
+    assert len(build_live_diff_entries({"/repo/empty-old": empty_delete}, "/repo")) == 1

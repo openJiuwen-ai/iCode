@@ -812,8 +812,12 @@ async def _freeze_then_build_a_tool_turn(app: _ToolGroupGcApp, pilot: Pilot[None
     )
     await panel.add_user_message("tools")
     await panel.add_tool_start("tool1", "plain_tool", "", args={"value": 1})
+    group = panel.query_one(ToolGroup)
+    open_process_for(group)
+    group.collapsed = False
+    await group.wait_for_replay_content()
     await panel.add_tool_result("tool1", "plain_tool", "done", 10)
-    return panel.query_one(ToolGroup)
+    return group
 
 
 async def _collapse_and_drain_prune(group: ToolGroup, pilot: Pilot[None]) -> None:
@@ -914,6 +918,7 @@ async def test_frozen_completed_tool_subtree_dies_on_its_idle_full_reclaim() -> 
         await panel.add_tool_start("tool1", "plain_tool", "", args={"value": 1})
         open_process_for(panel.query(ToolGroup).last())
         panel.query(ToolGroup).last().collapsed = False
+        await panel.query(ToolGroup).last().wait_for_replay_content()
         await panel.add_tool_result("tool1", "plain_tool", "done", 10)
         group = panel.query_one(ToolGroup)
         descendant_ref = _tool_call_weakref(group, "tool1")

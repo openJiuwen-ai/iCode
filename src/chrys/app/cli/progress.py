@@ -62,6 +62,7 @@ from chrys.foundation.events.types import (
     InvocationContentDelta,
     InvocationContentFinished,
     InvocationContextPressure,
+    InvocationContextUpdate,
     InvocationEvent,
     InvocationMessage,
     InvocationPaused,
@@ -416,6 +417,9 @@ class InvocationActivity:
                     self._compaction_failed(lead, event.failure_reason)
             case InvocationCompactionCommitted():
                 self._status(lead, "Conversation compacted", nested=nested)
+            case InvocationContextUpdate():
+                if event.display:
+                    self._writer.line(lead, (_scalar(event.extension_id), _DIM), " · ", _scalar(event.display))
             case InvocationContextPressure():
                 message = self._render(context_pressure_message(event.reason, source=event.source))
                 self._writer.warning(message, lead=lead)

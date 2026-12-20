@@ -132,6 +132,7 @@ class _Executor:
         self.was_interrupted = False
         self.last_error = None
         self.partial_answer = ()
+        self.pending_continuation_token = None
         self.service_session_id = ""
         self.running = False
         self.on_resume = None
@@ -139,10 +140,17 @@ class _Executor:
         self.input_properties: dict[str, object] | None = None
         self.trajectory_context = None
         self.opening_item_ids: list[str | None] = []
+        self.guidance_refs: tuple[str | None, ...] = ()
         self.reset_counter_calls: list[bool] = []
+
+    def finish_interrupted_context(self, *, retained: bool) -> None:
+        pass
 
     def set_opening_item_id(self, item_id: str | None) -> None:
         self.opening_item_ids.append(item_id)
+
+    def bind_guidance(self, turn_id: str, refs: list[str | None]) -> None:
+        self.guidance_refs = tuple(refs)
 
     def set_user_message(self, text: str) -> None:
         self.user_messages.append(text)
@@ -164,6 +172,9 @@ class _Executor:
         self.resume_texts.append(request)
         if self.on_resume is not None:
             self.on_resume()
+
+    def end_turn(self) -> None:
+        pass
 
     def drain_decisions(self) -> list[object]:
         return []
@@ -198,6 +209,9 @@ class _History:
         self.tags: list[tuple[str, str]] = []
         self._input_history = SessionHistoryManager()
         self._input_history.bind({"messages": messages})
+
+    def retry_shortcut_pin(self) -> object:
+        return self._input_history.retry_shortcut_pin()
 
     def ensure_user_message(
         self,
@@ -288,6 +302,9 @@ class _Reminder:
 
     async def refresh_extension_context(self, prompt: str, *, keep: bool = False) -> tuple[()]:
         return ()
+
+    def reapply_confirmed_deliveries(self, messages: Sequence[Message]) -> None:
+        pass
 
     def take_undelivered_file_change(self) -> str | None:
         return None
@@ -415,10 +432,23 @@ class TestRetryLifecycleApprovalContext:
             {"usage": {"input_token_count": 7}, "preserve_last_words": True, "preserve_turn_reminders": True}
         ]
 
+    async def test_accepted_retry_delivers_its_own_note_reminders(self) -> None:
+        middleware, _ = reminder_pair()
+        host = _Host([Message("user", ["original request"])], reminder_middleware=middleware)
+        observed: list[str] = []
+        host.current.loaded.bindings.on_resume = lambda: observed.extend(middleware._build_reminders())
+
+        await run_retry(host, RetryInput("retry note", hook_reminders=("note reminder",)))
+
+        assert observed.count("note reminder") == 1
+
     @pytest.mark.parametrize("sent", [True, False], ids=["sent", "stopped-before-sending"])
     async def test_a_failed_guided_retry_keeps_its_note_as_it_went_out(self, sent: bool) -> None:
         """Guidance history has not stored is kept flagged, under its pass's item, with the reminders it carried."""
-        host = _Host([Message("user", ["original request"]), Message("assistant", ["work"])])
+        host = _Host(
+            [Message("user", ["original request"]), Message("assistant", ["work"])],
+            reminder_middleware=SystemReminderMiddleware(),
+        )
         executor = host.current.loaded.bindings
         reminders = [{"kind": "event", "text": "Hook: tests are red"}]
 
@@ -436,6 +466,8 @@ class TestRetryLifecycleApprovalContext:
         assert HistoryMarkerKind.INJECTED_KEY not in opener.additional_properties
         assert (note.text, note.additional_properties[HistoryMarkerKind.INJECTED_KEY]) == ("original request", True)
         assert read_analytics_item_id(note.additional_properties) == executor.opening_item_ids[-1] is not None
+        # This historical turn lacks a registered opener. The note alone cannot authorize a baseline.
+        assert executor.guidance_refs == (None, executor.opening_item_ids[-1])
         assert note.additional_properties.get(HistoryMarkerKind.SYSTEM_REMINDERS_KEY) == (reminders if sent else None)
 
     @pytest.mark.parametrize(

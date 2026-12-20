@@ -154,7 +154,7 @@ def project_agent_transcript(envelope: dict[str, Any]) -> PersistedSubAgentTrans
         return None
     profile_name = _profile_name(meta)
     status = meta.get("status")
-    terminal_audit = status in _TERMINAL_AUDIT_STATUSES
+    terminal_audit = isinstance(status, str) and status in _TERMINAL_AUDIT_STATUSES
     completed_successfully = status == "completed"
     runner = meta.get("runner")
     if runner == "kernel":
@@ -163,7 +163,7 @@ def project_agent_transcript(envelope: dict[str, Any]) -> PersistedSubAgentTrans
             return None
         if not isinstance(state.get("messages"), list):
             return None
-        canonical = _complete_kernel_messages(
+        canonical = complete_kernel_messages(
             state,
             occurrence_identity=meta.get("transcript_occurrence_identity"),
         )
@@ -243,10 +243,14 @@ def _acp_successful_attempt_updates(raw_updates: Any, *, successful_attempt: Any
     """
     if type(successful_attempt) is not int or successful_attempt <= 0 or not isinstance(raw_updates, list):
         return []
-    return [item for item in raw_updates if isinstance(item, dict) and item.get("attempt") == successful_attempt]
+    return [
+        item
+        for item in raw_updates
+        if isinstance(item, dict) and type(item.get("attempt")) is int and item.get("attempt") == successful_attempt
+    ]
 
 
-def _complete_kernel_messages(
+def complete_kernel_messages(
     state: dict[str, Any],
     *,
     occurrence_identity: Any = None,
@@ -497,6 +501,8 @@ def _acp_messages(raw_updates: Any, *, terminal_audit: bool = False) -> list[dic
         if not isinstance(update, dict):
             continue
         kind = update.get("sessionUpdate")
+        if not isinstance(kind, str):
+            continue
         if kind == ACP_ANSWER_WITHDRAWN_UPDATE:
             # A retry withdrew the answer its attempt showed after its last card, to ask for it again.
             flush_text()

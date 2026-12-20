@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterable
@@ -154,6 +155,11 @@ def resolve_profile_selector(profiles: Iterable[AgentProfile], selector: str) ->
     if not raw:
         return None
     candidates = list(profiles)
+    if is_managed_agent_selector(raw):
+        from chrys.service.profiles.agents.schema import BoundAgentProfile
+
+        # A stale plugin selector must never resolve to a native display name.
+        candidates = [p for p in candidates if isinstance(p, BoundAgentProfile) and p.binding]
     id_matches = _profile_id_matches(candidates, raw)
     if len(id_matches) == 1:
         return id_matches[0]
@@ -201,6 +207,7 @@ class AgentProfileRegistry:
 
     def __init__(self) -> None:
         self._profiles: dict[str, AgentProfile] = {}
+        self.managed: dict[str, AgentProfile] = {}
         self._builtin_profiles: dict[str, AgentProfile] = {}
         self._user_dir: Path | None = None
         self.sources: dict[Path, str] = {}
@@ -225,6 +232,7 @@ class AgentProfileRegistry:
     def reload_base(self) -> AgentProfileRegistry:
         """The builtins and host-injected profiles that survive a complete directory scan."""
         view = AgentProfileRegistry()
+        view.managed = self.managed.copy()
         view._user_dir = self._user_dir
         view.prompt_backups = self.prompt_backups.copy()
         view._builtin_profiles = self._builtin_profiles.copy()
@@ -345,15 +353,24 @@ class AgentProfileRegistry:
 
     def get(self, name: str) -> AgentProfile | None:
         """Get a registered agent profile by name."""
-        return self._profiles.get(name)
+        return self.managed.get(name) or self._profiles.get(name)
 
-    def get_by_id(self, profile_id: str, *, disambiguating_name: str = "") -> AgentProfile | None:
+    def get_native_profile(self, name: str, profile_id: str) -> AgentProfile | None:
+        """Use the recorded native ID when available, otherwise the exact legacy name."""
+        if not profile_id:
+            return self._profiles.get(name)
+        return self.get_by_id(profile_id, disambiguating_name=name, include_managed=False)
+
+    def get_by_id(
+        self, profile_id: str, *, disambiguating_name: str = "", include_managed: bool = True
+    ) -> AgentProfile | None:
         """Get a profile by stable id, using an exact name only to break an id tie.
 
         A missing id never falls back to the name: that would let a deleted
         profile silently adopt a different agent whose name was later reused.
         """
-        matches = _profile_id_matches(self._profiles.values(), profile_id)
+        candidates = self.list_profiles(include_sub_agent_only=True, include_managed=include_managed)
+        matches = _profile_id_matches(candidates, profile_id)
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1 and disambiguating_name:
@@ -376,20 +393,25 @@ class AgentProfileRegistry:
         name, then case-insensitive display name. Ambiguous display/name matches
         return ``None`` so callers can ask the user to disambiguate with an id.
         """
-        return resolve_profile_selector(self._profiles.values(), selector)
+        return resolve_profile_selector(self.list_profiles(include_sub_agent_only=True), selector)
 
     def list_names(self) -> list[str]:
         """List names of all registered agent profiles."""
-        return list(self._profiles.keys())
+        return [*self._profiles, *self.managed]
 
-    def list_profiles(self, *, include_sub_agent_only: bool = False) -> list[AgentProfile]:
+    def list_profiles(
+        self, *, include_sub_agent_only: bool = False, include_managed: bool = True
+    ) -> list[AgentProfile]:
         """List registered agent profiles.
 
         Args:
+            include_managed: Set to False for native profile editors.
             include_sub_agent_only: If False (default), excludes profiles marked
                 ``sub_agent_only=True``.  Pass True to include all profiles.
         """
         profiles = list(self._profiles.values())
+        if include_managed:
+            profiles.extend(self.managed.values())
         if not include_sub_agent_only:
             profiles = [p for p in profiles if not p.sub_agent_only]
         return profiles
@@ -916,12 +938,42 @@ class AgentProfileRegistry:
 
         self.load_builtins()
         profiles = ProfileReload(self, None)
-        profiles.scan()
+        profiles.scan(generate_agent_ids=False)
         # The scan reads the real user directory even though the base view has no
         # explicit one; keeping it lets a later miss name the file that failed to parse.
         if profiles.agents is not None:
             self._user_dir = profiles.agents.directory
         profiles.install()
+
+
+def is_managed_agent_name(name: str) -> bool:
+    """Resolved plugin names are qualified routes. Native names can look like plugin IDs."""
+    return ":agent/" in name.casefold()
+
+
+def is_managed_agent_selector(selector: str) -> bool:
+    """Plugin roots can be named by qualified route or by their source-specific profile ID."""
+    folded = selector.strip().casefold()
+    return ":agent/" in folded or re.fullmatch(r"agent_[0-9a-f]{24}", folded) is not None
+
+
+def resolve_new_session_profile(
+    registry: AgentProfileRegistry, launch: AgentProfile | str, default_agent: str
+) -> AgentProfile | None:
+    """Resolve a known launch choice against the current public profiles."""
+    if isinstance(launch, str):
+        return resolve_launch_profile(registry, launch)
+    if is_managed_agent_name(launch.name):
+        # Neither a native ID collision nor a new source at the same route can take over this choice.
+        kept = registry.managed.get(launch.name)
+        if kept is not None and kept.id == launch.id and not kept.sub_agent_only:
+            return kept
+        fallback = resolve_launch_profile(registry, default_agent)
+        return fallback if fallback is not None and fallback.name != launch.name else None
+    kept = registry.get_native_profile(launch.name, launch.id)
+    if kept is not None and not kept.sub_agent_only:
+        return kept
+    return resolve_launch_profile(registry, default_agent)
 
 
 def resolve_launch_profile(registry: AgentProfileRegistry, preferred_name: str) -> AgentProfile | None:
@@ -939,6 +991,8 @@ def resolve_launch_profile(registry: AgentProfileRegistry, preferred_name: str) 
     if profile is not None:
         return profile
 
+    if is_managed_agent_selector(requested):
+        return None
     if requested != DEFAULT_AGENT_PROFILE:
         fallback = by_name.get(DEFAULT_AGENT_PROFILE)
         if fallback is not None:
@@ -949,6 +1003,8 @@ def resolve_launch_profile(registry: AgentProfileRegistry, preferred_name: str) 
             )
             return fallback
 
+    # A managed root is available only by explicit selection.
+    profiles = [p for p in profiles if ":agent/" not in p.name]
     if profiles:
         logger.warning(
             "Default agent profile %r is not usable as a launch profile, falling back to %r.",

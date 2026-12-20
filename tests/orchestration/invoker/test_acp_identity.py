@@ -211,21 +211,27 @@ async def test_acp_shell_preserves_hook_writer_and_parent_projection(
         expected_hook = "ok" if case in {"happy", "retry"} else "cancelled" if case == "cascade" else "failed"
         assert len(ends) == 1
         assert ends[0]["status"] == expected_hook
-        assert terminal["meta"]["status"] == ("completed" if expected_hook == "ok" else expected_hook)
-        assert terminal["acp_state"].get("successful_attempt") == (
-            2 if case == "retry" else 1 if case == "happy" else None
-        )
+        successful = case in {"happy", "error_prefix", "retry"}
+        status, error_code = {
+            "abort": ("failed", "sub_agent_aborted"),
+            "cascade": ("cancelled", "cascade_aborted"),
+            "empty": ("failed", "sub_agent_failed"),
+            "refusal": ("failed", "sub_agent_failed"),
+        }.get(case, ("completed", ""))
+        assert terminal["meta"]["status"] == status
+        assert terminal["meta"]["last_error"] == error_code
+        assert terminal["acp_state"].get("successful_attempt") == (2 if case == "retry" else 1 if successful else None)
         assert not list((engine.session.session_dir / "sub_agents" / "pending").glob("*.json"))
         assert tools._controllers == {}
         assert tools._total_active == 0
         if case != "cascade":
             results = [event for event in captured[InvocationToolCallResult] if event.origin.kind == "turn"]
             assert len(results) == 1
-            assert results[0].result == terminal["meta"]["result_preview"] or results[0].result.startswith(
-                terminal["meta"]["result_preview"]
-            )
+            assert terminal["meta"]["result_preview"] == (results[0].result if successful else "")
             if case == "error_prefix":
                 assert results[0].result.startswith("Error:")
                 assert results[0].metadata["failed"] is False
+                replay = await load_persisted_sub_agent_transcript(engine.session.session_dir, audit.name)
+                assert replay is not None and replay.represents_result_text(results[0].result)
     finally:
         await engine.shutdown()

@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Memory loader — reads ``MemoryConfig`` files/folders into a renderable system-prompt block.
+"""Memory loader — reads ``MemoryConfig`` files/folders into a memory block for system reminders.
 
 Resolves relative user-configured paths against the workspace cwd, accepts
 absolute paths for files and folders, filters to ``.md`` and ``.txt`` files,
@@ -8,8 +8,7 @@ scans folders breadth-first with hard bounds (``FOLDER_MAX_DEPTH``
 subdirectory levels, ``FOLDER_MAX_FILES`` files per folder, symlink cycle
 detection), decodes via
 :func:`chrys.foundation.text.encoding.decode_bytes`, and renders the combined content
-into a markdown block ready for injection by
-:class:`chrys.service.context.providers.memory.MemoryProvider`.  Each
+into a memory block. Each
 physical file loads at most once — explicit file entries win over
 folder-discovered duplicates.
 
@@ -30,10 +29,12 @@ from pathlib import Path
 
 from chrys.foundation.events.types import Warning
 from chrys.foundation.i18n import msg
-from chrys.foundation.models.workspace import path_identity
+from chrys.foundation.models.workspace import control_chars_as_spaces, path_identity
+from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.platform.paths import is_absolute_path as _is_absolute_path
 from chrys.foundation.text.encoding import decode_bytes
-from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
+from chrys.foundation.text.tokenizer import TOKEN_UNITS_PER_TOKEN, MixedLanguageTokenizer
+from chrys.service.context.reminder_text import escape_system_reminder_tags
 from chrys.service.profiles.agents.schema import MemoryConfig
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,8 @@ class MemoryContent:
     """Result of :func:`load_memory_content`.
 
     ``text`` is the rendered markdown block (empty when nothing was loaded).
+    ``token_count`` estimates that block after reminder-tag escaping, excluding
+    the surrounding reminder envelope.
     ``loaded_files`` and ``skipped_files`` are workspace-cwd-relative paths
     for workspace-contained files, or absolute paths for files loaded via
     absolute file/folder entries outside the workspace.
@@ -187,8 +190,14 @@ def load_memory_content(
     # rendered pieces in a list and join at the end to avoid quadratic
     # string concatenation, but token-count each piece as it's added.
     tokenizer = MixedLanguageTokenizer()
+
+    def _memory_units(text: str) -> int:
+        # Budget the body as delivered, keeping the original Markdown for replay.
+        return tokenizer.count_token_units(escape_system_reminder_tags(text))
+
     pieces: list[str] = [_HEADER]
-    token_count = tokenizer.count_tokens(_HEADER)
+    units = _memory_units(_HEADER)
+    cap_units = token_cap * TOKEN_UNITS_PER_TOKEN
     loaded: list[str] = []
     loaded_by_source: dict[str, list[str]] = {}
     skipped: list[str] = []
@@ -196,14 +205,14 @@ def load_memory_content(
 
     def _try_add(section: str, rel_path: str, source: str) -> bool:
         """Add a section if it fits the cap.  Return False on overflow."""
-        nonlocal token_count, truncated
-        section_tokens = tokenizer.count_tokens(section)
-        if token_count + section_tokens > token_cap:
+        nonlocal units, truncated
+        section_units = _memory_units(section)
+        if units + section_units > cap_units:
             truncated = True
             skipped.append(rel_path)
             return False
         pieces.append(section)
-        token_count += section_tokens
+        units += section_units
         loaded.append(rel_path)
         loaded_by_source.setdefault(source or rel_path, []).append(rel_path)
         return True
@@ -229,14 +238,14 @@ def load_memory_content(
         # The folder header itself is cheap; include it eagerly even if
         # subsequent files overflow — the agent still sees a clear
         # "we tried to load this folder" anchor.
-        folder_header = f"\n## Folder: {folder_root}\n"
-        header_tokens = tokenizer.count_tokens(folder_header)
-        if token_count + header_tokens > token_cap:
+        folder_header = f"\n## Folder: {_display_path(folder_root)}\n"
+        header_units = _memory_units(folder_header)
+        if units + header_units > cap_units:
             truncated = True
             skipped.extend(c.rel_path for c in cands)
             continue
         pieces.append(folder_header)
-        token_count += header_tokens
+        units += header_units
         for cand in cands:
             if truncated:
                 skipped.append(cand.rel_path)
@@ -247,34 +256,13 @@ def load_memory_content(
                 continue
             _try_add(section, cand.rel_path, cand.source)
 
-    if not loaded:
-        # Nothing actually got rendered; collapse to empty content so the
-        # provider stays a no-op.  We still surface ``missing_paths`` /
-        # ``skipped_files`` so the caller can publish warnings.
-        return MemoryContent(
-            text="",
-            loaded_files=[],
-            loaded_files_by_source={},
-            skipped_files=skipped,
-            missing_paths=missing,
-            token_count=0,
-            truncated=truncated,
-        )
-
-    # Recompute the final count over the joined text — tokenizing piece
-    # by piece during accumulation can drift by a token or two vs. the
-    # whole-text count (heuristic tokenizer boundaries shift across
-    # joins, esp. with mixed line endings on Windows).  The in-loop sum
-    # is fine as a conservative budget gate; what we *report* should
-    # equal what consumers see.
-    text = "".join(pieces)
     return MemoryContent(
-        text=text,
+        text="".join(pieces) if loaded else "",
         loaded_files=loaded,
         loaded_files_by_source=loaded_by_source,
         skipped_files=skipped,
         missing_paths=missing,
-        token_count=tokenizer.count_tokens(text),
+        token_count=units // TOKEN_UNITS_PER_TOKEN if loaded else 0,
         truncated=truncated,
     )
 
@@ -765,6 +753,10 @@ def _walk_folder(folder: Path, base: Path, seen_files: set[object]) -> list[Path
     return results
 
 
+def _display_path(path: str) -> str:
+    return control_chars_as_spaces(surrogate_safe_text(path))
+
+
 def _render_file_section(cand: _Candidate, *, level: int) -> str | None:
     """Render a single file as ``## File: <path>\\n\\n<content>\\n``.
 
@@ -778,4 +770,4 @@ def _render_file_section(cand: _Candidate, *, level: int) -> str | None:
         logger.warning("Memory: failed to read %s: %s", cand.abs_path, e)
         return None
     prefix = "#" * level
-    return f"\n{prefix} File: {cand.rel_path}\n\n{content}\n"
+    return f"\n{prefix} File: {_display_path(cand.rel_path)}\n\n{content}\n"

@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -63,6 +63,12 @@ class StreamStallExhausted(Exception):
     """
 
 
+class ContextDeliverySnapshot(Protocol):
+    """Each rollback materializes its own editable copy of the captured context."""
+
+    def save(self, state: dict[str, Any]) -> None: ...
+
+
 class HistorySnapshot(NamedTuple):
     """Immutable snapshot of history state for retry rollback.
 
@@ -102,6 +108,8 @@ class HistorySnapshot(NamedTuple):
     pre_output_history_len: int | None = None
     caller_state: object | None = None
     service_prefix: ServicePrefixState | None = None
+    context_delivery: ContextDeliverySnapshot | None = None
+    service_session_model: str | None = None
 
 
 def snapshot_message_properties(messages: Sequence[Any]) -> tuple[dict[str, Any], ...]:

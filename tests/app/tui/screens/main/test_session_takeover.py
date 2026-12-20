@@ -275,49 +275,51 @@ def _run_owner(root: Path, session_id: str) -> None:
             raise SystemExit(app.return_code)
 
 
+@pytest.mark.usefixtures("frozen_earlier_heap")
 async def test_takeover_restores_chat_from_other_process(
     agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
-        store = session.main._services.state_store
-        assert store is not None
-        target = str(uuid4())
-        await asyncio.to_thread(save_profile, mock_model(MAIN_MODEL, "Main"))
-        await store.save_session(
-            target,
-            {"messages": [Message("user", ["remember this conversation"]), Message("assistant", ["Remembered."])]},
-            agent_profile=ALPHA,
-            model_profile_id=MAIN_MODEL,
-            model_id="mock",
-            model_provider="mock",
-            primary_cwd=str(tmp_path),
-        )
-        home = tmp_path / "owner-home"
-        home.mkdir()
-        owner_temp = tmp_path / "owner-temp"
-        owner_temp.mkdir()
-        repo = Path(__file__).resolve().parents[5]
-        child = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            "tests.app.tui.screens.main.test_session_takeover",
-            str(store.sessions_root),
-            target,
-            cwd=tmp_path,
-            env={
-                **os.environ,
-                "HOME": str(home),
-                "USERPROFILE": str(home),
-                "APPDATA": str(home),
-                "TMPDIR": str(owner_temp),
-                "TMP": str(owner_temp),
-                "TEMP": str(owner_temp),
-                "PYTHONPATH": str(repo),
-            },
-            stderr=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-        )
-        try:
+    # Start both real TUIs in parallel. Seed the shared store before either
+    # opens it, and always reap the owner even if the second app fails to start.
+    store = JsonFileStateStore(tmp_path / "sessions")
+    target = str(uuid4())
+    await asyncio.to_thread(save_profile, mock_model(MAIN_MODEL, "Main"))
+    await store.save_session(
+        target,
+        {"messages": [Message("user", ["remember this conversation"]), Message("assistant", ["Remembered."])]},
+        agent_profile=ALPHA,
+        model_profile_id=MAIN_MODEL,
+        model_id="mock",
+        model_provider="mock",
+        primary_cwd=str(tmp_path),
+    )
+    home = tmp_path / "owner-home"
+    home.mkdir()
+    owner_temp = tmp_path / "owner-temp"
+    owner_temp.mkdir()
+    repo = Path(__file__).resolve().parents[5]
+    child = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "tests.app.tui.screens.main.test_session_takeover",
+        str(store.sessions_root),
+        target,
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "APPDATA": str(home),
+            "TMPDIR": str(owner_temp),
+            "TMP": str(owner_temp),
+            "TEMP": str(owner_temp),
+            "PYTHONPATH": str(repo),
+        },
+        stderr=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        async with running_session(agent_engine, tmp_path, monkeypatch) as session:
             owner_path = session_active_owner_path(store.sessions_root, target)
             await wait_for(lambda: child.returncode is not None or owner_path.is_file(), timeout=ENGINE_TURN_TIMEOUT)
             if child.returncode is not None:
@@ -372,10 +374,10 @@ async def test_takeover_restores_chat_from_other_process(
             history = [m.text for m in session.model.call_history[-1][0] if m.role == "user"]
             assert any("remember this conversation" in text for text in history), history
             assert any("continue here" in text for text in history), history
-        finally:
-            if child.returncode is None and (os.name != "nt" or not await kill_windows_process_tree(child.pid)):
-                child.kill()
-            await child.wait()
+    finally:
+        if child.returncode is None and (os.name != "nt" or not await kill_windows_process_tree(child.pid)):
+            child.kill()
+        await child.wait()
 
 
 if __name__ == "__main__":

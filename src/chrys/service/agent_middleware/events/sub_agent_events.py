@@ -27,6 +27,7 @@ from chrys.foundation.tool_execution_stamp import write_execution_stamp
 from chrys.foundation.tool_kinds import KIND_SHELL, KIND_SUB_AGENT, get_tool_kind
 from chrys.foundation.tool_result_metadata import (
     HOOK_RESULT_PENDING_KEY,
+    SHELL_BACKGROUND_TASK_METADATA_KEY,
     TOOL_ERROR_KIND_METADATA_KEY,
     TOOL_ERRORED_METADATA_KEY,
     TOOL_INTERRUPTED_METADATA_KEY,
@@ -47,17 +48,17 @@ from chrys.foundation.util.sub_agent_context import (
 from chrys.kernel._result_ceiling import preview_result_ceiling
 from chrys.kernel.exceptions import tool_error_result_text
 from chrys.kernel.middleware import FunctionMiddleware, MiddlewareTermination
+from chrys.kernel.tools import SyncToolCancelledAfterCompletion
 from chrys.service.agent_middleware._metadata_keys import (
     _APPROVAL_REJECTED_KEY,
+    _SHELL_CAPTURE_KEY,
     _SHORT_ID_LEN,
     _SLEEP_INTERRUPTED_KEY,
     _SLEEP_SKIPPED_KEY,
 )
 from chrys.service.agent_middleware.events.hook_dispatch import (
-    apply_after_tool_extensions,
     apply_before_tool_hooks,
     final_tool_args,
-    finish_result_hooks,
     fire_after_tool_hooks,
     get_call_id,
     get_provider_call_id,
@@ -90,16 +91,18 @@ from chrys.service.agent_middleware.events.result_persistence import (
     RESULT_SUB_AGENT_AUDIT_COMPLETE_METADATA_KEY,
     RESULT_SUB_AGENT_INVOCATION_ID_METADATA_KEY,
     RESULT_SUB_AGENT_LOG_FILE_METADATA_KEY,
-    write_result_carriage,
 )
 from chrys.service.agent_middleware.events.tool_error_text import tool_card_error_text
 from chrys.service.mutations.pipeline import (
     abort_mutation_tracking,
     finalize_mutation_tracking,
+    observe_file_writes,
     prepare_mutation_tracking,
+    settle_cancelled_tool,
 )
 from chrys.service.mutations.tool_names import _FILE_TOOLS, _IMPLICIT_WRITE_TOOLS
-from chrys.service.tools.result_metadata import tool_result_metadata
+from chrys.service.tools.result_metadata import process_effects_completed, tool_result_metadata
+from chrys.service.tools.spill import close_deferred_spills, open_deferred_spills
 from chrys.service.trajectory.preparation import (
     PreparationOutcome,
     PreparationScope,
@@ -595,8 +598,12 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                 is_shell,
                 workspace_cwd=self._workspace_cwd,
                 coordinator=self._mutation_coordinator,
+                session_id=self._session_id,
                 tool_operation_id=tool_operation_id(_meta),
+                defer_shell_scan=True,
             )
+            if mut_ctx.shell_capture is not None:
+                _meta[_SHELL_CAPTURE_KEY] = mut_ctx.shell_capture
 
         try:
             await self._bus.publish(
@@ -650,10 +657,15 @@ class SubAgentEventMiddleware(FunctionMiddleware):
         raised_error_kind: str | None = None
         terminated = False
         cancelled = False
+        completed_before_cancel = False
         shell_metadata_token = None
         shell_metadata: dict[str, object] | None = None
         generic_metadata: dict[str, object] = {}
         generic_metadata_token = tool_result_metadata.set(generic_metadata)
+        review_result = result_hooks_installed(self._hook_manager, self._extension_hooks)
+        deferred_spills, deferred_spills_token = open_deferred_spills(review=review_result)
+        process_completion = asyncio.Event()
+        process_completion_token = process_effects_completed.set(process_completion)
         payload_observation: dict[str, object] = {}
         payload_observation_token = tool_payload_observation.set(payload_observation)
         if is_shell:
@@ -689,9 +701,10 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                 )
             # Declared before the tool runs: if cancellation lands before the result
             # hooks finish, the kernel must not treat the raw output as final.
-            if isinstance(context.metadata, dict) and result_hooks_installed(self._hook_manager, self._extension_hooks):
+            if review_result and isinstance(context.metadata, dict):
                 context.metadata[HOOK_RESULT_PENDING_KEY] = True
-            await call_next()
+            with observe_file_writes(mut_ctx, self._mutation_tracker, tool_name, call_id):
+                await call_next()
         except MiddlewareTermination as stop:
             terminated = True
             stop.expose_tool_result(context)
@@ -702,8 +715,9 @@ class SubAgentEventMiddleware(FunctionMiddleware):
             raised_text = tool_error_result_text(exc)
             error_text = tool_card_error_text(exc)
             raise
-        except BaseException:
+        except BaseException as exc:
             cancelled = True
+            completed_before_cancel = process_completion.is_set() or isinstance(exc, SyncToolCancelledAfterCompletion)
             raise
         finally:
             reset_tool_operation(tool_operation_token)
@@ -712,6 +726,8 @@ class SubAgentEventMiddleware(FunctionMiddleware):
 
                 shell_result_metadata.reset(shell_metadata_token)
             tool_result_metadata.reset(generic_metadata_token)
+            close_deferred_spills(deferred_spills_token)
+            process_effects_completed.reset(process_completion_token)
             tool_payload_observation.reset(payload_observation_token)
             if sub_agent_token is not None:
                 sub_agent_parent_call_id.reset(sub_agent_token)
@@ -737,20 +753,16 @@ class SubAgentEventMiddleware(FunctionMiddleware):
             )
 
             if cancelled and trajectory is not None:
-                # Unwinding from CancelledError: close without awaiting the ack.
+                # Queue the interrupted trajectory close without waiting for its ack.
+                # Mutation settlement below has a separate cancellation-safe drain.
                 trajectory.finished_soon(outcome=ToolOutcome.INTERRUPTED, duration_ms=elapsed_ms)
             if cancelled and mut_ctx is not None:
-                # Cancelled tasks raise CancelledError at their next await,
-                # so the async finalize below is unreachable — release the
-                # trace wrapper and close the coordination window
-                # synchronously or the registry advertises a live command
-                # to peers until shutdown. Interrupted before the commit step
-                # (e.g. at approval), the tool never ran; after it, the command
-                # may have written, so implicit detection is truncated.
-                abort_mutation_tracking(
+                await settle_cancelled_tool(
+                    self._mutation_tracker,
                     mut_ctx,
+                    call_id,
                     self._mutation_coordinator,
-                    tracker=self._mutation_tracker,
+                    completed=completed_before_cancel,
                     may_have_run=tool_may_have_run(context),
                 )
             if not cancelled:
@@ -763,7 +775,11 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                     # ToolEventMiddleware.
                     args = final_tool_args(context, args)
                     writes_file = mut_ctx is not None and mut_ctx.file_mutation is not None
-                    skipped = rejected or ((terminated or writes_file) and not tool_may_have_run(context))
+                    capture = mut_ctx.shell_capture if mut_ctx is not None else None
+                    unexecuted_shell = capture is not None and not capture.accepted
+                    skipped = (
+                        rejected or unexecuted_shell or ((terminated or writes_file) and not tool_may_have_run(context))
+                    )
                     if skipped and mut_ctx is not None:
                         # Ended post-prepare, before the tool ran: finalize is
                         # deliberately skipped (the tool never executed), so
@@ -794,19 +810,22 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                                 call_id,
                                 coordinator=self._mutation_coordinator,
                                 tool_errored=tool_failed,
+                                allow_literal_proof=not tool_failed
+                                and SHELL_BACKGROUND_TASK_METADATA_KEY not in metadata,
                             )
                         except BaseException:
-                            # An interrupt landing DURING finalize (git
-                            # calibration, scans, and trace parsing are executor
-                            # hops) bypasses both the cancel-path abort above
-                            # (``cancelled`` only covers call_next) and
-                            # finalize's own release — clean up synchronously.
-                            # Idempotent after a partial finalize. The command
-                            # ran; its aborted detection is truncated.
+                            # Finalization can fail or re-raise cancellation after
+                            # completed Shell records have drained. Release remaining
+                            # resources; abort marks only unfinished detection truncated.
                             abort_mutation_tracking(mut_ctx, self._mutation_coordinator, tracker=self._mutation_tracker)
                             raise
                         if mut_result.file_snapshot is not None:
                             metadata["file_snapshot"] = mut_result.file_snapshot
+                        if mut_result.file_before_missing or mut_result.file_after_missing:
+                            metadata["file_snapshot_missing"] = (
+                                mut_result.file_before_missing,
+                                mut_result.file_after_missing,
+                            )
                         if mut_result.file_operation is not None:
                             metadata["file_mutation_op"] = mut_result.file_operation
                         if mut_result.file_bytes_changed is not None:
@@ -846,26 +865,12 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                         metadata[TOOL_ERRORED_METADATA_KEY] = True
                     structured_failed = tool_result_metadata_failure_state(metadata) is True
                     source = rejection_source(_meta) if rejected else ""
-                    # Same carriage as ToolEventMiddleware: the kernel folds the
-                    # carried metadata/provenance onto the right Contents at
-                    # construction — no post-run positional re-association.
-                    tool_context = resolve_tool_call_context(context.function, args)
-                    write_result_carriage(context, metadata=metadata, tool_context=tool_context or None)
-
-                    result_text = await apply_after_tool_extensions(
-                        self._extension_hooks,
-                        context,
-                        tool_name=tool_name,
-                        kind=tool_kind,
-                        call_id=call_id,
-                        args=args,
-                        result_text=result_text,
+                    card_text, model_text, _ = await fire_after_tool_hooks(
+                        context=context,
+                        extension_hooks=self._extension_hooks,
+                        metadata=metadata,
                         raised_text=raised_text,
-                        failed=errored or structured_failed or rejected,
-                        rejected=rejected,
-                        duration_ms=duration_ms,
-                    )
-                    hook_decision = await fire_after_tool_hooks(
+                        deferred_spills=deferred_spills,
                         manager=self._hook_manager,
                         session_id=self._session_id,
                         profile_name=self._profile_name,
@@ -884,7 +889,6 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                         target_operation_id=trajectory.operation_id if trajectory is not None else None,
                         origin=origin,
                     )
-                    card_text, model_text = finish_result_hooks(context, result_text, raised_text, hook_decision)
                     structured_error_kind = metadata.get(TOOL_ERROR_KIND_METADATA_KEY)
                     if not isinstance(context.metadata, dict):
                         context.metadata = {}

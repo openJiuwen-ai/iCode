@@ -35,6 +35,7 @@ from typing import Any, Final
 
 from chrys.foundation.errors.route import origin_of
 from chrys.service.llm.providers import PROVIDERS
+from chrys.service.llm.request_fields import final_body_field
 from chrys.service.profiles.models.options import AUTO_INTERLEAVED_THINKING_OPTION, THINKING_BLOCK_BINDING_OPTION
 
 BINDING_MODELS: Final = frozenset({"claude-opus-5-5", "claude-fable-5-1", "claude-sonnet-5-5"})
@@ -87,8 +88,8 @@ def resolve_thinking_binding(
     *request* holds the request fields with the call keywords merged in;
     *options* holds the profile's settings. Neither is changed.
     """
-    thinking, thinking_in_extra_body = _final_field(request, "thinking")
-    model, _ = _final_field(request, "model")
+    thinking, thinking_in_extra_body = final_body_field(request, "thinking")
+    model, _ = final_body_field(request, "model")
     setting = options.get(THINKING_BLOCK_BINDING_OPTION)
     default_endpoint = origin_of(base_url) == _ANTHROPIC_ORIGIN
     binding_model = isinstance(model, str) and model in BINDING_MODELS
@@ -146,11 +147,3 @@ def apply_thinking_binding(request: dict[str, Any], policy: ThinkingBindingPolic
         request["extra_body"] = {**request["extra_body"], "thinking": policy.thinking}
     else:
         request["thinking"] = policy.thinking
-
-
-def _final_field(request: Mapping[str, Any], name: str) -> tuple[Any, bool]:
-    """The value the service gets for *name*, and whether it is the ``extra_body`` one."""
-    extra_body = request.get("extra_body")
-    if isinstance(extra_body, Mapping) and name in extra_body:
-        return extra_body[name], True
-    return request.get(name), False

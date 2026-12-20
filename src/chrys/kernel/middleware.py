@@ -106,6 +106,7 @@ class FunctionInvocationContext:
         # test invocations behaving as singletons. A tool with singleton
         # semantics (one that replaces a whole list) rejects every call when > 1.
         self.same_tool_calls_in_batch: int = 1
+        self.on_dispatch: Callable[[Mapping[str, Any]], None] | None = None
 
     def add_tools(
         self,
@@ -256,6 +257,15 @@ class ChatContext:
         # after compaction and reminder refresh/restore — never at the pre-compaction
         # middleware boundary.
         self.prepared_request_observers = list(prepared_request_observers or [])
+
+    def observe_final_messages(self, observer: Callable[[Sequence[Message]], None]) -> None:
+        """Observe the prepared messages, or the final handler input for clients without preparation."""
+        if isinstance(self.client, ChatMiddlewareLayer) and not isinstance(
+            self.client.inner, _PreparedRequestObserverClient
+        ):
+            self.request_message_observers.append(observer)
+        else:
+            self.prepared_request_observers.append(lambda messages, _options: observer(messages))
 
 
 class ChatMiddleware(ABC):

@@ -11,6 +11,7 @@ import os
 import tempfile
 import threading
 import uuid
+from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterable, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
@@ -47,6 +48,7 @@ from chrys.app.workspace_commands import (
 )
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.config.context import EvalContext
+from chrys.foundation.config.errors import ConfigValueError
 from chrys.foundation.config.process_settings import reattribute_command_line, route_restart_settings
 from chrys.foundation.config.runtime_pointer import (
     MODEL_POINTER_ENV,
@@ -114,7 +116,7 @@ from chrys.service.mutations.types import RestoreOutcome, exclusion_reason_label
 from chrys.service.profiles.agents.loader import AgentProfileLoadError, is_filename_safe_profile_name
 from chrys.service.profiles.agents.loader import load_profile_from_yaml as load_agent_profile_from_yaml
 from chrys.service.profiles.agents.loader import read_profile_dir as read_agent_profile_dir
-from chrys.service.profiles.agents.registry import AgentProfileRegistry
+from chrys.service.profiles.agents.registry import AgentProfileRegistry, is_managed_agent_selector
 from chrys.service.profiles.agents.schema import AgentProfile, MCPServerConfig
 from chrys.service.profiles.agents.serializer import delete_profile as delete_agent_profile
 from chrys.service.profiles.agents.serializer import profile_directory_lock
@@ -624,7 +626,7 @@ class AcpSessionManager:
     def read_agent_profile(self, name: str) -> dict[str, JsonValue]:
         """Return one agent profile as JSON-like data with launch secrets masked."""
         self.load_registries()
-        profile = self._agent_registry.resolve_selector(name)
+        profile = self._agent_registry.get(name) or self._agent_registry.resolve_selector(name)
         if profile is None:
             raise _agent_profile_not_found(name, self._agent_registry)
         data = jsonable_dataclass(profile)
@@ -700,10 +702,11 @@ class AcpSessionManager:
                 # make the caller re-enter the secrets instead of guessing.
                 ambiguous_identity = True
         acp_restoration = _AcpMaskRestoration(args_were_masked=ambiguous_identity)
+        mcp_restoration = _McpMaskRestoration()
         if existing is not None:
-            _restore_masked_mcp_secrets(profile_data, existing)
+            mcp_restoration = _restore_masked_mcp_secrets(profile_data, existing)
             acp_restoration = _restore_masked_acp_secrets(profile_data, existing)
-        _reject_unresolved_masked_mcp_secrets(profile_data)
+        _reject_unresolved_masked_mcp_secrets(profile_data, restoration=mcp_restoration)
         _reject_unresolved_masked_acp_secrets(profile_data, restoration=acp_restoration)
         profile = _agent_profile_from_data(profile_data)
         profile.name = _safe_profile_file_stem(profile.name, field_name="agent profile name")
@@ -839,7 +842,12 @@ class AcpSessionManager:
             raise AcpSessionError(msg)
         self.load_registries()
         profile_data = dict(data)
-        profile_id = str(profile_data.get("id") or "")
+        raw_id = profile_data.get("id")
+        if raw_id is not None and raw_id != "":
+            profile_id = _safe_profile_file_stem(raw_id, field_name="model profile id")
+            profile_data["id"] = profile_id
+        else:
+            profile_id = ""
         existing = self._model_registry.get(profile_id) if profile_id else None
         if existing is not None:
             merged = jsonable_dataclass(existing)
@@ -871,9 +879,21 @@ class AcpSessionManager:
         """Delete a model profile from disk and registry."""
         self.load_registries()
         profile_id = _safe_profile_file_stem(profile_id, field_name="model profile id")
-        deleted = delete_model_profile(profile_id)
-        if deleted:
-            self._model_registry.remove(profile_id)
+        source_paths = self._model_registry.source_paths(profile_id)
+        deleted = False
+        # The same id may be registered from several files (an edit-save writes the
+        # canonical ``<id>.yaml`` next to the ``.yml`` it was loaded from). Remove
+        # every one of them, or a reload will resurrect the profile from the file
+        # that was left behind.  ``delete_model_profile`` validates ownership.
+        for path in source_paths:
+            if delete_model_profile(profile_id, path=path):
+                deleted = True
+        if not source_paths:
+            deleted = delete_model_profile(profile_id)
+        # Always drop the in-memory entry.  The file may already be gone (deleted
+        # externally), and leaving a stale entry keeps the profile selectable
+        # until the next process restart.
+        self._model_registry.remove(profile_id)
         return {"id": profile_id, "deleted": deleted}
 
     def set_config_option(self, key: str, value: object) -> dict[str, object]:
@@ -898,17 +918,15 @@ class AcpSessionManager:
         option = _config_option(key)
         text_value = "" if value is None else str(value)
         with self._global_settings_lock:
-            if text_value:
-                result = persist({option.setting_key: text_value})
-                if not result.ok:
-                    reason = result.rejected[option.setting_key].reason
-                    detail = reason.name.lower() if reason is not None else "rejected"
-                    msg = f"Invalid value for config option {key!r}: {text_value!r} ({detail})."
-                    raise AcpSessionError(msg)
-                stored = result.written[option.setting_key]
-            else:
-                persist({}, remove=(option.setting_key,))
-                stored = ""
+            result = (
+                persist({option.setting_key: text_value}) if text_value else persist({}, remove=(option.setting_key,))
+            )
+            try:
+                result.require_saved()
+            except ConfigValueError as exc:
+                msg = f"Could not save config option {key!r}. {exc}"
+                raise AcpSessionError(msg) from exc
+            stored = result.written[option.setting_key] if text_value else ""
             if option.env_alias == MODEL_POINTER_ENV:
                 pointer = str(stored) if stored else None
                 set_model_pointer(pointer, origin=SettingOrigin(layer=Source.PROCESS_RUNTIME))
@@ -1070,7 +1088,7 @@ class AcpSessionManager:
             if warnings is not None:
                 warnings.extend(settings_warning_events(session_loaded))
             host, title_updater = self._build_host(
-                profile_name=profile.name,
+                profile_name=self._profile_name,
                 cwd=resolved_cwd,
                 loaded_settings=session_loaded,
                 workspace=workspace,
@@ -1505,10 +1523,14 @@ class AcpSessionManager:
                             if str(sync_error)
                             else type(sync_error).__name__
                         )
-                        raise RuntimeError(
+                        detail = (
                             f"Rolled back to turn {rollback.target_turn}, "
                             f"but failed to synchronize rollback state: {sync_detail}"
-                        ) from sync_error
+                        )
+                        # The rollback_result notification itself may have failed.
+                        if files := _rollback_file_details(rollback):
+                            detail += "\n\n" + files
+                        raise RuntimeError(detail) from sync_error
                     return rollback
             finally:
                 if reserved:
@@ -1565,6 +1587,9 @@ class AcpSessionManager:
         async with self._mutating_session(session):
             self.load_registries()
             profile = self._agent_registry.resolve_selector(profile_name)
+            if profile is None and is_managed_agent_selector(profile_name):
+                # ACP clients can pass a listed native name that looks like a plugin ID.
+                profile = self._agent_registry.get(profile_name)
             if profile is None:
                 # Invalid profiles publish an Error rather than ProfileSwitched, so reject
                 # here instead of waiting out the 60s timeout for an event that never comes.
@@ -2912,24 +2937,53 @@ def _redact_agent_profile_secrets(data: dict[str, object]) -> dict[str, object]:
     return data
 
 
-def _restore_masked_mcp_secrets(data: dict[str, object], existing: AgentProfile) -> None:
+@dataclass(frozen=True)
+class _McpMaskRestoration:
+    restored_keys: frozenset[tuple[int, str, str]] = frozenset()
+    ambiguous_names: frozenset[str] = frozenset()
+
+
+def _restore_masked_mcp_secrets(data: dict[str, object], existing: AgentProfile) -> _McpMaskRestoration:
     """Replace masked ("***") MCP header/env values with the stored originals."""
-    prior_by_name = {server.name: server for server in existing.tools.mcp}
-    for server in _iter_profile_mcp_servers(data):
-        prior = prior_by_name.get(server.get("name"))
-        if prior is None:
+    prior_by_name: dict[str, list[MCPServerConfig]] = {}
+    for server in existing.tools.mcp:
+        prior_by_name.setdefault(server.name, []).append(server)
+    incoming_servers = _iter_profile_mcp_servers(data)
+    incoming_counts: Counter[str] = Counter()
+    for server in incoming_servers:
+        server_name = server.get("name")
+        if isinstance(server_name, str):
+            incoming_counts[server_name] += 1
+    restored: set[tuple[int, str, str]] = set()
+    ambiguous_names: set[str] = set()
+    for index, server in enumerate(incoming_servers):
+        server_name = server.get("name")
+        if not isinstance(server_name, str):
             continue
-        _restore_masked_values(server.get("headers"), prior.headers)
-        _restore_masked_values(server.get("env"), prior.env)
+        prior_matches = prior_by_name.get(server_name)
+        if not prior_matches:
+            continue
+        if len(prior_matches) != 1 or incoming_counts[server_name] != 1:
+            ambiguous_names.add(server_name)
+            continue
+        prior = prior_matches[0]
+        for key in _restore_masked_values(server.get("headers"), prior.headers):
+            restored.add((index, "headers", key))
+        for key in _restore_masked_values(server.get("env"), prior.env):
+            restored.add((index, "env", key))
+    return _McpMaskRestoration(frozenset(restored), frozenset(ambiguous_names))
 
 
-def _restore_masked_values(incoming: object, prior: dict[str, str]) -> None:
+def _restore_masked_values(incoming: object, prior: dict[str, str]) -> set[str]:
     if not _is_string_object_dict(incoming):
-        return
+        return set()
     incoming_values = incoming
+    restored: set[str] = set()
     for key, value in incoming_values.items():
         if value == _MASK and key in prior:
             incoming_values[key] = prior[key]
+            restored.add(key)
+    return restored
 
 
 @dataclass(frozen=True)
@@ -2981,19 +3035,32 @@ def _restore_masked_acp_secrets(data: dict[str, object], existing: AgentProfile)
     return _AcpMaskRestoration(args_restored, bool(prior.args), frozenset(env_keys), frozenset(option_keys))
 
 
-def _reject_unresolved_masked_mcp_secrets(data: dict[str, object]) -> None:
-    for server in _iter_profile_mcp_servers(data):
-        name = server.get("name") or "<unnamed>"
+def _reject_unresolved_masked_mcp_secrets(
+    data: dict[str, object],
+    *,
+    restoration: _McpMaskRestoration | None = None,
+) -> None:
+    restoration = restoration or _McpMaskRestoration()
+    for index, server in enumerate(_iter_profile_mcp_servers(data)):
+        raw_name = server.get("name")
+        name = raw_name or "<unnamed>"
         for field_name in ("headers", "env"):
             mapping = server.get(field_name)
             if not isinstance(mapping, dict):
                 continue
             for key, value in mapping.items():
-                if value == _MASK:
-                    msg = (
-                        f"MCP server {name!r} {field_name}.{key} is still masked; "
-                        "re-enter the secret after renaming or adding the server."
-                    )
+                if value == _MASK and (index, field_name, key) not in restoration.restored_keys:
+                    if isinstance(raw_name, str) and raw_name in restoration.ambiguous_names:
+                        msg = (
+                            f"MCP server {name!r} {field_name}.{key} is still masked because "
+                            "multiple MCP servers share that name; give each server a unique name "
+                            "and re-enter the secret."
+                        )
+                    else:
+                        msg = (
+                            f"MCP server {name!r} {field_name}.{key} is still masked; "
+                            "re-enter the secret after renaming or adding the server."
+                        )
                     raise AcpSessionError(msg)
 
 

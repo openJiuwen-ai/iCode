@@ -20,12 +20,14 @@ from chrys.kernel import (
     prepend_instructions_to_messages,
     validate_tool_mode,
 )
+from chrys.kernel.context_delivery import ContextMessages
 from chrys.kernel.exceptions import ChatClientInvalidRequestException
 from chrys.service.llm._structured_outputs import (
     _materialize_json_structure,
     _sanitize_response_format_name,
     _strictify_response_schema,
 )
+from chrys.service.llm.request_fields import set_request_model
 from chrys.service.profiles.models.options import STREAM_REQUIRES_FINISH_REASON_OPTION
 
 from .history import encode_messages
@@ -54,6 +56,7 @@ def build_request(
 ) -> dict[str, Any]:
     """The keyword arguments of one ``chat.completions.create`` call to the endpoint *origin*, before the headers are stamped."""
     _require_single_choice(options)
+    context = messages if isinstance(messages, ContextMessages) else None
     if instructions := options.get("instructions"):
         messages = prepend_instructions_to_messages(list(messages), instructions, role="system")
     request = {key: value for key, value in options.items() if value is not None and key not in _NOT_FORWARDED}
@@ -62,7 +65,7 @@ def build_request(
     tool_fields = encode_tools(tools) if tools is not None else {}
     if messages and "messages" not in request:
         request["messages"] = encode_messages(
-            messages, variant=variant, request_has_tools=bool(tool_fields.get("tools")), origin=origin
+            messages, variant=variant, request_has_tools=bool(tool_fields.get("tools")), origin=origin, context=context
         )
     if "messages" not in request:
         raise ChatClientInvalidRequestException("Messages are required for chat completions")
@@ -74,10 +77,7 @@ def build_request(
     cap = variant.max_output_param
     if cap != "max_completion_tokens" and cap not in request and "max_completion_tokens" in request:
         request[cap] = request.pop("max_completion_tokens")
-    if not request.get("model"):
-        if not model:
-            raise ValueError("model must be a non-empty string")
-        request["model"] = model
+    set_request_model(request, model)
     request.update(tool_fields)
     # Tool choice and parallel calls go out only with tools.
     tool_choice = request.pop("tool_choice", None)
@@ -88,7 +88,7 @@ def build_request(
     # Presence, not truthiness: an empty mapping is a valid JSON schema
     # without a type and still needs its envelope.
     if (response_format := options.get("response_format")) is not None:
-        request["response_format"] = encode_response_format(response_format, model=request.get("model"))
+        request["response_format"] = encode_response_format(response_format, model=request["model"])
     return request
 
 

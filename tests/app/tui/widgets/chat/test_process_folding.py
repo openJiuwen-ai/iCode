@@ -183,7 +183,7 @@ async def test_compressed_failure_followed_by_success_still_folds(answer_inside:
 
 
 @pytest.mark.parametrize("thinking", [False, True])
-async def test_omitted_status_never_creates_an_empty_process_or_wraps_lone_thinking(thinking: bool) -> None:
+async def test_omitted_status_is_not_a_step_in_a_thinking_process(thinking: bool) -> None:
     history = [Message("user", [Content.from_text("prompt")]).to_dict()]
     if thinking:
         history.append(Message("assistant", [Content.from_text_reasoning(text="Evidence")]).to_dict())
@@ -200,10 +200,10 @@ async def test_omitted_status_never_creates_an_empty_process_or_wraps_lone_think
         panel = pilot.app.query_one(ChatPanel)
         await panel.replay_history([summary], folds=[FoldItem("archive", "condensed", block=block)])
         await panel.wait_replay_complete()
-        assert not panel.query(ProcessBlock)
+        assert _summary(panel) == ([(0, 0, True, "▸ Activity")] if thinking else [])
         assert not panel.query(InterruptedMessage)
         assert len(panel.query(ThinkingMessage)) == int(thinking)
-        assert all(message.collapsed and message.display for message in panel.query(ThinkingMessage))
+        assert all(message.collapsed and not message.display for message in panel.query(ThinkingMessage))
         assert panel.get_all_messages() == [("You", "prompt"), ("Agent", "Done.")]
 
 
@@ -593,8 +593,8 @@ async def test_tool_free_activity_uses_fallback_title_and_single_thinking_has_no
         await panel.add_thinking_delta("only", "reasoning", "Thinking.")
         panel.finish_thinking_segment("only")
         await panel.add_agent_message("Done.")
-        assert not panel.query(ProcessBlock)
-        assert panel.query_one(ThinkingMessage).collapsed
+        assert _summary(panel) == [(0, 0, True, "▸ Activity")]
+        assert not panel.query_one(ThinkingMessage).display
 
 
 async def test_failure_prompt_cleanup_has_no_precreated_header() -> None:
@@ -767,14 +767,17 @@ def test_empty_segments_and_transient_notices_never_renumber_segments() -> None:
     entries = [
         ProcessEntry("user"),
         ProcessEntry("other"),
+        ProcessEntry("notice"),
         ProcessEntry("injection"),
         ProcessEntry("retry"),
         ProcessEntry("tool"),
-        ProcessEntry("other"),
         ProcessEntry("answer"),
+        ProcessEntry("notice"),
+        ProcessEntry("other"),
     ]
     planned = plan_process_segments(entries)
-    assert [(segment.index, segment.members) for segment in planned] == [(0, ()), (1, (3, 4))]
+    assert [(segment.index, segment.members) for segment in planned] == [(0, ()), (1, (4, 5, 7))]
+    assert (planned[1].answer, planned[1].answer_after) == (6, 5)
 
 
 @pytest.mark.parametrize(

@@ -21,18 +21,23 @@ from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Gene
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeGuard, TypeIs, cast, overload
 
 from chrys.foundation.errors import ProviderResponseError
 from chrys.foundation.trajectory.context import TRAJECTORY_EXCHANGE_KWARG, ExchangeTrace, side_call_scope
 from chrys.foundation.trajectory.envelope import ActorRole
+from chrys.foundation.util.header_charset import model_id_charset_error
+from chrys.foundation.util.once_close import close_after_failure
 
+from ._content import normalize_stream_usage
 from ._serialization import SerializationMixin, make_json_safe
 from ._types import ChatResponse, ChatResponseUpdate, Message, ResponseStream, validate_chat_options
+from .context_delivery import ATTEMPT_KEY, ContextAttempt, ContextMessages
+from .context_plan import ContextWindow
 
 if TYPE_CHECKING:
-    from .compaction import CompactionCallContext, LastWordsCompletion, TokenizerProtocol
+    from .compaction import CompactionAdmissionState, CompactionCallContext, LastWordsCompletion, TokenizerProtocol
 
 
 _log = logging.getLogger(__name__)
@@ -84,10 +89,6 @@ def start_with_wire_progress(awaitable: Awaitable[Any], on_progress: Callable[[]
     """
     with wire_progress_scope(on_progress):
         return asyncio.ensure_future(awaitable)
-
-
-def _report_side_call_update(_update: ChatResponseUpdate) -> None:
-    report_wire_progress()
 
 
 EXHAUSTION_TAIL_KWARG = "exhaustion_tail"
@@ -162,24 +163,24 @@ class StorageModeResolution:
     client_kwargs_without_handles: dict[str, Any]
 
 
-def _copy_without_conversation_handles(
-    payload: Mapping[str, Any] | None,
+def clear_conversation_handles(
+    options: dict[str, Any],
     *,
     force_stateless: bool = False,
-) -> tuple[dict[str, Any], bool]:
-    copied = dict(payload or {})
+) -> bool:
+    """Strip handles from a run-local mapping without editing its caller-owned extra body."""
     stripped_keys = _FORCED_STATELESS_OPTION_KEYS if force_stateless else CONVERSATION_HANDLE_KEYS
-    handles_present = any(key in copied for key in stripped_keys)
+    handles_present = any(key in options for key in stripped_keys)
     for key in stripped_keys:
-        copied.pop(key, None)
-    extra_body = copied.get("extra_body")
+        options.pop(key, None)
+    extra_body = options.get("extra_body")
     if isinstance(extra_body, Mapping):
         clean_extra_body = dict(extra_body)
         handles_present = handles_present or any(key in clean_extra_body for key in stripped_keys)
         for key in stripped_keys:
             clean_extra_body.pop(key, None)
-        copied["extra_body"] = clean_extra_body
-    return copied, handles_present
+        options["extra_body"] = clean_extra_body
+    return handles_present
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,6 +258,29 @@ def resolve_effective_conversation_handle(
     if len(live_handles) == 1:
         return EffectiveConversationHandle(handle=live_handles[0], is_continuation=True, ambiguous=False)
     return EffectiveConversationHandle(handle=None, is_continuation=True, ambiguous=True)
+
+
+def apply_conversation_model(options: dict[str, Any], handle: str | None, model: str | None) -> None:
+    """Keep a stored conversation on its original upstream, only while its handle is in use.
+
+    The caller owns the options copy, but the nested extra body may still be shared.
+    A poll has its own token, and an explicit replacement handle starts a separate chain.
+    """
+    if not handle or not model or options.get("continuation_token") is not None:
+        return
+    if resolve_effective_conversation_handle(options).handle != handle:
+        return
+    extra = options.get("extra_body")
+    nested = isinstance(extra, Mapping) and "model" in extra
+    value = extra["model"] if nested else options.get("model")
+    # Leave invalid overrides for the normal request validation and telemetry paths.
+    if (nested or value not in (None, "")) and (
+        not isinstance(value, str) or model_id_charset_error(value) is not None
+    ):
+        return
+    if nested:
+        options["extra_body"] = {**extra, "model": model}
+    options["model"] = model
 
 
 def continuation_token_response_id(value: Any) -> str | None:
@@ -382,14 +406,9 @@ def resolve_storage_mode_and_handles(
     kwargs_escalation = bool(
         (kwargs_extra.get("store") if isinstance(kwargs_extra, Mapping) else None) or effective_kwargs.get("store")
     )
-    clean_options, option_handles = _copy_without_conversation_handles(
-        effective_options,
-        force_stateless=force_stateless,
-    )
-    clean_kwargs, kwargs_handles = _copy_without_conversation_handles(
-        effective_kwargs,
-        force_stateless=force_stateless,
-    )
+    clean_options, clean_kwargs = dict(effective_options), dict(effective_kwargs)
+    option_handles = clear_conversation_handles(clean_options, force_stateless=force_stateless)
+    kwargs_handles = clear_conversation_handles(clean_kwargs, force_stateless=force_stateless)
     return StorageModeResolution(
         service_side=False
         if force_stateless
@@ -523,8 +542,34 @@ def _estimate_fixed_request_overhead_tokens(
     return total
 
 
+def snapshot_request_fields(fields: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Capture routing and admission fields before returning a lazy call.
+
+    Session objects, tools and observers are shared deliberately. Copy the
+    mutable dictionaries that can change the target, including token IDs
+    and SDK overrides, before telemetry or middleware can defer dispatch.
+    """
+    snapshot = dict(fields) if fields is not None else {}
+    for name in ("thinking", "conversation", "continuation_token"):
+        if isinstance(value := snapshot.get(name), Mapping):
+            snapshot[name] = dict(value)
+    if isinstance(extra := snapshot.get("extra_body"), Mapping):
+        snapshot["extra_body"] = body = dict(extra)
+        for name in ("thinking", "conversation"):
+            if isinstance(value := body.get(name), Mapping):
+                body[name] = dict(value)
+    return snapshot
+
+
 def _thinking_budget_tokens(options: Mapping[str, Any], client_kwargs: Mapping[str, Any]) -> int:
-    thinking = client_kwargs["thinking"] if "thinking" in client_kwargs else options.get("thinking")
+    # Call fields replace option fields, then the SDK overlays extra_body.
+    # A present null/disabled override also cancels a top-level budget.
+    extra = client_kwargs.get("extra_body", options.get("extra_body"))
+    thinking = (
+        extra["thinking"]
+        if isinstance(extra, Mapping) and "thinking" in extra
+        else client_kwargs.get("thinking", options.get("thinking"))
+    )
     if not isinstance(thinking, Mapping) or thinking.get("type") != "enabled":
         return 0
     budget = thinking.get("budget_tokens")
@@ -544,6 +589,43 @@ _ADMISSION_MIN_USEFUL_OUTPUT_TOKENS = 1_024
 
 def _admission_safety_margin(max_context_tokens: int) -> int:
     return max(_ADMISSION_SAFETY_MARGIN_MIN_TOKENS, math.ceil(max_context_tokens * _ADMISSION_SAFETY_MARGIN_PCT / 100))
+
+
+def _positive_output_cap(options: Mapping[str, Any]) -> int | None:
+    for alias in OUTPUT_CAP_OPTION_ALIASES:
+        value = options.get(alias)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return None
+
+
+def _context_window(
+    strategy: CompactionAdmissionState,
+    overhead: int,
+    options: Mapping[str, Any],
+    client_kwargs: Mapping[str, Any],
+    provider_min: int,
+    *,
+    overlap: int = 0,
+) -> ContextWindow:
+    thinking = _thinking_budget_tokens(options, client_kwargs) or 0
+    minimum = max(provider_min, thinking + 1)
+    # The profile cap can exceed the entire model window. Protect a useful
+    # reply up to the caller's cap, in addition to any required thinking.
+    useful = thinking + _ADMISSION_MIN_USEFUL_OUTPUT_TOKENS
+    useful = max(minimum, min(useful, _positive_output_cap(options) or useful))
+    if useful > _ADMISSION_MIN_USEFUL_OUTPUT_TOKENS and useful > minimum:
+        useful += _admission_safety_margin(strategy.max_context_tokens)
+
+    def room(output: int) -> int:
+        return (
+            math.floor((strategy.max_context_tokens - output) / strategy.calibration_ratio)
+            - strategy.last_included_tokens
+            - overhead
+            + overlap
+        )
+
+    return ContextWindow(room(minimum), room(useful))
 
 
 def _clamp_output_cap_for_context(
@@ -664,6 +746,22 @@ def _prepare_provider_request_messages(
     return wire_messages
 
 
+class CallUsage:
+    """Latest non-null provider counters for one request, even when the stream ends early."""
+
+    def __init__(self) -> None:
+        self.details: Mapping[str, Any] | None = None
+
+    def capture(self, details: Mapping[str, Any] | None) -> None:
+        if details:
+            self.details = normalize_stream_usage([self.details or {}, details])
+
+    def observe(self, update: ChatResponseUpdate) -> None:
+        for part in update.contents:
+            if part.type == "usage":
+                self.capture(part.usage_details)
+
+
 class _ClientLastWordsCompleter:
     """``LastWordsCompleter`` bound to one ``get_response`` invocation.
 
@@ -709,6 +807,24 @@ class _ClientLastWordsCompleter:
         on_usage: Callable[[Mapping[str, Any]], None] | None = None,
         keep_tool_choice: bool = False,
     ) -> LastWordsCompletion:
+        return await self.complete_last_words_with_updates(
+            base_messages,
+            instruction,
+            max_output_tokens=max_output_tokens,
+            on_usage=on_usage,
+            keep_tool_choice=keep_tool_choice,
+        )
+
+    async def complete_last_words_with_updates(
+        self,
+        base_messages: Sequence[Message],
+        instruction: str,
+        *,
+        max_output_tokens: int,
+        on_usage: Callable[[Mapping[str, Any]], None] | None = None,
+        on_update: Callable[[ChatResponseUpdate], Awaitable[None]] | None = None,
+        keep_tool_choice: bool = False,
+    ) -> LastWordsCompletion:
         from chrys.foundation.util.chrys_headers import RequestRole
 
         from .compaction import (
@@ -751,7 +867,7 @@ class _ClientLastWordsCompleter:
         # particular) silent: even if the model ignores the no-tools
         # instruction and the guard below rejects the response, nothing
         # about it may be published or persisted.  It covers the stream
-        # drain too — stream hooks fire during ``get_final_response()``.
+        # drain and the result hooks that run when the stream ends.
         forwarded_kwargs = {
             key: value
             for key, value in self._client_kwargs.items()
@@ -777,16 +893,20 @@ class _ClientLastWordsCompleter:
                     options=side_options,
                     **forwarded_kwargs,
                 )
-                response: ChatResponse[Any]
-                if _is_chat_response_stream(result):
-                    response = await result.with_transform_hook(_report_side_call_update).get_final_response()
+                resolved = result if _is_chat_response_stream(result) else await result
+                if isinstance(resolved, ResponseStream):
+                    try:
+                        # Keep the callback outside the iterator's exhaustion boundary.
+                        async for update in resolved:
+                            report_wire_progress()
+                            if on_update is not None:
+                                await on_update(update)
+                        response = await resolved.get_final_response()
+                    except asyncio.CancelledError, Exception:
+                        await close_after_failure(resolved.aclose())
+                        raise
                 else:
-                    awaited = await result
-                    response = (
-                        await awaited.with_transform_hook(_report_side_call_update).get_final_response()
-                        if isinstance(awaited, ResponseStream)
-                        else awaited
-                    )
+                    response = resolved
         except ProviderResponseError as err:
             # A response the adapter failed consumed provider tokens too.
             if on_usage is not None and err.usage_details:
@@ -826,6 +946,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         "compaction_strategy",
         "tokenizer",
     }
+    SUPPORTS_CONTEXT_DELIVERY: ClassVar[bool] = False
     STORES_BY_DEFAULT: ClassVar[bool] = False
     # Provider dialects that cannot persist or resume any request state set
     # this independently from the ordinary storage default.
@@ -949,6 +1070,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         completer and Phase 4 keeps the validated reconstruction fallback.
         """
         from .compaction import CompactionCallContext
+        from .sessions import LOCAL_HISTORY_CONVERSATION_ID
 
         effective_options = options or {}
         storage = resolve_storage_mode_and_handles(
@@ -972,7 +1094,15 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         effective_tokenizer = tokenizer or self.tokenizer
         tool_definition_tokens = _estimate_tool_definition_tokens(effective_options, effective_tokenizer)
         exchange_trace = client_kwargs.get(TRAJECTORY_EXCHANGE_KWARG)
+        poll = not type(self).FORCES_STATELESS and effective_options.get("continuation_token") is not None
         return CompactionCallContext(
+            continuation_poll=poll,
+            partial_input=poll
+            or resolve_effective_conversation_handle(
+                effective_options,
+                force_stateless=type(self).FORCES_STATELESS,
+                ignored_handle=LOCAL_HISTORY_CONVERSATION_ID,
+            ).is_continuation,
             last_words_completer=completer,
             last_words_extends_request=completer is not None and _all_tools_run_locally(effective_options.get("tools")),
             tool_definition_tokens=tool_definition_tokens,
@@ -987,6 +1117,35 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
             ),
         )
 
+    async def auxiliary_response(
+        self,
+        messages: Sequence[Message],
+        *,
+        options: Mapping[str, Any],
+        stream: bool,
+        usage: CallUsage,
+    ) -> ChatResponse[Any]:
+        """One foreground request on this transport without a session, middleware or tool loop."""
+        from chrys.foundation.util.chrys_headers import RequestRole
+
+        from .compaction import internal_side_call_scope
+
+        with internal_side_call_scope(), side_call_scope(ActorRole.EXTENSION):
+            result = self._inner_get_response(
+                messages=_prepare_provider_request_messages(messages),
+                stream=stream,
+                options=options,
+                _chrys_request_role=RequestRole.EXTENSION,
+            )
+            if _is_chat_response_stream(result):
+                return await result.with_transform_hook(usage.observe).get_final_response()
+            response = await result
+            return (
+                await response.with_transform_hook(usage.observe).get_final_response()
+                if isinstance(response, ResponseStream)
+                else response
+            )
+
     def _normalize_wire_inputs(
         self,
         options: Mapping[str, Any] | None,
@@ -996,19 +1155,16 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         if options is None:
             options_snapshot: Any = {}
         elif isinstance(options, Mapping):
-            options_snapshot = dict(options)
+            options_snapshot = snapshot_request_fields(options)
             tools = options_snapshot.get("tools")
             if isinstance(tools, list | tuple):
                 options_snapshot["tools"] = list(tools)
             elif isinstance(tools, Mapping):
                 options_snapshot["tools"] = dict(tools)
-            thinking = options_snapshot.get("thinking")
-            if isinstance(thinking, Mapping):
-                options_snapshot["thinking"] = dict(thinking)
         else:
             return options, dict(client_kwargs), None
 
-        sanitized_client_kwargs = dict(client_kwargs)
+        sanitized_client_kwargs = snapshot_request_fields(client_kwargs)
         kwargs_caps: dict[str, Any] = {}
         for alias in OUTPUT_CAP_OPTION_ALIASES:
             if alias in sanitized_client_kwargs:
@@ -1021,14 +1177,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
             for alias in OUTPUT_CAP_OPTION_ALIASES:
                 options_snapshot.pop(alias, None)
             options_snapshot.update(kwargs_caps)
-        kwargs_cap_ceiling = next(
-            (
-                value
-                for alias in OUTPUT_CAP_OPTION_ALIASES
-                if isinstance((value := kwargs_caps.get(alias)), int) and not isinstance(value, bool) and value > 0
-            ),
-            None,
-        )
+        kwargs_cap_ceiling = _positive_output_cap(kwargs_caps)
         return options_snapshot, sanitized_client_kwargs, kwargs_cap_ceiling
 
     async def _prepare_wire_call(
@@ -1041,26 +1190,74 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         compaction_overrides: Mapping[str, Any],
         request_message_observer: Callable[[Sequence[Message]], None] | None = None,
         prepared_request_observer: PreparedRequestObserver | None = None,
+        delivery: ContextAttempt | None = None,
     ) -> tuple[list[Message], dict[str, Any]]:
         """Apply compaction and context admission for one wire attempt."""
+        from .compaction import CompactionAdmissionState, ContextProjectionSink
+
+        strategy = compaction_overrides.get("compaction_strategy")
+        tokenizer = compaction_overrides.get("tokenizer")
+
+        def count(text: str) -> int:
+            return tokenizer.count_tokens(text) if tokenizer else len(text.encode("utf-8"))
+
+        overhead = call_context.request_overhead_tokens
+        plan = delivery.prepare(options_snapshot, count) if delivery is not None else None
+        if plan is not None:
+            if delivery is not None and delivery.owner.source is not None:
+                plan = await delivery.owner.source.collect(plan, messages)
+            if isinstance(strategy, CompactionAdmissionState):
+                overhead = max(overhead, strategy.system_overhead_tokens)
+            reserve = plan.reserve(messages)
+            call_context = replace(
+                call_context,
+                request_overhead_tokens=overhead + reserve,
+                projected_prefix_tokens=plan.remote.tokens,
+                uncalibrated_overhead_tokens=call_context.request_overhead_tokens,
+            )
+        # A retrieval has no message body. Preparing the creation list again
+        # would annotate the live history and report a second delivery.
         prepared = await self._prepare_messages_for_model_call(
-            messages,
+            [] if call_context.continuation_poll else messages,
             context=call_context,
             **compaction_overrides,
         )
+        if plan is not None:
+            wire_messages = _prepare_provider_request_messages(prepared, request_message_observer)
+            window = None
+            if isinstance(strategy, CompactionAdmissionState):
+                overlap = strategy.projected_prefix_overlap_tokens if isinstance(strategy, ContextProjectionSink) else 0
+                window = _context_window(
+                    strategy,
+                    overhead,
+                    options_snapshot,
+                    sanitized_client_kwargs,
+                    type(self).MIN_OUTPUT_CAP_TOKENS,
+                    overlap=overlap,
+                )
+            projection, ends = plan.project(wire_messages, window)
+            if isinstance(strategy, ContextProjectionSink):
+                strategy.record_context_projection(projection.tokens, fixed_overhead=overhead)
+            else:
+                overhead += projection.tokens
         wire_options = _clamp_output_cap_for_context(
             options_snapshot,
-            strategy=compaction_overrides.get("compaction_strategy"),
-            request_overhead_tokens=call_context.request_overhead_tokens,
+            strategy=strategy,
+            request_overhead_tokens=overhead,
             client_kwargs=sanitized_client_kwargs,
             provider_min_output_cap_tokens=type(self).MIN_OUTPUT_CAP_TOKENS,
         )
-        wire_messages = _prepare_provider_request_messages(
-            prepared,
-            request_message_observer,
-            prepared_request_observer=prepared_request_observer,
-            wire_options=wire_options,
-        )
+        if plan is not None:
+            wire_messages = ContextMessages(
+                wire_messages, ends, projection, plan.handle, wire_options, prepared_request_observer
+            )
+        else:
+            wire_messages = _prepare_provider_request_messages(
+                prepared,
+                request_message_observer,
+                prepared_request_observer=prepared_request_observer,
+                wire_options=wire_options,
+            )
         # The provider's time to first byte starts now, not when compaction did.
         report_wire_progress()
         return wire_messages, wire_options
@@ -1127,6 +1324,16 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         )
         merged_client_kwargs = dict(client_kwargs) if client_kwargs is not None else {}
         merged_client_kwargs.pop(EXHAUSTION_TAIL_KWARG, None)
+        delivery = merged_client_kwargs.pop(ATTEMPT_KEY, None)
+        if delivery is not None:
+            from .compaction import ContextProjectionSink
+
+            if not self.SUPPORTS_CONTEXT_DELIVERY:
+                raise ValueError("Client cannot project context")
+            # Fixed instructions, tools and dynamic content need the same counter.
+            strategy = compaction_overrides.get("compaction_strategy")
+            if "tokenizer" not in compaction_overrides and isinstance(strategy, ContextProjectionSink):
+                compaction_overrides["tokenizer"] = strategy.tokenizer
         options_snapshot, sanitized_client_kwargs, kwargs_cap_ceiling = self._normalize_wire_inputs(
             options,
             merged_client_kwargs,
@@ -1136,7 +1343,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         # or clamped, and ``options or {}`` in the context build would
         # silently swallow falsey invalid values instead of letting the
         # provider reject them like every other path does.
-        if not compaction_overrides or not isinstance(options_snapshot, Mapping):
+        if (not compaction_overrides and delivery is None) or not isinstance(options_snapshot, Mapping):
             wire_messages = _prepare_provider_request_messages(
                 messages,
                 request_message_observer,
@@ -1167,6 +1374,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
                     options_snapshot=cast("Mapping[str, Any]", options_snapshot),
                     sanitized_client_kwargs=sanitized_client_kwargs,
                     compaction_overrides=compaction_overrides,
+                    delivery=delivery,
                     request_message_observer=request_message_observer,
                     prepared_request_observer=prepared_request_observer,
                 )
@@ -1192,6 +1400,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
                 options_snapshot=cast("Mapping[str, Any]", options_snapshot),
                 sanitized_client_kwargs=sanitized_client_kwargs,
                 compaction_overrides=compaction_overrides,
+                delivery=delivery,
                 request_message_observer=request_message_observer,
                 prepared_request_observer=prepared_request_observer,
             )

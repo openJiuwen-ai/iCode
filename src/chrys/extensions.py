@@ -10,6 +10,8 @@ enable it get what it declares, each an ``async def`` function:
   optional ``ToolContext`` parameter receives where and for whom the call runs.
 - ``@extension.context``: context the agent reads, asked for once per turn
   with a ``TurnContext``.
+- ``@extension.runtime``: an optional instance shared by tools, contexts and observers.
+- ``@extension.before_model``: scoped context updates computed for the next model request.
 - ``@extension.before_tool`` / ``@extension.after_tool``: hooks that see each
   tool call iCode runs for the agent (a ``ToolCall``) before it runs, to refuse
   or change it, and after, to read or change its result (a ``ToolResult``).
@@ -32,12 +34,40 @@ import math
 import re
 import types
 import typing
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any, Literal, TypeVar, get_args, get_origin, overload
+from typing import Annotated, Any, Literal, Protocol, TypeVar, get_args, get_origin, overload
 
-__all__ = ["Extension", "InvocationType", "ToolCall", "ToolContext", "ToolError", "ToolResult", "TurnContext"]
+__all__ = [
+    "ContextState",
+    "ContextUpdate",
+    "Extension",
+    "HistoryChange",
+    "ImageData",
+    "InvocationType",
+    "Model",
+    "ModelCompletion",
+    "ModelError",
+    "ModelInfo",
+    "ModelMessage",
+    "ModelReply",
+    "ModelRequest",
+    "ModelUsage",
+    "ObservedCall",
+    "ObservedResult",
+    "RequestMessage",
+    "RequestResult",
+    "SessionRuntimeContext",
+    "ToolCall",
+    "ToolContext",
+    "ToolError",
+    "ToolOutput",
+    "ToolResult",
+    "TurnContext",
+    "UserInput",
+    "withdraw",
+]
 
 InvocationType = Literal["turn", "sub_agent", "workflow_node", "side_question"]
 
@@ -55,6 +85,49 @@ _FIELD_QUALIFIERS: tuple[object, ...] = (typing.Required, typing.NotRequired, ty
 ToolFunction = TypeVar("ToolFunction", bound=Callable[..., Awaitable[Any]])
 
 
+class ModelError(Exception):
+    """An auxiliary request was refused or failed. No provider request or credentials are attached."""
+
+
+@dataclass(frozen=True, slots=True)
+class ModelInfo:
+    provider: str
+    model_id: str
+    max_context_tokens: int
+    max_output_tokens: int
+
+
+@dataclass(frozen=True, slots=True)
+class ModelMessage:
+    role: Literal["user", "assistant"]
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class ModelUsage:
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+
+
+@dataclass(frozen=True, slots=True)
+class ModelCompletion:
+    text: str
+    usage: ModelUsage | None
+    truncated: bool = False
+
+
+class Model(Protocol):
+    """A text-only call on the active model, scoped to the invoking callback."""
+
+    @property
+    def info(self) -> ModelInfo: ...
+
+    async def complete(
+        self, messages: Sequence[ModelMessage], *, max_output_tokens: int = 1024, timeout: float = 15
+    ) -> ModelCompletion: ...
+
+
 class ToolError(Exception):
     """A failure the model reads as ``Error: <message>``.
 
@@ -67,6 +140,47 @@ class ToolError(Exception):
         super().__init__(message)
         self.message = message
         self.code = code
+
+
+@dataclass(frozen=True, slots=True)
+class ImageData:
+    """One image a tool returns: encoded PNG, JPEG or WebP bytes and their media type."""
+
+    data: bytes
+    media_type: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.data, bytes) or not self.data:
+            raise ValueError("ImageData.data must be non-empty bytes.")
+        if not isinstance(self.media_type, str) or not self.media_type:
+            raise ValueError("ImageData.media_type must be a non-empty string.")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolOutput:
+    """A tool result with text and images; an invalid image rejects the whole result."""
+
+    text: str = ""
+    images: tuple[ImageData, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.text, str):
+            raise ValueError("ToolOutput.text must be a string.")
+        if isinstance(self.images, (str, bytes)) or not isinstance(self.images, (list, tuple)):
+            raise ValueError("ToolOutput.images must be a sequence of ImageData.")
+        if not all(isinstance(image, ImageData) for image in self.images):
+            raise ValueError("ToolOutput.images must contain only ImageData.")
+        object.__setattr__(self, "images", tuple(self.images))
+
+
+def _freeze(value: Any) -> Any:
+    if isinstance(value, types.MappingProxyType):
+        return value
+    if isinstance(value, Mapping):
+        return types.MappingProxyType({k: _freeze(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(v) for v in value)
+    return value
 
 
 def _missing_dir(name: str) -> Callable[[], Path]:
@@ -82,6 +196,36 @@ def _test_dir(path: Path) -> Callable[[], Path]:
         return path
 
     return make
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SessionRuntimeContext:
+    """Immutable resource configuration shared by authorized agents in one chat."""
+
+    settings: Mapping[str, Any] = field(repr=False)
+    inputs: Mapping[str, str] = field(repr=False)
+    data_format: str | None
+    cwd: Path
+    workspace_dirs: tuple[Path, ...]
+    _data_dir: Callable[[], Path] = field(repr=False, compare=False)
+    _session_data_dir: Callable[[], Path | None] = field(repr=False, compare=False)
+    _resources: Mapping[str, Path] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "settings", _freeze(self.settings))
+        object.__setattr__(self, "inputs", _freeze(self.inputs))
+        object.__setattr__(self, "_resources", _freeze(self._resources))
+
+    @property
+    def data_dir(self) -> Path:
+        return self._data_dir()
+
+    @property
+    def session_data_dir(self) -> Path | None:
+        return self._session_data_dir()
+
+    def resource_path(self, name: str) -> Path:
+        return self._resources[name]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -102,6 +246,29 @@ class ToolContext:
     """The host invocation kind, or None outside an invocation."""
     invocation_id: str | None = None
     """The current chat turn, sub-agent call or workflow node activation ID, or None outside an invocation."""
+    runtime: Any = field(default=None, repr=False, compare=False)
+    """This extension's live instance, or None in its factory and for extensions without a runtime."""
+    model: Model | None = field(default=None, repr=False, compare=False)
+    """Available only inside the current tool or callback when a local model is configured."""
+    snapshot: bytes | None = field(default=None, repr=False, compare=False)
+    """The saved state supplied to the runtime factory, when available."""
+    binding_id: str | None = None
+    data_format: str | None = None
+    settings: Mapping[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    inputs: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
+    model_capabilities: frozenset[str] = frozenset()
+    _resources: Mapping[str, Path] = field(default_factory=dict, repr=False, compare=False)
+    _uses_model: bool = field(default=True, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "settings", _freeze(self.settings))
+        object.__setattr__(self, "inputs", _freeze(self.inputs))
+        object.__setattr__(self, "_resources", _freeze(self._resources))
+
+    def resource_path(self, name: str) -> Path:
+        """Treat this declared package path as read-only. Unknown names raise KeyError."""
+        return self._resources[name]
+
     _data_dir: Callable[[], Path] = field(repr=False, compare=False)
     _session_data_dir: Callable[[], Path | None] = field(repr=False, compare=False)
 
@@ -130,6 +297,15 @@ class ToolContext:
         caller_name: str | None = None,
         invocation_type: InvocationType | None = None,
         invocation_id: str | None = None,
+        runtime: Any = None,
+        model: Model | None = None,
+        snapshot: bytes | None = None,
+        resources: Mapping[str, Path] | None = None,
+        binding_id: str | None = None,
+        data_format: str | None = None,
+        settings: Mapping[str, Any] | None = None,
+        inputs: Mapping[str, str] | None = None,
+        model_capabilities: frozenset[str] = frozenset(),
     ) -> ToolContext:
         """A context for calling a tool directly in a test; it never touches the real iCode folders.
 
@@ -139,6 +315,15 @@ class ToolContext:
         return cls(
             invocation_type=invocation_type,
             invocation_id=invocation_id,
+            runtime=runtime,
+            model=model,
+            snapshot=snapshot,
+            _resources=resources or {},
+            binding_id=binding_id,
+            data_format=data_format,
+            settings=settings or {},
+            inputs=inputs or {},
+            model_capabilities=model_capabilities,
             **_testing_fields(cwd, data_dir, session_data_dir, agent_name, session_id, caller_name),
         )
 
@@ -163,12 +348,30 @@ class TurnContext(ToolContext):
         caller_name: str | None = None,
         invocation_type: InvocationType | None = None,
         invocation_id: str | None = None,
+        runtime: Any = None,
+        model: Model | None = None,
+        snapshot: bytes | None = None,
+        resources: Mapping[str, Path] | None = None,
+        binding_id: str | None = None,
+        data_format: str | None = None,
+        settings: Mapping[str, Any] | None = None,
+        inputs: Mapping[str, str] | None = None,
+        model_capabilities: frozenset[str] = frozenset(),
     ) -> TurnContext:
         """A context for calling a context function directly in a test, as :meth:`ToolContext.for_testing`."""
         return cls(
             prompt=prompt,
             invocation_type=invocation_type,
             invocation_id=invocation_id,
+            runtime=runtime,
+            model=model,
+            snapshot=snapshot,
+            _resources=resources or {},
+            binding_id=binding_id,
+            data_format=data_format,
+            settings=settings or {},
+            inputs=inputs or {},
+            model_capabilities=model_capabilities,
             **_testing_fields(cwd, data_dir, session_data_dir, agent_name, session_id, caller_name),
         )
 
@@ -206,6 +409,7 @@ class ToolCall:
     """The call's id, the same in its before and after hooks."""
     arguments: dict[str, Any]
     """The arguments the call runs with, as JSON values. A copy: a before hook returns new arguments instead."""
+    target_binding_id: str | None = None
     context: ToolContext
     """Where and for whom the call runs, with *this* extension's folders, whichever tool is called."""
 
@@ -222,6 +426,8 @@ class ToolResult:
     """Whether the call did not run because the user, a hook or an extension refused it."""
     duration_ms: int
     """How long the call took, in milliseconds."""
+    image_count: int = 0
+    """How many images the result carries; their bytes are never shown to hooks."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,6 +465,146 @@ class ToolDeclaration:
     """The model-facing parameters, annotations resolved, without the context one."""
 
 
+@dataclass(frozen=True, slots=True)
+class Observation:
+    """An extension callback payload. Treat event_id as opaque and deduplicate by it."""
+
+    context: ToolContext
+    event_id: str
+    history_version: str
+
+
+@dataclass(frozen=True, slots=True)
+class UserInput(Observation):
+    text: str
+    source: Literal["user", "command", "delegation", "workflow"]
+    injected: bool
+    typed_text: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ObservedCall:
+    execution_id: str
+    call_id: str
+    name: str
+    arguments: str | None
+    """JSON text supplied by the model, including malformed proposals."""
+    hosted: bool = False
+    discarded: bool = False
+    replay_arguments: str | None = None
+    """JSON from approval-edited history. In that case the original arguments are unavailable."""
+
+
+@dataclass(frozen=True, slots=True)
+class ModelReply(Observation):
+    text: str
+    reasoning: tuple[str, ...]
+    summaries: tuple[str, ...]
+    calls: tuple[ObservedCall, ...]
+    fallback: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ObservedResult(Observation):
+    call: ObservedCall
+    executed_arguments: str | None
+    """JSON frozen at dispatch. None when execution was not observed."""
+    text: str
+    status: Literal["success", "failed", "rejected", "interrupted", "unknown"]
+    truncated: bool = False
+    withheld: bool = False
+    exit_code: int | None = None
+    kind: str | None = None
+    target_binding_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryChange(Observation):
+    reason: str
+    invalidated_ids: tuple[str, ...] = ()
+    reset: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class RequestResult:
+    call_id: str
+    execution_id: str | None
+    text: str
+    kind: str | None = None
+    target_binding_id: str | None = None
+    status: Literal["success", "failed", "rejected", "interrupted", "unknown"] = "unknown"
+    truncated: bool | None = None
+    withheld: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RequestMessage:
+    role: str
+    source: str
+    text: str
+    calls: tuple[ObservedCall, ...] = ()
+    results: tuple[RequestResult, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ContextState:
+    key: str
+    version: int
+    text: str | None
+    visible_version: int | None
+    confirmed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ModelRequest(Observation):
+    """An immutable input snapshot before compaction, excluding internal reminders and compaction summaries."""
+
+    messages: tuple[RequestMessage, ...]
+    incremental: bool
+    states: tuple[ContextState, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ContextUpdate:
+    """Replace one key. Only display is eligible for presentation to the user."""
+
+    key: str
+    text: str | None
+    display: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.key, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", self.key):
+            raise ValueError("Context keys require 1 to 64 letters, digits, dots, underscores or hyphens.")
+        if self.text is not None and (not isinstance(self.text, str) or not self.text.strip()):
+            raise ValueError("Context text must be non-empty. Use withdraw(key) to remove it.")
+        if self.display is not None and (
+            not isinstance(self.display, str) or len(self.display) > 160 or not self.display.isprintable()
+        ):
+            raise ValueError("Context display must be one printable line of at most 160 characters.")
+
+
+def withdraw(key: str) -> ContextUpdate:
+    """Explicitly retire the active version of this extension's key."""
+    return ContextUpdate(key, None)
+
+
+@dataclass(frozen=True, slots=True)
+class ObserverDeclaration:
+    event: type[Observation]
+    func: Callable[..., Awaitable[Any]]
+    timeout: float
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeDeclaration:
+    func: Callable[..., Awaitable[Any]]
+    timeout: float
+    scope: Literal["build", "session"] = "build"
+
+
+RuntimeFunction = TypeVar(
+    "RuntimeFunction", bound=Callable[[ToolContext], Awaitable[Any]] | Callable[[SessionRuntimeContext], Awaitable[Any]]
+)
 ContextFunction = TypeVar("ContextFunction", bound=Callable[[TurnContext], Awaitable[str | None]])
 BeforeToolFunction = TypeVar("BeforeToolFunction", bound=Callable[[ToolCall], Awaitable[dict[str, Any] | None]])
 AfterToolFunction = TypeVar("AfterToolFunction", bound=Callable[[ToolCall, ToolResult], Awaitable[str | None]])
@@ -268,10 +614,104 @@ class Extension:
     """What one extension adds to the agents that enable it; define it as a module-level ``extension``."""
 
     def __init__(self) -> None:
+        self._observers: list[ObserverDeclaration] = []
+        self._runtime: RuntimeDeclaration | None = None
         self._tools: list[ToolDeclaration] = []
         self._contexts: list[ContextDeclaration] = []
         self._before_tool_hooks: list[ToolHookDeclaration] = []
         self._after_tool_hooks: list[ToolHookDeclaration] = []
+
+    @property
+    def observers(self) -> tuple[ObserverDeclaration, ...]:
+        return tuple(self._observers)
+
+    def _observe(self, event: type[Observation], func: Any, timeout: float) -> Any:
+        def register(f: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+            label = _check_callback(f, "Observer", f"one parameter, the {event.__name__}", 1)
+            self._observers.append(ObserverDeclaration(event, f, _check_timeout(timeout, label)))
+            return f
+
+        return register if func is None else register(func)
+
+    def on_user_input(
+        self, func: Callable[[UserInput], Awaitable[None]] | None = None, /, *, timeout: float = 2.0
+    ) -> Any:
+        """Register an async observer taking a UserInput."""
+        return self._observe(UserInput, func, timeout)
+
+    def before_model(
+        self,
+        func: Callable[
+            [ModelRequest], Awaitable[ContextUpdate | list[ContextUpdate] | tuple[ContextUpdate, ...] | None]
+        ]
+        | None = None,
+        /,
+        *,
+        timeout: float = 2.0,
+    ) -> Any:
+        """Return updates for this input version. Returning None preserves current targets."""
+        return self._observe(ModelRequest, func, timeout)
+
+    def after_model(
+        self, func: Callable[[ModelReply], Awaitable[None]] | None = None, /, *, timeout: float = 2.0
+    ) -> Any:
+        """Register an async observer taking a ModelReply."""
+        return self._observe(ModelReply, func, timeout)
+
+    def on_tool_result(
+        self, func: Callable[[ObservedResult], Awaitable[None]] | None = None, /, *, timeout: float = 2.0
+    ) -> Any:
+        """Register an async observer taking an ObservedResult."""
+        return self._observe(ObservedResult, func, timeout)
+
+    def on_history_change(
+        self, func: Callable[[HistoryChange], Awaitable[None]] | None = None, /, *, timeout: float = 2.0
+    ) -> Any:
+        """Register an async observer taking a HistoryChange."""
+        return self._observe(HistoryChange, func, timeout)
+
+    @property
+    def runtime_factory(self) -> RuntimeDeclaration | None:
+        """The optional factory for one live instance of this extension."""
+        return self._runtime
+
+    @overload
+    def runtime(self, func: RuntimeFunction, /) -> RuntimeFunction: ...
+
+    @overload
+    def runtime(
+        self, *, timeout: float = DEFAULT_TIMEOUT_SECONDS, scope: Literal["build", "session"] = "build"
+    ) -> Callable[[RuntimeFunction], RuntimeFunction]: ...
+
+    def runtime(
+        self,
+        func: RuntimeFunction | None = None,
+        /,
+        *,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        scope: Literal["build", "session"] = "build",
+    ) -> RuntimeFunction | Callable[[RuntimeFunction], RuntimeFunction]:
+        """Declare an async factory returning an instance with async aclose().
+
+        Build factories take a ToolContext. Managed session factories take a
+        SessionRuntimeContext and may retain resources across agent switches.
+
+        Tools, contexts and hooks in the same conversation share the instance.
+        The timeout applies separately to opening and closing it.
+        """
+
+        if scope not in ("build", "session"):
+            raise ValueError("Runtime scope must be 'build' or 'session'.")
+
+        def declare(f: RuntimeFunction) -> RuntimeFunction:
+            context = "SessionRuntimeContext" if scope == "session" else "ToolContext"
+            label = _check_callback(f, "Runtime", f"one parameter, the {context}", 1)
+            if self._runtime is not None:
+                raise ValueError("An extension can declare only one runtime.")
+            self._runtime = RuntimeDeclaration(f, _check_timeout(timeout, label), scope)
+            return f
+
+        return declare if func is None else declare(func)
 
     @property
     def tools(self) -> tuple[ToolDeclaration, ...]:

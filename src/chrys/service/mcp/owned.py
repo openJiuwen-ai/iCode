@@ -28,6 +28,11 @@ from opentelemetry import propagate
 from opentelemetry import trace as otel_trace
 
 from chrys.foundation.branding import APP_DISPLAY_NAME
+from chrys.foundation.errors import (
+    format_exception_log_summary,
+    format_exception_traceback_for_log,
+    safe_exception_text,
+)
 from chrys.foundation.text.model_json import model_json
 from chrys.foundation.tool_call_context import set_tool_context
 from chrys.foundation.trajectory.context import current_tool_operation_id
@@ -252,13 +257,14 @@ def _describe_error(ex: BaseException) -> str:
         if isinstance(current, BaseExceptionGroup) and len(current.exceptions) == 1:
             cause = current.exceptions[0]
         else:
-            cause = current.__cause__ or current.__context__
+            argument_cause = next((arg for arg in current.args if isinstance(arg, BaseException)), None)
+            cause = current.__cause__ or argument_cause or current.__context__
         if cause is None or id(cause) in seen:
             break
         if isinstance(current, asyncio.CancelledError) and isinstance(cause, asyncio.CancelledError):
             break
         current = cause
-    return str(current) or repr(current)
+    return safe_exception_text(current) or type(current).__name__
 
 
 def _describe_with_cleanup(ex: BaseException, cleanup_error: BaseException | None) -> str:
@@ -376,7 +382,13 @@ class MCPTool:
             await self._exit_stack.aclose()
         except RuntimeError as err:
             if "cancel scope" in str(err).lower():
-                logger.warning("Could not cleanly close MCP exit stack due to cancel scope error: %s", err)
+                summary = format_exception_log_summary(err)
+                logger.warning("Could not cleanly close MCP exit stack due to cancel scope error: %s", summary)
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "MCP exit stack cancel scope traceback:\n%s",
+                        format_exception_traceback_for_log(err, summary=summary),
+                    )
                 return err
             raise
         except asyncio.CancelledError as err:
@@ -384,7 +396,13 @@ class MCPTool:
             return err
         except Exception as err:
             if type(err).__name__ == "ExceptionGroup":
-                logger.warning("Could not cleanly close MCP exit stack due to cleanup error group: %s", err)
+                summary = format_exception_log_summary(err)
+                logger.warning("Could not cleanly close MCP exit stack due to cleanup error group: %s", summary)
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "MCP exit stack cleanup error group traceback:\n%s",
+                        format_exception_traceback_for_log(err, summary=summary),
+                    )
                 return err
             raise
         return None
@@ -630,10 +648,8 @@ class MCPTool:
                     raise
                 command = getattr(self, "command", None)
                 if command:
-                    args_str = " ".join(getattr(self, "args", []))
-                    full_command = f"{command} {args_str}".strip()
                     message = (
-                        f"MCP server '{full_command}' failed to initialize: {_describe_with_cleanup(ex, cleanup_error)}"
+                        f"MCP server '{command}' failed to initialize: {_describe_with_cleanup(ex, cleanup_error)}"
                     )
                 else:
                     message = f"MCP server failed to initialize: {_describe_with_cleanup(ex, cleanup_error)}"
@@ -757,7 +773,10 @@ class MCPTool:
             raise ToolExecutionException("Failed to establish MCP connection.", inner_exception=reconn_ex) from ex
 
     async def logging_callback(self, params: types.LoggingMessageNotificationParams) -> None:
-        logger.log(LOG_LEVEL_MAPPING[params.level], params.data)
+        level = LOG_LEVEL_MAPPING[params.level]
+        if not logger.isEnabledFor(level):
+            return
+        logger.log(level, "MCP server sent a log notification (%s)", params.level)
 
     async def message_handler(
         self,
@@ -766,7 +785,13 @@ class MCPTool:
         from mcp import types
 
         if isinstance(message, Exception):
-            logger.error("Error from MCP server: %s", message, exc_info=message)
+            summary = format_exception_log_summary(message)
+            logger.error("Error from MCP server: %s", summary)
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "MCP server error traceback:\n%s",
+                    format_exception_traceback_for_log(message, summary=summary),
+                )
             return
         if isinstance(message, types.ServerNotification):
             match message.root.method:
@@ -788,8 +813,14 @@ class MCPTool:
                 await coro
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                logger.warning("Background MCP reload failed", exc_info=True)
+            except Exception as exc:
+                summary = format_exception_log_summary(exc)
+                logger.warning("Background MCP reload failed: %s", summary)
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "Background MCP reload traceback:\n%s",
+                        format_exception_traceback_for_log(exc, summary=summary),
+                    )
 
         task = asyncio.create_task(_safe_reload(), name=reload_name)
         self._pending_reload_tasks.add(task)
@@ -1152,7 +1183,7 @@ class MCPTool:
                     # text (only media, links and binary resources, or nothing at all) it says so.
                     error = _server_error(truncate_mcp_error(text), f"MCP tool '{tool_name}'")
                     if span.is_recording():
-                        set_mcp_span_error(span, "tool_error", error.model_message)
+                        set_mcp_span_error(span, "tool_error")
                     raise error
                 return parser(result)
             except ToolExecutionException:
@@ -1167,7 +1198,7 @@ class MCPTool:
                         call_ex.error.message if isinstance(call_ex, McpError) else str(call_ex)
                     )
                     if span.is_recording():
-                        set_mcp_span_error(span, type(call_ex).__name__, message)
+                        set_mcp_span_error(span, type(call_ex).__name__)
                     raise _mcp_error_exception(call_ex, message, f"MCP tool '{tool_name}'") from call_ex
 
                 if attempt == 0:
@@ -1179,14 +1210,14 @@ class MCPTool:
                             "Failed to reconnect to MCP server.", inner_exception=reconn_ex
                         ) from reconn_ex
                 if span.is_recording():
-                    set_mcp_span_error(span, type(call_ex).__name__, truncate_mcp_error(str(call_ex)))
+                    set_mcp_span_error(span, type(call_ex).__name__)
                 raise ToolExecutionException(
                     f"Failed to call tool '{tool_name}' - connection lost.",
                     inner_exception=call_ex,
                 ) from call_ex
             except Exception as ex:
                 if span.is_recording():
-                    set_mcp_span_error(span, type(ex).__name__, str(ex))
+                    set_mcp_span_error(span, type(ex).__name__)
                 raise ToolExecutionException(f"Failed to call tool '{tool_name}'.", inner_exception=ex) from ex
         raise ToolExecutionException(f"Failed to call tool '{tool_name}' after retries.")
 
@@ -1217,16 +1248,16 @@ class MCPTool:
                                 inner_exception=reconn_ex,
                             ) from reconn_ex
                         continue
-                    set_mcp_span_error(span, type(cl_ex).__name__, truncate_mcp_error(str(cl_ex)))
+                    set_mcp_span_error(span, type(cl_ex).__name__)
                     raise ToolExecutionException(
                         f"Failed to call prompt '{prompt_name}' - connection lost.", inner_exception=cl_ex
                     ) from cl_ex
                 except McpError as mcp_exc:
                     message = truncate_mcp_error(mcp_exc.error.message)
-                    set_mcp_span_error(span, type(mcp_exc).__name__, message)
+                    set_mcp_span_error(span, type(mcp_exc).__name__)
                     raise _mcp_error_exception(mcp_exc, message, f"MCP prompt '{prompt_name}'") from mcp_exc
                 except Exception as ex:
-                    set_mcp_span_error(span, type(ex).__name__, str(ex))
+                    set_mcp_span_error(span, type(ex).__name__)
                     raise ToolExecutionException(f"Failed to call prompt '{prompt_name}'.", inner_exception=ex) from ex
         raise ToolExecutionException(f"Failed to get prompt '{prompt_name}' after retries.")
 
@@ -1388,8 +1419,8 @@ class MCPStreamableHTTPTool(MCPTool):
             if parsed.host:
                 attrs[OtelAttr.ADDRESS] = parsed.host
             attrs[OtelAttr.PORT] = parsed.port or (443 if parsed.scheme == "https" else 80)
-        except Exception:
-            logger.debug("Failed to parse URL for MCP span transport attributes", exc_info=True)
+        except Exception as exc:
+            logger.debug("Failed to parse URL for MCP span transport attributes: %s", format_exception_log_summary(exc))
         return attrs
 
     def get_mcp_client(self) -> _AsyncGeneratorContextManager[Any, None]:

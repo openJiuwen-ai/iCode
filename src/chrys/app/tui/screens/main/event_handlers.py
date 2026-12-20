@@ -79,6 +79,7 @@ from chrys.foundation.events.types import (
     AskUserTimedOut,
     BackgroundTasksChanged,
     CompactionFinished,
+    CompactionProgress,
     CompactionStarted,
     ContextCompressed,
     Error,
@@ -93,11 +94,13 @@ from chrys.foundation.events.types import (
     InvocationCascadeAborted,
     InvocationCompactionCommitted,
     InvocationCompactionFinished,
+    InvocationCompactionProgress,
     InvocationCompactionStarted,
     InvocationContentAbandoned,
     InvocationContentDelta,
     InvocationContentFinished,
     InvocationContextPressure,
+    InvocationContextUpdate,
     InvocationMessage,
     InvocationPaused,
     InvocationProgress,
@@ -125,8 +128,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.hosted_tools import HostedToolStatus, normalize_hosted_tool_status
 from chrys.foundation.i18n import DisplayBlock, MessageRef, msg
-from chrys.foundation.i18n.formatting import format_message
-from chrys.foundation.models.approval_reuse import ReuseChoice
+from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
 from chrys.foundation.text.draft_references import image_labels_to_paths
@@ -135,7 +137,7 @@ from chrys.orchestration.engine.run.attachments import replace_image_mentions_wi
 from chrys.orchestration.engine.workspaces import WORKSPACE_REFERENCE_MISSING
 from chrys.orchestration.workdir_migration import MIGRATION_NOTICE
 from chrys.service.approval.policy import ApprovalMode
-from chrys.service.mutations.types import FileHashDiff
+from chrys.service.mutations.types import FileHashDiff, recovery_notices
 from chrys.service.profiles.models.schema import DEFAULT_MAX_CONTEXT_TOKENS
 from chrys.service.state.store import StateStore
 
@@ -157,6 +159,8 @@ _SUBMIT_BLOCKING_ERROR_CODES = _IMAGE_ERROR_CODES | {
     "hook_blocked",
     "not_ready",
     "prompt_admission_conflict",
+    "plugin_build_stale",
+    "plugin_route_unavailable",
     "retry_missing_user_anchor",
     _WORKING_DIR_MISSING_CODE,
     # A prompt shortcut's message: its commands failed, its shortcut is gone from this
@@ -241,9 +245,7 @@ class BackendEventCallbacks:
     update_subtitle: Callable[[], None]
     update_toc: Callable[[], None]
     on_session_fork_error: Callable[[Error, str, NotificationSeverity], None]
-    handle_approval_response: Callable[
-        [str, bool, str, dict[str, object] | None, ReuseChoice], ApprovalResponseWorker | None
-    ]
+    handle_approval_response: Callable[[ApprovalResponse], ApprovalResponseWorker | None]
     handle_ask_user_response: Callable[[str, tuple[AskUserAnswer, ...]], object]
     publish_hook_confirmation_answer: Callable[[str | None, str, HookConfirmationAnswer], object]
     question_inline_preferred: Callable[[], bool]
@@ -290,6 +292,8 @@ def _chat_file_snapshot_payload(
     hashes: FileHashDiff,
     state_store: StateStore | None,
     session_id: str,
+    *,
+    missing: object = None,
 ) -> FileSnapshotPayload | None:
     """Return the snapshot payload retained by chat widgets for a file tool."""
     if not isinstance(snapshot, tuple) or len(snapshot) != 2:
@@ -297,6 +301,8 @@ def _chat_file_snapshot_payload(
     before, after = snapshot
     if not isinstance(before, str) or not isinstance(after, str):
         return None
+    if isinstance(missing, tuple) and len(missing) == 2 and (bool(missing[0]) or bool(missing[1])):
+        return FileSnapshotRef(mutations_dir=None, before_hash=hashes.before, after_hash=hashes.after, missing=True)
     text_snapshot = (before, after)
     if not should_externalize_snapshot(text_snapshot):
         return text_snapshot
@@ -1148,18 +1154,31 @@ class BackendEventHandler:
                 retired_previous_turn=event.retired_previous_turn, removed_item_ids=event.removed_item_ids
             )
         elif event.is_retry:
-            self._ui().apply_retry_started(event.note_message_id, event.opening_item_id)
+            self._settle_retry_note(event.note_message_id, event.opening_item_id)
             if self.agent_running:
                 await self._ui().clear_settled_status()
         else:
             self._ui().apply_turn_started(event.turn_number, opening_item_id=event.opening_item_id)
+
+    def _settle_retry_note(self, note_id: str | None, opening_id: str | None) -> None:
+        """Commit an accepted note to input history, or hand its draft back without unlocking newer input."""
+        pending = self._state.run.pending_retry_note
+        if pending is not None and pending[0] == note_id:
+            self._state.run.pending_retry_note = None
+            if opening_id is None:
+                self._view.restore_input_draft(pending[1])
+            else:
+                text = pending[1].sent_text()
+                self._ui().set_terminal_title_for_user_message(text)
+                self._view.add_input_history(text, session_id=self._ui().chat_session_id() or None)
+        self._ui().apply_retry_started(note_id, opening_id)
 
     async def on_agent_thinking(self, _event: AgentThinking) -> None:
         s = self
         if not s.agent_running:
             return
 
-        self._ui().show_status(STATUS_THINKING.bind())
+        self._ui().show_status(STATUS_THINKING.bind(), unless_resuming=True)
         s.debug("AgentThinking")
 
     async def on_rollback_snapshots_changed(self, event: RollbackSnapshotsChanged) -> None:
@@ -1207,11 +1226,11 @@ class BackendEventHandler:
                 ui.finish_thinking_segment(event.segment_id)
         elif event.channel == "answer":
             ui.note_output_text(event.text)
-            ui.show_status(STATUS_STREAMING.bind())
+            ui.show_status(STATUS_STREAMING.bind(), unless_resuming=not event.text.strip())
             await ui.add_answer_delta(event.segment_id, event.text)
         else:
             ui.note_output_text(event.text)
-            ui.show_status(STATUS_THINKING.bind())
+            ui.show_status(STATUS_THINKING.bind(), unless_resuming=not event.text.strip())
             await ui.add_thinking_delta(event.segment_id, event.channel, event.text)
 
     async def on_agent_message(self, event: InvocationMessage) -> None:
@@ -1378,7 +1397,13 @@ class BackendEventHandler:
         ui = self._ui()
         file_snapshot = event.metadata.get("file_snapshot")
         hashes = _metadata_hashes(event.metadata.get("file_mutation_hashes"))
-        chat_file_snapshot = _chat_file_snapshot_payload(file_snapshot, hashes, s.state_store, ui.chat_session_id())
+        chat_file_snapshot = _chat_file_snapshot_payload(
+            file_snapshot,
+            hashes,
+            s.state_store,
+            ui.chat_session_id(),
+            missing=event.metadata.get("file_snapshot_missing"),
+        )
         approval = event.metadata.get("approval")
         canonical_status = canonical_tool_result_status(event.provider_status, event.metadata)
         await ui.add_tool_result(
@@ -1398,7 +1423,7 @@ class BackendEventHandler:
         if self._live_diff.record_tool_result(event):
             self._callbacks.refresh_diff_preview(False)
         s.refresh_git_branch()
-        ui.show_status(STATUS_THINKING.bind())
+        ui.show_status(STATUS_THINKING.bind(), unless_resuming=True)
         from chrys.app.tui.widgets.chat.tool_call import fmt_duration
 
         s.debug("InvocationToolCallResult", f"{event.tool_name} ({fmt_duration(event.duration_ms)})")
@@ -1942,6 +1967,16 @@ class BackendEventHandler:
         self._ui().show_status(STATUS_COMPACTING.bind())
         s.debug("CompactionStarted", event.phase)
 
+    async def on_compaction_progress(self, event: CompactionProgress | InvocationCompactionProgress) -> None:
+        if not self.agent_running or (event.session_id or "") != self._ui().chat_session_id():
+            return
+        invocation_id = None
+        if isinstance(event, InvocationCompactionProgress):
+            if not _chat_sub_agent(event.origin):
+                return
+            invocation_id = event.origin.invocation_id
+        self._ui().update_compaction(event.compaction_id, event.sample, invocation_id)
+
     async def on_compaction_finished(self, event: CompactionFinished) -> None:
         """Finalize the live compaction card (summary note, failure, or cancel).
 
@@ -1965,7 +2000,7 @@ class BackendEventHandler:
             failure_reason=event.failure_reason,
         )
         if s.agent_running and event.outcome != "canceled":
-            self._ui().show_status(STATUS_THINKING.bind())
+            self._ui().show_status(STATUS_THINKING.bind(), unless_resuming=True)
         from chrys.app.tui.widgets.chat.tool_call import fmt_duration
 
         format_warning = f" — {event.format_violation}" if event.format_violation else ""
@@ -2016,6 +2051,15 @@ class BackendEventHandler:
         source_label = "auto" if event.source == "auto" else "agent"
         event_key = f"ContextCompressed:{event.source}" if event.source == "auto" else "ContextCompressed"
         s.debug(event_key, f"-{event.freed_messages:,} messages ({source_label})")
+
+    async def on_context_update(self, event: InvocationContextUpdate) -> None:
+        if not event.display or event.origin.root.kind != "turn":
+            return
+        line = f"{event.extension_id} · {event.display}"
+        if event.origin.kind == "sub_agent":
+            name = sanitize_legacy_scalar(event.agent_name) or event.origin.invocation_id
+            line = f"{name} · {line}"
+        await self._ui().add_system(line)
 
     async def on_context_pressure(self, event: InvocationContextPressure) -> None:
         """Surface a Phase-4 breaker trip instead of silently losing compaction."""
@@ -2180,12 +2224,22 @@ class BackendEventHandler:
             )
         )
         persistent_error = lost_runtime or error.code in {
+            "rollback_backup_removed",
             "rollback_files_failed",
             "rollback_swap_failed",
             "rollback_swap_locked",
             "rollback_reset_failed",
             "rollback_failed",
         }
+        # A failed checkpoint can leave recovery copies after partial cleanup.
+        # A later restart failure may already include them in its hint.
+        if (rollback := result.rollback) is not None and not rollback.reached_target:
+            notices = recovery_notices(rollback.restore_results, rollback.recovery_path)
+            notices.update(recovery_notices([], rollback.swap_recovery_path))
+            persistent_error |= bool(notices)
+            for reference in notices.values():
+                if (notice := self._render_display(reference)) not in message:
+                    message += "\n" + notice
         if persistent_error:
             # Keep a persistent explanation in the chat when the runtime was lost
             # or a rollback failure left files/state needing user attention.
@@ -2279,6 +2333,8 @@ class BackendEventHandler:
         if s.defers_turn_event(event):
             s.defer_error(event)
             return
+        if event.note_message_id is not None and (event.session_id or "") == ui.chat_session_id():
+            self._settle_retry_note(event.note_message_id, None)
         # A classified failure shows what went wrong, then the service's own
         # words as evidence; other producers' display is their message in
         # the current locale, so it stands alone.

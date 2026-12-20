@@ -189,6 +189,10 @@ _HISTORY_NEXT_KEYS = frozenset({"down"})
 _BUTTON_GROUP_HORIZONTAL_PADDING = 2
 
 
+def _suggestion_key(key: str, *, history: bool) -> bool:
+    return key in ("up", "down", "tab") or (history and key in ("pageup", "pagedown"))
+
+
 @dataclass(frozen=True, slots=True)
 class InputDraftSnapshot:
     """The chat draft, whole, with its cursor and revision, captured before opening the message editor."""
@@ -247,7 +251,9 @@ type SubmitRouter = Callable[[SubmitRequest], SubmitRoute]
 
 
 def default_submit_route(request: SubmitRequest) -> SubmitRoute:
-    """The route without a screen's router: a command-shaped draft runs as a command."""
+    """Keep managed expansions on their own turn even without a screen router."""
+    if request.draft.is_managed_shortcut:
+        return "taken" if request.continue_turn and not request.runs_commands else "message"
     if request.runs_commands and is_slash_command_candidate(request.draft.text.strip()):
         return "command"
     return "continue" if request.continue_turn else "message"
@@ -544,9 +550,10 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
         elif event.character in ("$", "\uff04") and self.text in ("$", "\uff04") and self.cursor_location == (0, 1):
             self.post_message(self.ModelTrigger())
 
-    def _runs_own_bindings_on_arrival(self) -> bool:
-        # While a suggestion list is open the keys still go up: the input bar steers the list with them.
-        return not self._suggestions_active
+    def _runs_own_bindings_on_arrival(self, key: str) -> bool:
+        # Only the keys InputBar.on_key consumes need to bubble. Deferring
+        # editing keys lets the next character overtake Home or Backspace.
+        return not (self._suggestions_active and _suggestion_key(key, history=self._history_search_active))
 
     def add_to_history(self, text: str, *, session_id: str | None = None) -> None:
         """Append *text* to input history (deduplicates consecutive)."""
@@ -1174,7 +1181,8 @@ class InputBar(Widget):
         ta = self.query_one("#chat-input", _ChatTextArea)
         btn = self.query_one("#send-btn", Button)
         self.query_one("#editor-btn", Button).disabled = self.locked or self.shell_mode
-        slash = parse_slash_draft(ta.chat_draft().command_text())
+        draft = ta.chat_draft()
+        slash = parse_slash_draft(draft.command_text())
         side_question = slash is not None and slash.name == "btw"
         open_history = side_question and slash is not None and not slash.arguments.strip()
 
@@ -1421,24 +1429,14 @@ class InputBar(Widget):
 
     def on_key(self, event) -> None:
         """Intercept arrow keys and Tab when suggestions are active, and page keys for prompt history."""
-        if not self._suggestions_active:
+        if not self._suggestions_active or not _suggestion_key(event.key, history=self._suggestion_mode == "history"):
             return
-        if event.key == "up":
-            event.stop()
-            event.prevent_default()
-            self.post_message(self.SuggestionNavigate(direction="up"))
-        elif event.key == "down":
-            event.stop()
-            event.prevent_default()
-            self.post_message(self.SuggestionNavigate(direction="down"))
-        elif event.key in ("pageup", "pagedown") and self._suggestion_mode == "history":
-            event.stop()
-            event.prevent_default()
-            self.post_message(self.SuggestionNavigate(direction=event.key))
-        elif event.key == "tab":
-            event.stop()
-            event.prevent_default()
+        event.stop()
+        event.prevent_default()
+        if event.key == "tab":
             self.post_message(self.SuggestionSelect())
+        else:
+            self.post_message(self.SuggestionNavigate(direction=event.key))
 
     def _can_send_while_running(self) -> bool:
         return (
@@ -1529,8 +1527,9 @@ class InputBar(Widget):
             self.submit_input()
 
     def _is_side_question(self) -> bool:
-        draft = parse_slash_draft(self.query_one("#chat-input", _ChatTextArea).chat_draft().command_text())
-        return draft is not None and draft.name == "btw"
+        draft = self.query_one("#chat-input", _ChatTextArea).chat_draft()
+        slash = parse_slash_draft(draft.command_text())
+        return slash is not None and slash.name == "btw"
 
     def _confirm_no_quote_in_command(self, draft: ChatDraft) -> bool:
         """Return whether no command *draft* runs holds a quote; warn and keep the draft when one does.
@@ -1540,7 +1539,7 @@ class InputBar(Widget):
         the command's text comes from (typed, or a paste). Judged on what the
         draft sends; only a shortcut's draft runs commands.
         """
-        if draft.owner is None:
+        if draft.owner is None or draft.is_managed_shortcut:
             return True
         sent, quotes = expand_with_quote_spans(draft.text.strip(), draft.references)
         commands = shell_command_spans(sent)

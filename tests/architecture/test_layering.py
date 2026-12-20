@@ -1186,7 +1186,12 @@ def test_build_assignment_guard_accepts_candidate_wiring() -> None:
 def _current_record_assignment_lines(source: str, *, module: str) -> list[int]:
     """Only installation, refresh, and close may replace the current records."""
     allowed = {
-        "orchestration/engine/loader.py": {"install", "release_current", "apply_skill_refresh"},
+        "orchestration/engine/loader.py": {
+            "install",
+            "release_current",
+            "apply_skill_refresh",
+            "apply_extension_failures",
+        },
         "orchestration/engine/state/current_agent.py": {"__init__"},
     }
     violations: list[int] = []
@@ -1366,7 +1371,7 @@ def test_manifest_guard_keeps_aliases_local_and_distinguishes_new_values(source:
     assert _manifest_mutation_lines(source) == []
 
 
-@pytest.mark.parametrize("method", ["commit_build", "apply_skill_refresh", "shutdown"])
+@pytest.mark.parametrize("method", ["commit_build", "apply_skill_refresh", "apply_extension_failures", "shutdown"])
 def test_current_record_guard_rejects_engine_writer_methods(method: str) -> None:
     source = f"def {method}(self):\n    self._current.loaded = None\n"
     assert _current_record_assignment_lines(source, module="orchestration/engine/engine.py") == [2]
@@ -1819,7 +1824,7 @@ def test_background_tasks_have_declared_owners() -> None:
             1,
             "the execution lease run task owns one fresh cleanup; finish_close drains its trajectory, save and result before pre_run, cancellation finalization or replacement",
         ),
-        ("run/retry", "RetryCoordinator", "_handle_user_retry"): (2, "execution lease run task"),
+        ("run/retry", "RetryCoordinator", "_handle_user_retry"): (1, "execution lease run task"),
         ("run/retry", "RetryCoordinator", "_create_retry_run_task"): (
             2,
             "execution lease successor dispatches with the validated retry scope when available",

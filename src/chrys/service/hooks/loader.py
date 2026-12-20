@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, fields, replace
@@ -52,6 +53,10 @@ class HooksConfigError(ValueError):
     """Raised on any structural / semantic problem in the hooks config."""
 
 
+class HooksSyntaxError(ValueError):
+    """Raised when a hooks config file fails text-level decoding or JSON number parsing."""
+
+
 @dataclass(frozen=True, slots=True)
 class HookEntryError:
     """A hook entry that cannot load: its index in ``hooks``, its id when it has one, and why."""
@@ -84,10 +89,15 @@ def load_hooks_file(path: Path) -> HooksFile:
         msg = f"Hooks config file not found: {path}"
         raise FileNotFoundError(msg)
 
-    text = read_hooks_text(path)
+    return parse_hooks_file(path, path.read_bytes())
+
+
+def parse_hooks_file(path: Path, content: bytes) -> HooksFile:
+    """Parse the bytes of a hooks file at its intended location."""
+    text = _decode_hooks(path, content)
     try:
         raw = parse_hooks_text(text, path)
-    except (yaml.YAMLError, json.JSONDecodeError) as exc:
+    except (yaml.YAMLError, json.JSONDecodeError, HooksSyntaxError) as exc:
         msg = f"Failed to parse {path}: {exc}"
         raise HooksConfigError(msg) from exc
     return attach_source(parse_hooks_dict(raw), path)
@@ -100,8 +110,12 @@ def read_hooks_text(path: Path) -> str:
         OSError: *path* cannot be read.
         HooksConfigError: The bytes do not decode.
     """
+    return _decode_hooks(path, path.read_bytes())
+
+
+def _decode_hooks(path: Path, content: bytes) -> str:
     try:
-        return decode_bytes(path.read_bytes(), errors="strict")
+        return decode_bytes(content, errors="strict")
     except UnicodeError as exc:
         raise HooksConfigError(f"Cannot decode hooks config file {path}: {exc}") from exc
 
@@ -113,9 +127,21 @@ def parse_hooks_text(text: str, path: Path) -> Any:
         yaml.YAMLError, json.JSONDecodeError: *text* does not parse.
     """
     if path.suffix.lower() == ".json":
-        return json.loads(text) if text.strip() else {}
+        if not text.strip():
+            return {}
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            raise
+        except RecursionError as exc:
+            msg = "a JSON value is nested too deeply"
+            raise HooksSyntaxError(msg) from exc
+        except ValueError as exc:
+            msg = "a JSON number exceeds the supported digit limit"
+            raise HooksSyntaxError(msg) from exc
     try:
-        return yaml.safe_load(text) or {}
+        parsed = yaml.safe_load(text)
+        return {} if parsed is None else parsed
     except yaml.YAMLError:
         raise
     except Exception as exc:
@@ -323,8 +349,11 @@ def parse_hooks_dict(raw: Any, *, entry_errors: list[HookEntryError] | None = No
         raise HooksConfigError(msg)
 
     version = raw.get("version", 1)
-    if version != 1:
-        msg = f"Unsupported hooks config version: {version!r} (this build supports version 1)"
+    if isinstance(version, bool) or not isinstance(version, int) or version != 1:
+        msg = (
+            "Unsupported hooks config version "
+            f"(expected integer 1, got {type(version).__name__}; this build supports version 1)"
+        )
         raise HooksConfigError(msg)
 
     raw_settings = raw.get("settings")
@@ -363,7 +392,7 @@ def _parse_settings(raw: Any) -> HookSettings:
 
     max_parallel = _int_field(raw.get("max_parallel_hooks", defaults.max_parallel_hooks), "settings.max_parallel_hooks")
     if max_parallel <= 0:
-        msg = f"settings.max_parallel_hooks must be > 0, got {max_parallel}"
+        msg = "settings.max_parallel_hooks must be > 0"
         raise HooksConfigError(msg)
 
     retry_age = _float_field(
@@ -375,7 +404,7 @@ def _parse_settings(raw: Any) -> HookSettings:
 
     max_retries = _int_field(raw.get("outbox_max_retries", defaults.outbox_max_retries), "settings.outbox_max_retries")
     if max_retries < 0:
-        msg = f"settings.outbox_max_retries must be >= 0, got {max_retries}"
+        msg = "settings.outbox_max_retries must be >= 0"
         raise HooksConfigError(msg)
 
     return HookSettings(
@@ -733,14 +762,22 @@ def blocking_durable_warning(hook: HookConfig) -> str | None:
 
 def _float_field(value: Any, path: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
-        msg = f"{path} must be a number, got {value!r}"
+        msg = f"{path} must be a number, got {type(value).__name__}"
         raise HooksConfigError(msg)
-    return float(value)
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        msg = f"{path} must be a finite number, got an out-of-range integer"
+        raise HooksConfigError(msg) from exc
+    if not math.isfinite(result):
+        msg = f"{path} must be a finite number, got {result}"
+        raise HooksConfigError(msg)
+    return result
 
 
 def _int_field(value: Any, path: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        msg = f"{path} must be an integer, got {value!r}"
+        msg = f"{path} must be an integer, got {type(value).__name__}"
         raise HooksConfigError(msg)
     return value
 

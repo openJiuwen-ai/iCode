@@ -45,6 +45,7 @@ from ._types import (
 )
 from .client import (
     CONVERSATION_HANDLE_KEYS,
+    apply_conversation_model,
     collect_conversation_handles,
     continuation_token_response_id,
     conversation_handle_value,
@@ -426,29 +427,8 @@ class _AgentCore:
         # extra_body — each one reaches the wire as service-side
         # continuation state, so any of them means the service owns history.
         request_handles = collect_conversation_handles(reflected_options)
-        # Auto-inject local history when no loading HistoryProvider owns it.
-        # Non-history and persist-only providers must not suppress prior turns.
-        # NOTE: appends permanently to self.context_providers — agent state,
-        # not run state.
-        if (
-            session is not None
-            and not any(
-                provider.load_messages for provider in self.context_providers if isinstance(provider, HistoryProvider)
-            )
-            and not request_handles
-        ):
-            if service_stores_history:
-                # Service-side storage keeps the transcript only behind the
-                # service handle, and the exhaustion tail may have to discard
-                # that handle. Shadow every turn locally from the start —
-                # waiting until invalidation would permanently lose the turns
-                # that succeeded through service storage before it. The
-                # handle-gated fallback persists through the ordinary
-                # after_run pass but loads only once the handle is gone, so
-                # a live service conversation never sees duplicated history.
-                self.context_providers.append(ServiceFallbackHistoryProvider())
-            elif not session.service_session_id:
-                self.context_providers.append(InMemoryHistoryProvider())
+        if session is not None and not request_handles:
+            self._prepare_history(session, service_stores_history=service_stores_history)
 
         active_session = session
         if active_session is None and self.context_providers:
@@ -571,6 +551,9 @@ class _AgentCore:
                     for key in poisoned_keys:
                         del clean_extra_body[key]
                     co["extra_body"] = clean_extra_body
+
+        if active_session is not None and not force_stateless:
+            apply_conversation_model(co, active_session.service_session_id, active_session.service_session_model)
 
         # Build session_messages from session context: context messages + input messages
         session_messages: list[Message] = session_context.get_messages(include_input=True)
@@ -696,13 +679,10 @@ class _AgentCore:
             # install the local fallback before the after-providers pass
             # persists this run's messages through it.
             self._install_local_history_fallback(session)
-        if (
-            session
-            and response.conversation_id
-            and not is_local_history_conversation_id(response.conversation_id)
-            and session.service_session_id != response.conversation_id
-        ):
+        if session and response.conversation_id and not is_local_history_conversation_id(response.conversation_id):
             session.service_session_id = response.conversation_id
+            if response._chrys_conversation_model:
+                session.service_session_model = response._chrys_conversation_model
 
         agent_response = _build_agent_response_from_chat_response(
             response,
@@ -793,9 +773,10 @@ class _AgentCore:
                 # would survive a mid-tail abandonment as a stale pointer to a
                 # service transcript holding stripped, never-answered calls.
                 and not raw.__dict__.get("_chrys_exhaustion_tail_update", False)
-                and session.service_session_id != conversation_id
             ):
                 session.service_session_id = conversation_id
+                if raw._chrys_conversation_model:
+                    session.service_session_model = raw._chrys_conversation_model
             return update
 
         async def _finalizer(updates: Sequence[AgentResponseUpdate]) -> AgentResponse[Any]:
@@ -857,6 +838,29 @@ class _AgentCore:
                 return value
 
         return None
+
+    def _prepare_history(self, session: AgentSession, *, service_stores_history: bool) -> None:
+        """Choose a history source before loading turns, including delivery attached after restore."""
+        loaders = [p for p in self.context_providers if isinstance(p, HistoryProvider) and p.load_messages]
+        if not loaders:
+            # Shadow service turns from the start so a lost handle can fall
+            # back to the transcript. Persist-only providers cannot replay it.
+            if service_stores_history:
+                loaders.append(ServiceFallbackHistoryProvider())
+            elif not session.service_session_id:
+                loaders.append(InMemoryHistoryProvider())
+            self.context_providers.extend(loaders)
+        # When switching off storage, prefer a complete local transcript
+        # over continuing a handle that cannot advance on the next turn.
+        local_history = (
+            not service_stores_history
+            and session.service_session_id
+            and any(p.can_replay_history(session.state.get(p.source_id, {})) for p in loaders)
+        )
+        if local_history or (
+            session.context_delivery is not None and session.context_delivery.needs_local_replay(session, loaders)
+        ):
+            session.service_session_id = None
 
     def _install_local_history_fallback(self, session: AgentSession | None) -> None:
         """Give an invalidated service-stored session a local history source.

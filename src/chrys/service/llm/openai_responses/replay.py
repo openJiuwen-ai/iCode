@@ -29,6 +29,7 @@ from chrys.kernel.compaction import (
     GROUP_KIND_KEY,
     group_annotation_signature,
 )
+from chrys.kernel.context_delivery import ContextMessages
 from chrys.kernel.exchanges import (
     TOOL_CALL_CONTENT_TYPES,
     TOOL_RESULT_CONTENT_TYPES,
@@ -149,7 +150,8 @@ def encode_input(
         [ReplayPlan(group) for group in groups] if service_side else plan_groups(groups, variant=variant, origin=origin)
     )
     items: list[dict[str, Any]] = []
-    for _, batch in groupby(plans, key=_batch_key):
+    for _, batch_iter in groupby(plans, key=_batch_key):
+        batch = list(batch_iter)
         batch_items = [
             item
             for plan in batch
@@ -165,6 +167,9 @@ def encode_input(
             )
         ]
         items.extend(answer_apply_patch_calls(coalesce_pending_results(batch_items)))
+        if isinstance(messages, ContextMessages) and batch_items:
+            # Neutral slots do not change which user input governs native reasoning replay.
+            items.extend(messages.slots.get(id(batch[-1].group.messages[-1]), ()))
     if variant.pad_trailing_reasoning and not service_side:
         items = _pad_trailing_reasoning(items, request_has_tools=request_has_tools)
     return items

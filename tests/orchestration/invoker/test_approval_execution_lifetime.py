@@ -677,10 +677,12 @@ async def test_acp_cancelled_permission_drops_judge_swallowing_cancel_and_preser
     assert resolved["formal_judge"]["route"] == "acp"
 
 
+@pytest.mark.parametrize("sandbox_access", [False, True])
 async def test_engine_steer_rejects_late_remember_while_cascade_is_blocked(
     tmp_path: Any,
     monkeypatch: pytest.MonkeyPatch,
     agent_engine: Any,
+    sandbox_access: bool,
 ) -> None:
     """Real AgentEngine STEER rejects late human allow+remember arriving while sub-agent cascade is blocked."""
     from unittest.mock import create_autospec
@@ -753,6 +755,12 @@ async def test_engine_steer_rejects_late_remember_while_cascade_is_blocked(
         )
         await engine.start(profile, workspace=Workspace.from_cwd(str(tmp_path)))
         loaded = engine.current.require_loaded()
+        sandbox_calls = None
+        if sandbox_access:
+            from tests.service.agent_middleware.test_sandbox_approval_lifetime import _GrantClient
+
+            sandbox_calls = _GrantClient(loaded.bindings.approval)
+            monkeypatch.setattr(loaded.bindings.approval, "_guard_calls", sandbox_calls)
         children = loaded.sub_agent_tools
         reuse = loaded.bindings.approval._reuse
         assert children is not None and reuse is not None
@@ -804,6 +812,9 @@ async def test_engine_steer_rejects_late_remember_while_cascade_is_blocked(
             )
             assert await asyncio.to_thread(restored.match, candidate) == ()
             assert not target.exists()
+            if sandbox_calls is not None:
+                assert sandbox_calls.grants == []
+                assert sandbox_calls.evidence_seen
         finally:
             release_cascade.set()
             if steer_task is not None:

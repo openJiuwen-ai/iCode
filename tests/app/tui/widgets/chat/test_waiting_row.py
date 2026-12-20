@@ -59,7 +59,7 @@ def _compaction(status: str) -> CompactionCard:
         pytest.param(lambda: AgentMessage("Next.", is_intermediate=True), True, id="text-between-tool-calls"),
         pytest.param(ToolGroup, False, id="tool-group-running"),
         pytest.param(lambda: ToolGroup(live=False), True, id="tool-group-done"),
-        pytest.param(LiveProcessRow, False, id="live-process"),
+        pytest.param(lambda: LiveProcessRow(lambda _: None, lambda _: None), False, id="live-process"),
         pytest.param(lambda: _compaction("running"), False, id="compaction-running"),
         pytest.param(lambda: _compaction("ok"), True, id="compaction-done"),
         pytest.param(lambda: ErrorMessage("failed"), False, id="error"),
@@ -505,7 +505,9 @@ async def test_folded_activity_suppresses_waiting_after_a_new_thought(notice: bo
         panel.finish_thinking_segment("r1")
         if notice:
             await panel.add_system("A notice.")
-            await wait_for(lambda: _row(panel).display, pilot=pilot, description="waiting after the notice")
+            assert panel._waiting_row_timer is None
+            assert not panel.query_one(SystemMessage).display
+            assert not _row(panel).display
 
         await panel.add_thinking_delta("r2", "reasoning", "Next thought.")
         panel.finish_thinking_segment("r2")

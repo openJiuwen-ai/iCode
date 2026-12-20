@@ -393,3 +393,38 @@ def test_validate_fails_on_a_path_that_does_not_exist(capsys: pytest.CaptureFixt
         f"{shown}: error: no such file or folder: {Path.cwd() / 'nope.yaml'} [not_found]",
         "FAIL 0 files · 0 hooks: 1 error",
     ]
+
+
+def test_validate_json_reports_non_finite_float_and_oversized_json_integer(capsys: pytest.CaptureFixture[str]) -> None:
+    yaml_path = _write(
+        Path.cwd() / "nan-hooks.yaml",
+        """
+        version: 1
+        hooks:
+          - id: fine
+            event: after_turn
+            run: {type: shell, shell: s}
+          - id: bad-timeout
+            event: after_turn
+            run: {type: shell, shell: s}
+            execution: {timeout_seconds: .nan}
+        """,
+    )
+    assert hooks_cli.main(["validate", str(yaml_path), "--json"]) == 1
+    yaml_data = json.loads(capsys.readouterr().out)
+    assert yaml_data["status"] == "fail"
+    assert yaml_data["diagnostics"][0]["code"] == "schema"
+    assert yaml_data["diagnostics"][0]["line"] == 6
+    assert yaml_data["diagnostics"][0]["entry"] == 1
+    assert yaml_data["diagnostics"][0]["hook_id"] == "bad-timeout"
+
+    json_path = _write(
+        Path.cwd() / "huge-int-hooks.json",
+        f'{{"version": 1, "settings": {{"shutdown_grace_seconds": {"9" * 5000}}}, "hooks": []}}',
+    )
+    assert hooks_cli.main(["validate", str(json_path), "--json"]) == 1
+    json_data = json.loads(capsys.readouterr().out)
+    assert json_data["status"] == "fail"
+    assert json_data["diagnostics"][0]["code"] == "syntax"
+    assert json_data["diagnostics"][0]["line"] is None
+    assert json_data["diagnostics"][0]["column"] is None

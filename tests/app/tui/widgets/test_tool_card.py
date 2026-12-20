@@ -468,6 +468,10 @@ async def test_specialized_tool_copy_button_visibility(
     async with ChatPanelApp().run_test() as pilot:
         cp = pilot.app.query_one(ChatPanel)
         await cp.add_tool_start("c1", tool_name, tool_kind, args=args)
+        group = cp.query_one(ToolGroup)
+        open_process_for(group)
+        group.collapsed = False
+        await group._restore_completed_tool_widgets()
         await pilot.pause()
 
         header = pilot.app.query_one(ToolCardHeader)

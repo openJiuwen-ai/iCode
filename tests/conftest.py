@@ -16,6 +16,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -40,6 +41,7 @@ from chrys.foundation.patches import textual_removed_node_caches as _textual_rem
 from chrys.foundation.patches import textual_removed_screen_callbacks as _textual_removed_screen_callbacks
 from chrys.foundation.patches import textual_selection_extract as _textual_selection_extract
 from chrys.foundation.patches import textual_strip_cycles as _textual_strip_cycles
+from chrys.foundation.patches import textual_stylesheet as _textual_stylesheet
 from chrys.foundation.patches import textual_tab_selection as _textual_tab_selection
 from chrys.foundation.patches import textual_timer_skip as _textual_timer_skip
 from chrys.foundation.patches import textual_win_sleep as _textual_win_sleep
@@ -63,8 +65,12 @@ from tests.support.network_guard import (
     guarded_socket_connect,
 )
 from tests.support.quarantine import apply_quarantine_markers, enforce_quarantine_problem
-from tests.support.stall_diagnostics import StallSampler, start_stall_sampler_from_environment
+from tests.support.stall_diagnostics import StallSampler, TestPhase, start_stall_sampler_from_environment
 from tests.support.waiting import ENGINE_TURN_TIMEOUT
+
+if sys.platform == "win32":
+    # It has no Windows backend: there its runtime (fcntl, symlinks, Seatbelt/Landlock) isn't there either.
+    collect_ignore_glob = ["foundation/sandbox"]
 
 if TYPE_CHECKING:
     from tests.support.notifications import RecordingNotificationDriver
@@ -144,6 +150,7 @@ _textual_box_model_children.apply_runtime_patch()
 # Screens paint strips exactly as in the app; unpatched, every line painted at its own width is
 # a reference cycle that only the cyclic collector frees.
 _textual_strip_cycles.apply_runtime_patch()
+_textual_stylesheet.apply_runtime_patch()
 
 # Widgets cache box models, queries and rendered lines exactly as in the app; it must be installed
 # before the first cache exists.
@@ -193,6 +200,21 @@ def _isolated_textual_dispatch_plans() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _isolated_process_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate launch policy while retaining real test-runner confinement."""
+    from chrys.foundation import guard
+    from tests.support import sandbox_harness
+
+    monkeypatch.setattr(guard, "_current", guard._NoGuard())
+    monkeypatch.setattr(guard, "_launch_decision", None)
+    monkeypatch.setattr(guard, "_fork_selection", None)
+    # Policy starts fresh; the sandboxed runner cannot undo its kernel state.
+    monkeypatch.setattr(guard, "_process_confined", sandbox_harness.is_confined())
+    if sandbox_harness.is_confined():
+        monkeypatch.setattr(guard._current, "controlling_terminal", sandbox_harness.controlling_terminal)
+
+
+@pytest.fixture(autouse=True)
 def _settled_pilot_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     """A Pilot wait also drains what its handlers posted, and a timeout names the widgets holding it.
 
@@ -230,6 +252,12 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     enforce_quarantine_problem(item)
 
 
+@pytest.hookimpl(specname="pytest_runtest_setup", wrapper=True)
+def pytest_sample_setup(item: pytest.Item):
+    with _sample_test_phase(item, "setup"):
+        return (yield)
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None):
     """Bracket setup, call, and teardown to detect residual env mutations."""
@@ -247,21 +275,34 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None):
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_call(item: pytest.Item):
-    """Give the stall sampler the call phase, so a long or failed one is reported with where its time went."""
+    with _sample_test_phase(item, "call"):
+        return (yield)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item: pytest.Item):
+    with _sample_test_phase(item, "teardown"):
+        return (yield)
+
+
+@contextlib.contextmanager
+def _sample_test_phase(item: pytest.Item, when: TestPhase) -> Iterator[None]:
+    """Report a slow or failed phase with where its time went."""
     sampler = item.config.stash.get(_STALL_SAMPLER, None)
     if sampler is None:
-        return (yield)
-    sampler.begin_phase(item.nodeid)
+        yield
+        return
+    sampler.begin_phase(item.nodeid, when=when)
     try:
-        result = yield
+        yield
     except pytest.skip.Exception, pytest.xfail.Exception:
         sampler.end_phase(failed=False)
         raise
     except BaseException:
         sampler.end_phase(failed=True)
         raise
-    sampler.end_phase(failed=False)
-    return result
+    else:
+        sampler.end_phase(failed=False)
 
 
 _NETWORK_GUARD_PATCHER: pytest.StashKey[pytest.MonkeyPatch] = pytest.StashKey()
@@ -292,6 +333,10 @@ def pytest_configure(config: pytest.Config) -> None:
     leak guard above snapshots the environment before the first fixture runs
     and would restore whatever a fixture removed.
     """
+    from tests.support import sandbox_harness
+
+    if sandbox_harness.wanted(config):
+        sandbox_harness.confine_this_process()
     _arm_config_dir_redirect()
 
     from chrys.foundation.config.process_env import canonical_env_name
@@ -330,7 +375,7 @@ def pytest_configure(config: pytest.Config) -> None:
     config.stash[_NETWORK_GUARD_PATCHER] = patcher
 
     # CI sets ``CHRYS_TEST_STALL_DIAGNOSTICS`` (an unclassified name, so it survives the strip above):
-    # a slow or failed test then gets a report of where its call phase spent its time.
+    # a slow or failed test phase then gets a report of where it spent its time.
     sampler = start_stall_sampler_from_environment()
     if sampler is not None:
         config.stash[_STALL_SAMPLER] = sampler

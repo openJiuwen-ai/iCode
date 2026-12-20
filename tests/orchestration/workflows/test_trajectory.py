@@ -101,18 +101,37 @@ workflow = wf.build()
     assert analysis.overview.compute_cp_ns.value is None
     assert analysis.token_usage is None and analysis.change_verification is None
 
-    # A crash leaves a valid prefix with an open run. Never present it as exact zero.
+    samples = SessionCounterSamples({}, {})
+    # A crash leaves a valid prefix with an open run. Never present it as exact zero,
+    # while completed inner nodes/runs keep their exact durations and Perfetto slices.
     incomplete = tmp_path / "incomplete.jsonl"
-    lines = path.read_text().splitlines(keepends=True)
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
     import json
 
-    incomplete.write_text("".join(line for line in lines if json.loads(line)["sequence"] < run_finish.sequence))
+    incomplete.write_text(
+        "".join(line for line in lines if json.loads(line)["sequence"] < run_finish.sequence),
+        encoding="utf-8",
+    )
     interrupted = analyze_trajectory(incomplete)
     assert len(interrupted.workflow_runs) == 1
-    assert interrupted.workflow_runs[0].elapsed_ns.value is None
+    interrupted_wf = interrupted.workflow_runs[0]
+    assert interrupted_wf.elapsed_ns.precision is Precision.UNRESOLVED
+    assert interrupted_wf.elapsed_ns.value is None
     assert interrupted.overview is not None and interrupted.overview.elapsed_ns.precision is not Precision.EXACT
+    interrupted_nodes = [op for op in interrupted_wf.operations if op.family == "workflow.node"]
+    assert len(interrupted_nodes) == 3 and all(
+        op.precision is Precision.EXACT and op.duration_ns is not None and op.duration_ns > 0
+        for op in interrupted_nodes
+    )
+    interrupted_agent = next(op for op in interrupted_wf.operations if op.family == "model.run")
+    assert interrupted_agent.precision is Precision.EXACT
+    assert interrupted_agent.duration_ns is not None and interrupted_agent.duration_ns > 0
+    interrupted_trace = perfetto_trace(interrupted, samples)
+    interrupted_spans = [event for event in interrupted_trace["traceEvents"] if event["ph"] == "X"]
+    assert sum(event["cat"] == "workflow.run" for event in interrupted_spans) == 0
+    assert sum(event["cat"] == "workflow.node" for event in interrupted_spans) == 3
+    assert sum(event["cat"] == "model.run" for event in interrupted_spans) == 1
 
-    samples = SessionCounterSamples({}, {})
     payload = analysis_json(analysis, samples)
     assert payload["workflow_runs"][0]["run_id"] == result.run_id
     trace = perfetto_trace(analysis, samples)

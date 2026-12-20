@@ -27,8 +27,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
+from chrys.foundation import guard
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.warnings import settings_warning_events
+from chrys.foundation.errors import format_exception_diagnostic, format_exception_log_summary
 from chrys.foundation.events.types import (
     SessionDeleted,
     WorkflowCancelRequest,
@@ -52,8 +54,9 @@ from chrys.orchestration.workflows.hooks import WorkflowSessionHooks
 from chrys.orchestration.workflows.preview import (
     REJECT_NOT_CONFIRMED,
     REJECT_SPEC_CHANGED,
+    WorkflowPreview,
     WorkflowPreviewError,
-    ledger_entry_for,
+    bind_preview,
     load_workflow,
     materialize_runtime_sdk,
     prepare_workflow_environment,
@@ -71,7 +74,12 @@ from chrys.service.hooks.events import HookEvent
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.trajectory.workflow import WorkflowTrace
 from chrys.service.workflows.admission import AdmissionError, admit_manifest
-from chrys.service.workflows.discovery import SOURCE_KIND_BUILTIN, WorkflowSource, discover_workflows
+from chrys.service.workflows.discovery import (
+    SOURCE_KIND_BUILTIN,
+    WorkflowSource,
+    discover_workflows,
+    plugin_source_is_current,
+)
 from chrys.service.workflows.journal import WorkflowJournal
 from chrys.service.workflows.layout import run_dir
 from chrys.service.workflows.ledger import ConfirmationLedger, ledger_path
@@ -174,7 +182,7 @@ class WorkflowCoordinator:
         self._allow_user_interaction = allow_user_interaction
         self._config_dir: Callable[[], Path] = config_dir or (lambda: get_platform().config_dir)
         self._replies: OrderedDict[str, WorkflowRunAccepted | WorkflowRunRejected] = OrderedDict()
-        self._rollback_replies: OrderedDict[str, WorkflowRollbackResult] = OrderedDict()
+        self._rollback_replies: OrderedDict[tuple[str | None, str, str], WorkflowRollbackResult] = OrderedDict()
         self._results: OrderedDict[str, WorkflowRunResult] = OrderedDict()
         self._model_changes: set[str] = set()
         self._active: _ActiveRun | None = None
@@ -274,7 +282,9 @@ class WorkflowCoordinator:
     async def on_rollback(self, event: WorkflowRollbackRequest) -> None:
         from chrys.orchestration.workflows.rollback import rollback_files
 
-        prior = self._rollback_replies.get(event.request_id)
+        # A replay can include recovery paths belonging to a specific session and run.
+        key = (event.session_id, event.run_id, event.request_id)
+        prior = self._rollback_replies.get(key)
         if prior is not None:
             await self._bus.publish(prior)
             return
@@ -291,10 +301,22 @@ class WorkflowCoordinator:
                         settings = await self._load_run_settings(
                             Path(owner.require_workspace().primary_cwd), request_id=event.request_id
                         )
-                        result = await rollback_files(owner, event, settings=settings)
+
+                        async def complete() -> None:
+                            nonlocal result
+                            result = await rollback_files(owner, event, settings=settings)
+
+                        # A cancelled caller can retry after files and their
+                        # recovery copies have already been written. Drain the
+                        # checkpoint and capture the reply before unlocking.
+                        await finish_close(asyncio.create_task(complete()))
+                except asyncio.CancelledError:
+                    if result.applied:
+                        _remember(self._rollback_replies, key, result, MAX_REMEMBERED_REPLIES)
+                    raise
                 except (KeyError, ValueError, OSError) as exc:
                     result.error = str(exc)
-        _remember(self._rollback_replies, event.request_id, result, MAX_REMEMBERED_REPLIES)
+        _remember(self._rollback_replies, key, result, MAX_REMEMBERED_REPLIES)
         await self._bus.publish(result)
 
     # -- wiring -------------------------------------------------------------------------
@@ -475,13 +497,14 @@ class WorkflowCoordinator:
                 raise
             except Exception as exc:
                 # Admission must answer even when it is the one that is broken, or the requester waits forever.
-                logger.exception("workflow run %s: admission failed", execution.run_id)
+                summary = format_exception_log_summary(exc)
+                logger.error("workflow run %s: admission failed: %s", execution.run_id, summary)
                 await self._reply(
                     WorkflowRunRejected(
                         session_id=event.session_id,
                         request_id=event.request_id,
                         error=REJECT_INTERNAL_ERROR,
-                        message=f"{type(exc).__name__}: {exc}",
+                        message=format_exception_diagnostic(exc),
                     )
                 )
                 return
@@ -527,18 +550,21 @@ class WorkflowCoordinator:
                 )
 
             try:
-                result = await runner.run(
-                    event.input_text,
-                    startup=(attach_session, start_hooks),
-                    record_end=end_hooks,
-                )
+                with guard.workspace_context(active.owner.require_workspace().roots):
+                    result = await runner.run(
+                        event.input_text,
+                        startup=(attach_session, start_hooks),
+                        record_end=end_hooks,
+                    )
             finally:
                 await journal.store.close()
             _remember(self._results, result.run_id, result, MAX_REMEMBERED_RESULTS)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            logger.exception("workflow run %s failed outside the runner", execution.run_id)
+        except Exception as exc:
+            logger.error(
+                "workflow run %s failed outside the runner: %s", execution.run_id, format_exception_log_summary(exc)
+            )
         finally:
             try:
                 if active.owner is not None:
@@ -601,7 +627,7 @@ class WorkflowCoordinator:
                 REJECT_SESSION_CHANGED, "The workflow session model changed. Reload the session before starting."
             )
         selected = owner.state.model if owner.state is not None else event.target.model
-        settings, model = admission_settings(settings, selected, self._model_registry)
+        settings = admission_settings(settings, selected, self._model_registry)
         discovery = await asyncio.to_thread(discover_workflows, config_dir=config_dir, workdir=workdir)
         source = discovery.find(event.target.workflow_id)
         if source is None:
@@ -618,12 +644,17 @@ class WorkflowCoordinator:
             # Even preparation runs code: the metadata can name an arbitrary interpreter executable.
             # Confirm the bytes before probing it; its fingerprint can only be checked after that probe.
             ledger = await asyncio.to_thread(ConfirmationLedger, ledger_path(config_dir))
-            recorded = ledger.recorded(source.canonical_path, source.source_kind)
+            recorded = ledger.recorded(
+                source.canonical_path,
+                source.source_kind,
+                source.confirmation_scope(workdir),
+                workflow_id=source.workflow_id,
+            )
             if recorded is None or recorded.entry_digest != source.source_digest:
                 raise _not_confirmed(source)
         try:
             sdk = await materialize_runtime_sdk(config_dir)
-            environment = await prepare_workflow_environment(source, sdk=sdk)
+            environment = await prepare_workflow_environment(source, sdk=sdk, workspace=workdir)
         except WorkflowPreviewError as exc:
             raise _Rejection(exc.code, exc.message) from exc
         except OSError as exc:
@@ -650,21 +681,39 @@ class WorkflowCoordinator:
         try:
             if event.pins is not None and event.pins.spec_digest != loaded.spec_digest:
                 raise _Rejection(REJECT_SPEC_CHANGED, "The workflow file changed since it was confirmed.")
-            if ledger is not None and not ledger.is_confirmed(
-                ledger_entry_for(source, loaded.load, loaded.spec_digest, environment, title=loaded.manifest["title"])
-            ):
-                raise _not_confirmed(source)
             try:
-                admitted = admit_manifest(
+                admitted = await asyncio.to_thread(
+                    admit_manifest,
                     loaded.manifest,
+                    cwd=str(workdir),
+                    workflow=source.route,
                     agent_registry=self._agent_registry or AgentProfileRegistry(),
                     model_registry=self._model_registry,
                     settings=settings,
                 )
             except AdmissionError as exc:
                 raise _Rejection(exc.code, exc.message) from exc
+            preview = bind_preview(
+                WorkflowPreview(source, environment, loaded.load, loaded.manifest, loaded.spec_digest, workdir),
+                admitted,
+            )
+            digest = preview.binding_digest
+            if (event.pins and event.pins.binding_digest != digest) or (
+                owner.state and owner.state.run_count and owner.state.binding_digest != digest
+            ):
+                raise _Rejection(
+                    REJECT_SPEC_CHANGED, "Workflow plugin bindings changed. Review them and start a new session."
+                )
+            if digest and ledger is None:
+                ledger = await asyncio.to_thread(ConfirmationLedger, ledger_path(config_dir))
+            if ledger is not None and not ledger.is_confirmed(preview.ledger_entry()):
+                raise _not_confirmed(source)
             try:
+                if source.plugin and not await asyncio.to_thread(plugin_source_is_current, source, config_dir, workdir):
+                    raise ValueError("The workflow plugin changed. Preview it again.")
+                await admitted.prepare_plugins(str(workdir), settings)
                 await owner.prepare(
+                    catalog=admitted.catalog,
                     run_id=execution.run_id,
                     identity=identity,
                     title=admitted.graph.title,
@@ -672,10 +721,12 @@ class WorkflowCoordinator:
                     model_registry=self._model_registry,
                     hooks=self._build_hooks,
                     request_id=event.request_id,
-                    has_agents=bool(admitted.resolved_nodes()),
+                    has_agents=bool(preview.resolved_nodes),
                 )
             except ValueError as exc:
                 raise _Rejection(REJECT_SPEC_CHANGED, str(exc)) from exc
+            owner.require_state().binding_digest = digest
+            model = admitted.default_model or selected
             owner.require_state().model = model
             if self._session.surface is not None:
                 # Written by the admission save below; a discarded admission restores the previous surface.
@@ -705,7 +756,7 @@ class WorkflowCoordinator:
                 store = WorkflowRunStore.open(
                     directory,
                     header=header,
-                    spec=RunSpec(loaded.manifest, asdict(environment), admitted.resolved_nodes()),
+                    spec=RunSpec(loaded.manifest, asdict(environment), preview.resolved_nodes, preview.plugin_bindings),
                     input_text=event.input_text,
                     source=source.source,
                 )
@@ -774,7 +825,7 @@ class WorkflowCoordinator:
         await self._bus.publish(reply)
 
 
-def _remember[T](cache: OrderedDict[str, T], key: str, value: T, limit: int) -> None:
+def _remember[K, T](cache: OrderedDict[K, T], key: K, value: T, limit: int) -> None:
     cache[key] = value
     while len(cache) > limit:
         cache.popitem(last=False)

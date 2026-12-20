@@ -21,7 +21,7 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
-from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.approval_evidence import read_message_source
 from chrys.foundation.trajectory.context import TrajectoryContext
 from chrys.foundation.trajectory.envelope import MeasurementSource, measurement
 from chrys.foundation.trajectory.event_types import EventType
@@ -29,6 +29,8 @@ from chrys.foundation.trajectory.metadata import read_analytics_item_id
 from chrys.foundation.trajectory.revisions import membership_hash, membership_of
 from chrys.kernel import Message
 from chrys.kernel.compaction import TOKEN_ESTIMATOR_VERSION, _token_count
+from chrys.kernel.context_delivery import ContextMessages, ProjectedContext
+from chrys.kernel.evidence import message_source
 from chrys.service.trajectory.segmented import emit_segmented_soon
 
 logger = logging.getLogger(__name__)
@@ -48,7 +50,7 @@ _BUCKETS = (BUCKET_SYSTEM, BUCKET_LIVE_HISTORY, BUCKET_COMPRESSED_SUMMARIES, BUC
 def _bucket_of(message: Message, *, is_current_user: bool) -> str:
     if message.role == "system":
         return BUCKET_SYSTEM
-    if message.additional_properties.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.SUMMARY:
+    if message_source(message) == "summary":
         return BUCKET_COMPRESSED_SUMMARIES
     if any(content.type == "function_result" for content in message.contents):
         return BUCKET_TOOL_RESULTS
@@ -60,6 +62,8 @@ def _bucket_of(message: Message, *, is_current_user: bool) -> str:
 def _current_user_message(messages: Sequence[Message]) -> Message | None:
     """The last user message that is not a tool-result carrier — the turn's own input."""
     for message in reversed(messages):
+        if read_message_source(message.additional_properties) == "extension_context":
+            continue
         if message.role == "user" and not any(content.type == "function_result" for content in message.contents):
             return message
     return None
@@ -82,6 +86,12 @@ def _record(context: TrajectoryContext, messages: Sequence[Message]) -> str | No
     buckets = dict.fromkeys(_BUCKETS, 0)
     untokenized = 0
     unidentified = 0
+    # The real transport still has insertion slots here. The mock already
+    # observed its encoding. Count only local placements, never a stored prefix.
+    if isinstance(messages, ContextMessages) and messages.slots:
+        messages = ProjectedContext(messages)
+    if isinstance(messages, ProjectedContext):
+        buckets[BUCKET_LIVE_HISTORY] = messages.projection.local_tokens
     current_user = _current_user_message(messages)
     for message in messages:
         item_id = read_analytics_item_id(message.additional_properties)
@@ -92,6 +102,11 @@ def _record(context: TrajectoryContext, messages: Sequence[Message]) -> str | No
             # membership cannot name it, and says so rather than pretending
             # the request held one item fewer.
             unidentified += 1
+        if (
+            isinstance(messages, ProjectedContext)
+            and read_message_source(message.additional_properties) == "extension_context"
+        ):
+            continue  # Already costed during admission.
         tokens = _token_count(message)
         if tokens is None:
             untokenized += 1

@@ -18,6 +18,7 @@ from chrys.app.tui.widgets.chrome.draft_editor import DraftEditor
 from chrys.app.tui.widgets.chrome.input_bar import InputBar, _ChatTextArea
 from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft, ShortcutIntent
 from chrys.foundation.events import types as ev
+from chrys.foundation.models.plugins import BindingRef, ComponentRef, ConsumerPath, ManagedComponentPin
 from chrys.foundation.text.draft_references import EMPTY_REFERENCES
 from chrys.foundation.text.mentions import format_file_mention
 from tests.app.tui.screens.test_prompt_shortcut_send import MAIN_MODEL, mock_model, running_session, turn_finished
@@ -63,6 +64,52 @@ async def test_clearing_editor_then_typing_drops_the_shortcut_owner_without_revi
         area.redo()
         assert area.text == "new text"
         assert area.draft_owner is None
+
+
+@pytest.fixture
+def managed_owner() -> ShortcutIntent:
+    pin = ManagedComponentPin(
+        "user",
+        "user",
+        ComponentRef("acme/docs", "local", "shortcut/explain"),
+        BindingRef("user", ConsumerPath("discovery:acme/docs:shortcut/explain")),
+        "v1",
+        "a" * 64,
+        "gr_example",
+        1,
+        "generation",
+    )
+    return ShortcutIntent("explain", "", "", plugin_pin=pin, typed_text="/explain")
+
+
+@pytest.mark.asyncio
+async def test_managed_command_example_with_quote_is_literal(managed_owner: ShortcutIntent) -> None:
+    app = _OwnershipApp()
+    async with app.run_test():
+        bar = app.query_one(InputBar)
+        area = bar.query_one(_ChatTextArea)
+        bar.set_draft(ChatDraft("Report !`echo ", owner=managed_owner))
+        assert area.insert_reference("quote", "quoted")
+        area.insert("`")
+        assert bar._confirm_no_quote_in_command(bar.draft())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", ["", "new text"])
+async def test_editor_undo_restores_managed_text_with_its_owner(
+    replacement: str, managed_owner: ShortcutIntent
+) -> None:
+    app = _OwnershipApp()
+    async with app.run_test():
+        bar = app.query_one(InputBar)
+        area = bar.query_one(_ChatTextArea)
+        original = ChatDraft("/help", owner=managed_owner)
+        bar.set_draft(original)
+        area.replace_draft(ChatDraft(replacement))
+        area.undo()
+        assert area.chat_draft() == original
+        area.redo()
+        assert area.chat_draft() == ChatDraft(replacement)
 
 
 @pytest.mark.asyncio

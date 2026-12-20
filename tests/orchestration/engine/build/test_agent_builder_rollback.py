@@ -32,6 +32,8 @@ from chrys.foundation.events.types import (
     AGENT_LOAD_STATUS_SKIPPED,
     ApprovalAutoFulfillBlocked,
     CompactionFinished,
+    CompactionProgress,
+    CompactionSample,
     CompactionStarted,
     InvocationRetryAttempt,
     RuntimeExtensionDetails,
@@ -988,6 +990,12 @@ async def test_build_agent_wires_compaction_status_to_bus_events() -> None:
     profile = AgentProfile(name="test")
     bus = EventBus()
     started_events: list[CompactionStarted] = []
+    progress: list[CompactionProgress] = []
+
+    async def capture(event: CompactionProgress) -> None:
+        progress.append(event)
+
+    await bus.subscribe(CompactionProgress, capture)
     finished_events: list[CompactionFinished] = []
 
     async def _capture_started(event: CompactionStarted) -> None:
@@ -1017,6 +1025,11 @@ async def test_build_agent_wires_compaction_status_to_bus_events() -> None:
     assert callable(publish_status)
 
     await publish_status(CompactionStatus(compaction_id="c-1", stage="started"))
+    await publish_status(CompactionStatus("c-1", "progress", sample=CompactionSample(700, 1)))
+    assert [(event.session_id, event.compaction_id, event.sample) for event in progress] == [
+        ("sess-phase4", "c-1", CompactionSample(700, 1))
+    ]
+    assert not finished_events
     await publish_status(
         CompactionStatus(
             compaction_id="c-1",
@@ -1438,52 +1451,23 @@ async def test_build_warns_once_when_on_demand_mcp_tools_can_unbind_thinking(
         assert messages == []
 
 
-def test_system_prompt_is_instructions_then_memory_in_model_order() -> None:
-    from chrys.orchestration.engine.build.builder import _system_prompt
+def test_system_prompt_uses_provider_order_and_omits_empty_contributions() -> None:
+    from chrys.kernel import ContextProvider
+    from chrys.orchestration.invoker.runtime import assembled_system_prompt
 
-    profile = AgentProfile(name="test", instructions="You are Code.")
-    assert _system_prompt(profile, "# Project rules") == "You are Code.\n# Project rules"
-    # A missing half leaves no stray separator.
-    assert _system_prompt(profile, "") == "You are Code."
-    assert _system_prompt(AgentProfile(name="test"), "# Project rules") == "# Project rules"
-
-
-def test_system_prompt_carries_what_each_context_provider_appends() -> None:
-    """A guard reading ``system_prompt`` must see the whole text the model treats as instructions.
-
-    The model receives the profile's instructions, the memory block, and whatever
-    the context providers append on every call (skills, context management,
-    documentation). Leaving the providers out shows a guard a fraction of it.
-    """
-    from chrys.orchestration.engine.build.builder import _system_prompt
-
-    class _Provider:
+    class _Provider(ContextProvider):
         def __init__(self, instructions: str) -> None:
+            super().__init__("test")
             self._instructions = instructions
 
         def contributed_instructions(self) -> str:
             return self._instructions
 
-    profile = AgentProfile(name="test", instructions="You are Code.")
-    prompt = _system_prompt(
-        profile,
-        "# Project rules",
-        [_Provider("## Context management"), _Provider("## Skills"), _Provider("## Docs")],
+    prompt = assembled_system_prompt(
+        "You are Code.", [_Provider("## Memory"), _Provider(""), _Provider("## Docs")], "Model instructions"
     )
-
-    assert prompt == "You are Code.\n# Project rules\n## Context management\n## Skills\n## Docs"
-
-
-def test_system_prompt_skips_providers_that_contribute_nothing() -> None:
-    from chrys.orchestration.engine.build.builder import _system_prompt
-
-    class _Silent:
-        def contributed_instructions(self) -> str:
-            return ""
-
-    prompt = _system_prompt(AgentProfile(name="test", instructions="You are Code."), "", [_Silent()])
-
-    assert prompt == "You are Code."
+    assert prompt == "You are Code.\n## Memory\n## Docs\nModel instructions"
+    assert assembled_system_prompt(None, [_Provider("## Memory")]) == "## Memory"
 
 
 async def test_build_hands_the_servers_own_cwd_and_the_workspace_folder_to_the_mcp_adapter() -> None:

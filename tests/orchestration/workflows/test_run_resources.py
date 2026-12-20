@@ -25,6 +25,7 @@ from tests.orchestration.workflows._hosting import (
     run,
     write_workflow,
 )
+from tests.support.waiting import ENGINE_TURN_TIMEOUT
 from tests.support.workflow_workers import python_workflow
 
 
@@ -95,6 +96,7 @@ workflow = wf.build()
         await host.shutdown()
 
 
+@pytest.mark.usefixtures("frozen_earlier_heap")
 async def test_history_selection_does_not_change_the_executing_event_stream(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -113,7 +115,7 @@ async def test_history_selection_does_not_change_the_executing_event_stream(
 
         await host.event_bus.subscribe(WorkflowRunStarted, stale_terminal)
         events = []
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
             async for event in host.iter_workflow_events(host.workflow_target("review", new_session=True)):
                 events.append(event)
                 if isinstance(event, WorkflowRunAccepted):

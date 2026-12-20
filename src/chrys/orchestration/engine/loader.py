@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final
 
+from chrys.foundation import guard
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.config.errors import ConfigError
 from chrys.foundation.errors import clean_error_message
@@ -75,6 +76,7 @@ if TYPE_CHECKING:
     from chrys.orchestration.engine.usage import UsagePublisher
     from chrys.orchestration.session_hooks import StrictHooks
     from chrys.service.approval.turn_context import TurnContextHolder
+    from chrys.service.extension_runtime import ExtensionHandoff
     from chrys.service.hooks.confirmation import HookConfirmationService
     from chrys.service.hooks.manager import HookManager
     from chrys.service.hooks.run_log import HookRunLog
@@ -238,6 +240,7 @@ class AgentLoader:
         self._allow_git_writes = lambda: settings_handle.settings.approval_allow_git_writes
         self._session = session
         self._current = current
+        self._extension_handoff: ExtensionHandoff | None = None
         self._permits = permits
         self._checkpoints = checkpoints
         self._usage_publisher = usage_publisher
@@ -339,11 +342,12 @@ class AgentLoader:
         progress = self.publish_load_progress
         if staged.restore_session is not None:
             progress = partial(progress, session_id=staged.restore_session.session_id)
-        return await construction.build_agent(
+        completed = await construction.build_agent(
             self._profile_with_mcp_overlay(profile),
             staged=staged,
             preserved_history=preserved_history,
             build_agent_fn=self._build_agent_fn,
+            require_plugin_state=staged.restore_session is None and self._current.has_plugin_bindings(),
             session=self._session,
             persistence=self._persistence,
             bus=self._bus,
@@ -361,6 +365,14 @@ class AgentLoader:
             publish_load_progress=progress,
             hold_injection_notification=self.hold_injection_notification,
         )
+        manager = completed.staged.hook_manager
+        if staged.hook_manager is None and manager is not None and manager is not self._session.hook_manager:
+            # Plugin-only hooks have no native manager to inherit the session services from.
+            manager.confirmations = self._hook_confirmations
+            manager.trajectory_context_provider = self._trajectory_recorder.context
+            session_id = (staged.restore_session or self._session).session_id
+            wire_hook_reporting(manager, self._bus, session_id=session_id or "", run_log=self._hook_runs)
+        return completed
 
     def _workspace_cwd(self) -> str:
         """Return the engine workspace cwd, falling back only for legacy unstarted engines."""
@@ -402,7 +414,7 @@ class AgentLoader:
         if (hooks.problems and old is not None) or hooks_unchanged(old, hooks.merged):
             return old
         factory = SessionHookFactory(self._bus, confirmations=self._hook_confirmations)
-        manager = factory.manager_for(hooks.merged)
+        manager = factory.manager_for(hooks.merged, failed_sources=hooks.failed_sources)
         if manager is not None:
             manager.trajectory_context_provider = self._trajectory_recorder.context
             wire_hook_reporting(manager, self._bus, session_id=self._session.session_id or "", run_log=self._hook_runs)
@@ -440,7 +452,9 @@ class AgentLoader:
         # Background-recover the outbox only after the session guard is held.
         # That prevents a failed/conflicting startup from spawning work, and
         # shutdown explicitly observes/cancels this task before draining hooks.
-        self._session.outbox_recovery_task = asyncio.create_task(self._session.hook_manager.recover_outbox())
+        workspace = self._session.workspace
+        with guard.workspace_context(workspace.roots if workspace else ()):
+            self._session.outbox_recovery_task = asyncio.create_task(self._session.hook_manager.recover_outbox())
 
     async def cancel_outbox_recovery(self) -> None:
         """Observe or cancel the active outbox recovery task before replacing managers."""
@@ -532,6 +546,7 @@ class AgentLoader:
                 self._mcp_cache.begin_refresh()
             owner = self._permits.capture_control_token()
             completed = await self.build(profile, staged)
+            hook_manager = completed.staged.hook_manager
             announce = operation == "workspace_change" and (
                 self._session.workspace_id is not None or staged.workspace_plan.workspace_id is not None
             )
@@ -740,6 +755,16 @@ class AgentLoader:
         old_service_session_id = (
             self._current.loaded.bindings.backend.service_session_id if self._current.loaded is not None else ""
         )
+        old_service_session_model = (
+            self._current.loaded.bindings.backend.service_session_model
+            if self._current.loaded is not None and old_service_session_id
+            else None
+        )
+        old_catalogs = (
+            self._current.loaded.reminder_middleware.confirmed_prefix(old_service_session_id)
+            if self._current.loaded is not None and old_service_session_id
+            else None
+        )
         old_service_prefix = (
             self._current.loaded.bindings.backend.service_prefix if self._current.loaded is not None else None
         )
@@ -790,6 +815,9 @@ class AgentLoader:
 
             if self._current.loaded is not None:
                 raw = self._current.loaded.bindings.backend.history_state
+                scope = self._current.loaded.conversation.extension_scope
+                if scope is not None:
+                    scope.checkpoint(raw)
                 preserved_state = _preserved_history_state(raw)
                 if self._current.loaded is not None:
                     catalog_pointer_record_count = (
@@ -856,17 +884,26 @@ class AgentLoader:
                 staged,
                 preserved_history=preserved_state,
             )
+            staged_hook_manager = completed.staged.hook_manager
             if old_ask_user_evidence is not None:
                 # Populate the candidate's already-wired registry in place before install
                 # so the new ApprovalMiddleware and AskUserMiddleware keep the same instance.
                 old_ask_user_evidence.copy_into(completed.loaded.bindings.backend.ask_user_evidence)
             replaced = await self._install_candidate(completed, owner=owner, commit_workspace=commit_workspace)
-            await self._finish_workspace_install(replaced, announce=announce_workspace, commit=commit_workspace)
-            if staged_hook_manager is not old_hook_manager:
-                await self.commit_hook_manager_replacement(old_hook_manager)
-                hook_manager_replacement_committed = True
-            if old_service_session_id and self._current.loaded is not None:
-                if _can_reuse_responses_service_session(
+            # The successor can be saved or run even if cleanup of the old
+            # build is cancelled. Its prefix and memory must already agree.
+            loaded = completed.loaded
+            try:
+                # Only a soft rebuild of the live chat can transfer ownership.
+                # New, restored and forked sessions install through separate paths.
+                successor = loaded.conversation.extension_scope
+                if successor is not None and replaced.loaded is not None:
+                    previous = replaced.loaded.conversation.extension_scope
+                    if previous is not None:
+                        successor.inherit_session_resources(previous)
+                backend = loaded.bindings.backend
+                reminders = loaded.reminder_middleware
+                reuse = bool(old_service_session_id) and _can_reuse_responses_service_session(
                     old_agent_profile_fingerprint=old_agent_profile_fingerprint,
                     new_agent_profile_fingerprint=self._current.manifest.agent_profile_fingerprint,
                     old_model_profile_fingerprint=old_model_profile_fingerprint,
@@ -878,36 +915,43 @@ class AgentLoader:
                     old_workspace=old_workspace,
                     new_workspace=self._session.workspace,
                     old_storage_enabled=old_service_session_storage_enabled,
-                    new_storage_enabled=self._current.loaded.bindings.backend.service_session_storage_enabled,
-                ):
-                    backend = self._current.loaded.bindings.backend
-                    backend.service_session_id = old_service_session_id
-                    if (
-                        old_service_prefix is not None
-                        and old_service_prefix.handle == old_service_session_id
-                        and old_service_prefix.scope_fingerprint == backend.scope_fingerprint
-                    ):
-                        backend.set_service_prefix(old_service_prefix)
-                else:
-                    self._current.loaded.bindings.backend.service_session_id = ""
-                    await self._bus.publish(
-                        Warning(
-                            code="service_session_incompatible",
-                            message=(
-                                "The previous OpenAI Responses service session is not compatible with "
-                                "the active agent profile, workspace, model profile, service endpoint, "
-                                "or storage is disabled. "
-                                f"{APP_DISPLAY_NAME} will continue from local history only."
-                            ),
-                            display_message=_CONSTRUCTION_SERVICE_SESSION_INCOMPATIBLE.bind(
-                                app_name=APP_DISPLAY_NAME,
-                            ),
-                            session_id=self._session.session_id,
-                        )
+                    new_storage_enabled=backend.service_session_storage_enabled,
+                )
+                if reuse:
+                    backend.restore_service_session(
+                        old_service_session_id, old_service_prefix, model=old_service_session_model
                     )
-            if new_profile.name != old_profile_name and self._current.loaded is not None:
+                    reminders.restore_prefix(old_catalogs)
+                elif old_service_session_id:
+                    backend.service_session_id = ""
+                reminders.note_archived_memory(
+                    preserved_state or {},
+                    fallback=old_catalogs.versions.get("memory") if old_catalogs is not None and not reuse else None,
+                )
+            finally:
+                await self._finish_workspace_install(replaced, announce=announce_workspace, commit=commit_workspace)
+            if staged_hook_manager is not old_hook_manager:
+                await self.commit_hook_manager_replacement(old_hook_manager)
+                hook_manager_replacement_committed = True
+            if old_service_session_id and not reuse and self._current.loaded is loaded:
+                await self._bus.publish(
+                    Warning(
+                        code="service_session_incompatible",
+                        message=(
+                            "The previous OpenAI Responses service session is not compatible with "
+                            "the active agent profile, workspace, model profile, service endpoint, "
+                            "or storage is disabled. "
+                            f"{APP_DISPLAY_NAME} will continue from local history only."
+                        ),
+                        display_message=_CONSTRUCTION_SERVICE_SESSION_INCOMPATIBLE.bind(
+                            app_name=APP_DISPLAY_NAME,
+                        ),
+                        session_id=self._session.session_id,
+                    )
+                )
+            if new_profile.name != old_profile_name and self._current.loaded is loaded:
                 new_label = new_profile.display_name or new_profile.name
-                set_profile_switch = self._current.loaded.reminder_middleware.sources.profile_switch.set_profile_switch
+                set_profile_switch = loaded.reminder_middleware.sources.profile_switch.set_profile_switch
                 if is_consecutive and old_pending_switch is not None:
                     if old_pending_switch["from"] != new_label:
                         set_profile_switch(old_pending_switch["from"], new_label)
@@ -1033,8 +1077,8 @@ class AgentLoader:
         profiles.check_versions()
         await finish_close(asyncio.create_task(asyncio.to_thread(profiles.normalize)))
 
-    def _install_candidate_profiles(self, profiles: ProfileReload, launch_agent: str) -> None:
-        self._session.new_session_agent = launch_agent
+    def _install_candidate_profiles(self, profiles: ProfileReload, launch_agent: AgentProfile | str | None) -> None:
+        self._session.launch_agent = launch_agent
         profiles.install()
 
     async def _install_candidate(
@@ -1054,8 +1098,11 @@ class AgentLoader:
             nonlocal launch_agent
             if profiles is not None:
                 profiles.check_versions()
+                # The launch agent may need a fallback even when a session-only agent survived reload.
+                if completed.plugin_catalog is not None:
+                    completed.plugin_catalog.publish(profiles.agents, None)
                 launch_agent = profiles.updated_launch_agent(
-                    self._session.new_session_agent, completed.settings.effective.settings.default_agent
+                    self._session.launch_agent, completed.settings.effective.settings.default_agent
                 )
             if restore_profiles is None and (
                 commit_workspace is not None or completed.workspace_retarget.source_generation is not None
@@ -1077,15 +1124,18 @@ class AgentLoader:
         try:
             if profiles is not None and restore_profiles is None:
                 await self.normalize_candidate_profiles(profiles)
+            activate_workspace = completed.loaded.bindings.approval.prepare_workspace_activation()
             if commit_workspace is not None and not commit_workspace.saved:
                 await commit_workspace.save_async(validate_candidate)
             else:
                 validate_candidate()
             commit_workspace_change()
-            if profiles_before_install and profiles is not None and launch_agent is not None:
+            if profiles_before_install and profiles is not None:
                 self._install_candidate_profiles(profiles, launch_agent)
             completed.loaded.set_approval_mode(self._session.approval_mode)
             replaced = self.install(completed)
+            # Publish only after a successful handoff, before notifying readers.
+            activate_workspace()
             transition_workspace_update(workspace_updated_event(self._session, session_id=self._session.session_id))
         except BaseException as exc:
             if restore_profiles is None and self._current.loaded is not completed.loaded:
@@ -1096,7 +1146,7 @@ class AgentLoader:
         if replaced.loaded is not None:
             replaced.loaded.prepared.invalidate_conversations("rebuild")
         completed.loaded.conversation.attach_parent_validity(self._session.execution_validity)
-        if not profiles_before_install and profiles is not None and launch_agent is not None:
+        if not profiles_before_install and profiles is not None:
             self._install_candidate_profiles(profiles, launch_agent)
         return replaced
 
@@ -1122,6 +1172,16 @@ class AgentLoader:
         self._session.install_build(
             staged, mutation_tracker=completed.mutation_tracker, todo_tracker=completed.todo_tracker
         )
+        successor = completed.loaded.conversation.extension_scope
+        if successor is not None:
+            successor.handoff.previous = self._extension_handoff
+            self._extension_handoff = successor.handoff
+        catalog = completed.plugin_catalog
+        if catalog is not None:
+            if self._agent_registry is not None:
+                self._agent_registry.managed = catalog.agents
+            if self._model_registry is not None:
+                self._model_registry.managed = catalog.models
         self._current.loaded = completed.loaded
         self._current.manifest = completed.manifest
         self._history.bind(completed.loaded.bindings.backend.history_state)
@@ -1152,6 +1212,14 @@ class AgentLoader:
             cancelled = exc
         if cancelled is not None:
             raise cancelled
+
+    def apply_extension_failures(self, failures: Mapping[str, str]) -> AgentManifest | None:
+        """Install the live extension catalog once, after optional factories have failed."""
+        manifest = self._current.manifest
+        if not manifest.runtime_details.extensions.keys() & failures.keys():
+            return None
+        self._current.manifest = manifest.with_extension_failures(failures)
+        return self._current.manifest
 
     def apply_skill_refresh(
         self, *, skill_names: list[str], skill_sources: dict[str, list[str]], skill_details: list[RuntimeSkillDetails]

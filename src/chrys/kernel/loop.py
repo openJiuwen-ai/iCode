@@ -92,10 +92,15 @@ from .client import (
     EXHAUSTION_TAIL_KWARG,
     PreparedRequestObserver,
     _wire_message_view,
+    apply_conversation_model,
+    clear_conversation_handles,
     resolve_storage_mode_and_handles,
+    snapshot_request_fields,
     start_with_wire_progress,
 )
 from .compaction import ContextOverflowSink
+from .context_delivery import ATTEMPT_KEY, ContextPrefix, EncodedContext
+from .context_plan import Projection
 from .evidence import (
     FallbackIdMap,
     project_pending_response_prefixes,
@@ -106,6 +111,7 @@ from .evidence import (
 from .exchanges import TOOL_CALL_CONTENT_TYPES
 from .identity import WeakIdentityRegistry
 from .middleware import FunctionMiddlewarePipeline, _as_middleware_list, split_middleware
+from .observation import deliver_accepted, observer_for
 from .sessions import AgentSession, is_local_history_conversation_id
 from .tools import (
     normalize_tools,
@@ -362,13 +368,12 @@ def _invalidate_service_continuation_state(
 # --------------------------------------------------------------------------- #
 
 
-def _extract_function_calls(response: ChatResponse) -> list[Content]:
+def unresolved_function_calls(response: ChatResponse) -> list[Content]:
     """Collect unresolved, deduplicated function calls from a response.
 
-    Skips calls that already carry a result
-    in the same response and duplicate ``call_id``\\ s. Echoed calls never
-    reach this filter — ``_land_response_contents`` removes them from
-    the response before anything else observes it.
+    The tool loop and stored-context accounting use the same response-wide
+    pairing rule. Skip calls already answered anywhere in the response and
+    keep only the first unresolved call for each nonempty id.
     """
     function_results = {
         item.call_id
@@ -523,16 +528,17 @@ def _land_response_contents(
     return next_ordinal
 
 
-def _stamp_function_call_operations(response: ChatResponse, function_calls: Sequence[Content]) -> None:
+def _prepare_function_calls(response: ChatResponse) -> list[Content]:
     """Assign one tool operation to each unresolved call the loop may dispatch.
 
-    ``_extract_function_calls`` is the response-scoped pairing authority: a
+    ``unresolved_function_calls`` is the response-scoped pairing authority: a
     call already answered in the same response is provider-owned history, not
     a Chrys tool operation. Repeated unresolved ``call_id`` contents describe
     the same dispatch (the extractor keeps the first), so they share that
     first call's operation id rather than opening operations nobody executes.
     Empty ids are not deduplicated and therefore keep one operation per call.
     """
+    function_calls = unresolved_function_calls(response)
     operation_by_identity: dict[int, str] = {}
     operation_by_call_id: dict[str, str] = {}
     for function_call in function_calls:
@@ -549,6 +555,7 @@ def _stamp_function_call_operations(response: ChatResponse, function_calls: Sequ
             operation_id = operation_by_call_id.get(item.call_id or "")
             if operation_id is not None:
                 item.additional_properties[OPERATION_ID_KEY] = operation_id
+    return function_calls
 
 
 def _strip_echoed_update(
@@ -706,17 +713,26 @@ def _update_continuation_state(
     options: dict[str, Any] | None = None,
 ) -> None:
     """Update in-flight and persisted continuation state from a response."""
-    conversation_id = response.conversation_id
+    conversation_id = response.conversation_id or response._chrys_tool_continuation_id
     if conversation_id is None:
         return
 
+    if options is not None and response._chrys_conversation_model and not response.has_internal_conversation_id():
+        # Tool results belong to the response that issued the calls. A handle
+        # from the initial request (even a nested null) would override its ID
+        # when the SDK merges extra_body. Only change the loop's own copy.
+        clear_conversation_handles(options)
     _update_conversation_id(kwargs, conversation_id, options)
-    if (
-        session is not None
-        and not response.has_internal_conversation_id()
-        and session.service_session_id != conversation_id
-    ):
-        session.service_session_id = conversation_id
+    if response.has_internal_conversation_id():
+        return
+    if options is not None:
+        apply_conversation_model(options, conversation_id, response._chrys_conversation_model)
+    if session is not None:
+        if response.conversation_id:
+            session.service_session_id = conversation_id
+            session.service_session_model = response._chrys_conversation_model
+        elif session.service_session_id == conversation_id:
+            session.service_session_id = None
 
 
 def _clear_internal_conversation_id(response: ChatResponse) -> ChatResponse:
@@ -934,7 +950,7 @@ class _LoopTrajectory:
     async def cycle_finished(self, response: ChatResponse, function_calls: Sequence[Content]) -> None:
         """Close the cycle *response* landed in and hand its calls to the operation ledger."""
         draft = self._cycle_finished_draft(outcome=ExchangeOutcome.SUCCESS, function_call_count=len(function_calls))
-        self._register_landed_tool_operations(response, function_calls)
+        self._register_landed_tool_operations(function_calls)
         if draft is None:
             return
         await self._hosted_calls(response)
@@ -1076,13 +1092,8 @@ class _LoopTrajectory:
             )
         )
 
-    def _register_landed_tool_operations(
-        self,
-        response: ChatResponse,
-        function_calls: Sequence[Content],
-    ) -> None:
-        """Mint and remember every operation until the one dispatch point takes it."""
-        _stamp_function_call_operations(response, function_calls)
+    def _register_landed_tool_operations(self, function_calls: Sequence[Content]) -> None:
+        """Remember stamped calls until dispatch or settlement."""
         operation_context = self._landed_exchange or current_trajectory()
         for function_call in function_calls:
             self._undispatched_tool_operations[id(function_call)] = (function_call, operation_context)
@@ -1186,6 +1197,7 @@ class _WireCaller:
         # response), so the first tracked value — including a terminal
         # ``None`` — must always be applied, never swallowed by dedupe.
         self._last_tracked_continuation_token: Any = _UNTRACKED
+        self.local_after: str | None = None
         self._attempt_snapshot: RequestEvidenceSnapshot | None = None
         self._active_continuation_snapshot: RequestEvidenceSnapshot | None = None
         self._last_landed_snapshot: RequestEvidenceSnapshot | None = None
@@ -1273,6 +1285,9 @@ class _WireCaller:
         # views share the wrapper's additional_properties dict, which is
         # how compaction exclusion flags reach stored history.
         wire_view = [_wire_message_view(m) for m in prepped]
+        if self.local_after:
+            for message in wire_view:
+                message._chrys_local_after = self.local_after
         client_kwargs = self._trajectory.begin_exchange(self._client_kwargs)
         if exhaustion_tail:
             # Every request of the tail's logical call carries it: its polls, retries and stall fallback too.
@@ -1285,6 +1300,9 @@ class _WireCaller:
             # creation snapshot held for the pending background response.
             if self._active_continuation_snapshot is None:
                 self._active_continuation_snapshot = self._resolve_poll_snapshot(poll_token)
+            if self._session is not None and self._session.context_delivery is not None:
+                snapshot = self._active_continuation_snapshot
+                self._session.context_delivery.resume_poll(self._session, snapshot.request_id if snapshot else None)
             if self._caller_prepared_request_observer is not None:
                 prepared_observer = self._caller_prepared_request_observer
         else:
@@ -1293,7 +1311,7 @@ class _WireCaller:
             session = self._session
             caller_obs = self._caller_prepared_request_observer
 
-            def _observe_prepared(wire_messages: Sequence[Message], wire_options: Mapping[str, Any]) -> None:
+            def _prefix() -> ServicePrefixState | None:
                 effective_prefix = session.service_prefix if session is not None else None
                 if (
                     effective_prefix is None
@@ -1303,6 +1321,17 @@ class _WireCaller:
                     )
                 ):
                     effective_prefix = service_prefix_override
+                return effective_prefix
+
+            delivery = None
+            if session is not None and session.context_delivery is not None:
+                delivery = session.context_delivery.begin(session, self._force_stateless, _prefix())
+                client_kwargs = {**client_kwargs, ATTEMPT_KEY: delivery}
+
+            def _observe_prepared(wire_messages: Sequence[Message], wire_options: Mapping[str, Any]) -> None:
+                effective_prefix = _prefix()
+                if delivery is not None and delivery.prefix is not effective_prefix:
+                    raise ValueError("Context prefix changed during preparation")
                 self._attempt_snapshot = project_prepared_request(
                     wire_messages,
                     wire_options=wire_options,
@@ -1311,6 +1340,10 @@ class _WireCaller:
                     fallback_ids=self._fallback_ids,
                     force_stateless=self._force_stateless,
                 )
+                if delivery is not None:
+                    if not isinstance(wire_messages, EncodedContext):
+                        raise ValueError("Provider did not encode dynamic context")
+                    delivery.bind(self._attempt_snapshot.request_id, wire_messages.projection)
                 if caller_obs is not None:
                     caller_obs(wire_messages, wire_options)
 
@@ -1732,6 +1765,13 @@ class _WireCaller:
         return logical_stream
 
 
+@dataclass(frozen=True, slots=True)
+class _ExhaustionTail:
+    calls: list[Content]
+    fallback: Content | None
+    original: tuple[Content, ...]
+
+
 class _LoopRun:
     """One ``ToolLoopLayer.get_response`` run: the two loop drivers and the steps they share.
 
@@ -1850,7 +1890,14 @@ class _LoopRun:
     def _take_consumed_injections(self) -> list[Message]:
         return self._injection_probe.take_consumed_messages() if self._injection_probe else []
 
-    def _record_response_state(self, response: ChatResponse) -> None:
+    def _record_response_state(self, response: ChatResponse, pending_calls: Sequence[Content]) -> Projection | None:
+        projection = None
+        if self._session is not None and self._session.context_delivery is not None:
+            landed = self._wire.last_landed_snapshot
+            if landed is not None:
+                projection = self._session.context_delivery.commit(self._session, landed.request_id)
+            if projection is None:
+                raise ValueError("Stale context response")
         _update_continuation_state(
             self._client_kwargs,
             response,
@@ -1874,13 +1921,17 @@ class _LoopRun:
                     response.messages,
                     fallback_ids=self._fallback_ids,
                 )
-                self._session.advance_service_prefix(
+                prefix = self._session.advance_service_prefix(
                     handle=response.conversation_id,
                     scope_fingerprint=self._session.scope_fingerprint,
                     base_snapshot=landed,
                     appended_messages=appended_messages,
                     appended_incompleteness_reasons=appended_reasons,
                 )
+                if projection is not None:
+                    self._session.set_service_prefix(
+                        ContextPrefix.confirmed(prefix, projection, response.messages, pending_calls)
+                    )
             else:
                 # A response landed on this service handle without an observable
                 # snapshot or scope: invalidate any older prefix on the same
@@ -1888,6 +1939,15 @@ class _LoopRun:
                 self._session.clear_service_prefix()
         if self._recorder is not None:
             self._recorder.record_response(response)
+        return projection
+
+    async def _publish_context(self, projection: Projection | None) -> None:
+        # Presentation must not interrupt the gap between recording an answer
+        # and reporting it to the observer responsible for history changes.
+        if projection is not None and self._session is not None:
+            delivery = self._session.context_delivery
+            if delivery is not None and delivery.source is not None:
+                await delivery.source.accepted(projection)
 
     def _queue_consumed_injections(self, response: ChatResponse, consumed_injection_messages: list[Message]) -> None:
         if response.conversation_id is not None:
@@ -1895,16 +1955,52 @@ class _LoopRun:
         else:
             self._prepped_messages.extend(consumed_injection_messages)
 
-    async def _finish_cycle(self, response: ChatResponse) -> list[Content]:
-        function_calls = _extract_function_calls(response)
-        await self._trajectory.cycle_finished(response, function_calls)
-        return function_calls
+    def _prepare_tail(self, response: ChatResponse, fallback_text: str) -> _ExhaustionTail:
+        # Count and report ignored proposals, but never persist them as executable
+        # calls. Invalidate a stale service handle before any await or terminal yield.
+        calls = _prepare_function_calls(response)
+        # Keep provider order and aliases for observers. Only the deduplicated
+        # operations enter the trajectory, and none enter the next request.
+        original = tuple(item for message in response.messages for item in message.contents)
+        stripped = _strip_unexecutable_calls_from_response(response)
+        fallback = _ensure_exhaustion_fallback_response(response, fallback_text)
+        if stripped and self._service_side:
+            self._service_state_invalidated = True
+            _invalidate_service_continuation_state(response, self._session)
+        if stripped and fallback is not None:
+            original += (fallback,)
+        return _ExhaustionTail(calls, fallback, original if stripped else ())
 
-    async def _response_ready(self, response: ChatResponse, *, final: bool) -> None:
-        # The landed response, before any of its tools run and before the
-        # run returns it: what its caller shows of it must come first.
-        if self._response_ready_observer is not None:
-            await self._response_ready_observer(response, final)
+    async def _response_ready(self, response: ChatResponse, *, tail: _ExhaustionTail | None = None) -> list[Content]:
+        """Commit an accepted reply before any cancellable trajectory or presentation work."""
+        calls = tail.calls if tail else _prepare_function_calls(response)
+        # Callers can supply results without local dispatch. Commit their pairing
+        # identities with the reply, before trajectory writes can be cancelled.
+        projection = self._record_response_state(response, () if tail else calls)
+        executable = calls if tail is None and self._options.get("tools") else []
+        interrupted = True
+        try:
+            await self._trajectory.cycle_finished(response, calls)
+            if self._response_ready_observer is not None:
+                await self._response_ready_observer(response, not executable)
+            interrupted = False
+        finally:
+            # Trajectory and presentation remain cancellable. A stop in either
+            # still owes observers this reply and any provider-hosted results.
+            try:
+                if observer := observer_for(self._session):
+                    await deliver_accepted(
+                        observer.reply(
+                            response,
+                            executable=executable,
+                            original=tail.original if tail else (),
+                            fallback=tail.fallback if tail else None,
+                            interrupted=interrupted,
+                        )
+                    )
+            finally:
+                await self._publish_context(projection)
+        return executable
 
     async def _run_tool_batch(
         self, response: ChatResponse, function_calls: list[Content]
@@ -1995,7 +2091,10 @@ class _LoopRun:
             self._options["tool_choice"] = None
 
     def _queue_batch(self, response: ChatResponse) -> None:
-        if response.conversation_id is not None:
+        if response.conversation_id is not None or response._chrys_tool_continuation_id is not None:
+            # After a poll with storage off, later tool batches are local
+            # even though we still send the original stored prefix.
+            self._wire.local_after = response._chrys_tool_continuation_id
             # Conversation APIs already hold the function-call message;
             # send only the new result message.
             self._prepped_messages.clear()
@@ -2045,13 +2144,10 @@ class _LoopRun:
             consumed_injection_messages = self._take_consumed_injections()
             response.latest_usage_details = response.usage_details
             self._aggregated_usage = add_usage_details(self._aggregated_usage, response.usage_details)
-            self._record_response_state(response)
             self._queue_consumed_injections(response, consumed_injection_messages)
 
-            function_calls = await self._finish_cycle(response)
-            final = not (function_calls and self._options.get("tools"))
-            await self._response_ready(response, final=final)
-            if final:
+            function_calls = await self._response_ready(response)
+            if not function_calls:
                 _prepend_fcc_messages(response, self._fcc_messages)
                 response.usage_details = self._aggregated_usage
                 return _clear_internal_conversation_id(response)
@@ -2093,23 +2189,11 @@ class _LoopRun:
             exhaustion_tail=True,
         )
         self._land(response)
-        # Counted before the strip below: a provider that ignored
-        # ``tool_choice="none"`` did ask for calls, and a tail that
-        # reported none would read as a compliant one.
-        await self._finish_cycle(response)
-        stripped = _strip_unexecutable_calls_from_response(response)
-        _ensure_exhaustion_fallback_response(response, fallback_text)
-        await self._response_ready(response, final=True)
-        # Gate on the resolved storage mode, not response metadata: under
-        # conversation storage the service holds the stripped calls even
-        # when the parsed response failed to carry the handle, and a
-        # client-side-storage response's metadata must survive untouched.
-        if stripped and self._service_side:
-            _invalidate_service_continuation_state(response, self._session)
+        tail = self._prepare_tail(response, fallback_text)
         self._take_consumed_injections()
         response.latest_usage_details = response.usage_details
         self._aggregated_usage = add_usage_details(self._aggregated_usage, response.usage_details)
-        self._record_response_state(response)
+        await self._response_ready(response, tail=tail)
         response.usage_details = self._aggregated_usage
         _prepend_fcc_messages(response, self._fcc_messages)
         return _clear_internal_conversation_id(response)
@@ -2176,14 +2260,11 @@ class _LoopRun:
                 _record_stream_fragment_identities(logical_stream, self._echo_registry)
                 self._count_streamed_usage(response)
                 consumed_injection_messages = self._take_consumed_injections()
-                self._record_response_state(response)
                 self._queue_consumed_injections(response, consumed_injection_messages)
 
                 # Continue only for unresolved local function calls.
-                function_calls = await self._finish_cycle(response)
-                final = not (function_calls and self._options.get("tools"))
-                await self._response_ready(response, final=final)
-                if final:
+                function_calls = await self._response_ready(response)
+                if not function_calls:
                     self._final_messages = [*self._fcc_messages, *response.messages]
                     return
 
@@ -2291,22 +2372,10 @@ class _LoopRun:
             final_response = await final_logical_stream.get_final_response()
             _remove_echo_emptied_message_shells(final_response)
             self._land(final_response)
-            await self._finish_cycle(final_response)
             _record_stream_fragment_identities(final_logical_stream, self._echo_registry)
-            stripped = _strip_unexecutable_calls_from_response(final_response)
-            fallback_content = _ensure_exhaustion_fallback_response(final_response, fallback_text)
-            # Invalidate BEFORE the fallback yield: a yield suspends the
-            # generator, and a consumer that stops right after the fallback
-            # would otherwise leave the session pointing at the stale service
-            # transcript (the eager transform already wrote it mid-stream).
-            # Gate on the resolved storage mode, not response metadata: under
-            # conversation storage the service holds the stripped calls even
-            # when the parsed response failed to carry the handle, and a
-            # client-side-storage response's metadata must survive untouched.
-            if stripped and self._service_side:
-                self._service_state_invalidated = True
-                _invalidate_service_continuation_state(final_response, self._session)
-            if fallback_content is not None:
+            tail = self._prepare_tail(final_response, fallback_text)
+            terminal: ChatResponseUpdate | None = None
+            if tail.fallback is not None:
                 # Streamed consumers saw no visible content either (the yield
                 # loop strips the same calls); surface the fallback text there
                 # too, not only on the assembled response. The stripped tail
@@ -2315,8 +2384,8 @@ class _LoopRun:
                 # "stop" — the fallback ends the run, there is no tool work
                 # left to route. It carries the very content the response
                 # holds, so what a stream observer records on it lands too.
-                yield ChatResponseUpdate(role="assistant", contents=[fallback_content], finish_reason="stop")
-            elif stripped and final_response.finish_reason:
+                terminal = ChatResponseUpdate(role="assistant", contents=[tail.fallback], finish_reason="stop")
+            elif tail.original and final_response.finish_reason:
                 # No fallback (the final kept visible text), but the strip
                 # suppressed every provider reason after the first stripped
                 # call and normalized the wire's "tool_calls" to "stop":
@@ -2324,11 +2393,17 @@ class _LoopRun:
                 # reason the assembled response settled on, "stop" or a
                 # non-stop reason like "length" — and it must arrive only
                 # after every stripped update.
-                yield ChatResponseUpdate(role="assistant", contents=[], finish_reason=final_response.finish_reason)
-            await self._response_ready(final_response, final=True)
+                terminal = ChatResponseUpdate(role="assistant", contents=[], finish_reason=final_response.finish_reason)
+            # A synthetic terminal update can be the consumer's last pull.
+            # Present it before closing the response's segments, but always
+            # settle the accepted tail, including on aclose() at the yield.
             self._count_streamed_usage(final_response)
             self._take_consumed_injections()
-            self._record_response_state(final_response)
+            try:
+                if terminal is not None:
+                    yield terminal
+            finally:
+                await self._response_ready(final_response, tail=tail)
             self._final_messages = [*self._fcc_messages, *final_response.messages]
         except asyncio.CancelledError:
             # Nothing below may wait on the writer once the consumer is
@@ -2470,7 +2545,7 @@ class ToolLoopLayer:
         """
         # Merge the middleware kwarg with the
         # client_kwargs channel, split chat vs function, pop per-run state.
-        effective_client_kwargs = dict(client_kwargs) if client_kwargs is not None else {}
+        effective_client_kwargs = snapshot_request_fields(client_kwargs)
         if middleware is not None:
             existing = effective_client_kwargs.get("middleware")
             effective_client_kwargs["middleware"] = [
@@ -2505,7 +2580,7 @@ class ToolLoopLayer:
         if options and (additional_opts := options.get("additional_function_arguments")):
             additional_function_arguments.update(additional_opts)
 
-        mutable_options: dict[str, Any] = dict(options) if options else {}
+        mutable_options = snapshot_request_fields(options)
         # Tool-invocation-only key; not recognized by chat service APIs.
         mutable_options.pop("additional_function_arguments", None)
         # Run-local mutable tools list (progressive tool exposure): fresh list so
@@ -2522,6 +2597,11 @@ class ToolLoopLayer:
             force_stateless = bool(self.FORCES_STATELESS)
         except AttributeError:
             force_stateless = False
+        # Direct callers can supply a live session without going through Agent.run.
+        if invocation_session is not None and not force_stateless:
+            apply_conversation_model(
+                mutable_options, invocation_session.service_session_id, invocation_session.service_session_model
+            )
         storage = resolve_storage_mode_and_handles(
             mutable_options,
             stores_by_default=stores_by_default,

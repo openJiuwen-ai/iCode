@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import contextvars
 import os
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
@@ -17,6 +16,7 @@ from textual.widgets import Static
 from chrys.app.tui.i18n import render_str, render_text, widget_localizer
 from chrys.app.tui.screens.dialogs.approval.body import ApprovalBody, register_approval_body
 from chrys.app.tui.util.removal import remove_shielded
+from chrys.foundation import guard
 from chrys.foundation.i18n import DisplayBlock, DisplayPath, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE
@@ -137,16 +137,16 @@ async def _plan[Plan](
 ) -> Plan:
     """Keep preview errors out of the waiting call's result and let exit abandon the read.
 
-    The empty context isolates the call's tool result metadata, which a thread
-    inherits under some interpreter settings. Shutdown does not wait for a read
-    that never returns.
+    Capture file access before dispatching the thread. The preview must not
+    inherit the waiting call's tool result metadata.
     """
+    context = guard.current().approval_preview_context()
 
     def plan() -> Plan:
         kwargs = {"base_cwd": workspace_cwd or None}
         if file_referent is not None:
             kwargs["read_referent"] = file_referent
-        return contextvars.Context().run(planner, *args, **kwargs)
+        return context.run(planner, *args, **kwargs)
 
     return await run_abandonable("icode-write-preview", plan)
 

@@ -146,6 +146,37 @@ _GIT_GREP_FLAGS = frozenset(
 )
 _GIT_GREP_SHORT_OPTION_CHARS = frozenset({"n", "i", "I", "l", "L", "c"})
 _GIT_CAT_FILE_FLAGS = frozenset({"-e", "-p", "-s", "-t"})
+_GIT_REV_LIST_FLAGS = frozenset(
+    {
+        "--all",
+        "--ancestry-path",
+        "--boundary",
+        "--branches",
+        "--cherry-mark",
+        "--cherry-pick",
+        "--children",
+        "--count",
+        "--date-order",
+        "--first-parent",
+        "--left-only",
+        "--left-right",
+        "--merges",
+        "--no-merges",
+        "--no-walk",
+        "--objects",
+        "--oneline",
+        "--parents",
+        "--quiet",
+        "-q",
+        "--remotes",
+        "--reverse",
+        "--right-only",
+        "--tags",
+        "--topo-order",
+    }
+)
+_GIT_REV_LIST_OPTIONS_WITH_VALUE = frozenset({"-n", "--max-count", "--skip"})
+_GIT_REV_LIST_OPTION_PREFIXES = ("--max-count=", "--skip=")
 _GIT_NO_EXEC_READONLY_SUBCOMMANDS = frozenset(
     {
         "check-attr",
@@ -155,7 +186,6 @@ _GIT_NO_EXEC_READONLY_SUBCOMMANDS = frozenset(
         "ls-tree",
         "merge-base",
         "name-rev",
-        "rev-list",
         "rev-parse",
         "show-branch",
         "show-ref",
@@ -182,11 +212,11 @@ _GIT_BRANCH_OPTIONS_WITH_VALUE = frozenset(
     {"--format", "--sort", "--points-at", "--contains", "--no-contains", "--merged", "--no-merged"}
 )
 _GIT_BRANCH_OPTION_PREFIXES = (*(f"{opt}=" for opt in _GIT_BRANCH_OPTIONS_WITH_VALUE), "--color=")
-_GIT_TAG_LIST_FLAGS = frozenset({"--list", "-l", "-n", "--no-color", "--color", "--sort", "--format"})
+_GIT_TAG_LIST_FLAGS = frozenset({"--list", "-l", "-n", "--no-color", "--color"})
 _GIT_TAG_OPTIONS_WITH_VALUE = frozenset({"--format", "--sort", "--points-at", "--contains", "--no-contains"})
 _GIT_TAG_OPTION_PREFIXES = (*(f"{opt}=" for opt in _GIT_TAG_OPTIONS_WITH_VALUE), "--color=", "-n")
 _GIT_CONFIG_SAFE_ACTIONS = frozenset(
-    {"--get", "--get-all", "--get-regexp", "--list", "-l", "--name-only", "--get-color", "--get-colorbool"}
+    {"--get", "--get-all", "--get-regexp", "--list", "-l", "--get-color", "--get-colorbool"}
 )
 _GIT_CONFIG_SCOPE_FLAGS = frozenset(
     {
@@ -194,6 +224,7 @@ _GIT_CONFIG_SCOPE_FLAGS = frozenset(
         "--system",
         "--local",
         "--worktree",
+        "--name-only",
         "--show-origin",
         "--show-scope",
         "-z",
@@ -274,13 +305,16 @@ def _git_args_use_only_allowed_options(
     return True
 
 
-def _strip_git_global_options(args: list[str]) -> list[str] | None:
+def _strip_git_global_options(args: list[str]) -> tuple[list[str], bool] | None:
+    no_optional_locks = False
     i = 0
     while i < len(args):
         arg = args[i]
         if arg == "--":
-            return args[i + 1 :]
+            return args[i + 1 :], no_optional_locks
         if arg in _GIT_GLOBAL_FLAGS:
+            if arg == "--no-optional-locks":
+                no_optional_locks = True
             i += 1
             continue
         if arg in _GIT_GLOBAL_OPTIONS_WITH_VALUE:
@@ -293,8 +327,8 @@ def _strip_git_global_options(args: list[str]) -> list[str] | None:
             continue
         if arg.startswith("-"):
             return None
-        return args[i:]
-    return []
+        return args[i:], no_optional_locks
+    return [], no_optional_locks
 
 
 def _is_safe_git_branch(args: list[str]) -> bool:
@@ -410,8 +444,10 @@ def _is_safe_git_describe(args: list[str]) -> bool:
 
 
 def _is_safe_git(args: list[str]) -> bool:
-    no_optional_locks = "--no-optional-locks" in args
-    args = _strip_git_global_options(args) or []
+    stripped = _strip_git_global_options(args)
+    if stripped is None:
+        return False
+    args, no_optional_locks = stripped
     if not args:
         return False
 
@@ -452,6 +488,14 @@ def _is_safe_git(args: list[str]) -> bool:
         return _is_safe_git_describe(sub_args)
     if subcommand == "ls-files":
         return _is_safe_git_ls_files(sub_args)
+    if subcommand == "rev-list":
+        return _git_args_use_only_allowed_options(
+            sub_args,
+            flags=_GIT_REV_LIST_FLAGS,
+            options_with_value=_GIT_REV_LIST_OPTIONS_WITH_VALUE,
+            option_prefixes=_GIT_REV_LIST_OPTION_PREFIXES,
+            short_option_patterns=(_GIT_LOG_SHORT_COUNT_RE,),
+        )
     if subcommand in _GIT_NO_EXEC_READONLY_SUBCOMMANDS:
         return True
     if subcommand == "remote":

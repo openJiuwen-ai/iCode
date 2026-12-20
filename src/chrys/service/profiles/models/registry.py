@@ -33,6 +33,7 @@ class ModelProfileRegistry:
 
     def __init__(self) -> None:
         self._profiles: dict[str, ModelProfile] = {}
+        self.managed: dict[str, ModelProfile] = {}
         self._user_dir: Path | None = None
         self.sources: dict[Path, ModelProfile] = {}
         self.revision = 0
@@ -48,6 +49,7 @@ class ModelProfileRegistry:
 
     def reload_base(self) -> ModelProfileRegistry:
         view = ModelProfileRegistry()
+        view.managed = self.managed.copy()
         view._user_dir = self._user_dir
         disk_ids = {p.id for p in self.sources.values()}
         view._profiles = {key: p for key, p in self._profiles.items() if key not in disk_ids}
@@ -69,15 +71,18 @@ class ModelProfileRegistry:
 
     def get(self, profile_id: str) -> ModelProfile | None:
         """Get a registered model profile by ID."""
-        return self._profiles.get(profile_id)
+        return self._profiles.get(profile_id) or self.managed.get(profile_id)
 
-    def list_profiles(self) -> list[ModelProfile]:
-        """List all registered model profiles."""
-        return list(self._profiles.values())
+    def list_profiles(self, *, include_managed: bool = True) -> list[ModelProfile]:
+        """List selectable profiles, or just native records for editors."""
+        profiles = list(self._profiles.values())
+        if include_managed:
+            profiles.extend(self.managed.values())
+        return profiles
 
     def list_ids(self) -> list[str]:
         """List IDs of all registered model profiles."""
-        return list(self._profiles.keys())
+        return [*self._profiles, *self.managed]
 
     def read_profiles(self, directory: Path | None = None) -> tuple[Path, ProfileDirScan[ModelProfile]]:
         """Read profile files without mutating this registry.
@@ -145,6 +150,28 @@ class ModelProfileRegistry:
         self.sources = {path: p for path, p in self.sources.items() if p.id != profile_id}
         self.revision += 1
         return True
+
+    def source_paths(self, profile_id: str) -> list[Path]:
+        """Return every on-disk source file recorded for *profile_id*.
+
+        A single id may be recorded from several files — for example after an
+        edit-save that writes the canonical ``<id>.yaml`` alongside the original
+        ``.yml`` the profile was loaded from.  Callers that delete a profile must
+        remove all of them, or a reload will resurrect the entry from the file
+        that was left behind.  A profile registered without a disk source has no
+        paths here.
+        """
+        return [path for path, profile in self.sources.items() if profile.id == profile_id]
+
+    def source_path(self, profile_id: str) -> Path | None:
+        """Return the first on-disk source file recorded for *profile_id*, if any.
+
+        The recorded path is the real file the profile was loaded from (which
+        may be a ``.yml`` file or a filename that does not match the id).  Use
+        :meth:`source_paths` when every recorded file matters (e.g. deletion).
+        """
+        paths = self.source_paths(profile_id)
+        return paths[0] if paths else None
 
     def load_all(self, user_dir: Path | None = None) -> int:
         """Load all user profiles. Returns total loaded."""

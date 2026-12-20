@@ -667,3 +667,16 @@ def test_edits_probe_their_own_folders_before_taking_the_registry_lock(registry,
         rename.join(10)
     names = {workspace.name for workspace in registry.snapshot().workspaces}
     assert names == {"Renamed", "Other"}
+
+
+def test_workspace_folder_spelling_ascends_parent_when_cwd_has_trailing_sep_or_dot(tmp_path):
+    """Trailing separators or '.' on cwd must not swallow a leading '..' component."""
+    base = tmp_path / "a" / "b" / "c"
+    sibling = tmp_path / "a" / "b" / "d"
+    base.mkdir(parents=True)
+    sibling.mkdir(parents=True)
+
+    expected = registry_module.workspace_folder_spelling(str(base), os.path.join("..", "d"))
+    assert expected == str(sibling)
+    assert registry_module.workspace_folder_spelling(f"{base}{os.sep}", os.path.join("..", "d")) == expected
+    assert registry_module.workspace_folder_spelling(os.path.join(str(base), "."), os.path.join("..", "d")) == expected

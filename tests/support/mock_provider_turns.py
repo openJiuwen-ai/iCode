@@ -81,6 +81,7 @@ async def run_mock_provider_turn(
     respond: Callable[[httpx.Request], httpx.Response],
     *,
     user_message: UserMessage | None = None,
+    extensions: list[str] | None = None,
     backoff_seconds: tuple[int, ...] = (0,),
     during_turn: Callable[[EventBus, ProviderTurnProgress], Awaitable[None]] | None = None,
 ) -> ProviderTurn:
@@ -95,7 +96,11 @@ async def run_mock_provider_turn(
         requests.append(request)
         return respond(request)
 
-    http_client = httpx.AsyncClient(transport=httpx.MockTransport(record))
+    from chrys.service.llm.request_tracking import build_request_tracking_hooks
+
+    http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(record), event_hooks=build_request_tracking_hooks() if extensions else None
+    )
     import chrys.service.llm.clients as clients_module
 
     monkeypatch.setattr(clients_module, "_build_profile_http_client", lambda *args, **kwargs: http_client)
@@ -119,6 +124,7 @@ async def run_mock_provider_turn(
     engine = agent_engine(bus, settings=Settings(model_profile=model_profile.id), model_registry=registry)
     profile = AgentProfile(
         name="mock-provider-turn",
+        extensions=extensions or [],
         instructions="Reply briefly.",
         tools=ToolsConfig(builtins=[]),
         skills=SkillsConfig(auto_load_user_agents_skills=False, auto_load_cwd_agents_skills=False),

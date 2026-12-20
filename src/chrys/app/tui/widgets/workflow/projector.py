@@ -23,6 +23,7 @@ from chrys.app.tui.widgets.chat.agent_transcript_surface import (
     TranscriptCompactionStartOp,
     TranscriptErrorOp,
     TranscriptInterruptedOp,
+    TranscriptNoticeOp,
     TranscriptResumedOp,
     TranscriptRetryOp,
     TranscriptToolArgsOp,
@@ -52,6 +53,7 @@ INVOCATION_EVENTS = (
     events.InvocationToolCallResult,
     events.InvocationProgress,
     events.InvocationCompactionStarted,
+    events.InvocationCompactionProgress,
     events.InvocationCompactionFinished,
     events.InvocationCompactionCommitted,
     events.InvocationRetryAttempt,
@@ -61,6 +63,7 @@ INVOCATION_EVENTS = (
     events.InvocationCascadeAborted,
     events.InvocationAborted,
     events.InvocationContextPressure,
+    events.InvocationContextUpdate,
 )
 
 
@@ -214,6 +217,10 @@ class WorkflowProjector:
         for run in (self.current, self.previous):
             journal = run.journals.get(key) if run is not None else None
             if run is not None and journal is not None:
+                if isinstance(event, events.InvocationCompactionProgress):
+                    if event.origin.session_id == (run.started.session_id or ""):
+                        journal.update_compaction(event.compaction_id, event.sample)
+                    return
                 if isinstance(event, events.InvocationStarted) and event.opening_prompt:
                     run.prompts.setdefault(invocation_id, event.opening_prompt)
                 if isinstance(event, events.InvocationProgress):
@@ -325,6 +332,8 @@ def transcript_operation(event: events.InvocationEvent) -> AgentTranscriptOp | N
         return TranscriptAnswerWithdrawnOp(event.segment_ids)
     if isinstance(event, (events.InvocationAborted, events.InvocationCascadeAborted)):
         return TranscriptInterruptedOp(text.CANCELLED.bind())
+    if isinstance(event, events.InvocationContextUpdate) and event.display:
+        return TranscriptNoticeOp(f"{event.extension_id} · {event.display}")
     if isinstance(event, events.InvocationContextPressure):
         return TranscriptWarningOp(context_pressure_message(event.reason, source=event.source))
     return None

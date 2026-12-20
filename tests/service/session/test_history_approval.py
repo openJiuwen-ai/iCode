@@ -65,6 +65,7 @@ def test_persist_approval_decisions_updates_modified_arguments() -> None:
         "tool_name": "explore_agent",
         "status": "user_approved",
         "request_id": "req-1",
+        "arguments_replaced": "true",
     }
 
 

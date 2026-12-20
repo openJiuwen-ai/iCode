@@ -42,6 +42,7 @@ from chrys.service.hooks.schema import (
 )
 from chrys.service.trajectory.hooks import HookOutcome
 from tests.service.trajectory._fakes import FakeSink, make_context
+from tests.support.gc_isolation import earlier_tests_heap_frozen
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 
 _SESSION = "s1"
@@ -71,13 +72,14 @@ def _nested_override(depth: int) -> str:
 
 def _deep(depth: int) -> dict[str, object]:
     """Objects nested *depth* deep, deeper than any stack lets JSON write or Python compare them."""
-    top: dict[str, object] = {}
-    node = top
-    for _ in range(depth):
-        child: dict[str, object] = {}
-        node["a"] = child
-        node = child
-    return top
+    with earlier_tests_heap_frozen():
+        top: dict[str, object] = {}
+        node = top
+        for _ in range(depth):
+            child: dict[str, object] = {}
+            node["a"] = child
+            node = child
+        return top
 
 
 def _held(release: Path) -> str:
@@ -338,12 +340,13 @@ async def test_overrides_too_deep_to_compare_still_report_every_end(hooks_dir: P
 @pytest.mark.parametrize("mode", ["blocking", "async"])
 async def test_only_a_string_names_an_action(hooks_dir: Path, mode: str) -> None:
     """Any other value names none, though one nested too deep to write as text."""
+    odd_action = _deep(100_000)
     logged = _logged(hooks_dir, _hook("odd", HookEvent.AFTER_TURN, mode=mode))
 
     async def run_and_wait(
         hook: HookConfig, _payload: dict[str, Any], *, payload_text: str | None = None, result: HookResult | None = None
     ) -> HookResult:
-        return HookResult(hook_id=hook.id, exit_code=0, decision={"action": _deep(100_000)}, result_file="ok")
+        return HookResult(hook_id=hook.id, exit_code=0, decision={"action": odd_action}, result_file="ok")
 
     logged.manager._runner.run_and_wait = run_and_wait  # type: ignore[method-assign]
     decision = await logged.manager.fire(HookEvent.AFTER_TURN, {"turn": 1})
@@ -399,7 +402,7 @@ async def test_an_added_reminder_is_recorded(hooks_dir: Path) -> None:
 
 
 @pytest.mark.parametrize("event", [HookEvent.AFTER_TOOL_CALL, HookEvent.TOOL_ERROR])
-async def test_added_context_is_recorded(hooks_dir: Path, event: HookEvent) -> None:
+async def test_result_review_records_status_only(hooks_dir: Path, event: HookEvent) -> None:
     decision = {"extra_context": "ruff found 2 issues"}
     logged = _logged(hooks_dir, _hook("ruff", event, script=_result(decision)))
     result = await logged.manager.fire(event, _tool("write_file"))
@@ -407,25 +410,40 @@ async def test_added_context_is_recorded(hooks_dir: Path, event: HookEvent) -> N
     record = logged.only("ruff")
     assert (record.outcome, record.effect, record.tool_name) == (HookOutcome.SUCCESS, "added_context", "write_file")
     applied = logged.detail("ruff").applied
-    assert applied is not None and applied.extra_context == "ruff found 2 issues"
+    assert applied is None or not applied.extra_context
 
 
-async def test_consecutive_hooks_that_withhold_the_result_each_get_an_audit_entry(hooks_dir: Path) -> None:
+async def test_consecutive_empty_text_overrides_allow_later_replacement(hooks_dir: Path) -> None:
     event = HookEvent.AFTER_TOOL_CALL
     logged = _logged(
         hooks_dir,
         _hook("first", event, script=_result({"result_override": ""})),
         _hook("second", event, script=_result({"result_override": "", "extra_context": "checked"})),
-        _hook("third", event),
+        _hook("third", event, script=_result({"result_override": "revive"})),
     )
-    decision = await logged.manager.fire(event, _tool())
-    assert decision.result_override == ""
-    assert [logged.only(name).effect for name in ("first", "second", "third")] == [
-        "replaced_result",
-        "replaced_result",
-        None,
-    ]
-    assert logged.detail("second").applied == HookRunApplied(result_override="", extra_context="checked")
+    decision = await logged.manager.fire(event, {**_tool(), "result": {"text": "private"}})
+    assert not decision.withheld
+    assert decision.result_override == "revive"
+    assert decision.extra_context == ["checked"]
+    assert [logged.only(name).effect for name in ("first", "second", "third")] == ["replaced_result"] * 3
+    detail = logged.detail("second")
+    assert detail.io is not None
+    assert not (detail.io.payload or detail.io.stdout or detail.io.stderr or detail.io.decision)
+    assert detail.applied is not None and not detail.applied.extra_context
+
+
+async def test_explicit_withholding_suppresses_later_script_overrides(hooks_dir: Path) -> None:
+    event = HookEvent.AFTER_TOOL_CALL
+    logged = _logged(
+        hooks_dir,
+        _hook("first", event, script=_result({"extra_context": "private"})),
+        _hook("hide", event, script=_result({"withhold_result": True})),
+        _hook("last", event, script=_result({"result_override": "revive", "extra_context": "note"})),
+    )
+    decision = await logged.manager.fire(event, {**_tool(), "result": {"text": "private", "image_count": 1}})
+    assert decision.withheld and decision.result_override is None and not decision.extra_context
+    assert logged.only("hide").effect == "replaced_result"
+    assert logged.only("last").effect is None
 
 
 async def test_a_block_on_an_event_that_cannot_block_is_not_recorded_as_blocked(hooks_dir: Path) -> None:

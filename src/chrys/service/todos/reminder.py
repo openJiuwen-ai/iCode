@@ -27,5 +27,8 @@ def format_todo_reminder(items: tuple[TodoItem, ...]) -> str | None:
     if not items:
         return None
     lines = ["Current todo list (todo_write to update):"]
-    lines.extend(f"- [{_STATUS_MARKS.get(item.status, ' ')}] {item.content}" for item in items)
+    for item in items:
+        # One stored item must remain one checklist line, including after session restore.
+        content = " ".join(item.content.splitlines())
+        lines.append(f"- [{_STATUS_MARKS.get(item.status, ' ')}] {content}")
     return "\n".join(lines)

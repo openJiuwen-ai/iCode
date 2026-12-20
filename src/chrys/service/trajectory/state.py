@@ -19,6 +19,7 @@ without one.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -66,6 +67,20 @@ def confirm_resumed_turn(state: dict[str, Any]) -> None:
     """
     _entries_for_write(state)
     state[TRAJECTORY_STATE_KEY].pop(_LEGACY_RETRY_GUARD_KEY, None)
+
+
+def approval_guidance(state: dict[str, Any], turn_id: str, item_id: str | None, *, resumed: bool) -> list[str | None]:
+    """Bind to the turn's saved, ordered user item ids. None marks a missing historical prefix."""
+    entry = next((row for row in reversed(_entries_for_write(state)) if row.get("turn_id") == turn_id), None)
+    if entry is None:
+        return [None]
+    refs = entry.get("approval_user_item_ids")
+    if not isinstance(refs, list):
+        refs = [None] if resumed else []
+        entry["approval_user_item_ids"] = refs
+    if item_id and item_id not in refs:
+        refs.append(item_id)
+    return refs
 
 
 def mark_turn_sequence(state: dict[str, Any], logical_turn_id: str, sequence: int) -> None:
@@ -129,7 +144,25 @@ def legacy_turn_records(state: dict[str, Any] | None) -> list[TurnRecord] | None
     return turn_records(state)
 
 
-def fork_turn_registry(state: dict[str, Any], *, origin_session_id: str) -> None:
+def user_message_origins(
+    state: dict[str, Any], item_ids: Iterable[str], *, session_id: str, is_fork: bool
+) -> dict[str, str | None]:
+    """Resolve authorship by user item, including injections appended to an inherited turn."""
+    registry = state.get(TRAJECTORY_STATE_KEY)
+    inherited = registry.get("inherited_user_items") if isinstance(registry, dict) else None
+    if isinstance(inherited, dict):
+        return {item: inherited.get(item, session_id) for item in item_ids}
+    if not is_fork:
+        return dict.fromkeys(item_ids, session_id)
+    # Old forks recorded the origin of openers only. An unregistered message
+    # could be either inherited or local, including an injection on a retry.
+    openers = {turn.opening_item_id: turn.origin_session_id or session_id for turn in turn_records(state)}
+    return {item: openers.get(item) for item in item_ids}
+
+
+def fork_turn_registry(
+    state: dict[str, Any], *, origin_session_id: str, inherited_user_items: dict[str, str | None] | None = None
+) -> None:
     """Carry the turn registry into a fork, restating where each turn came from.
 
     The fork records into a log of its own, so the sequences point into the
@@ -150,6 +183,8 @@ def fork_turn_registry(state: dict[str, Any], *, origin_session_id: str) -> None
         carried["origin_session_id"] = origin if origin is not None else origin_session_id
         forked.append(carried)
     registry: dict[str, Any] = {_TURN_LOG_KEY: forked}
+    if inherited_user_items is not None:
+        registry["inherited_user_items"] = inherited_user_items
     if needs_ordinal_check:
         registry[_LEGACY_RETRY_GUARD_KEY] = True
     state[TRAJECTORY_STATE_KEY] = registry

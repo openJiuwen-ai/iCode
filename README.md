@@ -102,8 +102,9 @@ uv run icode               # starts iCode; the package keeps our code name, `chr
 
 ### Install with uv
 
-[uv](https://docs.astral.sh/uv/getting-started/installation/) installs iCode from PyPI and
-provisions Python 3.14 for you:
+[uv](https://docs.astral.sh/uv/getting-started/installation/) installs iCode from PyPI
+with Python 3.14 or 3.15. To select 3.15, use `uv tool install --python 3.15 iCode-TUI`.
+The offline packages bundle Python 3.14.
 
 ```bash
 uv tool install iCode-TUI   # upgrade later with `uv tool upgrade iCode-TUI`

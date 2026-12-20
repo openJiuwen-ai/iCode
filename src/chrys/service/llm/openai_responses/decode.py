@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Mapping
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, cast
 
 from openai.types.responses.parsed_response import ParsedResponse
 
@@ -29,6 +29,7 @@ from chrys.kernel import (
     OPENAI_OUTPUT_MESSAGE_ENVELOPE_KEY,
     Annotation,
     ChatResponse,
+    ChatResponseUpdate,
     Content,
     ContinuationToken,
     Message,
@@ -39,6 +40,7 @@ from chrys.service.llm.chat_completions.decode import add_deepseek_cache_usage
 from chrys.service.llm.openai_timestamps import openai_created_at_iso
 from chrys.service.llm.reasoning_display import REASONING_SUMMARY_KEY
 from chrys.service.llm.refusals import refused_calls_error
+from chrys.service.llm.request_fields import final_body_field, reportable_model
 from chrys.service.profiles.models.options import effective_store_option
 
 from .hosted import decode_hosted_item, to_payload
@@ -64,9 +66,24 @@ _CLIENT_ITEM_TYPES = frozenset({"message", "reasoning", "function_call", "custom
 
 
 class OpenAIContinuationToken(ContinuationToken):
-    """Where to pick up a background response: the id to retrieve."""
+    """The response and its creation route. Older tokens carry only the response id."""
 
     response_id: str
+    request_model: NotRequired[str]
+
+
+def requested_model(options: Mapping[str, Any], default: str | None = None) -> Any:
+    """Keep a pending response on its original route, including after a token-only resume."""
+    model, overridden = final_body_field(options, "model")
+    use_default = not overridden and model in (None, "")
+    token = options.get("continuation_token")
+    if isinstance(token, Mapping) and "request_model" in token:
+        # Do not mask a malformed follow-up request. A poll can dispatch tools
+        # whose results would then fail validation before the next POST.
+        if not use_default and reportable_model(model) is None:
+            return model
+        return token["request_model"]
+    return default if use_default else model
 
 
 def decode_response(
@@ -74,6 +91,7 @@ def decode_response(
     options: Mapping[str, Any],
     *,
     variant: ResponsesVariant,
+    default_model: str | None = None,
     origin: ReasoningOrigin | None = None,
 ) -> ChatResponse:
     """A blocking response as one assistant message plus response metadata.
@@ -112,20 +130,18 @@ def decode_response(
         "additional_properties": metadata,
         "raw_representation": response,
     }
-    store = effective_store_option(options)
-    if conversation_id := conversation_handle(response, store=store, variant=variant):
-        fields["conversation_id"] = conversation_id
     if usage:
         fields["usage_details"] = usage
     if parsed:
         fields["value"] = parsed
     elif response_format := options.get("response_format"):
         fields["response_format"] = response_format
-    if response.status in RUNNING_STATUSES and (token := continuation_token(response.id, store=store, variant=variant)):
-        fields["continuation_token"] = token
+    route = reportable_model(requested_model(options, default_model))
     if reason:
         fields["finish_reason"] = reason
-    return ChatResponse(**fields)
+    result = ChatResponse(**fields)
+    bind_response_route(result, response, options, model=route, variant=variant)
+    return result
 
 
 def response_failure(
@@ -380,28 +396,36 @@ def logprobs_metadata(source: Any) -> dict[str, Any]:
     return {"logprobs": logprobs} if logprobs else {}
 
 
-def conversation_handle(response: Any, *, store: Any, variant: ResponsesVariant) -> str | None:
-    """The id the next request continues from: the conversation, else the response.
-
-    None when the service keeps nothing, as when the request opted out of
-    storing it.
-    """
-    if variant.stateless or store is False:
-        return None
-    if response.conversation and response.conversation.id:
-        return response.conversation.id
-    return response.id
-
-
-def continuation_token(response_id: str, *, store: Any, variant: ResponsesVariant) -> OpenAIContinuationToken | None:
-    """A token to resume an unfinished response, if it can be retrieved.
-
-    An unstored response cannot: retrieving it fails, so a token would turn
-    every reconnect into an error instead of a new request.
-    """
-    if variant.stateless or store is False:
-        return None
-    return OpenAIContinuationToken(response_id=response_id)
+def bind_response_route(
+    result: ChatResponse | ChatResponseUpdate,
+    response: Any,
+    options: Mapping[str, Any],
+    *,
+    model: str | None,
+    variant: ResponsesVariant,
+    terminal: bool = False,
+) -> None:
+    """A GET resumes an already stored response. Store only governs new POSTs."""
+    if variant.stateless:
+        return
+    handle = response.conversation.id if response.conversation and response.conversation.id else response.id
+    if effective_store_option(options) is not False:
+        result.conversation_id = handle
+    elif options.get("continuation_token") is not None:
+        result._chrys_tool_continuation_id = handle
+    else:
+        return
+    result._chrys_conversation_model = model
+    # The service resolves an omitted or automatic mode for the actual model.
+    # Keep the result separate from caller-supplied response metadata.
+    mode = getattr(getattr(response, "reasoning", None), "context", None)
+    if mode in ("all_turns", "current_turn"):
+        result._chrys_retains_reasoning = mode == "all_turns"
+    if not terminal and response.status in RUNNING_STATUSES:
+        token = OpenAIContinuationToken(response_id=response.id)
+        if model:
+            token["request_model"] = model
+        result.continuation_token = token
 
 
 def finish_reason(response: Any) -> Literal["length", "content_filter"] | None:

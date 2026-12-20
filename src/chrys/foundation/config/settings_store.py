@@ -35,7 +35,12 @@ from typing import Any, Final
 
 from chrys.foundation.config.coercion import Coerced, CoerceReason, CoerceStatus, invalid
 from chrys.foundation.config.context import EvalContext
-from chrys.foundation.config.errors import MODEL_ID_EXPECTED, ConfigValueError
+from chrys.foundation.config.errors import (
+    IDLE_CLEANUP_SAVE_REJECTED,
+    INVALID_SETTING,
+    MODEL_ID_EXPECTED,
+    ConfigValueError,
+)
 from chrys.foundation.config.process_env import process_env_snapshot
 from chrys.foundation.config.runtime_pointer import (
     MODEL_POINTER_ENV,
@@ -49,7 +54,7 @@ from chrys.foundation.config.runtime_pointer import (
     remember_file_model,
     session_model_decision,
 )
-from chrys.foundation.config.settings import DEFAULT_MAX_TRANSIENT_RETRIES, Settings
+from chrys.foundation.config.settings import DEFAULT_MAX_TRANSIENT_RETRIES, Settings, absolute_session_root
 from chrys.foundation.config.spec import (
     FILE_SOURCES,
     Apply,
@@ -70,13 +75,16 @@ from chrys.foundation.config.user_settings import (
 )
 from chrys.foundation.config.yaml_store import (
     LOCK_TIMEOUT_SECONDS,
+    YamlPreview,
+    project_yaml_write,
     read_yaml_doc_readonly,
     read_yaml_document,
     update_yaml_doc,
 )
-from chrys.foundation.i18n import DisplayPath, MessageRef
+from chrys.foundation.i18n import DisplayPath, DisplaySequence, MessageRef
 from chrys.foundation.models.workspace import path_identity
-from chrys.foundation.platform.runtime_paths import same_path
+from chrys.foundation.platform.runtime_paths import is_same_entry
+from chrys.foundation.sandbox.selection import SANDBOX_KEYS, SandboxBackend, SandboxSelection, select_backend
 
 logger = logging.getLogger(__name__)
 
@@ -203,6 +211,42 @@ class LoadedSettings:
     have overtaken: see :meth:`SettingsHandle.confirmed_overrides`.
     """
 
+    inherited_sandbox_selection: SandboxSelection | None = None
+    """The parent window's startup choice, only on loads where it masks the selector."""
+
+    requested_sandbox_selection: SandboxSelection | None = None
+    """The effective request before a fork snapshot masks it, or None if no selector was specified."""
+
+    sandbox_next_start: Mapping[str, tuple[Any, SettingOrigin]] = field(default_factory=dict)
+    """Selector values and sources before restart routing holds the running backend."""
+
+    sandbox_next_invalid: bool = False
+    """The saved selectors are invalid even if restart routing kept a usable running selection."""
+
+    sandbox_write_revision: int | None = None
+    """Writes confirmed before this reload read the files. Unset on snapshots outside the reload path."""
+
+    @property
+    def sandbox_needs_repair(self) -> bool:
+        """Whether the settings panel needs a repair even if Off is already in force."""
+        if self.sandbox_next_start:
+            if self.sandbox_next_invalid:
+                return True
+        elif not self.sealed_keys.isdisjoint(SANDBOX_KEYS):
+            return True
+        # The legacy switch falls through on invalid input instead of sealing.
+        # Don't hide a valid selection that won at another layer.
+        return any(
+            warning.key == "sandbox.files.enabled" and warning.origin.layer is Source.USER and warning.rejected
+            for warning in self.warnings
+        ) and all(self.next_source_for(key).layer is Source.DEFAULT for key in SANDBOX_KEYS)
+
+    def next_source_for(self, key: str) -> SettingOrigin:
+        """Source of a saved choice in the settings panel, including a deferred switch."""
+        if key in self.sandbox_next_start:
+            return self.sandbox_next_start[key][1]
+        return self.controlling_source_for(key)
+
     def overlay(self, layer: Source, **values: Any) -> LoadedSettings:
         """Return a copy carrying *values*, credited to *layer*.
 
@@ -304,13 +348,27 @@ class SettingsHandle:
     session is a cell where one session's pin becomes another's.
     """
 
-    __slots__ = ("_base", "_confirmed", "_effective", "_runtime", "_runtime_revision", "_runtime_versions", "_session")
+    __slots__ = (
+        "_base",
+        "_confirmed",
+        "_effective",
+        "_on_change",
+        "_runtime",
+        "_runtime_revision",
+        "_runtime_versions",
+        "_sandbox_write_revision",
+        "_session",
+    )
 
-    def __init__(self, loaded: LoadedSettings) -> None:
+    def __init__(
+        self, loaded: LoadedSettings, *, on_change: Callable[[Settings, Settings], None] | None = None
+    ) -> None:
+        self._on_change = on_change
         self._base = loaded
         self._session: dict[str, Any] = {}
         self._runtime: dict[str, Any] = {}
         self._runtime_revision = 0
+        self._sandbox_write_revision = loaded.sandbox_write_revision or 0
         self._runtime_versions: dict[str, int] = {}
         self._confirmed: dict[str, int] = {}
         self._effective = loaded
@@ -450,7 +508,7 @@ class SettingsHandle:
             # A rebuild prepared before this point composed these choices in.
             self._runtime_revision += 1
         if composed_current:
-            self._effective = prepared.effective
+            self._set_effective(prepared.effective)
         else:
             self._reapply()
 
@@ -468,14 +526,21 @@ class SettingsHandle:
             self._confirmed.pop(name, None)
         self._reapply()
 
-    def confirm_written(self, written: Mapping[str, Any]) -> None:
-        """Note which live choices reached the file: *written* maps dotted keys to the values stored.
+    @property
+    def sandbox_write_revision(self) -> int:
+        """The backend and both enable flags form one saved choice."""
+        return self._sandbox_write_revision
 
-        Checked key by key against the choice in force, so a write that a newer
-        choice has overtaken confirms nothing, and a batch can confirm part of
-        what it carried. Only the LIVE tier counts: other overrides describe a
-        launch default rather than the screen, and no reload lets go of them.
+    def confirm_written(self, written: Mapping[str, Any]) -> None:
+        """Note which sandbox and live choices reached the file: *written* maps dotted keys to the values stored.
+
+        Track the sandbox selector as one batch so a reload can retire it
+        only after reading the saved choice. Check LIVE overrides individually
+        against the choice in force. A newer edit can overtake part of a batch
+        and only matching values confirm their runtime overrides.
         """
+        if not written.keys().isdisjoint(SANDBOX_KEYS):
+            self._sandbox_write_revision += 1
         for key, value in written.items():
             name = _LIVE_FIELDS.get(key)
             if name in self._runtime and self._runtime[name] == value:
@@ -542,7 +607,45 @@ class SettingsHandle:
         rollback that restores an older load cannot resurrect an override that
         was replaced in the meantime, and repeating one is a no-op.
         """
-        self._effective = self._compose(self._base, self._session)
+        self._set_effective(self._compose(self._base, self._session))
+
+    def _set_effective(self, loaded: LoadedSettings) -> None:
+        """Publish live overrides and installed reloads through the same synchronous boundary."""
+        previous = self._effective
+        self._effective = loaded
+        if self._on_change is not None:
+            self._on_change(previous.settings, loaded.settings)
+
+
+def _apply_legacy_process_file_flag(
+    values: dict[str, Any], provenance: dict[str, SettingOrigin], sealed: set[str], pins: Mapping[str, Any]
+) -> None:
+    # Normalize explicit process overrides with the same precedence as startup.
+    backend = values.get("sandbox_backend", "")
+    file_origin = provenance.get("sandbox.files.enabled")
+    if (
+        not backend
+        or file_origin is None
+        or file_origin.layer not in {Source.CLI, Source.ENV}
+        or "sandbox_enabled" in pins
+        or "sandbox.enabled" in sealed
+    ):
+        return
+    selection = select_backend(
+        backend=backend,
+        enabled=values.get("sandbox_enabled", False),
+        files_enabled=values["sandbox_files_enabled"],
+        legacy_process_flag=values["sandbox_files_enabled"],
+    )
+    if selection.problem or selection.backend != SandboxBackend.PROCESS:
+        return
+    if selection.backend != backend:
+        if "sandbox_backend" in pins or "sandbox.backend" in sealed:
+            return
+        values["sandbox_backend"] = selection.backend
+        provenance["sandbox.backend"] = file_origin
+    values["sandbox_enabled"] = selection.enabled
+    provenance["sandbox.enabled"] = file_origin
 
 
 def load_settings(
@@ -551,8 +654,10 @@ def load_settings(
     eval_context: EvalContext = DEFAULT_EVAL_CONTEXT,
     env: Mapping[str, str] | None = None,
     manual_reload: bool = False,
+    reload_sandbox: bool = False,
     session_scoped_model: bool = False,
     session_default_model: SessionDefaultModel | None = None,
+    user_settings_preview: YamlPreview | None = None,
     **pins: Any,
 ) -> LoadedSettings:
     """Assemble settings from every source, resolving each key downwards.
@@ -569,12 +674,17 @@ def load_settings(
             it afterwards would arrive after the verdicts it informs.
         env: Environment to read instead of ``os.environ``. Tests inject here;
             production passes nothing.
-        manual_reload: Read the files strictly and judge an external model edit.
+        manual_reload: Read the files strictly, judge an external model edit and
+            read the sandbox selection without the inherited fork overlay.
+        reload_sandbox: Read a saved sandbox edit without the inherited fork
+            selection, leaving model and profile reload behavior unchanged.
         session_scoped_model: With ``manual_reload``, decide the default model
             for this session from the launch and the file, without reading or
             racing the process pointer.
         session_default_model: What this session settled on earlier; it outranks
             the process pointer. A pin in *pins* outranks it in turn.
+        user_settings_preview: Read the projected user layer without loading the working directory
+            or updating the live document cache.
         **pins: Explicit per-caller values that outrank every source, e.g. a
             session's restored model profile or a frontend's own default.
     """
@@ -610,12 +720,21 @@ def load_settings(
     # must not read the developer's own ``~/.chrys`` *or* the working directory files:
     # hermetic means hermetic, whatever root was passed alongside.
     revision = model_selection_revision() if manual_reload else None
+    # Project settings and discovery notices belong to the actual directory after restoration.
+    if user_settings_preview is not None:
+        workdir = None
     # Resolved once: the layer is read from this directory and the load carries
     # its identity, so a link retargeted during the load cannot pair one
     # folder's values with another folder's identity.
     directory = _resolved_directory(workdir) if workdir is not None else None
     workdir_identity = path_identity(directory) if directory is not None else None
-    file_layers = _read_file_layers(specs, workdir, directory=directory, strict=manual_reload) if env is None else None
+    file_layers = (
+        _read_file_layers(
+            specs, workdir, directory=directory, strict=manual_reload, user_settings_preview=user_settings_preview
+        )
+        if env is None
+        else None
+    )
     # Phase one: the working directory trust domain is audited completely before any
     # winner is chosen, so a working directory value a higher layer shadows still gets
     # its policy verdict and its warning.
@@ -623,11 +742,24 @@ def load_settings(
         _workdir_layers(specs, file_layers, eval_context) if file_layers is not None else _NO_WORKDIR_LAYERS
     )
 
+    # A trusted common selector owns the backend, even when explicitly off.
+    # The project may request legacy process protection only without one.
+    common_sandbox_selection = any(
+        name == "sandbox_enabled" or not coerced.usable or bool(coerced.value)
+        for name in ("sandbox_backend", "sandbox_enabled")
+        for coerced, origin in _layers(name, specs[name], pins, source, real_process, file_layers, directory_layer)
+        if origin.layer is not Source.WORKDIR
+    )
+
     warnings: list[SettingsWarning] = list(directory_layer.warnings)
     sealed: set[str] = set()
 
     for name, entry in specs.items():
+        checked_user = False
         for coerced, origin in _layers(name, entry, pins, source, real_process, file_layers, directory_layer):
+            if name == "sandbox_files_enabled" and common_sandbox_selection and origin.layer is Source.WORKDIR:
+                continue
+            checked_user |= origin.layer is Source.USER
             if coerced.status is CoerceStatus.INVALID:
                 # Working directory verdicts were already reported whole in phase one
                 # (shadowed-still-warns); consulting one here only decides.
@@ -646,6 +778,74 @@ def load_settings(
             values[name] = coerced.value
             provenance[entry.key] = origin
             break
+        # Trust-gated cleanup settings must still record an invalid or ambiguous
+        # (duplicate dotted+nested) user YAML leaf even when shadowed by ENV/pin.
+        if file_layers is not None and entry.key in IDLE_CLEANUP_SETTING_KEYS:
+            if entry.key in file_layers.duplicate_keys:
+                warnings.append(
+                    SettingsWarning(
+                        key=entry.key,
+                        origin=SettingOrigin(layer=Source.USER, path=file_layers.user_yaml_path),
+                        outcome=invalid(file_layers.user_yaml.get(entry.key), CoerceReason.DUPLICATE_YAML_KEY),
+                    )
+                )
+            elif not checked_user and entry.key in file_layers.user_yaml:
+                user_verdict = entry.coerce(file_layers.user_yaml[entry.key])
+                if user_verdict.status is CoerceStatus.INVALID:
+                    warnings.append(
+                        SettingsWarning(
+                            key=entry.key,
+                            origin=SettingOrigin(layer=Source.USER, path=file_layers.user_yaml_path),
+                            outcome=user_verdict,
+                        )
+                    )
+
+    fork_selection = None
+    requested_sandbox_selection = None
+    if real_process:
+        from chrys.foundation import guard
+
+        if "sandbox_files_enabled" not in pins:
+            flag = guard.startup_file_flag()
+            if flag is not None:
+                values["sandbox_files_enabled"] = flag
+                provenance["sandbox.files.enabled"] = SettingOrigin(layer=Source.CLI)
+        if not (manual_reload or reload_sandbox):
+            fork_selection = guard.startup_fork_selection()
+        if fork_selection is not None:
+            # Restart routing needs the request before the inherited selector masks it.
+            _apply_legacy_process_file_flag(values, provenance, sealed, pins)
+            backend = values.get("sandbox_backend", "")
+            files_enabled = values.get("sandbox_files_enabled", False)
+            if not sealed.isdisjoint(SANDBOX_KEYS):
+                # No backend can be selected. Preserve the rejected request
+                # separately from the inherited choice and its cleared seals.
+                requested_sandbox_selection = SandboxSelection("", False)
+            elif backend or "sandbox.enabled" in provenance or "sandbox.files.enabled" in provenance:
+                # The selector's default is not a backend change in a forked window.
+                requested_sandbox_selection = select_backend(
+                    backend=backend,
+                    enabled=values.get("sandbox_enabled", False),
+                    files_enabled=files_enabled,
+                )
+            # Apply the forked window's inherited startup snapshot across
+            # startup and ordinary workspace switches without exporting
+            # CHRYS_SANDBOX_* env vars, while letting explicit reloads read YAML.
+            if "sandbox_backend" not in pins:
+                values["sandbox_backend"] = fork_selection.backend
+                provenance["sandbox.backend"] = SettingOrigin(layer=Source.CLI)
+                sealed.discard("sandbox.backend")
+            if "sandbox_enabled" not in pins:
+                values["sandbox_enabled"] = fork_selection.enabled
+                provenance["sandbox.enabled"] = SettingOrigin(layer=Source.CLI)
+                sealed.discard("sandbox.enabled")
+            if "sandbox_files_enabled" not in pins:
+                values["sandbox_files_enabled"] = (
+                    fork_selection.backend == SandboxBackend.PROCESS and fork_selection.enabled
+                )
+                provenance["sandbox.files.enabled"] = SettingOrigin(layer=Source.CLI)
+
+    _apply_legacy_process_file_flag(values, provenance, sealed, pins)
 
     # The frontend's retry policy is a property of how Chrys was launched, not
     # a configured value, so it never appears in any file and is never saved.
@@ -674,6 +874,9 @@ def load_settings(
             else SettingOrigin(layer=Source.DEFAULT),
             exported=source.get(MODEL_POINTER_ENV, "").strip(),
         )
+        # A session-local --model outranks file edits without publishing it to child processes.
+        if not session_scoped_model and session_default_model and session_default_model.origin.layer is Source.CLI:
+            edit = None
         if edit is not None:
             values["model_profile"] = edit.value
             provenance[MODEL_POINTER_KEY] = edit.origin
@@ -682,7 +885,7 @@ def load_settings(
         for name, entry in specs.items():
             if not entry.persist:
                 continue
-            if name in directory_layer.values:
+            if name in directory_layer.values and not (name == "sandbox_files_enabled" and common_sandbox_selection):
                 file_values[name] = directory_layer.values[name]
             elif entry.key in file_layers.user_yaml:
                 verdict = _user_doc_verdict(entry, file_layers.user_yaml[entry.key])
@@ -694,6 +897,8 @@ def load_settings(
     return LoadedSettings(
         settings=settings,
         workdir_identity=workdir_identity,
+        inherited_sandbox_selection=fork_selection,
+        requested_sandbox_selection=requested_sandbox_selection,
         file_values=file_values,
         file_model=file_model,
         model_edit=edit,
@@ -733,14 +938,6 @@ def _holds_skill(directory: Path, depth: int = 0) -> bool:
     return any(_holds_skill(child, depth + 1) for child in children)
 
 
-def _is_same_entry(left: Path, right: Path) -> bool:
-    """Whether two spellings name one file or folder; on a caseless disk they may differ in case."""
-    try:
-        return left.samefile(right)
-    except OSError:
-        return same_path(left, right)
-
-
 def _dormant_workdir_sources(settings: Settings, workdir: Path) -> tuple[DormantWorkdirSource, ...]:
     """The working directory hooks and skills *workdir* holds that their setting keeps unloaded.
 
@@ -751,7 +948,7 @@ def _dormant_workdir_sources(settings: Settings, workdir: Path) -> tuple[Dormant
     try:
         if not settings.workdir_hooks_enabled:
             hooks_dir = workdir / ".chrys" / "hooks"
-            if not _is_same_entry(hooks_dir, user_settings_path().parent / "hooks"):
+            if not is_same_entry(hooks_dir, user_settings_path().parent / "hooks"):
                 hooks_file = next(
                     (hooks_dir / name for name in _WORKDIR_HOOKS_FILE_NAMES if (hooks_dir / name).is_file()), None
                 )
@@ -759,8 +956,14 @@ def _dormant_workdir_sources(settings: Settings, workdir: Path) -> tuple[Dormant
                     found.append(DormantWorkdirSource(key="workdir.hooks_enabled", path=hooks_file))
         if not settings.workdir_skills_enabled:
             skills_dir = workdir / ".agents" / "skills"
-            if not _is_same_entry(skills_dir, Path.home() / ".agents" / "skills") and _holds_skill(skills_dir):
-                found.append(DormantWorkdirSource(key="workdir.skills_enabled", path=skills_dir))
+            if skills_dir.is_dir() and not is_same_entry(skills_dir, Path.home() / ".agents" / "skills"):
+                from chrys.foundation import guard
+
+                # The new workspace may still be a preview. Scope the reader
+                # to this scan without installing the candidate workspace.
+                with guard.current().workspace_reads((str(workdir),)):
+                    if _holds_skill(skills_dir):
+                        found.append(DormantWorkdirSource(key="workdir.skills_enabled", path=skills_dir))
     except OSError:
         # A notice, never a reason to fail a settings load.
         logger.debug("Could not check %s for working directory hooks or skills", workdir, exc_info=True)
@@ -782,6 +985,7 @@ class _FileLayers:
     user_yaml_path: Path
     unknown_keys: tuple[str, ...]
     trust_conflicts: tuple[str, ...]
+    duplicate_keys: frozenset[str] = frozenset()
 
     error: MessageRef | None = None
     workdir_yaml: Mapping[str, Any] = _EMPTY_MAP
@@ -809,7 +1013,12 @@ def _resolved_directory(workdir: Path) -> Path:
 
 
 def _read_file_layers(
-    specs: Mapping[str, SettingSpec], workdir: Path | None, *, directory: Path | None, strict: bool = False
+    specs: Mapping[str, SettingSpec],
+    workdir: Path | None,
+    *,
+    directory: Path | None,
+    strict: bool = False,
+    user_settings_preview: YamlPreview | None = None,
 ) -> _FileLayers | None:
     """Read the file-borne layers, or ``None`` before bootstrap froze the env.
 
@@ -825,12 +1034,13 @@ def _read_file_layers(
     if snapshot is None:
         return None
     yaml_path = user_settings_path()
-    read = read_yaml_document(yaml_path, strict=strict)
+    read = read_yaml_document(yaml_path, strict=strict, preview=user_settings_preview)
     doc = read.doc or {}
     trust_conflicts: list[str] = []
     settings_edit(doc, on_conflict=trust_conflicts.append)
     known_keys = frozenset(entry.key for entry in specs.values())
-    values, unknown = flatten_user_doc(doc, known_keys)
+    duplicate_keys: set[str] = set()
+    values, unknown = flatten_user_doc(doc, known_keys, on_duplicate=duplicate_keys.add)
 
     workdir_yaml: Mapping[str, Any] = _EMPTY_MAP
     workdir_yaml_unknown: tuple[str, ...] = ()
@@ -841,13 +1051,18 @@ def _read_file_layers(
         # It remains the trusted USER layer; reading it a second time as an
         # untrusted WORKDIR layer would reject preferences and, with the gate
         # off, report the user's own settings as dormant working directory configuration.
-        if not _is_same_entry(candidate, yaml_path):
+        if not is_same_entry(candidate, yaml_path):
             workdir_yaml_path = workdir / ".chrys" / "settings.yaml"
             # Same empty-on-unparseable rule as the user document, read without
             # lock, backup or repair — the file lives in someone's working tree.
             gate = specs["workdir_config_enabled"]
             trusted = _user_doc_verdict(gate, values.get(gate.key)).value is True
-            workdir_doc = read_yaml_doc_readonly(candidate, strict=strict and trusted, shown_as=workdir_yaml_path) or {}
+            from chrys.foundation import guard
+
+            with guard.current().workdir_config_reads(candidate):
+                workdir_doc = (
+                    read_yaml_doc_readonly(candidate, strict=strict and trusted, shown_as=workdir_yaml_path) or {}
+                )
             settings_edit(workdir_doc)
             workdir_yaml, workdir_yaml_unknown = flatten_user_doc(workdir_doc, known_keys)
 
@@ -857,6 +1072,7 @@ def _read_file_layers(
         user_yaml_path=yaml_path,
         unknown_keys=unknown,
         trust_conflicts=tuple(trust_conflicts),
+        duplicate_keys=frozenset(duplicate_keys),
         workdir_yaml=workdir_yaml,
         workdir_yaml_unknown=workdir_yaml_unknown,
         workdir_yaml_path=workdir_yaml_path,
@@ -1212,11 +1428,188 @@ class PersistResult:
     """Dotted key → the canonical value actually stored (post-clamp)."""
 
     rejected: Mapping[str, Coerced]
-    """Dotted key → the verdict that kept the whole batch out of the file."""
+    """Dotted key → the verdict that kept the whole batch out of the file.
+
+    A policy rejection can name a key outside the patch when rewriting the
+    document would change that policy.
+    """
+
+    cleanup_confirmation: tuple[IdleCleanupPolicy, ...] = ()
+    """Cleanup scopes the write guard refused, frozen under the document lock.
+
+    An empty path means cleanup cannot run at the proposed location. It can
+    be acknowledged by the panel but cannot authorize deletion anywhere.
+    """
 
     @property
     def ok(self) -> bool:
         return not self.rejected
+
+    def require_saved(self) -> None:
+        """Raise a configuration error before a caller publishes a rejected write."""
+        if self.ok:
+            return
+        raise ConfigValueError(
+            self.cleanup_confirmation_message() or INVALID_SETTING.bind(key=DisplaySequence(tuple(self.rejected)))
+        )
+
+    def cleanup_confirmation_message(self) -> MessageRef | None:
+        if any(verdict.reason is CoerceReason.IDLE_CLEANUP_CONFIRMATION_REQUIRED for verdict in self.rejected.values()):
+            return IDLE_CLEANUP_SAVE_REJECTED.bind(keys=DisplaySequence(tuple(self.rejected)))
+        return None
+
+
+_IDLE_CLEANUP_KEY = "mutations.snapshot.max_idle_days"
+_SESSION_ROOT_KEY = "storage.session_root_dir"
+IDLE_CLEANUP_SETTING_KEYS = frozenset({_IDLE_CLEANUP_KEY, _SESSION_ROOT_KEY})
+
+
+type IdleCleanupPolicy = tuple[int, str]
+type ConfirmedIdleCleanup = IdleCleanupPolicy | tuple[IdleCleanupPolicy, ...]
+
+
+def _has_ambiguous_idle_cleanup_keys(keys: Iterable[str]) -> bool:
+    return any(
+        key == invalid_key or key.startswith(f"{invalid_key}.")
+        for invalid_key in keys
+        for key in IDLE_CLEANUP_SETTING_KEYS
+    )
+
+
+def trusted_idle_cleanup_days(loaded: LoadedSettings) -> int:
+    """Return the retention a loaded user configuration can authorize."""
+    days = loaded.settings.mutation_snapshot_max_idle_days
+    if isinstance(days, bool) or days <= 0 or loaded.document_error is not None:
+        return 0
+    if _has_ambiguous_idle_cleanup_keys(loaded.unknown_keys) or any(
+        warning.rejected and warning.key in IDLE_CLEANUP_SETTING_KEYS and warning.origin.layer is not Source.WORKDIR
+        for warning in loaded.warnings
+    ):
+        return 0
+    root = loaded.settings.session_root_dir.strip()
+    return days if not root or absolute_session_root(root) is not None else 0
+
+
+def resolve_cleanup_sessions_target(raw_root: str) -> str:
+    """Resolve the path shown in a cleanup confirmation, even before the directory exists."""
+    from chrys.foundation.config.settings import default_session_root_dir
+    from chrys.foundation.platform.paths import real_path
+
+    root = absolute_session_root(raw_root) if raw_root.strip() else default_session_root_dir()
+    if root is None:
+        return ""
+    try:
+        return str(real_path(root / "sessions"))
+    except OSError, RuntimeError, ValueError:
+        return ""
+
+
+def _cleanup_policy_in_doc(
+    doc: Mapping[str, Any],
+    by_key: Mapping[str, SettingSpec],
+    known_keys: frozenset[str],
+    *,
+    env_source: Mapping[str, str] | None = None,
+) -> IdleCleanupPolicy:
+    """Project the policy a rewrite could enable, before verifying the opened directory."""
+    duplicate_keys: set[str] = set()
+    flat, unknown = flatten_user_doc(doc, known_keys, on_duplicate=duplicate_keys.add)
+    if _has_ambiguous_idle_cleanup_keys(unknown) or IDLE_CLEANUP_SETTING_KEYS.intersection(duplicate_keys):
+        return (0, "")
+    snapshot = process_env_snapshot()
+    if env_source is None:
+        env_source = snapshot.values if snapshot is not None else os.environ
+
+    # Resolve retention first so disabled configurations never probe the root.
+    days_entry = by_key[_IDLE_CLEANUP_KEY]
+    effective_days = 0
+    if _IDLE_CLEANUP_KEY in flat:
+        yaml_days = days_entry.coerce(flat[_IDLE_CLEANUP_KEY])
+        if yaml_days.status is CoerceStatus.INVALID:
+            return (0, "")
+        if yaml_days.usable and isinstance(yaml_days.value, int) and not isinstance(yaml_days.value, bool):
+            effective_days = yaml_days.value
+    if days_entry.env and (raw_env_days := env_source.get(days_entry.env, "")):
+        env_days = (days_entry.env_coerce or days_entry.coerce)(raw_env_days)
+        if env_days.status is CoerceStatus.INVALID:
+            return (0, "")
+        if env_days.usable and isinstance(env_days.value, int) and not isinstance(env_days.value, bool):
+            effective_days = env_days.value
+    if effective_days <= 0:
+        return (0, "")
+
+    # Resolve session root (ENV outranks user YAML, but an invalid user YAML leaf still blocks).
+    root_entry = by_key[_SESSION_ROOT_KEY]
+    effective_root = ""
+    if _SESSION_ROOT_KEY in flat:
+        yaml_root = root_entry.coerce(flat[_SESSION_ROOT_KEY])
+        if yaml_root.status is CoerceStatus.INVALID:
+            return (0, "")
+        if yaml_root.usable and isinstance(yaml_root.value, str):
+            effective_root = yaml_root.value
+    if root_entry.env and (raw_env_root := env_source.get(root_entry.env, "")):
+        env_root = (root_entry.env_coerce or root_entry.coerce)(raw_env_root)
+        if env_root.status is CoerceStatus.INVALID:
+            return (0, "")
+        if env_root.usable and isinstance(env_root.value, str):
+            effective_root = env_root.value
+    if effective_root.strip() and absolute_session_root(effective_root) is None:
+        return effective_days, ""
+    return effective_days, resolve_cleanup_sessions_target(effective_root)
+
+
+def _cleanup_policy_projections(
+    doc: Mapping[str, Any],
+    by_key: Mapping[str, SettingSpec],
+    known_keys: frozenset[str],
+) -> tuple[IdleCleanupPolicy, IdleCleanupPolicy]:
+    # Check both what the file enables on its own and the effects under this process's environment.
+    return (
+        _cleanup_policy_in_doc(doc, by_key, known_keys, env_source={}),
+        _cleanup_policy_in_doc(doc, by_key, known_keys),
+    )
+
+
+def _cleanup_policy_changes(
+    before: tuple[IdleCleanupPolicy, IdleCleanupPolicy],
+    after: tuple[IdleCleanupPolicy, IdleCleanupPolicy],
+) -> Iterator[tuple[str, IdleCleanupPolicy]]:
+    for (old_days, old_target), (days, target) in zip(before, after, strict=True):
+        if days <= 0:
+            continue
+        if not old_days or days < old_days:
+            yield _IDLE_CLEANUP_KEY, (days, target)
+        elif target != old_target:
+            yield _SESSION_ROOT_KEY, (days, target)
+
+
+def _matches_confirmed_target(target_sessions: str, confirmed_path: str) -> bool:
+    if not confirmed_path or not target_sessions:
+        return False
+    # Compare frozen target strings without re-resolving confirmed_path so retargeting
+    # an old path via symlink between confirmation and save cannot authorize the new target.
+    return os.path.normcase(target_sessions) == os.path.normcase(confirmed_path)
+
+
+def _normalize_confirmed_policies(confirmed: ConfirmedIdleCleanup | None) -> tuple[IdleCleanupPolicy, ...]:
+    if confirmed is None:
+        return ()
+    if len(confirmed) == 2 and isinstance(confirmed[0], int) and isinstance(confirmed[1], str):
+        return ((confirmed[0], confirmed[1]),)
+    return tuple(
+        (item[0], item[1])
+        for item in confirmed
+        if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], int) and isinstance(item[1], str)
+    )
+
+
+def _confirmed_cleanup_policy(target: IdleCleanupPolicy, confirmed: ConfirmedIdleCleanup | None) -> bool:
+    if confirmed is None or target[0] <= 0 or not target[1]:
+        return False
+    return any(
+        c_days > 0 and target[0] >= c_days and _matches_confirmed_target(target[1], c_target)
+        for c_days, c_target in _normalize_confirmed_policies(confirmed)
+    )
 
 
 def persist(
@@ -1224,6 +1617,8 @@ def persist(
     *,
     remove: Iterable[str] = (),
     lock_timeout: float = LOCK_TIMEOUT_SECONDS,
+    confirmed_idle_cleanup: ConfirmedIdleCleanup | None = None,
+    review_unavailable_cleanup: bool = False,
 ) -> PersistResult:
     """Write dotted-key values into the user settings document, all or nothing.
 
@@ -1232,7 +1627,8 @@ def persist(
     a partial write would leave the document describing a state no caller ever
     asked for. Clamped values are stored at their clamped canonical — the file
     holds what will be in effect, not what was typed. ``remove`` deletes keys;
-    a batch of only removals is a legal write.
+    a batch of only removals is a legal write. Interactive callers can ask
+    to acknowledge a change even when no usable cleanup target can be resolved.
 
     An unknown key or a runtime-only (``persist=False``) key raises instead of
     rejecting: both are our-code bugs no user input can produce, exactly like
@@ -1274,6 +1670,36 @@ def persist(
     if rejected:
         return PersistResult(written={}, rejected=rejected)
     if written or removals:
+        known_keys = frozenset(by_key)
+        blocked: dict[str, Coerced] = {}
+        confirmation: list[IdleCleanupPolicy] = []
+
+        touches_cleanup = not IDLE_CLEANUP_SETTING_KEYS.isdisjoint(written.keys() | set(removals))
+
+        def policies(doc: dict[str, Any]) -> tuple[IdleCleanupPolicy, IdleCleanupPolicy]:
+            return _cleanup_policy_projections(doc, by_key, known_keys)
+
+        def _apply_guarded(doc: dict[str, Any]) -> dict[str, Any] | None:
+            import copy
+
+            patched = apply_settings_patch(copy.deepcopy(doc), written, removals)
+            before = policies(doc)
+            normalized = project_yaml_write(patched)
+            for reject_key, after in _cleanup_policy_changes(before, policies(normalized)):
+                if after[1]:
+                    if _confirmed_cleanup_policy(after, confirmed_idle_cleanup):
+                        continue
+                elif not review_unavailable_cleanup or after in _normalize_confirmed_policies(confirmed_idle_cleanup):
+                    continue
+                # An unrelated edit can retain the ambiguity that kept cleanup off.
+                # Check exactly what a fresh read will see before allowing that write.
+                if not touches_cleanup:
+                    preserved = project_yaml_write(patched, preserve_duplicates=True)
+                    if policies(preserved) == before:
+                        return preserved
+                blocked[reject_key] = invalid(written.get(reject_key), CoerceReason.IDLE_CLEANUP_CONFIRMATION_REQUIRED)
+                confirmation.append(after)
+            return None if blocked else normalized
 
         def record_selection() -> None:
             if MODEL_POINTER_KEY in written or MODEL_POINTER_KEY in removals:
@@ -1281,10 +1707,12 @@ def persist(
 
         update_yaml_doc(
             path,
-            lambda doc: apply_settings_patch(doc, written, removals),
+            _apply_guarded,
             lock_timeout=lock_timeout,
             committed=record_selection,
         )
+        if blocked:
+            return PersistResult(written={}, rejected=blocked, cleanup_confirmation=tuple(dict.fromkeys(confirmation)))
     return PersistResult(written=written, rejected={})
 
 

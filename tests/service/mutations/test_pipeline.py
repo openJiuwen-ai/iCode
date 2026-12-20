@@ -12,9 +12,10 @@ import pytest
 
 from chrys.service.mutations.pipeline import (
     MutationContext,
-    _read_file_snapshot,
+    _read_file_snapshot_with_status,
     _read_shell_snapshots,
     finalize_mutation_tracking,
+    observe_file_writes,
     prepare_mutation_tracking,
 )
 from chrys.service.mutations.store import SnapshotStore
@@ -28,7 +29,7 @@ from chrys.service.mutations.types import (
 )
 from chrys.service.tools.background import BACKGROUND_DIR_NAME
 
-# ──────────────── _read_file_snapshot ─────────────────────────────────
+# ──────────────── _read_file_snapshot_with_status ─────────────────────────────────
 
 
 def _make_mutation(
@@ -55,39 +56,92 @@ def _make_tracker(blobs: dict[str, bytes]) -> SimpleNamespace:
     return SimpleNamespace(store=store)
 
 
-def test_read_file_snapshot_basic() -> None:
+def test_read_file_snapshot_with_status_basic() -> None:
     tracker = _make_tracker({"aaa": b"before content", "bbb": b"after content"})
     mutation = _make_mutation()
-    result = _read_file_snapshot(tracker, mutation)
-    assert result == ("before content", "after content")
+    result = _read_file_snapshot_with_status(tracker, mutation)
+    assert result == ("before content", "after content", False, False)
 
 
-def test_read_file_snapshot_no_before_hash() -> None:
+def test_read_file_snapshot_with_status_no_before_hash() -> None:
     tracker = _make_tracker({"bbb": b"after"})
     mutation = _make_mutation(before_hash=None)
-    result = _read_file_snapshot(tracker, mutation)
-    assert result == ("", "after")
+    result = _read_file_snapshot_with_status(tracker, mutation)
+    assert result == ("", "after", False, False)
 
 
-def test_read_file_snapshot_no_after_hash() -> None:
+def test_read_file_snapshot_with_status_no_after_hash() -> None:
     tracker = _make_tracker({"aaa": b"before"})
     mutation = _make_mutation(after_hash=None)
-    result = _read_file_snapshot(tracker, mutation)
-    assert result == ("before", "")
+    result = _read_file_snapshot_with_status(tracker, mutation)
+    assert result == ("before", "", False, False)
 
 
-def test_read_file_snapshot_both_none() -> None:
+def test_read_file_snapshot_with_status_both_none() -> None:
     tracker = _make_tracker({})
     mutation = _make_mutation(before_hash=None, after_hash=None)
-    result = _read_file_snapshot(tracker, mutation)
-    assert result == ("", "")
+    result = _read_file_snapshot_with_status(tracker, mutation)
+    assert result == ("", "", False, False)
 
 
-def test_read_file_snapshot_blob_missing_returns_empty() -> None:
+def test_read_file_snapshot_with_status_blob_missing_returns_empty() -> None:
     tracker = _make_tracker({})  # no blobs at all
     mutation = _make_mutation(before_hash="missing", after_hash="also_missing")
-    result = _read_file_snapshot(tracker, mutation)
-    assert result == ("", "")
+    result = _read_file_snapshot_with_status(tracker, mutation)
+    assert result == ("", "", True, True)
+
+
+@pytest.mark.parametrize("sandboxed", [False, True])
+@pytest.mark.parametrize("workflow", [False, True])
+@pytest.mark.parametrize("retry", [False, True])
+async def test_failed_exclusive_publication_does_not_claim_concurrent_file(
+    tmp_path, monkeypatch, retry: bool, workflow: bool, sandboxed: bool
+) -> None:
+    from chrys.foundation import guard
+    from chrys.foundation.models.mutation_scope import WorkflowRunScope
+    from chrys.service.tools.approval_targets import ApprovedTargets, approved_targets, file_write_target
+    from chrys.service.tools.builtins import filesystem
+
+    target = tmp_path / "new.txt"
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    if workflow:
+        tracker.start_workflow_run("run")
+    else:
+        tracker.start_turn(1)
+    monkeypatch.setattr(guard, "current", lambda: SimpleNamespace(active=sandboxed))
+    args = {"path": str(target)}
+    ctx = await prepare_mutation_tracking(tracker, "write_file", args, "race", is_shell=False)
+    assert ctx.capture_at_publication is sandboxed
+    approved = ApprovedTargets(files=(file_write_target(str(target)),), existed=False)
+    publish = filesystem.publish_file_no_replace
+
+    def competing_create(source, destination):
+        destination.write_bytes(b"concurrent")
+        publish(source, destination)
+
+    monkeypatch.setattr(filesystem, "publish_file_no_replace", competing_create)
+    with (
+        pytest.raises(FileExistsError),
+        observe_file_writes(ctx, tracker, "write_file", "race"),
+        approved_targets(approved),
+    ):
+        filesystem._atomic_write(str(target), "ours")
+
+    result = await finalize_mutation_tracking(tracker, ctx, "race", tool_errored=True)
+    assert result.file_bytes_changed is False
+    if retry:
+        edit = await prepare_mutation_tracking(tracker, "edit_file", args, "retry", is_shell=False)
+        with observe_file_writes(edit, tracker, "edit_file", "retry"):
+            filesystem._atomic_write(str(target), "edited")
+        await finalize_mutation_tracking(tracker, edit, "retry")
+        assert target.read_bytes() == b"edited"
+    if workflow:
+        plan = tracker.get_rollback_plan_for_periods({WorkflowRunScope("run")})
+        restored = tracker.restore_files(plan)
+    else:
+        restored = tracker.rollback_turns({1})
+    assert len(restored) == int(retry)
+    assert target.read_bytes() == b"concurrent"
 
 
 async def test_finalize_mutation_tracking_reports_file_operation(tmp_path) -> None:
@@ -368,3 +422,29 @@ async def test_background_task_files_are_never_tracked(tmp_path) -> None:
     turn = tracker.get_turn_mutations(1)
     assert turn is not None
     assert [mutation.path for mutation in turn.mutations] == [str(other)]
+
+
+@pytest.mark.parametrize("previous_shell", [True, False])
+@pytest.mark.parametrize("content", [b"editor draft", b"\x89PNG\r\n\x1a\n" + bytes(500)])
+async def test_failure_before_publication_does_not_adopt_concurrent_editor_write(
+    tmp_path, previous_shell: bool, content: bytes
+) -> None:
+    root = tmp_path.resolve() / "work"
+    root.mkdir()
+    path = root / "f"
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    if previous_shell:
+        ctx = await prepare_mutation_tracking(
+            tracker, "shell", {"command": "printf created >f"}, "first", True, str(root)
+        )
+        path.write_bytes(b"created")
+        await finalize_mutation_tracking(tracker, ctx, "first")
+    tool = "edit_file" if previous_shell else "write_file"
+    ctx = await prepare_mutation_tracking(tracker, tool, {"path": "f"}, "failed", False, str(root))
+    path.write_bytes(content)
+    result = await finalize_mutation_tracking(tracker, ctx, "failed", tool_errored=True)
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    tracker.rollback_turns({1})
+    assert path.read_bytes() == content
+    assert result.file_bytes_changed is False

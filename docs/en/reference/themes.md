@@ -1,33 +1,30 @@
 # Theme File Reference
 
-iCode supports theme files for customizing the appearance of the terminal user interface (TUI). This page describes the file format, common color fields, and loading rules. To edit and save themes through the interface, see [Customize themes](../guides/configuration/themes.md).
+iCode supports custom YAML theme files to style the TUI. This page documents the file format, color fields, and loading rules. To edit themes interactively, see [Customize themes](../guides/configuration/themes.md).
 
 ## File Location and Naming
 
-Store theme files in the following directory. Create it first if it does not exist.
+Place theme files directly in the following directory (create it if needed; subdirectories are ignored):
 
 | Platform | Directory |
 | --- | --- |
 | macOS / Linux | `~/.chrys/themes/` |
 | Windows | `%APPDATA%\chrys\themes\` |
 
-Theme files must have a `.yaml` or `.yml` extension. UTF-8 is recommended; iCode also detects common legacy encodings such as GBK/GB18030 and BOM-marked UTF-16/UTF-32. Themes saved through iCode use UTF-8. Place files directly in this directory; iCode does not read theme files in subdirectories.
+Theme files must use the `.yaml` or `.yml` extension. Use UTF-8 encoding.
 
-Files that cannot be decoded using the detected encoding are skipped with a warning, just like invalid YAML files.
+The filename without its extension becomes the theme name. Theme names must:
 
-The filename with the `.yaml` or `.yml` extension removed becomes the theme name. Theme names must meet these requirements:
+* Start with an ASCII letter or digit and contain only ASCII letters, digits, dots, underscores, and hyphens.
+* Not collide with a built-in theme name (case-insensitive), including `chrys`, `chrys-legacy`, `chrys-ansi`, built-in Textual themes (such as `nord` and `textual-dark`), and the retired name `chrys-dark`.
 
-* Start with an English letter or digit and contain only English letters, digits, dots, underscores, and hyphens.
-* Not match a built-in theme name, ignoring case. Built-in names include `chrys`, `chrys-legacy`, `chrys-ansi`, the Textual themes in the theme list (such as `nord` and `textual-dark`), and the retired name `chrys-dark`.
-* Not end in `.yaml` or `.yml`, ignoring case. For example, `my-theme.yaml.yaml` is not a valid filename.
+If both `.yaml` and `.yml` exist for the same name, `.yaml` takes precedence.
 
-When a `.yaml` file and a `.yml` file have the same theme name, iCode prefers `.yaml`. If the `.yaml` file is invalid, iCode still tries the `.yml` file. Only one theme is kept per name.
-
-After adding or editing a theme file, run `/reload` while the TUI is idle and the theme editor is closed, or restart iCode. Then press **F9** and select the theme from the theme list, or name it in `ui.theme` in your [settings](settings.md). If you edited the theme in use, the screen updates right away. If you delete the file of the theme in use, the screen switches to the default `chrys` theme and your saved selection stays as it is, so the theme returns if you restore the file.
+After adding or editing a theme file, run `/reload` (while idle with the theme editor closed) or restart iCode, then press **F9** to select it or set `ui.theme` in [settings](settings.md). Edits to the active theme take effect immediately. Deleting the active theme's file falls back to `chrys` without clearing your saved selection, so restoring the file brings it back.
 
 ## File Format
 
-The following example defines a custom dark theme in `icode-ocean.yaml`:
+Example dark theme (`icode-ocean.yaml`):
 
 ```yaml
 # Overall palette
@@ -51,48 +48,42 @@ variables:
   markdown-block-background: "#202c38"
 ```
 
-`primary` is the only required field. All other fields are optional. iCode fills in omitted colors automatically; see [Default Color Rules](#default-color-rules).
+`primary` is the only required field; omitted colors are derived per [Default Color Rules](#default-color-rules).
 
 ## Configuration Fields
 
 A theme file has two parts:
 
-* **Top-level fields** set the overall palette.
-* **`variables`** sets colors and styles for specific interface areas.
+* **Top-level fields** define the overall palette.
+* **`variables`** sets colors and styles for specific UI elements (must map strings to strings).
 
-`variables` must be a mapping from strings to strings. Unknown top-level fields cause the theme to be skipped.
+Unknown top-level fields cause the theme to be skipped.
 
 ### Overall Palette
 
-The following fields set the theme's base colors.
-
 | Purpose | Field | Description |
 | --- | --- | --- |
-| Primary color | `primary` | The theme's main identifying color, used for headings and emphasized backgrounds |
-| Secondary emphasis color | `secondary` | Used for elements that should stand apart from the primary color |
-| Accent color | `accent` | Used sparingly to draw attention, usually contrasting with `primary` and `secondary` |
-| Status colors | `warning`, `error`, `success` | Background, border, and text colors for warning, error, and success states, respectively |
-| Overall background | `background` | The default background for areas not covered by widgets |
-| Default text color | `foreground` | Should remain readable against `background`, `surface`, and `panel` |
-| Widget background | `surface` | The default widget background, typically used for widgets above the overall background |
-| Panel color | `panel` | Visually separates an interface area from the main content |
-| Dark or light mode | `dark` | `true` for dark mode, `false` for light mode; affects omitted background colors and automatically generated colors |
-| ANSI color mode | `ansi` | Defaults to `false`. Set to `true` to enable terminal ANSI color mode, which supports values such as `ansi_red` and `ansi_default`. The terminal palette determines the actual ANSI colors. This mode ignores the top-level `surface` and `panel` settings and uses transparent colors for both |
+| Primary color | `primary` | Main identifying color for headings and emphasized backgrounds |
+| Secondary color | `secondary` | Elements that stand apart from `primary` |
+| Accent color | `accent` | Sparing highlights that contrast with `primary` and `secondary` |
+| Status colors | `warning`, `error`, `success` | Background, border, and text colors for warning, error, and success states |
+| Overall background | `background` | Default background outside widgets |
+| Default text | `foreground` | Should remain readable on `background`, `surface`, and `panel` |
+| Widget background | `surface` | Default background for widgets |
+| Panel color | `panel` | Visually separates secondary panels from main content |
+| Dark/light mode | `dark` | `true` for dark mode, `false` for light mode; affects omitted backgrounds and derived shades |
+| ANSI mode | `ansi` | Defaults to `false`. Set to `true` to use terminal ANSI colors (`ansi_red`, `ansi_default`, etc.) from the terminal palette; ignores `surface` and `panel` (kept transparent) |
 
-Color fields must be strings. Quote hexadecimal values, such as `"#5c9ded"`. Other color formats, such as `"rgb(92, 157, 237)"` or `"red"`, are also supported.
-
-Top-level color fields can use `"rgba(92, 157, 237, 0.35)"` for 35% opacity. Percentage suffixes such as `"#5c9ded 35%"` are not supported in these fields.
-
-Do not leave fields empty or set them to `null`. Omit fields you do not need to configure.
+Color fields must be strings. Quote hex values (e.g. `"#5c9ded"`); `"rgb(92, 157, 237)"` and named colors like `"red"` are also accepted. Top-level fields support `"rgba(92, 157, 237, 0.35)"` but not percentage suffixes like `"#5c9ded 35%"`. Do not leave fields empty or set them to `null`—omit unused fields instead.
 
 ### Buttons, Footer, Selection, and Cursor
 
-Place the following fields under `variables`. Each affects only the corresponding interface element. Color values under `variables` support percentage suffixes. For example, `input-selection-background: "#5c9ded 35%"` blends the color at 35% opacity. Percentage blending applies to RGB colors; `ansi_*` colors ignore opacity.
+Place these fields under `variables`. RGB values under `variables` accept percentage opacity suffixes (e.g. `"#5c9ded 35%"`); `ansi_*` colors ignore opacity.
 
 | Purpose | Field |
 | --- | --- |
 | Button text | `button-flat-foreground` |
-| Button text and background on hover | `button-hover-foreground`, `button-hover-background` |
+| Button hover text and background | `button-hover-foreground`, `button-hover-background` |
 | Disabled button text and background | `button-disabled-foreground`, `button-disabled-background` |
 | Footer background and text | `footer-background`, `footer-foreground` |
 | Footer shortcut key background and text | `footer-key-background`, `footer-key-foreground` |
@@ -100,53 +91,47 @@ Place the following fields under `variables`. Each affects only the correspondin
 | Block cursor background and text | `block-cursor-background`, `block-cursor-foreground` |
 | Block cursor text style | `block-cursor-text-style` |
 
-Omitted button colors use the theme's default palette.
-
-`block-cursor-text-style` accepts a Textual text style such as `"bold"` (the default), `"italic"`, `"underline"`, `"reverse"`, or `"none"` (no text styling).
+Omitted button colors use theme defaults. `block-cursor-text-style` accepts Textual text styles such as `"bold"` (default), `"italic"`, `"underline"`, `"reverse"`, or `"none"`.
 
 ### Borders, Widgets, and Content Areas
 
-Place the following fields under `variables` as well. Omitted fields use the default colors listed below.
+Also placed under `variables`:
 
-| Field | Color when omitted | Affected interface elements |
+| Field | Default when omitted | Affected elements |
 | --- | --- | --- |
-| `border-color` | Each area's existing colors | Unifies ordinary interface borders; message, warning, and error borders retain their respective colors, and button borders still follow button backgrounds |
+| `border-color` | Each area's default | Unifies standard borders (message, warning, and error borders keep their colors; button borders follow button backgrounds) |
 | `tool-group-title-color` | `warning` | Tool call group titles |
-| `user-message-background` | `foreground` blended at 6% opacity (`chrys` and `chrys-legacy`: `#262626`) | The background of your messages in the chat; ANSI themes keep the terminal's background |
+| `user-message-background` | `foreground` at 6% opacity (`chrys` and `chrys-legacy`: `#262626`) | Background of your chat messages; ANSI themes use the terminal background |
 | `control-background`, `control-background-muted` | `surface` | Widget backgrounds and muted backgrounds |
 | `control-disabled-background` | `background` | Disabled widget backgrounds |
 | `control-foreground-muted` | `text-disabled` | Muted widget text |
 | `overlay-background` | `panel` | Tooltip and notification backgrounds |
-| `markdown-block-background` | `surface` | Markdown blockquote and fenced code block backgrounds |
-| `hatch-color` | `foreground` blended at 15% opacity | Diagonal hatching in empty-state areas |
+| `markdown-block-background` | `surface` | Markdown blockquotes and fenced code blocks |
+| `hatch-color` | `foreground` at 15% opacity | Diagonal hatching in empty-state areas |
 
-Use `scrollbar`, `scrollbar-hover`, and `scrollbar-active` to configure scrollbar colors in normal, hover, and drag states. `scrollbar-background` sets the track background for all three states; existing `scrollbar-background-hover` and `scrollbar-background-active` values can override the corresponding states individually.
+Set scrollbar colors with `scrollbar`, `scrollbar-hover`, and `scrollbar-active`. Use `scrollbar-background` for the track across all states, and optionally override hover/drag tracks with `scrollbar-background-hover` and `scrollbar-background-active`.
 
 ## Default Color Rules
 
-For non-ANSI themes, omitted fields use the following defaults or are calculated from other colors. ANSI mode uses terminal colors, so do not use this table to infer its final displayed colors.
+For non-ANSI themes, omitted fields fall back to these defaults (ANSI themes use the terminal palette instead):
 
 | Omitted field | Value used |
 | --- | --- |
 | `dark` | `true` (dark mode) |
 | `secondary`, `accent`, `warning` | Same as `primary` |
 | `error`, `success` | Same as `secondary` |
-| `background` | `#121212` in dark mode; `#efefef` in light mode |
-| `foreground` | The inverse of the background color |
-| `surface` | `#1e1e1e` in dark mode; `#f5f5f5` in light mode |
-| `panel` | A blend based on `surface`, `primary`, and dark or light mode |
+| `background` | `#121212` (dark) / `#efefef` (light) |
+| `foreground` | Inverse of `background` |
+| `surface` | `#1e1e1e` (dark) / `#f5f5f5` (light) |
+| `panel` | Blended from `surface`, `primary`, and dark/light mode |
 
-The following optional top-level fields adjust the automatically generated palette.
+Optional top-level tuning fields:
 
-| Field | Default behavior | What it adjusts |
-| --- | --- | --- |
-| `luminosity_spread` | Defaults to `0.15` | Controls how much generated light and dark shades differ from the base colors; must be a finite number, not `.nan` or `.inf` |
-| `boost` | In dark mode with `panel` omitted, overlays black or white at 4% opacity on the generated panel to contrast with the background | Accepts a color string. In dark mode with `panel` omitted, it replaces that overlay, adjusting the generated panel's brightness, and also sets the default `block-hover-background` (this color at 10% opacity). No effect in light mode or when `panel` is specified |
-
-The top-level field `text_alpha` is also accepted and must be a finite number, but it currently does not change displayed colors.
+| Field | Description |
+| --- | --- |
+| `luminosity_spread` | Controls how far generated light and dark shades diverge from base colors (default `0.15`) |
+| `boost` | Color string used in dark mode when `panel` is omitted to adjust generated panel brightness and hover highlight; ignored in light mode or when `panel` is set |
 
 ## Loading Failures
 
-If iCode finds malformed YAML, a missing `primary` field, unknown top-level fields, or invalid field values while loading, it displays a warning and skips the file. Use the warning to check the corresponding file, correct it, and run `/reload` or restart iCode to load it again. Other valid themes remain available, and with `/reload` a theme loaded earlier from that file also stays until you fix it.
-
-If a theme loads successfully but a `variables` value cannot be used in the corresponding interface style when applied, iCode displays a warning. `/reload` keeps the theme already on screen; otherwise iCode falls back to the default `chrys` theme. Neither overwrites the saved theme selection. Correct the file, then run `/reload` or restart iCode to try again.
+If a theme file has malformed YAML, misses `primary`, includes unknown top-level fields, or uses invalid style values, iCode shows a warning and skips it (keeping the current screen theme on `/reload`, or falling back to `chrys` otherwise) without overwriting your saved selection. Fix the file and run `/reload` or restart iCode to retry.

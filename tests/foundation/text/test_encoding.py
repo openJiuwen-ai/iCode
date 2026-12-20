@@ -637,3 +637,10 @@ def test_roundtrip_decode(text: str, encoding: str) -> None:
     # For CJK encodings the detected encoding might differ (e.g. gb18030 vs gbk)
     # but the decoded text should still contain the original content
     assert text.strip() in decoded or decoded.strip() in text
+
+
+@pytest.mark.parametrize("value", range(1, 32))
+def test_control_ratio_boundary(value: int) -> None:
+    control = bytes([value])
+    assert not EncodingDetector.looks_binary(control * 3 + b"abcdefg")
+    assert EncodingDetector.looks_binary(control * 4 + b"abcdef") is (value not in {8, 9, 10, 12, 13})

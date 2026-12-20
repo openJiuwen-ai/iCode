@@ -72,7 +72,24 @@ def test_sanitize_base_url_origin(raw: str, expected: str) -> None:
     assert sanitize_base_url_origin(raw) == expected
 
 
-async def test_sub_agent_log_writer_writes_envelope(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("status", "failure_reason", "expected_error"),
+    [
+        ("running", "", ""),
+        ("completed", "", ""),
+        ("completed", "empty_output", "empty_output"),
+        ("failed", "", "sub_agent_failed"),
+        ("aborted", "", "sub_agent_aborted"),
+        ("paused", "", "sub_agent_paused"),
+        ("paused", "acp_transport", "acp_transport"),
+        ("cancelled", "", "cancelled"),
+        ("cascade_aborted", "cascade_aborted", "cascade_aborted"),
+        ("setup_failed", "", "setup_failed"),
+    ],
+)
+async def test_sub_agent_log_writer_writes_envelope(
+    tmp_path: Path, status: str, failure_reason: str, expected_error: str
+) -> None:
     stats = SubAgentLogStats(tool_call_count=2, total_tokens=100, total_usage_tokens=250)
     writer = SubAgentSessionLogWriter(
         parent_session_dir=tmp_path,
@@ -97,13 +114,26 @@ async def test_sub_agent_log_writer_writes_envelope(tmp_path: Path) -> None:
 
     message = Message("user", ["hello"])
     ensure_analytics_item_id(message.additional_properties)
-    written = await writer.write(status="completed", state={"messages": [message]}, result="done")
+    result = "Connection lost; X-Api-Key: sample-audit-value"
+    written = await writer.write(
+        status=status,
+        state={"messages": [message]},
+        result=result,
+        failure_reason=failure_reason,
+    )
 
     assert written is True
     path = sessions_dir(tmp_path) / writer.log_file_name
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["meta"]["record_type"] == "sub_agent_session"
-    assert data["meta"]["status"] == "completed"
+    assert data["meta"]["status"] == status
+    assert data["meta"]["failure_reason"] == failure_reason
+    assert data["meta"]["last_error"] == expected_error
+    if status != "completed" or expected_error:
+        assert data["meta"]["result_preview"] == ""
+        assert "sample-audit-value" not in path.read_text(encoding="utf-8")
+    else:
+        assert data["meta"]["result_preview"] == result
     assert data["meta"]["parent_provider_call_id"] == "provider-call"
     assert data["meta"]["parent_event_call_id"] == "event-call"
     assert data["meta"]["tool_call_count"] == 2

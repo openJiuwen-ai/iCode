@@ -306,6 +306,7 @@ class _FileToolCall(BaseToolCard):
         self._before_content = ""
         self._after_content: str | None = None
         self._snapshot_ref: FileSnapshotRef | None = None
+        self._snapshot_missing = False
         self._diff_pending = False
         self._diff_mounting = False
         self._diff_timer: Timer | None = None
@@ -375,16 +376,25 @@ class _FileToolCall(BaseToolCard):
         """Load a disk-backed snapshot ref on demand."""
         if self._snapshot_ref is None or self._after_content is not None:
             return
-        self._before_content, self._after_content = self._snapshot_ref.resolve()
+        self._accept_snapshot_result(self._snapshot_ref.resolve())
 
     async def _ensure_snapshot_loaded_async(self) -> None:
         """Load a disk-backed snapshot ref without blocking the UI loop."""
         if self._snapshot_ref is None or self._after_content is not None:
             return
-        before, after = await asyncio.to_thread(self._snapshot_ref.resolve)
-        if self._snapshot_ref is not None and self._after_content is None:
-            self._before_content = before
-            self._after_content = after
+        ref = self._snapshot_ref
+        resolved = await asyncio.to_thread(ref.resolve)
+        if self._snapshot_ref is ref and self._after_content is None:
+            self._accept_snapshot_result(resolved)
+
+    def _accept_snapshot_result(self, resolved: tuple[str, str] | None) -> None:
+        if resolved is None:
+            self._snapshot_missing = True
+            self._snapshot_ref = None
+            self._before_content = ""
+            self._after_content = ""
+        else:
+            self._before_content, self._after_content = resolved
 
     async def _copy_after_snapshot_load(self) -> None:
         """Load a disk-backed snapshot before copying tool details."""
@@ -398,14 +408,14 @@ class _FileToolCall(BaseToolCard):
 
     def _defer_tool_copy(self) -> bool:
         """Schedule copy handling when a disk-backed snapshot must be loaded first."""
-        if self._snapshot_ref is not None and self._after_content is None:
+        if self._snapshot_ref is not None and self._after_content is None and self._can_show_diff():
             self.run_worker(self._copy_after_snapshot_load(), exclusive=True, group="file-snapshot-actions")
             return True
         return False
 
     def _defer_tool_view(self) -> bool:
         """Schedule view handling when a disk-backed snapshot must be loaded first."""
-        if self._snapshot_ref is not None and self._after_content is None:
+        if self._snapshot_ref is not None and self._after_content is None and self._can_show_diff():
             self.run_worker(self._open_view_after_snapshot_load(), exclusive=True, group="file-snapshot-actions")
             return True
         return False
@@ -485,7 +495,19 @@ class _FileToolCall(BaseToolCard):
     def _tool_copy_sections(self) -> list[tuple[str, str, str]]:
         """Include the mutation diff in copy payloads when snapshot data exists."""
         sections = super()._tool_copy_sections()
-        if self.has_class("-rejected") or self._result_is_error():
+        if not self._can_show_diff():
+            return sections
+        self._ensure_snapshot_loaded()
+        if self._snapshot_missing:
+            from chrys.app.tui.util.diff_entries import SKIP_BACKUP_REMOVED
+
+            sections.append(
+                (
+                    self._render_message(_FILE_EDIT_DIFF.bind()),
+                    "text",
+                    render_str(widget_localizer(self), SKIP_BACKUP_REMOVED.bind()),
+                )
+            )
             return sections
         if not self._has_snapshot_data():
             return sections
@@ -497,7 +519,14 @@ class _FileToolCall(BaseToolCard):
 
     def _tool_view_output_widgets(self) -> list[Widget]:
         """Show the full, untruncated mutation diff in the view modal."""
-        if self.has_class("-rejected") or self._result_is_error() or not self._has_snapshot_data():
+        if not self._can_show_diff():
+            return super()._tool_view_output_widgets()
+        self._ensure_snapshot_loaded()
+        if self._snapshot_missing:
+            from chrys.app.tui.util.diff_entries import SKIP_BACKUP_REMOVED
+
+            return [Static(render_text(widget_localizer(self), SKIP_BACKUP_REMOVED.bind()))]
+        if not self._has_snapshot_data():
             return super()._tool_view_output_widgets()
         after = self._get_after_content()
         # No content at all (e.g. empty write) — DiffView would render blank.
@@ -572,12 +601,7 @@ class _FileToolCall(BaseToolCard):
         rebuild the inline preview on demand and the detailed view/copy paths
         still have full content.
         """
-        if (
-            self.status != "complete"
-            or self.has_class("-rejected")
-            or self._result_is_error()
-            or not self._has_snapshot_data()
-        ):
+        if self.status != "complete" or not self._can_show_diff() or not self._has_snapshot_data():
             return
         self._diff_pending = True
         self._content_release_epoch += 1
@@ -615,12 +639,19 @@ class _FileToolCall(BaseToolCard):
         tool group is collapsed).
         """
         if file_snapshot is not None:
-            if isinstance(file_snapshot, FileSnapshotRef):
+            if isinstance(file_snapshot, FileSnapshotRef) and file_snapshot.missing:
+                self._snapshot_ref = None
+                self._snapshot_missing = True
+                self._before_content = ""
+                self._after_content = ""
+            elif isinstance(file_snapshot, FileSnapshotRef):
                 self._snapshot_ref = file_snapshot
+                self._snapshot_missing = False
                 self._before_content = ""
                 self._after_content = None
             else:
                 self._snapshot_ref = None
+                self._snapshot_missing = False
                 self._before_content = file_snapshot[0]
                 self._after_content = file_snapshot[1]
         self.result_text = result
@@ -660,7 +691,7 @@ class _FileToolCall(BaseToolCard):
             self._show_tool_copy_button()
         else:
             self.add_class("-success")
-            defer_snapshot = isinstance(file_snapshot, FileSnapshotRef)
+            defer_snapshot = isinstance(file_snapshot, FileSnapshotRef) and not file_snapshot.missing
             self._update_title(result, defer_snapshot=defer_snapshot)
             self._show_tool_copy_button()
             if lazy:
@@ -679,7 +710,7 @@ class _FileToolCall(BaseToolCard):
 
         Called when the parent ToolGroup is first expanded after replay.
         """
-        if not self._diff_pending or self.has_class("-rejected") or self._result_is_error():
+        if not self._diff_pending or not self._can_show_diff():
             return False
         return await self._mount_diff_async(post_absorb=False)
 
@@ -691,8 +722,8 @@ class _FileToolCall(BaseToolCard):
             self.metadata,
         )
 
-    def _result_is_error(self) -> bool:
-        return self._result_render_status() == "error"
+    def _can_show_diff(self) -> bool:
+        return not self.has_class("-rejected") and self._result_render_status() != "error"
 
     async def mount_pending_content(self) -> bool:
         """Build and mount deferred inline content after the parent group expands."""
@@ -732,7 +763,10 @@ class _FileToolCall(BaseToolCard):
         mounted = False
         mount_error: Exception | None = None
         try:
+            had_snapshot_ref = self._snapshot_ref is not None
             await self._ensure_snapshot_loaded_async()
+            if had_snapshot_ref and self._snapshot_missing:
+                self._update_title(self.result_text)
             if self._is_in_collapsed_tool_group():
                 self._diff_pending = True
                 return False
@@ -837,9 +871,12 @@ class EditFileToolCall(_FileToolCall):
         return t
 
     def _build_diff(self) -> Widget | Static | None:
+        from chrys.app.tui.util.diff_entries import SKIP_BACKUP_REMOVED
         from chrys.app.tui.widgets.diff_view.inline import InlineUnifiedDiffLines
 
         after = self._get_after_content()
+        if self._snapshot_missing:
+            return Static(render_text(widget_localizer(self), SKIP_BACKUP_REMOVED.bind()))
         if not self._before_content and not after:
             return Static(Text(self.result_text))
         path = self._file_path
@@ -853,8 +890,15 @@ class EditFileToolCall(_FileToolCall):
         )
 
     def _update_title(self, result: str, *, defer_snapshot: bool = False) -> None:
+        from chrys.app.tui.util.diff_entries import SKIP_BACKUP_REMOVED
+
         panel = self.query_one("#ft-panel")
         panel.border_title = Text(os.path.basename(self._file_path))
+        if not defer_snapshot:
+            self._ensure_snapshot_loaded()
+        if self._snapshot_missing:
+            panel.border_subtitle = render_text(widget_localizer(self), SKIP_BACKUP_REMOVED.bind())
+            return
         if defer_snapshot:
             panel.border_subtitle = render_text(widget_localizer(self), _FILE_EDIT_CHANGES.bind())
             return
@@ -897,9 +941,12 @@ class WriteFileToolCall(_FileToolCall):
     _PREVIEW_LINES = 10
 
     def _build_diff(self) -> Widget | Static | None:
+        from chrys.app.tui.util.diff_entries import SKIP_BACKUP_REMOVED
         from chrys.app.tui.widgets.diff_view.inline import InlineUnifiedDiffLines
 
         after = self._get_after_content()
+        if self._snapshot_missing:
+            return Static(render_text(widget_localizer(self), SKIP_BACKUP_REMOVED.bind()))
         if not after:
             return Static(Text(self.result_text)) if self.result_text else None
         preview_text = _file_preview.write_file_preview_text(
@@ -911,8 +958,15 @@ class WriteFileToolCall(_FileToolCall):
         return InlineUnifiedDiffLines(path, path, "", preview_text, max_display_lines=10)
 
     def _update_title(self, result: str, *, defer_snapshot: bool = False) -> None:
+        from chrys.app.tui.util.diff_entries import SKIP_BACKUP_REMOVED
+
         panel = self.query_one("#ft-panel")
         panel.border_title = Text(os.path.basename(self._file_path))
+        if not defer_snapshot:
+            self._ensure_snapshot_loaded()
+        if self._snapshot_missing:
+            panel.border_subtitle = render_text(widget_localizer(self), SKIP_BACKUP_REMOVED.bind())
+            return
         if defer_snapshot and _WRITE_FILE_RESULT_LINES_RE.search(result) is None:
             total_lines = "?"
         else:

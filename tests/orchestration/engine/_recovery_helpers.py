@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -248,6 +248,9 @@ class _ResetExecutor(_HistoryStateExecutor):
     @property
     def approval(self):
         return self
+
+    def prepare_workspace_activation(self) -> Callable[[], None]:
+        return lambda: None
 
     @property
     def tool_events(self):

@@ -24,6 +24,7 @@ from chrys.app.tui.screens.settings.layout import (
     tab_by_id,
 )
 from chrys.app.tui.screens.settings.panes.notifications import NotificationsPane
+from chrys.app.tui.screens.settings.panes.sandbox import SandboxRow
 from chrys.app.tui.screens.settings.panes.sessions import SessionRootRow
 from chrys.app.tui.screens.settings.rows import SettingRow, row_class_for
 from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
@@ -120,7 +121,7 @@ class SettingsDialog(BaseDialog[None]):
             return [NotificationsPane(self._ports.notifications())]
         localizer = widget_localizer(self)
         groups: list[Widget] = []
-        for section in tab.sections:
+        for section in tab.visible_sections:
             group = VerticalGroup(*(self._build_row(row) for row in section.rows), classes="settings-section")
             group.border_title = Text(render_str(localizer, section.title.bind()))
             groups.append(group)
@@ -172,6 +173,8 @@ class SettingsDialog(BaseDialog[None]):
         from chrys.app.tui.app import ChrysApp
 
         spec = self._specs[row.key]
+        if row.key == "sandbox.backend":
+            return SandboxRow(spec, row, self._ports)
         if row.special is RowKind.SESSION_ROOT:
             return SessionRootRow(spec, row, self._ports)
         widget = row_class_for(spec, row)(spec, row, self._ports)
@@ -242,7 +245,7 @@ class SettingsDialog(BaseDialog[None]):
             pane = self.query_one(f"#{pane_id(tab.id)}", TabPane)
             # Registered with the mount call, so a tab still mounting is retitled too.
             groups = list(pane.query(".settings-section"))
-            for group, section in zip(groups, tab.sections, strict=True):
+            for group, section in zip(groups, tab.visible_sections, strict=True):
                 group.border_title = Text(render_str(localizer, section.title.bind()))
         for row in self.rows():
             row.refresh_localization()
@@ -269,15 +272,17 @@ class SettingsDialog(BaseDialog[None]):
         self.commit_pending()
         self._ports.on_dialog_closed()
 
-    def commit_pending(self) -> None:
+    def commit_pending(self, *, allow_confirm: bool = False) -> None:
         """Commit edits the controls have not reported yet (text being typed).
 
         Called on close, and by the app before it exits with this dialog on
         top: Ctrl+Q is an app-level priority binding, and by the time the
-        dialog unmounts its rows are already gone.
+        dialog unmounts its rows are already gone. With *allow_confirm* false
+        (the default on close/quit), edits that require confirmation are
+        discarded instead of opening a modal during teardown.
         """
         for row in self.rows():
-            row.commit_pending()
+            row.commit_pending(allow_confirm=allow_confirm)
 
     def action_close(self) -> None:
         self.dismiss(None)

@@ -94,6 +94,8 @@ from chrys.foundation.tool_kinds import (
     KIND_SUB_AGENT,
 )
 from chrys.foundation.tool_result_metadata import (
+    TOOL_ERRORED_METADATA_KEY,
+    TOOL_INTERRUPTED_METADATA_KEY,
     legacy_error_text_applies,
     result_text_exit_code,
     shell_exit_code_from_metadata,
@@ -296,7 +298,7 @@ class _NestedToolActivity:
 
 @dataclass
 class _ToolRecord:
-    """Minimal state needed to rebuild a completed collapsed tool widget."""
+    """Logical state needed to build a hidden tool widget when its group opens."""
 
     call_id: str
     tool_name: str
@@ -561,6 +563,8 @@ if TYPE_CHECKING:
     from textual.events import Click, Leave, MouseMove
     from textual.geometry import Offset
     from textual.visual import VisualType
+
+    from chrys.app.tui.widgets.chat.tool_renderers import _ToolRendererFactory
 
     _ToolCopyExcludedBase = Widget
 else:
@@ -1274,6 +1278,14 @@ def _sanitize_copy_text(text: str) -> str:
 class BaseToolCard(GuideSurfaceMixin, ToolCopyExcludedMixin, Widget):
     """Shared state and copy/view behavior for tool renderer cards."""
 
+    REQUIRES_EAGER_MOUNT: ClassVar[bool] = False
+    """Interactive event owners override this to keep their hidden cards mounted."""
+
+    @classmethod
+    def merge_progress_display_state(cls, state: dict[str, Any] | None, lines: list[str]) -> dict[str, Any] | None:
+        """Compact progress for a card that has not been built; ordinary cards have none."""
+        return state
+
     status: reactive[str] = reactive("running")
     _SPINNERS: ClassVar[str] = SPINNER_FRAMES
 
@@ -1906,9 +1918,18 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
         if previous is not None:
             # Started again while it runs, the call goes on from when it first started.
             started_at = previous.started_at
+            provider_hosted = provider_hosted or previous.provider_hosted
+            hosted_family = hosted_family or previous.hosted_family
+            provider = provider or previous.provider
+            provider_item_type = provider_item_type or previous.provider_item_type
+            provider_status = provider_status or previous.provider_status
+            provider_call_id = provider_call_id or previous.provider_call_id
+            if previous.canonical_status == "running" and canonical_status == "pending":
+                canonical_status = previous.canonical_status
         if started_at is None:
             started_at = time.monotonic()
-        self._tool_records[call_id] = _ToolRecord(
+        record_factory = partial(replace, previous) if previous is not None else _ToolRecord
+        self._tool_records[call_id] = record_factory(
             call_id=call_id,
             tool_name=tool_name,
             tool_kind=tool_kind,
@@ -1939,29 +1960,22 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
             record = self._tool_records[call_id]
             existing = self._tools.get(call_id)
             if existing is not None:
-                running = isinstance(existing, BaseToolCard) and existing.status == "running"
-                self._apply_tool_record_state(record, existing)
-                # A running call's start again updates its existing renderer in place.
-                if running and isinstance(existing, ToolCall):
-                    existing.update_identity(record.tool_name, record.tool_kind)
-                if running and record.args is not None and isinstance(existing, _ToolArgsUpdatable):
-                    existing.update_args(record.args)
+                # A result can settle the card while this start waits for the
+                # structure lock. Never deliver its terminal payload twice.
+                if record.status not in _TERMINAL_TOOL_STATUSES:
+                    self._apply_tool_record_state(record, existing)
                 return
             if self._cards_visible and not self._content_mounted:
                 await self._restore_completed_tool_widgets_locked()
                 return
-            if (
-                not self._cards_visible
-                and record.status in _TERMINAL_TOOL_STATUSES
-                and record.tool_kind not in {KIND_ASK_USER, KIND_SUB_AGENT}
-            ):
-                # A result can arrive while the start waits for a prune. It
-                # already lives in the record; there is no live card to bind.
+            if not self._cards_visible and not self._requires_eager_widget(record):
+                # Hidden ordinary calls need records, not renderer subtrees. Mounting
+                # and then pruning each running card forces shared-screen layouts.
+                # Interactive event owners retain their renderers for routing.
                 self._content_mounted = False
                 return
 
             tc = self._build_tool_widget(record)
-            self._tools[call_id] = tc
             # EventBus delivery normally leaves a scheduler turn between start
             # and result. Nested transcript journals can replay both back to
             # back, so compose the renderer tree before mounting its root; a
@@ -1973,6 +1987,7 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
             if not self._accepts_tool_mounts() or tc.parent is not content or tc._pruning:
                 self._tools.pop(call_id, None)
                 return
+            self._tools[call_id] = tc
             if record := self._tool_records.get(call_id):
                 self._apply_tool_record_state(record, tc)
             self._content_mounted = len(self._tools) == len(self._tool_records)
@@ -2593,7 +2608,6 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
         precompose_tree(list(rebuilt.values()))
         with self.app.batch_update():
             mounts = [content.mount(*cards, before=anchor) for cards, anchor in chunks]
-            self._tools.update(rebuilt)
             for mount in mounts:
                 await mount
             if not self._accepts_tool_mounts() or any(
@@ -2602,6 +2616,7 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
                 for call_id in rebuilt:
                     self._tools.pop(call_id, None)
                 return
+            self._tools.update(rebuilt)
             for call_id, card in rebuilt.items():
                 record = self._tool_records[call_id]
                 self._apply_tool_record_state(record, card)
@@ -2610,6 +2625,21 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
                 await self._release_completed_tool_widgets_locked()
                 return
         self._schedule_pending_content_mounts(base_subtree_restored=bool(rebuilt))
+
+    @staticmethod
+    def _resolve_widget_class(record: _ToolRecord) -> _ToolRendererFactory:
+        from chrys.app.tui.widgets.chat.tool_renderers import resolve_tool_widget_class
+
+        return resolve_tool_widget_class(
+            record.tool_name,
+            record.tool_kind,
+            provider_hosted=record.provider_hosted,
+            hosted_family=record.hosted_family,
+        )
+
+    def _requires_eager_widget(self, record: _ToolRecord) -> bool:
+        factory = self._resolve_widget_class(record)
+        return not (isinstance(factory, type) and issubclass(factory, BaseToolCard)) or factory.REQUIRES_EAGER_MOUNT
 
     def _build_tool_widget(self, record: _ToolRecord) -> Widget:
         """Create the renderer for one recorded call, with its original start time."""
@@ -2654,6 +2684,20 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
         """Apply authoritative logical state to a newly mounted renderer."""
         if isinstance(tc, BaseToolCard):
             tc.metadata = dict(record.metadata or {})
+            tc.image_contents = list(record.image_contents)
+            tc.artifacts = list(record.artifacts)
+            tc.provider_status = record.provider_status
+            tc.canonical_status = record.canonical_status
+        if record.status == "running" and isinstance(tc, _HostedStatusUpdatable):
+            tc.update_hosted_status(record.canonical_status, record.provider_status)
+        if isinstance(tc, ToolCall) and (tc.tool_name, tc.tool_kind) != (record.tool_name, record.tool_kind):
+            tc.update_identity(record.tool_name, record.tool_kind)
+        if (
+            record.args is not None
+            and isinstance(tc, _ToolArgsUpdatable)
+            and (not isinstance(tc, BaseToolCard) or tc.args != record.args)
+        ):
+            tc.update_args(record.args)
         self._restore_start(record, tc)
         if record.display_state is not None and isinstance(tc, _ToolDisplayStateRestorable):
             tc.restore_compact_display_state(record.display_state)
@@ -2663,13 +2707,21 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
         # completed_via_result flag is deliberately reset to let a late
         # terminal result still land, so it cannot carry rebuild state.
         if record.completed_via_result or record.canonical_status == "completed":
+            metadata = record.metadata
+            result = record.result
+            if record.canonical_status == "interrupted":
+                # Replay result renderers retain specialized interruption state
+                # (notably sub-agents). Supply an authoritative failure marker
+                # so an empty interrupted result cannot become a success card.
+                metadata = {**(metadata or {}), TOOL_INTERRUPTED_METADATA_KEY: True, TOOL_ERRORED_METADATA_KEY: True}
+                result = result or "interrupted"
             renderer.set_complete(
-                record.result,
+                result,
                 record.duration_ms,
                 image_contents=record.image_contents,
                 file_snapshot=record.file_snapshot,
                 approval=record.approval,
-                metadata=record.metadata,
+                metadata=metadata,
                 artifacts=record.artifacts,
                 lazy=record.lazy,
             )
@@ -2677,15 +2729,16 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
             # labels. Zero-duration spans still need the replay-only suffix.
             duration_rendered = record.duration_ms != 0
         elif record.status == "error":
+            error_text = record.result or ("interrupted" if record.canonical_status == "interrupted" else "")
             if isinstance(tc, _ToolErrorPayloadRestorable):
                 tc.restore_error_payload(
-                    record.result,
+                    error_text,
                     image_contents=record.image_contents,
                     metadata=record.metadata,
                     artifacts=record.artifacts,
                 )
             else:
-                renderer.set_error(record.result)
+                renderer.set_error(error_text)
         if record.replay_timing and (record.timestamp or record.duration_known):
             with suppress(NoMatches):
                 tc.query_one(ToolCardHeader).append_replay_timing(
@@ -2781,6 +2834,10 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
             record.metadata = {**(record.metadata or {}), **(snapshot_metadata or {})}
             record.provider_status = provider_status or record.provider_status
         tc = self.get_tool(call_id)
+        if tc is None and record is not None:
+            factory = self._resolve_widget_class(record)
+            if isinstance(factory, type) and issubclass(factory, BaseToolCard):
+                record.display_state = factory.merge_progress_display_state(record.display_state, lines)
         if isinstance(tc, _ToolProgressUpdatable):
             if isinstance(tc, BaseToolCard):
                 tc.image_contents = list(image_contents or tc.image_contents)

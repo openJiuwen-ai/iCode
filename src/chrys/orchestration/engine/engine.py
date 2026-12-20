@@ -541,8 +541,8 @@ class AgentEngine:
             workspace_snapshot=workspace_snapshot,
         )
 
-    async def prepare(self, fallback_profile: AgentProfile | None = None) -> None:
-        """Subscribe handlers and optionally seed the profile used by legacy restores."""
+    async def prepare(self, fallback_profile: AgentProfile | str | None = None) -> None:
+        """Subscribe handlers and retain the launch profile or unresolved plugin selector."""
         await self._subscribe_event_handlers()
         self._lifecycle.prepare(fallback_profile)
 
@@ -634,7 +634,10 @@ class AgentEngine:
     async def _release_resources(self) -> None:
         try:
             try:
-                await self._side_questions.close()
+                try:
+                    await self._turns.turn_state.baseline_learner.close()
+                finally:
+                    await self._side_questions.close()
             finally:
                 await self._lifecycle.shutdown()
         finally:

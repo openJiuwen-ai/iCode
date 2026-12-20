@@ -20,10 +20,11 @@ import logging
 from typing import TYPE_CHECKING
 
 from chrys.kernel.middleware import FunctionMiddleware
-from chrys.service.agent_middleware._metadata_keys import _APPROVAL_ATTEMPT_KEY, _HOOK_OPERATION_KEY
+from chrys.service.agent_middleware._metadata_keys import _APPROVAL_ATTEMPT_KEY, _HOOK_OPERATION_KEY, _SHELL_CAPTURE_KEY
 from chrys.service.agent_middleware.events.hook_dispatch import is_mutable_tool_args, reject_tool_call
 from chrys.service.approval.lifecycle import ApprovalAttempt
 from chrys.service.hooks.operation import HookOperation
+from chrys.service.mutations.tracker import ShellCapture
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -106,7 +107,39 @@ def commit_tool_execution(
             return "committed"
         attempt.finalize_approved_execution()
 
+    capture = metadata.pop(_SHELL_CAPTURE_KEY, None)
+    if isinstance(capture, ShellCapture):
+        capture.accept()
     return None
+
+
+async def prepare_and_commit_tool_execution(
+    context: FunctionInvocationContext, *, validity: ExecutionValidity | None, require_hook_operation: bool
+) -> CommitRefusal | None:
+    """Observe only eligible calls. The synchronous commit repeats every check after the wait."""
+    metadata = context.metadata if isinstance(context.metadata, dict) else {}
+    capture = metadata.get(_SHELL_CAPTURE_KEY)
+    if isinstance(capture, ShellCapture) and capture.prepare is not None:
+        attempt = metadata.get(_APPROVAL_ATTEMPT_KEY)
+        operation = metadata.get(_HOOK_OPERATION_KEY)
+        arguments = dict(context.arguments) if is_mutable_tool_args(context.arguments) else {}
+        if (
+            (validity is None or validity.is_valid)
+            and (not isinstance(attempt, ApprovalAttempt) or attempt.validity.is_valid)
+            and (
+                operation.check_arguments(arguments) is None
+                if isinstance(operation, HookOperation)
+                else not require_hook_operation
+            )
+        ):
+            prepare, capture.prepare = capture.prepare, None
+            await prepare(arguments)
+            if not isinstance(operation, HookOperation) and arguments != context.arguments:
+                if isinstance(attempt, ApprovalAttempt):
+                    attempt.finalize_blocked("commit_refused")
+                reject_tool_call(context, _REFUSALS["changed"])
+                return "changed"
+    return commit_tool_execution(context, validity=validity, require_hook_operation=require_hook_operation)
 
 
 class HookCommitMiddleware(FunctionMiddleware):
@@ -124,6 +157,9 @@ class HookCommitMiddleware(FunctionMiddleware):
         context: FunctionInvocationContext,
         call_next: Callable[[], Awaitable[None]],
     ) -> None:
-        if commit_tool_execution(context, validity=self._validity, require_hook_operation=True) is not None:
+        if (
+            await prepare_and_commit_tool_execution(context, validity=self._validity, require_hook_operation=True)
+            is not None
+        ):
             return
         await call_next()

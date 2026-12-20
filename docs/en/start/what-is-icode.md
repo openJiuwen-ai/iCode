@@ -2,33 +2,28 @@
 
 **iCode is a platform for running and building agents.**
 
-iCode lets you interact with agents in natural language to read and edit files, run shell commands, search codebases, and perform other tasks. Complex tasks can also be delegated to sub-agents.
+Use natural language to work with agents that read and edit files, run shell commands, search codebases, and delegate complex tasks to sub-agents.
 
-The main way to interact with iCode is through its terminal user interface (TUI), which brings conversations, task execution, and tool calls together in one place. Tool calls appear as cards so you can see what the agent is doing. iCode also supports headless execution in scripts, integration with editors through the Agent Client Protocol (ACP), and running the TUI in a browser.
+iCode runs primarily as a TUI, bringing conversations, progress, and tool call cards into one interface. You can also run it headlessly in scripts, connect it to editors over the Agent Client Protocol (ACP), or open the TUI in a browser.
 
 ## Key features
 
-* **Flexible combinations of agents and models.** Switch agents and models with a click in the interface or a quick command, and choose different combinations for different tasks within the same session.
-
-* **Configurable agents.** Configure an agent's instructions, model, tools, skills, MCP servers, and sub-agents through the TUI, or edit its YAML profile directly, without changing the iCode source code.
+- **Independent agents and models**: An agent defines how to work, while a model provides reasoning and generation. Switch either one at any time within a session via the interface or a quick command.
+- **Configurable agents**: Customize an agent's instructions, model, tools, skills, MCP servers, and sub-agents in the TUI or by editing its YAML profile directly.
 
 ## Model support
 
-The agent determines how to work, while the model provides reasoning and generation capabilities.
+iCode ships with built-in agents, but does not include model profiles or API credentials. Before your first run, create a model profile and connect it to your model service.
 
-Agents and models are independent in iCode, so you can combine them to suit different tasks. iCode includes built-in agents but does not include model profiles or API credentials. Before first use, create a model profile and connect it to a model service.
+iCode supports Anthropic, OpenAI, DeepSeek, and GLM, as well as any cloud or local model exposed through an OpenAI-compatible endpoint.
 
-iCode currently supports model providers including Anthropic, OpenAI, DeepSeek, and GLM. You can also connect to other model services, including locally hosted models, through OpenAI API-compatible endpoints.
+## Ways to use iCode
 
-## Using iCode
+Choose the entry point that fits your workflow:
 
-iCode offers several ways to work, depending on your needs:
+- **TUI**: The main interactive interface for daily work—inspect tool calls, handle approvals, and switch agents or models on the fly.
+- **Headless CLI**: Run non-interactive tasks with `icode run` for one-off jobs, scripts, and automation.
+- **Browser interface**: [Run the TUI in a browser](../guides/running/icode-serve.md) with `icode serve` when working remotely or outside a terminal.
+- **ACP server**: Use `icode acp` to connect iCode as an agent backend in [editors and tools that support ACP](../guides/running/icode-acp.md).
 
-- **TUI**: The main iCode interface, suited to interactive tasks. View tool calls, handle approval requests, and switch agents and model profiles within a session.
-- **Headless command-line interface (CLI)**: Run non-interactive tasks with `icode run`, suited to one-off tasks, scripts, and automated workflows.
-- **Browser interface**: [Run the TUI in a browser](../guides/running/icode-serve.md) when you need an interactive interface outside the terminal.
-- **ACP server**: Use iCode as an agent backend for [editors or other development tools that support ACP](../guides/running/icode-acp.md).
-
-For first-time use, start with the TUI. An interactive session is a quick way to learn how agents, models, and tools work together.
-
-When you are ready to start, read [Getting started with iCode](getting-started.md) for installation, model configuration, and your first run.
+Start with the TUI if you are new to iCode—it is the quickest way to see how agents, models, and tools work together. Next, follow [Getting started with iCode](getting-started.md) to install iCode, configure a model, and complete your first task.

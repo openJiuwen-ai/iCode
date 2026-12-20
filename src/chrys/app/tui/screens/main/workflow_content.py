@@ -14,7 +14,6 @@ from chrys.app.tui.widgets.workflow import text
 from chrys.app.tui.widgets.workflow.output import WorkflowOutputText
 from chrys.app.tui.widgets.workflow.records import stored_output_value
 from chrys.service.workflows.artifacts import read_node_output, read_run_source
-from chrys.service.workflows.discovery import read_entry_bytes
 from chrys.service.workflows.layout import run_dir
 from chrys.service.workflows.store import read_run_header, read_run_output, read_run_spec
 
@@ -114,7 +113,7 @@ class WorkflowContent:
             panel.info_data = self._info_data
 
     async def _load_info(self, view: _View, data: WorkflowInfoData) -> None:
-        """Supplement the run's manifest with its saved interpreter and source digest."""
+        """Show the environment and bindings saved for this run, independent of the next preview."""
 
         def read() -> WorkflowInfoData:
             if view.directory is None:
@@ -132,7 +131,20 @@ class WorkflowContent:
             }
             if not all(isinstance(value, str) for value in fields.values()):
                 raise ValueError("Invalid workflow environment or source digest record.")
-            return replace(data, **fields)
+            bindings = spec.get("plugin_bindings")
+            if bindings is not None:
+                if not isinstance(bindings, dict) or not isinstance(bindings.get("workspace"), str):
+                    raise ValueError("Invalid workflow binding record.")
+                root, components = bindings.get("root"), bindings.get("components")
+                if root is not None:
+                    if not isinstance(root, dict) or not isinstance(root.get("origin"), str):
+                        raise ValueError("Invalid workflow plugin origin.")
+                    fields["plugin_origin"] = root["origin"]
+                if not isinstance(components, dict) or not all(
+                    isinstance(refs, list) and all(isinstance(ref, str) for ref in refs) for refs in components.values()
+                ):
+                    raise ValueError("Invalid workflow component list.")
+            return replace(data, plugin_bindings=bindings, **fields)
 
         try:
             result = await asyncio.to_thread(read)
@@ -155,8 +167,7 @@ class WorkflowContent:
                 return read_run_source(run_dir(view.directory, view.run_id))
             if view.preview is None:
                 raise RuntimeError("Reading workflow source requires a run or a preview.")
-            source = view.preview.source
-            return read_entry_bytes(Path(source.canonical_path), source.source_kind)
+            return view.preview.read_current_source()
 
         def current() -> bool:
             panel = self._panel

@@ -390,6 +390,7 @@ class StatusBar(Widget):
         self._tool_count: int = 0
         self._output_tokens = StreamTokens()
         self._flash: _FlashState | None = None
+        self._retry_admission_display: tuple[float, dict] | None = None
         self._timer: Timer | None = None
         self._status_shown_at = 0.0
         self._pending_status: StatusMessage | None = None
@@ -648,7 +649,18 @@ class StatusBar(Widget):
         model_tag.styles.pointer = "pointer" if model_clickable else "default"
         model_tag.set_class(self._current_model_mode == "locked", "-locked")
 
-    def watch_agent_running(self, _running: bool) -> None:
+    @property
+    def resuming(self) -> bool:
+        return isinstance(self.status, MessageRef) and self.status.definition is STATUS_RESUMING
+
+    @property
+    def resume_label(self) -> MessageRef | None:
+        """The label the chat row shows while this bar is resuming; it is the resuming copy itself."""
+        return self.status if self.resuming and isinstance(self.status, MessageRef) else None
+
+    def watch_agent_running(self, running: bool) -> None:
+        if not running and self.resuming:
+            self.clear_status()
         self._refresh_tag_interaction_state()
 
     def watch_agent_loading(self, _loading: bool) -> None:
@@ -696,8 +708,21 @@ class StatusBar(Widget):
                 self._set_flash_trail(self._flash_display_trail())
                 self._refresh_details_pointer()
 
+    def set_retry_admission_waiting(self, waiting: bool) -> None:
+        """Show the run indicator during admission and restore its previous face on refusal."""
+        if waiting:
+            previous = self.snapshot()
+            self._show_now(STATUS_RESUMING.bind())
+            self._retry_admission_display = self._status_shown_at, previous
+        elif self._retry_admission_display is not None:
+            shown_at, previous = self._retry_admission_display
+            self._retry_admission_display = None
+            if self.resuming and self._status_shown_at == shown_at:
+                self.restore(previous, tool_trail=self._tool_trail)
+
     def start_run(self) -> None:
         """Start timing a new agent.run cycle."""
+        self._retry_admission_display = None
         self._start_time = time.monotonic()
         self._tool_count = 0
         self._output_tokens = StreamTokens()
@@ -716,6 +741,12 @@ class StatusBar(Widget):
         While a run status is up, the status changes at most every
         ``_STATUS_MIN_INTERVAL_SECONDS``, and showing it again repaints nothing.
         """
+        resuming = self.resuming
+        resumes = isinstance(status, MessageRef) and status.definition is STATUS_RESUMING
+        # The chat's resume title follows this status on the same frame.
+        if resumes != resuming:
+            self._show_now(status)
+            return
         if self._content_shown and self._flash is None:
             if status == self.status:
                 self._cancel_pending_status()
@@ -1002,9 +1033,11 @@ class StatusBar(Widget):
         counts = [self._render_message(part.short) for part in trail if isinstance(part, TrailCount)]
         return _TRAIL_SEPARATOR.join(others), _TRAIL_SEPARATOR.join(counts)
 
+    def _run_label(self) -> str:
+        return "" if self.resuming else self._render_message(self.status)
+
     def _refresh_status_text(self) -> None:
-        rendered = self._render_message(self.status)
-        self.query_one("#status-text", Static).update(Text(rendered), layout=False)
+        self.query_one("#status-text", Static).update(Text(self._run_label()), layout=False)
 
     def _refresh_flash_text(self) -> None:
         if self._flash is None:
@@ -1027,13 +1060,14 @@ class StatusBar(Widget):
     def _refresh_trail(self) -> None:
         """Update the run-mode trailing info (elapsed, tool count) and tool info."""
         stats: list[str] = []
-        if self._start_time:
-            stats.append(self._format_elapsed())
-        if self._tool_count:
-            stats.append(self._render_message(STATUS_TOOL_CALLS.bind(count=self._tool_count)))
-        speed = self._output_speed()
-        if speed is not None:
-            stats.append(self._render_message(STATUS_OUTPUT_SPEED.bind(speed=speed)))
+        if not self.resuming:
+            if self._start_time:
+                stats.append(self._format_elapsed())
+            if self._tool_count:
+                stats.append(self._render_message(STATUS_TOOL_CALLS.bind(count=self._tool_count)))
+            speed = self._output_speed()
+            if speed is not None:
+                stats.append(self._render_message(STATUS_OUTPUT_SPEED.bind(speed=speed)))
         text = f"  ({' \u00b7 '.join(stats)})" if stats else ""
         self.query_one("#status-trail", Static).update(Text(text), layout=False)
         # Tool info on the right
@@ -1053,9 +1087,8 @@ class StatusBar(Widget):
         dynamic texts, pin their width rules, and remap the run face with the
         cache-hot resync; the right-aligned tool info keeps the remainder.
         """
-        rendered_status = self._render_message(self.status)
         changed = self.query_one("#status-text", Static).styles.set_rule(
-            "width", Scalar.from_number(cell_len(rendered_status))
+            "width", Scalar.from_number(cell_len(self._run_label()))
         )
         changed = (
             self.query_one("#status-trail", Static).styles.set_rule("width", Scalar.from_number(cell_len(trail_text)))

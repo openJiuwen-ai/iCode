@@ -7,8 +7,10 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from chrys.service.approval.policy import ApprovalPolicy
-from chrys.service.profiles.agents.loader import load_profile_from_yaml
+from chrys.service.profiles.agents.loader import AgentProfileLoadError, load_profile_from_yaml
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import ApprovalConfig
 
@@ -69,6 +71,78 @@ approval:
     policy = ApprovalPolicy(load_profile_from_yaml(path).approval)
 
     assert policy.set_user_override("require") is False
+
+
+def test_text_false_shell_filter_flags_do_not_bypass_restrictions(tmp_path: Path) -> None:
+    """``"false"`` in ``tools.shell_filter`` flags must coerce to ``False``, and ``null`` to default ``True``."""
+    restricted = tmp_path / "restricted.yaml"
+    restricted.write_text(
+        """\
+name: restricted-shell
+tools:
+  shell_filter:
+    mode: whitelist
+    commands: [echo]
+    allow_redirections: "false"
+    allow_subshells: "false"
+""",
+        encoding="utf-8",
+    )
+
+    sf = load_profile_from_yaml(restricted).tools.shell_filter
+    assert sf is not None
+    assert sf.allow_redirections is False
+    assert sf.allow_subshells is False
+
+    null_defaults = tmp_path / "null-defaults.yaml"
+    null_defaults.write_text(
+        """\
+name: null-defaults-shell
+tools:
+  shell_filter:
+    mode: null
+    commands: null
+    allow_redirections: null
+    allow_subshells: null
+""",
+        encoding="utf-8",
+    )
+    sf_null = load_profile_from_yaml(null_defaults).tools.shell_filter
+    assert sf_null is not None
+    assert sf_null.mode == "whitelist"
+    assert sf_null.commands == []
+    assert sf_null.allow_redirections is True
+    assert sf_null.allow_subshells is True
+
+    invalid_mode = tmp_path / "invalid-mode.yaml"
+    invalid_mode.write_text(
+        """\
+name: invalid-mode-shell
+tools:
+  shell_filter:
+    mode: allowlist
+    commands: [echo]
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(AgentProfileLoadError) as excinfo:
+        load_profile_from_yaml(invalid_mode)
+    assert excinfo.value.field == "tools.shell_filter.mode"
+
+    invalid_commands = tmp_path / "invalid-commands.yaml"
+    invalid_commands.write_text(
+        """\
+name: invalid-commands-shell
+tools:
+  shell_filter:
+    mode: whitelist
+    commands: echo
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(AgentProfileLoadError) as excinfo:
+        load_profile_from_yaml(invalid_commands)
+    assert excinfo.value.field == "tools.shell_filter.commands"
 
 
 def test_profile_with_non_text_display_name_is_not_registered(tmp_path: Path) -> None:

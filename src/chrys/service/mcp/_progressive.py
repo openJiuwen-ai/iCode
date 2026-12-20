@@ -30,6 +30,7 @@ from chrys.service.mcp.owned import (
     _mcp_config_names_for,
 )
 from chrys.service.mcp.validation import MAX_MCP_EXPOSED_TOOL_NAME_LENGTH, MCP_PROGRESSIVE_CONTROL_TOOL_NAMES
+from chrys.service.profiles.agents.schema import BoundMCPServer
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -111,7 +112,10 @@ class _ProgressiveMCPExposure:
 
     def clone_source(self, source: FunctionTool) -> FunctionTool:
         """Clone a catalog tool with this acquisition's result policy."""
-        return clone_mcp_function_tool(source, result_cap=self._result_cap, spill_dir=self._spill_dir)
+        tool = clone_mcp_function_tool(source, result_cap=self._result_cap, spill_dir=self._spill_dir)
+        if isinstance(self._config, BoundMCPServer):
+            set_tool_context(tool, {**(get_tool_context(tool) or {}), "plugin_binding": self._config.binding})
+        return tool
 
     @property
     def current_surface_tools(self) -> list[FunctionTool]:
@@ -402,7 +406,10 @@ class _ProgressiveMCPExposure:
         ]
         for tool in tools:
             set_tool_kind(tool, KIND_MCP)
-            set_tool_context(tool, {"server_name": self._config.name, "progressive_control": tool.name})
+            context = {"server_name": self._config.name, "progressive_control": tool.name}
+            if isinstance(self._config, BoundMCPServer):
+                context["plugin_binding"] = self._config.binding
+            set_tool_context(tool, context)
         return tools
 
 

@@ -362,12 +362,11 @@ async def running_session(
     nothing is waited for. A load's dialog goes through its finished steps and
     closes without pausing on them unless *load_holds* keeps its real pauses.
     """
-    # Builtin profiles also construct sub-agent/approval clients: mocking the
-    # main model does not avoid their SDK imports. A cold worker can spend the
-    # entire UI-ready budget reading bytecode or waiting on those import locks.
-    # Prepare the real dependencies before mounting the app; all engine builds,
-    # progress events and loading-dialog transitions still run normally.
-    await asyncio.to_thread(preload_sdks)
+    # Auxiliary clients can use a different registered profile from the main
+    # model. Only real providers need SDK imports before the UI-ready deadline.
+    models = models if models is not None else mock_models()
+    if any(profile.provider != "mock" for profile in models.list_profiles()):
+        await asyncio.to_thread(preload_sdks)
     await import_off_loop(*IMPLEMENTATION_MODULES)
     if not load_holds:
         monkeypatch.setattr(AgentLoadDialog, "COMPLETE_STEP_HOLD_SECONDS", 0.0)
@@ -388,7 +387,6 @@ async def running_session(
         registry = AgentProfileRegistry()
         for profile in agents or (make_agent(ALPHA), make_agent(BETA)):
             registry.register(profile)
-    models = models if models is not None else mock_models()
     engine = agent_engine(
         bus,
         settings=settings or Settings(model_profile=MAIN_MODEL, workspace_change_notice=False),
@@ -658,8 +656,11 @@ async def send_plain(session: Session, text: str, *, typed: bool = True) -> ev.U
     return session.seen.of(ev.UserMessage)[-1]
 
 
-async def turn_finished(session: Session) -> None:
+async def turn_finished(session: Session, *, opener: ev.UserMessage | None = None) -> None:
     """The turn's run, unwinding and save are done, and the screen shows it ended."""
+    # Command completion can precede admission and installation of the turn task.
+    if opener is not None:
+        await wait_for(lambda: opener.started_turn, pilot=session.pilot, description="shortcut opened a turn")
     await await_run_task_chain(session.engine, turn_state=session.engine.turns.turn_state)
     await wait_for(lambda: not session.bar.agent_running, pilot=session.pilot, description="the turn's end shown")
 
@@ -737,7 +738,7 @@ async def test_enter_sends_the_draft_with_its_shortcut_and_shows_its_commands_ru
 
         ended = await await_commands_ended(session, sent)
         assert ended.outcome == "completed"
-        await turn_finished(session)
+        await turn_finished(session, opener=sent)
         assert sent.started_turn
         assert "Running 1 command" not in status_line(main)
         # The model, the transcript and history read what was sent: the typed text with the command's output.
@@ -1009,13 +1010,14 @@ async def test_enter_in_retry_mode_sends_a_draft_with_work_as_a_new_message(
         assert error_cards(session.main) == []
 
 
+@pytest.mark.parametrize("prefix", ["Status:", "/help"])
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_the_continue_button_keeps_a_draft_with_work_and_says_to_press_enter(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str
 ) -> None:
     """The Continue/Retry button sends the composer's text as a note to the failed turn; a shortcut's
     prompt opens a turn of its own, so the button leaves it and says to send it with Enter."""
-    write_shortcut("zzstatus", "Status: !`echo clean`")
+    write_shortcut("zzstatus", f"{prefix} !`echo clean`")
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         pilot, app = session.pilot, session.app
         await _failed_turn(session)
@@ -1200,7 +1202,7 @@ async def test_agent_model_and_new_session_are_refused_while_commands_run(
             release_command("go")
 
         assert (await await_commands_ended(session, sent)).outcome == "completed"
-        await turn_finished(session)
+        await turn_finished(session, opener=sent)
         assert session.seen.of(ev.SessionNew) == []
         assert session.session_id() == first_session
 
@@ -1278,7 +1280,7 @@ async def test_a_config_dialog_opened_while_a_send_is_in_flight_is_read_only(
         finally:
             release_command("go")
         assert (await await_commands_ended(session, sent)).outcome == "completed"
-        await turn_finished(session)
+        await turn_finished(session, opener=sent)
         await wait_for(lambda: chat.text == "", pilot=pilot, description="composer empty")
 
 
@@ -1328,8 +1330,72 @@ async def test_every_submit_route_asks_about_unfilled_fields_first(
         )
         sent = session.seen.of(ev.UserMessage)[-1]
         assert sent.text == draft.text
-        assert sent.prompt_shortcut is None
+        assert sent.prompt_shortcut == ev.PromptShortcutRef(name="zzfields", path=loaded_shortcut_path("zzfields"))
+        assert sent.injection_id is None
         await turn_finished(session)
+
+
+@pytest.mark.parametrize("retry", [True, False])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_local_shortcut_route_stays_text_in_continuations(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry: bool
+) -> None:
+    text = "/acme/review-kit:skill/code.review explain"
+    write_shortcut("zzexample", text)
+    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
+        if retry:
+            await _failed_turn(session)
+        else:
+            target = tmp_path / "note.txt"
+            target.write_text("note", encoding="utf-8")
+            session.model.scripted.append(MockResponse(tool_calls=[("read_file", "read", {"path": str(target)})]))
+            answer = session.hold()
+            session.model.hold = answer
+            await send_plain(session, "hello")
+            await wait_for(answer.entered.is_set, pilot=session.pilot, description="turn running")
+
+        await expand_shortcut(session, "zzexample")
+        await session.pilot.press("enter")
+        if not retry:
+            answer.release()
+        await wait_for(
+            lambda: (
+                len(session.model.call_history) > 1
+                or any(error.code == "plugin_route_unavailable" for error in session.seen.of(ev.Error))
+            ),
+            pilot=session.pilot,
+            timeout=ENGINE_TURN_TIMEOUT,
+            description="shortcut note processed",
+        )
+        assert not any(error.code == "plugin_route_unavailable" for error in session.seen.of(ev.Error))
+        assert text in session.model.last_user_text()
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_plain_shortcut_body_starting_with_an_unavailable_plugin_route(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = "/acme/review-kit:skill/code.review explain"
+    write_shortcut("zzexample", text)
+    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
+        await expand_shortcut(session, "zzexample")
+        await session.pilot.press("enter")
+        await wait_for(
+            lambda: bool(session.seen.of(ev.Error)) or any(m.started_turn for m in session.seen.of(ev.UserMessage)),
+            pilot=session.pilot,
+            timeout=ENGINE_TURN_TIMEOUT,
+            description="draft processed",
+        )
+        assert not session.seen.of(ev.Error)
+        sent = session.seen.of(ev.UserMessage)[-1]
+        assert sent.started_turn and sent.text == text
+        assert sent.injection_id is None
+        await turn_finished(session)
+        assert text in session.model.last_user_text()
+        session.chat.insert(text)
+        await session.pilot.press("enter")
+        await await_error(session, "plugin_route_unavailable")
+        assert not session.seen.of(ev.UserMessage)[-1].started_turn
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
@@ -1383,8 +1449,8 @@ async def test_the_switch_goes_live_before_the_message_and_its_marker_sits_above
         switch = seen.of(ev.SessionOnlySwitch)[-1]
         sent = seen.of(ev.UserMessage)[-1]
         assert (switch.agent, switch.model_profile, switch.applied) == (BETA, FAST_MODEL, True)
-        # A shortcut with no commands sends a plain message.
-        assert sent.prompt_shortcut is None
+        # A text-only draft keeps its origin without starting command execution.
+        assert sent.prompt_shortcut == ev.PromptShortcutRef(name="zzfast", path=loaded_shortcut_path("zzfast"))
         assert sent.injection_id is None
         # One rebuild for both halves, done before the message is published.
         switched = [event for event in seen.of(ev.ProfileSwitched) if event.to_profile == BETA][-1]

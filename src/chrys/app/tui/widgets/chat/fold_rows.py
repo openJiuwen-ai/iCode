@@ -14,7 +14,7 @@ from rich.cells import cell_len
 from rich.style import Style
 from rich.text import Text
 
-from chrys.app.tui.i18n import render_str
+from chrys.app.tui.i18n import render_str, widget_localizer
 from chrys.app.tui.util.paths import middle_cut_path
 from chrys.app.tui.widgets.loading import component_text_style
 from chrys.foundation.hosted_tools import HostedToolFamily
@@ -39,6 +39,8 @@ from chrys.foundation.tool_kinds import (
 if TYPE_CHECKING:
     from textual.widget import Widget
 
+    from chrys.foundation.i18n import MessageRef
+
 THINKING_LABEL = msg("tui.chat.thinking_label", fallback="Thinking")
 """The label of thinking while it streams."""
 THOUGHT_LABEL = msg("tui.chat.thought_label", fallback="Thought")
@@ -52,6 +54,15 @@ FOLDED_LABEL = msg("tui.chat.fold_row.folded_label", fallback="{label}: ")
 
 FOLDED_ARROW = "▸"
 OPEN_ARROW = "▾"
+
+
+def render_resume_title(widget: Widget, status: MessageRef) -> Text:
+    """Keep the expand affordance while showing that the stopped work is resuming."""
+    line = Text(f"{FOLDED_ARROW} {render_str(widget_localizer(widget), status)}")
+    if width := widget.content_size.width:
+        line.truncate(width, overflow="ellipsis")
+    return line
+
 
 PREVIEW_SOURCE_CHARS = 1024
 """How much of the text a preview reads: more than the widest row shows, a bounded cost for any length."""

@@ -311,6 +311,10 @@ async def test_idle_shows_hooks_where_the_quit_hint_was(tmp_path: Path) -> None:
         last_row = _frame(app).splitlines()[-1]
         assert last_row.rstrip().endswith("Hooks"), last_row
         assert "Quit" not in last_row
+        assert _body(app) == "⠿ Hooks"
+        cells = "".join(char for char, _style in _cells(app))
+        assert not any(char in cells for char in "▏│┃|"), cells
+        assert _glyph_color(app) == _word_color(app, "Hooks"), "glyph and word share the muted color"
 
 
 async def test_a_run_shows_after_a_second_and_goes_back_to_hooks_when_it_ends(
@@ -1002,20 +1006,8 @@ def _glyph_color(app: ChrysApp) -> object:
     return cells[match.start()][1].color  # type: ignore[attr-defined]
 
 
-async def test_idle_reads_exactly_dot_grid_hooks_with_no_divider(tmp_path: Path) -> None:
-    bus = EventBus()
-    app = _make_app(tmp_path, bus)
-    async with app.run_test(size=(160, 40)) as pilot:
-        await _ready(pilot)
-        await _shows(pilot, "Hooks")
-        assert _body(app) == "⠿ Hooks"
-        cells = "".join(char for char, _style in _cells(app))
-        assert not any(char in cells for char in "▏│┃|"), cells
-        assert _glyph_color(app) == _word_color(app, "Hooks"), "glyph and word share the muted color"
-
-
 @pytest.mark.parametrize("level", ["full", "none"])
-async def test_running_reads_spinner_space_id(tmp_path: Path, level: str) -> None:
+async def test_running_indicator_shows_the_id_and_respects_animation_level(tmp_path: Path, level: str) -> None:
     from chrys.app.tui.util.spinner import SPINNER_FRAMES
 
     bus = EventBus()
@@ -1029,18 +1021,9 @@ async def test_running_reads_spinner_space_id(tmp_path: Path, level: str) -> Non
         glyphs = SPINNER_FRAMES if level == "full" else "⠿"
         assert re.fullmatch(rf"[{glyphs}] slow-shell", _body(app)), _body(app)
         assert _glyph_color(app) == _word_color(app, "slow-shell")
+        if level != "full":
+            return
 
-
-async def test_the_spinner_turns_while_a_run_is_shown(tmp_path: Path) -> None:
-    from chrys.app.tui.util.spinner import SPINNER_FRAMES
-
-    bus = EventBus()
-    app = _make_app(tmp_path, bus)
-    async with app.run_test(size=(160, 40)) as pilot:
-        await _ready(pilot)
-        app.animation_level = "full"
-        await _snapshot(bus, _view("turning", age=2))
-        await _shows(pilot, "turning")
         frames: set[str] = set()
 
         def collect() -> bool:
@@ -1109,21 +1092,29 @@ async def test_the_footer_keys_keep_every_cell_the_label_does_not_take(tmp_path:
         await wait_for(lambda: footer.query(FooterKey), pilot=pilot, description="the footer keys")
         keys = list(footer.query(FooterKey))
 
+        from chrys.app.tui.widgets.chrome.sandbox_indicator import SandboxIndicator
+
+        sandbox = main.query(SandboxIndicator).first() if main.query(SandboxIndicator) else None
+
         def keys_whole() -> bool:
-            return footer.region.right == indicator.region.x and all(
+            # The sandbox indicator, shown while the sandbox is on (CHRYS_TEST_SANDBOX), sits between them.
+            shown = sandbox is not None and sandbox.display and sandbox.region.width
+            neighbour = sandbox.region.x if shown and sandbox is not None else indicator.region.x
+            return footer.region.right == neighbour and all(
                 key.region.width and key.region.right <= footer.region.right for key in keys
             )
 
         await wait_for(keys_whole, pilot=pilot, description="every key whole beside the idle label")
         # A box of the indicator's full width would leave the keys too little room.
-        assert sum(key.region.width for key in keys) > app.size.width - HOOK_INDICATOR_WIDTH
+        sandbox_cells = sandbox.region.width if sandbox is not None and sandbox.display else 0
+        assert sum(key.region.width for key in keys) > app.size.width - HOOK_INDICATOR_WIDTH - sandbox_cells
         assert indicator.region.width == len(" ⠿ Hooks ")
         assert indicator.region.right == app.size.width
 
         await _snapshot(bus, _view("a-hook-whose-id-is-long-enough", age=2))
         await wait_for(lambda: "…" in _indicator(app), pilot=pilot, description="the long id shown")
         assert indicator.region.width == HOOK_INDICATOR_WIDTH
-        assert footer.region.right == indicator.region.x
+        assert footer.region.right + sandbox_cells == indicator.region.x
         await _snapshot(bus)
         await _shows(pilot, "Hooks")
         await wait_for(keys_whole, pilot=pilot, description="the keys whole again")

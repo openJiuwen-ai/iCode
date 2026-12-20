@@ -60,6 +60,7 @@ from pathlib import Path
 from typing import NoReturn, Protocol
 from urllib.parse import urlsplit
 
+from chrys.foundation.platform.files import create_owner_only_directory
 from chrys.foundation.util.lock import FileLock
 from chrys.foundation.util.once_close import finish_close
 from chrys.service.sandbox.backend import SandboxError
@@ -148,13 +149,13 @@ def _engine_homes_root() -> Path:
 def _new_engine_home() -> str:
     """Create an owner-only home for one child and hold its lock until :func:`_remove_engine_home`."""
     root = _engine_homes_root()
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    create_owner_only_directory(root, parents=True, exist_ok=True)
     _sweep_stale_engine_homes(root)
     home = root / f"{_host_tag()}-{os.getpid()}-{secrets.token_hex(8)}"
     lock = FileLock(_engine_home_lock_path(home), timeout=0)
     lock.acquire()
     try:
-        home.mkdir(mode=0o700)
+        create_owner_only_directory(home)
     except BaseException:
         _release_engine_home_lock(lock)
         raise

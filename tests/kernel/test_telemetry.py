@@ -590,12 +590,12 @@ class TestChatLayerNonStreaming:
         no_model = _TelChat(model=None)
         await no_model.get_response([Message(role="user", contents=["hi"])])
         assert fake_otel.spans[2].name == "chat unknown"
-        # ChatTelemetryLayer passes model explicitly to _get_span_attributes;
-        # a "model" key in client_kwargs therefore supplies it twice and raises.
-        # Chrys never routes the model via client_kwargs — pin the rejection
-        # so accepting that input requires an explicit precedence decision.
-        with pytest.raises(TypeError, match="multiple values"):
-            client.get_response([Message(role="user", contents=["hi"])], client_kwargs={"model": "ck-model"})
+        # Generic clients take call fields first. Wire codecs implement their own precedence.
+        await client.get_response(
+            [Message(role="user", contents=["hi"])], options={"model": "option"}, client_kwargs={"model": "ck-model"}
+        )
+        assert fake_otel.spans[3].name == "chat ck-model"
+        assert client.calls[-1]["client_kwargs"] == {"model": "ck-model"}
 
     @pytest.mark.asyncio
     async def test_client_kwargs_request_attributes(self, fake_otel: _FakeOtel, gate_on: None) -> None:
@@ -1130,6 +1130,15 @@ class TestDriftPins:
 
 
 class TestAgentLayer:
+    @pytest.mark.asyncio
+    async def test_custom_client_with_model_resolver_gets_only_caller_kwargs(self, gate_on: None) -> None:
+        class CustomAgent(_TelAgent):
+            client = SimpleNamespace(_request_model=lambda options, kwargs: "custom")
+
+        agent = CustomAgent()
+        await agent.run("hi", client_kwargs={"user": "caller"})
+        assert agent.calls[0]["client_kwargs"] == {"user": "caller"}
+
     @pytest.mark.asyncio
     async def test_streaming_setup_runs_under_agent_span(
         self, fake_otel: _FakeOtel, gate_on: None, monkeypatch: pytest.MonkeyPatch

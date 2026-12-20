@@ -22,6 +22,7 @@ async def test_running_shell_card_hints_ctrl_t_and_ends_in_the_background() -> N
         await panel.add_tool_start("c1", "bash", "shell", args={"command": "npm run dev", "timeout": 120})
         open_process_for(panel.query(ToolGroup).last())
         panel.query(ToolGroup).last().collapsed = False
+        await panel.query(ToolGroup).last()._restore_completed_tool_widgets()
         card = pilot.app.query_one(ExecuteToolCall)
         assert card.offers_background
         assert "ctrl+t moves it to the background" in card._running_label_text().plain
@@ -40,6 +41,7 @@ async def test_a_failed_shell_card_still_says_what_moved_to_the_background() -> 
         await panel.add_tool_start("c1", "bash", "shell", args={"command": "npm run dev & npm test", "timeout": 120})
         open_process_for(panel.query(ToolGroup).last())
         panel.query(ToolGroup).last().collapsed = False
+        await panel.query(ToolGroup).last()._restore_completed_tool_widgets()
         card = pilot.app.query_one(ExecuteToolCall)
 
         metadata = {**_BACKGROUND, SHELL_EXIT_CODE_METADATA_KEY: 3}

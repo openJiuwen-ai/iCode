@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Final
 from uuid import uuid4
 
+from chrys.foundation import guard
 from chrys.foundation.models.workdir_migration import source_edit
 from chrys.foundation.platform.files import replace_with_retry, secure_open_regular_binary
 
@@ -160,6 +161,7 @@ class Outbox:
     single event loop; serialization is fine.
     """
 
+    @guard.host_storage()
     def __init__(self, root: Path) -> None:
         self._root = root
         for sub in (PENDING, DONE, FAILED):
@@ -199,15 +201,52 @@ class Outbox:
         self._write(job)
         return job
 
+    @guard.host_storage()
     def mark_started(self, job: OutboxJob) -> bool:
         """Stamp the pending job, returning whether it is still eligible to run."""
         if self.skip_pending(job.job_id):
             return False
+        if self.collect_receipt(job):
+            return False
+        # Retire an incomplete receipt when retrying an interrupted worker.
+        self._discard_receipt(job)
         job.last_started_at = _now_iso()
         job.retries += 1
         self._write(job)
         # Completion may have landed while the pending write was in progress.
         return not self.skip_pending(job.job_id)
+
+    def receipt_path(self, job: OutboxJob) -> Path:
+        """The confined worker can write just this attempt's inherited descriptor."""
+        return (self.root / PENDING / _job_filename(job.job_id)).with_suffix(f".{job.retries}.exit")
+
+    def _discard_receipt(self, job: OutboxJob) -> None:
+        if job.retries and os.name == "posix":
+            with contextlib.suppress(OSError):
+                self.receipt_path(job).unlink()
+
+    def collect_receipt(self, job: OutboxJob) -> bool:
+        """Settle on worker exit, or during recovery if the host already exited."""
+        if not job.retries or os.name != "posix":
+            return False
+        path = self.receipt_path(job)
+        try:
+            with secure_open_regular_binary(path) as stream:
+                raw = stream.read(16)
+        except FileNotFoundError:
+            return False
+        if not raw.endswith(b"\n"):
+            return False
+        try:
+            code = None if raw == b"launch failed\n" else int(raw)
+        except ValueError:
+            return False
+        if not self.skip_pending(job.job_id):
+            if code == 0:
+                self.mark_done(job, exit_code=0)
+            else:
+                self.mark_failed(job, exit_code=code, error="launch failed" if code is None else f"exit_code={code}")
+        return True
 
     def mark_done(self, job: OutboxJob, *, exit_code: int) -> None:
         """Move the job to ``done/``."""
@@ -234,6 +273,7 @@ class Outbox:
 
     # ── recovery (called once at startup) ────────────────────────────
 
+    @guard.host_storage()
     def skip_pending(self, job_id: str) -> bool:
         """Skip a terminal job and discard its leftover pending file when possible."""
         skip, _ = self._skip_pending_path(self._root / PENDING / _job_filename(job_id))
@@ -271,16 +311,22 @@ class Outbox:
                 continue
             if job is None:
                 continue
+            try:
+                if self.collect_receipt(job):
+                    continue
+            except OSError as exc:
+                logger.warning("Could not settle detached hook %s: %s", job.job_id, exc)
+                continue
             anchor = job.last_started_at or job.created_at
             if not anchor:
                 out.append(job)
                 continue
-            # ISO-8601 strings written by ``_now_iso`` end in ``Z``; strip
-            # it before parsing because ``datetime.fromisoformat`` accepts
-            # ``+00:00`` but not the ``Z`` shorthand on every Python build.
-            iso = anchor.removesuffix("Z")
+            # ISO-8601 strings written by ``_now_iso`` end in ``Z``; normalize
+            # trailing ``Z`` to ``+00:00`` while preserving any explicit offset.
+            iso = f"{anchor[:-1]}+00:00" if anchor.endswith(("Z", "z")) else anchor
             try:
-                anchor_ts = datetime.fromisoformat(iso).replace(tzinfo=UTC).timestamp()
+                parsed = datetime.fromisoformat(iso)
+                anchor_ts = (parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)).timestamp()
             except ValueError:
                 out.append(job)
                 continue
@@ -303,11 +349,13 @@ class Outbox:
 
     # ── internals ────────────────────────────────────────────────────
 
+    @guard.host_storage()
     def _write(self, job: OutboxJob) -> None:
         data = asdict(job)
         path = self._root / PENDING / _job_filename(job.job_id)
         _write_json_atomic_owner_only(path, data)
 
+    @guard.host_storage()
     def _move(self, job: OutboxJob, *, src: str, dst: str) -> None:
         name = _job_filename(job.job_id)
         src_path = self._root / src / name
@@ -318,11 +366,12 @@ class Outbox:
         _write_json_atomic_owner_only(dst_path, data)
         with contextlib.suppress(FileNotFoundError):
             src_path.unlink()
+        self._discard_receipt(job)
 
     def _read(self, path: Path) -> OutboxJob | None:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             logger.warning("Failed to read outbox job %s: %s", path, exc)
             return None
         if not isinstance(data, dict) or "job_id" not in data:
@@ -348,6 +397,18 @@ class Outbox:
         known.setdefault("event", "")
         known.setdefault("payload", {})
         known.setdefault("created_at", "")
+        known.setdefault("retries", 0)
+        known.setdefault("last_started_at", "")
+        known.setdefault("hook_source", "")
+        known.setdefault("hook_source_path", "")
+        retries = known["retries"]
+        if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+            logger.warning("Outbox job %s has invalid retries metadata; ignoring", path)
+            return None
+        for field_name in ("hook_id", "event", "created_at", "last_started_at", "hook_source", "hook_source_path"):
+            if not isinstance(known[field_name], str):
+                logger.warning("Outbox job %s has invalid %s metadata; ignoring", path, field_name)
+                return None
         try:
             return OutboxJob(**known, extra=extra)
         except TypeError as exc:
@@ -367,12 +428,14 @@ def _write_json_atomic_owner_only(path: Path, data: dict[str, Any]) -> None:
     try:
         _set_fd_owner_only(fd)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
             json.dump(data, f, indent=2)
         replace_with_retry(tmp, path)
         _chmod_owner_only(path)
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
         raise

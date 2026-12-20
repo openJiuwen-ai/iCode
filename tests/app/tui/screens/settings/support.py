@@ -21,8 +21,10 @@ from chrys.foundation.config.spec import ChoiceProvider, SettingOrigin, Source, 
 from chrys.foundation.i18n import MessageRef
 from tests.support.waiting import wait_for
 
-ROW_COUNT = sum(len(section.rows) for tab in TABS if tab.id != NOTIFICATIONS_TAB_ID for section in tab.sections)
-"""Setting rows across every tab; the notifications tab is a pane of its own."""
+
+def row_count() -> int:
+    """Count visible rows across tabs, excluding the dedicated notifications pane."""
+    return sum(len(section.rows) for tab in TABS if tab.id != NOTIFICATIONS_TAB_ID for section in tab.visible_sections)
 
 
 class StubNotificationPorts:
@@ -99,8 +101,10 @@ class StubPorts:
             )
         )
         self.persisted: list[dict[str, Any]] = []
+        self.confirmed_idle_cleanup: list[tuple[int, str] | tuple[tuple[int, str], ...] | None] = []
         self.live: list[tuple[str, Any]] = []
         self.confirms: list[MessageRef] = []
+        self.confirm_default_cancel: list[bool] = []
         self.confirm_answer = True
         self.errors: list[MessageRef] = []
         self.closed = 0
@@ -130,8 +134,29 @@ class StubPorts:
             return list(self.model_profiles)
         return []
 
-    def schedule_persist(self, values: Mapping[str, Any]) -> None:
+    def schedule_persist(
+        self,
+        values: Mapping[str, Any],
+        *,
+        confirmed_idle_cleanup: tuple[int, str] | tuple[tuple[int, str], ...] | None = None,
+    ) -> None:
+        self.confirmed_idle_cleanup.append(confirmed_idle_cleanup)
         self.persisted.append(dict(values))
+
+    def schedule_cleanup_edit(self, values, on_receipt, *, confirmed=None, allow_confirm=True) -> None:
+        from chrys.foundation.config.settings_store import persist
+
+        result = persist(values, confirmed_idle_cleanup=confirmed, review_unavailable_cleanup=True)
+        if result.ok:
+            self.desired.update(result.written)
+            self.schedule_persist(
+                values, confirmed_idle_cleanup=confirmed[0] if confirmed and len(confirmed) == 1 else confirmed
+            )
+        on_receipt(result)
+
+    def confirm_cleanup(self, message, on_result, is_current) -> None:
+        if is_current():
+            self.confirm(message, on_result, default_cancel=True)
 
     def apply_live(self, key: str, value: Any) -> None:
         self.live.append((key, value))
@@ -140,6 +165,9 @@ class StubPorts:
         if key in self.desired:
             return self.desired[key]
         return dataclasses.asdict(self.loaded.settings)[field_names_by_key(Settings)[key]]
+
+    def sandbox_edit_pending(self) -> bool:
+        return "sandbox.backend" in self.desired
 
     def restart_pending_keys(self) -> frozenset[str]:
         return self.restart_pending
@@ -159,8 +187,9 @@ class StubPorts:
     def session_storage(self) -> StubSessionStorage:
         return self.storage
 
-    def confirm(self, message: MessageRef, on_result: Callable[[bool], None]) -> None:
+    def confirm(self, message: MessageRef, on_result: Callable[[bool], None], *, default_cancel: bool = False) -> None:
         self.confirms.append(message)
+        self.confirm_default_cancel.append(default_cancel)
         on_result(self.confirm_answer)
 
     def notify_error(self, message: MessageRef) -> None:
@@ -182,7 +211,7 @@ def env_origin() -> SettingOrigin:
 
 def every_tab_projected(dialog: SettingsDialog) -> bool:
     """Every row and the notifications pane show their values, the later tabs included."""
-    return len(dialog.rows()) == ROW_COUNT and any(pane.projected for pane in dialog.query(NotificationsPane))
+    return len(dialog.rows()) == row_count() and any(pane.projected for pane in dialog.query(NotificationsPane))
 
 
 async def wait_for_every_tab(dialog: SettingsDialog, pilot: Any) -> None:
@@ -191,12 +220,12 @@ async def wait_for_every_tab(dialog: SettingsDialog, pilot: Any) -> None:
 
 
 __all__ = [
-    "ROW_COUNT",
     "Host",
     "StubNotificationPorts",
     "StubPorts",
     "StubSessionStorage",
     "env_origin",
     "every_tab_projected",
+    "row_count",
     "wait_for_every_tab",
 ]

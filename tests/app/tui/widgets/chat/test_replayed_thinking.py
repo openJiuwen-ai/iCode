@@ -383,6 +383,9 @@ async def test_a_replayed_block_builds_its_body_when_first_opened_and_hands_it_t
         await panel.replay_history([_user("prompt"), _assistant(_think("# Plan\n\nLook first."), _text("Done."))])
         await panel.wait_replay_complete()
         (thinking,) = panel.query(ThinkingMessage)
+        assert not thinking.display and not thinking.query(VirtualizedMarkdown)
+        await click_when_settled(pilot, panel.query_one(ProcessBlock))
+        await wait_for(lambda: thinking.display, pilot=pilot, description="Activity shows the thinking header")
         assert not thinking.query(VirtualizedMarkdown)
         absorbs_before = len([message for message in app.gc_messages if isinstance(message, GcAbsorbRequested)])
 

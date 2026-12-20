@@ -7,13 +7,15 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from copy import copy
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 from chrys.foundation.models.approval_evidence import stamp_message_source
-from chrys.foundation.models.history_markers import HistoryMarkerKind, copy_reminder_record
+from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.foundation.models.plugins import MANAGED_SHORTCUT_RETRY_PIN_KEY
 from chrys.foundation.models.turns import (
     UserMessageKind,
     is_continuation_message,
@@ -23,7 +25,7 @@ from chrys.foundation.trajectory.metadata import ensure_analytics_item_id, read_
 from chrys.kernel import Content, Message
 from chrys.orchestration.invoker.contracts import Failed, InvocationOutcome, RunIntent, RunRequest
 from chrys.orchestration.invoker.evidence import InvocationEvidence
-from chrys.service.session.history import SessionHistoryManager
+from chrys.service.session.history import SessionHistoryManager, copy_user_input_metadata
 from chrys.service.session.message_metadata import (
     MESSAGE_CREATED_AT_KEY,
     stamp_message_created_at,
@@ -153,11 +155,10 @@ class TurnResumePolicy:
         (``HistoryMarkerKind.TYPED_TEXT_KEY``), never sent.
         """
         user_message = _make_user_message(contents, created_at, item_id=self._opening_item_id)
-        if typed_text is not None and typed_text != user_message.text:
-            user_message.additional_properties[HistoryMarkerKind.TYPED_TEXT_KEY] = typed_text
-            # Expanded prompt-shortcut template / shell-command output is not raw
-            # human text; the user's typed shortcut text carries human_user alone.
-            stamp_message_source(user_message.additional_properties, "system_generated")
+        source = (
+            {HistoryMarkerKind.TYPED_TEXT_KEY: typed_text} if typed_text and typed_text != user_message.text else None
+        )
+        copy_user_input_metadata(source, user_message)
         request = RunRequest([user_message], RunIntent.FRESH, self.origin)
         self.backend.validate(request)
         self._take_opening_item_id()
@@ -291,8 +292,21 @@ class TurnResumePolicy:
             # The replay is the same message re-sent: it renders the reminders
             # the original carried, not a fresh set (after a restart the turn's
             # reminders can no longer be rebuilt byte-identically).
-            copy_reminder_record(popped.additional_properties, replay_msg.additional_properties)
+            copy_user_input_metadata(popped.additional_properties, replay_msg)
             self.input_properties = replay_msg.additional_properties
+            # While the opener is popped, a second Stop/Retry sees only the recovery
+            # contents. Carry a message-only pin there without changing the original.
+            pin_key = MANAGED_SHORTCUT_RETRY_PIN_KEY
+            if pin_key in self.input_properties and not any(
+                pin_key in c.additional_properties for c in replay_msg.contents
+            ):
+                contents = replay_msg.contents
+                index = next((i for i, part in enumerate(contents) if part.type == "text"), 0)
+                anchor = copy(contents[index])
+                anchor.additional_properties = {**anchor.additional_properties, pin_key: self.input_properties[pin_key]}
+                if typed := self.input_properties.get(HistoryMarkerKind.TYPED_TEXT_KEY):
+                    anchor.additional_properties[HistoryMarkerKind.TYPED_TEXT_KEY] = typed
+                contents[index] = anchor
             replay_kind: UserMessageKind = (
                 "injected" if popped.additional_properties.get(HistoryMarkerKind.INJECTED_KEY) else "opener"
             )

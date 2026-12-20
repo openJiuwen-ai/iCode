@@ -38,6 +38,8 @@ class Transition:
     missing_cwd: str | None = None
     completed: bool = False
     settled: bool = False
+    # Only the incoming build in this transition needs the preflight result.
+    requires_plugin_state: bool = False
 
     def freeze(self, *, runtime_session_id: str | None) -> SessionTransitionResult:
         """Seal this transition and return its immutable public result."""

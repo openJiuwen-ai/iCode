@@ -120,8 +120,9 @@ def state(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def servers(state: Path) -> list[MCPServerConfig]:
-    return [stdio_server(state)]
+def servers(request: pytest.FixtureRequest, state: Path) -> list[MCPServerConfig]:
+    """Only transport tests launch a real MCP server."""
+    return [stdio_server(state)] if getattr(request, "param", None) == "stdio" else []
 
 
 @pytest.fixture
@@ -162,6 +163,7 @@ async def acp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, servers: list[MCP
         await manager.shutdown()
 
 
+@pytest.mark.parametrize("servers", ["stdio"], indirect=True)
 async def test_only_an_explicit_full_scope_reconnects_and_an_unknown_one_is_refused(acp: Acp, state: Path) -> None:
     session = await acp.open("one")
     assert len(starts(state)) == 1
@@ -187,6 +189,7 @@ async def test_only_an_explicit_full_scope_reconnects_and_an_unknown_one_is_refu
     assert calls(state)[-1] == f"{starts(state)[1]} after-full"
 
 
+@pytest.mark.parametrize("servers", ["stdio"], indirect=True)
 async def test_a_new_definition_reaches_the_session_that_reloaded_and_is_reported_in_english(
     acp: Acp, state: Path
 ) -> None:
@@ -248,14 +251,13 @@ async def test_the_default_agent_and_approval_mode_are_reported_as_what_this_ser
 
 
 async def test_the_model_a_full_reload_selects_stays_with_that_session_through_every_later_reload(
-    acp: Acp, state: Path
+    acp: Acp,
 ) -> None:
     session = await acp.open("adopter")
     other = await acp.open("other")
     await acp.server.set_session_model(model_id=C, session_id=other.session_id)
     pointer = get_model_pointer()
     other_runtime = other.host.engine.current.loaded
-    (_session_pid, other_pid) = starts(state)
     other_cwd = other.host.engine.workspace_primary_cwd
     assert model_in_use(session) == A
 
@@ -315,6 +317,21 @@ async def test_the_model_a_full_reload_selects_stays_with_that_session_through_e
     assert model_in_use(other) == C
     assert other.host.engine.current.loaded is other_runtime
     assert other.host.engine.workspace_primary_cwd == other_cwd
+
+
+@pytest.mark.parametrize("servers", ["stdio"], indirect=True)
+async def test_successful_full_reload_keeps_the_other_sessions_mcp_connection(acp: Acp, state: Path) -> None:
+    session = await acp.open("adopter")
+    other = await acp.open("other")
+    session_pid, other_pid = starts(state)
+
+    edit_key(acp.settings, MODEL_POINTER_KEY, B)
+    assert (await acp.full(session))["complete"]
+    assert model_in_use(session) == B
+    original_pid, untouched_pid, replacement_pid = starts(state)
+    assert (original_pid, untouched_pid) == (session_pid, other_pid)
+    assert replacement_pid != session_pid
+
     await acp.use_tool(other, "other-untouched")
     assert calls(state)[-1] == f"{other_pid} other-untouched"
 
@@ -338,7 +355,6 @@ def client_server(tmp_path: Path) -> Iterator[tuple[Path, Path]]:
         process.wait()
 
 
-@pytest.mark.parametrize("servers", [[]])
 async def test_what_belongs_to_the_session_outlasts_a_full_reload_with_the_servers_its_client_supplied(
     acp: Acp, client_server: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -567,6 +583,7 @@ async def test_a_new_session_keeps_a_process_wide_choice_and_a_pointer_it_cannot
     assert model_in_use(await acp.open("unreadable")) == A
 
 
+@pytest.mark.parametrize("servers", ["stdio"], indirect=True)
 async def test_a_failed_full_reload_commits_nothing_and_leaves_the_other_session_working(acp: Acp, state: Path) -> None:
     session = await acp.open("one")
     other = await acp.open("other")
@@ -597,6 +614,7 @@ async def test_a_failed_full_reload_commits_nothing_and_leaves_the_other_session
     assert model_in_use(session) == B
 
 
+@pytest.mark.parametrize("servers", ["stdio"], indirect=True)
 async def test_an_unreadable_file_fails_a_full_reload_but_not_an_ordinary_one(acp: Acp, state: Path) -> None:
     session = await acp.open("one")
     acp.settings.write_text("{: not yaml", encoding="utf-8")
@@ -650,6 +668,7 @@ async def expect_timed_out(request: Awaitable[dict[str, Any]]) -> None:
     assert "Nothing was changed" in str(caught.value.data)
 
 
+@pytest.mark.parametrize("servers", ["stdio"], indirect=True)
 async def test_the_budget_counts_the_wait_for_the_sessions_lock(acp: Acp, state: Path, budget: Budget) -> None:
     session = await acp.open("one")
 
@@ -692,6 +711,7 @@ async def test_the_budget_counts_a_turn_being_finished_and_never_cancels_it(
     assert (await acp.full(session))["complete"]
 
 
+@pytest.mark.parametrize("servers", ["stdio"], indirect=True)
 async def test_the_budget_counts_a_connection_and_closes_what_it_opened(acp: Acp, state: Path, budget: Budget) -> None:
     session = await acp.open("one")
     (old_pid,) = starts(state)

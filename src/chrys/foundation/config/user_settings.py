@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from chrys.foundation.config.coercion import bool_coercer
-from chrys.foundation.config.yaml_store import backup_path_for, migrate_yaml_doc
+from chrys.foundation.config.yaml_store import YamlMapping, backup_path_for, migrate_yaml_doc
 from chrys.foundation.models.workdir_migration import BackupOriginal
 from chrys.foundation.platform.files import require_writable_file, secure_open_regular_binary
 
@@ -52,6 +52,8 @@ def user_settings_path() -> Path:
 def flatten_user_doc(
     doc: Mapping[str, Any],
     known_keys: frozenset[str],
+    *,
+    on_duplicate: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
     """Flatten a nested document into dotted keys, splitting off strangers.
 
@@ -67,6 +69,12 @@ def flatten_user_doc(
     unknown: list[str] = []
 
     def walk(prefix: str, node: Mapping[str, Any]) -> None:
+        if isinstance(node, YamlMapping) and on_duplicate is not None:
+            for name in node.duplicate_keys:
+                duplicate = f"{prefix}.{name}" if prefix else name
+                for key in known_keys:
+                    if key == duplicate or key.startswith(f"{duplicate}."):
+                        on_duplicate(key)
         for name, value in node.items():
             dotted = f"{prefix}.{name}" if prefix else str(name)
             if not prefix and dotted in RESERVED_DOC_KEYS:
@@ -74,6 +82,8 @@ def flatten_user_doc(
             if dotted in RETIRED_SETTING_KEYS and dotted not in known_keys:
                 continue
             if dotted in known_keys:
+                if dotted in values and on_duplicate is not None:
+                    on_duplicate(dotted)
                 values[dotted] = value
             elif isinstance(value, Mapping):
                 walk(dotted, value)
@@ -118,11 +128,15 @@ def apply_settings_patch(
         node = doc
         parts = dotted.split(".")
         for part in parts[:-1]:
+            if isinstance(node, YamlMapping):
+                node.duplicate_keys.pop(part, None)
             child = node.get(part)
             if not isinstance(child, dict):
                 child = {}
                 node[part] = child
             node = child
+        if isinstance(node, YamlMapping):
+            node.duplicate_keys.pop(parts[-1], None)
         node[parts[-1]] = value
         _prune_dotted_spellings(doc, parts)
     for dotted in remove:
@@ -216,6 +230,8 @@ def _remove_legacy_trust_keys(doc: dict[str, Any], old_keys: set[str]) -> None:
 
 def _remove_dotted(node: dict[str, Any], parts: list[str]) -> None:
     head, *rest = parts
+    if isinstance(node, YamlMapping):
+        node.duplicate_keys.pop(head, None)
     if not rest:
         node.pop(head, None)
         return
@@ -237,6 +253,8 @@ def _prune_dotted_spellings(node: dict[str, Any], parts: list[str], start: int =
     """
     for end in range(start + 1, len(parts) + 1):
         name = ".".join(parts[start:end])
+        if isinstance(node, YamlMapping):
+            node.duplicate_keys.pop(name, None)
         if name not in node:
             continue
         here_pure = pure and end - start == 1

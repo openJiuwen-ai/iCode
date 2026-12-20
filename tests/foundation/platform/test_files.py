@@ -19,6 +19,7 @@ from unittest.mock import Mock
 import pytest
 
 from chrys.foundation.platform import files
+from tests.support.waiting import ENGINE_TURN_TIMEOUT
 from tests.support.windows_replace import briefly_held_unlink, briefly_locked_rename
 
 
@@ -729,6 +730,29 @@ def test_atomic_owner_only_write_cleans_secure_temp_on_failure(
     assert list(tmp_path.glob(".artifact.json.*.tmp")) == []
 
 
+def test_windows_checkpoint_verification_failure_preserves_previous_file(tmp_path, monkeypatch):
+    target = tmp_path / "session.json"
+    target.write_bytes(b"previous")
+    temp = tmp_path / "pending"
+    monkeypatch.setattr(files, "_is_windows", lambda: True)
+    monkeypatch.setattr(
+        files, "_create_windows_owner_only_temp", lambda _: (os.open(temp, os.O_CREAT | os.O_WRONLY), temp)
+    )
+    checked = []
+
+    def fail_verification(path, *, read):
+        checked.append(path)
+        raise files.SecureFileError("verification failed")
+
+    monkeypatch.setattr(files, "secure_open_owner_only", fail_verification)
+    monkeypatch.setattr(files, "_windows_secure_unlink", lambda path, identity: path.unlink(missing_ok=True))
+    with pytest.raises(files.SecureFileError, match="verification failed"):
+        files.atomic_write_text(target, "next", windows_user_owned=True)
+    assert checked == [temp]
+    assert target.read_bytes() == b"previous"
+    assert not temp.exists()
+
+
 def test_windows_atomic_write_cleanup_deletes_only_through_verified_handles(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
@@ -830,7 +854,12 @@ def test_darwin_secure_open_rejects_files_with_extended_acls(tmp_path) -> None:
     files.atomic_write_owner_only_bytes(target, b"secret")
 
     # Mode bits stay 0600, but the ACL grants another principal read access.
-    subprocess.run(["/bin/chmod", "+a", "everyone allow read", str(target)], check=True)
+    subprocess.run(
+        ["/bin/chmod", "+a", "group:everyone allow read", str(target)],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        timeout=ENGINE_TURN_TIMEOUT,
+    )
     assert stat.S_IMODE(os.stat(target).st_mode) == 0o600
 
     with pytest.raises(files.SecureFileError, match="ACL"):
@@ -841,7 +870,12 @@ def test_darwin_secure_open_rejects_files_with_extended_acls(tmp_path) -> None:
 def test_darwin_created_secure_files_strip_inherited_acls(tmp_path) -> None:
     shared = tmp_path / "shared"
     shared.mkdir(mode=0o700)
-    subprocess.run(["/bin/chmod", "+a", "everyone allow read,file_inherit", str(shared)], check=True)
+    subprocess.run(
+        ["/bin/chmod", "+a", "group:everyone allow read,file_inherit", str(shared)],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        timeout=ENGINE_TURN_TIMEOUT,
+    )
 
     # secure_open create path: born with inherited entries, stripped before
     # verification; the reject-on-open reopen proves none survived.
@@ -863,7 +897,8 @@ def test_darwin_strip_inherited_acl_helpers_leave_nothing_to_inherit(tmp_path) -
     shared = tmp_path / "shared"
     shared.mkdir(mode=0o700)
     subprocess.run(
-        ["/bin/chmod", "+a", "everyone allow read,list,search,file_inherit,directory_inherit", str(shared)],
+        ["/bin/chmod", "+a", "group:everyone allow read,list,search,file_inherit,directory_inherit", str(shared)],
+        timeout=ENGINE_TURN_TIMEOUT,
         stdin=subprocess.DEVNULL,
         check=True,
     )
@@ -1103,6 +1138,24 @@ def test_windows_secure_open_share_mode_includes_delete_sharing() -> None:
     assert files.WINDOWS_SECURE_OPEN_SHARE_MODE & files._WINDOWS_SHARE_WRITE
 
 
+def test_windows_write_only_open_requests_attribute_access_without_read_data(tmp_path, monkeypatch) -> None:
+    target = tmp_path / "existing.jsonl"
+    create = Mock(return_value=123)
+    api = SimpleNamespace(
+        kernel32=SimpleNamespace(CreateFileW=create, GetFileInformationByHandleEx=Mock(return_value=True))
+    )
+    monkeypatch.setattr(files, "_windows_file_api", lambda: api)
+    monkeypatch.setattr(files, "_windows_final_path", lambda _api, _handle: files.ntpath.abspath(str(target)))
+    monkeypatch.setattr(files, "_windows_open_osfhandle", lambda _handle, _flags: 456)
+    monkeypatch.setattr(files, "verify_owner_only_fd", lambda _fd: None)
+
+    assert files._windows_secure_open(target, read=False, write=True, create=False, truncate=False, append=True) == 456
+
+    access = create.call_args.args[1]
+    assert access & 0x80  # FILE_READ_ATTRIBUTES
+    assert not access & 0x80000001  # GENERIC_READ and FILE_READ_DATA
+
+
 def test_windows_secure_open_owner_only_append_branch_maps_errors(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The Windows branch: create → ALREADY_EXISTS → open existing, both in append mode."""
     calls: list[dict[str, Any]] = []
@@ -1164,3 +1217,91 @@ def test_windows_secure_open_owner_only_append_propagates_other_errors(
     monkeypatch.setattr(files, "_windows_secure_open", fake_windows_secure_open)
     with pytest.raises(files.SecureFileError):
         files.secure_open_owner_only_append(tmp_path / "events.jsonl")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the POSIX parent walk")
+@pytest.mark.skipif(
+    os.environ.get("CHRYS_TEST_SANDBOX") == "1", reason="checks an unconfined process; this one is confined"
+)
+def test_an_unconfined_refusal_on_the_parent_walk_stays_a_refusal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The restart below the first refused directory is for a sandboxed process only."""
+    from chrys.foundation.platform import files
+
+    calls: list[str] = []
+
+    def refuse(absolute: Path, start: Path, flags: int) -> int:
+        calls.append(str(start))
+        raise PermissionError(13, "refused", str(start))
+
+    monkeypatch.setattr(files, "_walk_posix_parent", refuse)
+    monkeypatch.delenv("CHRYS_FILE_SANDBOX_INHERITED", raising=False)
+    with pytest.raises(PermissionError):
+        files._open_posix_parent(tmp_path / "a" / "f")
+    assert calls == ["/"]
+
+
+def test_windows_secure_open_owner_only_append_forwards_tighten_legacy_permissions(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[bool] = []
+
+    def fake_windows_secure_open(
+        path,
+        *,
+        read: bool,
+        write: bool,
+        create: bool,
+        truncate: bool = False,
+        append: bool = False,
+        verify_identity_only: bool = False,
+        legacy_import: bool = False,
+        tighten_legacy_permissions: bool = False,
+    ) -> int:
+        del path, read, write, truncate, append, verify_identity_only, legacy_import
+        calls.append(tighten_legacy_permissions)
+        if create:
+            raise files.SecureFileError(183, "exists")
+        return 5151
+
+    monkeypatch.setattr(files, "_is_windows", lambda: True)
+    monkeypatch.setattr(files, "_validate_link_free_parent", lambda _path: None)
+    monkeypatch.setattr(files, "_windows_secure_open", fake_windows_secure_open)
+
+    handle = files.secure_open_owner_only_append(tmp_path / "events.jsonl", tighten_legacy_permissions=True)
+    assert handle.fd == 5151
+    assert handle.created is False
+    assert calls == [False, True]
+
+
+@pytest.mark.parametrize(("ok", "flags", "expected"), [(True, 0, True), (True, 1, False), (False, 0, False)])
+def test_windows_directory_case_lookup_requires_affirmative_result(
+    monkeypatch: pytest.MonkeyPatch, ok: bool, flags: int, expected: bool
+) -> None:
+    def query(handle, info_class, buffer, _size):
+        assert (handle, info_class) == (42, 23)
+        buffer._obj.value = flags
+        return ok
+
+    kernel = Mock()
+    kernel.CreateFileW.return_value = 42
+    kernel.GetFileInformationByHandleEx.side_effect = query
+    monkeypatch.setattr(files, "_is_macos", lambda: False)
+    monkeypatch.setattr(files, "_is_windows", lambda: True)
+    monkeypatch.setattr(files, "_windows_file_api", lambda: SimpleNamespace(kernel32=kernel))
+    assert files.directory_ignores_case("folder") is expected
+    kernel.CloseHandle.assert_called_once_with(42)
+
+
+@pytest.mark.parametrize(("fstype", "expected"), [("exfat", False), ("apfs", True)])
+def test_unicode_lookup_matches_the_device_even_with_an_aliased_mount(monkeypatch, fstype, expected):
+    import psutil
+
+    mounts = [SimpleNamespace(fstype="apfs", mountpoint="/"), SimpleNamespace(fstype=fstype, mountpoint="/Volumes/USB")]
+    monkeypatch.setattr(files, "_is_macos", lambda: True)
+    monkeypatch.setattr(psutil, "disk_partitions", lambda **_: mounts)
+    fake_os = Mock(wraps=os)
+    fake_os.stat.side_effect = lambda path: SimpleNamespace(st_dev=1 if path == "/" else 2)
+    monkeypatch.setattr(files, "os", fake_os)
+    assert files.directory_normalizes_unicode("/Volumes/usb/project") is expected

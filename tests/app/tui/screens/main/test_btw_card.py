@@ -139,7 +139,7 @@ async def test_one_page_shows_question_over_answer_as_chat_messages_and_keeps_cl
         assert close.region.y == panel.content_region.y == panel.region.y + 1
         assert page.region.y == close.region.y + 1
         # The composer owns the rows under the thread's page, inside the same card.
-        assert page.region.bottom == panel.query_one("#btw-input-row").region.y - 1
+        assert page.region.bottom == panel.query_one("#btw-input-row").region.y
         assert page.region.bottom < panel.content_region.bottom
         controls = panel.query_one("#btw-history-controls")
         row = app.screen._compositor.render_strips()[close.region.y].text
@@ -697,7 +697,7 @@ async def test_closing_while_a_failed_answer_is_taken_away_lets_its_finish_retur
 
 
 @pytest.mark.parametrize("size", [(60, 32), (80, 32)])
-@pytest.mark.parametrize("outcome", ["waiting", "failed", "answer", "record"])
+@pytest.mark.parametrize("outcome", ["failed", "answer", "record"])
 @pytest.mark.parametrize("long_question", [False, True])
 async def test_wrapped_chinese_question_reveals_output_after_layout_settles(
     tmp_path: Path, size: tuple[int, int], outcome: str, long_question: bool
@@ -719,20 +719,20 @@ async def test_wrapped_chinese_question_reveals_output_after_layout_settles(
                 # The notice lands on the geometry a resize leaves, as it would after one.
                 await resize_when_settled(pilot, *size)
                 panel.fail("shown")
-            elif outcome == "answer":
+            else:
+                # Check both stages of the same question at this size.
+                thinking = panel.query_one(BtwThinking)
+                assert _in_view(page, thinking), (
+                    page.scroll_y,
+                    thinking.virtual_region,
+                    page.scrollable_content_region,
+                )
+                assert (page.scroll_y > 0) == long_question
                 await panel.finish("shown", "完整回答。")
         await wait_for(lambda: screen_is_settled(app, app.screen), pilot=pilot)
-        target = panel.query_one(
-            BtwThinking if outcome == "waiting" else "#btw-error" if outcome == "failed" else BtwAnswer
-        )
-        if outcome == "waiting":
-            # The interim row keeps reveal's anchoring: its first row stays in view.
-            assert _in_view(page, target), (page.scroll_y, target.virtual_region, page.scrollable_content_region)
-            assert (page.scroll_y > 0) == long_question
-        else:
-            # Terminal content lands on its own end, wherever its reader was.
-            assert target.display
-            assert _lands_on_its_bottom(page, target)
+        target = panel.query_one("#btw-error" if outcome == "failed" else BtwAnswer)
+        assert target.display
+        assert _lands_on_its_bottom(page, target)
 
 
 async def test_a_repeated_completion_shows_one_answer(tmp_path: Path) -> None:

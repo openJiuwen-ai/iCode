@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -14,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 from chrys.foundation.events.types import (
     ApprovalCancelled,
@@ -37,6 +39,7 @@ from chrys.foundation.models.execution_validity import (
     PassExecutionBinding,
 )
 from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.paths import resolve_workspace_path
 from chrys.foundation.tool_approval import declares_requires_approval
 from chrys.foundation.tool_kinds import (
@@ -48,8 +51,10 @@ from chrys.foundation.tool_kinds import (
 )
 from chrys.foundation.trajectory.context import side_call_scope
 from chrys.foundation.trajectory.envelope import ActorRole
+from chrys.foundation.trajectory.ids import new_analytics_id
+from chrys.foundation.trajectory.metadata import read_operation_id
 from chrys.foundation.util.abandonable import run_abandonable
-from chrys.foundation.util.once_close import finish_close
+from chrys.foundation.util.once_close import OnceClose, finish_close
 from chrys.kernel.middleware import FunctionMiddleware
 from chrys.service.agent_middleware._metadata_keys import (
     _APPROVAL_ATTEMPT_KEY,
@@ -61,17 +66,20 @@ from chrys.service.agent_middleware._metadata_keys import (
     _SHORT_ID_LEN,
 )
 from chrys.service.agent_middleware.control.approval_hooks import await_approval_with_hooks
-from chrys.service.agent_middleware.control.hook_commit import commit_tool_execution
+from chrys.service.agent_middleware.control.hook_commit import prepare_and_commit_tool_execution
 from chrys.service.agent_middleware.events.hook_dispatch import (
     apply_before_tool_hooks,
     get_call_id,
     get_tool_invocation_order,
 )
+from chrys.service.approval.actions import BASELINE_TOOLS
 from chrys.service.approval.arbitration import ApprovalDecisionArbiter, ApprovalJudgeInput
 from chrys.service.approval.correlation import OneShotCorrelation
 from chrys.service.approval.evidence import build_local_approval_evidence
 from chrys.service.approval.lifecycle import ApprovalAttempt
 from chrys.service.approval.policy import ApprovalMode
+from chrys.service.approval.prejudge_v2 import Policy, Route, load_policy, route
+from chrys.service.approval.prejudge_v2.execution import isolated_shell_call, prepare_shell, supports_isolated_launch
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding, PreparedReuse
 from chrys.service.approval.safety_classifier import (
     ShellReviewReason,
@@ -79,8 +87,10 @@ from chrys.service.approval.safety_classifier import (
     shell_arg_review_reason,
     target_may_access_sensitive_data,
 )
+from chrys.service.sandbox import tool_calls
 from chrys.service.tools.approval_targets import ApprovedTargets, approved_targets
 from chrys.service.tools.builtins.filesystem import FilesystemTools
+from chrys.service.tools.builtins.shell import ShellTools
 from chrys.service.tools.result_metadata import tool_error
 from chrys.service.trajectory.approvals import ApprovalTrace
 from chrys.service.trajectory.tools import tool_operation_id
@@ -93,6 +103,35 @@ _REMEMBER_FAILED = msg(
 _GITDIR_POINTER_PREFIX = "gitdir:"
 
 _log = logging.getLogger(__name__)
+_prejudge_logger = logging.getLogger(__name__ + ".prejudge")
+
+
+@dataclass(frozen=True, slots=True)
+class _PrejudgeSnapshot:
+    policy: Policy
+
+
+# Main, sub-agent and workflow middleware sharing an EventBus use one
+# snapshot. The TUI retains its bus across /new; weak keys release the
+# snapshot when the owning application/session host is gone.
+_session_prejudge_policies: WeakKeyDictionary[EventBus, _PrejudgeSnapshot] = WeakKeyDictionary()
+
+
+def _session_prejudge_policy(
+    event_bus: EventBus, mode: ApprovalMode, *, report_shadow_failure: bool = False
+) -> _PrejudgeSnapshot:
+    if mode is ApprovalMode.BYPASS:
+        # No policy validation, imports or shadow observation in BYPASS.
+        # Delay the first snapshot until the session enters MANUAL/AUTO.
+        return _PrejudgeSnapshot(Policy("off", "", ()))
+    cached = _session_prejudge_policies.get(event_bus)
+    if cached is None:
+        path = get_platform().config_dir / "prejudge.yaml"
+        policy = load_policy(path, report_shadow_failure=True) if report_shadow_failure else load_policy(path)
+        cached = _PrejudgeSnapshot(policy)
+        _session_prejudge_policies[event_bus] = cached
+    return cached
+
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -107,6 +146,11 @@ if TYPE_CHECKING:
     from chrys.service.approval.reuse import Candidate
     from chrys.service.approval.turn_context import TurnContextHolder
     from chrys.service.hooks.manager import HookManager
+
+
+def _args_digest(args: object) -> str:
+    payload = json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
 
 
 def _path_is_at_or_under(path: str, parent: str) -> bool:
@@ -243,6 +287,8 @@ class ApprovalRetrySnapshot:
     """Approval decisions that predate one retryable Agent.run attempt."""
 
     decisions: tuple[dict[str, str], ...]
+    guidance_turn: str | None = None
+    guidance_refs: tuple[str | None, ...] = ()
 
 
 class InvocationPublisher(Protocol):
@@ -315,23 +361,37 @@ class ApprovalMiddleware(FunctionMiddleware):
         extension_hooks: ExtensionToolHooks | None = None,
         inherited_context: InheritedApprovalContext | None = None,
         ask_user_registry: AskUserEvidenceRegistry | None = None,
+        sandbox_can_request: bool = True,
     ) -> None:
         from chrys.service.approval.turn_context import TurnContextHolder
 
+        # Share the trusted snapshot for this EventBus, including /new in
+        # the TUI. BYPASS does not need to load or validate the policy.
+        self._prejudge_snapshot = _session_prejudge_policy(event_bus, approval_mode)
         self._policy = approval_policy
         self._extension_hooks = extension_hooks
         self._reuse = reuse
         self._inherited_context = inherited_context
         self._ask_user_registry = ask_user_registry
+        self._guard_can_request = sandbox_can_request
         self._publisher: InvocationPublisher | None = None
         self._pass_binding: PassExecutionBinding | None = None
+        self._guard_validity: contextvars.ContextVar[ExecutionValidity | None] = contextvars.ContextVar(
+            "guard_execution_validity", default=None
+        )
+        self._guard_mode: contextvars.ContextVar[ApprovalMode | None] = contextvars.ContextVar(
+            "guard_approval_mode", default=None
+        )
         self._fallback_commit_tasks = CommitTaskGroup()
+        self._close_once = OnceClose(self._close_owned)
         self._bus = event_bus
         self._session_id = session_id
         self._tool_kinds: dict[str, str] = tool_kinds or {}
         self._caller_name = caller_name
         self._decisions: list[dict[str, str]] = []
         self._turn_context = turn_context or TurnContextHolder()
+        self._guidance_turn: str | None = None
+        self._guidance_refs: list[str | None] = []
         self._approval_mode = approval_mode
         self._allow_git_writes = allow_git_writes
         self._approval_judge = approval_judge
@@ -351,6 +411,7 @@ class ApprovalMiddleware(FunctionMiddleware):
             ApprovalRoots.resolve([workspace_cwd] if workspace_cwd else None, None).workspace
         )
         self._session_archive_read_roots: list[str] = list(resolved.archive)
+        self._guard_calls = tool_calls.attach(self)
 
     def bind_publisher(self, publisher: InvocationPublisher | None) -> None:
         """Bind future tool callbacks; in-flight approvals retain their publisher."""
@@ -359,6 +420,32 @@ class ApprovalMiddleware(FunctionMiddleware):
     def bind_pass(self, binding: PassExecutionBinding | None) -> None:
         """Bind the active pass's fixed validity and commit-task scope; cleared when the pass ends."""
         self._pass_binding = binding
+
+    def bind_guidance(self, turn_id: str, refs: list[str | None]) -> None:
+        self._guidance_turn = turn_id
+        self._guidance_refs = refs
+
+    def consume_guidance(self, item_id: str | None) -> None:
+        if item_id not in self._guidance_refs:
+            self._guidance_refs.append(item_id)
+
+    def _authorization(
+        self, context: FunctionInvocationContext, action: dict | None, source: str, outcome: str
+    ) -> dict[str, Any]:
+        origin = read_operation_id(context.metadata) or new_analytics_id()
+        return {
+            "schema_version": 1,
+            "origin_evidence_id": origin,
+            "origin_session_id": self._session_id or (self._reuse.session_id if self._reuse else None),
+            "call_id": context.metadata.get("call_id"),
+            "turn_id": self._guidance_turn,
+            "user_message_refs": list(self._guidance_refs),
+            "decision_source": source,
+            "decision": outcome,
+            "proposed_action": action,
+            "approved_action": action if outcome == "approved" else None,
+            "arguments_modified": False,
+        }
 
     def set_user_message(self, text: str) -> None:
         """Store the current user message for inclusion in approval requests."""
@@ -388,13 +475,35 @@ class ApprovalMiddleware(FunctionMiddleware):
     def _user_messages(self) -> list[str]:
         return self._turn_context.user_messages
 
-    def set_approval_mode(self, mode: ApprovalMode) -> None:
+    def set_approval_mode(self, mode: ApprovalMode) -> Path | None:
         """Update the active approval mode.
 
         Only affects subsequent tool calls — in-flight requests keep the
         mode they were created with.
         """
+        previous = self._approval_mode
         self._approval_mode = mode
+        if previous is ApprovalMode.BYPASS and mode is not ApprovalMode.BYPASS:
+            # A policy error must never retain BYPASS or prevent propagation
+            # to child/workflow middleware. Cache a disabled structured
+            # policy and keep the independent ordinary approval path.
+            try:
+                self._prejudge_snapshot = _session_prejudge_policy(self._bus, mode, report_shadow_failure=True)
+            except Exception as exc:
+                self._prejudge_snapshot = _PrejudgeSnapshot(Policy("off", "", ()))
+                _session_prejudge_policies[self._bus] = self._prejudge_snapshot
+                path = get_platform().config_dir / "prejudge.yaml"
+                _prejudge_logger.error(
+                    "Cannot load Pre-Judge policy at %s (%s). Check its YAML and parser installation, then restart iCode.",
+                    path,
+                    type(exc).__name__,
+                )
+                return path
+        return None
+
+    @property
+    def _prejudge(self) -> Policy:
+        return self._prejudge_snapshot.policy
 
     @property
     def approval_mode(self) -> ApprovalMode:
@@ -413,26 +522,159 @@ class ApprovalMiddleware(FunctionMiddleware):
         context: FunctionInvocationContext,
         call_next: Callable[[], Awaitable[None]],
     ) -> None:
+        pass_binding = self._pass_binding
+        mode = self._approval_mode
+        validity = pass_binding.validity if pass_binding is not None else ALWAYS_VALID
+        validity.require_valid()
         evidence = build_local_approval_evidence(
             context,
             ask_user_registry=self._ask_user_registry,
             inherited_context=self._inherited_context,
         )
         token = current_approval_evidence.set(evidence)
+        guard_token = self._guard_validity.set(validity)
+        mode_token = self._guard_mode.set(mode)
         try:
-            await self._process_with_evidence(context, call_next, evidence)
+            await self._guard_calls.run(
+                context, lambda: self._process_with_evidence(context, call_next, evidence, pass_binding, mode)
+            )
         finally:
+            self._guard_mode.reset(mode_token)
+            self._guard_validity.reset(guard_token)
             current_approval_evidence.reset(token)
+
+    # ── chrys.service.sandbox.tool_calls.ToolCallHost: what the guard may use ──
+
+    @property
+    def session_id(self) -> str | None:
+        return self._session_id
+
+    @property
+    def workspace_roots(self) -> list[str]:
+        return self._workspace_roots
+
+    @property
+    def workspace_cwd(self) -> str | None:
+        return self._workspace_cwd
+
+    @property
+    def execution_validity(self) -> ExecutionValidity:
+        """The fixed owner of this call, even if the middleware binds a later pass."""
+        captured = self._guard_validity.get()
+        if captured is not None:
+            return captured
+        return self._pass_binding.validity if self._pass_binding is not None else ALWAYS_VALID
+
+    @property
+    def can_request(self) -> bool:
+        return self._guard_can_request
+
+    def tool_kind(self, context: FunctionInvocationContext) -> str:
+        return get_tool_kind(context.function) or self._tool_kinds.get(context.function.name, "")
+
+    def tool_call_id(self, context: FunctionInvocationContext) -> str:
+        return get_call_id(context)
+
+    def may_ask(self) -> bool:
+        mode = self._guard_mode.get()
+        return (self._approval_mode if mode is None else mode) is ApprovalMode.MANUAL
+
+    def user_messages(self) -> list[str]:
+        return self._turn_context.user_messages
+
+    async def publish(self, event: Event) -> None:
+        await self._bus.publish(event)
+
+    def refuse(self, context: FunctionInvocationContext, message: str) -> None:
+        context.metadata[_APPROVAL_REJECTED_KEY] = True
+        context.metadata[_REJECTION_SOURCE_KEY] = "sandbox"
+        context.metadata[_REJECTION_MESSAGE_KEY] = message.removeprefix("Error: ")
+        context.result = message
+
+    async def ask(
+        self, context: FunctionInvocationContext, *, path: str, tool_name: str, kind: str, intent: str, offer: Any
+    ) -> ApprovalResponse | None:
+        """Ask once for sandbox access, with the originating execution's validity.
+
+        Access approval does not approve the tool itself. The backend must apply
+        its grant synchronously after the answer, checking the same validity;
+        ordinary approval and the shared execution commit still follow.
+        """
+        validity = self.execution_validity
+        validity.require_valid()
+        if not self.can_request or not self.may_ask():
+            return None
+        request_id = uuid4().hex[:_SHORT_ID_LEN]
+        attempt = ApprovalAttempt(validity=validity)
+        ended_by: BaseException | None = None
+        correlation: OneShotCorrelation[ApprovalResponse] | None = None
+
+        def accept(event: ApprovalResponse) -> bool:
+            accepted = (
+                attempt.try_accept_no_preview(event)
+                if event.no_preview
+                else attempt.try_accept_decision(event, by_user=True)
+            )
+            if not accepted and attempt.is_expired and correlation is not None and not correlation.future.done():
+                correlation.future.cancel()
+            return accepted
+
+        try:
+            correlation = OneShotCorrelation(self._bus, ApprovalResponse, request_id=request_id, accept=accept)
+            async with correlation:
+                if not attempt.try_start_publish():
+                    validity.require_valid()
+                    raise asyncio.CancelledError("sandbox approval no longer pending")
+                await self._bus.publish(
+                    ApprovalRequest(
+                        request_id=request_id,
+                        call_id=get_call_id(context),
+                        tool_name=tool_name,
+                        # Not a tool: no kind that overrides, hooks or remembered answers key on.
+                        tool_kind="",
+                        presentation_kind=kind,
+                        args={"path": path, "tool": tool_name},
+                        intent_summary=intent,
+                        session_id=self._session_id,
+                        caller_name=self._caller_name,
+                        user_message=self._user_message,
+                        workspace_roots=list(self._workspace_roots),
+                        workspace_cwd=self._workspace_cwd or "",
+                        reuse_offer=offer,
+                    )
+                )
+                validity.require_valid()
+                response = await correlation.future
+            # Unsubscribing is also an await boundary. No stale decision may
+            # escape it, even if a new pass has since bound this middleware.
+            validity.require_valid()
+            if attempt.no_preview or attempt.unanswered:
+                return None
+            if response.approved and not attempt.try_commit_remember():
+                validity.require_valid()
+                raise asyncio.CancelledError("sandbox approval cannot commit a grant")
+            return response
+        except BaseException as exc:
+            ended_by = exc
+            raise
+        finally:
+            try:
+                if attempt.try_claim_cancel_publish():
+                    await self._publish_abandoned(
+                        request_id, ended_by=ended_by if ended_by is not None else asyncio.CancelledError()
+                    )
+            finally:
+                attempt.close()
 
     async def _process_with_evidence(
         self,
         context: FunctionInvocationContext,
         call_next: Callable[[], Awaitable[None]],
         evidence: ApprovalEvidence,
+        pass_binding: PassExecutionBinding | None,
+        mode: ApprovalMode,
     ) -> None:
         publisher = self._publisher
-        mode = self._approval_mode
-        pass_binding = self._pass_binding
         validity = pass_binding.validity if pass_binding is not None else ALWAYS_VALID
         validity.require_valid()
 
@@ -493,9 +735,84 @@ class ApprovalMiddleware(FunctionMiddleware):
                 for target in file_targets.files or ()
             )
 
+        from chrys.foundation.tool_call_context import get_tool_context
+
         policy_requires_approval = self._policy.should_require_approval(
-            tool_name, tool_kind, tool_requires_approval=declares_requires_approval(context.function)
+            tool_name,
+            tool_kind,
+            tool_requires_approval=declares_requires_approval(context.function),
+            managed=bool((get_tool_context(context.function) or {}).get("plugin_binding")),
         )
+        prepared_shell = None
+        prejudge_mode = self._prejudge.mode
+        prejudge_scoped = tool_kind == KIND_SHELL and prejudge_mode != "off" and mode is not ApprovalMode.BYPASS
+        if prejudge_scoped:
+            cmd = parsed_args.get("command")
+            if isinstance(cmd, str) and cmd:
+                # ShellTools assigns the actual launched shell's name to its
+                # FunctionTool, including a deliberately selected Git Bash.
+                # The user's $SHELL is not necessarily the executed dialect.
+                try:
+                    observed = route(cmd, tool_name, self._prejudge)
+                    sensitive = shell_review is ShellReviewReason.SENSITIVE_TARGET or observed.sensitive
+                    if prejudge_mode == "enforce":
+                        if sensitive:
+                            shell_review = ShellReviewReason.SENSITIVE_TARGET
+                        elif observed.unresolved_carrier:
+                            shell_review = ShellReviewReason.UNRESOLVED_SYNTAX
+                    reason = observed.reason_code
+                    if sensitive:
+                        reason = "sensitive_target"
+                    elif observed.route is Route.ALLOW:
+                        if shell_review is not None:
+                            reason = shell_review.value
+                        elif not policy_requires_approval or dev_sub_agent_review:
+                            reason = "ordinary_policy"
+                        elif not isinstance(context.arguments, dict):
+                            reason = "unsupported_arguments"
+                        elif (
+                            not isinstance(shell_tool := context.function.bound_instance, ShellTools)
+                            or shell_tool.shell.name != tool_name
+                            or not shell_tool.uses_host_shell
+                            or not supports_isolated_launch(shell_tool.shell)
+                        ):
+                            reason = "unsupported_shell_configuration"
+                        else:
+                            prepared_shell = prepare_shell(
+                                shell_tool.shell,
+                                cmd,
+                                observed.executables,
+                                tuple(self._workspace_roots),
+                                validity=validity,
+                            )
+                            if prepared_shell is None:
+                                reason = "untrusted_launch_context"
+                    _prejudge_logger.info(
+                        "%s route=%s reason=%s policy=%s digest=%s rules=%s spans=%s "
+                        "policy_candidate=%s decoded_sensitive_target=%s unresolved_carrier=%s",
+                        prejudge_mode,
+                        Route.ALLOW if prepared_shell is not None else Route.DEFER,
+                        reason,
+                        observed.policy_id,
+                        observed.analysis_digest,
+                        observed.matched_rule_ids,
+                        observed.matched_node_spans,
+                        observed.policy_candidate,
+                        "true" if observed.decoded_sensitive_target else "false",
+                        "true" if observed.unresolved_carrier else "false",
+                    )
+                except Exception as exc:
+                    prepared_shell = None
+                    # Exceptions from source processing can embed the full command.
+                    _prejudge_logger.warning(
+                        "%s pre-judge evaluation failed (%s); deferring", prejudge_mode, type(exc).__name__
+                    )
+            else:
+                _prejudge_logger.info(
+                    "%s route=defer reason=no_command_text policy=%s", prejudge_mode, self._prejudge.policy_id
+                )
+            if prejudge_mode == "shadow":
+                prepared_shell = None
         if (
             not policy_requires_approval
             and not dev_sub_agent_review
@@ -507,6 +824,28 @@ class ApprovalMiddleware(FunctionMiddleware):
             validity.require_valid()
             with approved_targets(file_targets) if file_targets is not None else contextlib.nullcontext():
                 await call_next()
+            return
+
+        if prepared_shell is not None:
+            validity.require_valid()
+            token = isolated_shell_call.set(prepared_shell)
+            try:
+                await call_next()
+            finally:
+                prepared_shell.active = False
+                isolated_shell_call.reset(token)
+                # The final hook gate can refuse the call, and a pass can expire
+                # after that gate while the Shell prepares to launch.
+                if prepared_shell.issued:
+                    self._decisions.append(
+                        _decision(
+                            request_id="",
+                            tool_name=tool_name,
+                            status="prejudge_approved",
+                            call_id=call_id,
+                            tool_order=tool_order,
+                        )
+                    )
             return
 
         # Auto-approve only commands the approval-safe classifier can turn into
@@ -552,15 +891,21 @@ class ApprovalMiddleware(FunctionMiddleware):
                 )
             if git_write:
                 validity.require_valid()
-                self._decisions.append(
-                    _decision(
-                        request_id="",
-                        tool_name=tool_name,
-                        status="auto_approved",
-                        call_id=call_id,
-                        tool_order=tool_order,
-                    )
+                decision = _decision(
+                    request_id="", tool_name=tool_name, status="auto_approved", call_id=call_id, tool_order=tool_order
                 )
+                if self._reuse is not None and tool_name in BASELINE_TOOLS:
+                    action = await run_abandonable("icode-write-observation", self._reuse.action, context)
+                    validity.require_valid()
+                    observed = (
+                        self._reuse.observation(action)
+                        if action and file_targets is not None and file_targets.files == (action.target,)
+                        else None
+                    )
+                    if observed is not None:
+                        decision["baseline_action"] = json.dumps(observed)
+                    decision["authorization"] = json.dumps(self._authorization(context, observed, "auto", "approved"))
+                self._decisions.append(decision)
                 with approved_targets(file_targets):
                     await call_next()
                 return
@@ -619,15 +964,22 @@ class ApprovalMiddleware(FunctionMiddleware):
             reusable = shell_review is None and not (sensitive_filesystem_read or sensitive_filesystem_write)
             reuse = await asyncio.to_thread(binding.prepare, context, reusable=reusable, targets=file_targets)
             validity.require_valid()
-            if reuse.grant_ids:
+            if reuse.grant_ids or reuse.baseline_ids:
                 decision = _decision(
                     request_id="",
                     tool_name=tool_name,
-                    status="reuse_approved",
+                    status="baseline_approved" if reuse.baseline_ids else "reuse_approved",
                     call_id=call_id,
                     tool_order=tool_order,
                 )
-                decision["grant_ids"] = json.dumps(reuse.grant_ids)
+                if reuse.baseline_ids:
+                    decision["baseline_ids"] = json.dumps(reuse.baseline_ids)
+                    decision["baseline_action"] = json.dumps(reuse.observation)
+                    decision["authorization"] = json.dumps(
+                        self._authorization(context, reuse.observation, "baseline", "approved")
+                    )
+                else:
+                    decision["grant_ids"] = json.dumps(reuse.grant_ids)
                 self._decisions.append(decision)
                 with approved_targets(reuse.targets):
                     await call_next()
@@ -659,6 +1011,13 @@ class ApprovalMiddleware(FunctionMiddleware):
             status="approval_pending",
             call_id=call_id,
             tool_order=tool_order,
+        )
+        if reuse is not None and reuse.observation is not None:
+            decision["baseline_action"] = json.dumps(reuse.observation)
+        authorization = (
+            self._authorization(context, reuse.observation if reuse else None, "unknown", "pending")
+            if self._reuse is not None and tool_name in BASELINE_TOOLS
+            else None
         )
         # Keep this dict in _decisions and mutate it after the approval
         # response so list order stays tied to invocation order, not response
@@ -781,6 +1140,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                                     approved_value=ApprovalResponse(
                                         request_id=request_id,
                                         approved=True,
+                                        outcome="judge",
                                         session_id=self._session_id,
                                     ),
                                     log_dir=self._approval_log_dir,
@@ -839,18 +1199,38 @@ class ApprovalMiddleware(FunctionMiddleware):
             if not attempt.decided:
                 raise asyncio.CancelledError("approval attempt was not validly decided")
 
-            approved = response.approved
-            # Only a person's own answer can remember an approval, never the judge's.
-            remember_choice = response.remember_choice if approved and correlation.resolved_by_event else ""
+            # A frontend event can also close an unanswered wait. It denies this
+            # call without supplying a preference or permission to remember.
+            approved = response.approved and not attempt.unanswered
+            remember_choice = response.remember_choice if approved and response.outcome == "user" else ""
             reason = response.reason.strip()
-            modified_args = response.modified_args
+            modified_args = None if attempt.unanswered else response.modified_args
             attempt.set_resolution_details(reason=reason, arguments_modified=bool(modified_args))
+            if modified_args:
+                decision["arguments_modified"] = "true"
+            if authorization is not None:
+                authorization.update(
+                    decision_source=response.outcome,
+                    decision="interrupted" if attempt.unanswered else "approved" if approved else "rejected",
+                    arguments_modified=bool(modified_args),
+                    approved_action=authorization["proposed_action"] if approved else None,
+                )
+                if modified_args and approved and binding is not None:
+                    accepted = {**parsed_args, **modified_args}
+                    action = binding.action(context, arguments=accepted)
+                    authorization.update(
+                        approved_action=binding.observation(action) if action else None,
+                        proposed_args_sha256=_args_digest(parsed_args),
+                        approved_args_sha256=_args_digest(accepted),
+                    )
+                decision["authorization"] = json.dumps(authorization)
 
             if approved:
                 if modified_args:
                     context.arguments = {**parsed_args, **modified_args}
                     if fs_writer is not None and context.arguments.get("path") == request_args.get("path"):
                         context.arguments["path"] = parsed_args.get("path")
+                    approved_edit_snapshot = json.dumps(context.arguments, sort_keys=True, default=str)
                     if not attempt.try_start_hook("modified_args"):
                         validity.require_valid()
                         raise asyncio.CancelledError("approval attempt cannot start modified-args hook")
@@ -877,8 +1257,24 @@ class ApprovalMiddleware(FunctionMiddleware):
                         extension_hooks=self._extension_hooks,
                     )
                     validity.require_valid()
-                    # Hooks may have rewritten args further — capture the final form.
+                    # A post-confirmation Hook mutation invalidates the human's
+                    # argument approval. Finalize the upstream attempt as blocked
+                    # before publishing any edited arguments or committing execution.
                     final_args = context.arguments if isinstance(context.arguments, dict) else modified_args
+                    if (
+                        not hook_blocked
+                        and self._prejudge.mode == "enforce"
+                        and tool_kind == KIND_SHELL
+                        and json.dumps(final_args, sort_keys=True, default=str) != approved_edit_snapshot
+                    ):
+                        attempt.finalize_blocked("post_approval_hook_blocked")
+                        decision["status"] = "hook_rewrite_rejected"
+                        decision.pop("modified_args", None)
+                        context.metadata[_APPROVAL_REJECTED_KEY] = True
+                        context.metadata[_REJECTION_SOURCE_KEY] = "approval_invalidated"
+                        context.metadata[_REJECTION_MESSAGE_KEY] = "Tool arguments changed after approval."
+                        context.result = "Error: Tool arguments changed after approval; submit a new approval request."
+                        return
                     context.metadata[_APPROVAL_MODIFIED_ARGS_KEY] = final_args
                     if call_id and isinstance(final_args, dict):
                         if publisher is None:
@@ -944,7 +1340,12 @@ class ApprovalMiddleware(FunctionMiddleware):
                 if not has_hook_commit_gate:
                     # Standalone middleware chain without HookCommitMiddleware:
                     # commit execution synchronously right before call_next.
-                    if commit_tool_execution(context, validity=validity, require_hook_operation=False) is not None:
+                    if (
+                        await prepare_and_commit_tool_execution(
+                            context, validity=validity, require_hook_operation=False
+                        )
+                        is not None
+                    ):
                         return
                 else:
                     validity.require_valid()
@@ -957,6 +1358,12 @@ class ApprovalMiddleware(FunctionMiddleware):
                 # Set metadata flag so ToolEventMiddleware can detect rejection
                 # without string matching (decoupled from the user-facing message).
                 context.metadata[_APPROVAL_REJECTED_KEY] = True
+                if attempt.unanswered:
+                    message = reason or "Approval request ended without a decision."
+                    context.metadata[_REJECTION_SOURCE_KEY] = "approval_unanswered"
+                    context.metadata[_REJECTION_MESSAGE_KEY] = message
+                    context.result = f"Error: {message}"
+                    return
                 message = "Tool execution was rejected by user."
                 if reason:
                     message = f"{message} User reason: {reason}"
@@ -1024,12 +1431,38 @@ class ApprovalMiddleware(FunctionMiddleware):
 
     async def close(self) -> None:
         """Drain any pending remember writes and release EventBus subscriptions."""
+        await self._close_once()
+
+    async def _close_owned(self) -> None:
+        errors: list[BaseException] = []
         try:
-            if self._pass_binding is not None and self._pass_binding.commit_tasks is not None:
-                await self._pass_binding.commit_tasks.drain()
-            await self._fallback_commit_tasks.drain()
-        finally:
+            self._guard_calls.close()
+        except BaseException as exc:
+            errors.append(exc)
+        groups = [self._fallback_commit_tasks]
+        if self._pass_binding is not None and self._pass_binding.commit_tasks is not None:
+            groups.insert(0, self._pass_binding.commit_tasks)
+        for group in groups:
+            try:
+                await group.drain()
+            except BaseException as exc:
+                errors.append(exc)
+        try:
             await self._approval_arbiter.close()
+        except BaseException as exc:
+            errors.append(exc)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise BaseExceptionGroup("Approval cleanup failed", errors)
+
+    def prepare_workspace_activation(self) -> Callable[[], None]:
+        """Prepare the frontend's workspace handoff without changing the running session."""
+        return self._guard_calls.prepare_workspace_activation()
+
+    def end_turn(self) -> None:
+        """Revoke temporary access when the logical turn ends, without clearing its decisions."""
+        self._guard_calls.end_turn()
 
     def drain_decisions(self) -> list[dict[str, str]]:
         """Return and clear collected approval decisions."""
@@ -1039,14 +1472,19 @@ class ApprovalMiddleware(FunctionMiddleware):
 
     def snapshot_retry_state(self) -> ApprovalRetrySnapshot:
         """Capture completed decisions that must survive a later retry."""
-        return ApprovalRetrySnapshot(tuple(dict(decision) for decision in self._decisions))
+        return ApprovalRetrySnapshot(
+            tuple(dict(decision) for decision in self._decisions), self._guidance_turn, tuple(self._guidance_refs)
+        )
 
     def restore_retry_state(self, snapshot: ApprovalRetrySnapshot) -> None:
         """Drop failed-attempt decisions while preserving the prior baseline."""
         self._decisions = [dict(decision) for decision in snapshot.decisions]
+        if self._guidance_turn == snapshot.guidance_turn:
+            self._guidance_refs[:] = snapshot.guidance_refs
 
     def reset(self) -> None:
-        """Clear per-run state."""
+        """Clear per-run state; defensively expire any grants from a prior turn."""
+        self.end_turn()
         self._decisions.clear()
         # Keep the EventBus subscription alive across runs; close() owns resource teardown.
         self._approval_arbiter.clear()

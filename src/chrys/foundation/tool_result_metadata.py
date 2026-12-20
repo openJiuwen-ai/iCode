@@ -35,6 +35,41 @@ truncation would otherwise go unobserved.
 """
 
 
+tool_output_flags: ContextVar[set[str] | None] = ContextVar("tool_output_flags", default=None)
+"""Changes to the visible result, tracked only for a live execution observer."""
+
+
+TOOL_RESULT_FACTS_KEY = "_chrys_tool_result_facts"
+"""Per-result facts persisted on ``function_result`` contents for extension observers.
+
+A dict holding any of ``kind`` and ``target_binding_id`` (str), ``truncated`` and
+``withheld`` (bool). A fact that was never recorded is absent, never guessed.
+"""
+
+
+def merge_tool_result_facts(additional_properties: dict[str, Any], **facts: object) -> None:
+    """Record result facts first-write-wins; ``None`` and empty values record nothing."""
+    recorded = {key: value for key, value in facts.items() if value is not None and value != ""}
+    if not recorded:
+        return
+    existing = additional_properties.get(TOOL_RESULT_FACTS_KEY)
+    merged = dict(existing) if isinstance(existing, Mapping) else {}
+    for key, value in recorded.items():
+        merged.setdefault(key, value)
+    additional_properties[TOOL_RESULT_FACTS_KEY] = merged
+
+
+def read_tool_result_fact(additional_properties: object, key: str, kind: type) -> Any:
+    """Return one persisted result fact when present with the expected type, else None."""
+    if not isinstance(additional_properties, Mapping):
+        return None
+    facts = additional_properties.get(TOOL_RESULT_FACTS_KEY)
+    if not isinstance(facts, Mapping):
+        return None
+    value = facts.get(key)
+    return value if isinstance(value, kind) else None
+
+
 def record_payload_truncation(
     original_text: str,
     *,
@@ -46,6 +81,8 @@ def record_payload_truncation(
     *original_bytes* stands in for *original_text*'s size when the tool saw
     more output than it kept.
     """
+    if (flags := tool_output_flags.get()) is not None:
+        flags.add("truncated")
     observation = tool_payload_observation.get(None)
     if observation is None:
         return
@@ -225,7 +262,7 @@ LEGACY_ERROR_TEXT_TOOL_NAMES = frozenset(
 )
 """Known Chrys-owned tool names kept for old session replay compatibility."""
 
-REJECTION_ERROR_KINDS = frozenset({"approval_rejected", "hook_denied"})
+REJECTION_ERROR_KINDS = frozenset({"approval_rejected", "hook_denied", "sandbox_denied", "approval_invalidated"})
 """Structured failure kinds that represent rejected tool execution."""
 
 

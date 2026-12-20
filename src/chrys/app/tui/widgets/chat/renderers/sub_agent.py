@@ -73,6 +73,7 @@ from chrys.foundation.util.sub_agent_context import (
 if TYPE_CHECKING:
     from textual.app import ComposeResult
 
+    from chrys.foundation.events.types import CompactionSample
     from chrys.service.session.sub_agent_transcript import PersistedSubAgentTranscript
 
 _SUB_AGENT_TASK = msg("tui.tool_card.sub_agent.task", fallback="Task")
@@ -213,6 +214,8 @@ class SubAgentToolCall(BaseToolCard):
     activity; a dedicated details action opens :class:`AgentTranscriptSurface`
     in the existing modal, reusing the main-agent transcript renderers.
     """
+
+    REQUIRES_EAGER_MOUNT = True
 
     DEFAULT_CSS = """
     SubAgentToolCall {
@@ -899,6 +902,9 @@ class SubAgentToolCall(BaseToolCard):
             args={},
         )
         self._inner_tools[entry.call_id] = entry
+
+    def update_compaction(self, compaction_id: str, sample: CompactionSample) -> None:
+        self._transcript_journal.update_compaction(compaction_id, sample)
 
     def complete_compaction(
         self,

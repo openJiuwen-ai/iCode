@@ -7,6 +7,7 @@
 import logging
 from typing import Any, Literal
 
+from chrys.foundation.errors import format_exception_log_summary
 from chrys.foundation.platform.files import surrogate_safe_text
 
 logger = logging.getLogger(__name__)
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 class ChrysException(Exception):
     """Base exception for the Chrys kernel.
 
-    Automatically logs the message as debug.
+    Automatically logs exception types at debug level by default.
     """
 
     def __init__(
@@ -28,10 +29,15 @@ class ChrysException(Exception):
     ):
         """Create a ChrysException.
 
-        This emits a debug log (by default), with the inner_exception if provided.
+        The automatic log records types only. The exception still carries its
+        message for callers that intentionally present it.
         """
-        if log_level is not None:
-            logger.log(log_level, message, exc_info=inner_exception)
+        if log_level is not None and logger.isEnabledFor(log_level):
+            name = type(self).__name__
+            if inner_exception is not None:
+                logger.log(log_level, "%s (cause: %s)", name, format_exception_log_summary(inner_exception))
+            else:
+                logger.log(log_level, "%s", name)
         if inner_exception:
             super().__init__(message, inner_exception, *args)
         else:

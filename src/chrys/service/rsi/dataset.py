@@ -89,12 +89,10 @@ def load_dataset(path: str | Path) -> RsiDataset:
 def parse_dataset(payload: dict[str, Any], *, source_path: Path) -> RsiDataset:
     """Validate an in-memory dataset object."""
     version = payload.get("schema_version", SCHEMA_VERSION)
-    try:
-        version_i = int(version)
-    except (TypeError, ValueError) as exc:
-        raise RsiDatasetInvalid("schema_version must be an integer") from exc
-    if version_i != SCHEMA_VERSION:
-        raise RsiDatasetInvalid(f"unsupported schema_version: {version_i} (expected {SCHEMA_VERSION})")
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise RsiDatasetInvalid("schema_version must be an integer")
+    if version != SCHEMA_VERSION:
+        raise RsiDatasetInvalid(f"unsupported schema_version: {version} (expected {SCHEMA_VERSION})")
 
     dataset_id = str(payload.get("dataset_id") or "").strip()
     if not dataset_id:
@@ -124,7 +122,7 @@ def parse_dataset(payload: dict[str, Any], *, source_path: Path) -> RsiDataset:
         dataset_id=dataset_id,
         cases=tuple(cases),
         source_path=source_path,
-        schema_version=version_i,
+        schema_version=version,
         support_files=_parse_support_files(payload.get("support_files"), dataset_dir=source_path.parent),
     )
 
@@ -322,16 +320,18 @@ def _ensure_script_inside_dataset(dataset_dir: Path, script_rel: str, *, case_id
     try:
         candidate = safe_relpath_under(dataset_dir, script_rel, field="evaluation.script")
     except ValueError as exc:
-        raise RsiDatasetInvalid(f"case {case_id}: script escapes dataset directory") from exc
+        raise RsiDatasetInvalid(f"case {case_id}: {exc}") from exc
     if not candidate.is_file():
         raise RsiDatasetInvalid(f"case {case_id}: script not found: {script_rel}")
 
 
 def _validate_workdir_relpath(rel: str, *, field: str, case_id: str) -> str:
     cleaned = str(rel).strip().replace("\\", "/")
-    if not cleaned or is_forbidden_absolute_relpath(cleaned) or ".." in Path(cleaned).parts:
-        raise RsiDatasetInvalid(f"case {case_id}: {field} path is invalid: {rel!r}")
-    if any(part in {"", ".", ".."} for part in Path(cleaned).parts):
+    if (
+        not cleaned
+        or is_forbidden_absolute_relpath(cleaned)
+        or any(part in {"", ".", ".."} for part in cleaned.split("/"))
+    ):
         raise RsiDatasetInvalid(f"case {case_id}: {field} path is invalid: {rel!r}")
     return cleaned
 

@@ -332,11 +332,11 @@ class ReplayMountController:
         # Replay builds tool groups, thinking and compaction summaries collapsed.
         return True if self._fold_collapsed is None else self._fold_collapsed
 
-    def fold_choice(self) -> bool | None:
-        """Return the fold-all choice for a continuation whose prompt is still prepending."""
+    def fold_choice(self, *, since: int | None = None) -> bool | None:
+        """Return the fold-all choice during prepend, optionally only after a given generation."""
         # Windowed replay mounts the whole latest turn up front. Its fold
         # choice belongs to archived pages, which can stay cold indefinitely.
-        return None if self._windowed else self._fold_collapsed
+        return None if self._windowed or since == self._fold_generation else self._fold_collapsed
 
     @property
     def expanding_replay(self) -> bool:
@@ -348,8 +348,9 @@ class ReplayMountController:
 
     def set_fold_state(self, collapsed: bool) -> None:
         """Apply a fold-all choice to groups, thinking and summaries that mount after it."""
-        # The whole prepend, not just ``pending``: the last batch has left it while it mounts.
-        if self.has_pending and self._fold_collapsed != collapsed:
+        # The last batch has left the queue while it mounts. Repeating a choice
+        # still supersedes a section the user folded separately in the meantime.
+        if self.has_pending:
             self._fold_collapsed = collapsed
             self._fold_generation += 1
 

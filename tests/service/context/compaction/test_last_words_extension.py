@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from chrys.foundation.errors import ProviderResponseError
-from chrys.kernel import EXCLUDED_KEY, LastWordsToolCallError, Message, project_included_messages
+from chrys.kernel import EXCLUDED_KEY, LastWordsCompletion, LastWordsToolCallError, Message, project_included_messages
 from chrys.kernel.compaction import CompactionCallContext, estimate_message_tokens
 from chrys.service.context.compaction.last_words import _SLICE_SAFETY_MARGIN_TOKENS, LastWordsGenerator
 from chrys.service.context.compaction.scoped import ScopedGroup
@@ -31,7 +31,9 @@ from tests.service.context.compaction._last_words_helpers import (
     FakeCompleter,
     FallbackClient,
     generate,
+    long_structured_note,
     make_generator,
+    status_collector,
     structured_note,
     user,
 )
@@ -116,18 +118,54 @@ async def test_without_the_live_request_the_note_comes_from_the_slice_alone(tmp_
     assert "<current_task_request>" not in call["instruction"]
 
 
+@pytest.mark.parametrize("extend", [True, False], ids=["live-request", "scoped-slice"])
+async def test_legacy_completer_commits_the_note_with_room_for_one_request(tmp_path: Path, extend: bool) -> None:
+    note = long_structured_note()
+    calls: list[bool | None] = []
+
+    class LegacyCompleter:
+        async def complete_last_words(
+            self, base_messages, instruction, *, max_output_tokens, on_usage=None, keep_tool_choice=None
+        ) -> LastWordsCompletion:
+            # Distinguish an omitted keyword from False: slice-only clients never received it.
+            calls.append(keep_tool_choice)
+            return LastWordsCompletion(note)
+
+    statuses, publish = status_collector()
+    generator = make_generator(tmp_path, publish_status=publish)
+    fallback = FallbackClient()
+    generator._client = fallback
+    reminder = StubReminderMiddleware()
+    messages = _build_single_turn(4, result_size=1000)
+    strategy = _forced_phase4(
+        messages,
+        last_words_generator=generator,
+        reminder_middleware=reminder,
+        phase4_side_call_token_budget=4000,
+    )
+    context = CompactionCallContext(last_words_completer=LegacyCompleter(), last_words_extends_request=extend)
+
+    assert await strategy(messages, context)
+    assert calls == [True if extend else None]
+    assert fallback.calls == 0
+    assert reminder.last_words.get_last_words() == note
+    assert [status.stage for status in statuses] == ["started", "finished", "committed"]
+    assert statuses[1].outcome == "ok"
+    assert 0 < reminder.last_words.get_drop_round_breaker().side_call_tokens < 4000
+
+
 @pytest.mark.parametrize(
     "first_answer",
     [
-        LastWordsToolCallError("the answer called a tool"),
-        ProviderResponseError("server_error", "Upstream failed.", retryable=True),
+        LastWordsToolCallError("the answer called a tool; X-Api-Key: sample-provider-value"),
+        ProviderResponseError("server_error", "Upstream failed; X-Api-Key: sample-provider-value", retryable=True),
         "",
         "Here is what happened so far, without the headings the note needs.",
     ],
     ids=["tool-call", "provider-error", "empty", "format-violation"],
 )
 async def test_a_failed_extension_is_not_repeated_and_the_slice_writes_the_note(
-    tmp_path: Path, first_answer: str | Exception
+    tmp_path: Path, first_answer: str | Exception, caplog: pytest.LogCaptureFixture
 ) -> None:
     gen = make_generator(tmp_path)
     note = structured_note()
@@ -148,6 +186,11 @@ async def test_a_failed_extension_is_not_repeated_and_the_slice_writes_the_note(
     # The second request holds the current task only.
     assert [message.text for message in completer.calls[1]["base_messages"] if message.role == "user"] == [_OPENER]
     assert gen._client is None
+    if isinstance(first_answer, Exception):
+        diagnostic_text = "".join(path.read_text(encoding="utf-8") for path in tmp_path.glob("last_words_*.log"))
+        assert "X-Api-Key" not in caplog.text
+        assert "X-Api-Key: <redacted>" in diagnostic_text
+        assert "sample-provider-value" not in caplog.text + diagnostic_text
 
 
 async def test_an_extension_that_fits_exactly_is_sent_and_one_token_more_is_not(tmp_path: Path) -> None:

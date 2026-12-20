@@ -9,7 +9,7 @@ import contextlib
 import logging
 import math
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, TypeGuard
@@ -18,6 +18,8 @@ from rich.cells import cell_len
 from rich.text import Text
 from textual.containers import Horizontal
 from textual.css.query import NoMatches
+from textual.dom import NoScreen
+from textual.errors import NoWidget
 from textual.events import Click
 from textual.geometry import Region, Size
 from textual.message import Message
@@ -54,6 +56,7 @@ from chrys.app.tui.widgets.chat.fold_rows import (
     PREVIEW_SOURCE_CHARS,
     THINKING_LABEL,
     THOUGHT_LABEL,
+    render_resume_title,
     text_preview,
 )
 from chrys.app.tui.widgets.chat.guide_fold import GuideFoldMixin, GuideSurfaceMixin
@@ -553,6 +556,22 @@ class UserMessage(Widget):
             if isinstance(node, Widget):
                 node._clear_arrangement_cache()
         resync_compositor_regions(button)
+        if not available:
+            button.post_message(MessageRollbackButton.PreviewChanged(button, False))
+        elif not button.disabled and self._rollback_button_under_pointer(button):
+            button.post_message(MessageRollbackButton.PreviewChanged(button, True))
+
+    def _rollback_button_under_pointer(self, button: MessageRollbackButton) -> bool:
+        """Whether the active screen still has the stationary pointer directly on *button*."""
+        if self.app.mouse_over is not button:
+            return False
+        try:
+            screen = self.screen
+            if not screen.is_active:
+                return False
+            return screen.get_widget_at(*self.app.mouse_position)[0] is button
+        except NoScreen, NoWidget:
+            return False
 
     def set_rollback_disabled(self, disabled: bool) -> None:
         """Prevent a second request until this one completes or is declined."""
@@ -639,6 +658,7 @@ class _FoldRowHeader(_AgentHeader):
     """
 
     COMPONENT_CLASSES: ClassVar[set[str]] = {"fold-row-header--label", "fold-row-header--preview"}
+    resume_status = reactive[MessageRef | None](None, init=False)
 
     def __init__(
         self,
@@ -670,6 +690,8 @@ class _FoldRowHeader(_AgentHeader):
         Offsets are characters of the row; a selection running on past the row copies the whole preview,
         past where the row cuts it.
         """
+        if self._collapsed and self.resume_status is not None:
+            return None
         label, head, _, preview = self._shown_row()
         if not preview:
             return f"[{label}]", "\n"
@@ -727,6 +749,8 @@ class _FoldRowHeader(_AgentHeader):
         return self._row
 
     def render(self) -> Text:
+        if self._collapsed and self.resume_status is not None:
+            return render_resume_title(self, self.resume_status)
         row = self._shown_row()
         width = self.content_size.width
         text = Text(row.head + row.preview)
@@ -885,6 +909,11 @@ class StreamedMarkdownMessage(GuideFoldMixin, FoldGap, ProcessMember):
 
     def guide_title(self) -> Widget:
         return self.query_one(_AgentHeader)
+
+    def set_resume_status(self, status: MessageRef | None) -> None:
+        """Show the resume status in the collapsed text preview."""
+        with contextlib.suppress(NoMatches):
+            self.query_one(_FoldRowHeader).resume_status = status
 
     def can_toggle_from_guide(self) -> bool:
         return self._is_final or isinstance(self, ThinkingMessage)
@@ -1720,13 +1749,17 @@ class ThinkingMessage(StreamedMarkdownMessage):
 
 
 def _stream_progress_detail(progress: StreamTokens | None) -> MessageRef | None:
+    return next(stream_progress_details(progress), None)
+
+
+def stream_progress_details(progress: StreamTokens | None) -> Iterator[MessageRef]:
+    """Offer the full detail first and the count alone when space is tight."""
     if progress is None or not (count := progress.tokens):
-        return None
+        return
     tokens = format_token_count(count)
-    speed = progress.speed(time.monotonic())
-    if speed is None:
-        return _THINKING_TOKENS.bind(count=count, tokens=tokens)
-    return _THINKING_SPEED.bind(count=count, tokens=tokens, speed=speed)
+    if (speed := progress.speed(time.monotonic())) is not None:
+        yield _THINKING_SPEED.bind(count=count, tokens=tokens, speed=speed)
+    yield _THINKING_TOKENS.bind(count=count, tokens=tokens)
 
 
 def folds_with_turn(widget: Widget) -> TypeGuard[ThinkingMessage | AgentMessage]:
@@ -1744,7 +1777,7 @@ async def remove_withdrawn_answer(container: Widget, segment_ids: Iterable[str])
     return removed
 
 
-class SystemMessage(Static):
+class SystemMessage(Static, ProcessMember):
     """System notification — dim, unobtrusive."""
 
     DEFAULT_CSS = """
@@ -1762,6 +1795,7 @@ class SystemMessage(Static):
     def __init__(self, text: str, *, warning: bool = False) -> None:
         super().__init__(Text(f"  ◦ {text}"))
         self.set_class(warning, "-warning")
+        self.fold_with_process = False
 
 
 class ConversationStatusAction:

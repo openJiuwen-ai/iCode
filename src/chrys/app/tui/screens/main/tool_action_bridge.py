@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
 
 from chrys.app.tui.screens.main.ports import EventPublisher
 from chrys.foundation.events.types import (
@@ -19,7 +18,6 @@ from chrys.foundation.events.types import (
     ShellToBackground,
     SleepSkip,
 )
-from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
 
@@ -75,25 +73,10 @@ class ToolActionBridge:
         )
         self._log(f"HookConfirmationResponse req={request_id} answer={answer}")
 
-    async def publish_approval_response(
-        self,
-        request_id: str,
-        approved: bool,
-        reason: str = "",
-        modified_args: dict[str, Any] | None = None,
-        remember_choice: ReuseChoice = "",
-    ) -> None:
-        """Publish an approval response."""
-        await self._publisher.publish(
-            ApprovalResponse(
-                request_id=request_id,
-                approved=approved,
-                reason=reason,
-                modified_args=modified_args,
-                remember_choice=remember_choice,
-            )
-        )
-        self._log("ApprovalResponse", "approved" if approved else "declined")
+    async def publish_approval_response(self, response: ApprovalResponse) -> None:
+        """Publish the dialog result without losing how the wait ended."""
+        await self._publisher.publish(response)
+        self._log("ApprovalResponse", "approved" if response.approved else "declined")
 
     async def publish_ask_user_response(self, request_id: str, answers: tuple[AskUserAnswer, ...]) -> None:
         """Publish a modal ask-user response."""

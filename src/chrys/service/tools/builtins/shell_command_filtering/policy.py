@@ -6,7 +6,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from chrys.service.tools.builtins.shell_command_filtering.tokenizer import _has_unquoted, parse_commands
+from chrys.service.tools.builtins.shell_command_filtering.readonly.syntax import _subshell_targets
+from chrys.service.tools.builtins.shell_command_filtering.tokenizer import (
+    _has_unquoted,
+    _has_unquoted_for_shell,
+    parse_commands,
+)
 
 
 @dataclass(frozen=True)
@@ -35,11 +40,12 @@ class ShellCommandFilter:
     allow_redirections: bool = True
     allow_subshells: bool = True
 
-    def validate(self, command: str) -> FilterResult:
+    def validate(self, command: str, *, shell_name: str = "") -> FilterResult:
         """Check *command* against the policy. Returns a :class:`FilterResult`."""
-        # 1. Subshell check
+        # 1. Subshell check (double quotes still expand shell-specific subshells)
         if not self.allow_subshells:
-            match = _has_unquoted(command, {"$(", "`"})
+            targets = _subshell_targets(shell_name)
+            match = _has_unquoted_for_shell(command, targets, shell_name=shell_name) if targets else None
             if match is not None:
                 return FilterResult(False, f"Subshell/command substitution ({match}...) not allowed")
 

@@ -16,6 +16,7 @@ from pathlib import Path
 
 from chrys.foundation.platform.files import (
     SecureFileError,
+    create_owner_only_directory,
     fsync_directory,
     secure_open_owner_only,
     secure_unlink_owner_verified,
@@ -32,7 +33,7 @@ def ensure_owner_only_directory(path: Path) -> None:
     from chrys.foundation.platform import get_platform
 
     try:
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        create_owner_only_directory(path, parents=True, exist_ok=True)
     except FileExistsError as exc:
         # A dangling link, or a link to a file, fails here before the open below sees it.
         _refuse_a_link(path, exc)

@@ -20,7 +20,7 @@ from chrys.app.tui.screens.main.live_diff import (
 from chrys.app.tui.screens.main.state import MainScreenServices
 from chrys.app.tui.util.diff_comments import DiffComment
 from chrys.app.tui.util.diff_content import PreviewCountCache, count_preview_entry
-from chrys.app.tui.util.diff_entries import DiffFocus
+from chrys.app.tui.util.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED, DiffFocus
 from chrys.foundation.models.mutation_scope import MutationScope
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.paths import resolve_workspace_path
@@ -138,6 +138,9 @@ class LiveDiffTracker:
             op = metadata.get("file_mutation_op")
             changed_at = metadata.get("file_changed_at")
             skip = hashes.after_skip or hashes.before_skip
+            missing = metadata.get("file_snapshot_missing")
+            before_missing = isinstance(missing, tuple) and len(missing) == 2 and bool(missing[0])
+            after_missing = isinstance(missing, tuple) and len(missing) == 2 and bool(missing[1])
             self.accumulate_live_mutation(
                 path,
                 before_text,
@@ -150,6 +153,8 @@ class LiveDiffTracker:
                 before_hash=hashes.before,
                 after_hash=hashes.after,
                 content_omitted=skip.value if skip else "",
+                before_missing=before_missing,
+                after_missing=after_missing,
                 last_changed_at=float(changed_at) if isinstance(changed_at, int | float) else 0.0,
             )
         return self.accumulate_shell_snapshots(metadata) or recorded
@@ -166,6 +171,8 @@ class LiveDiffTracker:
         after_hash: str | None = None,
         source: str = "",
         content_omitted: str = "",
+        before_missing: bool = False,
+        after_missing: bool = False,
         provenance: str = "",
         contested: bool = False,
         last_changed_at: float = 0.0,
@@ -182,6 +189,8 @@ class LiveDiffTracker:
             after_hash=after_hash,
             source=source,
             content_omitted=content_omitted,
+            before_missing=before_missing,
+            after_missing=after_missing,
             provenance=provenance,
             contested=contested,
             last_changed_at=last_changed_at,
@@ -221,6 +230,8 @@ class LiveDiffTracker:
                 after_hash=snapshot.after_hash,
                 source=snapshot.source,
                 content_omitted=skip.value if skip else "",
+                before_missing=snapshot.before_missing,
+                after_missing=snapshot.after_missing,
                 provenance=snapshot.provenance,
                 contested=snapshot.contested,
                 last_changed_at=snapshot.last_changed_at,
@@ -421,6 +432,7 @@ class DiffController:
             live_tracker_turn_count,
             persistence_finalized,
             live_scope,
+            session_id,
         )
         return CurrentDiffLoad(persisted=diff_data, merged=merged)
 
@@ -473,9 +485,12 @@ class DiffController:
         live_tracker_turn_count: int | None,
         persistence_finalized: bool,
         live_scope: MutationScope | None = None,
+        session_id: str = "",
     ) -> DiffLoadResult:
         """Merge a request-time live snapshot without duplicating a finalized turn."""
         from chrys.app.tui.screens.diff import DiffLoadResult
+        from chrys.service.mutations.store import SnapshotStore
+        from chrys.service.state.store import StateStore
 
         if not isinstance(diff_data, DiffLoadResult):
             raise TypeError("diff loader returned an invalid result")
@@ -487,6 +502,15 @@ class DiffController:
         live_files = build_live_diff_entries(live_mutations, cwd)
         if not live_files:
             return diff_data
+        needs_store = any(entry.content_omitted == CONTENT_OMITTED_BACKUP_REMOVED for entry in all_entries) or any(
+            entry.content_omitted == CONTENT_OMITTED_BACKUP_REMOVED for entry in live_files
+        )
+        state_store = self._services.state_store
+        blob_store = (
+            SnapshotStore(state_store.session_dir(session_id))
+            if needs_store and session_id and isinstance(state_store, StateStore)
+            else None
+        )
 
         if live_tracker_turn_count is not None:
             if diff_data.total_periods > live_tracker_turn_count:
@@ -510,11 +534,15 @@ class DiffController:
                 # turn. Always add the captured turn, even if it happens to be
                 # content-identical to the preceding turn (a valid redo).
                 periods_data[live_turn_id] = live_files
-            all_entries = merge_live_entries_into_all(all_entries, live_files)
+            all_entries = merge_live_entries_into_all(
+                all_entries, live_files, live_mutations=live_mutations, store=blob_store
+            )
         elif not _latest_persisted_turn_matches_live(periods_data, live_files):
             live_turn_id = diff_data.total_periods + 1
             periods_data[live_turn_id] = live_files
-            all_entries = merge_live_entries_into_all(all_entries, live_files)
+            all_entries = merge_live_entries_into_all(
+                all_entries, live_files, live_mutations=live_mutations, store=blob_store
+            )
         if live_turn_id is not None and live_scope is not None:
             scopes[live_turn_id] = live_scope
         return DiffLoadResult(

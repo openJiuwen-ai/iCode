@@ -44,7 +44,8 @@ from chrys.foundation.models.approval_evidence import (
     merge_completeness,
 )
 
-from .client import collect_conversation_handles
+from .client import collect_conversation_handles, resolve_effective_conversation_handle
+from .context_delivery import ContextDelivery
 from .middleware import split_middleware
 
 if TYPE_CHECKING:
@@ -373,6 +374,37 @@ class HistoryProvider(ContextProvider):
         self.store_context_from = store_context_from
         self.store_outputs = store_outputs
 
+    MISSING_PREFIX_KEY: ClassVar[str] = "missing_service_prefix"
+
+    def can_replay_history(self, state: dict[str, Any]) -> bool:
+        """Whether this provider can replace an unverified service transcript."""
+        return (
+            self.load_messages
+            and self.store_inputs
+            and self.store_outputs
+            and not state.get(self.MISSING_PREFIX_KEY)
+            and self._has_replayable_messages(state)
+        )
+
+    def _has_replayable_messages(self, state: dict[str, Any]) -> bool:
+        return False
+
+    def _missing_prefix(self, context: SessionContext, state: dict[str, Any]) -> bool:
+        # A remote conversation can start before this provider began recording,
+        # or an explicit handle can switch away from the recorded conversation.
+        handle = resolve_effective_conversation_handle(
+            {"conversation_id": context.service_session_id, **context.options},
+            ignored_handle=LOCAL_HISTORY_CONVERSATION_ID,
+        )
+        if handle.is_continuation:
+            return handle.ambiguous or handle.handle != context.service_session_id or not self.can_replay_history(state)
+        if context.options.get("continuation_token") is not None:
+            # A poll finishes the original creation and loads no new history.
+            return bool(state.get(self.MISSING_PREFIX_KEY))
+        # An override may clear a handle after it already suppressed loading.
+        # Only a fresh transcript or an actual replay aligns local and remote.
+        return not context.context_messages.get(self.source_id) and self._has_replayable_messages(state)
+
     @abstractmethod
     async def get_messages(
         self, session_id: str | None, *, state: dict[str, Any] | None = None, **kwargs: Any
@@ -450,7 +482,12 @@ class HistoryProvider(ContextProvider):
         if self.store_outputs and context.response and context.response.messages:
             messages_to_store.extend(context.response.messages)
         if messages_to_store:
+            missing_prefix = self._missing_prefix(context, state)
             await self.save_messages(context.session_id, messages_to_store, state=state)
+            if missing_prefix:
+                state[self.MISSING_PREFIX_KEY] = True
+            else:
+                state.pop(self.MISSING_PREFIX_KEY, None)
 
 
 # Sentinel conversation id for chrys-local history persistence. The Agent
@@ -500,12 +537,30 @@ class AgentSession:
         """
         self._session_id = session_id or str(uuid.uuid4())
         self._service_session_id: str | None = service_session_id
+        self.service_session_model: str | None = None
         self.state: dict[str, Any] = {}
         self.invalidated_service_session_ids: set[str] = set()
-        self.scope_fingerprint: str | None = scope_fingerprint
+        self._scope_fingerprint = scope_fingerprint
+        self._delivery_scope: str | None = None
         self._service_prefix: ServicePrefixState | None = None
         self._response_continuation: ResponseContinuation | None = None
         self.ask_user_evidence = AskUserEvidenceRegistry()
+        self.context_delivery: ContextDelivery | None = None
+
+    @property
+    def scope_fingerprint(self) -> str | None:
+        """Use the host scope when supplied, otherwise isolate delivery to this live session."""
+        if self._scope_fingerprint is not None or self.context_delivery is None:
+            return self._scope_fingerprint
+        # A persisted session id can be reopened or forked. Only this instance
+        # can vouch for an unscoped tool loop's confirmed service prefix.
+        if self._delivery_scope is None:
+            self._delivery_scope = f"session:{uuid.uuid4().hex}"
+        return self._delivery_scope
+
+    @scope_fingerprint.setter
+    def scope_fingerprint(self, value: str | None) -> None:
+        self._scope_fingerprint = value
 
     @property
     def session_id(self) -> str:
@@ -520,6 +575,8 @@ class AgentSession:
     @service_session_id.setter
     def service_session_id(self, value: str | None) -> None:
         normalized = value or None
+        if normalized is None or normalized != self._service_session_id:
+            self.service_session_model = None
         self._service_session_id = normalized
         if normalized is None or (self._service_prefix is not None and self._service_prefix.handle != normalized):
             self._service_prefix = None
@@ -587,8 +644,7 @@ class AgentSession:
         for handle in (*handles, self._service_session_id):
             if isinstance(handle, str) and handle and not is_local_history_conversation_id(handle):
                 self.invalidated_service_session_ids.add(handle)
-        self._service_session_id = None
-        self._service_prefix = None
+        self.service_session_id = None
         self._response_continuation = None
 
 
@@ -639,6 +695,9 @@ class InMemoryHistoryProvider(HistoryProvider):
             store_context_from=store_context_from,
             store_outputs=store_outputs,
         )
+
+    def _has_replayable_messages(self, state: dict[str, Any]) -> bool:
+        return bool(state.get("messages"))
 
     async def get_messages(
         self, session_id: str | None, *, state: dict[str, Any] | None = None, **kwargs: Any

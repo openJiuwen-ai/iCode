@@ -20,7 +20,7 @@ from chrys.app.tui.screens.dialogs.workflow_confirm import WorkflowConfirmDialog
 from chrys.foundation.config.settings import Settings
 from chrys.orchestration.workflows.catalog import WorkflowCatalog
 from chrys.orchestration.workflows.preview import WorkflowInspection
-from chrys.service.workflows.discovery import BUILTIN_DIR, read_source
+from chrys.service.workflows.discovery import BUILTIN_DIR, WorkflowPlugin, read_source
 from tests.orchestration.workflows._hosting import make_workdir, write_workflow, write_workflow_package
 from tests.support.tui_app_harness import make_chrys_app
 from tests.support.tui_helpers import click_when_settled, rich_plain
@@ -150,6 +150,7 @@ async def test_both_source_views_neutralize_terminal_controls_but_preserve_white
     [
         ("file", "Trust allows this file and its selected interpreter"),
         ("package", "Trust allows this workflow's folder and its selected interpreter"),
+        ("plugin", "Trust allows this workflow's folder and its selected interpreter"),
     ],
 )
 async def test_the_trust_note_says_what_a_confirmation_covers(
@@ -158,11 +159,20 @@ async def test_the_trust_note_says_what_a_confirmation_covers(
     workdir = make_workdir(tmp_path)
     monkeypatch.chdir(workdir)
     body = python_workflow("def fn(value):\n    return value\n", "fn")
-    if layout == "package":
-        entry = write_workflow_package(workdir, "kit", body, {"helpers.py": b"VALUE = 1\n"})
+    if layout == "file":
+        source = read_source(write_workflow(workdir, "kit", body), "workdir", layout="file")
     else:
-        entry = write_workflow(workdir, "kit", body)
-    inspection = WorkflowInspection.read(read_source(entry, "workdir", layout=layout))
+        entry = write_workflow_package(workdir, "kit", body, {"helpers.py": b"VALUE = 1\n"})
+        source = read_source(entry, "workdir", layout="package")
+    origin = str(tmp_path / "review kit")
+    if layout == "plugin":
+        source = replace(
+            source,
+            workflow_id="acme/kit:workflow/review",
+            source_kind="plugin",
+            plugin=WorkflowPlugin("user", f"dir:{origin}", "rev", "tree", "grant"),
+        )
+    inspection = WorkflowInspection.read(source)
     app = make_chrys_app(tmp_path / "sessions")
     async with app.run_test(size=(100, 32)) as pilot:
         dialog = WorkflowConfirmDialog(inspection)
@@ -172,4 +182,9 @@ async def test_the_trust_note_says_what_a_confirmation_covers(
         shown = str(dialog.query_one("#workflow-info-description", Static).content)
 
         assert shown.startswith(note)
-        assert ("Source shows only the entry file" in shown) is (layout == "package")
+        assert ("Source shows only the entry file" in shown) is (layout != "file")
+        location = str(dialog.query_one("#workflow-info-path", Static).content)
+        assert location == (origin if layout == "plugin" else source.canonical_path)
+        if layout == "plugin":
+            details = dialog.query_one("#workflow-info-verification", Collapsible)
+            assert source.canonical_path in {str(field.content) for field in details.query(Static)}

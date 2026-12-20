@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -14,12 +15,15 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from io import BufferedReader
-from pathlib import PurePath
+from itertools import batched, pairwise
+from pathlib import PurePath, PurePosixPath
 
 logger = logging.getLogger(__name__)
 
 GIT_TIMEOUT_SECONDS = 10.0
 GIT_PATH_LIMIT = 500
+_OLD_BLOB_BATCH_SIZE = 64
+_MAX_BLOB_BATCH_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +50,7 @@ class GitDeltaEntry:
     status: str
     path: str
     old_path: str | None = None
+    staged_oid: bytes | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,6 +167,32 @@ def resolve_git_root(path: str, *, timeout: float = GIT_TIMEOUT_SECONDS) -> str 
         return None
     value = os.fsdecode(result.stdout).strip()
     return canonical_path(value) if value else None
+
+
+def may_run_index_hook(cwd: str) -> bool:
+    """Even status may refresh the index and invoke a worktree writer."""
+    hooks_cfg = _run_git(cwd, ["config", "--path", "--get", "core.hooksPath"], timeout=1.0)
+    if hooks_cfg is not None and hooks_cfg.returncode == 0 and hooks_cfg.stdout:
+        hooks_dir = os.fsdecode(hooks_cfg.stdout.removesuffix(b"\r\n").removesuffix(b"\n"))
+        if os.path.isabs(hooks_dir):
+            path = os.path.join(hooks_dir, "post-index-change")
+        else:
+            root = resolve_git_root(cwd, timeout=1.0)
+            if root is None:
+                return True
+            path = os.path.join(root, hooks_dir, "post-index-change")
+    else:
+        result = _run_git(cwd, ["rev-parse", "--git-path", "hooks/post-index-change"], timeout=1.0)
+        if result is None or result.returncode or not result.stdout:
+            return True
+        path = os.path.join(cwd, os.fsdecode(result.stdout.removesuffix(b"\r\n").removesuffix(b"\n")))
+    try:
+        os.lstat(path)
+    except FileNotFoundError, NotADirectoryError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def read_git_head(root: str, *, timeout: float = GIT_TIMEOUT_SECONDS) -> GitHeadState:
@@ -287,6 +318,7 @@ def read_git_head_delta(
     new_head: str | None,
     pathspecs: tuple[str, ...],
     *,
+    detect_renames: bool = False,
     timeout: float = GIT_TIMEOUT_SECONDS,
     max_paths: int = GIT_PATH_LIMIT,
 ) -> GitDeltaResult:
@@ -306,10 +338,26 @@ def read_git_head_delta(
             max_paths=max_paths,
         )
 
+    revisions = ["-M", old_head, new_head] if detect_renames else [old_head, new_head]
+    return read_git_diff_delta(root, revisions, pathspecs, timeout=timeout, max_paths=max_paths)
+
+
+def read_git_diff_delta(
+    root: str,
+    revisions: list[str],
+    pathspecs: tuple[str, ...],
+    *,
+    count_rename_sources: bool = True,
+    timeout: float = GIT_TIMEOUT_SECONDS,
+    max_paths: int = GIT_PATH_LIMIT,
+) -> GitDeltaResult:
+    """Stream the same bounded rename pairs for staged and committed changes."""
     entries: list[GitDeltaEntry] = []
     seen: set[str] = set()
     pending_status: str | None = None
     pending_old: str | None = None
+    staged_oid: bytes | None = None
+    cached = "--cached" in revisions
     truncated = False
 
     def _reserve(*paths: str) -> bool:
@@ -322,11 +370,31 @@ def read_git_head_delta(
         return True
 
     def _consume(field: bytes) -> bool:
-        nonlocal pending_status, pending_old
-        value = os.fsdecode(field)
+        nonlocal pending_status, pending_old, staged_oid
         if pending_status is None:
-            pending_status = value
+            if cached:
+                # --raw -z keeps paths in separate fields, including both
+                # names of a rename. Only a regular stage-zero blob can
+                # explain worktree bytes. Conflicts have no such version.
+                header = re.fullmatch(
+                    rb":[0-7]{6} ([0-7]{6}) (?:[0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) ([A-Z][0-9]*)",
+                    field,
+                )
+                if header is None:
+                    raise ValueError("Invalid cached Git diff header")
+                field = header[3]
+                staged_oid = (
+                    header[2]
+                    if (
+                        header[1] in (b"100644", b"100755")
+                        and field[:1] in (b"A", b"M", b"R", b"C", b"T")
+                        and header[2].strip(b"0")
+                    )
+                    else None
+                )
+            pending_status = os.fsdecode(field)
             return True
+        value = os.fsdecode(field)
         if pending_status.startswith(("R", "C")) and pending_old is None:
             pending_old = os.path.normpath(value)
             return True
@@ -335,19 +403,22 @@ def read_git_head_delta(
         old_path = pending_old
         pending_status = None
         pending_old = None
-        counted = (old_path, path) if status.startswith("R") and old_path is not None else (path,)
+        counted = (
+            (old_path, path) if count_rename_sources and status.startswith("R") and old_path is not None else (path,)
+        )
         if not _reserve(*counted):
             return False
-        entries.append(GitDeltaEntry(status=status, path=path, old_path=old_path))
+        entries.append(GitDeltaEntry(status=status, path=path, old_path=old_path, staged_oid=staged_oid))
         return True
 
-    args = ["diff", "--name-status", "-z", old_head, new_head]
+    output = ["--raw", "--no-abbrev"] if cached else ["--name-status"]
+    args = ["diff", *output, "-z", *revisions]
     if pathspecs:
         args.extend(["--", *pathspecs])
     try:
         stream = _run_git_nul_stream(root, args, timeout=timeout, consume=_consume)
     except OSError, ValueError:
-        logger.debug("Git HEAD delta failed for %s", root, exc_info=True)
+        logger.debug("Git diff failed for %s", root, exc_info=True)
         return GitDeltaResult(entries=(), failed=True)
     failed = (
         (stream.returncode != 0 and not stream.stopped)
@@ -368,6 +439,153 @@ class GitEntryMeta:
 
     size: int | None
     symlink: bool
+
+
+def _blob_meta(fields: list[bytes]) -> GitEntryMeta | None:
+    if len(fields) < 4 or fields[1] != b"blob":
+        return None
+    size_field = fields[3]
+    size = int(size_field) if size_field.isdigit() else None
+    return GitEntryMeta(size=size, symlink=fields[0] == b"120000")
+
+
+@dataclass(frozen=True, slots=True)
+class GitBlobAtPath:
+    meta: GitEntryMeta
+    data: bytes | None
+
+
+def indexed_file_ids(root: str, paths: Iterable[str]) -> dict[str, tuple[int, int, bytes]]:
+    """Read optional cached stat hints only for ambiguous hard links.
+
+    Git's diagnostic format can change. Require the exact record boundary
+    and stage zero, otherwise leave the file's previous identity unknown.
+    """
+    ids = {}
+    for group in batched(paths, _OLD_BLOB_BATCH_SIZE, strict=False):
+        result = _run_git(root, ["ls-files", "-z", "--stage", "--debug", "--", *group], timeout=GIT_TIMEOUT_SECONDS)
+        if result is None or result.returncode:
+            break
+        fields = result.stdout.split(b"\0")
+        for index, (header, stats) in enumerate(pairwise(fields)):
+            # Only subsequent records start with the previous entry's
+            # five stat lines. A name can itself contain newlines.
+            if index:
+                header = header.split(b"\n", 5)[-1]
+            mode, sep, name = header.partition(b"\t")
+            match = re.match(rb"  ctime: [0-9:]+\n  mtime: [0-9:]+\n  dev: (\d+)\tino: (\d+)\n", stats)
+            entry = re.fullmatch(rb"100(?:644|755) ([0-9a-f]{40}|[0-9a-f]{64}) 0", mode)
+            if sep and entry and match and os.fsdecode(name) in group:
+                ids[os.fsdecode(name)] = (int(match[1]), int(match[2]), entry[1])
+    return ids
+
+
+def read_git_blobs_at_paths(
+    root: str, head: str, paths: Iterable[str], *, max_blob_bytes: int, total_bytes: int | None = None
+) -> dict[str, GitBlobAtPath | None]:
+    """Read old tree entries in batches. Missing keys use the per-entry probe.
+
+    A value of None means Git confirmed the path is absent. Larger blobs
+    use the ordinary probe so one buffered Git response stays bounded.
+    """
+    result: dict[str, GitBlobAtPath | None] = {}
+    for group in batched((path for path in paths if path != "."), _OLD_BLOB_BATCH_SIZE, strict=False):
+        tree = _run_git(root, ["ls-tree", "-l", "-z", head, "--", *group], timeout=GIT_TIMEOUT_SECONDS)
+        if tree is None or tree.returncode != 0 or (tree.stdout and not tree.stdout.endswith(b"\0")):
+            continue
+        requested = {os.fsencode(path): path for path in group}
+        entries: dict[str, tuple[bytes, GitEntryMeta]] = {}
+        unmatched_output = False
+        for record in tree.stdout.split(b"\0")[:-1]:
+            raw_meta, separator, raw_path = record.partition(b"\t")
+            if not separator:
+                break
+            # A directory query can return unrequested names that the local
+            # filesystem cannot decode. Match the raw Git paths first.
+            path = requested.pop(raw_path, None)
+            if path is None:
+                unmatched_output = True
+                continue
+            fields = raw_meta.split()
+            meta = _blob_meta(fields)
+            if meta is not None and meta.size is not None:
+                entries[path] = (fields[2], meta)
+        else:
+            if not unmatched_output:
+                # With both "dir" and "dir/file" requested, ls-tree can
+                # omit the directory row even when it exists at this HEAD.
+                parents = {str(parent) for path in group for parent in PurePosixPath(path).parents}
+                result.update(dict.fromkeys(set(requested.values()) - parents))
+            if total_bytes is not None:
+                # Optional proofs share a byte cap, independent of file count.
+                for path, (_, meta) in list(entries.items()):
+                    if (
+                        meta.size is None
+                        or meta.size > _MAX_BLOB_BATCH_BYTES
+                        or meta.size > total_bytes
+                        or (max_blob_bytes > 0 and meta.size > max_blob_bytes)
+                    ):
+                        del entries[path]
+                    else:
+                        total_bytes -= meta.size
+            result.update(_read_batched_entries(root, entries, max_blob_bytes))
+    return result
+
+
+def _read_batched_entries(
+    root: str, entries: dict[str, tuple[bytes, GitEntryMeta]], max_blob_bytes: int
+) -> dict[str, GitBlobAtPath]:
+    results: dict[str, GitBlobAtPath] = {}
+    objects: dict[bytes, int] = {}
+    readable: dict[str, bytes] = {}
+    for path, (oid, meta) in entries.items():
+        if meta.size is None:
+            continue
+        if max_blob_bytes > 0 and meta.size > max_blob_bytes:
+            results[path] = GitBlobAtPath(meta, None)
+        elif meta.size <= _MAX_BLOB_BATCH_BYTES:
+            if len(oid) not in (40, 64) or any(byte not in b"0123456789abcdef" for byte in oid):
+                continue
+            objects[oid] = meta.size
+            readable[path] = oid
+    data: dict[bytes, bytes] = {}
+    batch: dict[bytes, int] = {}
+    remaining = _MAX_BLOB_BATCH_BYTES
+    for oid, size in objects.items():
+        if size > remaining:
+            data.update(_read_git_blob_batch(root, batch))
+            batch = {}
+            remaining = _MAX_BLOB_BATCH_BYTES
+        batch[oid] = size
+        remaining -= size
+    if batch:
+        data.update(_read_git_blob_batch(root, batch))
+
+    results.update({path: GitBlobAtPath(entries[path][1], data[oid]) for path, oid in readable.items() if oid in data})
+    return results
+
+
+def _read_git_blob_batch(root: str, objects: dict[bytes, int]) -> dict[bytes, bytes]:
+    payload = _run_git(root, ["cat-file", "--batch"], timeout=GIT_TIMEOUT_SECONDS, request=b"\n".join(objects) + b"\n")
+    if payload is None or payload.returncode != 0:
+        return {}
+    return _parse_batched_blobs(payload.stdout, objects) or {}
+
+
+def _parse_batched_blobs(output: bytes, objects: dict[bytes, int]) -> dict[bytes, bytes] | None:
+    data: dict[bytes, bytes] = {}
+    offset = 0
+    for oid, size in objects.items():
+        header = oid + b" blob " + str(size).encode("ascii") + b"\n"
+        if not output.startswith(header, offset):
+            return None
+        start = offset + len(header)
+        end = start + size
+        if output[end : end + 1] != b"\n":
+            return None
+        data[oid] = output[start:end]
+        offset = end + 1
+    return data if offset == len(output) else None
 
 
 def read_git_entry_meta(
@@ -391,12 +609,7 @@ def read_git_entry_meta(
     record = result.stdout.split(b"\0", 1)[0]
     if not record:
         return None
-    fields = record.split(b"\t", 1)[0].split()
-    if len(fields) < 4 or fields[1] != b"blob":
-        return None
-    size_field = fields[3]
-    size = int(size_field) if size_field.isdigit() else None
-    return GitEntryMeta(size=size, symlink=fields[0] == b"120000")
+    return _blob_meta(record.split(b"\t", 1)[0].split())
 
 
 def read_git_target_kind(
@@ -521,7 +734,9 @@ def _read_unborn_delta(
     )
 
 
-def _run_git(root: str, args: list[str], *, timeout: float) -> subprocess.CompletedProcess[bytes] | None:
+def _run_git(
+    root: str, args: list[str], *, timeout: float, request: bytes | None = None
+) -> subprocess.CompletedProcess[bytes] | None:
     from chrys.foundation.platform.process import windows_hidden_subprocess_kwargs
 
     if timeout <= 0:
@@ -537,7 +752,8 @@ def _run_git(root: str, args: list[str], *, timeout: float) -> subprocess.Comple
             # Non-interactive probe: never hand the child the process stdin.
             # Under ACP that stream is the JSON-RPC pipe — a child that reads
             # it stalls on the protocol traffic (and swallows what it reads).
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if request is None else None,
+            input=request,
             capture_output=True,
             timeout=timeout,
             check=False,

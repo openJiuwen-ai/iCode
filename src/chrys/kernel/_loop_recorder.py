@@ -113,6 +113,10 @@ class _ResultCommit:
         self._slot = slot
 
     @property
+    def committed_result(self) -> Content | None:
+        return self._slot.result
+
+    @property
     def has_raw_result(self) -> bool:
         return self._slot.fill_kind == "raw"
 
@@ -543,7 +547,7 @@ class LoopRecorder:
             additional = dict(previous.additional_properties)
             recorded = dict(additional.get(TOOL_RESULT_METADATA_KEY, {}))
             current = (
-                _result_additional_properties(function_call, invocation_context)
+                _result_additional_properties(function_call, invocation_context, checkpoint=True)
                 if invocation_context is not None
                 else {}
             )
@@ -579,7 +583,7 @@ class LoopRecorder:
             # their dedicated merge paths above.
             return
         result_metadata[TOOL_FAILED_METADATA_KEY] = True
-        additional = _result_additional_properties(function_call, invocation_context)
+        additional = _result_additional_properties(function_call, invocation_context, checkpoint=True)
         additional[TOOL_RESULT_METADATA_KEY] = {**additional.get(TOOL_RESULT_METADATA_KEY, {}), **result_metadata}
         result = Content.from_function_result(
             call_id=function_call.call_id,  # type: ignore[arg-type]

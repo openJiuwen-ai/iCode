@@ -64,6 +64,7 @@ def read_node_transcript(run_dir: Path, activation_id: str, attempt: int) -> Nod
         not isinstance(meta, dict)
         or meta.get("record_type") != "workflow_node_session"
         or meta.get("activation_id") != activation_id
+        or type(meta.get("attempt")) is not int
         or meta.get("attempt") != attempt
     ):
         raise ValueError("Workflow node session identity does not match its attempt")
@@ -78,7 +79,9 @@ def read_node_transcript(run_dir: Path, activation_id: str, attempt: int) -> Nod
     if meta.get("runner") == "acp":
         # ACP updates contain agent/tool output only. Preserve the exact prompt
         # sent for this attempt, including its archived instructions suffix.
-        prompt = envelope["acp_state"]["prompt"]
+        prompt = envelope["acp_state"].get("prompt")
+        if not isinstance(prompt, str):
+            raise ValueError("Invalid workflow agent transcript")
         if prompt:
             replay = replace(
                 replay,

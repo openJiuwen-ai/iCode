@@ -54,13 +54,11 @@ from chrys.kernel import (
 from chrys.kernel.exchanges import TOOL_RESULT_CONTENT_TYPES
 from chrys.service.llm.reasoning_display import REASONING_SUMMARY_KEY
 from chrys.service.llm.refusals import refused_calls_error
+from chrys.service.llm.request_fields import reportable_model
 from chrys.service.profiles.models.options import effective_store_option
 
 from .decode import (
-    RUNNING_STATUSES,
-    OpenAIContinuationToken,
-    continuation_token,
-    conversation_handle,
+    bind_response_route,
     decode_client_tool_call,
     decode_reasoning_item,
     decode_usage,
@@ -177,10 +175,8 @@ class _Update:
     model: str
     contents: list[Content] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
-    conversation_id: str | None = None
     response_id: str | None = None
     created_at: str | None = None
-    continuation_token: OpenAIContinuationToken | None = None
     finish_reason: Literal["length", "content_filter"] | None = None
 
 
@@ -258,18 +254,21 @@ class StreamState:
             self._held_hosted.extend(content for content in fresh if content.provider_hosted)
             update.contents = []
         self._release(update, drain=False)
-        return ChatResponseUpdate(
+        result = ChatResponseUpdate(
             contents=update.contents,
-            conversation_id=update.conversation_id,
             response_id=update.response_id,
             role="assistant",
             model=update.model,
             created_at=update.created_at,
-            continuation_token=update.continuation_token,
             finish_reason=update.finish_reason,
             additional_properties=update.metadata,
             raw_representation=event,
         )
+        if update.response_id:
+            bind_response_route(
+                result, event.response, self._options, model=self._model, variant=self._variant, terminal=self._ended
+            )
+        return result
 
     def finish(self) -> ChatResponseUpdate | None:
         """What the stream still owes when it ends.
@@ -380,9 +379,6 @@ class StreamState:
             sent[-1].protected_data = payload
         return True
 
-    def _store(self) -> Any:
-        return effective_store_option(self._options)
-
     # Text
 
     def _part_added(self, event: Any, update: _Update) -> None:
@@ -454,9 +450,6 @@ class StreamState:
         self._announced = True
         response = event.response
         update.response_id = response.id
-        update.conversation_id = conversation_handle(response, store=self._store(), variant=self._variant)
-        if response.status in RUNNING_STATUSES:
-            update.continuation_token = continuation_token(response.id, store=self._store(), variant=self._variant)
 
     def _finished(self, event: Any, update: _Update) -> None:
         """``response.completed`` or ``response.incomplete``: the response ends here, unless it failed or refused."""
@@ -475,8 +468,7 @@ class StreamState:
                     self._backfill_reasoning(item, final=False)
         self._release(update, drain=True)
         update.response_id = response.id
-        update.conversation_id = conversation_handle(response, store=self._store(), variant=self._variant)
-        update.model = response.model
+        update.model = reportable_model(response.model) or self._model
         update.created_at = timestamp(response.created_at)
         if usage:
             update.contents.append(Content.from_usage(usage_details=usage, raw_representation=event))

@@ -8,7 +8,6 @@ import asyncio
 import logging
 import os
 import signal
-import subprocess
 import sys
 import textwrap
 from types import ModuleType, SimpleNamespace
@@ -17,6 +16,7 @@ from unittest.mock import create_autospec
 
 import pytest
 
+from chrys.foundation.models.execution_validity import ExecutionValidityLatch, current_execution_validity
 from chrys.foundation.platform import process as process_mod
 from chrys.foundation.platform.process import (
     ManagedStdioProcess,
@@ -35,17 +35,6 @@ from chrys.foundation.platform.process import (
 from tests.support.processes import still_running
 from tests.support.stopped_child import STOPS_ITSELF
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
-
-
-def _process_state(pid: int) -> str | None:
-    result = subprocess.run(
-        ["ps", "-o", "state=", "-p", str(pid)],
-        capture_output=True,
-        check=False,
-        text=True,
-    )
-    state = result.stdout.strip()
-    return state[:1] if state else None
 
 
 def test_process_listing_detects_stopped_member_by_pgid() -> None:
@@ -114,6 +103,27 @@ def test_signal_process_session_signals_each_session_group(monkeypatch: pytest.M
     assert calls == [(100, 15), (200, 15)]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX session APIs")
+def test_signal_unlinked_session_when_ps_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    def time_out(argv, **kwargs):
+        raise process_mod.subprocess.TimeoutExpired(argv, timeout=kwargs["timeout"])
+
+    calls = []
+    monkeypatch.setattr(process_mod, "_linked_sessions", {})
+    monkeypatch.setattr(process_mod, "_iter_posix_process_statuses", process_mod._iter_ps_process_statuses)
+    monkeypatch.setattr(process_mod.shutil, "which", lambda _name: "/usr/bin/ps")
+    monkeypatch.setattr(process_mod.subprocess, "run", time_out)
+    monkeypatch.setattr(process_mod, "session_processes", lambda sid: {11: 0.0, 12: 0.0, 13: 0.0} if sid == 300 else {})
+    monkeypatch.setattr(process_mod.os, "getpgrp", lambda: 999)
+    monkeypatch.setattr(process_mod.os, "getpgid", lambda pid: 100 if pid in (11, 12) else 200)
+    # The third PID is no longer in the session when the group is checked.
+    monkeypatch.setattr(process_mod.os, "getsid", lambda pid: 300 if pid in (11, 12) else 999)
+    monkeypatch.setattr(process_mod.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)))
+
+    assert process_mod.signal_process_session(300, signal.SIGTERM)
+    assert calls == [(100, signal.SIGTERM)]
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX session APIs (os.getsid) unavailable on Windows")
 def test_signal_process_session_signals_members_of_a_refused_group(monkeypatch: pytest.MonkeyPatch) -> None:
     """macOS may refuse a group signal that each member of the group accepts."""
@@ -148,7 +158,7 @@ def test_process_session_status_falls_back_to_ps_on_non_linux(monkeypatch: pytes
     monkeypatch.setattr(process_mod.os, "getsid", lambda pid: 300 if pid in {10, 11} else 999)
     monkeypatch.setattr(process_mod.os, "getpgid", lambda pid: {10: 100, 11: 101}[pid])
 
-    assert process_mod._process_session_has_stopped_member(300)
+    assert process_mod._processes_have_stopped_member(None, 300)
 
 
 def _stub_subprocess_spawn(monkeypatch: pytest.MonkeyPatch, spawn: object) -> None:
@@ -351,6 +361,10 @@ def test_windows_batch_serializer_validates_shim_path(shim: str) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups only")
+@pytest.mark.skipif(
+    os.environ.get("CHRYS_TEST_SANDBOX") == "1",
+    reason="under the file-access sandbox the pid iCode holds is the stub's, not the command's (known deviation)",
+)
 async def test_spawn_managed_stdio_process_owns_posix_session(tmp_path) -> None:
     process = await spawn_managed_stdio_process(
         sys.executable,
@@ -647,8 +661,9 @@ async def test_windows_spawn_denial_that_outlives_the_fallback_is_retried(
     await _assert_job_ends_the_sleeper(process, kernel32)
 
 
+@pytest.mark.parametrize("expired", [False, True], ids=["valid", "expired"])
 async def test_windows_spawn_denial_retries_run_out_with_every_handle_closed(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, expired: bool
 ) -> None:
     api = SimpleNamespace(kernel32=SimpleNamespace(SetHandleInformation=lambda handle, mask, flags: 1))
     sequences = 1 + len(process_mod._WINDOWS_SPAWN_DENIAL_BACKOFF_SECONDS)
@@ -657,11 +672,14 @@ async def test_windows_spawn_denial_retries_run_out_with_every_handle_closed(
     )
     create_job = create_autospec(process_mod._windows_create_job, side_effect=[101, 102, 103, 104])
     sleeps: list[float] = []
+    latch = ExecutionValidityLatch()
     shadow = ModuleType("asyncio")
     shadow.__dict__.update(vars(asyncio))
 
     async def sleep(delay: float) -> None:
         sleeps.append(delay)
+        if expired:
+            latch.invalidate("before retry")
 
     shadow.sleep = sleep
     closed: list[int | None] = []
@@ -672,7 +690,7 @@ async def test_windows_spawn_denial_retries_run_out_with_every_handle_closed(
     monkeypatch.setattr(process_mod, "_windows_create_process", create)
     monkeypatch.setattr(process_mod, "_close_windows_handle", closed.append)
 
-    with pytest.raises(OSError) as raised:
+    async def spawn() -> None:
         await process_mod._spawn_windows_managed_stdio_process(
             r"C:\Program Files\WindowsApps\Microsoft.PowerShell\pwsh.exe",
             ("-NoProfile", "-Command", "Write-Output ok"),
@@ -681,6 +699,20 @@ async def test_windows_spawn_denial_retries_run_out_with_every_handle_closed(
             limit=64 * 1024,
             parent_env=None,
         )
+
+    token = current_execution_validity.set(latch.validity)
+    try:
+        if expired:
+            with pytest.raises(asyncio.CancelledError, match="before retry"):
+                await spawn()
+            assert create.call_count == 2
+            assert sleeps == [process_mod._WINDOWS_SPAWN_DENIAL_BACKOFF_SECONDS[0]]
+            assert set(closed) == {None, 11, 12, 21, 22, 31, 32, 101, 102}
+            return
+        with pytest.raises(OSError) as raised:
+            await spawn()
+    finally:
+        current_execution_validity.reset(token)
 
     assert sleeps == list(process_mod._WINDOWS_SPAWN_DENIAL_BACKOFF_SECONDS)
     assert raised.value.strerror == "Unable to create the Windows subprocess even without the Job Object attribute."
@@ -922,6 +954,14 @@ async def test_managed_subprocess_does_not_kill_group_after_clean_success(
     assert killed_groups == []
 
 
+async def _assert_transport_closed(proc: asyncio.subprocess.Process) -> None:
+    # On POSIX the child watcher can wake wait() before the stream protocol
+    # has processed both pipe closures and closed the subprocess transport.
+    transport = getattr(proc, "_transport", None)
+    assert transport is not None
+    await wait_for(transport.is_closing, description=f"transport for child {proc.pid} to close")
+
+
 @pytest.mark.asyncio
 async def test_normal_exit_closes_transport():
     """Transport is closed after normal subprocess completion."""
@@ -936,54 +976,62 @@ async def test_normal_exit_closes_transport():
 
     assert proc.returncode == 0
     assert b"hello" in stdout
-    # Transport should be closed
-    transport = getattr(proc, "_transport", None)
-    if transport is not None:
-        assert transport.is_closing()
+    await _assert_transport_closed(proc)
+
+
+# Outlive the startup and cleanup deadlines even on a loaded worker.
+_SLEEPING_CHILD = "import time; time.sleep(60)"
 
 
 @pytest.mark.asyncio
 async def test_timeout_kills_and_closes():
     """Process is killed and transport closed on timeout."""
+    import psutil
+
     async with managed_subprocess(
         sys.executable,
         "-c",
-        "import time; time.sleep(5)",
+        _SLEEPING_CHILD,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     ) as proc:
+        child = psutil.Process(proc.pid)
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(proc.communicate(), timeout=0.5)
 
-    # Context manager should have killed and reaped the process
     assert proc.returncode is not None
-    transport = getattr(proc, "_transport", None)
-    if transport is not None:
-        assert transport.is_closing()
+    assert not child.is_running()
+    await _assert_transport_closed(proc)
 
 
 @pytest.mark.asyncio
 async def test_cancellation_kills_and_closes():
     """Process is killed and transport closed when task is cancelled."""
-    started = asyncio.Event()
+    import psutil
 
-    async def _run():
+    started: asyncio.Future[asyncio.subprocess.Process] = asyncio.get_running_loop().create_future()
+
+    async def _run() -> None:
         async with managed_subprocess(
             sys.executable,
             "-c",
-            "import time; time.sleep(5)",
+            _SLEEPING_CHILD,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-        ) as p:
-            started.set()
-            await p.communicate()
-        return p
+        ) as proc:
+            started.set_result(proc)
+            await proc.communicate()
 
-    task = asyncio.create_task(_run())
-    await started.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    async with asyncio.TaskGroup() as group:
+        task = group.create_task(_run())
+        proc = await asyncio.wait_for(started, ENGINE_TURN_TIMEOUT)
+        child = psutil.Process(proc.pid)
+        task.cancel()
+
+    assert task.cancelled()
+    assert proc.returncode is not None
+    assert not child.is_running()
+    await _assert_transport_closed(proc)
 
 
 @pytest.mark.asyncio
@@ -999,9 +1047,7 @@ async def test_nonzero_exit_code():
         await proc.communicate()
 
     assert proc.returncode == 42
-    transport = getattr(proc, "_transport", None)
-    if transport is not None:
-        assert transport.is_closing()
+    await _assert_transport_closed(proc)
 
 
 @pytest.mark.asyncio
@@ -1016,6 +1062,8 @@ async def test_file_not_found_propagates():
 @pytest.mark.asyncio
 async def test_timeout_kills_stopped_grandchild_holding_pipe():
     """Cleanup kills the whole process group even after the wrapper exits."""
+    import psutil
+
     child = "import os; print(os.getpid(), flush=True); " + STOPS_ITSELF
     script = textwrap.dedent(
         f"""
@@ -1026,7 +1074,7 @@ async def test_timeout_kills_stopped_grandchild_holding_pipe():
         """
     )
 
-    child_pid = 0
+    grandchild: psutil.Process | None = None
     with pytest.raises(TimeoutError):
         async with managed_subprocess(
             sys.executable,
@@ -1036,17 +1084,13 @@ async def test_timeout_kills_stopped_grandchild_holding_pipe():
             stderr=asyncio.subprocess.PIPE,
         ) as proc:
             assert proc.stdout is not None
-            child_pid = int((await proc.stdout.readline()).decode("ascii").strip())
+            pid_line = await asyncio.wait_for(proc.stdout.readline(), ENGINE_TURN_TIMEOUT)
+            grandchild = psutil.Process(int(pid_line))
             await asyncio.wait_for(proc.communicate(), timeout=0.5)
 
-    assert child_pid > 0
-    for _ in range(20):
-        state = _process_state(child_pid)
-        if state is None or state == "Z":
-            break
-        await asyncio.sleep(0.05)
-    else:
-        pytest.fail(f"stopped grandchild survived managed_subprocess cleanup with state={state!r}")
+    assert grandchild is not None
+    await wait_for(lambda: not still_running(grandchild), description="stopped grandchild to exit")
+    await _assert_transport_closed(proc)
 
 
 def test_terminate_process_group_uses_platform_abstraction(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1061,6 +1105,64 @@ def test_terminate_process_group_uses_platform_abstraction(monkeypatch: pytest.M
     )
 
     assert not process_mod.terminate_process_group(12345)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("stub_alive", [True, False])
+@pytest.mark.parametrize("empty_listing", [False, True])
+def test_linked_group_termination_reaches_each_command_process_once(monkeypatch, stub_alive, empty_listing):
+    stub, command, child = 100001, 100002, 100003
+    remaining_stub_group_member = 100004
+    statuses = [
+        process_mod._ProcessStatus(command, "S", command, command),
+        process_mod._ProcessStatus(child, "S", child, command),
+        process_mod._ProcessStatus(remaining_stub_group_member, "S", stub, stub),
+    ]
+    if stub_alive:
+        statuses.append(process_mod._ProcessStatus(stub, "S", stub, stub))
+    delivered = []
+
+    def signal_group(group, signum):
+        assert signum == signal.SIGTERM
+        if group == stub and stub_alive:
+            delivered.append(command)  # The stub forwards SIGTERM to the command group.
+        elif group in {command, child}:
+            delivered.append(group)
+
+    monkeypatch.setattr(process_mod, "_linked_sessions", {stub: lambda: command})
+    by_pid = {status.pid: status for status in statuses}
+    monkeypatch.setattr(process_mod, "_iter_posix_process_statuses", lambda: iter([] if empty_listing else statuses))
+    monkeypatch.setattr(process_mod, "session_processes", lambda sid: dict.fromkeys(by_pid, 0.0) if sid == stub else {})
+    monkeypatch.setattr(process_mod.os, "getpgid", lambda pid: by_pid[pid].pgid)
+    monkeypatch.setattr(process_mod.os, "getsid", lambda pid: by_pid[pid].session_id if pid else 999)
+    monkeypatch.setattr(process_mod.os, "killpg", signal_group)
+    monkeypatch.setattr(process_mod.os, "kill", lambda pid, signum: delivered.append(pid))
+
+    assert process_mod.terminate_process_group(stub)
+    assert sorted(delivered) == [command, child]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_linked_group_termination_reaches_stub_when_process_listing_times_out(monkeypatch):
+    stub, command = 100001, 100002
+    sent = []
+
+    def time_out(argv, **kwargs):
+        raise process_mod.subprocess.TimeoutExpired(argv, timeout=kwargs["timeout"])
+
+    def unavailable(_sid):
+        raise OSError("process list unavailable")
+
+    monkeypatch.setattr(process_mod, "_linked_sessions", {stub: lambda: command})
+    monkeypatch.setattr(process_mod, "session_processes", unavailable)
+    monkeypatch.setattr(process_mod, "_iter_posix_process_statuses", process_mod._iter_ps_process_statuses)
+    monkeypatch.setattr(process_mod.shutil, "which", lambda _name: "/usr/bin/ps")
+    monkeypatch.setattr(process_mod.subprocess, "run", time_out)
+    monkeypatch.setattr(process_mod.os, "killpg", lambda group, signum: sent.append((group, signum)))
+    monkeypatch.setattr(process_mod.os, "kill", lambda *_args: pytest.fail("unexpected direct PID signal"))
+
+    assert process_mod.terminate_process_group(stub)
+    assert sent == [(stub, signal.SIGTERM)]
 
 
 def _registered_windows_process(
@@ -1166,6 +1268,10 @@ async def test_windows_process_wait_registers_with_the_running_loops_completion_
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups only")
+@pytest.mark.skipif(
+    os.environ.get("CHRYS_TEST_SANDBOX") == "1",
+    reason="under the file-access sandbox the pid iCode holds is the stub's, not the command's (known deviation)",
+)
 async def test_a_start_that_finishes_as_its_wait_times_out_still_has_its_tree_ended(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1217,6 +1323,10 @@ async def test_a_start_that_finishes_as_its_wait_times_out_still_has_its_tree_en
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups only")
+@pytest.mark.skipif(
+    os.environ.get("CHRYS_TEST_SANDBOX") == "1",
+    reason="under the file-access sandbox the pid iCode holds is the stub's, not the command's (known deviation)",
+)
 async def test_a_start_finishing_after_its_cancel_went_on_still_has_its_tree_ended(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1317,6 +1427,10 @@ async def test_a_cancel_ends_even_when_the_start_never_finishes(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups only")
+@pytest.mark.skipif(
+    os.environ.get("CHRYS_TEST_SANDBOX") == "1",
+    reason="under the file-access sandbox the pid iCode holds is the stub's, not the command's (known deviation)",
+)
 @pytest.mark.parametrize("cancels", [1, 2], ids=["one-cancel", "a-second-cancel"])
 @pytest.mark.parametrize("starter", ["managed_subprocess", "spawn_managed_stdio_process"])
 async def test_a_cancel_while_the_child_starts_ends_everything_it_started(
@@ -1373,3 +1487,53 @@ async def test_a_cancel_while_the_child_starts_ends_everything_it_started(
         return not any(still_running(process) for process in processes)
 
     await wait_for(gone, timeout=ENGINE_TURN_TIMEOUT, description="the shell and its sleep ended")
+
+
+def test_a_linked_session_that_is_gone_is_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its pid may be reused by another process: once gone, the link must reach nothing."""
+    from chrys.foundation.platform import process
+
+    monkeypatch.setattr(process, "_linked_sessions", {})
+    answers = iter([0, 4242, -1])
+    process.link_process_session(777, lambda: next(answers))
+    assert process._linked_session(777) == 0  # not started yet: kept
+    assert process._linked_session(777) == 4242
+    assert process._linked_session(777) == 0  # gone: dropped, never asked again
+    assert 777 not in process._linked_sessions
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_kill_reports_linked_session_success_after_stub_exits(monkeypatch):
+    stub, command = 100001, 100002
+    monkeypatch.setattr(process_mod, "_linked_sessions", {stub: lambda: command})
+    monkeypatch.setattr(process_mod, "signal_process_session", lambda pid, sig: (pid, sig) == (command, signal.SIGKILL))
+
+    def gone(pid, sig):
+        assert (pid, sig) == (stub, signal.SIGKILL)
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", gone)
+    assert process_mod.kill_process_group(stub)
+
+
+def test_stopped_check_reuses_one_listing_for_linked_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(process_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(process_mod, "_linked_sessions", {300: lambda: 400})
+    listings = []
+
+    def statuses():
+        listings.append(1)
+        yield _ProcessStatus(pid=300, state="S", pgid=300, session_id=300)
+        yield _ProcessStatus(pid=400, state="S", pgid=400, session_id=400)
+
+    monkeypatch.setattr(process_mod, "_iter_posix_process_statuses", statuses)
+    monkeypatch.setattr(process_mod, "_process_group_has_stopped_member", lambda _group: pytest.fail("second listing"))
+    assert not process_mod._processes_have_stopped_member(300, 300)
+    assert len(listings) == 1
+
+
+def test_stopped_check_keeps_group_fallback_for_missing_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(process_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(process_mod, "_iter_posix_process_statuses", lambda: iter(()))
+    monkeypatch.setattr(process_mod, "_process_group_has_stopped_member", lambda group: group == 300)
+    assert process_mod._processes_have_stopped_member(300, 300)

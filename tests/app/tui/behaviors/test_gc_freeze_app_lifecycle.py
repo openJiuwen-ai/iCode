@@ -27,6 +27,7 @@ from chrys.service.state.store import JsonFileStateStore
 from tests.support.paths import SRC_ROOT
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.tui_app_harness import EmptyAgentRegistry, ShutdownOnlyEngine, make_chrys_app
+from tests.support.tui_helpers import open_process_for
 from tests.support.waiting import MAIN_SCREEN_BUILD_TIMEOUT, wait_for, wait_until, wait_until_quiet
 
 _CHRYS_CSS = SRC_ROOT / "chrys" / "app" / "tui" / "chrys.tcss"
@@ -269,9 +270,13 @@ async def _add_tool_turn(panel: ChatPanel, call_id: str) -> tuple[ToolGroup, wea
     """Add one completed shell-tool turn; return its group and a weakref to the pruned tool card."""
     await panel.add_user_message(f"Run the {call_id} check\nand explain the output")
     await panel.add_tool_start(call_id, "shell", KIND_SHELL, args={"command": f"echo {call_id}"})
-    await panel.add_tool_result(call_id, "shell", "\n".join(f"{call_id} line {line}" for line in range(20)), 40)
     group = panel._tool_groups_by_call_id[call_id]
+    open_process_for(group)
+    group.collapsed = False
+    await group.wait_for_replay_content()
+    await panel.add_tool_result(call_id, "shell", "\n".join(f"{call_id} line {line}" for line in range(20)), 40)
     tool = _tool_widget_ref(group, call_id)
+    group.collapsed = True
     await panel.add_agent_message(
         f"## {call_id}\n\nThe check passed; `echo` printed twenty lines.\n\n- first point\n- second point"
     )

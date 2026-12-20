@@ -754,6 +754,8 @@ class FunctionTool(SerializationMixin):
             effective_context.arguments = validated_arguments
             effective_context.kwargs = dict(runtime_kwargs)
 
+        if effective_context is not None and effective_context.on_dispatch is not None:
+            effective_context.on_dispatch(validated_arguments)
         call_kwargs = dict(validated_arguments)
         if self._context_parameter_name is not None and effective_context is not None:
             call_kwargs[self._context_parameter_name] = effective_context

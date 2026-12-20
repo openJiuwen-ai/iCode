@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Wheel build hook: compile the zh-Hans catalog and vendor the sandbox engine.
+"""Wheel build hook: compile the zh-Hans catalog and bundle jiuwenbox.
 
 The compiled ``chrys.mo`` is generated, never tracked (``scripts/i18n_mo.py``
 says why). A standard wheel build compiles the PO into a scratch file and
@@ -35,7 +35,7 @@ from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 _ENGINE_PACKAGE = Path("third_party") / "jiuwenbox" / "src" / "jiuwenbox"
 _ENGINE_DISTRIBUTION_PATH = "jiuwenbox"
 # Editable installs add this site-packages path file instead of copying the tree.
-_ENGINE_PATH_NAME = "jiuwenbox-vendor.pth"
+_ENGINE_PATH_NAME = "icode-sandboxes.pth"
 
 
 class CatalogBuildHook(BuildHookInterface):

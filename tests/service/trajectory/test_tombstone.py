@@ -630,3 +630,83 @@ def test_sweep_ignores_stray_files_and_symlinked_entries(tmp_path: Path) -> None
     assert stray.exists()
     # A symlinked entry is never followed: the target survives untouched.
     assert outside.is_dir()
+
+
+def test_sweep_skips_malformed_and_reserved_delete_intents(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    from chrys.service.state.store import JsonFileStateStore
+
+    parent_sentinel = tmp_path / "parent-sentinel.txt"
+    parent_sentinel.write_text("keep-parent", encoding="utf-8")
+    sessions_root = tmp_path / "sessions"
+    sessions_root.mkdir()
+    root_sentinel = sessions_root / "root-sentinel.txt"
+    root_sentinel.write_text("keep-root", encoding="utf-8")
+    hidden_dir = sessions_root / ".hidden"
+    hidden_dir.mkdir()
+    hidden_sentinel = hidden_dir / "hidden-sentinel.txt"
+    hidden_sentinel.write_text("keep-hidden", encoding="utf-8")
+
+    graveyard = tombstones_dir(sessions_root)
+    ensure_owner_only_directory(graveyard)
+    for bad_name in ("", ".", "..", TOMBSTONES_DIR_NAME, TOMBSTONES_DIR_NAME.upper(), ".hidden"):
+        (graveyard / f"{bad_name}{INTENT_SUFFIX}").write_text(bad_name, encoding="utf-8")
+
+    assert pending_delete_intents(sessions_root) == frozenset()
+    with caplog.at_level(logging.WARNING):
+        removed = sweep_tombstones(sessions_root)
+    assert removed == 0
+    assert "skipped invalid delete intent" in caplog.text
+    assert parent_sentinel.exists()
+    assert root_sentinel.exists()
+    assert hidden_sentinel.exists()
+    assert graveyard.exists()
+
+    store = JsonFileStateStore(sessions_root)
+    assert store is not None
+    assert parent_sentinel.exists()
+    assert root_sentinel.exists()
+    assert hidden_sentinel.exists()
+
+
+def test_sweep_skips_symlink_intent_and_symlink_target_while_sweeping_valid_session(tmp_path: Path) -> None:
+    sessions_root = tmp_path / "sessions"
+    valid_dir = _session_dir(sessions_root, "sess-valid")
+    leased_dir = _session_dir(sessions_root, "sess-leased")
+    lease_path = session_lease_path(leased_dir)
+    ensure_owner_only_directory(lease_path.parent)
+    lease = WriterLease.try_acquire(lease_path)
+    assert lease is not None
+    try:
+        graveyard = tombstones_dir(sessions_root)
+        ensure_owner_only_directory(graveyard)
+        (graveyard / f"{valid_dir.name}{INTENT_SUFFIX}").write_text(valid_dir.name, encoding="utf-8")
+        (graveyard / f"{leased_dir.name}{INTENT_SUFFIX}").write_text(leased_dir.name, encoding="utf-8")
+        (graveyard / f".{INTENT_SUFFIX}").write_text(".", encoding="utf-8")
+
+        outside = tmp_path / "outside-target"
+        outside.mkdir()
+        outside_sentinel = outside / "sentinel.txt"
+        outside_sentinel.write_text("keep-outside", encoding="utf-8")
+
+        if not get_platform().is_windows:
+            (sessions_root / "sess-symlink").symlink_to(outside, target_is_directory=True)
+            (graveyard / f"sess-symlink{INTENT_SUFFIX}").write_text("sess-symlink", encoding="utf-8")
+
+            real_intent = graveyard / "real.txt"
+            real_intent.write_text("sess-valid", encoding="utf-8")
+            (graveyard / f"sess-link-intent{INTENT_SUFFIX}").symlink_to(real_intent)
+
+        assert pending_delete_intents(sessions_root) == frozenset({"sess-valid", "sess-leased"})
+        assert sweep_tombstones(sessions_root) == 1
+        assert not valid_dir.exists()
+        assert leased_dir.exists()
+        assert outside_sentinel.exists()
+        assert outside.is_dir()
+    finally:
+        lease.release()
+
+    assert sweep_tombstones(sessions_root) == 1
+    assert not leased_dir.exists()
+    assert outside_sentinel.exists()

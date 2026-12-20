@@ -575,7 +575,7 @@ async def test_final_answer_stays_in_card_and_scrolls_without_shortening_sidebar
         page = panel.query_one(BtwPage)
         # The composer owns the row(s) under the thread's page, inside the same card.
         assert page.region.bottom < panel.content_region.bottom
-        assert page.region.bottom == panel.query_one("#btw-input-row").region.y - 1
+        assert page.region.bottom == panel.query_one("#btw-input-row").region.y
         assert session.seen.of(ev.UserMessage) == []
         if long_answer:
             # The question and its answer scroll together, inside the card.
@@ -773,7 +773,11 @@ async def test_saved_history_reopens_navigates_and_restores_a_btw_only_session(
                 pilot=session.pilot,
             )
             session.bar.submit_input()
-            await wait_for(lambda: panel.display and str(counter.content) == "2/2", pilot=session.pilot)
+            await wait_for(
+                lambda: panel.display and str(counter.content) == "2/2" and session.app.focused is composer,
+                pilot=session.pilot,
+                description="opening saved threads transfers focus to the composer",
+            )
         # Opening the saved threads hands the keyboard to the card's composer.
         assert session.app.focused is composer
         assert shown_answer(panel) == "Second answer"
@@ -783,7 +787,11 @@ async def test_saved_history_reopens_navigates_and_restores_a_btw_only_session(
         # The user is on the main bar; paging brings the keyboard back to the card.
         session.bar.focus_input()
         await click_when_settled(session.pilot, "#btw-previous")
-        await wait_for(lambda: str(counter.content) == "1/2", pilot=session.pilot)
+        await wait_for(
+            lambda: str(counter.content) == "1/2" and session.app.focused is composer,
+            pilot=session.pilot,
+            description="paging back transfers focus to the composer",
+        )
         assert shown_answer(panel) == "First answer"
         assert session.app.focused is composer
         assert shown_question(panel) == "First?"
@@ -943,9 +951,14 @@ async def test_answer_does_not_wait_for_saves_in_completion_order(
             "First?",
             "Second?",
         ]
+        await click_when_settled(session.pilot, "#btw-close")
+        await wait_for(lambda: not panel.display, pilot=session.pilot)
         session.chat.load_text("/btw")
         session.bar.submit_input()
-        await wait_for(lambda: str(panel.query_one("#btw-position", Static).content) == "2/2", pilot=session.pilot)
+        await wait_for(
+            lambda: panel.display and str(panel.query_one("#btw-position", Static).content) == "2/2",
+            pilot=session.pilot,
+        )
         assert shown_question(panel) == "Second?"
 
 
@@ -1608,7 +1621,15 @@ async def test_side_prompt_hooks_block_provider_and_keep_reminders_local(
         if long_reason:
             output = panel.query_one(BtwPage)
             error = panel.query_one("#btw-error")
-            await wait_for(lambda: screen_is_settled(session.app, session.main), pilot=session.pilot)
+            await wait_for(
+                lambda: (
+                    screen_is_settled(session.app, session.main)
+                    and "side rejected line 30"
+                    in "\n".join(strip.text for strip in session.main._compositor.render_strips())
+                ),
+                pilot=session.pilot,
+                description="terminal hook notice is painted at its end",
+            )
             assert output.max_scroll_y > 0
             # The notice lands on its own end: its last line is what the reader sees first.
             assert "side rejected line 30" in "\n".join(
@@ -1617,7 +1638,9 @@ async def test_side_prompt_hooks_block_provider_and_keep_reminders_local(
             # Wheel events on the text bubble to the output scroll container, back to its start.
             for _ in range(20):
                 error.post_message(make_wheel(error, up=True))
-            await wait_for(lambda: output.scroll_y == 0, pilot=session.pilot)
+            await wait_for(
+                lambda: output.scroll_y == 0 and screen_is_settled(session.app, session.main), pilot=session.pilot
+            )
             assert "side rejected line 30" not in "\n".join(
                 strip.text for strip in session.main._compositor.render_strips()
             )
@@ -1626,9 +1649,16 @@ async def test_side_prompt_hooks_block_provider_and_keep_reminders_local(
             session.app.animation_level = "none"
             output.focus()
             await session.pilot.press("home")
-            await wait_for(lambda: output.scroll_y == 0, pilot=session.pilot)
+            await wait_for(
+                lambda: output.scroll_y == 0 and screen_is_settled(session.app, session.main), pilot=session.pilot
+            )
             await session.pilot.press("end")
-            await wait_for(lambda: output.scroll_y == output.max_scroll_y, pilot=session.pilot)
+            # Immediate scroll coordinates precede the screen's scroll-only
+            # reflow. Read the frame only once that reflow has finished.
+            await wait_for(
+                lambda: output.scroll_y == output.max_scroll_y and screen_is_settled(session.app, session.main),
+                pilot=session.pilot,
+            )
             assert "side rejected line 30" in "\n".join(
                 strip.text for strip in session.main._compositor.render_strips()
             )

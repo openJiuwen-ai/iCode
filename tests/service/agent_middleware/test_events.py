@@ -427,6 +427,7 @@ async def test_tool_event_middleware_hook_denial_is_not_public_approval_rejectio
     assert "approval" not in results[0].metadata
     assert manager.after_payloads[0]["result"] == {
         "text": "Error: blocked by policy",
+        "image_count": 0,
         "duration_ms": 0,
         "error": False,
         "failed": True,
@@ -515,6 +516,33 @@ async def test_tool_event_middleware_user_rejection_public_metadata_is_persisted
         TOOL_ERROR_KIND_METADATA_KEY: "approval_rejected",
         TOOL_ERROR_MESSAGE_METADATA_KEY: "Denied by operator",
     }
+
+
+async def test_invalidated_approval_is_persisted_without_impersonating_user_or_hook() -> None:
+    bus = EventBus()
+    results = await capture_events(bus, InvocationToolCallResult)
+    mw = ToolEventMiddleware(bus, session_id="test", origin=InvocationOrigin("turn", "test", "turn-test", None))
+    ctx = _ctx(
+        "bash",
+        KIND_SHELL,
+        args={"command": "rm sample"},
+        metadata={
+            _APPROVAL_REJECTED_KEY: True,
+            _REJECTION_SOURCE_KEY: "approval_invalidated",
+            _REJECTION_MESSAGE_KEY: "Tool arguments changed after approval.",
+        },
+    )
+
+    async def _next() -> None:
+        ctx.result = "Error: Tool arguments changed after approval."
+
+    await mw.process(ctx, _next)
+
+    assert results[0].metadata[TOOL_FAILED_METADATA_KEY] is True
+    assert results[0].metadata[TOOL_ERROR_KIND_METADATA_KEY] == "approval_invalidated"
+    assert results[0].metadata[TOOL_ERROR_MESSAGE_METADATA_KEY] == "Tool arguments changed after approval."
+    assert "approval" not in results[0].metadata
+    assert ctx.metadata[TOOL_RESULT_METADATA_KEY][TOOL_ERROR_KIND_METADATA_KEY] == "approval_invalidated"
 
 
 async def test_sub_agent_stats_middleware_counts_completed_tools_without_event_bus() -> None:
@@ -1058,7 +1086,12 @@ async def test_failed_tool_call_merges_after_and_error_hook_decisions() -> None:
             ),
         }
     )
-    decision = await fire_after_tool_hooks(
+    _, _, decision = await fire_after_tool_hooks(
+        context=FunctionInvocationContext(FunctionTool(name="read_file"), {}),
+        raised_text="Error: failed",
+        deferred_spills=[],
+        extension_hooks=None,
+        metadata={},
         manager=manager,  # type: ignore[arg-type]
         session_id="s1",
         profile_name="Code",
@@ -1636,26 +1669,24 @@ async def test_explicit_result_override_on_raised_call_takes_full_text() -> None
     assert committed == "REDACTED BY HOOK"
 
 
-def test_empty_string_result_override_withholds_on_a_successful_call() -> None:
-    """result_override='' (withhold) must replace result with empty text, not be ignored."""
+def test_empty_string_result_override_clears_the_text_on_a_successful_call() -> None:
     result, result_text = apply_result_hooks("original output", "original output", result_override="")
     assert result == ""
     assert result_text == ""
 
 
-def test_subsequent_hook_with_no_override_does_not_restore_withheld_text() -> None:
-    """Once a hook withholds the result (''), a later hook without an override must not restore it.
-
-    _merge_decision copies result_override when it is not None; a later HookDecision
-    with result_override=None (the default) must not reset the already-withheld value.
-    """
+def test_later_result_event_can_replace_empty_text_but_cannot_reverse_withholding() -> None:
     from chrys.service.agent_middleware.events.hook_dispatch import _merge_decision
 
     aggregate = HookDecision()
     _merge_decision(aggregate, HookDecision(result_override=""))
-    second = HookDecision()  # result_override=None — no opinion
-    _merge_decision(aggregate, second)
-    assert aggregate.result_override == "", "withheld result must not be restored by a hook with no opinion"
+    _merge_decision(aggregate, HookDecision())
+    assert aggregate.result_override == "" and not aggregate.withheld
+    _merge_decision(aggregate, HookDecision(result_override="updated"))
+    assert aggregate.result_override == "updated"
+    _merge_decision(aggregate, HookDecision(withheld=True))
+    _merge_decision(aggregate, HookDecision(result_override="late", extra_context=["late"]))
+    assert aggregate.withheld and aggregate.result_override is None and not aggregate.extra_context
 
 
 def test_replaced_result_audit_carries_both_override_and_extra_context() -> None:
@@ -1682,6 +1713,7 @@ def test_replaced_result_audit_carries_both_override_and_extra_context() -> None
         result,
         decision,
         blocked=False,
+        withheld=False,
         asked=False,
         args_changed=False,
         args_after={},
@@ -1702,7 +1734,44 @@ def test_asks_unsupported_recognises_empty_string_result_override_as_explicit_re
 
 
 def test_asks_anything_recognises_empty_string_result_override() -> None:
-    """_asks_anything must return True when result_override is '' (hook explicitly withholds)."""
+    """_asks_anything must return True when result_override is '' (hook explicitly clears the text)."""
     from chrys.service.hooks.manager import _asks_anything
 
     assert _asks_anything({"result_override": ""})
+
+
+@pytest.mark.parametrize("sub_agent", [False, True])
+async def test_sandbox_refusal_retains_source_in_result_and_hooks(sub_agent):
+    from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
+    from tests.service.agent_middleware.test_approval import _require_all_policy
+
+    bus = EventBus()
+    results = await capture_events(bus, InvocationToolCallResult)
+    manager = PayloadRecordingHookManager({HookEvent.AFTER_TOOL_CALL: HookDecision()})
+    origin = InvocationOrigin("turn", "test", "turn-test", None)
+    if sub_agent:
+        events = SubAgentEventMiddleware(
+            bus,
+            session_id="test",
+            hook_manager=manager,
+            profile_name="Code",
+            agent_name="Child",
+            invocation_id="child",
+            origin=InvocationOrigin("sub_agent", "test", "child", origin),
+        )
+    else:
+        events = ToolEventMiddleware(bus, session_id="test", hook_manager=manager, profile_name="Code", origin=origin)
+    approval = ApprovalMiddleware(_require_all_policy("filesystem.write"), bus)
+    ctx = _ctx("write_file", "filesystem.write", args={"path": "blocked", "content": "x"})
+
+    async def refuse():
+        approval.refuse(ctx, "Error: sandbox refused this write")
+
+    try:
+        await events.process(ctx, refuse)
+    finally:
+        await approval.close()
+    assert results[0].metadata[TOOL_ERROR_KIND_METADATA_KEY] == "sandbox_denied"
+    assert "approval" not in results[0].metadata
+    assert ctx.metadata[TOOL_RESULT_METADATA_KEY][TOOL_ERROR_KIND_METADATA_KEY] == "sandbox_denied"
+    assert manager.payloads[HookEvent.AFTER_TOOL_CALL][0]["result"]["rejection_source"] == "sandbox"

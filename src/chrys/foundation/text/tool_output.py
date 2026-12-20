@@ -21,9 +21,9 @@ _ANSI_RE = re.compile(
 _tokenizer = MixedLanguageTokenizer()
 
 
-def strip_ansi(text: str) -> str:
-    """Remove ANSI escape sequences from *text*."""
-    return _ANSI_RE.sub("", text)
+def strip_ansi(text: str, *, replacement: str = "") -> str:
+    """Remove ANSI escape sequences or replace them with a boundary marker."""
+    return _ANSI_RE.sub(replacement, text)
 
 
 def process_carriage_returns(text: str) -> str:

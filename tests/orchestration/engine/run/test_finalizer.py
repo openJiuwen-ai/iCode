@@ -14,10 +14,12 @@ import pytest
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.models.history_markers import HistoryMarkerKind
-from chrys.kernel import Content
+from chrys.kernel import AgentSession, Content, Message
+from chrys.kernel.context_delivery import ContextDelivery, Ledger
 from chrys.orchestration.engine.run.turn_state import TurnRuntimeState
 from chrys.orchestration.engine.state.machine import Trigger
 from chrys.orchestration.engine.trajectory import TrajectoryRecorder
+from chrys.orchestration.invoker.kernel import KernelConversation
 from chrys.service.agent_middleware.injection import QueuedInjection
 from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
 from chrys.service.mutations.workspace_changes import WorkspaceChangeTracker
@@ -29,14 +31,19 @@ from tests.support.turn_services import make_turn_finalizer
 
 
 class _Executor:
+    finish_interrupted_context = KernelConversation.finish_interrupted_context
+    cancel_context_delivery = KernelConversation.cancel_context_delivery
+
     def __init__(self, order: list[str]) -> None:
         self._order = order
         self.run_failed = True
         self.was_interrupted = True
         self.last_error = "interrupted"
         self.partial_answer = ()
+        self.pending_continuation_token = None
         self.service_session_id = "service-session"
-        self.history_state: dict[str, Any] = {}
+        self.session = AgentSession()
+        self.history_state = self.session.state.setdefault("chrys_history", {})
         self.trajectory_context = None
         self.opening_item_ids: list[str | None] = []
 
@@ -86,8 +93,11 @@ class _History:
     def trim_to_last_complete_tool_results(self) -> None:
         self._order.append("trim_to_last_complete_tool_results")
 
-    def keep_partial_answer(self, contents: Sequence[Content]) -> None:
+    def keep_partial_answer(self, contents: Sequence[Content]) -> bool:
         self._order.append(f"keep_partial_answer:{''.join(content.text or '' for content in contents)}")
+        history = SessionHistoryManager()
+        history.bind({"messages": self.messages})
+        return history.keep_partial_answer(contents)
 
     def persist_batch_ids(self, _batch_records: list[Any]) -> dict[int, Any]:
         self._order.append("persist_batch_ids")
@@ -187,10 +197,102 @@ class _Host:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("steer", "answer"), [(True, "partial"), (False, "partial"), (False, "  ")])
+async def test_only_retained_partial_answer_keeps_its_context(steer: bool, answer: str) -> None:
+    from chrys.service import extension_state
+    from chrys.service.extension_events import ExtensionEvents
+
+    host = _Host([])
+    backend = host.current.loaded.bindings.backend
+    backend.partial_answer = (Content.from_text(answer),)
+    session = backend.session
+    session.context_delivery = backend._extension_delivery = delivery = ContextDelivery()
+    events = ExtensionEvents({})
+    backend.owner = SimpleNamespace(extension_scope=SimpleNamespace(events=events))
+    # A successful reset leaves the old target invalid until its replacement commits.
+    events.invalid_context["tests"] = "withdrawal"
+    delivery.stage(("scope", "tests", "results"), "staged")
+    attempt = delivery.begin(session, False, None)
+    projection, _ = attempt.prepare({}, len).project([Message("user", ["go"])])
+    attempt.bind("req", projection)
+    finalizer = make_turn_finalizer(
+        current=host.current,
+        session=host.session,
+        turn_state=host._turn_state,
+        writer=host.writer,
+        bus=host._bus,
+        fsm=host._fsm,
+        history=host._history,
+        trajectory_recorder=host._trajectory_recorder,
+        workspace_change_tracker=host._workspace_change_tracker,
+        persistence=host._persistence,
+        on_successful_turn=host._on_successful_turn,
+        settings_handle=SimpleNamespace(settings=host.settings),
+    )
+    if steer:
+        install_loaded_agent(host, loop_recorder=SimpleNamespace(committed_count=0, reset=lambda: None))
+        host._history.restore_unsent_input = lambda inputs: None
+        host._history.remove_trailing_answer = lambda: ()
+        host._fsm.is_awaiting_sub_agents = lambda: False
+
+        async def withdraw(_ids):
+            pytest.fail("No stamped segments")
+
+        await finalizer.settle_steered_pass([], withdraw=withdraw)
+    else:
+        await finalizer.finalize()
+    if steer or not answer.strip():
+        assert Ledger.load(backend.history_state) == Ledger()
+        assert events.invalid_context == {"tests": "withdrawal"}
+    else:
+        extension_state.checkpoint(backend.history_state, {}, events)
+        ledger = Ledger.load(backend.history_state)
+        [retained] = ledger.placements
+        assert not retained.confirmed
+        assert ledger.targets == (retained.target,)
+        assert retained.target.text == "staged"
+    assert not delivery.commit(session, "req")
+
+
+def test_checkpoint_withdrawal_preserves_the_pending_background_poll() -> None:
+    from chrys.kernel.context_plan import Target
+    from chrys.service import extension_state
+    from chrys.service.extension_events import ExtensionEvents
+
+    backend = _Host([]).current.loaded.bindings.backend
+    session = backend.session
+    session.context_delivery = backend._extension_delivery = delivery = ContextDelivery()
+    events = ExtensionEvents({})
+    backend.owner = SimpleNamespace(extension_scope=SimpleNamespace(events=events))
+    events.invalid_context["tests"] = "withdrawal"
+    key = ("scope", "tests", "results")
+    Ledger((Target(*key, 1, "old"),)).save(backend.history_state)
+    delivery.stage(key, "fresh")
+    attempt = delivery.begin(session, False, None)
+    projection, _ = attempt.prepare({}, len).project([Message("user", ["go"])])
+    attempt.bind("req", projection)
+    session.set_response_continuation(SimpleNamespace(request_snapshot=SimpleNamespace(request_id="req")))
+
+    backend.finish_interrupted_context(retained=False)
+    extension_state.checkpoint(backend.history_state, {}, events)
+    ledger = Ledger.load(backend.history_state)
+    assert ledger.targets == (Target(*key, 2, None),)
+    assert not ledger.placements
+
+    delivery.resume_poll(session, "req")
+    assert delivery.commit(session, "req") is projection
+    assert Ledger.load(backend.history_state).targets[0].text == "fresh"
+
+
+@pytest.mark.asyncio
 async def test_failed_run_metadata_before_trim_and_injection_drain_before_transition() -> None:
     order: list[str] = []
     host = _Host(order)
-    reminder_scope = host.current.loaded.reminder_middleware.create_current_run_scope()
+    reminder = host.current.loaded.reminder_middleware
+    from chrys.service.agent_middleware.system_reminder import ServiceCatalogs
+
+    reminder.restore_prefix(ServiceCatalogs("service-session", {"memory": "previous"}))
+    reminder_scope = reminder.create_current_run_scope()
     run_scope = host._turn_state.lease.begin_current_run_scope(
         owner_admission_id=1,
         session_generation=1,
@@ -226,6 +328,7 @@ async def test_failed_run_metadata_before_trim_and_injection_drain_before_transi
     assert host._turn_state.lease.injection_admission_open is False
     assert host._turn_state.paused_sub_agents == set()
     assert host.current.loaded.bindings.backend.service_session_id == ""
+    assert reminder.catalog_checkpoint("service-session") is None
     assert host.saved is True
     assert host._turn_state.lease.was_run_task_finally_saved(owned_task) is True
     assert outcome.failed is True
@@ -716,3 +819,171 @@ async def test_disabled_workspace_notice_invalidates_before_save() -> None:
     ).finalize()
 
     assert order.index("invalidate") < order.index("save")
+
+
+@pytest.mark.parametrize(
+    ("interval", "completed", "saved", "expected"),
+    [
+        (0, [True, True], [True, True], []),
+        (1, [True, True], [True, True], [1, 2]),
+        (2, [True, False, True, True, True, True], [True, True, False, True, True, True], [4, 6]),
+    ],
+)
+@pytest.mark.parametrize("has_checkpoint", [True, False])
+async def test_baseline_learning_only_counts_saved_successes(
+    tmp_path, interval, completed, saved, expected, has_checkpoint
+):
+    from unittest.mock import Mock
+
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    host = _Host([])
+    host._history.state = {}
+    profile = ModelProfile(id="mock", name="Mock", provider="mock")
+    install_loaded_agent(host, active_profile=profile)
+    host._persistence.state_store = SimpleNamespace(session_dir=lambda _: tmp_path)
+    submit = Mock()
+    host._turn_state.baseline_learner.submit = submit
+    finalizer = make_turn_finalizer(
+        current=host.current,
+        session=host.session,
+        turn_state=host._turn_state,
+        writer=host.writer,
+        bus=host._bus,
+        fsm=host._fsm,
+        history=host._history,
+        trajectory_recorder=host._trajectory_recorder,
+        workspace_change_tracker=host._workspace_change_tracker,
+        persistence=host._persistence,
+        on_successful_turn=host._on_successful_turn,
+        settings_handle=SimpleNamespace(settings=Settings(approval_baseline_learning_interval_replies=interval)),
+    )
+    triggered = []
+    for n, (success, persisted) in enumerate(zip(completed, saved, strict=True), 1):
+        host.save_result = persisted
+        revision = SimpleNamespace(content_hash=f"{n:064x}")
+        host._persistence.checkpoint_for = lambda sid, rev=revision: (
+            rev if has_checkpoint and sid == host.session.session_id else None
+        )
+        await finalizer._save_and_drain_hooks(failed=not success, drained_scopes=[], waited_hook_operation_ids=[])
+        if submit.call_count:
+            assert submit.call_args.args[1:] == (tmp_path, host.session.session_id, profile)
+            assert submit.call_args.kwargs == {"content_hash": revision.content_hash}
+            triggered.append(n)
+            submit.reset_mock()
+    assert triggered == (expected if has_checkpoint else [])
+
+
+@pytest.mark.parametrize("mode", ["paused", "coalesced-to-new-model", "idle", "reload-and-resume", "during-save"])
+async def test_queued_learning_cannot_read_past_the_saved_reply(tmp_path, monkeypatch, mode):
+    import json
+    from contextlib import asynccontextmanager
+
+    from chrys.foundation.config.settings_store import LoadedSettings
+    from chrys.kernel import Message
+    from chrys.orchestration.engine.assembly import assemble_agent_engine
+    from chrys.service.approval.baseline_history import read_examples
+    from chrys.service.approval.baseline_rules import Rule, path_pattern
+    from chrys.service.approval.baselines import BaselineStore
+    from chrys.service.profiles.models.schema import ModelProfile
+    from chrys.service.session.history import stamp_history_item_ids
+    from chrys.service.state.store import JsonFileStateStore
+    from tests.support.waiting import wait_for
+
+    host = _Host([])
+    sid = host.session.session_id = "0123456789ab"
+    sessions = JsonFileStateStore(tmp_path / "sessions")
+    host._persistence.state_store = sessions
+    host._history.state = {"messages": [], "turn_counter": 0}
+    checkpoint = None
+
+    async def save():
+        nonlocal checkpoint
+        if mode == "during-save" and checkpoint is not None:
+            settings.override(approval_baseline_learning_interval_replies=0)
+        stamp_history_item_ids(host._history.state)
+        checkpoint = await sessions.save_session(sid, host._history.state, primary_cwd=str(tmp_path))
+        return True
+
+    host.writer.save_current_session = save
+    host._persistence.checkpoint_for = lambda session_id: checkpoint if session_id == sid else None
+    monkeypatch.setattr(
+        "chrys.orchestration.engine.run.finalizer.get_platform", lambda: SimpleNamespace(config_dir=tmp_path)
+    )
+    engine = assemble_agent_engine(EventBus(), settings=Settings(approval_baseline_learning_interval_replies=1))
+    settings = engine.settings_handle
+    host._turn_state.baseline_learner = engine.turns.turn_state.baseline_learner
+    finalizer = make_turn_finalizer(
+        current=host.current,
+        session=host.session,
+        turn_state=host._turn_state,
+        writer=host.writer,
+        history=host._history,
+        trajectory_recorder=host._trajectory_recorder,
+        persistence=host._persistence,
+        settings_handle=settings,
+    )
+    learner = host._turn_state.baseline_learner
+    store = BaselineStore(tmp_path)
+    idle = mode in {"idle", "reload-and-resume", "during-save"}
+    target = "first.md" if idle else "queued.md"
+    rule = Rule(str(tmp_path), "", "file.edit", target, path_pattern(target), "candidate", ("old",))
+    store.propose([rule])
+    store.activate(rule.id)
+    started, release = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    @asynccontextmanager
+    async def client(profile):
+        yield profile.id
+
+    async def extract(model, messages, **kwargs):
+        requests.append((model, json.loads(messages[-1].text)))
+        started.set()
+        await release.wait()
+        return SimpleNamespace(text="[]")
+
+    monkeypatch.setattr("chrys.service.llm.clients.scoped_client", client)
+    monkeypatch.setattr("chrys.service.llm.one_shot.get_final_response", extract)
+
+    async def reply(query, path):
+        call = Content.from_function_call(path, "edit_file", arguments={"path": path})
+        call.additional_properties["_approval"] = {"status": "user_approved"}
+        host._history.state["messages"].extend([Message("user", [query]), Message("assistant", [call])])
+        await finalizer._save_and_drain_hooks(failed=False, drained_scopes=[], waited_hook_operation_ids=[])
+
+    try:
+        install_loaded_agent(host, active_profile=ModelProfile(id="A", name="A", provider="mock"))
+        await reply("Edit first", "first.md")
+        await wait_for(started.is_set)
+        await reply("Ask me before editing first.md." if idle else "Edit second", "queued.md")
+        if mode == "reload-and-resume":
+            settings.install_prepared(settings.prepare(LoadedSettings(settings=Settings(), provenance={})))
+            settings.override(approval_baseline_learning_interval_replies=1)
+        else:
+            settings.override(approval_baseline_learning_interval_replies=0)
+        # When idle the queued hash still matches, even after re-enabling learning.
+        if not idle:
+            install_loaded_agent(host, active_profile=ModelProfile(id="B", name="B", provider="mock"))
+            await reply("Ask me before editing queued.md.", "private.md")
+        rows = read_examples(sessions.session_dir(sid))
+        assert any(row.can_withdraw and row.path == target for row in rows)
+        assert any(row.can_suggest and row.path == ("queued.md" if idle else "private.md") for row in rows)
+        if mode == "coalesced-to-new-model":
+            settings.override(approval_baseline_learning_interval_replies=1)
+            await reply("Edit fourth", "fourth.md")
+        release.set()
+        await learner.drain()
+        sent = [(model, row["path"]) for model, payload in requests for row in payload["calls"]]
+        ((current, _, conflicts),) = store.review()
+        if mode == "coalesced-to-new-model":
+            assert ("B", "private.md") in sent and ("B", "fourth.md") in sent
+            assert current.state == "revoked" and conflicts == 1
+        else:
+            assert current.state == "active" and conflicts == 0
+            assert len(requests) == 1
+        assert [path for model, path in sent if model == "A"] == ["first.md"]
+        assert all("queued.md" not in str(payload) for model, payload in requests if model == "A")
+    finally:
+        release.set()
+        await engine.shutdown()

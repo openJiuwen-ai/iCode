@@ -35,7 +35,7 @@ from chrys.app.tui.widgets.text_area import EnhancedTextArea
 from chrys.foundation.events.bus import EventBus
 from chrys.kernel import Content
 from tests.support.pilot_barrier import screen_is_settled
-from tests.support.tui_helpers import png_bytes
+from tests.support.tui_helpers import open_process_for, png_bytes
 from tests.support.waiting import wait_for
 
 
@@ -572,6 +572,10 @@ async def test_screen_copy_skips_tool_renderers_and_descendants() -> None:
             "{}",
             args={"path": "README_zh.md"},
         )
+        tool_group = panel.query_one(ToolGroup)
+        open_process_for(tool_group)
+        tool_group.collapsed = False
+        await tool_group.wait_for_replay_content()
         await pilot.pause()
 
         message = app.main_screen.query_one(UserMessage)
@@ -869,6 +873,10 @@ async def test_tool_renderer_descendants_are_marked_copy_excluded() -> None:
             "{}",
             args={"path": "README_zh.md"},
         )
+        tool_group = panel.query_one(ToolGroup)
+        open_process_for(tool_group)
+        tool_group.collapsed = False
+        await tool_group.wait_for_replay_content()
         await pilot.pause()
 
         tool_spinner = app.query_one("#ft-spinner", Widget)
@@ -1135,6 +1143,10 @@ async def test_screen_copy_returns_none_when_only_tool_ui_is_selected() -> None:
             "{}",
             args={"path": "README_zh.md"},
         )
+        tool_group = panel.query_one(ToolGroup)
+        open_process_for(tool_group)
+        tool_group.collapsed = False
+        await tool_group.wait_for_replay_content()
         await pilot.pause()
 
         screen = app.main_screen

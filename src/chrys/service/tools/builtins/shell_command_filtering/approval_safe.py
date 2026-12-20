@@ -184,6 +184,10 @@ def classify_shell_for_approval(command: str, *, shell_name: str = "") -> Approv
         # object store. No command-line check can prove a Git query stays
         # read-only and offline, so every Git call goes through approval.
         return ApprovalShellDecision(reason="not_approval_safe:git")
+    if name in ("less", "more"):
+        # Pagers interpret keys and commands; keep them behind approval even
+        # though the best-effort read-only filter lists them.
+        return ApprovalShellDecision(reason=f"not_approval_safe:{name}")
     if name == "env":
         # ``env`` with no child prints the environment, and ``env NAME=`` still
         # dumps it. The read-only filter keeps its best-effort ``env`` rule, but

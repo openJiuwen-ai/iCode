@@ -10,10 +10,12 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from chrys.foundation.events.types import InvocationAnswerWithdrawn, RollbackSnapshotsChanged, TurnStarted
+from chrys.foundation.errors import format_exception_log_summary
+from chrys.foundation.events.types import Error, InvocationAnswerWithdrawn, RollbackSnapshotsChanged, TurnStarted
+from chrys.foundation.models.approval_evidence import read_content_provenance, read_message_source
 from chrys.foundation.models.history_markers import HistoryMarkerKind
-from chrys.foundation.models.invocations import current_invocation_origin
 from chrys.foundation.models.turns import current_turn_start, is_continuation_message
+from chrys.foundation.trajectory.context import trajectory_scope
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.engine import trajectory as trajectory_recorder
@@ -24,6 +26,7 @@ from chrys.orchestration.engine.run.prompt_content import PromptContentPreparer
 from chrys.orchestration.engine.run.retry import RetryCoordinator
 from chrys.orchestration.engine.run.runtime_skills import RuntimeSkillRefresher
 from chrys.orchestration.engine.run.turn_hooks import TurnHookDispatcher
+from chrys.orchestration.engine.run.working_dir import publish_working_dir_missing
 from chrys.orchestration.engine.state.machine import EngineState, Trigger
 from chrys.orchestration.invoker.contracts import (
     AbortCause,
@@ -34,10 +37,15 @@ from chrys.orchestration.invoker.contracts import (
     StaleContinuation,
     UnsupportedRequest,
 )
+from chrys.orchestration.invoker.runtime import prepare_extensions
+from chrys.service.extension_runtime import ExtensionActivationError
+from chrys.service.extension_state import HistoryEdit
+from chrys.service.session.history import shortcut_pin_from_contents
 from chrys.service.trajectory.preparation import PreparationOutcome, PreparationScope, PreparationTrace
 from chrys.service.trajectory.state import (
     TurnRecord,
     append_turn,
+    approval_guidance,
     confirm_resumed_turn,
     legacy_turn_records,
     turn_records,
@@ -48,6 +56,7 @@ if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
     from chrys.kernel import Message
     from chrys.orchestration.engine.execution import CurrentRunInjectionWindow, CurrentRunScope
+    from chrys.orchestration.engine.loader import AgentLoader
     from chrys.orchestration.engine.run.turn_state import TurnRuntimeState
     from chrys.orchestration.engine.state.active_session import ActiveSession
     from chrys.orchestration.engine.state.current_agent import CurrentAgent
@@ -63,7 +72,16 @@ logger = logging.getLogger(__name__)
 def _user_request_text(message: Message) -> str:
     """What the user asked in *message*: the text they typed when it was sent otherwise, else its text."""
     typed = message.additional_properties.get(HistoryMarkerKind.TYPED_TEXT_KEY)
-    return (typed if isinstance(typed, str) and typed else message.text or "").strip()
+    if isinstance(typed, str) and typed:
+        return typed.strip()
+    if read_message_source(message.additional_properties) == "system_generated" or any(
+        (provenance := read_content_provenance(content.additional_properties)) is not None
+        and provenance.source == "system_generated"
+        for content in message.contents
+        if content.type == "text"
+    ):
+        return ""
+    return (message.text or "").strip()
 
 
 def _resumed_turn(history_state: dict[str, Any], *, turn_number: int) -> TurnRecord | None:
@@ -101,6 +119,7 @@ class TurnRunner:
         self,
         *,
         current: CurrentAgent,
+        loader: AgentLoader,
         session: ActiveSession,
         turn_state: TurnRuntimeState,
         history: SessionHistoryManager,
@@ -117,6 +136,7 @@ class TurnRunner:
         retry_factory: Callable[[], RetryCoordinator],
     ) -> None:
         self._current = current
+        self._loader = loader
         self._session = session
         self._turn_state = turn_state
         self._history = history
@@ -196,13 +216,14 @@ class TurnRunner:
                 else None,
             )
             await self._compute_workspace_notice(is_retry=False)
-            await self._content.shrink_history_images()
             if not skip_rollback_snapshot:
                 write_rollback_snapshot = capture_snapshot_writer(self._session, self._settings_handle)
                 await asyncio.to_thread(write_rollback_snapshot)
                 await self._bus.publish(RollbackSnapshotsChanged(session_id=self._session.session_id))
             await self._refresh_runtime_skills(update_active_turn=False)
-            self._queue_skill_reference_reminder(typed, for_next_turn=True)
+            # A shortcut explicitly chosen from completion can share its alias with a skill.
+            if shortcut_pin_from_contents(contents) is None:
+                self._queue_skill_reference_reminder(typed, for_next_turn=True)
             if self._current.loaded is not None:
                 if run_scope is not None:
                     self._current.require_loaded().reminder_middleware.prepare_turn(
@@ -213,7 +234,7 @@ class TurnRunner:
                     self._current.require_loaded().reminder_middleware.prepare_turn(
                         usage=self._session.runtime_meta.last_usage_details or None
                     )
-                await self._ask_extension_contexts(typed)
+                binding_failure = binding_failure or await self._prepare_request_context(typed)
             self._current.require_loaded().bindings.approval.set_user_messages([typed] if typed else [])
             self._turn_state.set_current_input(text, contents, created_at)
             if preamble is not None:
@@ -272,6 +293,7 @@ class TurnRunner:
         injection_window: CurrentRunInjectionWindow | None = None,
         admission_preparation: PreparationTrace | None = None,
         binding_failure: Exception | None = None,
+        managed_stale: bool = False,
     ) -> None:
         """Resume the agent from current state and finalize it."""
         _ = injection_window
@@ -285,7 +307,7 @@ class TurnRunner:
             await self.pre_run(
                 reset_batch_id=False,
                 is_retry=True,
-                has_opening_input=retry.guided,
+                has_opening_input=retry.guided and not managed_stale,
                 note_message_id=retry.note_message_id,
                 preparation_scope_operation_id=self._preparation_operation_id(admission_preparation),
             )
@@ -299,6 +321,18 @@ class TurnRunner:
             if admission_preparation is not None:
                 admission_preparation.finished_soon(outcome=PreparationOutcome.PREPARATION_FAILED)
             raise
+        if managed_stale:
+            # No backend pass begins to clear the prior interrupt or report a terminal
+            # error. TurnStarted already returned any unsent note to the frontend.
+            message = "Managed plugin content or authorization changed. Reload the agent before retrying."
+            self._current.require_loaded().bindings.state.was_interrupted = False
+            self._record_admission_failure(RuntimeError(message))
+            if run_scope is not None:
+                self._turn_state.lease.close_injection_admission(run_scope)
+            error = Error(code="plugin_build_stale", message=message, session_id=self._session.session_id)
+            await self.finalize_current_run()
+            await self._bus.publish(error)
+            return
         preamble = self._open_turn_preamble()
         try:
             if preamble is not None:
@@ -312,8 +346,6 @@ class TurnRunner:
                 else None,
             )
             await self._compute_workspace_notice(is_retry=True)
-            # A retry is how a request refused as too large is sent again once the image limit is lowered.
-            await self._content.shrink_history_images()
             if self._current.loaded is not None:
                 if run_scope is not None:
                     self._current.require_loaded().reminder_middleware.prepare_turn(
@@ -328,8 +360,16 @@ class TurnRunner:
                         preserve_last_words=True,
                         preserve_turn_reminders=True,
                     )
+                # A queued note can be dropped or refused at dispatch. Its reminders
+                # belong to the accepted retry, never to the pass still running.
+                if retry.hook_reminders:
+                    self._current.loaded.reminder_middleware.queue_hook_reminders(list(retry.hook_reminders))
+                if retry.guided:
+                    self._queue_skill_reference_reminder(additional_text, for_next_turn=False)
                 # What the turn's opener asked; a retry that kept the turn's reminders keeps their text.
-                await self._ask_extension_contexts(next(iter(self._current_turn_user_messages()), ""), keep=True)
+                binding_failure = binding_failure or await self._prepare_request_context(
+                    next(iter(self._current_turn_user_messages()), ""), keep=True
+                )
             approval_context = self._retry_approval_context_messages(additional_text)
             if approval_context:
                 self._current.require_loaded().bindings.approval.set_user_messages(approval_context)
@@ -406,7 +446,9 @@ class TurnRunner:
         """
         while True:
             bindings = self._current.require_loaded().bindings
-            outcome = await bindings.backend.run(request)
+            # Input and settlement callbacks can call the model outside any attempt.
+            with trajectory_scope(bindings.trajectory_context):
+                outcome = await bindings.backend.run(request)
             bindings.record_outcome(outcome)
             # The pass gave its output up for the steer: settle it so, even when an owner closing took over its cause.
             if not isinstance(outcome, Aborted) or not bindings.state.steered:
@@ -424,18 +466,29 @@ class TurnRunner:
         state = self._current.require_loaded().bindings.state
         state.run_failed = True
         state.last_error = str(error)
-        logger.error("Turn admission failed: %s", error)
+        logger.error("Turn admission failed: %s", format_exception_log_summary(error))
 
     async def finalize_current_run(self) -> PostRunOutcome:
         """Finalize the just-ended executor pass and close the terminal boundary."""
+        loaded = self._current.loaded
         try:
-            outcome = await self._finalizer.finalize()
+            try:
+                outcome = await self._finalizer.finalize()
+            finally:
+                # Steer settlement never enters this terminal boundary. Revoke
+                # before a queued retry/new turn can acquire the execution lease.
+                if loaded is not None:
+                    loaded.bindings.approval.end_turn()
+            # Dispatch consumes the queued request, including the id of any unsent note.
+            note_id = self._turn_state.lease.pending_retry.retry.note_message_id
             dropped_retry_cwd = self._complete_finalized_run(outcome)
         except BaseException:
             self._clear_current_input()
             raise
         if dropped_retry_cwd is not None:
-            await self._retry_factory().report_retry_dropped_for_missing_cwd(dropped_retry_cwd)
+            await publish_working_dir_missing(
+                self._bus, self._session.session_id, dropped_retry_cwd, note_message_id=note_id
+            )
         return outcome
 
     async def pre_run(
@@ -469,6 +522,7 @@ class TurnRunner:
             self._session.turn_number += 1
         turn_counter = self._current.require_loaded().bindings.backend.history_state.get("turn_counter", 0)
         self._turn_state.history_start_index = len(self._history.messages)
+        self._turn_state.extension_edit = None
         logger.debug(
             "pre_run: is_retry=%s turn_number=%d turn_counter=%d fsm=%s",
             is_retry,
@@ -490,6 +544,11 @@ class TurnRunner:
             user_message_id=user_message_id,
             preparation_scope_operation_id=preparation_scope_operation_id,
         )
+        # Admission can stop on either side of extension activation.
+        scope = self._current.require_loaded().conversation.extension_scope
+        self._turn_state.extension_edit = (
+            HistoryEdit(self._history.state, opening_id=self._opening_item_id, scope=scope) if scope else None
+        )
         # After the trajectory start, so a subscriber sees a turn whose identity
         # is already registered and, when the runtime records, whose opening
         # line has taken its sequence.
@@ -510,12 +569,23 @@ class TurnRunner:
 
         Delivered whole even when the turn is cancelled meanwhile, since the drop is already done.
         """
+        loaded = self._current.require_loaded()
+        scope = loaded.conversation.extension_scope
+        if (edit := self._turn_state.extension_edit) is not None:
+            edit.withdrawn_segments += segment_ids
         event = InvocationAnswerWithdrawn(
-            origin=self._current.require_loaded().bindings.inputs.origin,
+            origin=loaded.bindings.inputs.origin,
             session_id=self._session.session_id,
             segment_ids=segment_ids,
         )
-        await finish_close(asyncio.create_task(self._bus.publish(event)))
+
+        async def deliver() -> None:
+            await self._bus.publish(event)
+            if scope is not None:
+                with trajectory_scope(loaded.bindings.trajectory_context):
+                    await scope.withdraw(event.origin, segment_ids)
+
+        await finish_close(asyncio.create_task(deliver()))
 
     async def _record_trajectory_turn_started(
         self,
@@ -598,7 +668,11 @@ class TurnRunner:
                     model_profile_fingerprint=self._current.manifest.model_profile_fingerprint,
                 )
             )
-        self._current.require_loaded().bindings.trajectory_context = context
+        bindings = self._current.require_loaded().bindings
+        bindings.approval.bind_guidance(
+            turn_id, approval_guidance(history_state, turn_id, self._opening_item_id, resumed=is_retry)
+        )
+        bindings.trajectory_context = context
         self._current.require_loaded().bindings.inputs.set_opening_item_id(self._opening_item_id)
         return turn_id, turn_number, user_message_id
 
@@ -618,8 +692,8 @@ class TurnRunner:
         """Run the turn-started callback; failures never block the run."""
         try:
             self._on_turn_started()
-        except Exception:
-            logger.debug("Failed to run turn started callback", exc_info=True)
+        except Exception as exc:
+            logger.debug("Failed to run turn started callback: %s", format_exception_log_summary(exc))
 
     def _open_turn_preamble(self) -> PreparationTrace | None:
         return PreparationTrace.open(
@@ -684,9 +758,9 @@ class TurnRunner:
             # reported — leave a persistent caveat, never absorb silently.
             self._workspace_change_tracker.notice_timed_out()
             logger.debug("Workspace notice computation exceeded its deadline")
-        except Exception:
+        except Exception as exc:
             self._workspace_change_tracker.clear_boundary_notice()
-            logger.debug("Workspace notice computation failed", exc_info=True)
+            logger.debug("Workspace notice computation failed: %s", format_exception_log_summary(exc))
 
     def _requeue_undelivered_file_change(self) -> None:
         """Return a drained notice that no model request received."""
@@ -699,13 +773,38 @@ class TurnRunner:
                 cwd=self._session.workspace.primary_cwd if self._session.workspace is not None else None,
             )
 
-    async def _ask_extension_contexts(self, prompt: str, *, keep: bool = False) -> None:
-        """Ask the prepared turn's extension contexts for their text; each failure is reported."""
+    async def _prepare_request_context(self, prompt: str, *, keep: bool = False) -> ExtensionActivationError | None:
+        """Restore extension state before adapting history for the outgoing request."""
         loaded = self._current.require_loaded()
-        with current_invocation_origin.set(loaded.bindings.inputs.origin):
-            warnings = await loaded.reminder_middleware.refresh_extension_context(prompt, keep=keep)
+        try:
+            with trajectory_scope(loaded.bindings.trajectory_context):
+                warnings = await prepare_extensions(
+                    loaded.conversation,
+                    loaded.bindings.inputs.origin,
+                    loaded.reminder_middleware,
+                    prompt,
+                    keep=keep,
+                    history=loaded.bindings.backend.history_state,
+                )
+        except ExtensionActivationError as exc:
+            return exc
+        scope = loaded.conversation.extension_scope
+        if (
+            scope is not None
+            and scope.failures
+            and self._current.loaded is loaded
+            and (manifest := self._loader.apply_extension_failures(scope.failures))
+        ):
+            await self._bus.publish(manifest.runtime_update(self._session.session_id))
         for warning in warnings:
             await self._bus.publish(warning)
+        pin = self._turn_state.active_shortcut_pin
+        if pin is not None and scope and scope.failures and not await self._skills.verify_managed_pins(pin):
+            return ExtensionActivationError("A tool required by this shortcut is unavailable.")
+        # Restore extensions against the saved image bytes first. A lower
+        # send limit rewrites those bytes in place for both new turns and retries.
+        await self._content.shrink_history_images()
+        return None
 
     async def _refresh_runtime_skills(self, *, update_active_turn: bool = False) -> None:
         """Refresh runtime skills and optionally update the active reminder snapshot."""
@@ -803,4 +902,5 @@ class TurnRunner:
     def _clear_current_input(self) -> None:
         """Clear current-turn recovery input, and when its pass began, after run finalization."""
         self._turn_state.clear_current_input()
+        self._turn_state.active_shortcut_pin = None
         self._turn_state.pass_started_at = None

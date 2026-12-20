@@ -56,7 +56,7 @@ def is_greyed_layer(origin: SettingOrigin) -> bool:
 
 def provenance_view(loaded: LoadedSettings, key: str) -> ProvenanceView:
     """Describe how *key* renders given where its effective value came from."""
-    origin = loaded.controlling_source_for(key)
+    origin = loaded.next_source_for(key)
     if key in loaded.sealed_keys:
         return ProvenanceView(
             editable=not is_greyed_layer(origin),

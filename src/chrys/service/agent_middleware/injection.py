@@ -36,6 +36,8 @@ from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
 from chrys.kernel import Content, Message
 from chrys.kernel.identity import ContentList
 from chrys.kernel.middleware import ChatMiddleware
+from chrys.kernel.observation import current_observer, deliver_accepted
+from chrys.service.extension_runtime import current_extension_scope
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -516,10 +518,24 @@ class InjectionMiddleware(ChatMiddleware):
                         _InjectionBatch(stable_injections, batch.anchor, tuple(batch_properties))
                     )
             context.messages = mutable
-            if self._on_consumed_batch is not None:
-                await self._on_consumed_batch(tuple(consumed_transaction))
-            elif self._on_consumed is not None:
-                for consumed in consumed_transaction:
-                    await self._on_consumed(consumed)
+            try:
+                if self._on_consumed_batch is not None:
+                    await self._on_consumed_batch(tuple(consumed_transaction))
+                elif self._on_consumed is not None:
+                    for consumed in consumed_transaction:
+                        await self._on_consumed(consumed)
+            finally:
+                # The entire batch is already consumed, even if stopped during the checkpoint flush.
+                scope = current_extension_scope.get()
+                binding = current_observer.get()
+                events = scope.events if scope is not None else None
+                if events is not None and binding is not None and binding[1] is events:
+
+                    async def notify_inputs() -> None:
+                        for consumed in consumed_transaction:
+                            key = consumed.analytics_item_id or consumed.consumption_id or new_analytics_id()
+                            await events.input(key, consumed.text, "user", injected=True)
+
+                    await deliver_accepted(notify_inputs())
 
         await call_next()

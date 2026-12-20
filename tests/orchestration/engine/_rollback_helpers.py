@@ -27,6 +27,18 @@ from tests.support.event_capture import collect_events
 from tests.support.loaded_agents import install_loaded_agent
 
 
+def interrupted_restore_warnings(recovery_path: str) -> list[str]:
+    """An interrupted restore must report both its retained copies and the unknown result."""
+    assert recovery_path
+    directory = Path(recovery_path)
+    index = json.loads((directory / "index.json").read_text(encoding="utf-8"))
+    assert index and all((directory / name).is_file() for name in index)
+    return [
+        f"Rollback recovery files remain in {directory}, so check index.json against the original paths.",
+        "File restoration results are unknown. Check the working files.",
+    ]
+
+
 def _make_engine(
     tmp_path: Path,
     *,
@@ -152,6 +164,7 @@ def fake_reset(engine: AgentEngine, *, engine_services) -> Callable[..., Awaitab
         _session_id: str,
         *,
         write_lock_held: bool = False,
+        restart_settings: object = None,
         after_delete: Any = None,
         before_restart: Any = None,
         failure_hint: Any = None,
@@ -211,12 +224,16 @@ class _FakeMutationTracker:
     def get_rollback_plan_for_turns(self, turn_ids: set[int]) -> RollbackPlan:
         return RollbackPlan(entries=[])
 
+    def prepare_rollback(self, plan: RollbackPlan, only_paths: set[str] | None = None) -> dict[str, bytes] | None:
+        return None if plan.blocked_by_missing_backup else {}
+
     def rollback_turns(
         self,
         turn_ids: set[int],
         *,
         only_paths: set[str] | None = None,
         plan: RollbackPlan | None = None,
+        blob_contents: dict[str, bytes] | None = None,
     ) -> list[RestoreResult]:
         self.rollback_calls.append((turn_ids, only_paths))
         return [RestoreResult("changed", RestoreOutcome.APPLIED), RestoreResult("matched", RestoreOutcome.NOOP)]

@@ -60,6 +60,10 @@ topics:
         path: guides/configuration/web-tools.md
       - id: approval
         path: guides/configuration/approval.md
+      - id: prejudge
+        path: guides/configuration/prejudge.md
+      - id: file_sandbox
+        path: guides/configuration/file-sandbox.md
       - id: sandbox
         path: guides/configuration/sandbox.md
       - id: memory
@@ -75,6 +79,8 @@ topics:
       zh-Hans: 扩展 iCode
       en: Extensions
     children:
+      - id: plugins
+        path: guides/extensions/plugins.md
       - id: skills
         path: guides/extensions/skills.md
       - id: mcp

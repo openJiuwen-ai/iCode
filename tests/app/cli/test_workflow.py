@@ -24,6 +24,7 @@ from chrys.app.cli import headless
 from chrys.app.cli import workflow as workflow_cli
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.settings_store import LoadedSettings
+from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     WORKFLOW_NOTICE_DATA_DROPPED,
     ApprovalRequest,
@@ -131,7 +132,7 @@ def test_run_help_shows_every_option(capsys: pytest.CaptureFixture[str]) -> None
         workflow_cli.main(["run", "--help"])
 
     out = capsys.readouterr().out
-    for option in ("--input", "--session", "--trust", "--timeout", "--json"):
+    for option in ("--input", "--session", "--trust", "--confirm-bindings DIGEST", "--timeout", "--json"):
         assert option in out
     assert "--timeout-s" not in out
 
@@ -333,6 +334,9 @@ class FakeHost:
     failure_after_events: ClassVar[Callable[[], BaseException] | None] = None
 
     def __init__(self, **kwargs: Any) -> None:
+        self.event_bus = EventBus()
+        self.sessions_root = Path("sessions")
+        self.sessions_root_identity = (1, 2)
         self.kwargs = kwargs
         self.started = False
         self.shutdown_called = False
@@ -365,7 +369,7 @@ class FakeHost:
     async def _events(self, failure: BaseException | None) -> AsyncIterator[Event]:
         if failure is not None:
             raise failure
-        yield WorkflowRunAccepted(
+        accepted = WorkflowRunAccepted(
             request_id="req",
             run_id="run-1",
             selection=WorkflowSessionSelection(
@@ -374,6 +378,8 @@ class FakeHost:
                 WorkspaceSnapshot("/project"),
             ),
         )
+        await self.event_bus.publish(accepted)
+        yield accepted
         for event in type(self).run_events:
             yield event
         if (failure_after_events := type(self).failure_after_events) is not None:
@@ -694,6 +700,53 @@ def _real_hosts(
 
     monkeypatch.setattr(workflow_cli, "ChrysSessionHost", build)
     return hosts
+
+
+def test_binding_confirmation_does_not_trust_a_changed_workflow_definition(tmp_path, monkeypatch, capsys):
+    from chrys.foundation.platform import get_platform
+    from chrys.service.plugins.plan import apply_plan, plan_install
+
+    project = make_workdir(tmp_path)
+    _real_hosts(tmp_path, project, monkeypatch)
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]) for _ in range(4)])
+    package = tmp_path / "package"
+    package.mkdir()
+    (package / "icode.plugin.yaml").write_text(
+        "plugin_api: 1\nid: acme/kit\nversion: 1.0.0\ncomponents:\n  workflow/check: {path: check.py}\n",
+        encoding="utf-8",
+    )
+    (package / "check.py").write_text(
+        """from pathlib import Path
+from chrys.workflows import WorkflowBuilder
+
+def check(value):
+    return "ok"
+
+wf = WorkflowBuilder("Review")
+node = wf.python("updated" if Path("new").exists() else "original", check)
+wf.start(node)
+wf.output(node)
+workflow = wf.build()
+""",
+        encoding="utf-8",
+    )
+    config = get_platform().config_dir
+    plan, source = plan_install(config, str(package), scope="user")
+    apply_plan(config, plan, fetched_source=source, confirm_digest=plan.plan_digest)
+    run = ["run", "acme/kit:workflow/check"]
+
+    def digest():
+        assert workflow_cli.main([*run, "--trust"]) == 1
+        message = capsys.readouterr().err
+        assert "acme/kit:workflow/check" in message and "{" not in message
+        return re.search(r"--confirm-bindings ([0-9a-f]{64})", message)[1]
+
+    assert workflow_cli.main([*run, "--trust", "--confirm-bindings", digest()]) == 0
+    capsys.readouterr()
+    (project / "new").touch()
+    changed = digest()
+    assert workflow_cli.main([*run, "--confirm-bindings", changed]) == 1
+    assert "definition changed" in capsys.readouterr().err
 
 
 def test_the_headless_loop_lists_confirms_runs_and_prints_outputs(
@@ -1160,3 +1213,19 @@ def test_trust_displays_manifest_warnings_and_list_reuses_confirmed_title(
     row = next(row for row in listing["workflows"] if row["id"] == "conditional")
     assert row["title"] == "Conditional loop [literal]"
     assert ledger_reads.call_count == 1
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_cleanup_only_after_workflow_admission(fake_host, monkeypatch, rejected):
+    calls = []
+    fake_host.result = _result(RunOutcome.COMPLETED)
+    if rejected:
+        fake_host.failure = lambda: ValueError("admission failed")
+    monkeypatch.setattr(
+        workflow_cli, "start_idle_mutation_cleanup", lambda *args, **kwargs: calls.append((args, kwargs))
+    )
+    workflow_cli.main(["run", "chain"])
+    assert len(calls) == (0 if rejected else 1)
+    if calls:
+        assert calls[0][0][1] == Path("sessions")
+        assert calls[0][1] == {"opened_identity": (1, 2)}

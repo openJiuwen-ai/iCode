@@ -163,6 +163,8 @@ def _answer_from_result(result: str) -> str:
 class AskUserToolCall(BaseToolCard):
     """Rich renderer for ``ask_user`` tool calls."""
 
+    REQUIRES_EAGER_MOUNT = True
+
     DEFAULT_CSS = """
     AskUserToolCall {
         height: auto;

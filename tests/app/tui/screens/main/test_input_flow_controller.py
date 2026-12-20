@@ -81,6 +81,9 @@ class _FakeInputFlowView:
     def start_run_status(self, label: MessageRef | str) -> None:
         self.calls.append(f"status:{status_text(label)}")
 
+    async def start_resume_status(self) -> None:
+        self.start_run_status("Resuming")
+
     async def render_user_message(self, text: str, *, created_at: object, contents: object) -> None:
         self.calls.append(f"user:{text}")
         self.user_contents.append(contents)
@@ -360,6 +363,28 @@ async def test_a_guided_retry_shows_its_note_under_the_id_it_publishes(text: str
         assert view.retry_note_ids == []
 
 
+@pytest.mark.parametrize("text", ["Use the other file", ""], ids=["guided", "bare"])
+async def test_silent_retry_refusal_never_starts_a_phantom_run(text: str) -> None:
+    bus = EventBus()
+    scheduled: list[Callable[[], Awaitable[object]]] = []
+    controller, state, view = _make_input_flow_controller(bus, start_worker=scheduled.append)
+
+    async def cancel(event: UserRetry) -> None:
+        event.accepted = False
+
+    await bus.subscribe(UserRetry, cancel)
+    draft = ChatDraft(text, fields=((4, 7),)) if text else None
+    controller.request_retry(text, draft)
+    await _run_started(scheduled)
+
+    assert not state.run.agent_running
+    assert not state.submit.active
+    assert state.run.pending_retry_note is None
+    assert view.retry_note_ids == []
+    if draft is not None:
+        assert view.calls.count(("restore", draft)) == 1
+
+
 @pytest.mark.parametrize("outcome", ["accepted", "rejected", "cancelled"])
 async def test_retry_reserves_before_worker_start_and_releases_after_admission(outcome: str) -> None:
     bus = EventBus()
@@ -594,6 +619,24 @@ async def test_explicit_new_session_build_failure_is_only_presented_once() -> No
     assert not state.session.creating_new_session
 
 
+async def test_model_picker_respects_an_inflight_submit() -> None:
+    bus = EventBus()
+    controller, state, _view = _make_input_flow_controller(bus)
+
+    async def switch(event: SessionOnlySwitch) -> None:
+        assert state.submit.in_publish()
+        event.applied = True
+
+    await bus.subscribe(SessionOnlySwitch, switch)
+    state.submit.begin("pending")
+    assert await controller.pick_model("acme/review:model/fast") is None
+    assert state.submit.text == "pending"
+    state.submit.clear()
+    result = await controller.pick_model("acme/review:model/fast")
+    assert result and result.applied
+    assert not state.submit.active
+
+
 def test_a_failed_shortcut_switch_still_reports_the_model_left_out() -> None:
     """A failed shortcut switch still reports that the chosen model was skipped."""
     bus = EventBus()
@@ -681,7 +724,9 @@ async def test_rejected_retry_keeps_mounted_action_until_next_retry_is_accepted(
             if cls.__name__ == "InputBar":
                 return input_bar
             if cls.__name__ == "StatusBar":
-                return SimpleNamespace(flash=lambda *_args, **_kwargs: None)
+                return SimpleNamespace(
+                    flash=lambda *_args, **_kwargs: None, set_retry_admission_waiting=lambda _waiting: None
+                )
             raise AssertionError(f"Unexpected widget: {cls}")
 
         screen = SimpleNamespace(

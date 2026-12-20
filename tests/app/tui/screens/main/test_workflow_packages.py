@@ -12,11 +12,11 @@ from textual.widgets import Static
 
 import chrys.service.workflows.discovery as discovery_module
 from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog
-from chrys.app.tui.screens.main import workflow_content
 from chrys.app.tui.widgets.workflow.info import WorkflowInfo
 from chrys.app.tui.widgets.workflow.selection import WorkflowList
 from chrys.app.tui.widgets.workflow.source import WorkflowSourceSyntax
 from chrys.foundation.platform.files import atomic_write_owner_only_bytes
+from chrys.orchestration.workflows import preview as workflow_preview
 from chrys.service.workflows.discovery import SkippedSource, WorkflowSource, workdir_workflows_dir
 from tests.orchestration.workflows._hosting import make_workdir, write_workflow, write_workflow_package
 from tests.support.symlinks import symlink_or_skip
@@ -46,13 +46,13 @@ async def test_a_folder_workflow_shows_its_file_count_and_its_source_page_reads_
     monkeypatch.chdir(project)
     entry = write_workflow_package(project, "pkg", SOURCE, FILES)
     reads: list[Path] = []
-    real_read = workflow_content.read_entry_bytes
+    real_read = workflow_preview.read_entry_bytes
 
     def recording_read(path: Path, kind: str) -> bytes:
         reads.append(path)
         return real_read(path, kind)
 
-    monkeypatch.setattr(workflow_content, "read_entry_bytes", recording_read)
+    monkeypatch.setattr(workflow_preview, "read_entry_bytes", recording_read)
     app = make_chrys_app(tmp_path / "sessions", engine=WorkflowEngine())
     async with app.run_test(size=(120, 40)) as pilot:
         main = app._main_screen

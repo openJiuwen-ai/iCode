@@ -5,8 +5,16 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+from itertools import islice
 
-from chrys.foundation.errors import ErrorKind, classify_error, clean_error_message, iter_explicit_graph
+from chrys.foundation.errors import (
+    ErrorKind,
+    classify_error,
+    clean_error_message,
+    iter_explicit_graph,
+    redact_single_line_log_text,
+    safe_exception_text,
+)
 from chrys.service.mcp._stdio_transport import (
     COMMAND_DRIVE_RELATIVE,
     MAX_BANNER_LINE_CHARS,
@@ -45,7 +53,7 @@ def mcp_failure_diagnostic(error: BaseException) -> str:
 
     A fixed phrase for the kind of failure, never the failure's own text: what a
     server, a library or a URL says can repeat a credential, and no list of known
-    values covers one a command supplied. The log keeps the full error.
+    values covers one a command supplied. The log records a redacted summary.
     """
     if isinstance(error, MCPToolConfigurationError) and error.cause is not None:
         # Chrys's own words, naming the tools to fix.
@@ -105,6 +113,7 @@ class MCPConnectionError(RuntimeError):
         self.server_name = server_name
         self.transport = transport
         self.cause = cause
+        self.failure_summary = failure_summary
         # Truncate each line so a single very long banner row (e.g. a
         # serialized stack trace) can't blow up the error message.
         self.banner_lines: list[str] = (
@@ -140,6 +149,37 @@ class MCPConnectionError(RuntimeError):
             preview = "\n  ".join(self.banner_lines)
             message = f"{message}\n\nServer emitted non-JSON output before initialization:\n  {preview}"
         super().__init__(message)
+
+    @property
+    def log_summary_cause(self) -> BaseException | None:
+        return self.cause
+
+    def log_summary_text(self) -> str:
+        """Safe MCP diagnostic text without raw subprocess output."""
+        parts = [f"MCP server {self.server_name!r} ({self.transport}) {self.failure_summary}"]
+        if self.cause is not None:
+            chain = list(islice(iter_explicit_graph(self.cause), 8))
+            directory_error = next((node for node in chain if isinstance(node, StdioWorkingDirectoryError)), None)
+            if directory_error is not None:
+                parts[0] += f": {redact_single_line_log_text(clean_error_message(directory_error))}"
+            else:
+                diagnostics = [
+                    text
+                    for node in chain
+                    if not isinstance(node, MCPConnectionError) and (text := safe_exception_text(node, max_chars=300))
+                ]
+                if diagnostics:
+                    parts[0] += f": {diagnostics[0]}"
+                    parts.extend(diagnostics[1:])
+        if self.effective_cwd:
+            parts.append(f"Working directory: {_display_path(self.effective_cwd)}")
+        if self.process_exit_code is not None:
+            parts.append(f"exit_code={self.process_exit_code}")
+        if self.stderr_tail:
+            parts.append(f"stderr_chars={len(self.stderr_tail)}")
+        if self.banner_lines:
+            parts.append(f"banner_lines={len(self.banner_lines)}")
+        return "\n| ".join(parts)
 
 
 class MCPToolConfigurationError(MCPConnectionError):

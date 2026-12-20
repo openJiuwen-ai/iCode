@@ -309,6 +309,8 @@ def _make_compaction_handler(agent_running: bool) -> tuple[BackendEventHandler, 
     calls: list[tuple] = []
 
     class _FakeWidget:
+        resuming = False
+
         async def add_compaction_start(self, compaction_id: str) -> None:
             calls.append(("add", compaction_id))
 
@@ -1312,3 +1314,28 @@ async def test_consumed_injection_does_not_clear_a_draft_reclaimed_while_its_bub
     await handler.on_injection_outcome(UserInjectResult(text="sent", injection_id="old", consumed=True))
     assert "unlock_and_clear" not in calls
     assert pending.injection_id == ("new" if requeue else None)
+
+
+async def test_extension_context_shows_only_the_optional_line(monkeypatch):
+    from chrys.foundation.events.types import InvocationContextUpdate
+
+    handler = make_backend_handler(SimpleNamespace(is_mounted=True))
+    messages = []
+
+    async def add_system(message):
+        messages.append(message)
+
+    monkeypatch.setattr(handler._ui(), "add_system", add_system)
+    origin = InvocationOrigin("turn", "", "turn", None)
+    for display in (None, "1 pending"):
+        await handler.on_context_update(InvocationContextUpdate(origin=origin, extension_id="tracker", display=display))
+    for parent in (origin, InvocationOrigin("workflow_node", "", "node", None)):
+        await handler.on_context_update(
+            InvocationContextUpdate(
+                origin=InvocationOrigin("sub_agent", "", "child", parent),
+                agent_name="Scout",
+                extension_id="tracker",
+                display="0 pending",
+            )
+        )
+    assert messages == ["tracker · 1 pending", "Scout · tracker · 0 pending"]

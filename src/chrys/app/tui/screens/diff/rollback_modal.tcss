@@ -105,9 +105,12 @@ RollbackProgressModal {
    turns — the 90% overlay is visually empty otherwise. */
 #rollback-container.empty {
     height: auto;
+    max-height: 90%;
 }
 #rollback-container.empty > .rollback-content {
     height: auto;
+    max-height: 1fr;
+    overflow-y: auto;
 }
 #rollback-container.empty #rollback-diff-wrapper {
     height: auto;
@@ -115,6 +118,10 @@ RollbackProgressModal {
 #rollback-container.empty #rollback-diff-placeholder {
     height: auto;
     padding: 2 0;
+}
+#rollback-container.empty #rollback-backup-removed-note {
+    height: auto;
+    padding: 1 1;
 }
 #rollback-container.empty #rollback-load-error,
 #rollback-container.empty #rollback-preview-error {
@@ -147,6 +154,20 @@ RollbackProgressModal {
     height: 1fr;
 }
 
+#rollback-move-note {
+    width: 3fr;
+    height: 1fr;
+    padding: 1;
+    border: round $tui-border-primary $border-opacity;
+    color: $warning;
+    overflow-y: auto;
+}
+
+#rollback-notices {
+    height: auto;
+    max-height: 45%;
+}
+
 /* Non-checkable note listing files the rollback plan excluded
    (no restorable backup, move-poisoned, foreign/contested, ...). */
 #rollback-exclusions-note {
@@ -156,6 +177,7 @@ RollbackProgressModal {
     color: $text-muted;
 }
 
+#rollback-move-summary,
 #rollback-warnings-note {
     width: 100%;
     height: auto;
@@ -243,8 +265,17 @@ RollbackProgressModal {
     height: 1;
 }
 
+#rollback-container #rollback-buttons #btn-rollback {
+    min-width: 24;
+}
+
 #rollback-buttons > Button {
     margin: 0 1;
+}
+
+#rollback-container.empty #rollback-buttons > Button {
+    min-width: 0;
+    padding: 0 1;
 }
 
 /* Indented past the Select's tall border and one cell of its padding (1 + 1
@@ -266,4 +297,72 @@ RollbackProgressModal {
     height: 1;
     color: $text-muted;
     text-style: dim;
+}
+
+/* Keep the consequences and both actions reachable in small terminals.
+   The preview scrolls independently; actions use one row each. */
+RollbackModal.compact #rollback-container {
+    width: 100%;
+    height: 100%;
+    max-height: 100%;
+}
+
+RollbackModal.compact #rollback-container.empty {
+    height: auto;
+}
+
+RollbackModal.compact #rollback-container.empty > .rollback-content,
+RollbackModal.compact #rollback-container.empty #rollback-diff-wrapper {
+    height: auto;
+    overflow-y: auto;
+}
+
+RollbackModal.compact #rollback-container > .rollback-content {
+    height: 1fr;
+    overflow-y: hidden;
+}
+
+RollbackModal.compact #rollback-turn-select {
+    margin: 0;
+}
+
+RollbackModal.compact #rollback-range-line {
+    margin: 0 1;
+}
+
+RollbackModal.compact #rollback-container #rollback-diff-wrapper {
+    height: 1fr;
+    margin: 0;
+    overflow-y: auto;
+}
+
+RollbackModal.compact #rollback-container #rollback-backup-removed-note {
+    padding: 0 1;
+}
+
+RollbackModal.compact #rollback-diff-wrapper .diff-changelist {
+    min-width: 18;
+    max-width: 40%;
+}
+
+RollbackModal.compact #rollback-buttons {
+    layout: vertical;
+    height: auto;
+}
+
+RollbackModal.compact #rollback-buttons-spacer {
+    display: none;
+}
+
+RollbackModal.compact #rollback-buttons > Button {
+    width: 100%;
+    height: 1;
+    min-height: 1;
+    margin: 0;
+    padding: 0;
+    border: none;
+}
+
+RollbackModal.compact #rollback-buttons Checkbox {
+    margin: 0;
 }

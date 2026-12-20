@@ -16,6 +16,7 @@ import chrys.service.mutations.snapshot_files as snapshot_files_module
 from chrys.foundation.config.settings import DEFAULT_ROLLBACK_SNAPSHOTS_KEEP, Settings
 from chrys.foundation.events.types import UserRollback, Warning
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.platform.files import secure_open_owner_verified_binary
 from chrys.kernel import Message
 from chrys.orchestration.engine.rollback import capture_snapshot_writer
 from chrys.service.mutations.store import SnapshotStore
@@ -221,6 +222,22 @@ class TestTurnPromptPreviews:
             2: "second question",
         }
 
+    def test_managed_shortcut_is_previewed_but_never_restored_as_plain_text(
+        self, tmp_path: Path, *, engine_services
+    ) -> None:
+        from chrys.foundation.models.plugins import MANAGED_SHORTCUT_RETRY_PIN_KEY
+
+        engine = _make_engine(tmp_path, engine_services=engine_services)
+        prompt = Message("user", ["expanded plugin text"])
+        prompt.additional_properties[MANAGED_SHORTCUT_RETRY_PIN_KEY] = {"id": "shortcut/review"}
+        prompt.additional_properties[HistoryMarkerKind.TYPED_TEXT_KEY] = "/review changes"
+        engine_services(engine).history.bind(
+            {"messages": [prompt, _turn_marker(1), Message("user", ["later"]), _turn_marker(2)]}
+        )
+        assert engine.turn_prompt_previews()[1] == "/review changes"
+        assert engine.first_rolled_back_user_text(0) == ""
+        assert engine.first_rolled_back_user_text(1) == "later"
+
     def test_returns_empty_when_not_bound(self, tmp_path: Path, *, engine_services) -> None:
         engine = _make_engine(tmp_path, engine_services=engine_services)
         # Reset history to unbound state
@@ -413,7 +430,8 @@ class TestSnapshotGapTolerance:
         # turn_4.json is absent (no target=3); turn_5.json exists (target=4).
         await engine._on_user_rollback(UserRollback(target_turn=2, revert_changes=False))
 
-        restored = json.loads(session_file.read_text(encoding="utf-8"))
+        with secure_open_owner_verified_binary(session_file) as handle:
+            restored = json.load(handle)
         messages = restored["state"]["messages"]
         assert messages[:-1] == [kept_message]
         assert messages[-1]["additional_properties"]["_turn"] == 2

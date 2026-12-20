@@ -9,13 +9,13 @@ import logging
 from inspect import isawaitable
 from typing import TYPE_CHECKING, Any
 
-from chrys.foundation.util.once_close import finish_close
+from chrys.foundation.util.once_close import close_after_failure
 from chrys.kernel import report_wire_progress, wire_progress_scope
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
-    from chrys.kernel import ChatResponse, Message
+    from chrys.kernel import ChatResponse, ChatResponseUpdate, Message
 
 _log = logging.getLogger(__name__)
 
@@ -76,6 +76,7 @@ async def get_final_response(
     stream: bool,
     options: Mapping[str, Any] | None = None,
     timeout: float | None = None,
+    on_update: Callable[[ChatResponseUpdate], Awaitable[None]] | None = None,
     **kwargs: Any,
 ) -> ChatResponse[Any]:
     """Return the final chat response, draining a stream when requested."""
@@ -92,25 +93,16 @@ async def get_final_response(
         aiter = result.__aiter__()
         while True:
             try:
-                await _await_with_timeout(aiter.__anext__(), timeout, "LLM stream update")
+                update = await _await_with_timeout(aiter.__anext__(), timeout, "LLM stream update")
             except StopAsyncIteration:
                 break
             # A call made while a wire pull waits on it (a compaction side
             # call) keeps that pull's stall watchdog alive chunk by chunk.
             report_wire_progress()
+            if on_update is not None:
+                await on_update(update)
         return await _await_with_timeout(result.get_final_response(), timeout, "LLM final response")
-    except asyncio.CancelledError:
-        # An async update transform runs outside ResponseStream's protected wire pull.
-        # Cancellation there still needs to close the stream and drain its cleanup.
-        close_task = asyncio.create_task(cleanup_response_stream(result))
-        try:
-            await finish_close(close_task)
-        except Exception:
-            _log.debug("Failed to run ResponseStream cleanup hook after cancellation", exc_info=True)
-        raise
-    except TimeoutError:
-        try:
-            await cleanup_response_stream(result)
-        except Exception:
-            _log.debug("Failed to run ResponseStream cleanup hook after timeout", exc_info=True)
+    except asyncio.CancelledError, Exception:
+        # A failed drain can leave the wire open, including between pulls in on_update.
+        await close_after_failure(cleanup_response_stream(result))
         raise

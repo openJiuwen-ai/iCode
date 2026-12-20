@@ -12,10 +12,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.plugins import MANAGED_PLUGIN_BINDINGS_KEY, MANAGED_PLUGIN_HISTORY_KEY
 from chrys.foundation.models.turns import is_continuation_message
 from chrys.foundation.util.lock import FileLock
 from chrys.foundation.util.session_ids import same_session_id
-from chrys.service.session.history import SessionHistoryManager
+from chrys.service.mutations.path_identity import ParentChain
+from chrys.service.mutations.tracker import CheckpointMoves, MutationTracker
+from chrys.service.session.history import SessionHistoryManager, shortcut_pin_from_contents
 from chrys.service.session.persistence import has_real_messages
 from chrys.service.state._session_files import (
     SESSION_WRITE_LOCK_TIMEOUT_SECONDS,
@@ -39,12 +42,56 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
+class SnapshotAgent:
+    name: str
+    profile_id: str
+    primary_cwd: str
+    has_plugin_bindings: bool = False
+
+
+def _snapshot_agent(meta: object, state: object) -> SnapshotAgent | None:
+    if not isinstance(meta, dict) or not isinstance(name := meta.get("agent_profile", ""), str):
+        return None
+    return SnapshotAgent(
+        name,
+        meta.get("agent_profile_id", ""),
+        meta.get("primary_cwd", ""),
+        isinstance(state, dict) and bool(state.get(MANAGED_PLUGIN_BINDINGS_KEY)),
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class RollbackSnapshot:
     """The complete primary checkpoint to publish and its trajectory registry."""
 
     payload: str
+    agent: SnapshotAgent | None
+    moves: CheckpointMoves
     turns: list[TurnRecord]
     """The registry as of that turn; empty when the snapshot predates the registry."""
+
+    def release_payload(
+        self, primary: Path, keys: list[str], parents: dict[tuple[int, int, str, float], ParentChain]
+    ) -> str:
+        """Under the write lock, preserve metadata edits but never patch another checkpoint."""
+        _, current = read_session_envelope(primary)
+        published = json.loads(self.payload)
+        if (
+            current is None
+            or current["meta"]["session_id"] != published["meta"]["session_id"]
+            or current["state"] != published["state"]
+        ):
+            raise ValueError("Rollback checkpoint changed during file restoration")
+        ledger = current["state"].get("chrys_mutations") or {}
+        for key in keys:
+            del ledger["snapshots"][key]["from_before_unbacked_move"]
+        if parents:
+            for turn in ledger.get("turns", []):
+                for index, row in enumerate(turn["mutations"]):
+                    occurrence = (turn["turn_id"], index, row["path"], row["timestamp"])
+                    if occurrence in parents:
+                        row["restored_parent"] = [list(pair) for pair in parents[occurrence]]
+        return dump_session_envelope(current)
 
 
 def rollback_snapshot_paths(session_dir: Path | None) -> list[Path]:
@@ -134,7 +181,13 @@ def rollback_snapshot_for_target(session_dir: Path, target_turn: int) -> Path | 
 
 
 def read_rollback_snapshot(
-    chosen: Path, target_turn: int, session_id: str, overlays: dict[str, str]
+    chosen: Path,
+    target_turn: int,
+    session_id: str,
+    overlays: dict[str, str],
+    *,
+    tracker: MutationTracker | None,
+    managed_plugin_influence: bool = False,
 ) -> RollbackSnapshot | None:
     """Verify and prepare the exact bytes read under the publication lock."""
     try:
@@ -160,18 +213,24 @@ def read_rollback_snapshot(
         if added_boundary:
             # Preserve unknown fields on the original messages and envelope.
             state["messages"].append(serialize_message(history.messages[-1]))
+        snapshots = (state.get("chrys_mutations") or {}).get("snapshots")
+        moves = tracker.protect_checkpoint(target_turn, snapshots) if tracker and snapshots else CheckpointMoves()
         if (
-            added_boundary
+            moves.changed
+            or added_boundary
             or type(state.get("turn_counter")) is not int
             or state["turn_counter"] != target_turn
             or overlays
+            or managed_plugin_influence
         ):
             state["turn_counter"] = target_turn
+            if managed_plugin_influence:
+                state[MANAGED_PLUGIN_HISTORY_KEY] = True
             meta.update(overlays)
             payload = dump_session_envelope(envelope)
         else:
             payload = raw.decode("utf-8")
-        return RollbackSnapshot(payload, turn_records(state))
+        return RollbackSnapshot(payload, _snapshot_agent(meta, state), moves, turn_records(state))
     except FileNotFoundError, NotADirectoryError:
         return None
     except (OSError, KeyError, ValueError, TypeError, AttributeError, RecursionError) as exc:
@@ -189,7 +248,7 @@ def snapshot_target_turn(path: Path) -> int | None:
     malformed bare numeric snapshots fall back to the legacy after-turn
     convention (``1.json`` means turn 1).
     """
-    turn = _snapshot_payload_turn_counter(path)
+    turn, _ = snapshot_target(path)
     if turn is not None:
         return turn
     return _filename_target(path)
@@ -207,22 +266,27 @@ def _is_legacy_numeric_snapshot_name(path: Path) -> bool:
     return bool(stem) and stem.isdecimal()
 
 
-def _snapshot_payload_turn_counter(path: Path) -> int | None:
+def snapshot_target(path: Path) -> tuple[int | None, SnapshotAgent | None]:
+    """Read both preflight facts in the same scan. Publication rechecks them under the write lock."""
     try:
         stat = path.stat()
     except OSError:
-        return None
-    return _cached_snapshot_turn(path, stat.st_mtime_ns, stat.st_size)
+        return None, None
+    return _cached_snapshot_target(path, stat.st_mtime_ns, stat.st_size)
 
 
 @cache
-def _cached_snapshot_turn(path: Path, mtime_ns: int, size: int) -> int | None:
+def _cached_snapshot_target(path: Path, mtime_ns: int, size: int) -> tuple[int | None, SnapshotAgent | None]:
     # A replaced whole-file snapshot gets a new key, including when its turn number is reused.
     _ = mtime_ns, size
-    state = _snapshot_payload_state(path)
-    if state is None:
-        return None
-    return _payload_turn(state)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError, OSError, RecursionError:
+        return None, None
+    if not isinstance(raw, dict):
+        return None, None
+    state = raw.get("state")
+    return _payload_turn(state if isinstance(state, dict) else raw), _snapshot_agent(raw.get("meta"), state)
 
 
 def _payload_turn(state: dict[str, object]) -> int | None:
@@ -232,20 +296,6 @@ def _payload_turn(state: dict[str, object]) -> int | None:
             return counter
         return _max_marker_turn(state)
     return _max_marker_turn(state)
-
-
-def _snapshot_payload_state(path: Path) -> dict[str, object] | None:
-    """The snapshot's provider state, read from the envelope or the bare payload."""
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except ValueError, OSError, RecursionError:
-        return None
-    if not isinstance(raw, dict):
-        return None
-    state = raw.get("state")
-    if isinstance(state, dict):
-        return state
-    return raw
 
 
 def _nonnegative_int(value: object) -> int | None:
@@ -284,7 +334,7 @@ def _max_marker_turn(state: dict[str, object]) -> int | None:
     return max_turn
 
 
-def scan_turn_prompts(messages: Sequence[Message], out: dict[int, str]) -> None:
+def scan_turn_prompts(messages: Sequence[Message], out: dict[int, str], *, for_draft: bool = False) -> None:
     """Walk messages and fill ``out[turn] = first_user_prompt``.
 
     Synthetic ``continue`` nudges are skipped — a crash-leftover nudge
@@ -303,6 +353,11 @@ def scan_turn_prompts(messages: Sequence[Message], out: dict[int, str]) -> None:
         if kind is not None:
             continue
         if message.role == "user" and not is_continuation_message(message):
+            if shortcut_pin_from_contents(message.contents, ap) is not None:
+                # The plain-text draft cannot carry the shortcut pin. Keep its turn
+                # occupied so a later prompt cannot take its place on rollback.
+                pending.append("" if for_draft else ap.get(HistoryMarkerKind.TYPED_TEXT_KEY, ""))
+                continue
             text = (message.text or "").strip()
             if text:
                 pending.append(text)
@@ -311,13 +366,15 @@ def scan_turn_prompts(messages: Sequence[Message], out: dict[int, str]) -> None:
 def turn_prompt_previews(
     messages: Sequence[Message],
     compressed_blocks: Iterable[CompressedBlock],
+    *,
+    for_draft: bool = False,
 ) -> dict[int, str]:
     """Return ``{turn_number: first_user_prompt}`` from live and compressed history."""
     result: dict[int, str] = {}
     try:
-        scan_turn_prompts(messages, result)
+        scan_turn_prompts(messages, result, for_draft=for_draft)
         for block in compressed_blocks:
-            scan_turn_prompts(list(block.messages or []), result)
+            scan_turn_prompts(list(block.messages or []), result, for_draft=for_draft)
     except Exception:
         return {}
     return result

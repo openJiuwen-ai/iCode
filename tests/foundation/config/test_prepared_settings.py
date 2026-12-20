@@ -316,6 +316,19 @@ def test_a_load_carries_what_the_session_settled_on_past_the_pointer_and_a_pin_p
     assert after_a_choice.session_default_model is None
 
 
+def test_manual_reload_keeps_a_session_local_cli_model_when_the_file_default_is_removed() -> None:
+    remember_file_model("old-default")
+    origin = SettingOrigin(layer=Source.CLI)
+    launch = SessionDefaultModel("acme/check:model/local@origin", origin, model_selection_revision())
+
+    loaded = load_settings(manual_reload=True, session_default_model=launch)
+
+    assert loaded.file_model == ""
+    assert loaded.settings.model_profile == launch.value
+    assert loaded.source_for(MODEL_POINTER_KEY) == origin
+    assert loaded.model_edit is None
+
+
 def test_only_a_process_wide_manual_read_races_the_pointer(monkeypatch: pytest.MonkeyPatch) -> None:
     real_read = settings_store._read_file_layers
 

@@ -29,6 +29,7 @@ Isolation rules:
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import shutil
 import stat
@@ -396,14 +397,43 @@ def _require_git_repo(path: Path) -> None:
         raise RsiBadRequest(f"workdir strategy requires a git repository at {path}; use strategy=copy for plain trees")
 
 
+def _git_timeout_from_env() -> float:
+    """Resolve the git timeout, tolerating malformed input.
+
+    ``int(os.environ.get(...))`` used to raise a bare ``ValueError`` for values
+    like ``"120s"``, ``"2m"`` or ``""`` (exported-but-empty), and that error
+    escaped ``_run_git``'s "git failures become RsiBadRequest" contract. A
+    non-positive value is also rejected up front: ``timeout<=0`` makes
+    ``subprocess.run`` treat the call as instantly expired, which is never
+    what an operator means by "0".
+    """
+    raw = os.environ.get("CHRS_WORKDIR_GIT_TIMEOUT", "120")
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise RsiBadRequest(f"CHRS_WORKDIR_GIT_TIMEOUT must be a number of seconds, got {raw!r}") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise RsiBadRequest(f"CHRS_WORKDIR_GIT_TIMEOUT must be a positive number of seconds, got {raw!r}")
+    return value
+
+
+def _resolve_git_timeout(timeout: float | None) -> float:
+    """Return an explicit timeout, reading the environment default when omitted."""
+    if timeout is None:
+        return _git_timeout_from_env()
+    return timeout
+
+
 def _run_git(
     args: list[str],
     *,
     cwd: Path | None,
     check: bool,
     ceiling: Path | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     command = ["git", *args]
+    effective_timeout = _resolve_git_timeout(timeout)
     try:
         result = subprocess.run(  # noqa: S603
             command,
@@ -415,8 +445,14 @@ def _run_git(
             encoding="utf-8",
             errors="replace",
             check=False,
+            timeout=effective_timeout,
             **windows_hidden_subprocess_kwargs(),
         )
+    except subprocess.TimeoutExpired as exc:
+        # TimeoutExpired is a SubprocessError, not an OSError, so the handlers
+        # below would miss it. Surface the timeout as RsiBadRequest to keep the
+        # caller's error handling uniform and avoid aborting the whole case.
+        raise RsiBadRequest(f"git {' '.join(args)} timed out after {effective_timeout:g}s") from exc
     except FileNotFoundError as exc:
         raise RsiBadRequest("git is required for workdir seeds that hold git repositories") from exc
     except OSError as exc:

@@ -61,6 +61,14 @@ def normalize_path(path: str | os.PathLike[str]) -> str:
     return os.path.abspath(os.path.expanduser(raw))
 
 
+def is_same_entry(left: Path, right: Path) -> bool:
+    """Whether two spellings name one file or folder; on a caseless disk they may differ in case."""
+    try:
+        return left.samefile(right)
+    except OSError:
+        return same_path(left, right)
+
+
 def same_path(left: str | os.PathLike[str], right: str | os.PathLike[str]) -> bool:
     """Compare paths using platform normalization."""
     left_norm = normalize_path(left)

@@ -440,7 +440,7 @@ class SubAgentsConfigPanel(VerticalScroll):
             return self._available_profile_overrides
         if self._registry is None:
             return []
-        return self._registry.list_profiles(include_sub_agent_only=True)
+        return self._registry.list_profiles(include_sub_agent_only=True, include_managed=False)
 
     def _profile_lookup(self) -> dict[str, AgentProfile]:
         return {profile.name: profile for profile in self._available_profile_objects()}

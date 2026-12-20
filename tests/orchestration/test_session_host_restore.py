@@ -33,6 +33,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.i18n import MessageRef
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import WorkingDir, Workspace
 from chrys.foundation.platform import get_platform
 from chrys.foundation.util.session_ids import session_short_id
@@ -778,6 +779,36 @@ async def test_session_host_restore_clears_saved_dirs_with_explicit_empty(
     assert restored_dirs[0].is_primary is True
 
 
+@pytest.mark.parametrize("start_first", [False, True])
+async def test_cli_restore_keeps_native_selector_when_name_looks_like_plugin_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, start_first: bool
+) -> None:
+    _patch_runtime(monkeypatch, [MockChatClient(responses=[]) for _ in range(2)], [])
+    settings, models = _make_settings_and_models()
+    store = JsonFileStateStore(tmp_path / "sessions")
+    session_id = "12345678-abcd-4111-8222-123456789abc"
+    await store.save_session(session_id, {"messages": []}, agent_profile="Headless")
+    saved = _make_profile(approval_default="skip")
+    reviewer = replace(saved, name="agent_0123456789abcdef01234567", id="native-reviewer")
+    host = ChrysSessionHost(
+        profile_name=reviewer.id,
+        session_id=None if start_first else session_id,
+        settings=settings,
+        agent_registry=_make_agent_registry_many(saved, reviewer),
+        model_registry=models,
+        state_store=store,
+        surface=SessionSurface.CLI,
+    )
+    try:
+        await host.start()
+        if start_first:
+            await host.restore_session(session_id)
+        assert host.session_id == session_id
+        assert host.engine.agent_profile.id == reviewer.id
+    finally:
+        await host.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_session_host_restore_respects_explicit_profile(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     first_client = MockChatClient(responses=[MockResponse(text="first response")])
@@ -1514,3 +1545,441 @@ async def test_readable_archive_without_runtime_fails_host_startup(tmp_path, ent
         assert host.engine.current.loaded is None
     finally:
         await host.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("mode", "retry_turn", "polls"),
+    [
+        ("local", None, 0),
+        ("stored", None, 0),
+        ("background", None, 1),
+        ("disconnect", None, 1),
+        pytest.param("background", 0, 3, id="retry-background"),
+        pytest.param("disconnect", 0, 2, id="retry-disconnect"),
+        pytest.param("background", 1, 3, id="retry-background-with-prefix"),
+        pytest.param("disconnect", 1, 2, id="retry-disconnect-with-prefix"),
+    ],
+)
+async def test_restored_catalogs_follow_the_answered_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, retry_turn: int | None, polls: int
+) -> None:
+    """A retry preserves both newly sent and previously held catalogs across restarts until memory changes."""
+    from chrys.foundation.config.settings import Settings
+    from chrys.orchestration.engine.run.bindings import TurnBindings
+    from chrys.service.profiles.agents.schema import MemoryConfig, ModelConfig
+    from chrys.service.profiles.models.registry import ModelProfileRegistry
+    from tests.support.mock_provider_turns import mock_provider_profile
+    from tests.support.scripted_wire import ScriptedWire, route_clients_to
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT
+    from tests.support.wire_cases._kit import (
+        json_reply,
+        resp_events,
+        resp_message,
+        resp_replies,
+        resp_response,
+        sse_reply,
+    )
+
+    monkeypatch.setattr(TurnBindings, "_BACKOFF_SCHEDULE", (0,))
+    stored = mode != "local"
+    stream = mode == "disconnect"
+    background = mode == "background"
+    options = {"store": stored}
+    if background:
+        options["background"] = True
+    model = mock_provider_profile("openai", api_style="responses", stream=stream, chat_options=json.dumps(options))
+    models = ModelProfileRegistry()
+    models.register(model)
+    profile = _make_profile()
+    profile.model = ModelConfig(profile_id=model.id)
+    profile.memory = MemoryConfig(files=["AGENTS.md"])
+    profile.skills.auto_load_user_agents_skills = False
+    memory = tmp_path / "AGENTS.md"
+    memory.write_text("original-memory", encoding="utf-8")
+    skill = get_platform().config_dir / "skills" / "example" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: example\ndescription: original-skill\n---\nRead this.", encoding="utf-8")
+    responses = [
+        resp_response(response_id=f"resp_{i}", output=[resp_message(f"msg_{i}", f"answer {i}")]) for i in range(5)
+    ]
+    replies = list(resp_replies(responses, stream=stream))
+    poll_turn = retry_turn if retry_turn is not None else 0
+    if retry_turn is not None:
+        # A broken stream itself consumes the first attempt. Both modes exhaust one automatic retry.
+        unavailable = replace(json_reply({"error": {"message": "poll failed"}}), status=503)
+        replies[poll_turn:poll_turn] = [unavailable] * (1 if stream else 2)
+    if background:
+        replies.insert(poll_turn, json_reply({**responses[poll_turn], "status": "in_progress", "output": []}))
+    if stream:
+        replies.insert(poll_turn, replace(sse_reply(resp_events(responses[poll_turn])[:2]), breaks_off=True))
+    wire = ScriptedWire(replies)
+    route_clients_to(wire.transport, monkeypatch)
+
+    session_id = None
+    for i in range(5):
+        if i == 3:
+            memory.write_text("updated-memory", encoding="utf-8")
+        store = JsonFileStateStore(tmp_path / "sessions")
+        host = ChrysSessionHost(
+            profile_name=profile.name,
+            session_id=session_id,
+            # Session restore reloads settings but preserves the launcher's retry default.
+            settings=Settings(model_profile=model.id, frontend_default_max_transient_retries=1),
+            agent_registry=_make_agent_registry(profile),
+            model_registry=models,
+            state_store=store,
+            cwd=str(tmp_path),
+        )
+        try:
+            if i == retry_turn:
+                with pytest.raises(HeadlessRunError):
+                    await host.run_until_final(f"turn {i}", timeout=ENGINE_TURN_TIMEOUT)
+                async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+                    async for _ in host.iter_retry_events():
+                        pass
+                assert host.last_turn_outcome == session_host_module.EndTurn(final_text=f"answer {i}")
+                session_id = host.session_id
+            else:
+                result = await host.run_until_final(f"turn {i}", timeout=ENGINE_TURN_TIMEOUT)
+                session_id = result.session_id
+        finally:
+            await host.shutdown()
+
+    methods = [r.method for r in wire.requests]
+    assert methods == ["POST"] * (poll_turn + 1) + ["GET"] * polls + ["POST"] * (4 - poll_turn)
+    assert all(r.url.path.endswith(f"/resp_{poll_turn}") for r in wire.requests if r.method == "GET")
+    first, second, third, replay, following = [json.loads(r.content) for r in wire.requests if r.method == "POST"]
+    assert [r.get("previous_response_id") for r in (first, second, third, replay, following)] == (
+        [None, "resp_0", "resp_1", None, "resp_3"] if stored else [None] * 5
+    )
+    assert session_id is not None
+    saved = await store.load_session_raw(session_id)
+    for marker in ("original-memory", "original-skill", "[Runtime Environment]"):
+        assert str(first["input"]).count(marker) == 1
+        for request in (second, third):
+            assert str(request["input"]).count(marker) == (0 if stored else 1)
+        assert str(replay["input"]).count(marker) == (0 if marker == "original-memory" else 1)
+        assert str(following["input"]).count(marker) == (0 if stored or marker == "original-memory" else 1)
+        assert str(saved).count(marker) == 1
+    assert str(replay["input"]).count("updated-memory") == 1
+    assert "These memory files replace" in str(replay["input"])
+    assert str(following["input"]).count("updated-memory") == (0 if stored else 1)
+    assert str(saved).count("updated-memory") == 1
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["reload", "restart"])
+@pytest.mark.parametrize("case", ["clear", "shrink", "replace", "prior", "reply", "bytes", "smaller"])
+async def test_retry_after_memory_change_fits_without_replaying_failed_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restart: bool, case: str
+) -> None:
+    import httpx
+
+    from chrys.foundation.config.settings import Settings
+    from chrys.foundation.events.types import SettingsReload
+    from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
+    from chrys.service.profiles.agents.schema import MemoryConfig, ModelConfig
+    from chrys.service.profiles.models.registry import ModelProfileRegistry
+    from tests.support.mock_provider_turns import mock_provider_profile
+    from tests.support.scripted_wire import route_clients_to
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT
+    from tests.support.wire_cases._kit import resp_message, resp_response
+
+    prior = case in ("prior", "reply")
+    large = prior or case == "replace"
+    limit = 48000 if large else 32000
+    rejected = case in ("bytes", "smaller")
+    model = replace(
+        mock_provider_profile("openai", api_style="responses", stream=False, chat_options='{"store":false}'),
+        max_context_tokens=64000 if rejected else limit,
+        max_output_tokens=4096,
+    )
+    models = ModelProfileRegistry()
+    models.register(model)
+    profile = _make_profile()
+    profile.model = ModelConfig(profile_id=model.id)
+    profile.compaction = CompactionConfig(enabled=not prior)
+    profile.memory = MemoryConfig(files=["AGENTS.md"])
+    profile.skills.auto_load_user_agents_skills = False
+    memory = tmp_path / "AGENTS.md"
+    # The "reply" input fits the window alone but squeezes out a useful answer.
+    long_text = "red sun big sky " * {"reply": 5500}.get(case, 8600)
+    memory.write_text("oldversion " + long_text, encoding="utf-8")
+    seen = []
+
+    def reply(req: httpx.Request) -> httpx.Response:
+        body = req.content.decode()
+        tokens = MixedLanguageTokenizer().count_tokens(body)
+        seen.append(
+            (
+                tokens,
+                "oldversion" in body,
+                "newversion" in body,
+                "no longer apply" in body,
+                "These memory files replace" in body,
+            )
+        )
+        if case == "bytes" and len(req.content) > 131072:
+            return httpx.Response(413, json={"error": {"message": "Request Entity Too Large"}})
+        if case == "reply":
+            assert json.loads(body)["max_output_tokens"] >= 1024
+        if tokens > limit:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "context_length_exceeded",
+                        "message": f"This model's maximum context length is {limit} tokens. However, your messages resulted in {tokens} tokens.",
+                    }
+                },
+            )
+        if large and len(seen) == (2 if prior else 1):
+            return httpx.Response(400, json={"error": {"type": "invalid_request_error", "message": "request failed"}})
+        return httpx.Response(
+            200, json=resp_response(response_id=f"resp_{len(seen)}", output=[resp_message(f"msg_{len(seen)}", "ok")])
+        )
+
+    route_clients_to(httpx.MockTransport(reply), monkeypatch)
+
+    def build(sid: str | None = None) -> ChrysSessionHost:
+        return ChrysSessionHost(
+            profile_name=profile.name,
+            session_id=sid,
+            settings=Settings(model_profile=model.id, max_transient_retries=1),
+            agent_registry=_make_agent_registry(profile),
+            model_registry=models,
+            state_store=JsonFileStateStore(tmp_path / "sessions"),
+            cwd=str(tmp_path),
+        )
+
+    host = build()
+    try:
+        await host.start()
+        if prior:
+            await host.run_until_final("completed", timeout=ENGINE_TURN_TIMEOUT)
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+            async for _ in host.iter_turn_events("start"):
+                pass
+        assert host.engine.can_retry and seen[0][1]
+        assert (seen[0][0] > limit) == (not large)
+        if case == "clear":
+            memory.unlink()
+        else:
+            memory.write_text("newversion " + (long_text if large else ""), encoding="utf-8")
+        sid = host.session_id
+        if restart:
+            await host.shutdown()
+            host = build(sid)
+            await host.start()
+        else:
+            await host.event_bus.publish(SettingsReload(manual=True, session_id=sid), raise_handler_errors=True)
+        assert host.engine.can_retry
+        assert bool(host.engine.current.manifest.memory_files) == (case != "clear")
+        before = len(seen)
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+            async for _ in host.iter_retry_events("new note" if case == "shrink" else None):
+                pass
+
+        if rejected:
+            assert before == 1
+            assert len(seen) == 2
+        if prior:
+            assert [attempt[1] for attempt in seen[before:]] == [False]
+        assert len(seen) > before
+        assert seen[-1][3:] == (case == "clear", case != "clear")
+        assert seen[-1][2] == (case != "clear")
+        assert not seen[-1][1]
+        assert host.last_turn_outcome == session_host_module.EndTurn(final_text="ok")
+        await host.run_until_final("next", timeout=ENGINE_TURN_TIMEOUT)
+        assert not seen[-1][1]
+        assert seen[-1][2] == (case != "clear")
+        assert sid is not None
+        saved = await JsonFileStateStore(tmp_path / "sessions").load_session_raw(sid)
+        assert str(saved).count("oldversion") == 1
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.parametrize("format_name", ["json", "windows"])
+@pytest.mark.parametrize(("stored", "hosted"), [(True, False), (True, True), (False, False)])
+async def test_memory_budget_counts_decoded_text_and_confirmed_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, format_name: str, stored: bool, hosted: bool
+) -> None:
+    """Escaping belongs to transport. Stored history still takes space across a restart."""
+    import httpx
+
+    from chrys.foundation.config.settings import Settings
+    from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
+    from chrys.service.profiles.agents.schema import MemoryConfig, ModelConfig
+    from chrys.service.profiles.models.registry import ModelProfileRegistry
+    from tests.support.mock_provider_turns import mock_provider_profile
+    from tests.support.scripted_wire import route_clients_to
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT
+    from tests.support.wire_cases._kit import resp_message, resp_response
+
+    model = replace(
+        mock_provider_profile(
+            "openai", api_style="responses", stream=False, chat_options=json.dumps({"store": stored})
+        ),
+        max_context_tokens=40000,
+        max_output_tokens=8192,
+    )
+    models = ModelProfileRegistry()
+    models.register(model)
+    profile = _make_profile()
+    profile.model = ModelConfig(profile_id=model.id)
+    profile.memory = MemoryConfig(files=["AGENTS.md"])
+    profile.skills.auto_load_user_agents_skills = False
+    line = '{"name":"setting","kind":"string"}\n' if format_name == "json" else "C:\\src\\project\\doc\\page.txt\n"
+    (tmp_path / "AGENTS.md").write_text("ORIGINAL " + line * (131200 // len(line)), encoding="utf-8", newline="\n")
+    count = MixedLanguageTokenizer().count_tokens
+    calls = []
+    budgets = []
+    history = 0
+
+    def reply(req: httpx.Request) -> httpx.Response:
+        nonlocal history
+        body = json.loads(req.content)
+        calls.append(body)
+        n = len(calls)
+        if not body.get("previous_response_id"):
+            history = 0
+        history += sum(
+            count(part["text"]) for item in body["input"] for part in item.get("content", []) if "text" in part
+        )
+        tokens = history + count(body["instructions"]) + count(str(body["tools"]))
+        budgets.append((body["max_output_tokens"], model.max_context_tokens - tokens))
+        answer = "response " * 550 if n == 1 else "ok"
+        output = count(answer)
+        history += output
+        items = [resp_message(f"msg_{n}", answer)]
+        if hosted and n in (1, 2):
+            if n == 2:
+                # A hosted search adds stored input absent from local replay.
+                history += 1300
+                tokens += 1300
+            items.insert(
+                0,
+                {
+                    "type": "web_search_call",
+                    "id": "ws_1",
+                    "status": "completed",
+                    "action": {"type": "search", "query": "docs"},
+                },
+            )
+        reasoning = 5000 if n == 1 else 0
+        usage: dict[str, object] = {
+            "input_tokens": tokens,
+            "output_tokens": output + reasoning,
+            "total_tokens": tokens + output + reasoning,
+        }
+        if reasoning:
+            usage["output_tokens_details"] = {"reasoning_tokens": reasoning}
+        return httpx.Response(
+            200,
+            json=resp_response(
+                response_id=f"resp_{n}",
+                output=items,
+                usage=usage,
+            ),
+        )
+
+    route_clients_to(httpx.MockTransport(reply), monkeypatch)
+    sid = None
+    for i in range(3 if hosted else 2 if stored else 1):
+        host = ChrysSessionHost(
+            profile_name=profile.name,
+            session_id=sid,
+            settings=Settings(model_profile=model.id),
+            agent_registry=_make_agent_registry(profile),
+            model_registry=models,
+            state_store=JsonFileStateStore(tmp_path / "sessions"),
+            cwd=str(tmp_path),
+        )
+        try:
+            result = await host.run_until_final(f"question {i}", timeout=ENGINE_TURN_TIMEOUT)
+            sid = result.session_id
+        finally:
+            await host.shutdown()
+    for cap, available in budgets:
+        assert 1024 <= cap <= available
+    assert "ORIGINAL" in str(calls[0]["input"])
+    if stored:
+        assert calls[-1]["previous_response_id"] == ("resp_2" if hosted else "resp_1")
+        assert "ORIGINAL" not in str(calls[-1]["input"])
+        assert calls[-1]["max_output_tokens"] < calls[0]["max_output_tokens"] - 500
+
+
+@pytest.mark.parametrize("case", ["legacy", "unknown-size", "wrong-handle", "missing-prefix"])
+async def test_restore_unmeasured_responses_prefix_replays_only_complete_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from chrys.foundation.config.settings import Settings
+    from chrys.kernel import HistoryProvider
+    from chrys.service.agent_middleware.system_reminder import SERVICE_CATALOGS_KEY
+    from chrys.service.profiles.agents.schema import ModelConfig
+    from chrys.service.profiles.models.registry import ModelProfileRegistry
+    from tests.support.mock_provider_turns import mock_provider_profile
+    from tests.support.scripted_wire import ScriptedWire, route_clients_to
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT
+    from tests.support.wire_cases._kit import resp_message, resp_replies, resp_response
+
+    model = replace(
+        mock_provider_profile("openai", api_style="responses", stream=False, chat_options='{"store":true}'),
+        max_context_tokens=40000,
+        max_output_tokens=8192,
+    )
+    models = ModelProfileRegistry()
+    models.register(model)
+    profile = _make_profile()
+    profile.model = ModelConfig(profile_id=model.id)
+    usage = {"input_tokens": 35000, "output_tokens": 1, "total_tokens": 35001}
+    replies = [
+        resp_response(response_id=f"resp_{i}", output=[resp_message(f"msg_{i}", "ok")], usage=usage) for i in range(3)
+    ]
+    wire = ScriptedWire(list(resp_replies(replies, stream=False)))
+    route_clients_to(wire.transport, monkeypatch)
+    store = JsonFileStateStore(tmp_path / "sessions")
+    sid = None
+    opener = "first " + "x" * 133000
+    for i, question in enumerate((opener, "second", "third")):
+        host = ChrysSessionHost(
+            profile_name=profile.name,
+            session_id=sid,
+            settings=Settings(model_profile=model.id),
+            agent_registry=_make_agent_registry(profile),
+            model_registry=models,
+            state_store=store,
+            cwd=str(tmp_path),
+        )
+        try:
+            result = await host.run_until_final(question, timeout=ENGINE_TURN_TIMEOUT)
+            sid = result.session_id
+        finally:
+            await host.shutdown()
+        if i == 0:
+            path = store.session_dir(sid) / "session.json"
+            saved = json.loads(path.read_bytes())
+            state = saved["state"]
+            state.pop("context_calibration", None)
+            if case == "wrong-handle":
+                state[SERVICE_CATALOGS_KEY]["handle"] = "resp_other"
+            elif case == "unknown-size":
+                state[SERVICE_CATALOGS_KEY]["tokens"] = 0
+            else:
+                del state[SERVICE_CATALOGS_KEY]
+            if case == "missing-prefix":
+                state[HistoryProvider.MISSING_PREFIX_KEY] = True
+            path.write_text(json.dumps(saved), encoding="utf-8")
+
+    _, second, third = [json.loads(r.content) for r in wire.requests]
+    if case == "missing-prefix":
+        assert second["previous_response_id"] == "resp_0"
+        assert opener not in str(second["input"])
+    else:
+        assert "previous_response_id" not in second
+        assert opener in str(second["input"])
+        assert second["max_output_tokens"] < 8192
+    assert third["previous_response_id"] == "resp_1"
+    assert opener not in str(third["input"])
+    assert third["max_output_tokens"] <= 4999

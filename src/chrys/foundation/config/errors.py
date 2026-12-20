@@ -14,6 +14,13 @@ RELOAD_SESSION_CHANGED = msg(
     "controls.reload_session_changed", fallback="The session changed before settings could reload."
 )
 INVALID_SETTING = msg("settings.invalid_value_for_key", fallback="Invalid value for {key}.")
+IDLE_CLEANUP_SAVE_REJECTED = msg(
+    "settings.save_idle_cleanup_confirmation_required",
+    fallback=(
+        "Saving these settings requires confirmation for idle backup cleanup. "
+        "Review {keys} in settings.yaml or confirm the change in the settings panel."
+    ),
+)
 
 
 class ConfigError(Exception):

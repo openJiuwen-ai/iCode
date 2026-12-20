@@ -46,6 +46,7 @@ import os
 import re
 import time
 from collections.abc import Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -56,9 +57,13 @@ from chrys.foundation.errors import (
     ProviderResponseError,
     clean_error_message,
     failure_facts,
+    format_exception_diagnostic,
+    format_exception_log_summary,
     is_retryable,
     may_be_context_overflow,
+    redact_single_line_log_text,
 )
+from chrys.foundation.events.types import CompactionSample
 from chrys.foundation.models.turns import is_continuation_message
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.retry import TRANSIENT_RETRY_BACKOFF_SECONDS, RetryAttemptInfo
@@ -72,16 +77,19 @@ from chrys.kernel import (
     Content,
     ContextWindowFilledError,
     LastWordsCompletion,
+    LastWordsProgressCompleter,
     LastWordsToolCallError,
     Message,
     TokenizerProtocol,
     estimate_message_tokens,
+    is_retry_boundary_update,
     messages_contain_tool_calls,
     raise_if_context_window_filled,
     report_wire_progress,
 )
 from chrys.service.agent_middleware.system_reminder import escape_system_reminder_tags
 from chrys.service.llm.one_shot import get_final_response
+from chrys.service.llm.reasoning_display import readable_reasoning
 from chrys.service.profiles.agents.schema import DEFAULT_LAST_WORDS_MAX_OUTPUT_TOKENS
 from chrys.service.profiles.models.options import (
     AUTO_INTERLEAVED_THINKING_OPTION,
@@ -96,11 +104,11 @@ from .groups import _render_tool_result_value
 from .scoped import DEGRADED_SCOPED_PREAMBLE, ScopedGroup, prepare_scoped_slice
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
     from typing import Any
 
     from chrys.foundation.models.failures import FailureFacts
-    from chrys.kernel import LastWordsCompleter
+    from chrys.kernel import ChatResponseUpdate, LastWordsCompleter
     from chrys.service.profiles.models.schema import ModelProfile
 
 _log = logging.getLogger(__name__)
@@ -655,9 +663,8 @@ class CompactionStatus:
     Emitted by :meth:`LastWordsGenerator.generate` through the
     ``publish_status`` callback so frontends can show a live
     "Compacting conversation…" indicator over the whole generation
-    window (LLM call plus local retries and backoff).  ``stage`` is
-    ``"started"``, ``"finished"``, or ``"committed"``; the remaining fields
-    are only meaningful on the finished signal.  A ``"committed"`` signal
+    window (LLM call plus local retries and backoff).  ``stage`` is started, progress (numeric sample only), finished or committed.
+    Only finished carries the outcome.  A ``"committed"`` signal
     (see :meth:`LastWordsGenerator.publish_committed`) follows a
     finished-ok signal once the compaction strategy has durably applied
     the round — spill written, note set, messages excluded; a finished-ok
@@ -678,6 +685,61 @@ class CompactionStatus:
     last_words: str = ""
     format_violation: str = ""
     failure_reason: str = ""
+    sample: CompactionSample | None = None
+
+
+class _NoteProgress:
+    """One running total across requests, with a separate speed window per request."""
+
+    def __init__(self, compaction_id: str, publish: Callable[[CompactionStatus], Awaitable[None]] | None) -> None:
+        self._id = compaction_id
+        self._publish = publish
+        self._units = 0
+        self._tokenizer = MixedLanguageTokenizer()
+
+    async def _report(self, now: float | None) -> None:
+        if self._publish is not None:
+            await self._publish(CompactionStatus(self._id, "progress", sample=CompactionSample(self._units, now)))
+
+    @asynccontextmanager
+    async def request(self) -> AsyncGenerator[Callable[[ChatResponseUpdate], Awaitable[None]] | None]:
+        if self._publish is None:
+            yield None
+            return
+        # Match response assembly: the same content may be delivered twice.
+        # Keep identities alive for this request only, including across updates.
+        seen: dict[int, Content] = {}
+        before = self._units
+
+        async def observe(update: ChatResponseUpdate) -> None:
+            try:
+                if is_retry_boundary_update(update):
+                    seen.clear()
+                    await self._report(None)
+                    return
+                units = 0
+                for content in update.contents:
+                    if not content.text or id(content) in seen:
+                        continue
+                    if content.type == "text" or readable_reasoning(content) is not None:
+                        seen[id(content)] = content
+                        units += self._tokenizer.count_token_units(content.text)
+                if units:
+                    self._units += units
+                    await self._report(time.monotonic())
+            except Exception:
+                _log.debug("Could not report compaction output", exc_info=True)
+
+        try:
+            yield observe
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if self._units != before:
+                await self._report(None)
+            raise
+        if self._units != before:
+            await self._report(None)
 
 
 def _log_detached_publish_failure(task: asyncio.Future) -> None:
@@ -691,7 +753,7 @@ def _log_detached_publish_failure(task: asyncio.Future) -> None:
         return
     exc = task.exception()
     if exc is not None:
-        _log.debug("LAST_WORDS committed publish failed after detach", exc_info=exc)
+        _log.debug("LAST_WORDS committed publish failed after detach: %s", format_exception_log_summary(exc))
 
 
 class LastWordsGenerator:
@@ -773,8 +835,8 @@ class LastWordsGenerator:
             return
         try:
             self._report_usage(usage_details)
-        except Exception:
-            _log.debug("side-call usage report failed", exc_info=True)
+        except Exception as exc:
+            _log.debug("side-call usage report failed: %s", format_exception_log_summary(exc))
 
     async def _get_client(self):
         # Fallback-only: the lazily created separate client (and its derived
@@ -906,6 +968,7 @@ class LastWordsGenerator:
         spend_side_call_tokens: Callable[[int], bool] | None = None,
         affords_side_call_tokens: Callable[[int], bool] | None = None,
         entry_messages: Sequence[Message] | None = None,
+        entry_overhead_overlap_tokens: int = 0,
     ) -> str:
         """Produce an updated LAST_WORDS note, publishing UX status signals.
 
@@ -955,6 +1018,9 @@ class LastWordsGenerator:
             generated = await self._generate(
                 scoped_groups,
                 previous_last_words,
+                progress=_NoteProgress(
+                    compaction_id, self._publish_status_cancellable if self._publish_status else None
+                ),
                 degraded_opener=degraded_opener,
                 has_continuation_nudges=has_continuation_nudges,
                 completer=completer,
@@ -966,6 +1032,7 @@ class LastWordsGenerator:
                 spend_side_call_tokens=spend_side_call_tokens,
                 affords_side_call_tokens=affords_side_call_tokens,
                 entry_messages=entry_messages,
+                entry_overhead_overlap_tokens=entry_overhead_overlap_tokens,
             )
             note = generated.text
             format_violation = generated.format_violation
@@ -993,7 +1060,7 @@ class LastWordsGenerator:
             )
             try:
                 await self._publish_status_cancellable(finished)
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as exc:
                 # A cancellation delivered while the finished signal awaits
                 # frontend handlers must be honored — returning the note
                 # would swallow the user's interrupt.  But when this
@@ -1003,7 +1070,9 @@ class LastWordsGenerator:
                 # the propagating one win.
                 if outcome != "canceled":
                     raise
-                _log.debug("LAST_WORDS finished publish cancelled during teardown", exc_info=True)
+                _log.debug(
+                    "LAST_WORDS finished publish cancelled during teardown: %s", format_exception_log_summary(exc)
+                )
 
     async def _publish_status_cancellable(self, status: CompactionStatus) -> None:
         """Publish a status signal, letting cancellation propagate.
@@ -1020,8 +1089,10 @@ class LastWordsGenerator:
             return
         try:
             await self._publish_status(status)
-        except Exception:
-            _log.debug("LAST_WORDS status publish failed (stage=%s)", status.stage, exc_info=True)
+        except Exception as exc:
+            _log.debug(
+                "LAST_WORDS status publish failed (stage=%s): %s", status.stage, format_exception_log_summary(exc)
+            )
 
     async def publish_committed(self) -> None:
         """Publish a ``stage="committed"`` status for the last generated note.
@@ -1079,6 +1150,7 @@ class LastWordsGenerator:
         scoped_groups: list[ScopedGroup],
         previous_last_words: str | None,
         *,
+        progress: _NoteProgress,
         degraded_opener: bool,
         has_continuation_nudges: bool,
         completer: LastWordsCompleter | None = None,
@@ -1090,6 +1162,7 @@ class LastWordsGenerator:
         spend_side_call_tokens: Callable[[int], bool] | None,
         affords_side_call_tokens: Callable[[int], bool] | None = None,
         entry_messages: Sequence[Message] | None = None,
+        entry_overhead_overlap_tokens: int = 0,
     ) -> _GeneratedNote:
         """Generate from one scoped timeline, with the bounded reconstruction as terminal path."""
         format_state = _FormatRetryState([])
@@ -1106,10 +1179,12 @@ class LastWordsGenerator:
                 fixed_request_overhead_tokens=max(
                     0, system_overhead_tokens, request_overhead_tokens, tool_definition_tokens
                 ),
+                entry_overhead_overlap_tokens=entry_overhead_overlap_tokens,
                 calibration_ratio=calibration_ratio,
                 spend_side_call_tokens=spend_side_call_tokens,
                 affords_side_call_tokens=affords_side_call_tokens,
                 format_state=format_state,
+                progress=progress,
             )
             if extended_note is not None:
                 return extended_note
@@ -1119,12 +1194,15 @@ class LastWordsGenerator:
                 scoped_groups,
                 tokenizer=tokenizer,
                 has_continuation_nudges=has_continuation_nudges,
-                system_overhead_tokens=system_overhead_tokens,
+                # The scoped slice strips reminders, including any memory
+                # absorbed by calibration. The explicit fixed floor still applies.
+                system_overhead_tokens=max(0, system_overhead_tokens - entry_overhead_overlap_tokens),
                 tool_definition_tokens=tool_definition_tokens,
                 request_overhead_tokens=request_overhead_tokens,
                 calibration_ratio=calibration_ratio,
                 spend_side_call_tokens=spend_side_call_tokens,
                 format_state=format_state,
+                progress=progress,
             )
             if side_call_note is not None:
                 return side_call_note
@@ -1136,6 +1214,7 @@ class LastWordsGenerator:
             has_continuation_nudges=has_continuation_nudges,
             spend_side_call_tokens=spend_side_call_tokens,
             format_state=format_state,
+            progress=progress,
         )
 
     async def _generate_via_fallback(
@@ -1147,6 +1226,7 @@ class LastWordsGenerator:
         has_continuation_nudges: bool,
         spend_side_call_tokens: Callable[[int], bool] | None,
         format_state: _FormatRetryState,
+        progress: _NoteProgress,
     ) -> _GeneratedNote:
         note_budget, wire_max_tokens = self._output_budgets()
         candidate_index = 0
@@ -1248,8 +1328,11 @@ class LastWordsGenerator:
                     return accepted
                 raise LastWordsSpendBudgetExceeded("Phase-4 side-call token budget exhausted before fallback attempt")
             try:
-                completion = await self._generate_once(list(candidate.messages), max_tokens=send_max_tokens)
+                completion = await self._generate_once(
+                    list(candidate.messages), max_tokens=send_max_tokens, progress=progress
+                )
             except Exception as exc:
+                summary = format_exception_log_summary(exc)
                 # A false positive only shrinks the candidate; a miss would resend
                 # the same oversized candidate until the retry budget runs out.
                 if may_be_context_overflow(exc):
@@ -1258,13 +1341,13 @@ class LastWordsGenerator:
                     _log.warning(
                         "LAST_WORDS fallback candidate '%s' hit a provider context rejection; shrinking: %s",
                         candidate.stage,
-                        clean_error_message(exc),
+                        summary,
                     )
                     self._write_log(
                         candidate.instruction,
                         "",
                         "",
-                        error=f"provider context rejection at {candidate.stage}; advancing shrink sequence: {exc}",
+                        error=f"provider context rejection at {candidate.stage}; advancing shrink sequence: {format_exception_diagnostic(exc)}",
                         request_note=f"fallback stage: {candidate.stage}",
                     )
                     self._keep_filled_window_note(
@@ -1281,12 +1364,15 @@ class LastWordsGenerator:
                         reason="corrective retry failed at the provider",
                     ):
                         return accepted
-                    _log.warning("LastWordsGenerator LLM call failed after local retries: %s", exc)
+                    _log.warning(
+                        "LastWordsGenerator LLM call failed after local retries: %s",
+                        summary,
+                    )
                     self._write_log(
                         candidate.instruction,
                         "",
                         "",
-                        error=str(exc),
+                        error=format_exception_diagnostic(exc),
                         request_note=f"fallback stage: {candidate.stage}",
                     )
                     raise LastWordsGenerationError("Failed to generate last words for the current task") from exc
@@ -1296,17 +1382,18 @@ class LastWordsGenerator:
                     delay,
                     transient_attempt + 1,
                     max_transient_retries,
-                    clean_error_message(exc),
+                    summary,
                 )
                 self._write_log(
                     candidate.instruction,
                     "",
                     "",
-                    error=f"attempt {transient_attempt + 1}/{max_transient_retries} failed, retrying: {exc}",
+                    error=f"attempt {transient_attempt + 1}/{max_transient_retries} failed, retrying: {format_exception_diagnostic(exc)}",
                     request_note=f"fallback stage: {candidate.stage}",
                 )
+                reason = redact_single_line_log_text(clean_error_message(exc))
                 await self._publish_retry_attempt(
-                    clean_error_message(exc),
+                    reason,
                     transient_attempt + 1,
                     max_transient_retries,
                     delay,
@@ -1463,6 +1550,35 @@ class LastWordsGenerator:
             corrective_attempt += 1
             await self._sleep_for_retry(delay, reason_code=RetryReason.VALIDATION_REJECTED)
 
+    async def _complete_last_words(
+        self,
+        completer: LastWordsCompleter,
+        messages: Sequence[Message],
+        instruction: str,
+        *,
+        max_output_tokens: int,
+        progress: _NoteProgress,
+        keep_tool_choice: bool = False,
+    ) -> LastWordsCompletion:
+        if isinstance(completer, LastWordsProgressCompleter):
+            async with progress.request() as on_update:
+                return await completer.complete_last_words_with_updates(
+                    messages,
+                    instruction,
+                    max_output_tokens=max_output_tokens,
+                    on_usage=self._report_side_call_usage,
+                    on_update=on_update,
+                    keep_tool_choice=keep_tool_choice,
+                )
+        # Only extensions historically passed tool choice. Slice-only clients may omit that keyword.
+        return await completer.complete_last_words(
+            messages,
+            instruction,
+            max_output_tokens=max_output_tokens,
+            on_usage=self._report_side_call_usage,
+            **({"keep_tool_choice": True} if keep_tool_choice else {}),
+        )
+
     async def _generate_via_extension(
         self,
         completer: LastWordsCompleter,
@@ -1472,10 +1588,12 @@ class LastWordsGenerator:
         opener: str,
         has_continuation_nudges: bool,
         fixed_request_overhead_tokens: int,
+        entry_overhead_overlap_tokens: int = 0,
         calibration_ratio: float,
         spend_side_call_tokens: Callable[[int], bool] | None,
         affords_side_call_tokens: Callable[[int], bool] | None,
         format_state: _FormatRetryState,
+        progress: _NoteProgress,
     ) -> _GeneratedNote | None:
         """Ask for the note once as an extension of the live request; ``None`` falls back to the slice.
 
@@ -1500,11 +1618,12 @@ class LastWordsGenerator:
             has_continuation_nudges=has_continuation_nudges,
             max_output_tokens=note_budget,
         )
-        estimated_input_tokens = (
+        entry_tokens = max(
+            0,
             sum(estimate_message_tokens(message, tokenizer) for message in entry_messages)
-            + tokenizer.count_tokens(instruction)
-            + fixed_request_overhead_tokens
+            - entry_overhead_overlap_tokens,
         )
+        estimated_input_tokens = entry_tokens + tokenizer.count_tokens(instruction) + fixed_request_overhead_tokens
         usable_raw = math.floor(
             (self._profile.max_context_tokens - wire_max_tokens - _SLICE_SAFETY_MARGIN_TOKENS) / calibration_ratio
         )
@@ -1524,17 +1643,26 @@ class LastWordsGenerator:
             _log.warning("LAST_WORDS extension refused by the side-call spend budget; using the scoped slice")
             return None
         try:
-            completion = await completer.complete_last_words(
+            completion = await self._complete_last_words(
+                completer,
                 entry_messages,
                 instruction,
                 max_output_tokens=wire_max_tokens,
-                on_usage=self._report_side_call_usage,
+                progress=progress,
                 keep_tool_choice=True,
             )
         except Exception as exc:
-            _log.warning("LAST_WORDS extension failed, using the scoped slice: %s", clean_error_message(exc))
+            summary = format_exception_log_summary(exc)
+            _log.warning(
+                "LAST_WORDS extension failed, using the scoped slice: %s",
+                summary,
+            )
             self._write_log(
-                instruction, "", "", error=f"extension failed, using the scoped slice: {exc}", request_note=prompt_note
+                instruction,
+                "",
+                "",
+                error=f"extension failed, using the scoped slice: {format_exception_diagnostic(exc)}",
+                request_note=prompt_note,
             )
             self._keep_filled_window_note(exc, format_state, instruction=instruction, request_note=prompt_note)
             return None
@@ -1578,6 +1706,7 @@ class LastWordsGenerator:
         calibration_ratio: float,
         spend_side_call_tokens: Callable[[int], bool] | None,
         format_state: _FormatRetryState,
+        progress: _NoteProgress,
     ) -> _GeneratedNote | None:
         """Run the physically scoped side call within its global input budget.
 
@@ -1645,35 +1774,40 @@ class LastWordsGenerator:
                     return accepted
                 raise LastWordsSpendBudgetExceeded("Phase-4 side-call token budget exhausted before completer attempt")
             try:
-                completion = await completer.complete_last_words(
+                completion = await self._complete_last_words(
+                    completer,
                     base_messages,
                     instruction,
                     max_output_tokens=wire_max_tokens,
-                    on_usage=self._report_side_call_usage,
+                    progress=progress,
                 )
             except Exception as exc:
+                summary = format_exception_log_summary(exc)
                 if may_be_context_overflow(exc):
                     _log.warning(
                         "LAST_WORDS side call rejected for context-window size, demoting to fallback: %s",
-                        clean_error_message(exc),
+                        summary,
                     )
                     self._write_log(
                         instruction,
                         "",
                         "",
-                        error=f"context-window rejection, demoting to fallback: {exc}",
+                        error=f"context-window rejection, demoting to fallback: {format_exception_diagnostic(exc)}",
                         request_note=prompt_note,
                     )
                     self._keep_filled_window_note(exc, format_state, instruction=instruction, request_note=prompt_note)
                     return None
                 retryable = is_retryable(exc) or isinstance(exc, LastWordsToolCallError)
                 if attempt >= _COMPLETER_MAX_RETRIES or not retryable:
-                    _log.warning("LAST_WORDS side call failed after local retries, demoting to fallback: %s", exc)
+                    _log.warning(
+                        "LAST_WORDS side call failed after local retries, demoting to fallback: %s",
+                        summary,
+                    )
                     self._write_log(
                         instruction,
                         "",
                         "",
-                        error=f"side call failed, demoting to fallback: {exc}",
+                        error=f"side call failed, demoting to fallback: {format_exception_diagnostic(exc)}",
                         request_note=prompt_note,
                     )
                     return None
@@ -1683,17 +1817,18 @@ class LastWordsGenerator:
                     delay,
                     attempt + 1,
                     _COMPLETER_MAX_RETRIES,
-                    clean_error_message(exc),
+                    summary,
                 )
                 self._write_log(
                     instruction,
                     "",
                     "",
-                    error=f"attempt {attempt + 1}/{_COMPLETER_MAX_RETRIES} failed, retrying: {exc}",
+                    error=f"attempt {attempt + 1}/{_COMPLETER_MAX_RETRIES} failed, retrying: {format_exception_diagnostic(exc)}",
                     request_note=prompt_note,
                 )
+                reason = redact_single_line_log_text(clean_error_message(exc))
                 await self._publish_retry_attempt(
-                    clean_error_message(exc),
+                    reason,
                     attempt + 1,
                     _COMPLETER_MAX_RETRIES,
                     delay,
@@ -1880,8 +2015,8 @@ class LastWordsGenerator:
                     facts=facts,
                 )
             )
-        except Exception:
-            _log.debug("Failed to publish LAST_WORDS retry event", exc_info=True)
+        except Exception as exc:
+            _log.debug("Failed to publish LAST_WORDS retry event: %s", format_exception_log_summary(exc))
 
     async def _sleep_for_retry(self, delay_seconds: float, *, reason_code: str) -> None:
         trace = RetryBackoffTrace.open(
@@ -1921,7 +2056,9 @@ class LastWordsGenerator:
             return f"note too short ({substantive_chars} substantive chars < {floor} minimum)"
         return None
 
-    async def _generate_once(self, messages: list[Message], *, max_tokens: int) -> LastWordsCompletion:
+    async def _generate_once(
+        self, messages: list[Message], *, max_tokens: int, progress: _NoteProgress
+    ) -> LastWordsCompletion:
         client = await self._get_client()
         profile_options = self._profile_chat_options()
         options = {key: value for key, value in profile_options.items() if key in _FALLBACK_ALLOWED_OPTION_KEYS}
@@ -1932,14 +2069,16 @@ class LastWordsGenerator:
         options["max_tokens"] = max_tokens
         report_wire_progress()
         try:
-            with side_call_scope(ActorRole.COMPACTION):
-                response = await get_final_response(
-                    client,
-                    messages,
-                    stream=self._profile.stream,
-                    options=options,
-                    timeout=self._profile.http_read_timeout,
-                )
+            async with progress.request() as on_update:
+                with side_call_scope(ActorRole.COMPACTION):
+                    response = await get_final_response(
+                        client,
+                        messages,
+                        on_update=on_update,
+                        stream=self._profile.stream,
+                        options=options,
+                        timeout=self._profile.http_read_timeout,
+                    )
         except ProviderResponseError as err:
             # A response the adapter failed consumed provider tokens too.
             if err.usage_details:
@@ -2010,8 +2149,8 @@ class LastWordsGenerator:
             descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "w", encoding="utf-8") as output:
                 output.write("\n".join(lines))
-        except Exception:
-            _log.debug("Failed to write last_words log", exc_info=True)
+        except Exception as exc:
+            _log.debug("Failed to write last_words log: %s", format_exception_log_summary(exc))
 
 
 @dataclass(frozen=True, slots=True)

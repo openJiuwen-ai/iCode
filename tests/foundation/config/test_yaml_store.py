@@ -566,3 +566,54 @@ def test_save_waits_while_migration_probe_is_reading(tmp_path, monkeypatch):
             release_probe.set()
         assert probe.result(timeout=5) == {"value": "old"}
         assert saved.result(timeout=5) == {"value": "new"}
+
+
+def test_dangling_symlink_is_unreadable_and_not_replaced_by_update(tmp_path: Path) -> None:
+    from tests.support.symlinks import symlink_or_skip
+
+    link = tmp_path / "settings.yaml"
+    missing_target = tmp_path / "offline-drive" / "settings.yaml"
+    symlink_or_skip(link, missing_target)
+
+    read = yaml_store.read_yaml_document(link)
+    assert read.doc is None
+    assert read.error is not None
+    assert link.is_symlink()
+
+    with pytest.raises(yaml_store.ConfigDocumentError):
+        update_yaml_doc(link, lambda doc: {**doc, "value": "written"})
+    assert link.is_symlink()
+    assert not link.exists()
+
+
+def test_dangling_ancestor_dir_symlink_is_unreadable(tmp_path: Path) -> None:
+    from tests.support.symlinks import symlink_or_skip
+
+    config_link = tmp_path / "config"
+    symlink_or_skip(config_link, tmp_path / "offline-config", target_is_directory=True)
+    path = config_link / "settings.yaml"
+    read = yaml_store.read_yaml_document(path)
+    assert read.doc is None
+    assert read.error is not None
+    with pytest.raises(yaml_store.ConfigDocumentError):
+        update_yaml_doc(path, lambda doc: {**doc, "value": 1})
+    assert config_link.is_symlink()
+
+
+def test_unhashable_yaml_mapping_key_reports_invalid_document(tmp_path: Path) -> None:
+    path = tmp_path / "settings.yaml"
+    path.write_text("? [a, b]\n: value\n", encoding="utf-8")
+    assert read_yaml_doc(path) is None
+
+
+def test_untrusted_read_preserves_binary_bytes_for_utf16_and_crlf(tmp_path: Path) -> None:
+    """Opening untrusted YAML in binary mode prevents Windows CRT text-mode truncation at 0x1A and CR stripping."""
+    # UTF-16-LE encoding of U+391A starts with byte 0x1A (Ctrl-Z), which Windows _O_TEXT treats as EOF.
+    utf16_path = tmp_path / "utf16.yaml"
+    utf16_path.write_bytes("description: \u391a\r\nui:\r\n  theme: chrys\r\n".encode("utf-16"))
+    assert yaml_store.read_yaml_doc_readonly(utf16_path) == {"description": "\u391a", "ui": {"theme": "chrys"}}
+
+    crlf_path = tmp_path / "crlf.yaml"
+    raw_crlf = b"a: 1\r\nb: 2\r\n"
+    crlf_path.write_bytes(raw_crlf)
+    assert yaml_store._read_bytes_untrusted(crlf_path) == raw_crlf

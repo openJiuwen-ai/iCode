@@ -14,6 +14,7 @@ import pytest
 from tests.architecture._hygiene_core import (
     _TUI_ROOT,
     _literal_string,
+    _module_nodes,
     _pins_allowlist,
     _qualified_name,
     _src_sources,
@@ -89,7 +90,7 @@ def _tui_prose_allowlist_entry(path: Path, sink_tag: str, value: ast.expr) -> tu
 
 
 def _tui_notify_prose_sites(tree: ast.Module) -> Iterator[tuple[ast.AST, str, str, ast.expr]]:
-    for node in ast.walk(tree):
+    for node in _module_nodes(tree):
         if not isinstance(node, ast.Call) or _tui_callee_name(node) != "notify":
             continue
         if node.args:
@@ -100,7 +101,7 @@ def _tui_notify_prose_sites(tree: ast.Module) -> Iterator[tuple[ast.AST, str, st
 
 
 def _tui_border_title_prose_sites(tree: ast.Module) -> Iterator[tuple[ast.AST, str, str, ast.expr]]:
-    for node in ast.walk(tree):
+    for node in _module_nodes(tree):
         if not isinstance(node, ast.Assign):
             continue
         for target in node.targets:
@@ -112,7 +113,7 @@ _TUI_WIDGET_LABEL_CALLEES = {"Label", "Button", "Checkbox", "TabPane", "Static"}
 
 
 def _tui_widget_label_prose_sites(tree: ast.Module) -> Iterator[tuple[ast.AST, str, str, ast.expr]]:
-    for node in ast.walk(tree):
+    for node in _module_nodes(tree):
         if not isinstance(node, ast.Call) or not node.args:
             continue
         callee_name = _tui_callee_name(node)
@@ -121,7 +122,7 @@ def _tui_widget_label_prose_sites(tree: ast.Module) -> Iterator[tuple[ast.AST, s
 
 
 def _tui_placeholder_tooltip_prose_sites(tree: ast.Module) -> Iterator[tuple[ast.AST, str, str, ast.expr]]:
-    for node in ast.walk(tree):
+    for node in _module_nodes(tree):
         if isinstance(node, ast.Call):
             for keyword in node.keywords:
                 if keyword.arg in {"placeholder", "tooltip"}:
@@ -138,7 +139,7 @@ def _tui_content_markup_prose_sites(tree: ast.Module) -> Iterator[tuple[ast.AST,
     # template parameter is named ``markup`` on Content and ``text`` on
     # rich.Text, so cover both keyword spellings alongside the positional
     # form.
-    for node in ast.walk(tree):
+    for node in _module_nodes(tree):
         if not isinstance(node, ast.Call) or _tui_callee_name(node) != "from_markup":
             continue
         if node.args:
@@ -242,7 +243,7 @@ def _assert_tui_content_from_text_disables_markup(sources: Mapping[Path, str]) -
             continue
         tree = _tree(path, source)
         callees = {f"{reference}.from_text" for reference in _textual_content_references(tree)}
-        for node in ast.walk(tree):
+        for node in _module_nodes(tree):
             if not isinstance(node, ast.Call) or _qualified_name(node.func) not in callees:
                 continue
             markup = next((keyword.value for keyword in node.keywords if keyword.arg == "markup"), None)

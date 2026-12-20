@@ -67,6 +67,13 @@ def _model_coordinator_freeze(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gc_freeze, "_freeze_epoch", gc_freeze.current_gc_freeze_epoch() + 1)
 
 
+async def _open_cards(group: ToolGroup) -> None:
+    """Create cards explicitly when exercising their mount/removal lifecycle."""
+    _show_process(group)
+    group.collapsed = False
+    await group._restore_completed_tool_widgets()
+
+
 async def _prune_drained(group: ToolGroup, pilot: Pilot[None]) -> None:
     await wait_for(lambda: not group._content_mounted, pilot=pilot, description="completed subtree pruned")
     release_drained = asyncio.Event()
@@ -85,6 +92,7 @@ async def _start_release_with_held_removal(
     panel = app.query_one(ChatPanel)
     await panel.add_user_message("tools")
     await panel.add_tool_start(call_id, "plain_tool", "", args={"value": 1})
+    await _open_cards(panel.query_one(ToolGroup))
     await panel.add_tool_result(call_id, "plain_tool", "done", 10)
     group = panel.query_one(ToolGroup)
     content = group.query_one("#tg-content")
@@ -158,6 +166,7 @@ async def test_completed_tool_subtree_posts_idle_reclaim_after_awaited_removal()
         panel = app.query_one(ChatPanel)
         await panel.add_user_message("tools")
         await panel.add_tool_start("tool1", "plain_tool", "", args={"value": 1})
+        await _open_cards(panel.query_one(ToolGroup))
         await panel.add_tool_result("tool1", "plain_tool", "done", 10)
         await panel.add_agent_message("done")
         group = panel.query_one(ToolGroup)
@@ -187,6 +196,7 @@ async def test_completed_tool_subtree_removal_names_its_nodes_only_while_no_free
         await panel.add_user_message("tools")
         built_at_epoch = gc_freeze.current_gc_freeze_epoch()
         await panel.add_tool_start("tool1", "plain_tool", "", args={"value": 1})
+        await _open_cards(panel.query_one(ToolGroup))
         await panel.add_tool_result("tool1", "plain_tool", "done", 10)
         group = panel.query_one(ToolGroup)
         tool = group.get_tool("tool1")
@@ -219,6 +229,7 @@ async def test_restored_tool_subtree_removal_names_its_nodes_only_while_no_freez
         panel = app.query_one(ChatPanel)
         await panel.add_user_message("tools")
         await panel.add_tool_start("tool1", "plain_tool", "", args={"value": 1})
+        await _open_cards(panel.query_one(ToolGroup))
         await panel.add_tool_result("tool1", "plain_tool", "done", 10)
         await panel.add_agent_message("done")
         group = panel.query_one(ToolGroup)
@@ -245,6 +256,7 @@ async def test_plain_restored_tool_subtree_posts_stable_content_absorb() -> None
         panel = app.query_one(ChatPanel)
         await panel.add_user_message("tools")
         await panel.add_tool_start("tool1", "plain_tool", "", args={"value": 1})
+        await _open_cards(panel.query_one(ToolGroup))
         await panel.add_tool_result("tool1", "plain_tool", "done", 10)
         await panel.add_agent_message("done")
         group = panel.query_one(ToolGroup)
@@ -447,6 +459,7 @@ async def test_tool_group_collapse_during_inline_diff_mount_keeps_diff_deferred(
         group = cp.query_one(ToolGroup)
         _show_process(group)
         group.collapsed = False
+        await group._restore_completed_tool_widgets()
         await cp.add_tool_result("edit1", "edit_file", "Edited src/app.py", 25, file_snapshot=("old\n", "new\n"))
         card = cp.query_one(EditFileToolCall)
 
@@ -539,6 +552,7 @@ async def test_tool_group_expand_retries_inline_diff_after_failed_mount(
         group = cp.query_one(ToolGroup)
         _show_process(group)
         group.collapsed = False
+        await group._restore_completed_tool_widgets()
         with caplog.at_level(logging.WARNING, logger="chrys.app.tui.widgets.chat.renderers.file_edit"):
             await cp.add_tool_result("edit1", "edit_file", "Edited src/app.py", 25, file_snapshot=("old\n", "new\n"))
             card = cp.query_one(EditFileToolCall)
@@ -714,10 +728,10 @@ async def test_tool_group_release_restores_when_expand_races_awaited_removal(
         assert app.gc_messages[1].reason is GcAbsorbReason.STABLE_CONTENT_MOUNTED
 
 
-async def test_tool_group_release_mounts_only_live_tool_added_during_awaited_removal(
+async def test_tool_group_release_defers_live_tool_added_during_awaited_removal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A tool added after release starts must remain mounted and running."""
+    """A tool added during release remains recorded and running until expansion."""
     app = GcMessageChatPanelApp()
     async with app.run_test() as pilot:
         group, content, release_removal, release_task = await _start_release_with_held_removal(app, monkeypatch, "old")
@@ -734,17 +748,17 @@ async def test_tool_group_release_mounts_only_live_tool_added_during_awaited_rem
         assert group.collapsed is True
         assert group._content_mounted is False
         assert group.is_tool_running("new") is True
-        live = group.get_tool("new")
-        assert live is not None
-        assert set(group._tools) == {"new"}
-        assert list(content.children) == [live]
+        assert group.get_tool("new") is None
+        assert group._tools == {}
+        assert not content.children
         assert len(app.gc_messages) == 1
         assert isinstance(app.gc_messages[0], GcReclaimRequested)
 
         _show_process(group)
         group.collapsed = False
         await group._restore_completed_tool_widgets()
-        assert group.get_tool("new") is live
+        assert group.get_tool("new") is not None
+        assert group.is_tool_running("new") is True
         assert [card.call_id for card in group.query(ToolCall)] == ["old", "new"]
 
 
@@ -950,6 +964,7 @@ async def test_collapsed_running_tool_group_prunes_when_last_tool_completes() ->
         cp = pilot.app.query_one(ChatPanel)
         await cp.add_user_message("tools")
         await cp.add_tool_start("tool1", "plain_tool", "", args={"value": 1})
+        await _open_cards(cp.query_one(ToolGroup))
         await cp.add_tool_start("tool2", "plain_tool", "", args={"value": 2})
 
         group = cp.query_one(ToolGroup)
@@ -971,7 +986,7 @@ async def test_collapsed_running_tool_group_prunes_when_last_tool_completes() ->
 
 
 async def test_pruned_open_tool_group_restores_completed_tools_when_expanded() -> None:
-    """A later start mounts only its own card until the group opens."""
+    """Later starts remain logical records until the group opens."""
     async with ChatPanelApp().run_test() as pilot:
         cp = pilot.app.query_one(ChatPanel)
         await cp.add_user_message("tools")
@@ -991,9 +1006,8 @@ async def test_pruned_open_tool_group_restores_completed_tools_when_expanded() -
 
         assert group.collapsed is True
         assert group._content_mounted is False
-        assert set(group._tools) == {"b"}
-        live = group._tools["b"]
-        assert live.status == "running"
+        assert group._tools == {}
+        assert group.is_tool_running("b") is True
 
         _show_process(group)
         group.collapsed = False
@@ -1001,7 +1015,7 @@ async def test_pruned_open_tool_group_restores_completed_tools_when_expanded() -
 
         assert set(group._tools) == {"a", "b"}
         assert group._tools["a"].status == "complete"
-        assert group._tools["b"] is live
+        assert group._tools["b"].status == "running"
         assert [child.call_id for child in group.query(ToolCall)] == ["a", "b"]
 
 

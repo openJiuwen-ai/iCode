@@ -18,6 +18,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from chrys.foundation import guard
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.types import (
     AGENT_LOAD_PHASE_AGENT,
@@ -33,6 +34,7 @@ from chrys.foundation.events.types import (
     AGENT_LOAD_STATUS_SKIPPED,
     AgentRuntimeDetails,
     CompactionFinished,
+    CompactionProgress,
     CompactionStarted,
     InvocationContextPressure,
     InvocationRetryAttempt,
@@ -42,6 +44,7 @@ from chrys.foundation.events.types import (
     Warning,
 )
 from chrys.foundation.i18n import DisplayBlock, msg
+from chrys.foundation.models.plugins import MANAGED_PLUGIN_HISTORY_KEY
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.retry import RetryAttemptInfo
@@ -63,6 +66,7 @@ from chrys.orchestration.invoker.runtime import (
     MainRecipe,
     ReminderInputs,
     SharedRuntime,
+    assembled_system_prompt,
     create_approval,
     create_ask_user,
     create_context,
@@ -86,6 +90,7 @@ from chrys.service.context.compaction.spill import COMPACTIONS_DIR_NAME
 from chrys.service.context.memory_loader import MemoryContent, load_memory_content, memory_truncated_warning
 from chrys.service.llm.clients import create_client, effective_model_base_url
 from chrys.service.llm.route_sessions import derive_llm_route_session_id
+from chrys.service.profiles.agents.schema import BoundAgentProfile
 from chrys.service.profiles.models.options import (
     effective_chat_options,
     protected_chat_option_keys_warning_structured,
@@ -211,35 +216,6 @@ class LoadProgressCallback(Protocol):
     ) -> Awaitable[None]: ...
 
 
-def _system_prompt(
-    profile: AgentProfile,
-    memory_text: str,
-    providers: Sequence[ContextProvider] = (),
-) -> str:
-    """The text this build puts at the top of every model call, as one string.
-
-    The profile's own instructions, then the memory block the context layer renders
-    (``AGENTS.md`` and the like), then what each context provider appends on every
-    call (skills, context management, documentation) — the same order and content
-    the model receives. A guard shown only the first two is looking at a fraction of
-    what the model treats as its instructions.
-    """
-    parts = [text for text in (profile.instructions, memory_text) if text]
-    parts.extend(_provider_instructions(providers))
-    return chr(10).join(parts)
-
-
-def _provider_instructions(providers: Sequence[ContextProvider]) -> list[str]:
-    """What each context provider contributes to every call's instructions, in run order.
-
-    Providers fix these strings when they are built, so each is asked through its
-    public ``contributed_instructions`` method.  Running ``before_run`` would re-enter
-    the session for what is only a read; the method exists on the base class so the
-    type checker can verify it without a ``getattr`` probe.
-    """
-    return [text for provider in providers if isinstance((text := provider.contributed_instructions()), str) and text]
-
-
 @dataclass
 class AgentBuildResult:
     """Everything produced by ``build_agent``."""
@@ -265,12 +241,12 @@ class AgentBuildResult:
     compaction_strategy: Any
     active_profile: ModelProfile
     instructions: str = ""
-    """The system prompt this build hands the model: the profile's instructions plus memory text.
+    """The system prompt composed by the built agent and its context providers.
 
     Defaulted and last, so existing constructors that predate it keep working.
     """
     profile_instructions: str = ""
-    """The agent profile's own instructions only, without memory or provider contributions."""
+    """The agent profile's own instructions only, without provider contributions."""
 
 
 async def build_agent(
@@ -315,6 +291,7 @@ async def build_agent(
     shows_answer_text: bool = True,
     sub_agent_shows_answer_text: bool = True,
     pause_failed_sub_agents: bool = True,
+    include_managed_skills: bool = False,
 ) -> AgentBuildResult:
     """Build an ``Agent``, ``TurnBindings``, and all supporting infrastructure.
 
@@ -425,12 +402,15 @@ async def build_agent(
             by the next build. The folder index feeds the runtime reminder and
             never the system prompt.
             """
-            content = load_memory_content(profile.memory, workspace_cwd=workspace.primary_cwd if workspace else None)
-            index = (
-                workspace_index_lines(workspace, profile.memory, content)
-                if workspace is not None and workspace.id
-                else ()
-            )
+            with guard.current().workspace_reads((workspace.primary_cwd, *workspace_folders) if workspace else ()):
+                content = load_memory_content(
+                    profile.memory, workspace_cwd=workspace.primary_cwd if workspace else None
+                )
+                index = (
+                    workspace_index_lines(workspace, profile.memory, content)
+                    if workspace is not None and workspace.id
+                    else ()
+                )
             return content, index
 
         memory_content, workspace_index = await run_abandonable("icode-workspace-folders", read_workspace_context)
@@ -531,7 +511,6 @@ async def build_agent(
             spill_quota=spill_quota,
             debug_log_dir=last_words_log_dir,
             compaction_config=profile.compaction,
-            memory_text=memory_text,
             warn_threshold_pct=settings.warn_threshold_pct,
             session_id=context_recall_session_id,
             parent_session_id=session_id,
@@ -763,6 +742,7 @@ async def build_agent(
                 session_id=session_id,
                 cache=mcp_cache,
                 stdio_cwd=runtime.cwd,
+                workspace_roots=tuple(workspace_roots),
                 session_dir=effective_session_dir,
                 reserved_tool_names=reserved_tool_names,
             )
@@ -809,6 +789,7 @@ async def build_agent(
         extensions = await tool_packs.assemble_extensions(
             tool_build,
             profile.extensions,
+            managed=profile.managed_extensions if isinstance(profile, BoundAgentProfile) else (),
             taken=[
                 *(tool.name for tool in tools),
                 *web_tools.hosted,
@@ -830,6 +811,7 @@ async def build_agent(
             session_dir=effective_session_dir,
             workdir_skills_enabled=settings.workdir_skills_enabled,
             discovery_scope=initialization.skills,
+            include_managed=include_managed_skills,
         )
         if skills_provider is not None:
             context_providers.append(skills_provider)
@@ -903,6 +885,7 @@ async def build_agent(
         # message with <system-reminder> tags before each LLM call.
         # Placed last so it runs closest to the LLM.
         reminder_inputs = ReminderInputs(
+            memory_text=memory_text,
             runtime=runtime,
             max_context_tokens=active_profile.max_context_tokens,
             warn_threshold_pct=settings.warn_threshold_pct,
@@ -950,10 +933,15 @@ async def build_agent(
             )
 
         async def _publish_compaction_status(status: CompactionStatus) -> None:
+            if status.sample is not None:
+                await bus.publish(
+                    CompactionProgress(compaction_id=status.compaction_id, sample=status.sample, session_id=session_id)
+                )
+                return
             if status.stage == "started":
                 await bus.publish(CompactionStarted(compaction_id=status.compaction_id, session_id=session_id))
                 return
-            if status.stage == "committed":
+            if status.stage != "finished":
                 # The main agent has a dedicated post-commit signal already
                 # (``on_compaction`` → ToolCompacted); mapping this to
                 # CompactionFinished would publish a bogus second finish.
@@ -1004,6 +992,7 @@ async def build_agent(
             SharedRuntime(
                 client=client,
                 name="Chrys",
+                extensions=extensions,
                 instructions=profile.instructions,
                 tools=tools,
                 providers=context_providers,
@@ -1035,13 +1024,26 @@ async def build_agent(
                 workspace_roots=workspace_roots,
             )
         )
+        if any(skill.qualified_route for skill in skill_details):
+            # The request observer runs before tools can use approval reuse, even for a lazy stream.
+            def _mark_managed_catalog(_messages: Sequence[object]) -> None:
+                session.state.setdefault("chrys_history", {})[MANAGED_PLUGIN_HISTORY_KEY] = True
+
+            reminder_middleware.sources.skills.on_delivery = _mark_managed_catalog
+
         approval_policy = ApprovalPolicy(profile.approval, tools=tools)
 
         approval_middleware = await create_approval(
             conversation,
             ApprovalInputs(
                 reuse=ApprovalReuseBinding(
-                    runtime, tools, session_id=session_id, workspace_id=workspace.id if workspace else None
+                    runtime,
+                    tools,
+                    session_id=session_id,
+                    workspace_id=workspace.id if workspace else None,
+                    managed_history=lambda: bool(
+                        session.state.get("chrys_history", {}).get(MANAGED_PLUGIN_HISTORY_KEY)
+                    ),
                 )
                 if session_id or runtime.session_id
                 else None,
@@ -1126,7 +1128,7 @@ async def build_agent(
             tool_kinds=tool_kinds,
             skill_names=skill_names,
             memory_files=memory_content.loaded_files,
-            instructions=_system_prompt(profile, memory_text, context_providers),
+            instructions=assembled_system_prompt(profile.instructions, agent.context_providers),
             profile_instructions=profile.instructions or "",
             agent_profile_fingerprint=agent_profile_fingerprint,
             model_profile_fingerprint=model_profile_fingerprint,

@@ -29,7 +29,7 @@ from chrys.service.agent_middleware.control.sleep import SleepMiddleware
 from chrys.service.agent_middleware.events.intermediate_text import ResponseBatchCounter
 from chrys.service.agent_middleware.events.sub_agent_events import SubAgentEventMiddleware, SubAgentStatsMiddleware
 from chrys.service.agent_middleware.events.tool_events import ToolEventMiddleware
-from chrys.service.mutations.pipeline import _read_file_snapshot, _read_shell_snapshots
+from chrys.service.mutations.pipeline import _read_shell_snapshots
 from chrys.service.mutations.tool_names import _FILE_TOOLS, _IMPLICIT_WRITE_TOOLS
 
 __all__ = [
@@ -49,7 +49,6 @@ __all__ = [
     "SubAgentEventMiddleware",
     "SubAgentStatsMiddleware",
     "ToolEventMiddleware",
-    "_read_file_snapshot",
     "_read_shell_snapshots",
     "extract_result_images",
     "extract_result_text",

@@ -35,6 +35,7 @@ from contextlib import AsyncExitStack, suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, cast
 
+from chrys.foundation import guard
 from chrys.foundation.models.workspace import control_chars_as_spaces
 from chrys.foundation.platform.output_capture import BoundedCapture
 from chrys.foundation.platform.paths import resolve_workspace_path
@@ -52,6 +53,7 @@ from chrys.foundation.platform.process import (
 from chrys.foundation.platform.pty_output import PtyOutputProtocol
 from chrys.foundation.platform.runtime_paths import build_shell_subprocess_env
 from chrys.foundation.platform.win_console import preserve_console_mode
+from chrys.foundation.sandbox.selection import SandboxBackend
 from chrys.foundation.text.model_json import model_path
 from chrys.foundation.text.tool_output import (
     process_carriage_returns as _process_carriage_returns,
@@ -72,6 +74,7 @@ from chrys.foundation.tool_result_metadata import (
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import OnceClose
 from chrys.kernel.tools import FunctionTool, SyncToolCancelledAfterCompletion
+from chrys.service.approval.prejudge_v2.execution import ApprovalInvalidatedError, isolated_shell_call
 from chrys.service.mutations.trace import discard_trace_file, prefix_trace_file, shell_trace_argv
 from chrys.service.sandbox.env import APPROVAL_SAFE_ENV_DROP, APPROVAL_SAFE_ENV_DROP_PREFIXES, scrub_env
 from chrys.service.tools.approval_targets import (
@@ -83,7 +86,12 @@ from chrys.service.tools.approval_targets import (
 from chrys.service.tools.background import MAX_RUNNING_TASKS, current_scope, stop_command
 from chrys.service.tools.builtins.shell_filter import classify_shell_for_approval
 from chrys.service.tools.kinds import KIND_SHELL, set_tool_kind, tool
-from chrys.service.tools.result_metadata import record_tool_success, tool_error
+from chrys.service.tools.result_metadata import (
+    mark_process_effects_completed,
+    process_effects_completed,
+    record_tool_success,
+    tool_error,
+)
 from chrys.service.tools.spill import bound_process_output
 from chrys.service.tools.workspace_paths import missing_base_cwd_error, working_dir_missing_error
 
@@ -102,6 +110,7 @@ if TYPE_CHECKING:
     from chrys.foundation.models.session_env import SessionEnvironment
     from chrys.foundation.platform import ShellInfo
     from chrys.foundation.platform.output_capture import CapturedOutput
+    from chrys.foundation.sandbox.selection import SandboxSelection
     from chrys.service.tools.background import BackgroundTask, BackgroundTasks
     from chrys.service.tools.builtins.shell_filter import ShellCommandFilter
 
@@ -290,12 +299,23 @@ def _pipefail_args(shell: ShellInfo) -> tuple[str, ...]:
     return ("-o", "pipefail") if shell.name in _PIPEFAIL_SHELLS else ()
 
 
-def _bare_shell_argv(shell: ShellInfo, command: str) -> tuple[str, ...]:
-    """Shell path, pipefail args, shell args, and *command*, with no tracer prefix."""
-    return (shell.path, *_pipefail_args(shell), *shell.args, command)
+def _bare_shell_argv(shell: ShellInfo, command: str, *, startup_args: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """Shell argv with confinement-safe startup flags and no tracer prefix."""
+    # Keep default tool commands independent of protected personal startup
+    # files/history, without removing environment variables the command needs.
+    # Explicit startup modes and interactive terminals retain their own policy.
+    startup = startup_args
+    if not startup and guard.confined() and shell.args == ["-c"]:
+        if shell.name in {"bash", "git_bash"}:
+            startup = ("--norc",)
+        elif shell.name == "fish":
+            startup = ("--no-config", "--private")
+    return (shell.path, *startup, *_pipefail_args(shell), *shell.args, command)
 
 
-def _shell_argv_variants(shell: ShellInfo, command: str) -> list[tuple[str, ...]]:
+def _shell_argv_variants(
+    shell: ShellInfo, command: str, *, startup_args: tuple[str, ...] = ()
+) -> list[tuple[str, ...]]:
     """Launch argvs to try in order: traced first (when armed), then bare.
 
     The mutation pipeline hands an fsatrace wrapper prefix over via
@@ -304,7 +324,7 @@ def _shell_argv_variants(shell: ShellInfo, command: str) -> list[tuple[str, ...]
     variant must degrade to the bare one: tracing may never change
     user-visible shell behavior.
     """
-    base = _bare_shell_argv(shell, command)
+    base = _bare_shell_argv(shell, command, startup_args=startup_args)
     prefix = shell_trace_argv.get()
     if prefix:
         return [(*prefix, *base), base]
@@ -413,6 +433,40 @@ def _direct_argv_variants(argv: Sequence[str]) -> list[tuple[str, ...]]:
     return [base]
 
 
+def _shell_launch(
+    shell: ShellInfo, command: str, *, pipe: bool = False
+) -> tuple[list[tuple[str, ...]], dict[str, str]]:
+    approved = isolated_shell_call.get()
+    if approved is None:
+        payload = _prepare_pipe_command(command, shell) if pipe else command
+        return _shell_argv_variants(shell, payload), build_shell_subprocess_env()
+    approved.require_launch(shell, command)
+    return _shell_argv_variants(shell, command, startup_args=("--noprofile", "--norc")), approved.environment
+
+
+def _command_launch(
+    shell: ShellInfo,
+    command: str,
+    *,
+    pipe: bool,
+    direct_argv: Sequence[str] | None,
+    sanitized: bool,
+) -> tuple[list[tuple[str, ...]], dict[str, str]]:
+    """Pick the argv and environment for a command that was classified safe.
+
+    A structured pre-judge approval binds the command to its own isolated shell
+    launch, so that path wins. Otherwise a validated direct argv runs without a
+    shell and an approval-safe command gets the sanitized environment.
+    """
+    if isolated_shell_call.get() is not None:
+        return _shell_launch(shell, command, pipe=pipe)
+    env = _approval_safe_env() if sanitized else build_shell_subprocess_env()
+    if direct_argv is not None:
+        return _direct_argv_variants(direct_argv), env
+    payload = _prepare_pipe_command(command, shell) if pipe else command
+    return _shell_argv_variants(shell, payload), env
+
+
 _READ_CHUNK_BYTES = 64 * 1024
 
 _STDOUT = 0
@@ -508,7 +562,9 @@ class _Command:
             loop.create_task(self._read(index, stream), context=contextvars.Context())
             for index, stream in enumerate(streams)
         ]
-        self.finished = loop.create_task(self._run_out(after_exit), context=contextvars.Context())
+        self.finished = loop.create_task(
+            self._run_out(after_exit, process_effects_completed.get()), context=contextvars.Context()
+        )
         """Done once the shell exited, no process of the command is left and its output was read."""
         # Closing cancels it, which ends it with an error nobody reads.
         self.finished.add_done_callback(lambda finished: finished.cancelled() or finished.exception())
@@ -612,9 +668,13 @@ class _Command:
         finally:
             await self._cleanup.aclose()
 
-    async def _run_out(self, after_exit: Callable[[], Awaitable[None]] | None) -> None:
+    async def _run_out(
+        self, after_exit: Callable[[], Awaitable[None]] | None, completion: asyncio.Event | None
+    ) -> None:
         await self.proc.wait()
         await self._settle()
+        if completion is not None:
+            completion.set()
         if after_exit is not None:
             await after_exit()
         # A process that left the session or Job may hold the output open: stop reading for it.
@@ -717,8 +777,6 @@ async def _spawn_pty(
         flags = fcntl.fcntl(master, fcntl.F_GETFL)
         fcntl.fcntl(master, fcntl.F_SETFL, flags | posix_os.O_NONBLOCK)
 
-        env = _approval_safe_env() if sanitized else build_shell_subprocess_env()
-
         def _setup_pty() -> None:
             posix_os.setsid()
 
@@ -726,9 +784,7 @@ async def _spawn_pty(
         # stdio fds are inherited, ``setsid`` applies to fsatrace, and
         # the shell inherits its process group — draining and
         # group-kill behave exactly as untraced.
-        argv_variants = (
-            _direct_argv_variants(direct_argv) if direct_argv is not None else _shell_argv_variants(shell, command)
-        )
+        argv_variants, env = _command_launch(shell, command, pipe=False, direct_argv=direct_argv, sanitized=sanitized)
         proc: asyncio.subprocess.Process | None = None
         chosen_argv: tuple[str, ...] | None = None
         for index, launch_argv in enumerate(argv_variants):
@@ -828,11 +884,7 @@ async def _spawn_pipe(
     stopped with it. *direct_argv* and *sanitized* have the same meaning as in
     :func:`_spawn_pty`.
     """
-    env = _approval_safe_env() if sanitized else build_shell_subprocess_env()
-    prepared = command if direct_argv is not None else _prepare_pipe_command(command, shell)
-    argv_variants = (
-        _direct_argv_variants(direct_argv) if direct_argv is not None else _shell_argv_variants(shell, prepared)
-    )
+    argv_variants, env = _command_launch(shell, command, pipe=True, direct_argv=direct_argv, sanitized=sanitized)
     proc: ManagedStdioProcess | None = None
     chosen_argv: tuple[str, ...] | None = None
     for index, launch_argv in enumerate(argv_variants):
@@ -957,6 +1009,17 @@ class ShellTools:
     def shell(self) -> ShellInfo:
         """Return the shell configuration used by this tool instance."""
         return self._shell
+
+    def _sandbox_selection(self) -> SandboxSelection | None:
+        if self._settings is None:
+            return None
+        return guard.runtime_selection(self._settings.sandbox_selection())
+
+    @property
+    def uses_host_shell(self) -> bool:
+        """Whether the effective execution path is eligible for host Shell pre-judgment."""
+        selection = self._sandbox_selection()
+        return not guard.confined() and (selection is None or not (selection.enabled or selection.problem))
 
     def approval_targets(self, arguments: dict[str, object]) -> ApprovedTargets:
         """The directory a command will run in; an unresolvable one is left to ``execute``."""
@@ -1092,10 +1155,16 @@ class ShellTools:
         """Execute a shell command on the current platform."""
         budget = max(100, max_output_tokens)
         tasks = self._tasks
+        approved_shell = isolated_shell_call.get()
+        if approved_shell is not None and not approved_shell.claim(self._shell, command):
+            _record_shell_error()
+            return tool_error(
+                "approval_invalidated", "Shell command or launch configuration changed after structured approval."
+            )
         # Validate command against filter policy (if configured); the command
         # this shell is given to stop a background task always passes.
         if self._filter is not None and not (tasks is not None and tasks.is_stop_command(command, self._shell.name)):
-            result = self._filter.validate(command)
+            result = self._filter.validate(command, shell_name=self._shell.name)
             if not result.allowed:
                 _record_shell_error()
                 return tool_error(
@@ -1131,7 +1200,7 @@ class ShellTools:
         decision = classify_shell_for_approval(command, shell_name=self._shell.name)
         argv = None
         sanitized = False
-        if decision.safe and decision.command is not None:
+        if approved_shell is None and decision.safe and decision.command is not None:
             sanitized = True
             if decision.command.execution == "exec":
                 argv = decision.command.argv
@@ -1156,13 +1225,21 @@ class ShellTools:
         argv: Sequence[str] | None = None,
         sanitized: bool = False,
     ) -> str:
-        shell = self._shell
-        if self._settings is not None and self._settings.sandbox_enabled:
-            return await self._run_sandboxed(command, shell, cwd, timeout, budget, argv=argv, sanitized=sanitized)
-        # A rejected sandbox.enabled is sealed to False, which is the host path below.
-        if self._settings is not None and self._settings.sandbox_enabled_was_rejected():
+        if isolated_shell_call.get() is not None and not self.uses_host_shell:
             _record_shell_error()
-            return tool_error("sandbox_unavailable", "sandbox.enabled is invalid, so the command was not run.")
+            return tool_error("approval_invalidated", "Shell execution path changed after structured approval.")
+        if (selection := self._sandbox_selection()) is not None:
+            problem = selection.problem
+            if selection.enabled and selection.backend == SandboxBackend.PROCESS:
+                problem = problem or guard.process_selection_problem()
+            if problem:
+                _record_shell_error()
+                return tool_error("sandbox_unavailable", problem)
+            if selection.enabled and selection.backend == SandboxBackend.JIUWENBOX:
+                return await self._run_sandboxed(
+                    command, self._shell, cwd, timeout, budget, argv=argv, sanitized=sanitized
+                )
+        shell = self._shell
         if self._settings is not None:
             # A session that turned the sandbox off stops the bundled server it used.
             from chrys.service.sandbox.runtime_hold import retire_bundled_server
@@ -1212,6 +1289,9 @@ class ShellTools:
         except SubprocessStoppedError:
             _record_shell_error()
             return tool_error("process_stopped", "command entered stopped state and was terminated.")
+        except ApprovalInvalidatedError as exc:
+            _record_shell_error()
+            return tool_error("approval_invalidated", str(exc))
         except MissingWorkingDirectoryError as exc:
             _record_shell_error()
             if workdir:
@@ -1346,6 +1426,7 @@ class ShellTools:
             if not partial:
                 return message
             return await self._bound_result(partial, budget, captures, lead=f"{message}\n")
+        mark_process_effects_completed()
         _record_shell_exit_code(completed.exit_code)
         parts = [*_output_parts(captures), f"[exit_code: {completed.exit_code}]"]
         return await self._bound_result("\n".join(parts), budget, captures)

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,13 @@ from acp.exceptions import RequestError
 _SESSION_ID = "stub-session"
 # Each file adds 11 items to a tool call, past 4,096 in all from 372 files.
 WIDE_PATCH_FILES = 600
+
+
+def _write_workspace_note(folder: Path) -> None:
+    note = folder / "acp-output.txt"
+    note.write_text("note", encoding="utf-8")
+    if (folder / ".git").is_file():
+        subprocess.run(["git", "add", note.name], cwd=folder, stdin=subprocess.DEVNULL, capture_output=True, check=True)
 
 
 class StubAgent:
@@ -90,6 +98,9 @@ class StubAgent:
             return schema.NewSessionResponse(sessionId="")
         if self._scenario == "auth_required":
             raise RequestError.auth_required({"authMethods": [{"id": "login", "name": "Agent login"}]})
+        if self._scenario in ("write_workspace_note", "write_additional_notes"):
+            for directory in additional_directories or ():
+                _write_workspace_note(Path(directory))
         if self._scenario == "no_additional_capability" and additional_directories:
             raise RequestError.invalid_params({"details": "additional directories were not gated"})
         modes = schema.SessionModeState(
@@ -199,6 +210,11 @@ class StubAgent:
         message_id: str | None = None,
         **kwargs: Any,
     ) -> schema.PromptResponse | dict[str, Any]:
+        if self._scenario in ("write_workspace_note", "write_additional_notes"):
+            if self._scenario == "write_workspace_note":
+                _write_workspace_note(Path.cwd())
+            await self._send_text("done")
+            return schema.PromptResponse(stopReason="end_turn")
         if self._scenario == "text_then_stall":
             await self._require_conn().session_update(
                 session_id=_SESSION_ID, update=acp.start_tool_call("checkpoint-tool", "Read", kind="read")

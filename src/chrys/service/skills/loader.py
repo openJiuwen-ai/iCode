@@ -168,7 +168,7 @@ def _fallback_line_parse(yaml_block: str) -> dict[str, object]:
     fields: dict[str, object] = {}
     for match in _LINE_KV_RE.finditer(yaml_block):
         value = match.group(2).rstrip()
-        if len(value) > 2 and value[0] in _QUOTES and value[-1] in _QUOTES:
+        if len(value) >= 2 and value[0] in _QUOTES and value[-1] == value[0]:
             value = value[1:-1]
         fields.setdefault(match.group(1).lower(), value)
     return fields
@@ -270,8 +270,8 @@ def _is_path_within_directory(path: str, directory: str) -> bool:
         return False
 
 
-def is_contained_skill_path(path: str, skill_dir: str) -> bool:
-    """Whether *path* lies under *skill_dir* with no symlink or junction below it.
+def checked_skill_resource_path(path: str, skill_dir: str) -> Path | None:
+    """Resolve the skill root, rejecting any symlink or junction below it.
 
     The scan admits only such files; a reader re-checks before opening one,
     since the tree may have changed since the scan. The window between this
@@ -279,12 +279,15 @@ def is_contained_skill_path(path: str, skill_dir: str) -> bool:
     directory while a read is in flight could as well copy any file it can
     read into it.
     """
-    root = str(Path(skill_dir).absolute())
-    full_path = str(Path(os.path.normpath(path)).absolute())
     try:
-        return _is_path_within_directory(full_path, root) and not _has_symlink_in_path(full_path, root)
-    except OSError:
-        return False
+        root = Path(skill_dir).absolute()
+        full_path = Path(os.path.normpath(path)).absolute()
+        relative = full_path.relative_to(root)
+        if _has_symlink_in_path(str(full_path), str(root)):
+            return None
+        return root.resolve() / relative
+    except OSError, ValueError:
+        return None
 
 
 def _has_symlink_in_path(path: str, directory: str) -> bool:

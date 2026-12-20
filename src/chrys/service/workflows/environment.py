@@ -211,13 +211,13 @@ class WorkflowEnvironmentManager:
     def __init__(self, *, sdk_digest: str) -> None:
         self._sdk_digest = sdk_digest
 
-    async def prepare(self, plan: EnvironmentPlan) -> PreparedEnvironment:
+    async def prepare(self, plan: EnvironmentPlan, *, env: dict[str, str] | None = None) -> PreparedEnvironment:
         mode: Literal["default", "byo"] = "byo" if isinstance(plan, ByoPlan) else "default"
         # Anchored once, before the probe, so a relative plan is never looked up on PATH and the interpreter probed
         # is the one recorded.
         executable = _anchored(plan.interpreter)
         try:
-            probe = await probe_interpreter(executable)
+            probe = await probe_interpreter(executable) if env is None else await probe_interpreter(executable, env=env)
         except InterpreterError as exc:
             raise WorkflowEnvironmentError(str(exc)) from exc
         requires = plan.request.requires_python
@@ -239,6 +239,28 @@ class WorkflowEnvironmentManager:
         # surrogatepass: the executable is filesystem identity, and a surrogateescaped path must fingerprint, not raise.
         fingerprint = _sha256(canonical_json(facts).encode("utf-8", "surrogatepass"))
         return PreparedEnvironment(environment_fingerprint=fingerprint, **facts)
+
+
+def venv_read_paths(interpreter: str) -> tuple[str, ...]:
+    """Read the selected venv's metadata and packages without opening its parent directory."""
+    executable = Path(_anchored(interpreter))
+    folder = executable.parent
+    if folder.name != "bin":
+        return ()
+    root = folder.parent
+    config = root / "pyvenv.cfg"
+    if not config.is_file():
+        return ()
+    paths = [str(executable), str(config)]
+    lib = root / "lib"
+    if lib.is_dir():
+        paths.append(str(lib))
+    # Some distributions install native extensions separately. The usual
+    # lib64 -> lib symlink needs no additional entry.
+    lib64 = root / "lib64"
+    if not lib64.is_symlink() and lib64.is_dir():
+        paths.append(str(lib64))
+    return tuple(paths)
 
 
 def _anchored(candidate: str) -> str:

@@ -24,6 +24,7 @@ from chrys.service.workflows.environment import (
     parse_environment_request,
     plan_environment,
     satisfies_requires_python,
+    venv_read_paths,
 )
 from chrys.service.workflows.interpreter import InterpreterProbe
 from tests.support.workflow_workers import create_venv, require_py39
@@ -160,6 +161,27 @@ def test_a_venv_without_an_interpreter_and_a_missing_path_are_named(tmp_path: Pa
         plan_environment(_request(python="hollow"), entry_path=tmp_path / "wf.py")
     with pytest.raises(WorkflowEnvironmentError, match="does not exist"):
         plan_environment(_request(python="missing"), entry_path=tmp_path / "wf.py")
+
+
+def test_venv_read_paths_include_only_the_selected_runtime_and_package_directories(tmp_path: Path) -> None:
+    root = tmp_path.resolve() / "env"
+    python = _fake_venv(root)
+    if get_platform().is_windows:
+        assert venv_read_paths(str(python)) == ()
+        return
+
+    lib = root / "lib"
+    lib.mkdir()
+    lib64 = root / "lib64"
+    lib64.symlink_to(lib, target_is_directory=True)
+    expected = (str(python), str(root / "pyvenv.cfg"), str(lib))
+    assert venv_read_paths(str(python)) == expected
+
+    lib64.unlink()
+    lib64.mkdir()
+    assert venv_read_paths(str(python)) == (*expected, str(lib64))
+    (root / "pyvenv.cfg").unlink()
+    assert venv_read_paths(str(python)) == ()
 
 
 # --------------------------------------------------------------------------- requires-python

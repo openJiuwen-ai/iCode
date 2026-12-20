@@ -67,6 +67,7 @@ class WorkflowSessionState:
     # Set when a run is admitted, so a discarded admission restores the previous value.
     # Kept raw so a surface a newer version recorded survives this one's saves; read it via ``surface``.
     last_surface: str | None = None
+    binding_digest: str = ""
 
     @property
     def surface(self) -> SessionSurface | None:
@@ -131,11 +132,13 @@ class WorkflowSessionState:
             mutations,
             decode_workflow_model(data.get("model")),
             _raw_surface(data.get("last_surface")),
+            _text(data.get("binding_digest", ""), "binding_digest", empty=True),
         )
 
     def encode(self) -> dict[str, Any]:
         result: dict[str, Any] = {
             "identity": asdict(self.identity),
+            **({"binding_digest": self.binding_digest} if self.binding_digest else {}),
             "workspace": {
                 "primary_cwd": self.workspace.primary_cwd,
                 "working_dirs": [asdict(directory) for directory in self.workspace.working_dirs],
@@ -157,5 +160,8 @@ def decode_workflow_model(value: object) -> WorkflowModelSelection | None:
         return None
     record = _mapping(value, "model")
     return WorkflowModelSelection(
-        *(_text(record.get(key), key, nonblank=True) for key in ("profile_id", "name", "model_id"))
+        _text(record.get("profile_id"), "profile_id", nonblank=True),
+        _text(record.get("name"), "name", nonblank=True),
+        # The mock provider accepts a profile without a service model ID.
+        _text(record.get("model_id"), "model_id", empty=True),
     )

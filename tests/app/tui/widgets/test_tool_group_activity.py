@@ -453,8 +453,9 @@ async def test_a_running_sleep_counts_down_in_its_group_title_after_why_it_sleep
         await wait_for(
             lambda: "Sleeping: Waiting for CI · 30s left" in _painted(pilot.app), pilot=pilot, description="30s"
         )
-        # Its card counts from the same start as the title, though it was built after it.
-        assert panel.query_one(SleepToolCall)._start_time == clock.now
+        # The hidden call counts down from its record without constructing a card.
+        started_at = clock.now
+        assert group.get_tool("s1") is None
 
         clock.now += 1.0
         await wait_for(
@@ -466,6 +467,12 @@ async def test_a_running_sleep_counts_down_in_its_group_title_after_why_it_sleep
         await wait_for(
             lambda: "Sleeping: Waiting for CI · 0s left" in _painted(pilot.app), pilot=pilot, description="0s"
         )
+
+        _show_process(panel)
+        group.collapsed = False
+        await group._restore_completed_tool_widgets()
+        # Opening late preserves the original start, rather than restarting the countdown.
+        assert panel.query_one(SleepToolCall)._start_time == started_at
 
         await panel.add_tool_result("s1", "sleep", "Slept 30 seconds.", 30_000)
         # Its activity stays until what follows starts, with no time left to show.

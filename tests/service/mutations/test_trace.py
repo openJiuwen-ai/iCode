@@ -505,6 +505,32 @@ def _read_own_registry(tmp_path, root, session_id="sess-a"):
 
 
 class TestAbortReleasesTrace:
+    async def test_cancel_during_trace_reservation_discards_the_file(self, tmp_path, monkeypatch):
+        """Cancel before the executor can hand its reserved path to the caller."""
+        import asyncio
+
+        import chrys.service.agent_middleware  # noqa: F401  — break the pipeline<->middleware import cycle
+        from chrys.service.mutations import pipeline
+
+        tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+        tracker.start_turn(1)
+        reserved = tmp_path / "reserved.log"
+        loop = asyncio.get_running_loop()
+
+        def reserve(_directory):
+            reserved.touch()
+            # Queue cancellation before the executor posts its result.
+            loop.call_soon_threadsafe(task.cancel)
+            return ["/fake/fsatrace", trace_mod.TRACE_OPS, str(reserved), "--"], str(reserved)
+
+        monkeypatch.setattr(pipeline, "allocate_trace_file", reserve)
+        task = asyncio.create_task(
+            pipeline.prepare_mutation_tracking(tracker, "shell", {"command": "true"}, "c1", is_shell=True)
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await wait_for(lambda: not reserved.exists(), timeout=5, description="abandoned trace removed")
+
     async def test_abort_releases_wrapper_and_removes_trace(self, tmp_path, monkeypatch):
         import chrys.service.agent_middleware  # noqa: F401  — break the pipeline<->middleware import cycle
         from chrys.service.mutations.pipeline import abort_mutation_tracking, prepare_mutation_tracking
@@ -637,6 +663,7 @@ class TestAbortReleasesTrace:
 
         from chrys.foundation.events.bus import EventBus
         from chrys.foundation.tool_kinds import KIND_SHELL
+        from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
         from chrys.service.agent_middleware.events.tool_events import ToolEventMiddleware
 
         trace_file = _arm_fake_allocation(monkeypatch, tmp_path)
@@ -667,8 +694,11 @@ class TestAbortReleasesTrace:
             metadata={},
         )
 
+        async def tool() -> None:
+            await asyncio.to_thread(trace_file.write_text, "", encoding="utf-8")
+
         async def ok_next() -> None:
-            trace_file.write_text("")
+            await HookCommitMiddleware().process(ctx, tool)
 
         with pytest.raises(asyncio.CancelledError):
             await mw.process(ctx, ok_next)
@@ -733,7 +763,7 @@ class TestAbortReleasesTrace:
 
         assert tracker.get_turn_mutations(1).detection_truncated is False
 
-    async def test_cancelled_shell_with_zero_artifacts_still_marks_truncated(self, tmp_path, monkeypatch):
+    async def test_cancelling_started_shell_without_detection_artifacts_marks_truncated(self, tmp_path, monkeypatch):
         """Coordination off + non-Git cwd + opaque command + no fsatrace
         leaves every detection artifact None, yet the command executed —
         the abort must key off the call class, not the artifacts."""
@@ -762,6 +792,8 @@ class TestAbortReleasesTrace:
         assert ctx.shell_scan_before is None
         assert ctx.trace_file is None
         assert ctx.implicit_detection is True
+        assert ctx.shell_capture is not None
+        ctx.shell_capture.accept()
 
         abort_mutation_tracking(ctx, None, tracker=tracker)
 
