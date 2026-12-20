@@ -10,17 +10,23 @@ with the field it came from, and replay sends it back under that field only.
 Replay depends on the dialect, never on the provider: Kimi runs on the plain
 ``openai`` provider. ``reasoning_details`` may hold state only the endpoint
 that sent it can read, so it is stamped with that endpoint and replays only
-there; plaintext replays anywhere.
+there; plaintext replays anywhere. Tool-call ``extra_content`` can carry
+the same kind of endpoint-specific state, scoped to an individual call.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 from collections.abc import Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
-from chrys.foundation.reasoning_origin import replays_to
+from chrys.foundation.reasoning_origin import (
+    TOOL_CALL_EXTRA_CONTENT_KEY,
+    TOOL_CALL_EXTRA_CONTENT_PROVIDER_KEY,
+    replays_to,
+)
 from chrys.kernel import Content, Message
 from chrys.kernel._content import _ANTHROPIC_REDACTED_THINKING_KEY
 from chrys.service.llm.reasoning_display import REASONING_SUMMARY_KEY
@@ -38,6 +44,112 @@ REASONING_FIELD = "reasoning"
 REASONING_FORMAT_KEY = "openai_reasoning_format"
 
 REASONING_FIELDS: tuple[str, ...] = (REASONING_DETAILS_FIELD, REASONING_CONTENT_FIELD, REASONING_FIELD)
+
+
+def _clone_json_value(value: object) -> object:
+    """Copy a JSON value without coercing keys or accepting non-finite numbers."""
+    if isinstance(value, Mapping):
+        cloned: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("Non-string JSON object key")
+            cloned[key] = _clone_json_value(item)
+        return cloned
+    if isinstance(value, (list, tuple)):
+        return [_clone_json_value(item) for item in value]
+    if value is None or isinstance(value, (str, bool, int)) or (isinstance(value, float) and math.isfinite(value)):
+        return value
+    raise ValueError("Invalid JSON value")
+
+
+def _clone_extra_content(value: object) -> dict[str, Any] | None:
+    """Keep only non-empty JSON objects, both on capture and when reading saved history."""
+    if value is None:
+        return None
+    try:
+        if isinstance(value, Mapping):
+            return cast("dict[str, Any]", _clone_json_value(value)) or None
+    except ValueError, RecursionError:
+        pass
+    logger.debug("Ignoring invalid Chat Completions tool call extra_content")
+    return None
+
+
+def extract_tool_call_extra_content(call: Any) -> dict[str, Any] | None:
+    """Read a whole SDK tool call's or a streamed fragment's provider metadata."""
+    extra = getattr(call, "extra_content", None)
+    if extra is None and isinstance(model_extra := getattr(call, "model_extra", None), Mapping):
+        extra = model_extra.get("extra_content")
+    return _clone_extra_content(extra)
+
+
+def _merge_extra_content(
+    existing: dict[str, Any] | None, incoming: dict[str, Any] | None, *, path: tuple[str, ...] = ()
+) -> dict[str, Any] | None:
+    if existing is None and incoming is None:
+        return None
+    earlier, later = existing or {}, incoming or {}
+    merged: dict[str, Any] = {}
+    for key, value in (earlier | later).items():
+        before, after = earlier.get(key), later.get(key)
+        if isinstance(before, dict) and isinstance(after, dict):
+            merged[key] = _merge_extra_content(before, after, path=(*path, key))
+        elif (
+            path == ("google",)
+            and key == "thought_signature"
+            and isinstance(before, str)
+            and before != ""
+            and after in (None, "")
+        ):
+            merged[key] = before
+        else:
+            merged[key] = _clone_json_value(value)
+    return merged
+
+
+def merge_tool_call_extra_content(
+    existing: dict[str, Any] | None, incoming: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Combine validated fragments of one call, replacing all but nested objects.
+
+    A non-empty ``google.thought_signature`` string is kept when a later
+    fragment carries ``None`` or ``""`` as a placeholder.
+    """
+    return _merge_extra_content(existing, incoming)
+
+
+def tool_call_extra_content_props(
+    extra_content: Mapping[str, Any] | None,
+    *,
+    origin: ReasoningOrigin | None = None,
+    provider: str | None = None,
+) -> dict[str, Any] | None:
+    """Stamp only calls carrying provider metadata, such as a Gemini thought signature."""
+    if (extra := _clone_extra_content(extra_content)) is None:
+        return None
+    props: dict[str, Any] = {TOOL_CALL_EXTRA_CONTENT_KEY: extra}
+    if origin is not None:
+        origin.stamp(props)
+    if isinstance(provider, str) and provider:
+        props[TOOL_CALL_EXTRA_CONTENT_PROVIDER_KEY] = provider
+    return props
+
+
+def tool_call_extra_content(
+    content: Content,
+    *,
+    origin: ReasoningOrigin | None = None,
+    provider: str | None = None,
+) -> dict[str, Any] | None:
+    """A fresh wire copy of the metadata this call may replay to *origin* and *provider*."""
+    props = content.additional_properties
+    if TOOL_CALL_EXTRA_CONTENT_KEY not in props or not replays_to(props, origin):
+        return None
+    if TOOL_CALL_EXTRA_CONTENT_PROVIDER_KEY in props:
+        stored_provider = props[TOOL_CALL_EXTRA_CONTENT_PROVIDER_KEY]
+        if not (isinstance(stored_provider, str) and bool(stored_provider) and stored_provider == provider):
+            return None
+    return _clone_extra_content(props[TOOL_CALL_EXTRA_CONTENT_KEY])
 
 
 def reasoning_fields(source: Any) -> dict[str, Any]:

@@ -48,6 +48,11 @@ from chrys.foundation.models.approval_evidence import (
     RequestEvidenceSnapshot,
 )
 from chrys.foundation.observability.gate import TELEMETRY_GATE
+from chrys.foundation.reasoning_origin import (
+    REASONING_ORIGIN_KEY,
+    TOOL_CALL_EXTRA_CONTENT_KEY,
+    TOOL_CALL_EXTRA_CONTENT_PROVIDER_KEY,
+)
 from chrys.foundation.tool_call_context import (
     TOOL_CALL_CONTEXT_METADATA_KEY,
     get_tool_context,
@@ -588,6 +593,9 @@ def _result_additional_properties(
             TOOL_CALL_KIND_METADATA_KEY,
             TOOL_CALL_CONTEXT_METADATA_KEY,
             TOOL_INVOCATION_ORDER_KEY,
+            REASONING_ORIGIN_KEY,
+            TOOL_CALL_EXTRA_CONTENT_KEY,
+            TOOL_CALL_EXTRA_CONTENT_PROVIDER_KEY,
             EXECUTION_STAMP_KEY,
             TOOL_RESULT_FACTS_KEY,
             TOOL_RESULT_METADATA_KEY,

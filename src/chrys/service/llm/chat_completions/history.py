@@ -36,6 +36,7 @@ from .reasoning import (
     replayable_fields,
     replays_reasoning,
     stored_reasoning,
+    tool_call_extra_content,
 )
 
 if TYPE_CHECKING:
@@ -122,14 +123,18 @@ def encode_message(
             instruction["name"] = name
         return [instruction]
     if replay_reasoning and message.role == "assistant" and replayable_fields(message, origin=origin):
-        return encode_reasoning_message(message, origin=origin)
+        return encode_reasoning_message(message, origin=origin, provider=variant.provider)
     if variant.strict_messages:
-        return _strict_messages(message)
-    return _standard_messages(message, replay_reasoning=replay_reasoning, origin=origin)
+        return _strict_messages(message, origin=origin, provider=variant.provider)
+    return _standard_messages(message, replay_reasoning=replay_reasoning, origin=origin, provider=variant.provider)
 
 
 def _standard_messages(
-    message: Message, *, replay_reasoning: bool, origin: ReasoningOrigin | None
+    message: Message,
+    *,
+    replay_reasoning: bool,
+    origin: ReasoningOrigin | None,
+    provider: str | None = None,
 ) -> list[dict[str, Any]]:
     """One wire message per content; calls in a row share one message.
 
@@ -145,7 +150,7 @@ def _standard_messages(
                 fold(pending, *found)
             continue
         if content.type == "function_call" and wire and "tool_calls" in wire[-1]:
-            wire[-1]["tool_calls"].append(encode_content(content))
+            wire[-1]["tool_calls"].append(encode_content(content, origin=origin, provider=provider))
             continue
         if content.type == "function_result":
             wire.append(_result_message(content))
@@ -155,9 +160,9 @@ def _standard_messages(
             fragment["name"] = name
         fragment.update(stored)
         if content.type == "function_call":
-            fragment["tool_calls"] = [encode_content(content)]
+            fragment["tool_calls"] = [encode_content(content, origin=origin, provider=provider)]
         else:
-            fragment["content"] = [encode_content(content)]
+            fragment["content"] = [encode_content(content, origin=origin, provider=provider)]
         fragment.update(pending)
         pending = {}
         wire.append(fragment)
@@ -170,7 +175,9 @@ def _standard_messages(
     return wire
 
 
-def _strict_messages(message: Message) -> list[dict[str, Any]]:
+def _strict_messages(
+    message: Message, *, origin: ReasoningOrigin | None = None, provider: str | None = None
+) -> list[dict[str, Any]]:
     """DeepSeek's layout: a message's fragments merge as far as their roles allow.
 
     Calls join the assistant message before them and other parts the
@@ -191,7 +198,7 @@ def _strict_messages(message: Message) -> list[dict[str, Any]]:
         if message.role != "tool" and (name := sanitize_author_name(message.author_name)):
             fragment["name"] = name
         if content.type == "function_call":
-            call = encode_content(content)
+            call = encode_content(content, origin=origin, provider=provider)
             if last is not None and "tool_calls" in last:
                 last["tool_calls"].append(call)
                 continue
@@ -205,16 +212,18 @@ def _strict_messages(message: Message) -> list[dict[str, Any]]:
             if not isinstance(parts, list):
                 parts = [Content.from_text(text=str(parts)).to_dict(exclude_none=True)]
                 last["content"] = parts
-            cast("list[dict[str, Any]]", parts).append(encode_content(content))
+            cast("list[dict[str, Any]]", parts).append(encode_content(content, origin=origin, provider=provider))
             continue
         else:
-            fragment["content"] = [encode_content(content)]
+            fragment["content"] = [encode_content(content, origin=origin, provider=provider)]
         wire.append(fragment)
     _flatten_text_parts(wire)
     return wire
 
 
-def encode_reasoning_message(message: Message, *, origin: ReasoningOrigin | None = None) -> list[dict[str, Any]]:
+def encode_reasoning_message(
+    message: Message, *, origin: ReasoningOrigin | None = None, provider: str | None = None
+) -> list[dict[str, Any]]:
     """An assistant message whose reasoning replays to the endpoint *origin*, as runs around its tool results.
 
     The text and calls between two results form one run and go out as one
@@ -264,7 +273,7 @@ def encode_reasoning_message(message: Message, *, origin: ReasoningOrigin | None
                 fold(reasoning, *found)
                 supplied.add(found[0])
         elif kind == "function_call":
-            calls.append(encode_content(content))
+            calls.append(encode_content(content, origin=origin, provider=provider))
             end_segment()
         elif kind == "text":
             if content.text is None:
@@ -285,7 +294,7 @@ def encode_reasoning_message(message: Message, *, origin: ReasoningOrigin | None
             if kind in TOOL_CALL_CONTENT_TYPES:
                 end_segment()
             standalone = _role_and_name(message)
-            standalone["content"] = [encode_content(content)]
+            standalone["content"] = [encode_content(content, origin=origin, provider=provider)]
             wire.append(standalone)
     end_run(keep_reasoning_alone=True)
     _attach_reasoning(wire, message, stored_reasoning(message, skip=supplied, origin=origin))
@@ -369,16 +378,21 @@ def _flatten_text_parts(wire: list[dict[str, Any]]) -> None:
 # --- contents ---------------------------------------------------------------
 
 
-def encode_content(content: Content) -> dict[str, Any]:
+def encode_content(
+    content: Content, *, origin: ReasoningOrigin | None = None, provider: str | None = None
+) -> dict[str, Any]:
     """One content as a wire content part, tool call or result."""
     match content.type:
         case "function_call":
             arguments = model_json(content.arguments) if isinstance(content.arguments, Mapping) else content.arguments
-            return {
+            payload: dict[str, Any] = {
                 "id": content.call_id,
                 "type": "function",
                 "function": {"name": content.name, "arguments": arguments},
             }
+            if (extra := tool_call_extra_content(content, origin=origin, provider=provider)) is not None:
+                payload["extra_content"] = extra
+            return payload
         case "function_result":
             return {"tool_call_id": content.call_id, "content": "" if content.result is None else content.result}
         case "text":
