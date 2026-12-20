@@ -121,6 +121,7 @@ async def test_private_workflow_agent_model_and_child(tmp_path: Path) -> None:
   agent/reviewer: {path: reviewer.yaml, default_enabled: false}
   agent/helper: {path: helper.yaml, default_enabled: false}
   model/local: {path: local.yaml, default_enabled: false}
+  mcp/db: {path: db.yaml}
   extension/lint: {path: lint.py, runtime: host, exports: {tools: [missing]}}
 bindings:
   workflow/main:
@@ -129,6 +130,7 @@ bindings:
   agent/reviewer:
     model: {ref: model/local}
     sub_agents: [{ref: agent/helper}]
+    mcp: [{ref: mcp/db}, {ref: mcp/db, as: mirror}]
   agent/helper:
     extensions: [{ref: extension/lint}]
 """,
@@ -137,6 +139,7 @@ bindings:
             "reviewer.yaml": "name: Reviewer\ninstructions: Review.\n",
             "helper.yaml": "name: Helper\ninstructions: Help.\n",
             "local.yaml": "name: Local\nprovider: mock\n",
+            "db.yaml": "name: db\ntransport: http\nurl: https://db.example.org/mcp\n",
             "lint.py": "from chrys.extensions import Extension\nextension = Extension()\n",
         },
     )
@@ -162,6 +165,8 @@ bindings:
         "acme/flow:model/local",
         "acme/flow:agent/helper",
         "acme/flow:extension/lint",
+        "acme/flow:mcp/db",
+        "acme/flow:mcp/db as mirror",
     }
     binding = admitted.binding("review")
     assert binding.agent.name == "acme/flow:agent/reviewer"

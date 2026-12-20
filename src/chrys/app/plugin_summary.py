@@ -16,6 +16,7 @@ from chrys.foundation.models.plugins import USER_SCOPE_KEY
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.command_line import join_windows_command_line
 from chrys.service.plugins.plan import PlanDocument
+from chrys.service.plugins.runtime import session_group
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -78,6 +79,8 @@ _READ = msg("tui.plugins.read", fallback="Read access")
 _WRITE = msg("tui.plugins.write", fallback="Write access")
 _CREDENTIALS = msg("tui.plugins.credentials", fallback="Credential variables")
 _CONSUMER = msg("tui.plugins.consumer", fallback="Used by")
+_SESSION_SHARED = msg("tui.plugins.session_shared", fallback="Share one instance in this chat")
+_PUBLIC = msg("tui.plugins.public", fallback="Available to other plugins")
 _ENDPOINT = msg("tui.plugins.endpoint", fallback="Endpoint")
 _EXTENSION = msg("tui.plugins.extension", fallback="Runs in the host process")
 _HOOKS = msg("tui.plugins.hooks", fallback="Hooks")
@@ -115,7 +118,21 @@ def _source(source: dict[str, Any]) -> str:
 
 
 def _consumer(name: str, plugin: str) -> str:
-    return name.removeprefix(f"chat:{plugin}:").replace("/agents:", " → ").replace("/sub_agents:", " → ")
+    name = name.removeprefix(f"chat:{plugin}:")
+    if name.startswith("workflow/"):
+        name = name.replace("/agents:", " → ", 1)
+    return name.replace("/sub_agents:", " → ")
+
+
+def _binding_label(plugin: str, cid: str, path: dict[str, Any]) -> str:
+    if hops := path.get("hops"):
+        hop = hops[-1]
+        owner = hop["provider_ref"]["plugin_id"]
+        if owner != plugin:
+            cid = f"{owner}:{cid}"
+        if hop["slot"] in ("extensions", "mcp") and hop["instance_id"]:
+            cid += f"  ·  {hop['instance_id']}"
+    return cid
 
 
 class PluginSummary:
@@ -165,11 +182,19 @@ class PluginSummary:
     def bindings(self, op: dict[str, Any], plugin: str) -> Text:
         graph = op.get("config_snapshot", {}).get("bindings", {})
         self._choices(op.get("choices", {}), graph)
-        # A component has one configuration, even when several agents use it.
-        groups: dict[str, list[dict[str, Any]]] = {}
+        if graph.get("public"):
+            self.line(graph["public"], _PUBLIC)
+        for pid, provider in graph.get("providers", {}).items():
+            auth = provider["authorization"]
+            self.line(f"{pid}  ·  {auth['origin']}  ·  {auth['revision']}", _DEPENDS)
+        groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for node in graph.get("nodes", []):
-            groups.setdefault(node["component"], []).append(node)
-        for cid, uses in groups.items():
+            cid = _binding_label(plugin, node["component"], node.get("path", {}))
+            key = session_group(node)
+            if not key and ("settings" in node or "inputs" in node or node.get("server")):
+                key = node["consumer"]
+            groups.setdefault((cid, key), []).append(node)
+        for (cid, _), uses in groups.items():
             node = uses[0]
             consumers = [_consumer(n["consumer"], plugin) for n in uses]
             if server := node.get("server"):
@@ -184,10 +209,17 @@ class PluginSummary:
                     self.line({"run.env": names})
                 if hook["interpreter"]:
                     self.line(hook["interpreter"]["path"], _INTERPRETER)
-            elif cid.startswith("extension/"):
+            elif node["component"].startswith("extension/"):
                 self.line(cid, heading=True)
-                self.line(consumers, _CONSUMER)
+                shared = len(uses) > 1 and session_group(node)
+                self.line(consumers, _SESSION_SHARED if shared else _CONSUMER)
                 self.line(node.get("exports") or "✓", _EXTENSION)
+                if node.get("settings"):
+                    self.line(node["settings"], _SETTINGS)
+                if node.get("inputs"):
+                    self.line(node["inputs"], _INPUTS)
+                for name, res in node.get("resources", {}).items():
+                    self.line(f"{name}  →  {res['plugin_id']}:{res['ref']}", _DEPENDS)
                 if node.get("uses_model"):
                     self.line(self.label(_USES_MODEL))
             elif endpoint := node.get("endpoint") or node.get("model"):
@@ -240,10 +272,13 @@ class PluginSummary:
         keys = op.get("changed_settings", overrides)
         if keys:
             self.line({k: overrides[k] for k in keys}, _SETTINGS)
-        if op.get("enabled") and op["selected_roots"]:
-            self.line(op["selected_roots"], _ENABLED)
+        if op.get("selected_roots"):
+            self.line(op["selected_roots"], _ENABLED if op["enabled"] else _COMPONENTS)
         if plan.grants_to_issue:
-            components = dict.fromkeys(g["component_ref"]["component_id"] for g in plan.grants_to_issue)
+            components = dict.fromkeys(
+                _binding_label(plan.plugin_id, g["component_ref"]["component_id"], g["consumer_path"])
+                for g in plan.grants_to_issue
+            )
             deps = [c for c in components if c not in op.get("selected_roots", ())]
             if deps:
                 self.line(deps, _DEPENDS)
@@ -268,7 +303,10 @@ class PluginSummary:
         return self.body
 
     def probe(self, data: dict[str, Any], plugin: str) -> Text:
-        self.line(data["component"], heading=True)
+        component = data["component"]
+        if instance := data.get("instance_id"):
+            component += f"  ·  {instance}"
+        self.line(component, heading=True)
         self.line(data["workdir"], _WORKDIR)
         if data["action"] == "load_workflow":
             self.line(data["plugin"]["origin"].removeprefix("dir:"), _SOURCE)
@@ -298,6 +336,8 @@ class PluginSummary:
                 self.line(self.label(_EMPTY))
             self.line("")
             self.line("/plugins show <id>    /man plugins")
+            if suggestion := data.get("project_suggestions"):
+                self.line(f"{suggestion}  →  /plugins import <id> --scope workdir", _SOURCE)
             self.line("/plugins install <source> --scope workdir")
         elif "receipt" in data or "committed_revision" in data:
             receipt = data.get("receipt", data)
@@ -333,7 +373,10 @@ class PluginSummary:
                     self.line(_source(inst), _SOURCE)
                 if data["active_roots"]:
                     self.line(data["active_roots"], _ENABLED)
-                bound = dict.fromkeys(g["component_ref"]["component_id"] for g in data["binding_grants"])
+                bound = dict.fromkeys(
+                    _binding_label(data["plugin_id"], g["component_ref"]["component_id"], g["consumer_path"])
+                    for g in data["binding_grants"]
+                )
                 if deps := [cid for cid in bound if cid not in data["active_roots"]]:
                     self.line(deps, _BOUND)
                 choices = (data.get("activation") or {}).get("choices", {})

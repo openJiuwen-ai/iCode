@@ -8,6 +8,7 @@ import errno
 import json
 import secrets
 from dataclasses import dataclass, replace
+from functools import cache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -15,6 +16,7 @@ from chrys.foundation import guard
 from chrys.foundation.models.plugins import (
     PLUGIN_PLAN_SCHEMA_VERSION,
     USER_SCOPE_KEY,
+    CanonicalOrigin,
     ComponentRef,
     ConsumerPath,
     PlanPurpose,
@@ -34,16 +36,18 @@ from chrys.service.plugins.bindings import (
     BindingEdit,
     Choices,
     compile_bindings,
+    consumed_inputs,
     edit_choices,
     effective_inputs,
-    recheck_bindings,
 )
+from chrys.service.plugins.composition import resolve_imports, verify_graph
 from chrys.service.plugins.errors import (
     AuthorizationError,
     ManifestError,
     PlanError,
     PlanStaleError,
     StateError,
+    StoreCorruptionError,
     UnsupportedFeatureError,
 )
 from chrys.service.plugins.manifest import (
@@ -54,6 +58,7 @@ from chrys.service.plugins.manifest import (
 from chrys.service.plugins.resolver import (
     ActivationVerifier,
     compute_effective_settings,
+    has_workdir_provider,
     select_activation,
     select_mount_source,
     settings_snapshot,
@@ -152,6 +157,7 @@ class PlanDocument:
             or self.grants_to_revoke
             or op["op"] != "install"
             or op["enabled"]
+            or op.get("imported")
             or op["replaces_override"]
         )
 
@@ -309,12 +315,7 @@ def write_plan_file(
     state = load_state(config_dir)
     _check_baseline(state, plan)
     if output_path is not None:
-        # A workdir operation can replace or reveal the user installation.
-        origins = {
-            inst.origin
-            for key in (plan.target_scope, USER_SCOPE_KEY)
-            if (inst := state.installations.get(key, {}).get(plan.plugin_id)) is not None
-        }
+        origins = state.installed_origins(plan.target_scope)
         if fetched_source is not None:
             origins.add(fetched_source.origin)
         validate_export_path(config_dir, output_path, *origins)
@@ -359,7 +360,10 @@ def read_plan_file(config_dir: Path, plan_path: Path) -> PlanDocument:
     return plan
 
 
-def _empty_selection(manifest: PluginManifest) -> tuple[str, str]:
+def _empty_selection(manifest: PluginManifest, diagnostics: list[PluginDiagnostic]) -> tuple[str, str]:
+    for diagnostic in diagnostics:
+        if diagnostic.code == "skipped_component":
+            return "no_activatable_components", diagnostic.message
     for cid, component in manifest.components.items():
         if component.kind not in ("mcp", "extension") and component_support_problem(manifest, component) is None:
             return "no_components_selected", f"No components selected for {manifest.plugin_id!r}. Try --select {cid}."
@@ -382,7 +386,11 @@ def _select_roots_for_activation(
         if comp is not None:
             problem = component_support_problem(manifest, comp)
         elif resource is not None:
-            problem = f"Resource '{cid}' is not supported by the text runtime."
+            problem = (
+                None
+                if resource.selectable and resource.is_known_kind and resource.path
+                else f"Resource '{cid}' is unavailable."
+            )
         else:
             problem = f"Component '{cid}' is missing from {manifest.plugin_id}."
         if comp and comp.kind in {"extension", "mcp"}:
@@ -409,8 +417,10 @@ def _select_roots_for_activation(
 
 
 def _snapshot(
+    state: PluginState,
+    store: PluginStore,
     manifest: PluginManifest,
-    origin: str,
+    origin: CanonicalOrigin,
     scope: str,
     settings: dict[str, Any],
     roots: tuple[str, ...],
@@ -418,16 +428,50 @@ def _snapshot(
     parent: ActivationRecord | None = None,
     *,
     enabled: bool = True,
-) -> dict[str, Any]:
+    skipped: list[PluginDiagnostic] | None = None,
+) -> tuple[dict[str, Any], set[str]]:
+    """Return the approved graph and any components unavailable after linking imports."""
     snapshot = settings_snapshot(manifest.plugin_id, scope, settings)
-    bindings = (
-        compile_bindings(manifest, origin, roots, settings, local or Choices(), parent.choices if parent else Choices())
-        if enabled
-        else {}
+    if not enabled:
+        return snapshot, set()
+    if manifest.public or any(cid in manifest.resources for cid in roots):
+        manifest.check_host_features()
+    distribution = origin.locator if origin.carrier == "offline" and manifest.imports else ""
+    providers = resolve_imports(manifest, state, store, scope, distribution=distribution)
+    unavailable: dict[str, str] = {}
+    bindings = compile_bindings(
+        manifest,
+        origin.canonical,
+        roots,
+        settings,
+        local or Choices(),
+        parent.choices if parent else Choices(),
+        providers=providers,
+        unavailable=unavailable if skipped is not None else None,
     )
+    if skipped is not None and unavailable:
+        skipped.extend(
+            PluginDiagnostic(
+                code="skipped_component",
+                stage="plan",
+                severity="warning",
+                binding=cid,
+                message=f"Skipping {cid}: {reason}",
+            )
+            for cid, reason in unavailable.items()
+        )
+        if unavailable.keys() >= set(roots) and not manifest.public and not bindings.get("mounts"):
+            return snapshot, set(unavailable)
+    if distribution:
+        bindings["distribution"] = distribution
+    if manifest.public:
+        bindings["public"] = list(manifest.public)
+    for pid, provider in providers.items():
+        bindings.setdefault("providers", {}).setdefault(pid, {})["authorization"] = provider.authorization
     if bindings:
+        bindings.setdefault("nodes", [])
         snapshot["bindings"] = bindings
-    return snapshot
+    return snapshot, set(unavailable)
 
 
 def _build_grants(
@@ -449,7 +493,11 @@ def _build_grants(
         if node["path"]["hops"]
     )
     for cid, consumer_path in targets:
-        comp_ref = ComponentRef(plugin_id=plugin_id, origin=origin_canonical, component_id=cid)
+        comp_ref = (
+            consumer_path.hops[-1].provider_ref
+            if consumer_path.hops
+            else ComponentRef(plugin_id=plugin_id, origin=origin_canonical, component_id=cid)
+        )
         grants.append(
             {
                 "auth_scope": auth_scope,
@@ -533,6 +581,24 @@ def plan_install(
     if inactive and selected_roots is not None:
         raise PlanError("Cannot combine --inactive and --select.", code="invalid_arguments")
     fetched = fetch_source(source, ref=ref, subdir=subdir, allow_unsupported_api=False)
+    return plan_fetched_install(
+        config_dir, fetched, scope=scope, primary_cwd=primary_cwd, inactive=inactive, selected_roots=selected_roots
+    )
+
+
+def plan_fetched_install(
+    config_dir: Path,
+    fetched: FetchedSource,
+    *,
+    scope: ScopeKind,
+    primary_cwd: str | Path | None,
+    inactive: bool,
+    selected_roots: tuple[str, ...] | None,
+    imported: bool = False,
+    settings: dict[str, Any] | None = None,
+    inputs: dict[str, Any] | None = None,
+) -> tuple[PlanDocument, FetchedSource]:
+    """Use the normal installation transaction for checked, immutable source bytes."""
     manifest = fetched.manifest
     # Ensure state generation exists (short init transaction if brand-new)
     state = ensure_empty_state_initialized(config_dir)
@@ -546,6 +612,15 @@ def plan_install(
     next_act_gen = state.revision + 1
 
     diagnostics: list[PluginDiagnostic] = list(fetched.diagnostics)
+    if fetched.origin.carrier == "offline":
+        diagnostics.append(
+            PluginDiagnostic(
+                code="unverified_origin",
+                stage="plan",
+                severity="warning",
+                message="This offline package has an unverified origin and a separate data directory.",
+            )
+        )
     replaces_override = existing_act is not None and (existing_act.enabled or existing_act.has_choices)
     if replaces_override:
         diagnostics.append(
@@ -557,36 +632,43 @@ def plan_install(
                 message="A workdir installation replaces this directory's inherited selection and setting overrides.",
             )
         )
-    if inactive:
-        chosen_roots: tuple[str, ...] = ()
-    else:
-        # Static validation already lists each unsupported component.
-        chosen_roots, _ = _select_roots_for_activation(manifest, selected_roots)
-        if not chosen_roots:
-            code, reason = _empty_selection(manifest)
-            diagnostics.append(
-                PluginDiagnostic(
-                    code=code,
-                    stage="plan",
-                    severity="info",
-                    message=f"Inactive installation. {reason}",
-                )
-            )
-    masked = bool(existing_act is not None and existing_act.masked and not chosen_roots)
-    restored = _restored_inheritance(state, scope_entity, manifest.plugin_id) if not chosen_roots and not masked else ()
-    diagnostics.extend(restored)
-
-    config_snapshot = _snapshot(
-        manifest,
-        fetched.origin.canonical,
-        scope_key,
-        compute_effective_settings(manifest),
-        chosen_roots,
-        enabled=bool(chosen_roots),
+    # Inactive imports can retain an explicit selection until local inputs are ready.
+    requested = (selected_roots or ()) if inactive else selected_roots
+    chosen_roots, _ = _select_roots_for_activation(manifest, requested)
+    choices = (
+        edit_choices(
+            manifest, fetched.origin.canonical, scope_entity, Choices(), Choices(), BindingEdit(inputs=inputs or {})
+        )
+        if inputs
+        else Choices()
     )
+    config_snapshot, unavailable = _snapshot(
+        state,
+        PluginStore(config_dir),
+        manifest,
+        fetched.origin,
+        scope_key,
+        compute_effective_settings(manifest, settings),
+        chosen_roots,
+        choices,
+        enabled=not inactive and bool(chosen_roots or manifest.public),
+        skipped=diagnostics if selected_roots is None else None,
+    )
+    chosen_roots = tuple(cid for cid in chosen_roots if cid not in unavailable)
+    enabled = not inactive and bool(chosen_roots or manifest.public)
+    if not inactive and not enabled:
+        code, reason = _empty_selection(manifest, diagnostics)
+        diagnostics.append(
+            PluginDiagnostic(code=code, stage="plan", severity="info", message=f"Inactive installation. {reason}")
+        )
+    masked = bool(existing_act is not None and existing_act.masked and not enabled)
+    restored = _restored_inheritance(state, scope_entity, manifest.plugin_id) if not enabled and not masked else ()
+    diagnostics.extend(restored)
     config_digest = canonical_sha256(config_snapshot)
 
-    grants_to_issue = _build_grants(fetched, scope_key, manifest.plugin_id, chosen_roots, next_act_gen, config_snapshot)
+    grants_to_issue = _build_grants(
+        fetched, scope_key, manifest.plugin_id, chosen_roots if enabled else (), next_act_gen, config_snapshot
+    )
     grants_to_revoke = _active_grant_ids_for_plugin(state, auth_scope=scope_key, plugin_id=manifest.plugin_id)
 
     op = {
@@ -599,7 +681,7 @@ def plan_install(
         "display_version": fetched.display_version,
         "transport_sha256": fetched.transport_sha256,
         "git_ref": fetched.git_ref,
-        "enabled": bool(chosen_roots),
+        "enabled": enabled,
         "masked": masked,
         "replaces_override": replaces_override,
         "selected_roots": list(chosen_roots),
@@ -607,7 +689,11 @@ def plan_install(
         "config_snapshot": config_snapshot,
         "config_digest": config_digest,
     }
-    changes_runtime = bool(grants_to_issue or grants_to_revoke or restored or (existing_act and existing_act.enabled))
+    if imported:
+        if selected_roots == ():
+            op["explicit_empty_selection"] = True
+        op.update(imported=True, settings_overrides=settings or {}, choices=choices.to_dict())
+    changes_runtime = bool(enabled or grants_to_revoke or restored or (existing_act and existing_act.enabled))
     plan = _make_plan(
         state,
         scope_entity,
@@ -681,6 +767,14 @@ def _require_user_grant(
     settings = compute_effective_settings(manifest, parent.settings_overrides)
     if not verifier.is_authorized(inst, parent, settings):
         raise PlanError("Renew the user activation before inheriting it.", code="authorization_stale")
+
+
+def _needs_workdir_grant(state: PluginState, store: PluginStore, scope: str, parent: ActivationRecord) -> bool:
+    return (
+        parent.enabled
+        and parent.has_bindings
+        and has_workdir_provider(state, scope, store.get_blob(parent.config_digest)["bindings"])
+    )
 
 
 def _clear_override(
@@ -769,12 +863,22 @@ def plan_enable(
     overrides = _compatible_settings(retained, manifest, diagnostics)
     choices = retained.choices if retained else Choices()
     follow_user = user_act is not None and selected_roots is None and not (retained and retained.has_local_selection)
-    if follow_user and user_act is not None and not overrides and choices.empty:
+    if (
+        follow_user
+        and user_act is not None
+        and not overrides
+        and choices.empty
+        and not _needs_workdir_grant(state, store, scope_key, user_act)
+    ):
         _require_user_grant(verifier, inst, manifest, user_act)
         return _clear_override(state, scope_entity, plugin_id, "enable", diagnostics)
 
     selection = user_act if follow_user else retained
-    retaining = selected_roots is None and selection is not None and bool(selection.selected_roots)
+    retaining = (
+        selected_roots is None
+        and selection is not None
+        and bool(selection.selected_roots or selection.explicit_empty_selection)
+    )
     if selected_roots is None and (choices.mounts or follow_user) and not retaining:
         selected_roots = ()
     if retaining and selection is not None:
@@ -787,11 +891,24 @@ def plan_enable(
         user_overrides=user_act.settings_overrides if user_act is not None else None,
         workdir_overrides=overrides,
     )
-    config_snapshot = _snapshot(
-        manifest, inst.origin.canonical, scope_key, effective_settings, chosen_roots, choices, user_act
+    config_snapshot, unavailable = _snapshot(
+        state,
+        store,
+        manifest,
+        inst.origin,
+        scope_key,
+        effective_settings,
+        chosen_roots,
+        choices,
+        user_act,
+        skipped=diagnostics if retaining or selected_roots is None else None,
     )
-    if not chosen_roots and not config_snapshot.get("bindings", {}).get("mounts"):
-        code, reason = _empty_selection(manifest)
+    if unavailable:
+        chosen_roots = tuple(cid for cid in chosen_roots if cid not in unavailable)
+        linked_mounts = config_snapshot.get("bindings", {}).get("mounts", {})
+        choices = choices.mark_stale([key for key in choices.mounts if linked_mounts[key].get("status") == "stale"])
+    if not chosen_roots and not manifest.public and not config_snapshot.get("bindings", {}).get("mounts"):
+        code, reason = _empty_selection(manifest, diagnostics)
         raise PlanError(reason, code=code)
     if (
         existing_act is not None
@@ -944,6 +1061,8 @@ def plan_update(
     if inst is None:
         raise PlanError(f"Plugin {plugin_id!r} is not installed in scope {scope_key!r}.", code="plugin_not_installed")
 
+    if inst.origin.carrier == "offline":
+        raise PlanError("Reinstall an offline package to change its source.", code="unverified_origin")
     fetched = fetch_source(
         inst.origin.locator,
         carrier=inst.origin.carrier,
@@ -995,7 +1114,7 @@ def plan_update(
         transport_sha256=fetched.transport_sha256,
         git_ref=fetched.git_ref,
     )
-    return _plan_revision_change(state, scope_entity, inst, target, fetched.manifest), fetched
+    return _plan_revision_change(state, PluginStore(config_dir), scope_entity, inst, target, fetched.manifest), fetched
 
 
 def plan_rollback(
@@ -1023,13 +1142,53 @@ def plan_rollback(
     _, files = store.read_verified_tree(prev.tree_sha256)
     manifest = parse_package_manifest(files)
 
-    return _plan_revision_change(state, scope_entity, inst, prev, manifest, rollback=True)
+    return _plan_revision_change(state, store, scope_entity, inst, prev, manifest, rollback=True)
+
+
+def _mount_endpoints(pid: str, mount: dict[str, str]) -> tuple[str, ...]:
+    if mount["consumer"].startswith(f"chat:{pid}:agent/"):
+        return mount["ref"], mount["profile"]
+    return (mount["ref"],)
 
 
 def _stale_mounts(
-    state: PluginState, inst: InstallationRecord, manifest: PluginManifest, changes: list[PluginDiagnostic]
+    state: PluginState,
+    inst: InstallationRecord,
+    manifest: PluginManifest,
+    store: PluginStore,
+    available: set[str],
+    changes: list[PluginDiagnostic],
 ) -> dict[str, list[str]]:
     """Remember removals even in dormant workdirs that may skip this revision."""
+
+    @cache
+    def pinned(tree: str) -> PluginManifest | None:
+        try:
+            return parse_package_manifest(store.read_verified_tree(tree)[1])
+        except StoreCorruptionError, ManifestError:
+            # Missing providers block activation but do not prove a removal.
+            return None
+
+    @cache
+    def supported(cid: str, tree: str = "", *, imported: bool = False) -> bool:
+        owner = pinned(tree) if tree else manifest
+        if owner is None:
+            return True
+        if imported:
+            if cid not in owner.public or owner.missing_host_features:
+                return False
+            # Mounts target chat agents. Imported agents below them are sub-agents.
+            if cid.startswith("agent/") and owner.sub_agent_problem(cid):
+                return False
+        if cid in owner.resources:
+            return bool(owner.resources[cid].path)
+        comp = owner.components[cid]
+        if comp.unsupported:
+            return False
+        return all(supported(ref, tree) for ref in (*comp.required_refs, *comp.requires)) and all(
+            supported(ref, spec.tree, imported=True) for spec, ref in comp.required_imports
+        )
+
     stale: dict[str, list[str]] = {}
     for scope, records in state.activations.items():
         act = records.get(inst.plugin_id)
@@ -1041,10 +1200,7 @@ def _stale_mounts(
         for key, mount in act.choices.mounts.items():
             if mount.get("status") == "stale":
                 continue
-            endpoints = [mount["ref"]]
-            if mount["consumer"].startswith(f"chat:{inst.plugin_id}:agent/"):
-                endpoints.append(mount["profile"])
-            if all(cid in manifest.components and not manifest.components[cid].unsupported for cid in endpoints):
+            if all(cid in available and supported(cid) for cid in _mount_endpoints(inst.plugin_id, mount)):
                 continue
             stale.setdefault(scope, []).append(key)
             changes.append(
@@ -1065,6 +1221,7 @@ def _stale_mounts(
 
 def _plan_revision_change(
     state: PluginState,
+    store: PluginStore,
     scope: ScopeEntity,
     inst: InstallationRecord,
     target: RevisionSnapshot,
@@ -1083,14 +1240,37 @@ def _plan_revision_change(
     overrides = _compatible_settings(act, manifest, changes)
     settings = compute_effective_settings(manifest, workdir_overrides=overrides)
     was_active = bool(act and act.enabled and not act.masked)
-    stale = _stale_mounts(state, inst, manifest, changes)
-    choices = act.choices.mark_stale(stale.pop(scope.scope_key, [])) if act else Choices()
-    snapshot = _snapshot(manifest, inst.origin.canonical, scope.scope_key, settings, roots, choices, enabled=was_active)
+    choices = act.choices if act else Choices()
+    # Exclude missing local endpoints before compiling. Linking can remove additional roots.
+    available = {cid for cid, comp in manifest.components.items() if not comp.unsupported}
+    local = choices.mark_stale(
+        [
+            key
+            for key, mount in choices.mounts.items()
+            if any(cid not in available for cid in _mount_endpoints(plugin_id, mount))
+        ]
+    )
+    snapshot, unavailable = _snapshot(
+        state,
+        store,
+        manifest,
+        inst.origin,
+        scope.scope_key,
+        settings,
+        roots,
+        local,
+        enabled=was_active,
+        skipped=changes,
+    )
+    available.difference_update(unavailable)
+    stale = _stale_mounts(state, inst, manifest, store, available, changes)
+    choices = choices.mark_stale(stale.pop(scope.scope_key, []))
+    roots = tuple(cid for cid in roots if cid not in unavailable)
     digest = canonical_sha256(snapshot)
     issue = _build_grants(target, scope.scope_key, plugin_id, roots if was_active else (), generation, snapshot)
     revoke = _active_grant_ids_for_plugin(state, auth_scope=scope.scope_key, plugin_id=plugin_id)
     # Losing the last selected component must not activate another installation.
-    enabled = was_active and bool(roots or choices.mounts)
+    enabled = was_active and bool(roots or choices.mounts or manifest.public)
     mask = scope.kind == "workdir" and was_active and not enabled
     if mask:
         changes.append(
@@ -1117,6 +1297,9 @@ def _plan_revision_change(
         "config_snapshot": snapshot,
         "config_digest": digest,
     }
+    # Disabled providers have no binding snapshot to distinguish a lost selection from a first enable.
+    if manifest.public and retained and not roots:
+        op["explicit_empty_selection"] = True
     return _make_plan(
         state,
         scope,
@@ -1216,10 +1399,17 @@ def plan_configure(
     )
     changed = changed or canonical_sha256(previous_choices.to_dict()) != canonical_sha256(choices.to_dict())
     if follow_user and changed and not overrides and choices.empty:
-        # Dropping the override confirms the current parent, never the stale directory grant.
-        if existing_act and not existing_act.masked and user_act and user_act.enabled and not user_act.masked:
-            _require_user_grant(verifier, inst, manifest, user_act)
-        return _clear_override(state, scope_entity, plugin_id, "configure", diagnostics)
+        # A local provider still needs a directory grant after the last setting is reset.
+        keep_local = (
+            existing_act
+            and existing_act.enabled
+            and user_act
+            and _needs_workdir_grant(state, store, scope_key, user_act)
+        )
+        if not keep_local:
+            if existing_act and not existing_act.masked and user_act and user_act.enabled and not user_act.masked:
+                _require_user_grant(verifier, inst, manifest, user_act)
+            return _clear_override(state, scope_entity, plugin_id, "configure", diagnostics)
     if stale:
         raise PlanError(
             f"The user activation for {plugin_id!r} changed. Enable it in this workdir to confirm the current selection. "
@@ -1274,7 +1464,12 @@ def plan_configure(
     dormant_selection = (
         existing_act
         and not existing_act.enabled
-        and (existing_act.masked or existing_act.selected_roots or previous_choices.mounts)
+        and (
+            existing_act.masked
+            or existing_act.selected_roots
+            or existing_act.explicit_empty_selection
+            or previous_choices.mounts
+        )
     )
     if bindings.attach and dormant_selection:
         diagnostics.append(
@@ -1291,9 +1486,11 @@ def plan_configure(
         was_enabled = True
     if inherited and was_enabled and not (user_act and user_act.enabled):
         raise PlanError("Enable the user installation before adding a workdir binding.", code="plugin_not_enabled")
-    config_snapshot = _snapshot(
+    config_snapshot, _ = _snapshot(
+        state,
+        store,
         manifest,
-        inst.origin.canonical,
+        inst.origin,
         scope_key,
         effective_settings,
         chosen_roots,
@@ -1302,20 +1499,24 @@ def plan_configure(
         enabled=was_enabled,
     )
     config_digest = canonical_sha256(config_snapshot)
-    has_active = bool(chosen_roots or config_snapshot.get("bindings", {}).get("mounts"))
+    has_active = bool(chosen_roots or manifest.public or config_snapshot.get("bindings", {}).get("mounts"))
     hide_last = bool(inherited and choices.hidden and not has_active)
     was_enabled = was_enabled and has_active
     deactivated = bool(existing_act and existing_act.enabled and not was_enabled)
     if bindings.detach and deactivated and not hide_last:
         diagnostics.extend(_restored_inheritance(state, scope_entity, plugin_id))
-    # The user snapshot omits inputs used only by workdir bindings.
-    affected_workdirs: set[str] = set()
-    if scope_key == USER_SCOPE_KEY and choices.inputs != previous_choices.inputs:
-        before = effective_inputs(manifest, previous_choices)
-        after = effective_inputs(manifest, choices)
+    # The provider snapshot omits inputs used only by workdir bindings or other plugins.
+    changed_inputs: set[str] = set()
+    if choices.inputs != previous_choices.inputs:
+        parent = user_act.choices if user_act else Choices()
+        before = effective_inputs(manifest, parent, previous_choices)
+        after = effective_inputs(manifest, parent, choices)
         changed_inputs = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
-        if changed_inputs:
-            affected_workdirs = _workdirs_using_inputs(state, manifest, changed_inputs)
+    affected_workdirs = (
+        _workdirs_using_inputs(state, manifest, changed_inputs)
+        if scope_key == USER_SCOPE_KEY and changed_inputs
+        else set()
+    )
     keep_scope_grants = bool(
         was_enabled and existing_act and existing_act.enabled and existing_act.config_digest == config_digest
     )
@@ -1348,6 +1549,9 @@ def plan_configure(
                 if grant.plugin_id == plugin_id and grant.auth_scope in affected_workdirs
             )
         )
+    if changed_inputs and manifest.public:
+        imported = _import_grants_using_inputs(state, store, scope_key, plugin_id, changed_inputs)
+        grants_to_revoke = tuple(sorted((*grants_to_revoke, *imported)))
     op = {
         "op": "configure",
         "masked": bool(existing_act and existing_act.masked),
@@ -1380,17 +1584,57 @@ def plan_configure(
     )
 
 
+def _import_grants_using_inputs(
+    state: PluginState, store: PluginStore, scope: str, pid: str, changed: set[str]
+) -> list[str]:
+    """Revoke a consumer's imported grants only for sources it obtained from this layer."""
+    by_snapshot: dict[str, list[str]] = {}
+    for gid, grant in state.grants.items():
+        if grant.plugin_id != pid and grant.component_ref.plugin_id == pid:
+            by_snapshot.setdefault(grant.config_digest, []).append(gid)
+
+    revoke = []
+    for digest, ids in by_snapshot.items():
+        try:
+            pinned = store.get_blob(digest)["bindings"]["providers"][pid]
+        except StoreCorruptionError:
+            # A missing snapshot already blocks the consumer.
+            continue
+        layer = pinned["authorization"]["scope"]
+        keys = changed.intersection(pinned.get("inputs", {}))
+        if layer != scope:
+            if scope != USER_SCOPE_KEY or pid in state.installations.get(layer, {}):
+                continue
+            if local := state.activations.get(layer, {}).get(pid):
+                keys.difference_update(local.choices.inputs)
+        if keys:
+            revoke.extend(ids)
+    return revoke
+
+
 def _workdirs_using_inputs(state: PluginState, manifest: PluginManifest, changed: set[str]) -> set[str]:
     """Include optional inputs even when the previous binding had no value to pin."""
     pid = manifest.plugin_id
     affected = set()
     for grant in state.grants.values():
         key = grant.auth_scope
-        if grant.plugin_id != pid or key == USER_SCOPE_KEY or pid in state.installations.get(key, {}):
+        if (
+            grant.plugin_id != pid
+            or grant.component_ref.plugin_id != pid
+            or key == USER_SCOPE_KEY
+            or pid in state.installations.get(key, {})
+        ):
             continue
         local = state.activations.get(key, {}).get(pid)
         component = manifest.components.get(grant.component_ref.component_id)
-        if local and component and any(k in changed and k not in local.choices.inputs for k in component.inputs):
+        if (
+            local
+            and component
+            and any(
+                k in changed and k not in local.choices.inputs
+                for k in consumed_inputs(manifest, grant.consumer_path, component)
+            )
+        ):
             affected.add(key)
     return affected
 
@@ -1494,6 +1738,17 @@ def _apply_operation(state: PluginState, op: dict[str, Any], now: str) -> None:
     elif op_kind not in ("enable", "configure"):
         raise PlanError(f"Unsupported operation {op_kind!r}.", code="invalid_plan")
 
+    # An active provider may publish components without selecting any roots.
+    # Keep that choice across updates, even if a later revision adds default roots.
+    empty_selection = (
+        op.get("explicit_empty_selection", False)
+        or (op_kind != "install" and previous is not None and previous.explicit_empty_selection)
+        or (
+            op["enabled"]
+            and op["config_snapshot"].get("bindings", {}).get("public")
+            and not op.get("selection_inherited")
+        )
+    )
     activation = ActivationRecord(
         plugin_id=plugin_id,
         scope_key=scope_key,
@@ -1501,6 +1756,7 @@ def _apply_operation(state: PluginState, op: dict[str, Any], now: str) -> None:
         masked=op["masked"],
         activation_generation=op["activation_generation"],
         selected_roots=tuple(op["selected_roots"]),
+        explicit_empty_selection=bool(not op["selected_roots"] and empty_selection),
         selection_inherited=op.get("selection_inherited", False),
         excluded_roots=previous.excluded_roots if previous and op_kind in ("configure", "update", "rollback") else (),
         settings_overrides=dict(op.get("settings_overrides", {})),
@@ -1541,6 +1797,11 @@ def _prepare_content(
     store: PluginStore, state: PluginState, plan: PlanDocument, fetched: FetchedSource | None, *, preview: bool = False
 ) -> None:
     """Match fetched content to the plan. Only apply publishes live content and settings."""
+
+    def recheck(tree: str, graph: dict[str, Any]) -> None:
+        _, files = store.read_verified_tree(tree)
+        verify_graph(parse_package_manifest(files), state, store, plan.target_scope, graph)
+
     tree = _planned_tree(state, plan)
     if fetched is not None and fetched.tree.tree_sha256 != tree:
         raise PlanError("Fetched content differs from the preview.", code="plan_digest_mismatch")
@@ -1550,11 +1811,10 @@ def _prepare_content(
         inst, act = select_activation(state, plan.target_scope, plan.plugin_id)
         if inst is None or act is None or not act.enabled:
             raise PlanStaleError("The activation is unavailable. Preview the command again.")
-        store.verify_tree(inst.tree_sha256)
-        graph = store.get_blob(act.config_digest).get("bindings")
-        if graph:
-            _, files = store.read_verified_tree(inst.tree_sha256)
-            recheck_bindings(parse_package_manifest(files), graph)
+        if graph := store.get_blob(act.config_digest).get("bindings"):
+            recheck(inst.tree_sha256, graph)
+        else:
+            store.verify_tree(inst.tree_sha256)
         return
     if tree is None:
         return
@@ -1573,15 +1833,13 @@ def _prepare_content(
         if parent and parent.enabled:
             graph = store.get_blob(parent.config_digest).get("bindings")
             if graph:
-                _, files = store.read_verified_tree(tree)
-                recheck_bindings(parse_package_manifest(files), graph)
+                recheck(tree, graph)
         return
     for key in op.get("preserved_workdirs", ()):
         store.get_blob(state.activations[key][plan.plugin_id].config_digest)
     snapshot = op.get("config_snapshot")
     if isinstance(snapshot, dict) and (graph := snapshot.get("bindings")):
-        _, files = store.read_verified_tree(tree)
-        recheck_bindings(parse_package_manifest(files), graph)
+        recheck(tree, graph)
     digest = op.get("config_digest")
     if (
         not isinstance(snapshot, dict)
@@ -1709,6 +1967,7 @@ __all__ = [
     "plan_configure",
     "plan_disable",
     "plan_enable",
+    "plan_fetched_install",
     "plan_install",
     "plan_rollback",
     "plan_uninstall",

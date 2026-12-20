@@ -44,7 +44,7 @@ from chrys.service.plugins.scope import (
 from chrys.service.plugins.store import ensure_owner_dir, plugins_root_dir
 
 HOST_WRITE_CAPABILITIES: Final[frozenset[str]] = frozenset(
-    {"core_v1", "skill_text", "shortcut_text", "inherited_selection", "bindings"}
+    {"core_v1", "skill_text", "shortcut_text", "inherited_selection", "bindings", "bundle_sharing"}
 )
 _MAX_STATE_BYTES: Final = 16 * 1024 * 1024
 _MAX_RECEIPTS: Final = 100
@@ -200,6 +200,7 @@ class ActivationRecord:
     selected_roots: tuple[str, ...] = ()
     excluded_roots: tuple[str, ...] = ()
     selection_inherited: bool = False
+    explicit_empty_selection: bool = False
     settings_overrides: dict[str, Any] = field(default_factory=dict)
     choices: Choices = field(default_factory=Choices)
     has_bindings: bool = False
@@ -212,7 +213,11 @@ class ActivationRecord:
     @property
     def has_local_selection(self) -> bool:
         """Roots captured for a settings grant do not express a workdir selection."""
-        return bool(self.excluded_roots or (self.selected_roots and not self.selection_inherited))
+        return bool(
+            self.excluded_roots
+            or self.explicit_empty_selection
+            or (self.selected_roots and not self.selection_inherited)
+        )
 
     @property
     def has_choices(self) -> bool:
@@ -244,6 +249,7 @@ class ActivationRecord:
             "selected_roots": list(self.selected_roots),
             "excluded_roots": list(self.excluded_roots),
             "selection_inherited": self.selection_inherited,
+            **({"explicit_empty_selection": True} if self.explicit_empty_selection else {}),
             "settings_overrides": dict(self.settings_overrides),
             "choices": self.choices.to_dict(),
             "has_bindings": self.has_bindings,
@@ -267,6 +273,7 @@ class ActivationRecord:
             activation_generation=_generation(data.get("activation_generation", 1)),
             selected_roots=_roots(data, "selected_roots"),
             excluded_roots=_roots(data, "excluded_roots"),
+            explicit_empty_selection="explicit_empty_selection" in data and _boolean(data, "explicit_empty_selection"),
             # Older snapshots cannot distinguish copied roots from explicit choices.
             selection_inherited=_boolean(data, "selection_inherited") if "selection_inherited" in data else False,
             settings_overrides=dict(overrides),
@@ -422,6 +429,10 @@ class PluginState:
             raise StateError("The registered directory identity has changed.", code="workdir_entity_mismatch")
         return existing
 
+    def installed_origins(self, scope: str) -> set[CanonicalOrigin]:
+        """Protect sources in both layers, including inactive and shadowed installations."""
+        return {inst.origin for key in {scope, USER_SCOPE_KEY} for inst in self.installations.get(key, {}).values()}
+
     def scope_is_live(self, scope: ScopeEntity) -> bool:
         """A registered ID remains manageable after its physical directory disappears."""
         if scope.kind == "user":
@@ -460,6 +471,16 @@ class PluginState:
             required.add("bindings")
         else:
             required.discard("bindings")
+        if any(
+            i.origin.carrier == "offline" for installs in self.installations.values() for i in installs.values()
+        ) or any(
+            a.explicit_empty_selection or (a.selection_inherited and not a.has_choices)
+            for acts in self.activations.values()
+            for a in acts.values()
+        ):
+            required.add("bundle_sharing")
+        else:
+            required.discard("bundle_sharing")
         return required
 
     def to_dict(self) -> dict[str, Any]:
@@ -526,7 +547,7 @@ class PluginState:
                     sk == USER_SCOPE_KEY
                     or pid in installations.get(sk, {})
                     or not act.inherited_origin
-                    or (not act.settings_overrides and act.choices.empty)
+                    or (not act.settings_overrides and act.choices.empty and not act.has_bindings)
                     or act.excluded_roots
                 ):
                     raise StateCorruptionError("Invalid inherited workdir selection.")

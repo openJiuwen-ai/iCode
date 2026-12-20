@@ -27,6 +27,7 @@ from chrys.service.plugins.plan import (
     read_plan_file,
     write_plan_file,
 )
+from chrys.service.plugins.sharing import PROJECT_FILE, export_plugin, verify_origin
 from chrys.service.plugins.sources import FetchedSource, fetch_source
 from chrys.service.plugins.state import load_state, recover_corrupted_state
 from chrys.service.plugins.store import validate_export_path
@@ -140,7 +141,7 @@ def _show_plan(plan: PlanDocument) -> None:
             sys.stdout.write("  Save settings without enabling the plugin here.\n")
         elif op.get("enabled") is False:
             sys.stdout.write("  Leave the target installation inactive.\n")
-        elif op.get("enabled"):
+        if op.get("selected_roots"):
             selection = "inherited selection" if op.get("selection_inherited") else "selected components"
             sys.stdout.write(f"  {selection}: {', '.join(op['selected_roots'])}\n")
         if changed := op.get("changed_settings"):
@@ -154,9 +155,15 @@ def _show_plan(plan: PlanDocument) -> None:
                 sys.stdout.write(f"  remove {kind}: {', '.join(removed)}\n")
         if bindings := PluginSummary().bindings(op, plan.plugin_id):
             sys.stdout.write(bindings.plain + "\n")
+    providers = (op or {}).get("config_snapshot", {}).get("bindings", {}).get("providers", {})
     for grant in plan.grants_to_issue:
-        component = grant["component_ref"]["component_id"]
-        sys.stdout.write(f"  grant: {component} from {grant['origin']!r} at {grant['revision']!r}\n")
+        ref = grant["component_ref"]
+        component = ref["component_id"]
+        source = grant
+        if ref["plugin_id"] != plan.plugin_id:
+            component = f"{ref['plugin_id']}:{component}"
+            source = providers[ref["plugin_id"]]["authorization"]
+        sys.stdout.write(f"  grant: {component} from {source['origin']!r} at {source['revision']!r}\n")
     _show_diagnostics(plan.diagnostics)
 
 
@@ -248,6 +255,8 @@ def _show_plugins(config_dir: Path, args: argparse.Namespace, *, as_json: bool) 
             if act and act.settings_overrides:
                 sys.stdout.write(f"  local settings: {', '.join(sorted(act.settings_overrides))}\n")
     if not detail:
+        if listing.data.get("project_suggestions"):
+            sys.stdout.write(f"Project suggestions in {PROJECT_FILE}. Review before running plugin import.\n")
         _show_diagnostics(listing.diagnostics)
         if not listing.entries:
             sys.stdout.write("No plugins installed.\n")
@@ -314,6 +323,42 @@ def main(argv: list[str] | None = None) -> int:
                     f"(tree={fetched.tree.tree_sha256[:12]}, files={len(fetched.tree.entries)})\n"
                 )
                 _show_diagnostics(fetched.diagnostics)
+            return 0
+
+        if cmd in ("export", "verify"):
+            cwd = None if args.scope == "user" else _resolve_primary_cwd(args)
+            if cmd == "export":
+                result = export_plugin(
+                    config_dir,
+                    args.plugin_id,
+                    Path(args.out).expanduser(),
+                    scope=args.scope or "workdir",
+                    primary_cwd=cwd,
+                    settings=args.setting,
+                    offline=args.offline,
+                )
+                if as_json:
+                    _write_json(result)
+                else:
+                    sys.stdout.write(
+                        f"Exported to {result['output']!r}\nImport order: {', '.join(result['import_order'])}\n"
+                        f"  transport_sha256: {result['transport_sha256']}\n"
+                    )
+            else:
+                result = verify_origin(
+                    config_dir,
+                    args.plugin_id,
+                    scope=args.scope or "workdir",
+                    primary_cwd=cwd,
+                    source=args.source,
+                    subdir=args.subdir,
+                )
+                if as_json:
+                    _write_json(result)
+                else:
+                    sys.stdout.write(
+                        f"Verified {args.plugin_id} at {result['revision']}. Offline data and bindings are unchanged.\n"
+                    )
             return 0
 
         if cmd == "pack":
@@ -436,6 +481,15 @@ def main(argv: list[str] | None = None) -> int:
         plan, fetched = preview_change(config_dir, args, scope, primary_cwd)
 
         if cmd == "plan" or args.out is not None:
+            if cmd == "import":
+                document = (
+                    Path(args.document).expanduser()
+                    if args.document is not None
+                    else Path(plan.scope_entity.primary_cwd) / PROJECT_FILE
+                )
+                validate_export_path(
+                    config_dir, Path(args.out).expanduser(), CanonicalOrigin("zip", str(document.resolve()))
+                )
             write_plan_file(
                 config_dir, plan, Path(args.out).expanduser() if args.out is not None else None, fetched_source=fetched
             )

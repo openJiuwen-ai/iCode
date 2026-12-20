@@ -93,7 +93,7 @@ class PromptShortcut:
     agent: str = ""
     model: str = ""
     plugin_pin: ManagedComponentPin | None = None
-    uses: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    uses: tuple[tuple[str, str, tuple[str, ...]], ...] = ()
 
 
 def global_shortcuts_dir(config_dir: Path) -> Path:

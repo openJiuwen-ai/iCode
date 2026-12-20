@@ -311,8 +311,9 @@ class BoundExtension:
 
         return RuntimeExtensionDetails(
             observers=observer_events(self.runtime.observers) if self.runtime else [],
-            runtime="build" if self.runtime and self.runtime.declaration else "",
+            runtime=self.runtime.declaration.scope if self.runtime and self.runtime.declaration else "",
             binding_id=self.managed.binding if self.managed else None,
+            instance_id=self.managed.instance_id if self.managed else "",
             uses_model=self.managed.uses_model if self.managed else None,
             tools=[tool.name for tool in self.tools],
             contexts=[context.declaration.name for context in self.contexts],
@@ -328,6 +329,8 @@ def bind_extension(
     fields = _context_fields(extension_id, build, managed)
     runtime = None
     factory = extension.runtime_factory
+    if factory and factory.scope == "session" and (not managed or extension.observers):
+        raise ValueError("Session runtimes require a managed extension without observers.")
     if factory is not None or extension.observers:
         runtime = BoundRuntime(
             extension_id,
@@ -339,6 +342,8 @@ def bind_extension(
             ),
             tool_names=tuple(tool.name for tool in extension.tools),
             authorization=managed.authorization if managed else "",
+            session_key=managed.session_key if managed else "",
+            resource_id=f"{managed.slug}:{managed.instance_id}" if managed and managed.session_key else "",
         )
 
     def invocation_fields() -> dict[str, Any]:
@@ -403,6 +408,7 @@ def _context_fields(extension_id: str, build: ToolBuild, managed: ManagedExtensi
     return {
         "binding_id": managed.binding if managed else None,
         "settings": managed.settings if managed else {},
+        "_resources": managed.resources if managed else {},
         "inputs": managed.inputs if managed else {},
         "data_format": managed.data_format if managed else None,
         "_uses_model": managed.uses_model if managed else True,
