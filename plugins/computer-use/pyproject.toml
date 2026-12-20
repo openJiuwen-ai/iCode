@@ -1,0 +1,35 @@
+[project]
+name = "icode-computer-use"
+version = "0.1.0"
+description = "Pure-plugin OS desktop automation extension for iCode with 7 strongly-typed tools, compact UIA/AX observation, and single-file native helper."
+requires-python = ">=3.14"
+dependencies = []
+
+[project.entry-points."chrys.extensions"]
+computer = "icode_computer_use:extension"
+
+[project.scripts]
+icode-cua-setup = "icode_computer_use.setup_cli:main"
+
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["bundle/icode_computer_use"]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["bundle", "scripts"]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 120
+target-version = "py314"

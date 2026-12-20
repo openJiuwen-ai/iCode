@@ -189,6 +189,26 @@ bindings:
 
 给工作流中的原生 Code 节点挂载 MCP 时用 `--consumer workflow:Code`。单独的 `--consumer Code` 只影响聊天。插件 Agent 在清单中声明的可选 MCP 服务或扩展，即使在聊天中显式挂载，在工作流中仍然可选。Agent 启用插件 MCP 后，该 Agent 已启用的所有 MCP 服务不能重名。同一 Agent 下，插件扩展导出的工具名不能重复，也不能与 iCode 保留名称、已注册的子代理或已启用的 Web 工具重名。iCode 在执行首个节点前检查这些名称及插件模型和 MCP 服务所需的凭据。原生扩展的工具名在 Agent 加载扩展时检查，MCP 工具名在连接服务后检查。
 
+## 给 Code 接入 Computer Use
+
+Computer Use 可在 Windows 10 或 11 上读取窗口并操作桌面。请先审查 Python 包和原生助手源码。ZIP 只包含 Python 扩展。准备好 Rust 和 MSVC 工具链后，用 PowerShell 7.3 或更高版本构建助手并绑定绝对路径。路径绑定不会锁定文件内容，请只使用可信且受保护的可执行文件，防止文件被替换。在源码仓库根目录执行以下命令。
+
+```powershell
+icode plugin validate ./plugins/computer-use/bundle
+icode plugin pack ./plugins/computer-use/bundle --out ./computer-use.icode-plugin.zip
+icode plugin inspect ./computer-use.icode-plugin.zip
+icode plugin install ./computer-use.icode-plugin.zip --scope workdir --inactive
+uv run cargo build --locked --release --manifest-path plugins/computer-use/native/cua-helper/Cargo.toml
+$helper = (Resolve-Path ./plugins/computer-use/native/cua-helper/target/release/icode-cua-helper.exe).Path
+$inputRef = 'helper=' + (ConvertTo-Json -Compress -InputObject $helper)
+icode plugin configure icode/computer-use --scope workdir --consumer Code --attach extensions=extension/computer --bind-input $inputRef
+icode plugin show icode/computer-use --scope workdir
+```
+
+在此目录重新加载 iCode。挂载只对 Code 主对话生效。可让 Code 用 `computer_list_apps` 列出窗口，再用 `computer_observe` 的 `ui_tree` 模式查看指定窗口。请审查输入、应用操作和剪贴板请求。最后用 `computer_close` 释放桌面。
+
+截图保存在本地，可能含有敏感信息。若还需要直接发送给视觉模型，执行 `icode plugin configure icode/computer-use --scope workdir --set inline_screenshots=true` 后重新加载。请先关闭工具，再执行 `icode plugin disable icode/computer-use --scope workdir` 停用插件。
+
 ## 管理与验证
 
 在 TUI 中输入 `/plugins` 查看插件，输入 `/plugins show acme/review-kit` 查看设置与绑定。用 `/plugins plan ./review-kit --scope workdir` 预览安装计划。要安装时，用 `/plugins install ./review-kit --scope workdir` 核对并确认。预览会标出允许调用当前模型的扩展。

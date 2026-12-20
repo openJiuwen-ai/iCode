@@ -189,6 +189,26 @@ After installation, run `icode workflow list` to find the qualified name. Run `i
 
 To attach MCP to the native Code agent in workflow nodes, use `--consumer workflow:Code`. The selector `--consumer Code` applies only to chat. Attaching an optional MCP server or extension to a plugin agent in chat keeps it optional in workflows. When an agent uses a plugin MCP server, its enabled MCP servers must have distinct names. Plugin extensions on the same agent must use distinct tool names and avoid iCode’s reserved names, registered sub-agents and active web tools. Before running the first node, iCode checks these names and the credentials required by plugin models and MCP servers. It checks native extension tool names when the agent loads the extensions, and MCP tool names when it connects to the servers.
 
+## Use Computer Use with Code
+
+On Windows 10 or 11, Computer Use can read windows and control the desktop. Review the Python package and the native helper source before proceeding. The ZIP contains the Python extension only. Build the helper with Rust and the MSVC toolchain, then bind its absolute path in PowerShell 7.3 or later. Only bind a trusted executable in a location protected from replacement. The path binding does not pin the binary contents. Run these commands from the source checkout root.
+
+```powershell
+icode plugin validate ./plugins/computer-use/bundle
+icode plugin pack ./plugins/computer-use/bundle --out ./computer-use.icode-plugin.zip
+icode plugin inspect ./computer-use.icode-plugin.zip
+icode plugin install ./computer-use.icode-plugin.zip --scope workdir --inactive
+uv run cargo build --locked --release --manifest-path plugins/computer-use/native/cua-helper/Cargo.toml
+$helper = (Resolve-Path ./plugins/computer-use/native/cua-helper/target/release/icode-cua-helper.exe).Path
+$inputRef = 'helper=' + (ConvertTo-Json -Compress -InputObject $helper)
+icode plugin configure icode/computer-use --scope workdir --consumer Code --attach extensions=extension/computer --bind-input $inputRef
+icode plugin show icode/computer-use --scope workdir
+```
+
+Reload iCode in this directory. The attachment applies only to Code chat. Ask Code to list windows with `computer_list_apps`, then inspect a specific window with `computer_observe` in `ui_tree` mode. Review requests to send input, change apps or use the clipboard. Run `computer_close` to release the desktop.
+
+Screenshots are saved locally. To also send them directly to a vision model, run `icode plugin configure icode/computer-use --scope workdir --set inline_screenshots=true` and reload. Screenshots can contain sensitive information. Close the tool before running `icode plugin disable icode/computer-use --scope workdir`.
+
 ## Manage and test plugins
 
 In the TUI, enter `/plugins` to list plugins or `/plugins show acme/review-kit` to inspect settings and bindings. Use `/plugins plan ./review-kit --scope workdir` to preview an installation. Use `/plugins install ./review-kit --scope workdir` to review and confirm it. The preview identifies extensions that can call the current model.
