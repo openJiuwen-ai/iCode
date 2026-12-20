@@ -1,7 +1,8 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+use super::before_input;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::Duration;
 
@@ -134,12 +135,7 @@ impl InputController {
     }
 
     fn check_interrupted(&self, cancel: &Arc<AtomicBool>) -> Result<(), HelperError> {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(HelperError::new(
-                "unavailable",
-                "Operation cancelled while executing.",
-            ));
-        }
+        before_input(cancel)?;
         if self.check_human_takeover() {
             return Err(HelperError::new(
                 "human_takeover",
@@ -149,8 +145,9 @@ impl InputController {
         Ok(())
     }
 
-    pub fn move_cursor(&mut self, x: i32, y: i32) -> Result<(), HelperError> {
+    pub fn move_cursor(&mut self, x: i32, y: i32, cancel: &AtomicBool) -> Result<(), HelperError> {
         self.pre_hid_check()?;
+        before_input(cancel)?;
         unsafe {
             SetCursorPos(x, y).map_err(|e| {
                 if e.code().0 as u32 == 0x8007_0005 {
@@ -174,14 +171,16 @@ impl InputController {
         y: i32,
         right: bool,
         double: bool,
+        cancel: &AtomicBool,
     ) -> Result<(), HelperError> {
-        self.move_cursor(x, y)?;
+        self.move_cursor(x, y, cancel)?;
         let count = if double { 2 } else { 1 };
         for i in 0..count {
             if i > 0 {
                 self.ensure_not_taken_over()?;
             }
             check_destination(hwnd, (x, y))?;
+            before_input(cancel)?;
             if right {
                 send_mouse(MOUSEEVENTF_RIGHTDOWN, 0)?;
                 self.held_right_mouse = true;
@@ -210,8 +209,9 @@ impl InputController {
         to_y: i32,
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), HelperError> {
-        self.move_cursor(x, y)?;
+        self.move_cursor(x, y, cancel)?;
         check_destination(hwnd, (x, y))?;
+        before_input(cancel)?;
         send_mouse(MOUSEEVENTF_LEFTDOWN, 0)?;
         self.held_left_mouse = true;
         self.record_synthetic_state();
@@ -223,7 +223,7 @@ impl InputController {
             }
             let ix = x + ((to_x - x) * i) / steps;
             let iy = y + ((to_y - y) * i) / steps;
-            self.move_cursor(ix, iy)?;
+            self.move_cursor(ix, iy, cancel)?;
             check_destination(hwnd, (ix, iy))?;
             thread::sleep(Duration::from_millis(12));
         }
@@ -239,9 +239,10 @@ impl InputController {
         direction: &str,
         amount: i32,
         at: Option<(i32, i32)>,
+        cancel: &AtomicBool,
     ) -> Result<(), HelperError> {
         if let Some((x, y)) = at {
-            self.move_cursor(x, y)?;
+            self.move_cursor(x, y, cancel)?;
         } else {
             self.pre_hid_check()?;
         }
@@ -249,6 +250,7 @@ impl InputController {
             .or_else(get_cursor_pos)
             .ok_or_else(|| HelperError::new("occluded", "Scroll target unavailable."))?;
         check_destination(hwnd, point)?;
+        before_input(cancel)?;
         let ticks = amount.clamp(1, 50) * WHEEL_DELTA;
         match direction {
             "up" => send_mouse(MOUSEEVENTF_WHEEL, ticks as u32)?,
@@ -277,12 +279,7 @@ impl InputController {
         for (chunk_idx, chunk) in units.chunks(TYPE_CHUNK_UNITS).enumerate() {
             if chunk_idx == 0 {
                 self.pre_hid_check()?;
-                if cancel.load(Ordering::SeqCst) {
-                    return Err(HelperError::new(
-                        "unavailable",
-                        "Operation cancelled while executing.",
-                    ));
-                }
+                before_input(cancel)?;
             } else {
                 self.check_interrupted(cancel)?;
             }
@@ -292,6 +289,7 @@ impl InputController {
                 batch.push(unicode_key_input(unit, false));
                 batch.push(unicode_key_input(unit, true));
             }
+            before_input(cancel)?;
             if let Err((sent, err)) = send_inputs_counted(&batch) {
                 if let Some(unpaired) = unpaired_unicode_unit(chunk, sent)
                     && send_inputs(&[unicode_key_input(unpaired, true)]).is_err()
@@ -309,6 +307,7 @@ impl InputController {
         &mut self,
         target: KeyboardTarget,
         combo: &str,
+        cancel: &AtomicBool,
     ) -> Result<(), HelperError> {
         self.pre_hid_check()?;
         let parts: Vec<&str> = combo
@@ -330,7 +329,7 @@ impl InputController {
                 let _ = self.release_held_inputs();
                 return Err(err);
             }
-            if let Err(err) = target.verify() {
+            if let Err(err) = target.verify().and_then(|_| before_input(cancel)) {
                 let _ = self.release_held_inputs();
                 return Err(err);
             }

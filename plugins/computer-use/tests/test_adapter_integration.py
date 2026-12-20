@@ -248,10 +248,12 @@ def _contains_key(obj: object, target_key: str) -> bool:
 async def test_real_host_bind_extension_schemas_kinds_and_error_egress(tmp_path: Path) -> None:
     """Bind the extension through iCode's real host ``bind_extension`` and verify schemas, kinds, approval, and error sanitization."""
     from chrys.foundation.config.settings import Settings
+    from chrys.foundation.models.invocations import InvocationOrigin
     from chrys.foundation.models.session_env import SessionEnvironment
     from chrys.foundation.platform import get_platform
     from chrys.foundation.tool_approval import declares_requires_approval
     from chrys.foundation.tool_kinds import get_tool_kind
+    from chrys.service.extension_runtime import ExtensionScope, current_extension_scope
     from chrys.service.extensions import bind_extension
     from chrys.service.profiles.agents.schema import ToolsConfig
     from chrys.service.tools.packs import ToolBuild
@@ -296,19 +298,21 @@ async def test_real_host_bind_extension_schemas_kinds_and_error_egress(tmp_path:
 
     # Verify error egress closure through the real host binder!
     list_tool = by_name["computer_list_apps"]
-    out = await list_tool.func()
+    assert bound.runtime is not None
+    scope = ExtensionScope([bound.runtime], lambda _: ())
+    await scope.activate(InvocationOrigin("turn", "host-bind-sess", "turn-1", None))
+    try:
+        with current_extension_scope.set(scope):
+            out = await list_tool.func()
+    finally:
+        await scope.aclose()
+    assert not drv.is_open
     assert out.startswith("Error:")
     assert "sk-1234567890abcdef1234567890" not in out
     assert "mysecretjwt12345678" not in out
     assert "[REDACTED]" in out
     assert "\n[STATE]" not in out
     assert "\x1b" not in out
-
-    await computer_close(
-        ToolContext.for_testing(
-            tmp_path, data_dir=tmp_path / "data", session_id="host-bind-sess", invocation_type="turn"
-        )
-    )
 
 
 async def test_managed_binding_selects_helper_and_isolates_observations(tmp_path: Path) -> None:

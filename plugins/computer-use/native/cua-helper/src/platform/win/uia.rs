@@ -681,10 +681,15 @@ pub(super) fn checked(pattern: &IUIAutomationTogglePattern) -> Option<bool> {
 }
 
 /// A missing pattern permits fallback. Once called, a provider may have acted even on error.
-pub fn try_uia_invoke(stored: &StoredRef) -> Result<Option<&'static str>, HelperError> {
+pub fn try_uia_invoke(
+    stored: &StoredRef,
+    cancel: &AtomicBool,
+) -> Result<Option<&'static str>, HelperError> {
     let (action, result) = if let Some(button) = stored.invoke_pattern() {
+        super::before_input(cancel)?;
         ("uia_invoke", unsafe { button.Invoke() })
     } else if let Some(toggle) = stored.toggle_pattern() {
+        super::before_input(cancel)?;
         ("uia_toggle", unsafe { toggle.Toggle() })
     } else {
         let selection: windows::core::Result<IUIAutomationSelectionItemPattern> = unsafe {
@@ -693,6 +698,7 @@ pub fn try_uia_invoke(stored: &StoredRef) -> Result<Option<&'static str>, Helper
                 .GetCurrentPatternAs(access::UIA_SelectionItemPatternId)
         };
         let Ok(item) = selection else { return Ok(None) };
+        super::before_input(cancel)?;
         ("uia_select", unsafe { item.Select() })
     };
     result
@@ -721,6 +727,7 @@ pub fn set_checked(
         }
         let native = activate_button(stored, None, cancel)?;
         if !native {
+            super::before_input(cancel)?;
             toggle.Toggle().map_err(|_| uncertain_action())?;
         }
         if !super::polling::confirm(cancel, std::time::Duration::from_millis(500), || {
@@ -736,9 +743,36 @@ pub fn set_checked(
     }
 }
 
+fn commit_value(
+    cancel: &AtomicBool,
+    read_only: bool,
+    set: impl FnOnce() -> windows::core::Result<()>,
+) -> Result<(), HelperError> {
+    super::before_input(cancel)?;
+    if read_only {
+        return Err(HelperError::new("blocked", "The target is read-only."));
+    }
+    set().map_err(|_| uncertain_action())
+}
+
+#[test]
+fn cancellation_during_property_read_prevents_write() {
+    let cancel = AtomicBool::new(false);
+    let read_property = || {
+        cancel.store(true, Ordering::SeqCst);
+        false
+    };
+    assert!(commit_value(&cancel, read_property(), || panic!("unexpected write")).is_err());
+}
+
 /// Set or append text via UIA ``ValuePattern``.
 /// Fail-closed: if ``clear == false`` and existing ``CurrentValue`` cannot be read, returns Err instead of overwriting!
-pub fn try_uia_set_value(stored: &StoredRef, text: &str, clear: bool) -> Result<bool, HelperError> {
+pub fn try_uia_set_value(
+    stored: &StoredRef,
+    text: &str,
+    clear: bool,
+    cancel: &AtomicBool,
+) -> Result<bool, HelperError> {
     unsafe {
         let Some(vp) = stored.value_pattern() else {
             return Ok(false);
@@ -758,10 +792,11 @@ pub fn try_uia_set_value(stored: &StoredRef, text: &str, clear: bool) -> Result<
             format!("{existing}{text}")
         };
         let bstr = BSTR::from(target_text.as_str());
-        if vp.CurrentIsReadOnly().is_ok_and(|v| v.as_bool()) {
-            return Err(HelperError::new("blocked", "The target is read-only."));
-        }
-        vp.SetValue(&bstr).map_err(|_| uncertain_action())?;
+        commit_value(
+            cancel,
+            vp.CurrentIsReadOnly().is_ok_and(|v| v.as_bool()),
+            || vp.SetValue(&bstr),
+        )?;
         Ok(true)
     }
 }

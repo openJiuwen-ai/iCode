@@ -495,7 +495,19 @@ fn request_once(
     Ok(())
 }
 
-pub fn focus_hwnd_strict(hwnd: HWND, pid: u32, created: u64) -> Result<(), HelperError> {
+fn focus_sample(confirmed: bool, expired: bool) -> Result<bool, HelperError> {
+    if !confirmed && expired {
+        return Err(HelperError::new("occluded", FOCUS_REQUIRED));
+    }
+    Ok(confirmed)
+}
+
+pub fn focus_hwnd_strict(
+    hwnd: HWND,
+    pid: u32,
+    created: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), HelperError> {
     let deadline = Instant::now() + Duration::from_millis(250);
     let initial_tick = get_last_input_tick();
     let initial_foreground = foreground_hwnd();
@@ -524,8 +536,8 @@ pub fn focus_hwnd_strict(hwnd: HWND, pid: u32, created: u64) -> Result<(), Helpe
             ));
         }
         let active = foreground_hwnd();
-        if Instant::now() >= deadline
-            || !unsafe { IsWindowEnabled(hwnd) }.as_bool()
+        super::before_input(cancel)?;
+        if !unsafe { IsWindowEnabled(hwnd) }.as_bool()
             || (active.is_some() && active != initial_foreground && active != Some(hwnd))
         {
             return Err(HelperError::new("occluded", FOCUS_REQUIRED));
@@ -538,7 +550,10 @@ pub fn focus_hwnd_strict(hwnd: HWND, pid: u32, created: u64) -> Result<(), Helpe
         request_once(
             || {
                 verify()?;
-                Ok(!unsafe { IsIconic(hwnd) }.as_bool())
+                focus_sample(
+                    !unsafe { IsIconic(hwnd) }.as_bool(),
+                    Instant::now() >= deadline,
+                )
             },
             || unsafe {
                 let _ = ShowWindowAsync(hwnd, SW_RESTORE);
@@ -552,7 +567,7 @@ pub fn focus_hwnd_strict(hwnd: HWND, pid: u32, created: u64) -> Result<(), Helpe
             if unsafe { IsIconic(hwnd) }.as_bool() {
                 return Err(HelperError::new("occluded", FOCUS_REQUIRED));
             }
-            Ok(active)
+            focus_sample(active, Instant::now() >= deadline)
         },
         || unsafe {
             let _ = SetForegroundWindow(hwnd);
@@ -778,7 +793,7 @@ pub fn scrubbed_child_env_pairs(
 
 /// Spawn a detached GUI app strictly outside the helper's KILL_ON_JOB_CLOSE JobObject with scrubbed env.
 /// Never falls back into the kill-on-close Job and never relies on CreateProcess CWD search.
-pub fn launch_app(resolved_exe: &Path) -> Result<(), HelperError> {
+pub fn launch_app(resolved_exe: &Path) -> Result<std::process::Child, HelperError> {
     if !resolved_exe.is_absolute() || !resolved_exe.is_file() {
         return Err(HelperError::new(
             "bad_request",
@@ -801,8 +816,45 @@ pub fn launch_app(resolved_exe: &Path) -> Result<(), HelperError> {
                     "Failed to launch detached application {resolved_exe:?} outside helper Job: {e}"
                 ),
             )
+        })
+}
+
+// Writes need a non-null owner through CloseClipboard. Reads do not.
+struct ClipboardOwner(HWND);
+
+impl ClipboardOwner {
+    fn new() -> Result<Self, HelperError> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, HWND_MESSAGE};
+        use windows::core::w;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            )
+        }
+        .map_err(|e| {
+            HelperError::new("unavailable", format!("Cannot create clipboard owner: {e}"))
         })?;
-    Ok(())
+        Ok(Self(hwnd))
+    }
+}
+
+impl Drop for ClipboardOwner {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
+        }
+    }
 }
 
 struct ClipboardGuard;
@@ -839,7 +891,12 @@ pub fn read_clipboard_text() -> Result<(String, bool), HelperError> {
         let Ok(handle) = GetClipboardData(CF_UNICODETEXT) else {
             return Ok((String::new(), false));
         };
-        let hglobal = HGLOBAL(handle.0);
+        read_unicode(HGLOBAL(handle.0))
+    }
+}
+
+fn read_unicode(hglobal: HGLOBAL) -> Result<(String, bool), HelperError> {
+    unsafe {
         let max_units = GlobalSize(hglobal) / std::mem::size_of::<u16>();
         if max_units == 0 {
             return Ok((String::new(), false));
@@ -865,6 +922,27 @@ pub fn read_clipboard_text() -> Result<(String, bool), HelperError> {
 }
 
 pub fn write_clipboard_text(text: &str) -> Result<(), HelperError> {
+    publish_unicode(text, |owner, hmem| unsafe {
+        OpenClipboard(owner).map_err(|e| {
+            HelperError::new("unavailable", format!("Failed to open clipboard: {e}"))
+        })?;
+        let _guard = ClipboardGuard;
+        EmptyClipboard().map_err(|e| {
+            HelperError::new("unavailable", format!("Failed to empty clipboard: {e}"))
+        })?;
+        SetClipboardData(CF_UNICODETEXT, windows::Win32::Foundation::HANDLE(hmem.0)).map_err(
+            |e| HelperError::new("unavailable", format!("SetClipboardData failed: {e}")),
+        )?;
+        Ok(())
+    })
+}
+
+// The receiver takes ownership of the movable block only on success.
+// The window must survive through the receiver's CloseClipboard.
+fn publish_unicode(
+    text: &str,
+    publish: impl FnOnce(HWND, HGLOBAL) -> Result<(), HelperError>,
+) -> Result<(), HelperError> {
     let wide: Vec<u16> = OsStr::new(text)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -885,16 +963,8 @@ pub fn write_clipboard_text(text: &str) -> Result<(), HelperError> {
         std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
         let _ = GlobalUnlock(hmem);
 
-        OpenClipboard(None).map_err(|e| {
-            HelperError::new("unavailable", format!("Failed to open clipboard: {e}"))
-        })?;
-        let _guard = ClipboardGuard;
-        EmptyClipboard().map_err(|e| {
-            HelperError::new("unavailable", format!("Failed to empty clipboard: {e}"))
-        })?;
-        SetClipboardData(CF_UNICODETEXT, windows::Win32::Foundation::HANDLE(hmem.0)).map_err(
-            |e| HelperError::new("unavailable", format!("SetClipboardData failed: {e}")),
-        )?;
+        let owner = ClipboardOwner::new()?;
+        publish(owner.0, hmem)?;
         mem_guard.disarm();
         Ok(())
     }
@@ -903,6 +973,117 @@ pub fn write_clipboard_text(text: &str) -> Result<(), HelperError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unicode_replacement_transfers_real_memory_with_a_live_owner() {
+        let mut clipboard = GlobalAllocGuard(None);
+        for text in ["existing", "中文 — 🧭"] {
+            let mut hwnd = HWND::default();
+            publish_unicode(text, |owner, block| {
+                let mut pid = 0;
+                unsafe {
+                    GetWindowThreadProcessId(owner, Some(&mut pid));
+                }
+                assert_eq!(pid, std::process::id());
+                hwnd = owner;
+                clipboard = GlobalAllocGuard(Some(block));
+                Ok(())
+            })
+            .unwrap();
+            assert!(!unsafe { IsWindow(hwnd) }.as_bool());
+            assert_eq!(
+                read_unicode(clipboard.0.unwrap()).unwrap(),
+                (text.to_owned(), false)
+            );
+        }
+        assert!(
+            publish_unicode("rejected", |_, _| Err(HelperError::new(
+                "unavailable",
+                "busy"
+            )))
+            .is_err()
+        );
+        assert_eq!(read_unicode(clipboard.0.unwrap()).unwrap().0, "中文 — 🧭");
+    }
+
+    #[test]
+    #[ignore = "requires permission to create an isolated Windows window station"]
+    fn clipboard_roundtrip_on_private_station() {
+        use windows::Win32::System::StationsAndDesktops::{
+            CreateDesktopW, CreateWindowStationW, SetProcessWindowStation, SetThreadDesktop,
+        };
+        use windows::core::{HSTRING, PCWSTR, w};
+
+        // A window station owns its own clipboard. Only the isolated child may write.
+        const CHILD: &str = "ICODE_TEST_PRIVATE_STATION";
+        if std::env::var_os(CHILD).is_none() {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .arg("clipboard_roundtrip_on_private_station")
+                .arg("--ignored")
+                .arg("--nocapture")
+                .env(CHILD, "1")
+                .stdin(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        unsafe {
+            let name = HSTRING::from(format!("icode-test-{}", std::process::id()));
+            const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+            use windows::Win32::UI::WindowsAndMessaging::CWF_CREATE_ONLY;
+            let station = CreateWindowStationW(&name, CWF_CREATE_ONLY, MAXIMUM_ALLOWED, None)
+                .or_else(|_| {
+                    CreateWindowStationW(PCWSTR::null(), CWF_CREATE_ONLY, MAXIMUM_ALLOWED, None)
+                })
+                .unwrap();
+            SetProcessWindowStation(station).unwrap();
+            let desktop = CreateDesktopW(
+                w!("test"),
+                PCWSTR::null(),
+                None,
+                Default::default(),
+                MAXIMUM_ALLOWED,
+                None,
+            )
+            .unwrap();
+            SetThreadDesktop(desktop).unwrap();
+        }
+        for value in ["existing", "中文 — 🧭"] {
+            write_clipboard_text(value).unwrap();
+            assert_eq!(read_clipboard_text().unwrap(), (value.to_string(), false));
+        }
+    }
+
+    #[test]
+    fn final_sample_can_confirm_but_never_start_a_late_request() {
+        use std::cell::Cell;
+        for activation in [245, 251] {
+            let now = Cell::new(0);
+            let mut requests = 0;
+            let result = request_once(
+                || focus_sample(now.get() >= activation, now.get() >= 250),
+                || requests += 1,
+                || {
+                    now.set((now.get() + 15).min(250));
+                    true
+                },
+            );
+            assert_eq!(requests, 1);
+            assert_eq!(now.get(), 250);
+            if activation == 245 {
+                result.unwrap()
+            } else {
+                assert_eq!(result.unwrap_err().code, "occluded");
+            }
+        }
+        request_once(
+            || focus_sample(false, true),
+            || panic!("past deadline"),
+            || false,
+        )
+        .unwrap_err();
+    }
 
     #[test]
     fn focus_only_requests_missing_changes_and_accepts_delayed_confirmation() {

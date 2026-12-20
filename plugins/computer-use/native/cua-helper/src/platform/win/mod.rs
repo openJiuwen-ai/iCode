@@ -319,8 +319,35 @@ fn stop_reason_for_code(code: &str) -> &'static str {
     }
 }
 
-fn focus_element_strict(stored: &StoredRef, ref_id: &str) -> Result<(), HelperError> {
-    focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time)?;
+/// Check after blocking target queries. Cleanup/key-up must never use this gate.
+fn before_input(cancel: &AtomicBool) -> Result<(), HelperError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(HelperError::new(
+            "unavailable",
+            "Operation cancelled while executing.",
+        ));
+    }
+    Ok(())
+}
+
+fn clear_field(
+    cancel: &AtomicBool,
+    mut send: impl FnMut(&str) -> Result<(), HelperError>,
+) -> Result<(), HelperError> {
+    for key in ["ctrl+a", "backspace"] {
+        before_input(cancel)?;
+        send(key)?;
+    }
+    Ok(())
+}
+
+fn focus_element_strict(
+    stored: &StoredRef,
+    ref_id: &str,
+    cancel: &AtomicBool,
+) -> Result<(), HelperError> {
+    focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time, cancel)?;
+    before_input(cancel)?;
     if !try_uia_focus(stored) {
         return Err(HelperError::new(
             "occluded",
@@ -353,6 +380,37 @@ pub struct PlatformBackend {
     last_target_window: Option<WindowInfo>,
     policy: PolicyGuard,
     uia: UiaContext,
+}
+
+fn wait_for_launch(
+    before: &windows_util::WindowEnumResult,
+    pid: u32,
+    mut sample: impl FnMut() -> Option<windows_util::WindowEnumResult>,
+    mut pause: impl FnMut() -> bool,
+) -> Option<WindowInfo> {
+    if before.incomplete {
+        return None;
+    }
+    loop {
+        let current = sample()?;
+        if current.incomplete {
+            return None;
+        }
+        let mut candidates = current.windows.into_iter().filter(|w| {
+            w.pid == pid
+                && !before
+                    .windows
+                    .iter()
+                    .any(|old| old.window_id == w.window_id)
+        });
+        if let Some(window) = candidates.next() {
+            return (window.process_create_time != 0 && candidates.next().is_none())
+                .then_some(window);
+        }
+        if !pause() {
+            return None;
+        }
+    }
 }
 
 impl Drop for PlatformBackend {
@@ -814,7 +872,7 @@ impl PlatformBackend {
             "focus" => {
                 if !step.ref_id.is_empty() {
                     let stored = resolve_ref()?;
-                    focus_element_strict(stored, &step.ref_id).map_err(map_err)?;
+                    focus_element_strict(stored, &step.ref_id, cancel).map_err(map_err)?;
                     focused_target_hwnd = Some(stored.hwnd);
                 } else {
                     let windows = enumerate_windows();
@@ -826,7 +884,8 @@ impl PlatformBackend {
                     self.policy
                         .enforce_window(&info, allow_elevated)
                         .map_err(map_err)?;
-                    focus_hwnd_strict(hwnd, info.pid, info.process_create_time).map_err(map_err)?;
+                    focus_hwnd_strict(hwnd, info.pid, info.process_create_time, cancel)
+                        .map_err(map_err)?;
                     self.last_target_window = Some(info);
                     focused_target_hwnd = Some(hwnd);
                 }
@@ -863,7 +922,7 @@ impl PlatformBackend {
                     }
                     if !right
                         && !double
-                        && let Some(route) = try_uia_invoke(stored).map_err(map_err)?
+                        && let Some(route) = try_uia_invoke(stored, cancel).map_err(map_err)?
                     {
                         return Ok(success(route));
                     }
@@ -877,7 +936,7 @@ impl PlatformBackend {
                     let bounds = query_live_bounds(stored).map_err(map_err)?;
                     let cx = bounds.x + bounds.width / 2;
                     let cy = bounds.y + bounds.height / 2;
-                    focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time)
+                    focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time, cancel)
                         .map_err(map_err)?;
                     thread::sleep(Duration::from_millis(25));
                     if is_point_occluded(stored.hwnd, cx, cy) {
@@ -890,7 +949,7 @@ impl PlatformBackend {
                         ));
                     }
                     self.input
-                        .click(stored.hwnd, cx, cy, right, double)
+                        .click(stored.hwnd, cx, cy, right, double, cancel)
                         .map_err(map_err)?;
                 } else {
                     if block_system_input {
@@ -905,7 +964,7 @@ impl PlatformBackend {
                     );
                     check_point_policy(x, y)?;
                     self.input
-                        .click(raw_hwnd()?, x, y, right, double)
+                        .click(raw_hwnd()?, x, y, right, double, cancel)
                         .map_err(map_err)?;
                 }
             }
@@ -928,7 +987,7 @@ impl PlatformBackend {
                     check_point_policy(x, y)?;
                     (x, y)
                 };
-                self.input.move_cursor(x, y).map_err(map_err)?;
+                self.input.move_cursor(x, y, cancel).map_err(map_err)?;
             }
             "drag" => {
                 if block_system_input {
@@ -964,13 +1023,13 @@ impl PlatformBackend {
                     .ok_or_else(|| make_err("blocked", "Cannot verify the scroll point."))?;
                 check_point_policy(x, y)?;
                 self.input
-                    .scroll(raw_hwnd()?, &step.direction, step.amount, at)
+                    .scroll(raw_hwnd()?, &step.direction, step.amount, at, cancel)
                     .map_err(map_err)?;
             }
             "type" => {
                 let keyboard = if !step.ref_id.is_empty() {
                     let stored = resolve_ref()?;
-                    if try_uia_set_value(stored, &step.text, step.clear).map_err(map_err)? {
+                    if try_uia_set_value(stored, &step.text, step.clear, cancel).map_err(map_err)? {
                         return Ok(success("uia_value"));
                     }
                     if block_system_input {
@@ -984,7 +1043,7 @@ impl PlatformBackend {
                     let b = query_live_bounds(stored).map_err(map_err)?;
                     let cx = b.x + b.width / 2;
                     let cy = b.y + b.height / 2;
-                    focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time)
+                    focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time, cancel)
                         .map_err(map_err)?;
                     thread::sleep(Duration::from_millis(20));
                     if is_point_occluded(stored.hwnd, cx, cy) {
@@ -997,9 +1056,9 @@ impl PlatformBackend {
                         ));
                     }
                     self.input
-                        .click(stored.hwnd, cx, cy, false, false)
+                        .click(stored.hwnd, cx, cy, false, false, cancel)
                         .map_err(map_err)?;
-                    focus_element_strict(stored, &step.ref_id).map_err(map_err)?;
+                    focus_element_strict(stored, &step.ref_id, cancel).map_err(map_err)?;
                     KeyboardTarget::current(stored.hwnd).map_err(map_err)?
                 } else {
                     let keyboard =
@@ -1013,12 +1072,10 @@ impl PlatformBackend {
                     keyboard
                 };
                 if step.clear {
-                    self.input
-                        .send_key_combo(keyboard, "ctrl+a")
-                        .map_err(map_err)?;
-                    self.input
-                        .send_key_combo(keyboard, "backspace")
-                        .map_err(map_err)?;
+                    clear_field(cancel, |key| {
+                        self.input.send_key_combo(keyboard, key, cancel)
+                    })
+                    .map_err(map_err)?;
                 }
                 self.input
                     .type_unicode(keyboard, &step.text, cancel)
@@ -1035,7 +1092,7 @@ impl PlatformBackend {
                 let keyboard =
                     KeyboardTarget::from_frame(raw_hwnd()?, captured).map_err(map_err)?;
                 self.input
-                    .send_key_combo(keyboard, &step.key)
+                    .send_key_combo(keyboard, &step.key, cancel)
                     .map_err(map_err)?;
             }
             other => {
@@ -1491,15 +1548,44 @@ impl DesktopPlatform for PlatformBackend {
             let resolved_exe = resolve_trusted_windows_exe(target)?;
             self.policy
                 .check_app_token(&resolved_exe.to_string_lossy())?;
-            launch_app(&resolved_exe)?;
-            thread::sleep(Duration::from_millis(250));
-            let no_cancel = AtomicBool::new(false);
-            let (state, _) = self
-                .observe_state(&normalize_app_token(target), "", None, false, &no_cancel)
-                .unwrap_or_else(|_| (self.base_state(self.visible_windows()), None));
+            let before = enumerate_windows_checked(true);
+            let mut child = launch_app(&resolved_exe)?;
+            self.view.invalidate();
+            self.last_target_window = None;
+            self.frame_pending = None;
+            self.watch = None;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            // A process handle keeps the launched PID reserved. Never infer a
+            // hand-off by name, foreground order, or a newly visible title.
+            let candidate = wait_for_launch(
+                &before,
+                child.id(),
+                || {
+                    let current = enumerate_windows_checked(true);
+                    matches!(child.try_wait(), Ok(None)).then_some(current)
+                },
+                || {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    thread::sleep(left.min(Duration::from_millis(50)));
+                    true
+                },
+            );
+            if let Some(target) = candidate
+                && let Ok((state, _)) =
+                    self.observe_state("", &target.window_id, None, true, &AtomicBool::new(false))
+                && state.target_window_id == target.window_id
+            {
+                return Ok(AppActionResult {
+                    state,
+                    warning: String::new(),
+                });
+            }
             return Ok(AppActionResult {
-                state,
-                warning: String::new(),
+                state: self.base_state(self.visible_windows()),
+                warning: "Application launch requested but target window unconfirmed. List windows and observe an explicit window_id before acting. Do not repeat the launch.".to_string(),
             });
         }
 
@@ -1517,7 +1603,12 @@ impl DesktopPlatform for PlatformBackend {
         };
         self.policy.enforce_window(&info, allow_elevated)?;
         if params.action == "focus" {
-            focus_hwnd_strict(hwnd, info.pid, info.process_create_time)?;
+            focus_hwnd_strict(
+                hwnd,
+                info.pid,
+                info.process_create_time,
+                &AtomicBool::new(false),
+            )?;
         } else {
             manage_hwnd(hwnd, &params.action)?;
             thread::sleep(Duration::from_millis(80));
@@ -1777,6 +1868,50 @@ mod tests {
         }
         assert!(guard.check_hotkey("ctrl+c").is_ok());
         assert!(guard.check_hotkey("ctrl+shift+s").is_ok());
+    }
+
+    #[test]
+    fn launch_requires_a_unique_new_window_owned_by_the_live_child() {
+        let snapshot = |rows: &[(u32, &str)]| windows_util::WindowEnumResult {
+            windows: rows
+                .iter()
+                .map(|&(pid, id)| WindowInfo {
+                    pid,
+                    window_id: id.to_string(),
+                    process_create_time: 1,
+                    process_name: "editor".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            incomplete: false,
+            unknown_rects: Vec::new(),
+        };
+        let before = snapshot(&[(1, "old")]);
+        let mut samples =
+            [snapshot(&[(1, "old")]), snapshot(&[(1, "old"), (2, "new")])].into_iter();
+        let selected = wait_for_launch(&before, 2, || samples.next(), || true).unwrap();
+        assert_eq!(selected.window_id, "new");
+        for windows in [
+            None,
+            Some(snapshot(&[(1, "old"), (1, "forwarded")])),
+            Some(snapshot(&[(2, "a"), (2, "b")])),
+        ] {
+            let mut next = windows;
+            assert!(wait_for_launch(&before, 2, || next.take(), || false).is_none());
+        }
+    }
+
+    #[test]
+    fn cancelled_selection_never_deletes_text() {
+        let cancel = AtomicBool::new(false);
+        let mut sent = Vec::new();
+        let result = clear_field(&cancel, |key| {
+            sent.push(key.to_owned());
+            cancel.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(sent, ["ctrl+a"]);
     }
 
     #[test]

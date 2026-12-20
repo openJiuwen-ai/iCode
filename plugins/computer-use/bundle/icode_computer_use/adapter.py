@@ -35,6 +35,7 @@ from .policy import (
     TOOL_SPECS,
     ComputerConfig,
     Owner,
+    OwnerKey,
     check_app_allowed,
     check_steps_policy,
     resolve_owner,
@@ -45,6 +46,22 @@ from .stages import prepare_actions
 from .verification import validate_expectations, verify_outcome
 
 extension = Extension()
+
+
+class _DesktopRuntime:
+    """The host owns this conversation's lifetime. The registry owns process exit and lease release."""
+
+    def __init__(self) -> None:
+        self.owners: set[OwnerKey] = set()
+
+    async def aclose(self) -> None:
+        while self.owners:
+            await registry.close(self.owners.pop())
+
+
+@extension.runtime
+async def desktop_runtime(ctx: ToolContext) -> _DesktopRuntime:
+    return _DesktopRuntime()
 
 
 def configure_driver_factory(factory: DriverFactory, config: ComputerConfig | None = None) -> None:
@@ -112,6 +129,8 @@ async def _gate[T](
     spec = TOOL_SPECS[name]
     with _tool_errors():
         owner = _owner(ctx)
+        if isinstance(ctx.runtime, _DesktopRuntime):
+            ctx.runtime.owners.add(owner.key)
         started = time.monotonic()
 
         async def _run(driver: p.ComputerDriver) -> tuple[T, float]:

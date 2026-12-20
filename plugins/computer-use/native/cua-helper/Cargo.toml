@@ -33,6 +33,9 @@ windows = { version = "=0.58.0", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "=0.58.0", features = ["Win32_System_StationsAndDesktops"] }
+
 [profile.release]
 opt-level = 2
 lto = "thin"

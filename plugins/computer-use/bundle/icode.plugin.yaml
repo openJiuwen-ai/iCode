@@ -15,6 +15,7 @@ components:
     settings: [inline_screenshots]
     inputs: [helper]
     exports:
+      runtime: build
       contexts: [computer_state]
       tools:
         - computer_list_apps
