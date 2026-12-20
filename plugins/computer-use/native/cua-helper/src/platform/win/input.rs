@@ -7,12 +7,10 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, HWND, POINT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-    MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3,
-    VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12, VK_HOME, VK_LEFT, VK_LWIN,
-    VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    self as keys, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 
@@ -488,79 +486,70 @@ fn send_mouse(flags: MOUSE_EVENT_FLAGS, data: u32) -> Result<(), HelperError> {
     send_inputs(&[input])
 }
 
-fn unicode_key_input(utf16_unit: u16, key_up: bool) -> INPUT {
-    let flags = if key_up {
-        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
-    } else {
-        KEYEVENTF_UNICODE
-    };
+fn keyboard_event(mut key: KEYBDINPUT, release: bool) -> INPUT {
+    if release {
+        key.dwFlags |= KEYEVENTF_KEYUP;
+    }
     INPUT {
         r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(0),
-                wScan: utf16_unit,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
+        Anonymous: INPUT_0 { ki: key },
     }
 }
 
-fn vk_input(vk: u16, key_up: bool) -> INPUT {
-    let flags = if key_up {
-        KEYEVENTF_KEYUP
-    } else {
-        Default::default()
-    };
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk),
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
+fn unicode_key_input(utf16_unit: u16, key_up: bool) -> INPUT {
+    keyboard_event(
+        KEYBDINPUT {
+            wScan: utf16_unit,
+            dwFlags: KEYEVENTF_UNICODE,
+            ..Default::default()
         },
-    }
+        key_up,
+    )
+}
+
+fn vk_input(vk: u16, key_up: bool) -> INPUT {
+    keyboard_event(
+        KEYBDINPUT {
+            wVk: VIRTUAL_KEY(vk),
+            ..Default::default()
+        },
+        key_up,
+    )
 }
 
 pub fn parse_vk(token: &str) -> Result<u16, HelperError> {
     let low = token.trim().to_lowercase();
     let vk: u16 = match low.as_str() {
-        "ctrl" | "control" | "ctl" => VK_CONTROL.0,
-        "alt" | "option" | "opt" => VK_MENU.0,
-        "shift" => VK_SHIFT.0,
-        "win" | "windows" | "super" | "meta" | "cmd" | "command" => VK_LWIN.0,
-        "enter" | "return" => VK_RETURN.0,
-        "tab" => VK_TAB.0,
-        "esc" | "escape" => VK_ESCAPE.0,
-        "space" => VK_SPACE.0,
-        "backspace" | "bs" => VK_BACK.0,
-        "delete" | "del" => VK_DELETE.0,
-        "home" => VK_HOME.0,
-        "end" => VK_END.0,
-        "pageup" | "pgup" => VK_PRIOR.0,
-        "pagedown" | "pgdn" => VK_NEXT.0,
-        "left" | "arrowleft" => VK_LEFT.0,
-        "right" | "arrowright" => VK_RIGHT.0,
-        "up" | "arrowup" => VK_UP.0,
-        "down" | "arrowdown" => VK_DOWN.0,
-        "f1" => VK_F1.0,
-        "f2" => VK_F2.0,
-        "f3" => VK_F3.0,
-        "f4" => VK_F4.0,
-        "f5" => VK_F5.0,
-        "f6" => VK_F6.0,
-        "f7" => VK_F7.0,
-        "f8" => VK_F8.0,
-        "f9" => VK_F9.0,
-        "f10" => VK_F10.0,
-        "f11" => VK_F11.0,
-        "f12" => VK_F12.0,
+        "ctrl" | "control" | "ctl" => keys::VK_CONTROL.0,
+        "alt" | "option" | "opt" => keys::VK_MENU.0,
+        "shift" => keys::VK_SHIFT.0,
+        "win" | "windows" | "super" | "meta" | "cmd" | "command" => keys::VK_LWIN.0,
+        "enter" | "return" => keys::VK_RETURN.0,
+        "tab" => keys::VK_TAB.0,
+        "esc" | "escape" => keys::VK_ESCAPE.0,
+        "space" => keys::VK_SPACE.0,
+        "backspace" | "bs" => keys::VK_BACK.0,
+        "delete" | "del" => keys::VK_DELETE.0,
+        "home" => keys::VK_HOME.0,
+        "end" => keys::VK_END.0,
+        "pageup" | "pgup" => keys::VK_PRIOR.0,
+        "pagedown" | "pgdn" => keys::VK_NEXT.0,
+        "left" | "arrowleft" => keys::VK_LEFT.0,
+        "right" | "arrowright" => keys::VK_RIGHT.0,
+        "up" | "arrowup" => keys::VK_UP.0,
+        "down" | "arrowdown" => keys::VK_DOWN.0,
+        "f1" => keys::VK_F1.0,
+        "f2" => keys::VK_F2.0,
+        "f3" => keys::VK_F3.0,
+        "f4" => keys::VK_F4.0,
+        "f5" => keys::VK_F5.0,
+        "f6" => keys::VK_F6.0,
+        "f7" => keys::VK_F7.0,
+        "f8" => keys::VK_F8.0,
+        "f9" => keys::VK_F9.0,
+        "f10" => keys::VK_F10.0,
+        "f11" => keys::VK_F11.0,
+        "f12" => keys::VK_F12.0,
         s if s.len() == 1 => {
             let b = s.as_bytes()[0];
             if b.is_ascii_alphanumeric() {
@@ -587,9 +576,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn key_release_preserves_the_encoding_and_identity() {
+        for up in [false, true] {
+            let release = if up {
+                KEYEVENTF_KEYUP
+            } else {
+                Default::default()
+            };
+            for (event, vk, scan, flags) in [
+                (
+                    vk_input(keys::VK_CONTROL.0, up),
+                    keys::VK_CONTROL.0,
+                    0,
+                    release,
+                ),
+                (
+                    unicode_key_input(0xd83d, up),
+                    0,
+                    0xd83d,
+                    KEYEVENTF_UNICODE | release,
+                ),
+            ] {
+                assert_eq!(event.r#type, INPUT_KEYBOARD);
+                let k = unsafe { event.Anonymous.ki };
+                assert_eq!((k.wVk.0, k.wScan, k.dwFlags), (vk, scan, flags));
+            }
+        }
+    }
+
+    #[test]
     fn os_modifier_aliases_all_map_to_vk_lwin() {
         for alias in ["win", "windows", "super", "meta", "cmd", "command"] {
-            assert_eq!(parse_vk(alias).unwrap(), VK_LWIN.0, "alias={alias}");
+            assert_eq!(parse_vk(alias).unwrap(), keys::VK_LWIN.0, "alias={alias}");
         }
         assert!(parse_vk("not_a_key").is_err());
     }

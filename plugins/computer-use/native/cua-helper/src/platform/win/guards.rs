@@ -5,11 +5,6 @@
 use super::uia::{PublishedView, StoredRef, verify_control};
 use crate::protocol::{HelperError, StepInput};
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::UI::Accessibility::{
-    IUIAutomationInvokePattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
-    UIA_InvokePatternId, UIA_TogglePatternId, UIA_ValuePatternId,
-};
-
 fn blocked() -> HelperError {
     HelperError::new(
         "blocked",
@@ -27,10 +22,7 @@ pub(super) fn invoke(
         return Err(blocked());
     }
     unsafe {
-        let invoke = button
-            .element
-            .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-            .map_err(|_| blocked())?;
+        let invoke = button.invoke_pattern().ok_or_else(blocked)?;
         for guard in &step.guards {
             let control = view.refs.get(&guard.reference).ok_or_else(blocked)?;
             if (button.hwnd, button.pid, button.process_create_time)
@@ -46,17 +38,17 @@ pub(super) fn invoke(
                 return Err(blocked());
             }
             let ok = match (&guard.value, guard.checked) {
-                (Some(expected), None)
-                    if el.CurrentIsPassword().is_ok_and(|flag| !flag.as_bool()) =>
-                {
-                    el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                        .and_then(|p| p.CurrentValue())
-                        .is_ok_and(|v| v == expected.as_str())
+                (Some(expected), None) => {
+                    if el.CurrentIsPassword().map_err(|_| blocked())?.as_bool() {
+                        return Err(blocked());
+                    }
+                    let pattern = control.value_pattern().ok_or_else(blocked)?;
+                    pattern.CurrentValue().map_err(|_| blocked())? == expected.as_str()
                 }
-                (None, Some(expected)) => el
-                    .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-                    .and_then(|p| p.CurrentToggleState())
-                    .is_ok_and(|state| state.0 == i32::from(expected)),
+                (None, Some(expected)) => {
+                    let pattern = control.toggle_pattern().ok_or_else(blocked)?;
+                    super::uia::checked(&pattern) == Some(expected)
+                }
                 _ => false,
             };
             if !ok {

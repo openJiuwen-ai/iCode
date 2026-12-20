@@ -8,20 +8,9 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+    self as access, CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
     IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
-    IUIAutomationValuePattern, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
-    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId,
-    UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId,
-    UIA_IsValuePatternAvailablePropertyId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_RadioButtonControlTypeId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
-    UIA_ToggleToggleStatePropertyId, UIA_TreeItemControlTypeId, UIA_ValueIsReadOnlyPropertyId,
-    UIA_ValuePatternId, UIA_ValueValuePropertyId, UIA_WindowControlTypeId,
+    IUIAutomationValuePattern,
 };
 use windows::core::BSTR;
 
@@ -200,7 +189,7 @@ impl UiaContext {
             })?;
             // Security-critical properties MUST register in cache_req (fail-closed on IsPassword).
             cache_req
-                .AddProperty(UIA_IsPasswordPropertyId)
+                .AddProperty(access::UIA_IsPasswordPropertyId)
                 .map_err(|e| {
                     HelperError::new(
                         "unavailable",
@@ -209,20 +198,20 @@ impl UiaContext {
                 })?;
             for prop in [
                 windows::Win32::UI::Accessibility::UIA_NativeWindowHandlePropertyId,
-                UIA_ControlTypePropertyId,
-                UIA_NamePropertyId,
-                UIA_BoundingRectanglePropertyId,
-                UIA_IsOffscreenPropertyId,
-                UIA_IsEnabledPropertyId,
-                UIA_HasKeyboardFocusPropertyId,
-                UIA_ValueValuePropertyId,
-                UIA_ToggleToggleStatePropertyId,
-                UIA_SelectionItemIsSelectedPropertyId,
-                UIA_ValueIsReadOnlyPropertyId,
-                UIA_IsInvokePatternAvailablePropertyId,
-                UIA_IsValuePatternAvailablePropertyId,
-                UIA_IsTogglePatternAvailablePropertyId,
-                UIA_IsSelectionItemPatternAvailablePropertyId,
+                access::UIA_ControlTypePropertyId,
+                access::UIA_NamePropertyId,
+                access::UIA_BoundingRectanglePropertyId,
+                access::UIA_IsOffscreenPropertyId,
+                access::UIA_IsEnabledPropertyId,
+                access::UIA_HasKeyboardFocusPropertyId,
+                access::UIA_ValueValuePropertyId,
+                access::UIA_ToggleToggleStatePropertyId,
+                access::UIA_SelectionItemIsSelectedPropertyId,
+                access::UIA_ValueIsReadOnlyPropertyId,
+                access::UIA_IsInvokePatternAvailablePropertyId,
+                access::UIA_IsValuePatternAvailablePropertyId,
+                access::UIA_IsTogglePatternAvailablePropertyId,
+                access::UIA_IsSelectionItemPatternAvailablePropertyId,
             ] {
                 let _ = cache_req.AddProperty(prop);
             }
@@ -411,17 +400,17 @@ impl UiaContext {
             let Ok(ctrl_type) = el.CachedControlType() else {
                 return false;
             };
-            let has_value = Self::cached_bool(el, UIA_IsValuePatternAvailablePropertyId);
+            let has_value = Self::cached_bool(el, access::UIA_IsValuePatternAvailablePropertyId);
             let has_any_pattern = has_value
-                || Self::cached_bool(el, UIA_IsInvokePatternAvailablePropertyId)
-                || Self::cached_bool(el, UIA_IsTogglePatternAvailablePropertyId)
-                || Self::cached_bool(el, UIA_IsSelectionItemPatternAvailablePropertyId);
+                || Self::cached_bool(el, access::UIA_IsInvokePatternAvailablePropertyId)
+                || Self::cached_bool(el, access::UIA_IsTogglePatternAvailablePropertyId)
+                || Self::cached_bool(el, access::UIA_IsSelectionItemPatternAvailablePropertyId);
             let is_password = matches!(el.CachedIsPassword(), Ok(b) if b.as_bool());
             is_structural_wrapper(ctrl_type.0, has_any_pattern, is_password, has_children)
         }
     }
 
-    unsafe fn cached_bool(el: &IUIAutomationElement, prop: UIA_PROPERTY_ID) -> bool {
+    unsafe fn cached_bool(el: &IUIAutomationElement, prop: access::UIA_PROPERTY_ID) -> bool {
         unsafe {
             el.GetCachedPropertyValue(prop)
                 .ok()
@@ -432,7 +421,9 @@ impl UiaContext {
 
     unsafe fn cached_value(el: &IUIAutomationElement) -> Option<String> {
         unsafe {
-            let value = el.GetCachedPropertyValue(UIA_ValueValuePropertyId).ok()?;
+            let value = el
+                .GetCachedPropertyValue(access::UIA_ValueValuePropertyId)
+                .ok()?;
             // Variant conversion can coerce missing data to an empty string.
             if value.as_raw().Anonymous.Anonymous.vt != windows::Win32::System::Variant::VT_BSTR.0 {
                 return None;
@@ -468,12 +459,12 @@ impl UiaContext {
             // Fail-closed password protection: expose ValuePattern ONLY when IsPassword is explicitly false.
             let explicitly_not_password = matches!(el.CachedIsPassword(), Ok(b) if !b.as_bool())
                 && matches!(
-                    el.GetCachedPropertyValue(UIA_IsPasswordPropertyId)
+                    el.GetCachedPropertyValue(access::UIA_IsPasswordPropertyId)
                         .ok()
                         .and_then(|v| bool::try_from(&v).ok()),
                     Some(false)
                 );
-            let has_value = Self::cached_bool(el, UIA_IsValuePatternAvailablePropertyId);
+            let has_value = Self::cached_bool(el, access::UIA_IsValuePatternAvailablePropertyId);
             let is_password = matches!(el.CachedIsPassword(), Ok(b) if b.as_bool())
                 || (has_value && !explicitly_not_password);
             let mut states = Vec::new();
@@ -527,19 +518,19 @@ impl UiaContext {
             }
 
             let mut patterns = Vec::new();
-            if Self::cached_bool(el, UIA_IsInvokePatternAvailablePropertyId) {
+            if Self::cached_bool(el, access::UIA_IsInvokePatternAvailablePropertyId) {
                 patterns.push("invoke".to_string());
             }
             if has_value {
                 patterns.push("value".to_string());
-                if Self::cached_bool(el, UIA_ValueIsReadOnlyPropertyId) {
+                if Self::cached_bool(el, access::UIA_ValueIsReadOnlyPropertyId) {
                     states.push("readonly".into());
                 }
             }
-            if Self::cached_bool(el, UIA_IsTogglePatternAvailablePropertyId) {
+            if Self::cached_bool(el, access::UIA_IsTogglePatternAvailablePropertyId) {
                 patterns.push("toggle".to_string());
                 let toggle = el
-                    .GetCachedPropertyValue(UIA_ToggleToggleStatePropertyId)
+                    .GetCachedPropertyValue(access::UIA_ToggleToggleStatePropertyId)
                     .ok()
                     .and_then(|v| i32::try_from(&v).ok());
                 states.push(
@@ -552,10 +543,10 @@ impl UiaContext {
                     .into(),
                 );
             }
-            if Self::cached_bool(el, UIA_IsSelectionItemPatternAvailablePropertyId) {
+            if Self::cached_bool(el, access::UIA_IsSelectionItemPatternAvailablePropertyId) {
                 patterns.push("select".to_string());
                 if let Some(selected) = el
-                    .GetCachedPropertyValue(UIA_SelectionItemIsSelectedPropertyId)
+                    .GetCachedPropertyValue(access::UIA_SelectionItemIsSelectedPropertyId)
                     .ok()
                     .and_then(|v| bool::try_from(&v).ok())
                 {
@@ -655,32 +646,58 @@ fn uncertain_action() -> HelperError {
     )
 }
 
+impl StoredRef {
+    pub(super) fn invoke_pattern(&self) -> Option<IUIAutomationInvokePattern> {
+        unsafe {
+            self.element
+                .GetCurrentPatternAs(access::UIA_InvokePatternId)
+                .ok()
+        }
+    }
+
+    pub(super) fn toggle_pattern(&self) -> Option<IUIAutomationTogglePattern> {
+        unsafe {
+            self.element
+                .GetCurrentPatternAs(access::UIA_TogglePatternId)
+                .ok()
+        }
+    }
+
+    pub(super) fn value_pattern(&self) -> Option<IUIAutomationValuePattern> {
+        unsafe {
+            self.element
+                .GetCurrentPatternAs(access::UIA_ValuePatternId)
+                .ok()
+        }
+    }
+}
+
+pub(super) fn checked(pattern: &IUIAutomationTogglePattern) -> Option<bool> {
+    match unsafe { pattern.CurrentToggleState() }.ok()? {
+        access::ToggleState_On => Some(true),
+        access::ToggleState_Off => Some(false),
+        _ => None,
+    }
+}
+
 /// A missing pattern permits fallback. Once called, a provider may have acted even on error.
 pub fn try_uia_invoke(stored: &StoredRef) -> Result<Option<&'static str>, HelperError> {
-    unsafe {
-        if let Ok(inv) = stored
-            .element
-            .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-        {
-            inv.Invoke().map_err(|_| uncertain_action())?;
-            return Ok(Some("uia_invoke"));
-        }
-        if let Ok(tog) = stored
-            .element
-            .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-        {
-            tog.Toggle().map_err(|_| uncertain_action())?;
-            return Ok(Some("uia_toggle"));
-        }
-        if let Ok(sel) = stored
-            .element
-            .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-        {
-            sel.Select().map_err(|_| uncertain_action())?;
-            return Ok(Some("uia_select"));
-        }
-        Ok(None)
-    }
+    let (action, result) = if let Some(button) = stored.invoke_pattern() {
+        ("uia_invoke", unsafe { button.Invoke() })
+    } else if let Some(toggle) = stored.toggle_pattern() {
+        ("uia_toggle", unsafe { toggle.Toggle() })
+    } else {
+        let selection: windows::core::Result<IUIAutomationSelectionItemPattern> = unsafe {
+            stored
+                .element
+                .GetCurrentPatternAs(access::UIA_SelectionItemPatternId)
+        };
+        let Ok(item) = selection else { return Ok(None) };
+        ("uia_select", unsafe { item.Select() })
+    };
+    result
+        .map(|()| Some(action))
+        .map_err(|_| uncertain_action())
 }
 
 pub fn set_checked(
@@ -689,22 +706,10 @@ pub fn set_checked(
     cancel: &AtomicBool,
 ) -> Result<&'static str, HelperError> {
     unsafe {
-        let toggle = stored
-            .element
-            .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-            .map_err(|_| {
-                HelperError::new("bad_request", "Control does not support TogglePattern.")
-            })?;
-        let read = || {
-            toggle
-                .CurrentToggleState()
-                .ok()
-                .and_then(|state| match state.0 {
-                    0 => Some(false),
-                    1 => Some(true),
-                    _ => None,
-                })
-        };
+        let toggle = stored.toggle_pattern().ok_or_else(|| {
+            HelperError::new("bad_request", "Control does not support TogglePattern.")
+        })?;
+        let read = || checked(&toggle);
         let current = read().ok_or_else(|| {
             HelperError::new(
                 "blocked",
@@ -735,10 +740,7 @@ pub fn set_checked(
 /// Fail-closed: if ``clear == false`` and existing ``CurrentValue`` cannot be read, returns Err instead of overwriting!
 pub fn try_uia_set_value(stored: &StoredRef, text: &str, clear: bool) -> Result<bool, HelperError> {
     unsafe {
-        let Ok(vp) = stored
-            .element
-            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-        else {
+        let Some(vp) = stored.value_pattern() else {
             return Ok(false);
         };
         let target_text = if clear {
@@ -771,18 +773,18 @@ pub fn try_uia_focus(stored: &StoredRef) -> bool {
 fn is_interactive_control(id: i32) -> bool {
     matches!(
         id,
-        x if x == UIA_ButtonControlTypeId.0
-            || x == UIA_EditControlTypeId.0
-            || x == UIA_CheckBoxControlTypeId.0
-            || x == UIA_ComboBoxControlTypeId.0
-            || x == UIA_HyperlinkControlTypeId.0
-            || x == UIA_ListItemControlTypeId.0
-            || x == UIA_MenuItemControlTypeId.0
-            || x == UIA_RadioButtonControlTypeId.0
-            || x == UIA_SliderControlTypeId.0
-            || x == UIA_TabItemControlTypeId.0
-            || x == UIA_TreeItemControlTypeId.0
-            || x == UIA_DocumentControlTypeId.0
+        x if x == access::UIA_ButtonControlTypeId.0
+            || x == access::UIA_EditControlTypeId.0
+            || x == access::UIA_CheckBoxControlTypeId.0
+            || x == access::UIA_ComboBoxControlTypeId.0
+            || x == access::UIA_HyperlinkControlTypeId.0
+            || x == access::UIA_ListItemControlTypeId.0
+            || x == access::UIA_MenuItemControlTypeId.0
+            || x == access::UIA_RadioButtonControlTypeId.0
+            || x == access::UIA_SliderControlTypeId.0
+            || x == access::UIA_TabItemControlTypeId.0
+            || x == access::UIA_TreeItemControlTypeId.0
+            || x == access::UIA_DocumentControlTypeId.0
     )
 }
 
@@ -796,26 +798,26 @@ fn is_structural_wrapper(
         && !has_any_pattern
         && !is_password
         && !is_interactive_control(ctrl_type)
-        && ctrl_type != UIA_TextControlTypeId.0
-        && ctrl_type != UIA_WindowControlTypeId.0
+        && ctrl_type != access::UIA_TextControlTypeId.0
+        && ctrl_type != access::UIA_WindowControlTypeId.0
 }
 
 fn control_type_label(id: i32) -> &'static str {
     match id {
-        x if x == UIA_ButtonControlTypeId.0 => "button",
-        x if x == UIA_EditControlTypeId.0 => "edit",
-        x if x == UIA_CheckBoxControlTypeId.0 => "checkbox",
-        x if x == UIA_ComboBoxControlTypeId.0 => "combobox",
-        x if x == UIA_HyperlinkControlTypeId.0 => "link",
-        x if x == UIA_ListItemControlTypeId.0 => "listitem",
-        x if x == UIA_MenuItemControlTypeId.0 => "menuitem",
-        x if x == UIA_RadioButtonControlTypeId.0 => "radio",
-        x if x == UIA_SliderControlTypeId.0 => "slider",
-        x if x == UIA_TabItemControlTypeId.0 => "tab",
-        x if x == UIA_TreeItemControlTypeId.0 => "treeitem",
-        x if x == UIA_DocumentControlTypeId.0 => "document",
-        x if x == UIA_TextControlTypeId.0 => "text",
-        x if x == UIA_WindowControlTypeId.0 => "window",
+        x if x == access::UIA_ButtonControlTypeId.0 => "button",
+        x if x == access::UIA_EditControlTypeId.0 => "edit",
+        x if x == access::UIA_CheckBoxControlTypeId.0 => "checkbox",
+        x if x == access::UIA_ComboBoxControlTypeId.0 => "combobox",
+        x if x == access::UIA_HyperlinkControlTypeId.0 => "link",
+        x if x == access::UIA_ListItemControlTypeId.0 => "listitem",
+        x if x == access::UIA_MenuItemControlTypeId.0 => "menuitem",
+        x if x == access::UIA_RadioButtonControlTypeId.0 => "radio",
+        x if x == access::UIA_SliderControlTypeId.0 => "slider",
+        x if x == access::UIA_TabItemControlTypeId.0 => "tab",
+        x if x == access::UIA_TreeItemControlTypeId.0 => "treeitem",
+        x if x == access::UIA_DocumentControlTypeId.0 => "document",
+        x if x == access::UIA_TextControlTypeId.0 => "text",
+        x if x == access::UIA_WindowControlTypeId.0 => "window",
         _ => "control",
     }
 }
@@ -963,37 +965,37 @@ mod tests {
 
         // Semantic controls (Document, Button, Edit, ListItem, Text, Window) are always preserved.
         assert!(!is_structural_wrapper(
-            UIA_DocumentControlTypeId.0,
+            access::UIA_DocumentControlTypeId.0,
             false,
             false,
             true
         ));
         assert!(!is_structural_wrapper(
-            UIA_ButtonControlTypeId.0,
+            access::UIA_ButtonControlTypeId.0,
             false,
             false,
             true
         ));
         assert!(!is_structural_wrapper(
-            UIA_EditControlTypeId.0,
+            access::UIA_EditControlTypeId.0,
             false,
             false,
             true
         ));
         assert!(!is_structural_wrapper(
-            UIA_ListItemControlTypeId.0,
+            access::UIA_ListItemControlTypeId.0,
             false,
             false,
             true
         ));
         assert!(!is_structural_wrapper(
-            UIA_TextControlTypeId.0,
+            access::UIA_TextControlTypeId.0,
             false,
             false,
             true
         ));
         assert!(!is_structural_wrapper(
-            UIA_WindowControlTypeId.0,
+            access::UIA_WindowControlTypeId.0,
             false,
             false,
             true

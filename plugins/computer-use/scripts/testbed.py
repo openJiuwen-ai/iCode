@@ -75,49 +75,51 @@ def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float, scenar
             ("lpszClassName", wintypes.LPCWSTR),
         ]
 
-    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    user32.DefWindowProcW.restype = LRESULT
-    user32.CreateWindowExW.argtypes = [
+    def api(name: str, result: Any, *args: Any) -> None:
+        func = getattr(user32, name)
+        func.argtypes = list(args)
+        func.restype = result
+
+    window = wintypes.HWND
+    message = (window, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    rect_args = (ctypes.c_int,) * 4
+    text = wintypes.LPCWSTR
+    flag = wintypes.BOOL
+    msg_ptr = ctypes.POINTER(wintypes.MSG)
+    api("DefWindowProcW", LRESULT, *message)
+    api("SendMessageW", LRESULT, *message)
+    api("RegisterClassW", wintypes.ATOM, ctypes.POINTER(WNDCLASSW))
+    api(
+        "CreateWindowExW",
+        window,
         wintypes.DWORD,
-        wintypes.LPCWSTR,
-        wintypes.LPCWSTR,
+        text,
+        text,
         wintypes.DWORD,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        wintypes.HWND,
+        *rect_args,
+        window,
         wintypes.HMENU,
         wintypes.HINSTANCE,
         wintypes.LPVOID,
-    ]
-    user32.CreateWindowExW.restype = wintypes.HWND
-    user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
-    user32.RegisterClassW.restype = wintypes.ATOM
-    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    user32.GetWindowTextW.restype = ctypes.c_int
-    user32.SetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
-    user32.SetWindowTextW.restype = wintypes.BOOL
-    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    user32.SendMessageW.restype = LRESULT
-    user32.SetFocus.argtypes = [wintypes.HWND]
-    user32.SetFocus.restype = wintypes.HWND
-    user32.GetFocus.restype = wintypes.HWND
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-    user32.GetWindowRect.restype = wintypes.BOOL
-    user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, wintypes.LPVOID]
-    user32.SetTimer.restype = ctypes.c_size_t
-    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.UpdateWindow.argtypes = [wintypes.HWND]
-    user32.EnableWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
-    user32.DestroyWindow.argtypes = [wintypes.HWND]
-    user32.PostQuitMessage.argtypes = [ctypes.c_int]
-    user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
-    user32.GetMessageW.restype = wintypes.BOOL
-    user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
-    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
-    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    )
+    api("GetWindowTextW", ctypes.c_int, window, wintypes.LPWSTR, ctypes.c_int)
+    api("SetWindowTextW", flag, window, text)
+    api("GetWindowRect", flag, window, ctypes.POINTER(wintypes.RECT))
+    api("MoveWindow", flag, window, *rect_args, flag)
+    api("SetFocus", window, window)
+    api("GetFocus", window)
+    api("GetForegroundWindow", window)
+    api("SetTimer", ctypes.c_size_t, window, ctypes.c_size_t, wintypes.UINT, wintypes.LPVOID)
+    api("KillTimer", flag, window, ctypes.c_size_t)
+    api("ShowWindow", flag, window, ctypes.c_int)
+    api("EnableWindow", flag, window, flag)
+    api("UpdateWindow", flag, window)
+    api("DestroyWindow", flag, window)
+    api("PostQuitMessage", None, ctypes.c_int)
+    api("GetMessageW", ctypes.c_int, msg_ptr, window, wintypes.UINT, wintypes.UINT)
+    api("TranslateMessage", flag, msg_ptr)
+    api("DispatchMessageW", LRESULT, msg_ptr)
+    kernel32.GetModuleHandleW.argtypes = [text]
     kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
     WS_OVERLAPPEDWINDOW = 0x00CF0000
@@ -308,7 +310,8 @@ def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float, scenar
     wc.hInstance = hinst
     wc.hbrBackground = wintypes.HBRUSH(COLOR_WINDOW + 1)
     wc.lpszClassName = cls_name
-    user32.RegisterClassW(ctypes.byref(wc))
+    if not user32.RegisterClassW(ctypes.byref(wc)):
+        raise ctypes.WinError(ctypes.get_last_error())
 
     hwnd = user32.CreateWindowExW(
         0,
@@ -324,6 +327,8 @@ def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float, scenar
         hinst,
         None,
     )
+    if not hwnd:
+        raise ctypes.WinError(ctypes.get_last_error())
     handles["main"] = hwnd
     state["hwnd"] = hwnd
     # Also spawn a visible 0x0 top-level helper window (mirrors Windows IME/CEF/tray helper windows)
@@ -400,7 +405,6 @@ def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float, scenar
     )
 
     if scenario in {"natural", "dynamic"}:
-        user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
         user32.SetWindowTextW(handles["status"], "Counter=0")
         if scenario in {"dynamic", "ambiguous"}:
             user32.CreateWindowExW(
@@ -418,30 +422,17 @@ def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float, scenar
                 None,
             )
     if scenario in {"orders", "natural", "dynamic"}:
-        user32.MoveWindow.argtypes = [
-            wintypes.HWND,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            wintypes.BOOL,
-        ]
-        user32.MoveWindow(hwnd, 120, 60, 610, 590, True)
-        for i in range(20):
-            user32.CreateWindowExW(
-                0,
-                "STATIC",
-                f"Warehouse {i + 1:02d} - ready",
-                WS_CHILD | WS_VISIBLE,
-                20 + 260 * (i % 2),
-                205 + 30 * (i // 2),
-                235,
-                25,
-                hwnd,
-                200 + i,
-                hinst,
-                None,
+        if not user32.MoveWindow(hwnd, 120, 60, 610, 590, True):
+            raise ctypes.WinError(ctypes.get_last_error())
+        for index in range(20):
+            row, column = divmod(index, 2)
+            label = f"Warehouse {index + 1:02d} - ready"
+            bounds = (20 + 260 * column, 205 + 30 * row, 235, 25)
+            child = user32.CreateWindowExW(
+                0, "STATIC", label, WS_CHILD | WS_VISIBLE, *bounds, hwnd, 200 + index, hinst, None
             )
+            if not child:
+                raise ctypes.WinError(ctypes.get_last_error())
     user32.ShowWindow(hwnd, 5)
     user32.UpdateWindow(hwnd)
     if timeout_s > 0:
@@ -449,11 +440,16 @@ def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float, scenar
     state["ready"] = True
     persist(hwnd)
 
-    msg = wintypes.MSG()
-    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-        user32.TranslateMessage(ctypes.byref(msg))
-        user32.DispatchMessageW(ctypes.byref(msg))
-    return 0
+    event = wintypes.MSG()
+    pointer = ctypes.byref(event)
+    while True:
+        status = user32.GetMessageW(pointer, None, 0, 0)
+        if status == -1:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not status:
+            return int(event.wParam)
+        user32.TranslateMessage(pointer)
+        user32.DispatchMessageW(pointer)
 
 
 def run_testbed(state_file: Path, *, title: str, timeout_s: float = 60.0, scenario: str = "normal") -> int:
