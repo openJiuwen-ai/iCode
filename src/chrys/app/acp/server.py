@@ -2681,7 +2681,7 @@ def _rollback_result_payload(event: RollbackResult) -> dict[str, Any]:
         # Files the rollback plan dropped, with a RollbackExclusionReason
         # value ("unrestorable" / "move_poisoned" / ...) — never silent.
         "exclusions": [{"path": path, "reason": reason} for path, reason in event.exclusions],
-        # Advisory repo-level notices (plan warnings), plain strings.
+        # Include recovery notices as well as plan advisories.
         "warnings": list(event.warnings),
     }
 

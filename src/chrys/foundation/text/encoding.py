@@ -34,7 +34,7 @@ _DETECT_TAIL_BYTES = 4  # Enough to complete any UTF-8 sequence that starts at t
 BytesLike = bytes | bytearray | memoryview
 
 # Byte values that are suspicious in text files (C0 controls minus common whitespace).
-_SUSPICIOUS_CTRL_BYTES = frozenset(set(range(32)) - {8, 9, 10, 12, 13})
+_SUSPICIOUS_CTRL_BYTES = bytes(i for i in range(32) if i not in (8, 9, 10, 12, 13))
 
 # Common binary file signatures.
 _BINARY_SIGNATURES = (
@@ -251,7 +251,7 @@ class EncodingDetector:
             return not any(_probe(sample, enc) for enc in ("utf-32-le", "utf-32-be", "utf-16-le", "utf-16-be"))
 
         # General control-character heuristic
-        non_text = sum(1 for b in sample if b in _SUSPICIOUS_CTRL_BYTES)
+        non_text = len(sample) - len(sample.translate(None, _SUSPICIOUS_CTRL_BYTES))
         return non_text > 0 and (non_text / len(sample)) > 0.30
 
     @staticmethod

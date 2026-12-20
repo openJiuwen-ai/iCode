@@ -16,6 +16,8 @@ from chrys.foundation.models.plugins import MANAGED_PLUGIN_BINDINGS_KEY, MANAGED
 from chrys.foundation.models.turns import is_continuation_message
 from chrys.foundation.util.lock import FileLock
 from chrys.foundation.util.session_ids import same_session_id
+from chrys.service.mutations.path_identity import ParentChain
+from chrys.service.mutations.tracker import CheckpointMoves, MutationTracker
 from chrys.service.session.history import SessionHistoryManager, shortcut_pin_from_contents
 from chrys.service.session.persistence import has_real_messages
 from chrys.service.state._session_files import (
@@ -64,8 +66,32 @@ class RollbackSnapshot:
 
     payload: str
     agent: SnapshotAgent | None
+    moves: CheckpointMoves
     turns: list[TurnRecord]
     """The registry as of that turn; empty when the snapshot predates the registry."""
+
+    def release_payload(
+        self, primary: Path, keys: list[str], parents: dict[tuple[int, int, str, float], ParentChain]
+    ) -> str:
+        """Under the write lock, preserve metadata edits but never patch another checkpoint."""
+        _, current = read_session_envelope(primary)
+        published = json.loads(self.payload)
+        if (
+            current is None
+            or current["meta"]["session_id"] != published["meta"]["session_id"]
+            or current["state"] != published["state"]
+        ):
+            raise ValueError("Rollback checkpoint changed during file restoration")
+        ledger = current["state"].get("chrys_mutations") or {}
+        for key in keys:
+            del ledger["snapshots"][key]["from_before_unbacked_move"]
+        if parents:
+            for turn in ledger.get("turns", []):
+                for index, row in enumerate(turn["mutations"]):
+                    occurrence = (turn["turn_id"], index, row["path"], row["timestamp"])
+                    if occurrence in parents:
+                        row["restored_parent"] = [list(pair) for pair in parents[occurrence]]
+        return dump_session_envelope(current)
 
 
 def rollback_snapshot_paths(session_dir: Path | None) -> list[Path]:
@@ -160,6 +186,7 @@ def read_rollback_snapshot(
     session_id: str,
     overlays: dict[str, str],
     *,
+    tracker: MutationTracker | None,
     managed_plugin_influence: bool = False,
 ) -> RollbackSnapshot | None:
     """Verify and prepare the exact bytes read under the publication lock."""
@@ -186,8 +213,11 @@ def read_rollback_snapshot(
         if added_boundary:
             # Preserve unknown fields on the original messages and envelope.
             state["messages"].append(serialize_message(history.messages[-1]))
+        snapshots = (state.get("chrys_mutations") or {}).get("snapshots")
+        moves = tracker.protect_checkpoint(target_turn, snapshots) if tracker and snapshots else CheckpointMoves()
         if (
-            added_boundary
+            moves.changed
+            or added_boundary
             or type(state.get("turn_counter")) is not int
             or state["turn_counter"] != target_turn
             or overlays
@@ -200,7 +230,7 @@ def read_rollback_snapshot(
             payload = dump_session_envelope(envelope)
         else:
             payload = raw.decode("utf-8")
-        return RollbackSnapshot(payload, _snapshot_agent(meta, state), turn_records(state))
+        return RollbackSnapshot(payload, _snapshot_agent(meta, state), moves, turn_records(state))
     except FileNotFoundError, NotADirectoryError:
         return None
     except (OSError, KeyError, ValueError, TypeError, AttributeError, RecursionError) as exc:

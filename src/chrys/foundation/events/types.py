@@ -352,6 +352,9 @@ class UserRollback(Event):
     discarding the turns).  Ignored when ``revert_changes`` is False.
     """
 
+    recovery_only: tuple[str, ...] = ()
+    """Picker exclusions whose recorded backups should survive history removal."""
+
     result: SessionTransitionResult | None = field(default=None, init=False, compare=False, repr=False)
 
 
@@ -1829,6 +1832,12 @@ class RollbackResult(Event):
     expected content.  Use ``bool(restore_results)`` to distinguish
     "revert was attempted" from "revert was skipped"."""
 
+    recovery_path: str = ""
+    """Versions saved outside the discarded session before rollback."""
+
+    swap_recovery_path: str = ""
+    """Additional originals retained when a temporary swap guard could not be cleared."""
+
     restore_results: list[RestoreResult] = field(default_factory=list)
     """Per-file :class:`chrys.service.mutations.types.RestoreResult`
     entries — one per path the rollback plan targeted.  The import is
@@ -1850,9 +1859,7 @@ class RollbackResult(Event):
     requested."""
 
     warnings: list[str] = field(default_factory=list)
-    """Advisory, repo-level notice strings attached to the rollback
-    plan (e.g. another chrys session has an active command in this
-    tree).  Per-path hazards are exclusions, never warnings."""
+    """Plan advisories, recovery locations and uncertain restoration outcomes."""
 
     untouched_paths: list[str] = field(default_factory=list)
     """Absolute plan paths the file restore never attempted."""

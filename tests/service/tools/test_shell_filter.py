@@ -1008,3 +1008,10 @@ def test_safe_readonly_rejects_printf_variable_assignment() -> None:
     assert not is_safe_readonly_command("printf -vPATH /tmp/evil && ls")
     assert not is_safe_readonly_command("printf $FMT PATH /tmp/evil")
     assert not is_safe_readonly_command('printf "$FMT" PATH /tmp/evil')
+
+
+def test_leading_ampersand_does_not_bypass_blacklist() -> None:
+    flt = ShellCommandFilter(blacklist=frozenset({"rm"}))
+    result = flt.validate("& rm -rf foo")
+    assert not result.allowed
+    assert "rm" in (result.reason or "")

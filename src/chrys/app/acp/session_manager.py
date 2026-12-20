@@ -1523,10 +1523,14 @@ class AcpSessionManager:
                             if str(sync_error)
                             else type(sync_error).__name__
                         )
-                        raise RuntimeError(
+                        detail = (
                             f"Rolled back to turn {rollback.target_turn}, "
                             f"but failed to synchronize rollback state: {sync_detail}"
-                        ) from sync_error
+                        )
+                        # The rollback_result notification itself may have failed.
+                        if files := _rollback_file_details(rollback):
+                            detail += "\n\n" + files
+                        raise RuntimeError(detail) from sync_error
                     return rollback
             finally:
                 if reserved:

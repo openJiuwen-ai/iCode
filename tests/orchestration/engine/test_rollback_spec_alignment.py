@@ -4,11 +4,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from pathlib import Path
 
 import pytest
 
 from chrys.foundation.events.types import (
+    ApprovalRequest,
+    ApprovalResponse,
     RollbackResult,
     SessionClear,
     SessionRestore,
@@ -19,17 +23,22 @@ from chrys.foundation.events.types import (
     Warning,
 )
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.session_env import SessionEnvironment
+from chrys.foundation.models.workspace import Workspace
+from chrys.foundation.platform import ShellInfo, get_platform
+from chrys.foundation.tool_kinds import KIND_SHELL, set_tool_kind
 from chrys.foundation.trajectory.event_types import EventType
 from chrys.foundation.trajectory.reader import read_trajectory
 from chrys.kernel import FunctionTool
 from chrys.service.llm.mock import MockResponse
 from chrys.service.mutations.types import MutationOp, MutationSource
 from chrys.service.state.store import JsonFileStateStore
+from chrys.service.tools.builtins.shell import ShellTools
 from chrys.service.trajectory.session import trajectory_events_path
 from tests.support.event_capture import capture_events
 from tests.support.rollback_spec import SpecClient, answer, ask, drain, start_engine
 from tests.support.tool_packs import install_tools
-from tests.support.waiting import wait_for
+from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 
 # Full collections during a turn must not spend its wait budget walking
 # earlier tests' retained heaps. This test's own allocations remain collectible.
@@ -272,3 +281,663 @@ async def test_empty_turn_missing_original_snapshot_is_recreated(tmp_path, monke
     assert len(results) == 1
     assert results[0].rolled_back_user_text == "replacement"
     assert "replacement" not in texts(engine, "user")
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "full",
+        "source",
+        "destination",
+        "edited-move",
+        "edited-source-only",
+        "edited-output",
+        "intervening",
+        "copy-delete",
+        "copy-external",
+        "redirect",
+        "conversation",
+        "empty",
+        "failed",
+        "deep",
+        "alias",
+        "noop",
+        "release-error",
+        "export-error",
+    ],
+)
+async def test_move_across_checkpoints(tmp_path, monkeypatch, agent_engine, mode):
+    """An older rollback must not erase the only copy left by a partial rollback."""
+    from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
+
+    store = JsonFileStateStore(tmp_path / "state")
+    work = tmp_path / "work"
+    sub = work / "sub"
+    src = sub / ("src/nested/a" if mode == "deep" else "a")
+    src.parent.mkdir(parents=True)
+    src.write_bytes(b"unique")
+    dest = sub / "b"
+    if mode == "alias" and not (sub / "A").exists():
+        pytest.skip("requires a case-insensitive volume")
+
+    async def change(value: str) -> str:
+        tracker = engine.mutation_tracker
+        if value == "move" and mode.startswith("copy-"):
+            capture = await prepare_mutation_tracking(
+                tracker, "bash", {"command": "cd sub && cp a b"}, value, True, str(work)
+            )
+            dest.write_bytes(src.read_bytes())
+            await finalize_mutation_tracking(tracker, capture, value)
+            if mode == "copy-delete":
+                capture = await prepare_mutation_tracking(
+                    tracker, "bash", {"command": "cd sub && rm a"}, "delete", True, str(work)
+                )
+                src.unlink()
+                await finalize_mutation_tracking(tracker, capture, "delete")
+            else:
+                src.unlink()
+            return "done"
+        if value == "move":
+            cmd = "cd sub && mv src tmp && mv tmp/nested/a b" if mode == "deep" else "cd sub && mv a b"
+            if mode == "redirect":
+                cmd = "cd sub && cat a >b && rm a"
+            if mode == "edited-output":
+                cmd = "cd sub && printf unique >b"
+            capture = await prepare_mutation_tracking(tracker, "bash", {"command": cmd}, value, True, str(work))
+            if mode == "deep":
+                (sub / "src").rename(sub / "tmp")
+                (sub / "tmp/nested/a").replace(dest)
+            elif mode == "edited-output":
+                dest.write_bytes(b"unique")
+            elif mode == "redirect":
+                dest.write_bytes(src.read_bytes())
+                src.unlink()
+            else:
+                src.replace(dest)
+        else:
+            target = sub / "A" if mode == "alias" and value == "2" else dest
+            capture = await prepare_mutation_tracking(
+                tracker, "write_file", {"path": str(target)}, value, False, str(work)
+            )
+            target.write_bytes(value.encode())
+        await finalize_mutation_tracking(tracker, capture, value)
+        return "done"
+
+    install_tools(monkeypatch, [FunctionTool(func=change, name="change", description="Change a workspace file")])
+    responses = []
+    for value in ("1", "2", "move"):
+        responses.extend([MockResponse(tool_calls=[("change", value, {"value": value})]), answer("done")])
+    client = SpecClient(responses)
+    engine = await start_engine(agent_engine, monkeypatch, work, store, client)
+    for value in ("1", "2", "move"):
+        if mode == "intervening" and value == "move":
+            dest.write_bytes(b"user draft")
+        await ask(engine, value)
+        expected = b"2" if value == "move" else b"1"
+        if mode != "alias":
+            expected = b"unique" if value == "move" else value.encode()
+        assert dest.read_bytes() == expected
+    if mode.startswith("edited-"):
+        dest.write_bytes(b"user draft")
+    if mode == "failed":
+        src.mkdir()
+    if mode == "noop":
+        src.write_bytes(b"unique")
+
+    sid = engine.session_id
+    if mode == "export-error":
+
+        def fail_export(target_turn, snapshots):
+            raise ValueError("cannot export")
+
+        monkeypatch.setattr(engine.mutation_tracker, "protect_checkpoint", fail_export)
+        event = UserRollback(target_turn=2, revert_changes=False)
+        await engine.event_bus.publish(event, raise_handler_errors=True)
+        assert event.result.error.code == "rollback_swap_failed"
+        assert (await store.load_session(sid))["turn_counter"] == 3
+        assert dest.read_bytes() == b"unique"
+        return
+
+    if mode == "release-error":
+        import chrys.orchestration.engine.rollback as rollback
+
+        write = rollback.write_checkpoint
+
+        def fail_release(path, payload):
+            if path.name == "session.json" and "from_before_unbacked_move" not in payload:
+                raise OSError("cannot release")
+            return write(path, payload)
+
+        monkeypatch.setattr(rollback, "write_checkpoint", fail_release)
+
+    selection = {"destination": [str(dest)], "source": [str(src)], "release-error": [str(src)], "empty": []}.get(mode)
+    if mode == "edited-source-only":
+        selection = [str(src)]
+    if mode.startswith("copy-"):
+        selection = [str(dest)]
+    restored = mode in ("full", "source", "noop", "alias")
+    for target in (1, 0) if mode == "alias" else (2, 1, 0):
+        event = UserRollback(
+            target_turn=target,
+            revert_changes=target != 2 or mode not in ("conversation", "redirect"),
+            selected_paths=selection if target == 2 else None,
+        )
+        await engine.event_bus.publish(event, raise_handler_errors=True)
+        assert event.result is not None and event.result.error is None
+        if mode == "release-error" and target == 2:
+            from chrys.service.mutations.types import RollbackFileWarning
+
+            assert RollbackFileWarning.RESTORE_UNKNOWN.reported_in(event.result.rollback.warnings)
+            assert src.read_bytes() == b"unique"
+        if restored:
+            assert src.read_bytes() == b"unique"
+            if target:
+                assert dest.read_bytes() == (b"unique" if mode == "source" and target == 2 else str(target).encode())
+            else:
+                assert not dest.exists()
+        elif mode.startswith("edited-") or mode == "intervening":
+            assert src.read_bytes() == b"unique"
+            assert dest.read_bytes() == b"user draft"
+        else:
+            assert dest.read_bytes() == b"unique"
+        if target:
+            assert_aligned(engine, target)
+            assert (str(dest) in engine.mutation_tracker.get_rollback_plan_for_turns({target}).paths) == restored
+            for name in ("session.json", "session.json.bak"):
+                ledger = json.loads((engine.session_dir / name).read_bytes())["state"]["chrys_mutations"]
+                entries = [s for s in ledger["snapshots"].values() if s["path"] == str(dest)]
+                assert len(entries) == target
+                assert all(s.get("from_before_unbacked_move", False) != restored for s in entries)
+            await engine.shutdown()
+            engine = await start_engine(agent_engine, monkeypatch, work, store, client)
+            await engine.event_bus.publish(SessionRestore(session_id=sid), raise_handler_errors=True)
+            assert_aligned(engine, target)
+
+
+@pytest.mark.parametrize("target", [0, 1])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "export",
+        "error",
+        "conversation",
+        "plan",
+        "scan",
+        "missing",
+        "plain_plan",
+        "plain_scan",
+        "prepare",
+        "reclassify",
+        "augment",
+    ],
+)
+async def test_displaced_backup_before_history_commit(
+    tmp_path, monkeypatch, agent_engine, target, mode, engine_services
+):
+    from pathlib import Path
+
+    from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
+
+    work = tmp_path / "work"
+    work.mkdir()
+    src, dest = work / "src", work / "dst"
+    ordinary = mode.startswith("plain_") or mode in ("prepare", "reclassify", "augment")
+    payload = b"source" if ordinary else bytes(64)
+    src.write_bytes(payload)
+    dest.write_bytes(b"prior")
+    note = work / "note"
+    note.write_bytes(b"before")
+
+    async def change() -> str:
+        tracker = engine.mutation_tracker
+        command = "mv src dst && echo edited > note" if mode == "missing" else "mv src dst"
+        capture = await prepare_mutation_tracking(tracker, "bash", {"command": command}, "move", True, str(work))
+        src.replace(dest)
+        if mode == "missing":
+            note.write_bytes(b"edited\n")
+        await finalize_mutation_tracking(tracker, capture, "move")
+        return "done"
+
+    install_tools(monkeypatch, [FunctionTool(func=change, name="change", description="Change a workspace file")])
+    client = SpecClient([answer("base"), MockResponse(tool_calls=[("change", "move", {})]), answer("done")])
+    store = JsonFileStateStore(tmp_path / "state")
+    engine = await start_engine(agent_engine, monkeypatch, work, store, client)
+    await ask(engine, "base")
+    await ask(engine, "overwrite")
+    sid = engine.session_id
+    if mode == "error":
+
+        def fail(group, contents):
+            raise OSError("cannot write recovery files")
+
+        monkeypatch.setattr(engine.mutation_tracker.store, "preserve_swap", fail)
+    elif mode == "missing":
+        tracker = engine.mutation_tracker
+        plan = tracker.get_rollback_plan_for_turns({2})
+        assert [s.path for s in plan.recovery_snapshots] == [str(dest)]
+        (tracker.store.mutations_dir / tracker.get_snapshot(str(note), 2).content_hash).unlink()
+        assert tracker.get_rollback_plan_for_turns({2}).blocked_by_missing_backup
+    elif mode in ("plan", "scan") or ordinary:
+        from unittest.mock import create_autospec
+
+        tracker = engine.mutation_tracker
+        if mode in ("reclassify", "augment"):
+            coordinator = engine.session.mutation_coordinator
+            if mode == "reclassify":
+                monkeypatch.setattr(
+                    coordinator,
+                    "reclassify",
+                    create_autospec(coordinator.reclassify, side_effect=OSError("peer check failed")),
+                )
+            else:
+                monkeypatch.setattr(
+                    coordinator,
+                    "augment_rollback_plan",
+                    create_autospec(coordinator.augment_rollback_plan, side_effect=OSError("augmentation failed")),
+                )
+        elif mode == "prepare":
+            monkeypatch.setattr(
+                tracker,
+                "prepare_rollback",
+                create_autospec(tracker.prepare_rollback, side_effect=OSError("read failed")),
+            )
+        elif mode.endswith("plan"):
+            monkeypatch.setattr(
+                tracker,
+                "get_rollback_plan_for_turns",
+                create_autospec(tracker.get_rollback_plan_for_turns, side_effect=OSError("plan failed")),
+            )
+        else:
+            monkeypatch.setattr(
+                tracker,
+                "get_all_turns",
+                create_autospec(tracker.get_all_turns, side_effect=OSError("scan failed")),
+            )
+    event = UserRollback(
+        target_turn=target, revert_changes=mode != "conversation", selected_paths=None if ordinary else []
+    )
+    await engine.event_bus.publish(event, raise_handler_errors=True)
+    assert dest.read_bytes() == payload
+    if mode in ("error", "plan", "scan", "missing") or ordinary:
+        assert not event.result.committed
+        assert event.result.error.code == ("rollback_backup_removed" if mode == "missing" else "rollback_files_failed")
+        assert (await store.load_session(sid))["turn_counter"] == 2
+        assert engine.mutation_tracker.get_snapshot(str(dest), 2).content_hash
+        return
+    assert event.result.error is None
+    result = event.result.rollback
+    assert result.reached_target
+    if mode == "conversation":
+        assert not result.recovery_path
+        return
+    assert result.recovery_path and any(result.recovery_path in message for message in result.warnings)
+    if target:
+        notice = engine_services(engine).workspace_change_tracker.take_pending_notice()
+        assert notice and "dst" in notice
+    folder = Path(result.recovery_path)
+    index = json.loads((folder / "index.json").read_bytes())
+    assert {item["path"]: (folder / key).read_bytes() for key, item in index.items()} == {str(dest): b"prior"}
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+async def test_chat_mixed_recovery_excludes_already_restored_guarded_backups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_engine
+) -> None:
+    import subprocess
+
+    from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
+
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "src").write_bytes(b"unique")
+    (work / "a.txt").write_bytes(b"prior-a")
+    (work / "b.txt").write_bytes(b"prior-b")
+    (work / "switch").write_text("mv src a.txt\n", encoding="utf-8")
+
+    async def run_mixed() -> str:
+        for idx, cmd in enumerate(("sh switch > a.txt", "printf changed > b.txt"), 1):
+            ctx = await prepare_mutation_tracking(
+                engine.mutation_tracker, "bash", {"command": cmd}, f"m{idx}", True, str(work)
+            )
+            await asyncio.to_thread(
+                subprocess.run, ["/bin/bash", "-c", cmd], cwd=work, check=True, stdin=subprocess.DEVNULL
+            )
+            await finalize_mutation_tracking(engine.mutation_tracker, ctx, f"m{idx}")
+        return "done"
+
+    install_tools(monkeypatch, [FunctionTool(func=run_mixed, name="run_mixed", description="run mixed shell")])
+    client = SpecClient([answer("base"), MockResponse(tool_calls=[("run_mixed", "m1", {})]), answer("done")])
+    store = JsonFileStateStore(tmp_path / "state")
+    engine = await start_engine(agent_engine, monkeypatch, work, store, client)
+    await ask(engine, "base")
+    await ask(engine, "mixed")
+
+    event = UserRollback(target_turn=1, revert_changes=True)
+    await engine.event_bus.publish(event, raise_handler_errors=True)
+    assert event.result.error is None
+    result = event.result.rollback
+    assert result.reached_target
+    assert (work / "b.txt").read_bytes() == b"prior-b"
+    assert (work / "a.txt").read_bytes() == b"unique"
+    assert result.recovery_path
+    assert any(result.recovery_path in message and "index.json" in message for message in result.warnings)
+    folder = Path(result.recovery_path)
+    index = json.loads((folder / "index.json").read_bytes())
+    assert {item["path"]: (folder / key).read_bytes() for key, item in index.items()} == {
+        str(work / "a.txt"): b"prior-a",
+        str(work / "b.txt"): b"changed",
+    }
+    assert {entry["path"] for entry in index.values() if entry.get("shell_output")} == {str(work / "b.txt")}
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+@pytest.mark.parametrize("failure", ["changed", "clear", "stop", "checkpoint", "partial_cleanup"])
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_chat_swap_failure_separates_originals_and_outputs_and_localizes_notices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_engine, mixed: bool, failure: str
+) -> None:
+    import subprocess
+
+    from chrys.app.tui.i18n import LocaleController, render_str
+    from chrys.foundation.config.settings import Settings
+    from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
+    from chrys.service.mutations.types import rollback_file_result_messages
+
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "b.txt").write_bytes(b"prior-b")
+    if mixed:
+        (work / "src").write_bytes(b"unique")
+        (work / "a.txt").write_bytes(b"prior-a")
+        (work / "switch").write_text("mv src a.txt\n", encoding="utf-8")
+
+    async def run_cmd() -> str:
+        cmds = ("sh switch > a.txt", "printf changed > b.txt") if mixed else ("printf changed > b.txt",)
+        for idx, cmd in enumerate(cmds, 1):
+            ctx = await prepare_mutation_tracking(
+                engine.mutation_tracker, "bash", {"command": cmd}, f"m{idx}", True, str(work)
+            )
+            await asyncio.to_thread(
+                subprocess.run, ["/bin/bash", "-c", cmd], cwd=work, check=True, stdin=subprocess.DEVNULL
+            )
+            await finalize_mutation_tracking(engine.mutation_tracker, ctx, f"m{idx}")
+        return "done"
+
+    install_tools(monkeypatch, [FunctionTool(func=run_cmd, name="run_cmd", description="run shell")])
+    client = SpecClient([answer("base"), MockResponse(tool_calls=[("run_cmd", "m1", {})]), answer("done")])
+    store = JsonFileStateStore(tmp_path / "state")
+    engine = await start_engine(agent_engine, monkeypatch, work, store, client)
+    await ask(engine, "base")
+    await ask(engine, "edit")
+    if failure in ("checkpoint", "partial_cleanup"):
+        if failure == "partial_cleanup":
+            from chrys.service.mutations.store import SwapCleanup
+
+            clear = engine.mutation_tracker.store.clear_swap
+
+            def retain_original(directory: Path, count: int) -> SwapCleanup:
+                if (directory / "0").read_bytes() == b"prior-b":
+                    return SwapCleanup.COPIES_REMAIN
+                return clear(directory, count)
+
+            monkeypatch.setattr(engine.mutation_tracker.store, "clear_swap", retain_original)
+
+        def fail_write(path: Path, payload: str) -> None:
+            raise OSError("cannot publish checkpoint")
+
+        monkeypatch.setattr("chrys.orchestration.engine.rollback.write_checkpoint", fail_write)
+    elif failure == "stop":
+
+        async def fail_stop(target: int) -> None:
+            raise OSError("cannot stop background commands")
+
+        monkeypatch.setattr(engine.session.background_tasks, "stop_turns_after", fail_stop)
+    elif failure == "clear":
+        from chrys.service.mutations.store import SwapCleanup
+
+        monkeypatch.setattr(
+            engine.mutation_tracker.store, "clear_swap", lambda directory, count: SwapCleanup.COPIES_REMAIN
+        )
+    else:
+        (work / "b.txt").write_bytes(b"user-later-edit")
+
+    event = UserRollback(target_turn=1, revert_changes=True)
+    await engine.event_bus.publish(event, raise_handler_errors=True)
+    result = event.result.rollback
+    if failure in ("checkpoint", "partial_cleanup"):
+        assert not event.result.committed and event.result.error.code == "rollback_swap_failed"
+        assert (work / "b.txt").read_bytes() == b"changed"
+        retained = list((get_platform().config_dir / "rollback-recovery").iterdir())
+        if failure == "partial_cleanup":
+            assert retained == [Path(result.recovery_path)]
+            assert not result.swap_recovery_path
+            assert [s for s in result.warnings if "index.json" in s] == [
+                f"Rollback recovery files remain in {retained[0]}, so check index.json against the original paths."
+            ]
+            return
+        assert retained == []
+        assert not result.recovery_path and not result.swap_recovery_path
+        assert all("index.json" not in message for message in result.warnings)
+        return
+    if failure == "stop":
+        assert event.result.error is not None
+        assert (work / "b.txt").read_bytes() == b"changed"
+        assert result.recovery_path and result.swap_recovery_path
+        assert {Path(result.recovery_path), Path(result.swap_recovery_path)} == set(
+            (get_platform().config_dir / "rollback-recovery").iterdir()
+        )
+    else:
+        assert event.result.error is None
+        assert result.reached_target
+        assert (work / "b.txt").read_bytes() == (b"prior-b" if failure == "clear" else b"user-later-edit")
+    recovery_root = get_platform().config_dir / "rollback-recovery"
+    dirs = [d for d in recovery_root.iterdir() if d.is_dir()]
+    assert len(dirs) == 2
+    versions = {
+        (entry["path"], entry.get("shell_output", False)): (folder / number).read_bytes()
+        for folder in dirs
+        for number, entry in json.loads((folder / "index.json").read_bytes()).items()
+    }
+    assert versions[str(work / "b.txt"), False] == b"prior-b"
+    assert versions[str(work / "b.txt"), True] == b"changed"
+    zh = LocaleController(Settings(locale="zh-Hans")).localizer
+    rendered = [render_str(zh, ref) for ref in rollback_file_result_messages(result, str(work))]
+    assert all("Rollback recovery files remain in" not in line for line in rendered)
+    assert sum("恢复文件保留在" in line for line in rendered) == 2
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+@pytest.mark.parametrize("mode", ["created", "edited", "retry"])
+async def test_shell_rollback_preserves_user_version_across_wait(tmp_path, monkeypatch, agent_engine, mode):
+    root = tmp_path / "cwd"
+    work = root / "work"
+    work.mkdir(parents=True)
+    target = work / "f"
+    if mode != "created":
+        target.write_bytes(b"old")
+    env = SessionEnvironment.capture(workspace=Workspace.from_cwd(str(root)))
+    tool = ShellTools(env, shell=ShellInfo("sh", "/bin/sh", ["-c"])).tools()[0]
+    set_tool_kind(tool, KIND_SHELL)
+    install_tools(monkeypatch, [tool])
+
+    def command(script, call_id):
+        args = {"command": "cd work && " + script, "reason": "Update the file"}
+        return MockResponse(tool_calls=[(tool.name, call_id, args)])
+
+    first = "printf agent > f" if mode == "retry" else "printf agent >> f"
+    responses = [answer("base"), command(first, "first")]
+    if mode == "retry":
+        responses.extend([answer("PARK:empty"), command("mv f dest", "second")])
+    client = SpecClient([*responses, answer("complete")])
+    engine = await start_engine(agent_engine, monkeypatch, root, JsonFileStateStore(tmp_path / "state"), client)
+    bus = engine.event_bus
+    approvals = []
+
+    async def approve(event: ApprovalRequest) -> None:
+        approvals.append(event.tool_name)
+        if mode != "retry":
+            target.write_bytes(b"USER_UNIQUE")
+        await bus.publish(ApprovalResponse(request_id=event.request_id, approved=True))
+
+    await bus.subscribe(ApprovalRequest, approve)
+    try:
+        await ask(engine, "base")
+        await bus.publish(UserMessage(text="run"), raise_handler_errors=True)
+        if mode == "retry":
+            await wait_for(
+                lambda: client.parked.is_set() or not engine.is_turn_lifecycle_active, timeout=ENGINE_TURN_TIMEOUT
+            )
+            if not client.parked.is_set():
+                await drain(engine)
+                pytest.fail("Run ended before the retry point")
+            await bus.publish(UserInterrupt(), raise_handler_errors=True)
+            await drain(engine)
+            assert target.read_bytes() == b"agent"
+            target.write_bytes(b"USER_UNIQUE")
+            await bus.publish(UserRetry(), raise_handler_errors=True)
+        await drain(engine)
+    finally:
+        await bus.unsubscribe(ApprovalRequest, approve)
+    dest = work / "dest"
+    assert approvals == [tool.name] * (2 if mode == "retry" else 1)
+    if mode == "retry":
+        assert dest.read_bytes() == b"USER_UNIQUE" and not target.exists()
+    else:
+        assert target.read_bytes() == b"USER_UNIQUEagent"
+    event = UserRollback(target_turn=1, revert_changes=True, selected_paths=[str(target), str(dest)])
+    await bus.publish(event, raise_handler_errors=True)
+    assert event.result.rollback.reached_target
+    if mode == "retry":
+        assert target.read_bytes() == b"old"
+        copies = [p.read_bytes() for p in (get_platform().config_dir / "rollback-recovery").glob("*/[0-9]*")]
+        assert b"USER_UNIQUE" in copies or dest.read_bytes() == b"USER_UNIQUE"
+    else:
+        assert target.read_bytes() == b"USER_UNIQUE"
+
+
+@pytest.mark.parametrize("source", ["sub", "Sub"])
+async def test_rollback_recreated_directory_survives_checkpoint_reload(tmp_path, monkeypatch, agent_engine, source):
+    from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
+
+    store = JsonFileStateStore(tmp_path / "state")
+    work = tmp_path / "work"
+    sub = work / "sub"
+    sub.mkdir(parents=True)
+    if source != "sub" and (not (work / source).exists() or not sub.samefile(work / source)):
+        pytest.skip("requires a case-insensitive directory")
+    path = sub / "a"
+    path.write_bytes(b"private")
+
+    async def change(value: str) -> str:
+        tracker = engine.mutation_tracker
+        command = f"mv {source} moved" if value == "move" else f"printf {value} > sub/a"
+        capture = await prepare_mutation_tracking(tracker, "bash", {"command": command}, value, True, str(work))
+        if value == "move":
+            (work / source).rename(work / "moved")
+        else:
+            path.write_bytes(value.encode())
+        await finalize_mutation_tracking(tracker, capture, value)
+        return "done"
+
+    install_tools(monkeypatch, [FunctionTool(func=change, name="change", description="Change a workspace file")])
+    responses = []
+    for value in ("first", "second", "move"):
+        responses.extend([MockResponse(tool_calls=[("change", value, {"value": value})]), answer("done")])
+    engine = await start_engine(agent_engine, monkeypatch, work, store, SpecClient(responses))
+    for value in ("first", "second", "move"):
+        await ask(engine, value)
+    assert not path.exists()
+    for target, expected in [(2, b"second"), (1, b"first"), (0, b"private")]:
+        event = UserRollback(target_turn=target, revert_changes=True)
+        await engine.event_bus.publish(event, raise_handler_errors=True)
+        assert event.result is not None and event.result.error is None
+        assert path.read_bytes() == expected
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+@pytest.mark.parametrize("command", ["mv a b", "cp a b", "hidden", "mv a tmp && mv b a && mv tmp b"])
+@pytest.mark.parametrize("stage", ["clean", "during", "after", "busy"])
+async def test_rollback_keeps_last_copy_until_release(tmp_path, monkeypatch, agent_engine, command, stage):
+    work = tmp_path / "root"
+    work.mkdir()
+    a, b = work / "a", work / "b"
+    a.write_bytes(b"UNIQUE")
+    b.write_bytes(b"prior")
+    env = SessionEnvironment.capture(workspace=Workspace.from_cwd(str(work)))
+    tool = ShellTools(env, shell=ShellInfo("sh", "/bin/sh", ["-c"])).tools()[0]
+    set_tool_kind(tool, KIND_SHELL)
+    install_tools(monkeypatch, [tool])
+    commands = ["mv a b", "cp b a"] if command == "hidden" else [command]
+    client = SpecClient(
+        [
+            answer("base"),
+            *(
+                MockResponse(tool_calls=[(tool.name, str(i), {"command": step, "reason": "Update files"})])
+                for i, step in enumerate(commands)
+            ),
+            answer("done"),
+        ]
+    )
+    engine = await start_engine(agent_engine, monkeypatch, work, JsonFileStateStore(tmp_path / "state"), client)
+    bus = engine.event_bus
+
+    async def approve(e):
+        await bus.publish(ApprovalResponse(request_id=e.request_id, approved=True))
+
+    await bus.subscribe(ApprovalRequest, approve)
+    try:
+        await ask(engine, "base")
+        await ask(engine, "do")
+    finally:
+        await bus.unsubscribe(ApprovalRequest, approve)
+    assert b.read_bytes() == b"UNIQUE"
+    store = engine.mutation_tracker.store
+    original = store.restore
+    seen = []
+    if stage == "busy":
+        preserve = store.preserve_swap
+
+        def leave_unrelated_file(group, contents):
+            directory = preserve(group, contents)
+            (directory / "busy").write_bytes(b"unrelated")
+            return directory
+
+        monkeypatch.setattr(store, "preserve_swap", leave_unrelated_file)
+
+    def interleave(snapshot, *, content=None, before_write=None):
+        if snapshot.path == str(b) and stage == "during":
+            assert a.read_bytes() == b"UNIQUE"
+            a.write_bytes(b"USER")
+            seen.append(True)
+        result = original(snapshot, content=content, before_write=before_write)
+        if snapshot.path == str(b) and stage == "after":
+            assert a.read_bytes() == b"UNIQUE"
+            a.write_bytes(b"USER")
+            seen.append(True)
+        return result
+
+    monkeypatch.setattr(store, "restore", interleave)
+    event = UserRollback(target_turn=1, revert_changes=True, selected_paths=[str(b)] if command == "hidden" else None)
+    await bus.publish(event, raise_handler_errors=True)
+    assert event.result.error is None
+    result = event.result.rollback
+    folders = [Path(p) for p in (result.recovery_path, result.swap_recovery_path) if p]
+    if stage == "busy":
+        from chrys.service.mutations.types import recovery_notices
+
+        (remaining,) = (get_platform().config_dir / "rollback-recovery").iterdir()
+        assert list(remaining.iterdir()) == [remaining / "busy"]
+        assert (remaining / "busy").read_bytes() == b"unrelated"
+        assert not folders
+        assert all(w not in result.warnings for w in recovery_notices([], str(remaining)))
+    files = [a.read_bytes(), b.read_bytes()]
+    for folder in folders:
+        files.extend((folder / key).read_bytes() for key in json.loads((folder / "index.json").read_bytes()))
+    if stage in ("clean", "busy"):
+        assert files == [b"UNIQUE", b"prior"] and not folders
+    else:
+        assert seen and a.read_bytes() == b"USER"
+        assert b"UNIQUE" in files, (files, folders)
+        assert result.warnings
+        if stage == "after":
+            assert folders and b.read_bytes() == b"prior"

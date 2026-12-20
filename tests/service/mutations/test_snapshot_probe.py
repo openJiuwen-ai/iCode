@@ -51,3 +51,26 @@ def test_probe_applies_binary_policy_and_preserves_endpoint_existence(tmp_path: 
     assert store.probe(str(tmp_path / "missing")) == FileProbe(False)
     assert store.probe(str(tmp_path)) == FileProbe(True, skip_reason=SnapshotSkipReason.UNREADABLE)
     assert not store.mutations_dir.exists()
+
+
+@pytest.mark.parametrize("case", ["match", "modified", "longer", "absent", "unread", "binary", "large", "link"])
+def test_restore_probe_matches_full_check(tmp_path: Path, case: str) -> None:
+    from tests.support.symlinks import symlink_or_skip
+
+    store = SnapshotStore(tmp_path / "session")
+    path = tmp_path / "file"
+    data = {"binary": b"\x89PNG\r\n\x1a\n", "large": b"x" * 1_048_577}.get(case, b"original")
+    digest = store.content_hash(data)
+    if case == "link":
+        referent = tmp_path / "source"
+        referent.write_bytes(data)
+        symlink_or_skip(path, referent)
+    elif case != "absent":
+        path.write_bytes({"modified": b"modified", "longer": data + b"!"}.get(case, data))
+    contents = {} if case == "unread" else {digest: data}
+    classified: set[str] = set()
+    assert store.probe_restoration(str(path), digest, contents, classified) == store.probe(str(path))
+    if case == "match":
+        assert classified == {digest}
+        path.write_bytes(b"modified")
+        assert store.probe_restoration(str(path), digest, contents, classified) == store.probe(str(path))

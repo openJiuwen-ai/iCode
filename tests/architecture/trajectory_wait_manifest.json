@@ -1042,12 +1042,15 @@
         ["thread_pool", "await loop.run_in_executor(None, tracker.get_rollback_plan_for_turns, rollback_turn_ids)", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, lambda: coordinator.augment_rollback_plan(tracker, plan, scope_paths=[workspace_cwd], fallback_root=workspace_cwd))", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, tracker.prepare_rollback, plan, only_paths)", "unresolved"],
+        ["wrapper", "await _stage_recovery(store, recovery_group, blob_contents, result, pending)", "unresolved", "chrys.orchestration.engine.rollback._stage_recovery"],
+        ["wrapper", "await _stage_recovery(store, swap_group, blob_contents, result, pending)", "unresolved", "chrys.orchestration.engine.rollback._stage_recovery"],
+        ["thread_pool", "await asyncio.to_thread(tracker.projected_restores, plan, only_paths, blob_contents)", "rollback-boundary-work"],
         ["awaitable", "await self._lifecycle.check_rollback_bindings(None, reset_to_welcome=True, files=files)", "unresolved"],
         ["awaitable", "await self._refuse_missing_workspace_primary(sid)", "unresolved"],
         ["awaitable", "await self._permits.finish_committed_session_step(finish_welcome_rollback)", "session-transition-work"],
         ["awaitable", "await self._bus.publish(result)", "unresolved"],
         ["awaitable", "await self._lifecycle._restore_resume()", "unresolved"],
-        ["wrapper", "await self._publish_rollback_snapshot(session_dir, sid, target_turn, transition_owner, lock_timeout_seconds, files)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._publish_rollback_snapshot"],
+        ["wrapper", "await self._publish_rollback_snapshot(session_dir, sid, target_turn, transition_owner, lock_timeout_seconds, files, pending)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._publish_rollback_snapshot"],
         ["awaitable", "await self._permits.finish_committed_session_step(lambda: self._lifecycle._report_failed_session_restart(sid, failure, resume_at=resume_at, fallback_display=SESSION_RESTART_FAILED, failure_hint=failure_hint))", "session-transition-work"],
         ["awaitable", "await self._permits.finish_committed_session_step(restore_committed_snapshot)", "session-transition-work"],
         ["awaitable", "await self._bus.publish(result)", "unresolved"]
@@ -1064,11 +1067,12 @@
         ["awaitable", "await self._writer.save_current_session()", "unresolved"]
       ],
       "RollbackController._execute_user_rollback_after_resource_preflight.restore_working_files": [
-        ["awaitable", "await tasks.stop_turns_after(target_turn)", "unresolved"]
+        ["awaitable", "await tasks.stop_turns_after(target_turn)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(apply_file_rollback)", "unresolved"]
       ],
       "RollbackController._execute_user_rollback_with_permit": [
         ["awaitable", "await self._writer.flush()", "unresolved"],
-        ["wrapper", "await self._execute_user_rollback_after_resource_preflight(event, sid=sid, session_generation=session_generation, transition_owner=transition_owner, target_turn=target_turn, rolled_back_user_text=rolled_back_user_text, lock_timeout_seconds=lock_timeout_seconds, welcome_lock_lease=welcome_lock_lease)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._execute_user_rollback_after_resource_preflight"]
+        ["wrapper", "await self._execute_user_rollback_after_resource_preflight(event, sid=sid, session_generation=session_generation, transition_owner=transition_owner, target_turn=target_turn, rolled_back_user_text=rolled_back_user_text, lock_timeout_seconds=lock_timeout_seconds, welcome_lock_lease=welcome_lock_lease, pending=pending)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._execute_user_rollback_after_resource_preflight"]
       ],
       "RollbackController._prepare_user_rollback_with_permit": [
         ["awaitable", "await self._permits.wait_for_agent_load_idle()", "unresolved"],
@@ -1084,6 +1088,9 @@
         ["awaitable", "await self._permits.prepare_session_transition_if_current('rollback', session_id=sid, session_generation=session_generation)", "unresolved"],
         ["wrapper", "await self._prepare_user_rollback_with_permit(event, sid=sid, session_generation=session_generation)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._prepare_user_rollback_with_permit"],
         ["wrapper", "await self._execute_user_rollback_with_permit(event, sid=sid, session_generation=session_generation, transition_owner=transition_owner, target_turn=target_turn, rolled_back_user_text=rolled_back_user_text, lock_timeout_seconds=lock_timeout_seconds)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._execute_user_rollback_with_permit"]
+      ],
+      "_stage_recovery": [
+        ["shield", "await asyncio.shield(export)", "unresolved"]
       ]
     },
     "chrys.orchestration.engine.run.active_injection": {
@@ -3490,8 +3497,11 @@
         ["awaitable", "await self._bus.publish(prior)", "unresolved"],
         ["wrapper", "async with self._session_owner(event.session_id)", "unresolved", "chrys.orchestration.workflows.coordinator.WorkflowCoordinator._session_owner"],
         ["wrapper", "await self._load_run_settings(Path(owner.require_workspace().primary_cwd), request_id=event.request_id)", "unresolved", "chrys.orchestration.workflows.coordinator.WorkflowCoordinator._load_run_settings"],
-        ["wrapper", "await rollback_files(owner, event, settings=settings)", "unresolved", "chrys.orchestration.workflows.rollback.rollback_files"],
+        ["wrapper", "await finish_close(asyncio.create_task(complete()))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
         ["awaitable", "await self._bus.publish(result)", "unresolved"]
+      ],
+      "WorkflowCoordinator.on_rollback.complete": [
+        ["wrapper", "await rollback_files(owner, event, settings=settings)", "unresolved", "chrys.orchestration.workflows.rollback.rollback_files"]
       ],
       "WorkflowCoordinator.on_run_request": [
         ["awaitable", "await self._bus.publish(WorkflowRunRejected(request_id='', error=REJECT_INVALID_REQUEST, message='A workflow run request needs a request_id.', session_id=event.session_id or None))", "unresolved"],
@@ -3571,12 +3581,9 @@
     },
     "chrys.orchestration.workflows.rollback": {
       "rollback_files": [
-        ["wrapper", "await finish_close(asyncio.create_task(complete()))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
-        ["thread_pool", "await asyncio.to_thread(coordinator.close)", "unresolved"]
-      ],
-      "rollback_files.complete": [
         ["thread_pool", "await asyncio.to_thread(apply)", "unresolved"],
-        ["awaitable", "await owner.save_mutations(updated)", "unresolved"]
+        ["awaitable", "await owner.save_mutations(updated)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(coordinator.close)", "unresolved"]
       ]
     },
     "chrys.orchestration.workflows.runner": {
@@ -4191,6 +4198,7 @@
         ["awaitable", "await publisher.publish(InvocationToolCallArgsUpdated(origin=publisher.origin, agent_name=self._caller_name, tool_name=tool_name, tool_kind=tool_kind, call_id=call_id, args=final_args, session_id=self._session_id))", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(binding.targets, context)", "unresolved"],
         ["shield", "await asyncio.shield(write_task)", "unresolved"],
+        ["wrapper", "await prepare_and_commit_tool_execution(context, validity=validity, require_hook_operation=False)", "unresolved", "chrys.service.agent_middleware.control.hook_commit.prepare_and_commit_tool_execution"],
         ["awaitable", "await call_next()", "unresolved"],
         ["wrapper", "await self._publish_abandoned(request_id, ended_by=ended_by if ended_by is not None else asyncio.CancelledError())", "unresolved", "chrys.service.agent_middleware.control.approval.ApprovalMiddleware._publish_abandoned"]
       ],
@@ -4246,7 +4254,11 @@
     },
     "chrys.service.agent_middleware.control.hook_commit": {
       "HookCommitMiddleware.process": [
+        ["wrapper", "await prepare_and_commit_tool_execution(context, validity=self._validity, require_hook_operation=True)", "unresolved", "chrys.service.agent_middleware.control.hook_commit.prepare_and_commit_tool_execution"],
         ["awaitable", "await call_next()", "unresolved"]
+      ],
+      "prepare_and_commit_tool_execution": [
+        ["awaitable", "await prepare(arguments)", "unresolved"]
       ]
     },
     "chrys.service.agent_middleware.control.interrupt": {
@@ -4384,14 +4396,14 @@
         ["wrapper", "await self._process_tool_call(context, call_next, call_id, provider_call_id, tool_name, args, trajectory, preamble, origin)", "unresolved", "chrys.service.agent_middleware.events.sub_agent_events.SubAgentEventMiddleware._process_tool_call"]
       ],
       "SubAgentEventMiddleware._process_tool_call": [
-        ["wrapper", "await prepare_mutation_tracking(self._mutation_tracker, tool_name, args, call_id, is_shell, workspace_cwd=self._workspace_cwd, coordinator=self._mutation_coordinator, session_id=self._session_id, tool_operation_id=tool_operation_id(_meta))", "unresolved", "chrys.service.mutations.pipeline.prepare_mutation_tracking"],
+        ["wrapper", "await prepare_mutation_tracking(self._mutation_tracker, tool_name, args, call_id, is_shell, workspace_cwd=self._workspace_cwd, coordinator=self._mutation_coordinator, session_id=self._session_id, tool_operation_id=tool_operation_id(_meta), defer_shell_scan=True)", "unresolved", "chrys.service.mutations.pipeline.prepare_mutation_tracking"],
         ["awaitable", "await self._bus.publish(InvocationToolCallStart(origin=origin, agent_name=self._agent_name, tool_name=tool_name, tool_kind=tool_kind, args=args, call_id=call_id, session_id=self._session_id))", "unresolved"],
         ["awaitable", "await self._hosted_bridge.local_call_start_published(provider_call_id)", "unresolved"],
         ["awaitable", "await preamble.finished(outcome=PreparationOutcome.HANDOFF)", "unresolved"],
         ["awaitable", "await trajectory.started(tool_name=tool_name, tool_kind=tool_kind, batch_index=None, invocation_order=get_tool_invocation_order(context), arguments=args, invocation_metadata=_meta, tool_context=resolve_tool_call_context(context.function, args) or None, preamble_operation_id=preamble.operation_id if preamble is not None and preamble.start_committed else None)", "unresolved"],
         ["awaitable", "await call_next()", "unresolved"],
         ["wrapper", "await settle_cancelled_tool(self._mutation_tracker, mut_ctx, call_id, self._mutation_coordinator, completed=completed_before_cancel, may_have_run=tool_may_have_run(context))", "unresolved", "chrys.service.mutations.pipeline.settle_cancelled_tool"],
-        ["wrapper", "await finalize_mutation_tracking(self._mutation_tracker, mut_ctx, call_id, coordinator=self._mutation_coordinator, tool_errored=tool_failed)", "unresolved", "chrys.service.mutations.pipeline.finalize_mutation_tracking"],
+        ["wrapper", "await finalize_mutation_tracking(self._mutation_tracker, mut_ctx, call_id, coordinator=self._mutation_coordinator, tool_errored=tool_failed, allow_literal_proof=not tool_failed and SHELL_BACKGROUND_TASK_METADATA_KEY not in metadata)", "unresolved", "chrys.service.mutations.pipeline.finalize_mutation_tracking"],
         ["wrapper", "await fire_after_tool_hooks(context=context, extension_hooks=self._extension_hooks, metadata=metadata, raised_text=raised_text, deferred_spills=deferred_spills, manager=self._hook_manager, session_id=self._session_id, profile_name=self._profile_name, tool_name=tool_name, kind=tool_kind, call_id=call_id, args=args, result_text=result_text, duration_ms=duration_ms, errored=errored, failed=structured_failed, approval_rejected=rejected, rejection_source=source, hook_confirmation=hook_confirmation(_meta), workspace_cwd=self._workspace_cwd, target_operation_id=trajectory.operation_id if trajectory is not None else None, origin=origin)", "unresolved", "chrys.service.agent_middleware.events.hook_dispatch.fire_after_tool_hooks"],
         ["awaitable", "await self._bus.publish(InvocationToolCallResult(origin=origin, agent_name=self._agent_name, tool_name=tool_name, call_id=call_id, result=card_text, image_contents=result_images, duration_ms=duration_ms, metadata=metadata, session_id=self._session_id))", "unresolved"],
         ["awaitable", "await trajectory.payload_observed(result_text=preview_result_ceiling(model_text, self._tool_result_ceiling_tokens, observation=payload_observation), image_count=len(result_images), observation=payload_observation)", "unresolved"],
@@ -4445,7 +4457,7 @@
         ["wrapper", "await self._process_tool_call(context, call_next, call_id, provider_call_id, tool_name, args, trajectory, preamble, origin)", "unresolved", "chrys.service.agent_middleware.events.tool_events.ToolEventMiddleware._process_tool_call"]
       ],
       "ToolEventMiddleware._process_tool_call": [
-        ["wrapper", "await prepare_mutation_tracking(self._mutation_tracker, tool_name, args, call_id, is_shell, workspace_cwd=self._workspace_cwd, coordinator=self._mutation_coordinator, session_id=self._session_id, tool_operation_id=tool_operation_id(_meta))", "unresolved", "chrys.service.mutations.pipeline.prepare_mutation_tracking"],
+        ["wrapper", "await prepare_mutation_tracking(self._mutation_tracker, tool_name, args, call_id, is_shell, workspace_cwd=self._workspace_cwd, coordinator=self._mutation_coordinator, session_id=self._session_id, tool_operation_id=tool_operation_id(_meta), defer_shell_scan=True)", "unresolved", "chrys.service.mutations.pipeline.prepare_mutation_tracking"],
         ["awaitable", "await self._bus.publish(InvocationToolCallStart(origin=origin, tool_name=tool_name, tool_kind=tool_kind, args=args, call_id=call_id, session_id=self._session_id))", "unresolved"],
         ["awaitable", "await self._on_start_published(provider_call_id)", "unresolved"],
         ["awaitable", "await bus.subscribe(ShellToBackground, move_to_background)", "unresolved"],
@@ -4454,7 +4466,7 @@
         ["awaitable", "await call_next()", "unresolved"],
         ["awaitable", "await self._bus.unsubscribe(ShellToBackground, move_to_background)", "unresolved"],
         ["wrapper", "await settle_cancelled_tool(self._mutation_tracker, mut_ctx, call_id, self._mutation_coordinator, completed=completed_before_cancel, may_have_run=tool_may_have_run(context))", "unresolved", "chrys.service.mutations.pipeline.settle_cancelled_tool"],
-        ["wrapper", "await finalize_mutation_tracking(self._mutation_tracker, mut_ctx, call_id, coordinator=self._mutation_coordinator, tool_errored=tool_failed)", "unresolved", "chrys.service.mutations.pipeline.finalize_mutation_tracking"],
+        ["wrapper", "await finalize_mutation_tracking(self._mutation_tracker, mut_ctx, call_id, coordinator=self._mutation_coordinator, tool_errored=tool_failed, allow_literal_proof=not tool_failed and SHELL_BACKGROUND_TASK_METADATA_KEY not in metadata)", "unresolved", "chrys.service.mutations.pipeline.finalize_mutation_tracking"],
         ["wrapper", "await fire_after_tool_hooks(context=context, extension_hooks=self._extension_hooks, metadata=metadata, raised_text=raised_text, deferred_spills=deferred_spills, manager=self._hook_manager, session_id=self._session_id, profile_name=self._profile_name, tool_name=tool_name, kind=tool_kind, call_id=call_id, args=args, result_text=result_text, duration_ms=duration_ms, errored=errored, failed=structured_failed, approval_rejected=rejected, rejection_source=source, hook_confirmation=hook_confirmation(_meta), workspace_cwd=self._workspace_cwd, target_operation_id=trajectory.operation_id if trajectory is not None else None, origin=origin)", "unresolved", "chrys.service.agent_middleware.events.hook_dispatch.fire_after_tool_hooks"],
         ["awaitable", "await self._bus.publish(InvocationToolCallResult(origin=origin, tool_name=tool_name, call_id=call_id, result=card_text, image_contents=result_images, duration_ms=duration_ms, session_id=self._session_id, metadata=metadata))", "unresolved"],
         ["awaitable", "await trajectory.payload_observed(result_text=preview_result_ceiling(model_text, self._tool_result_ceiling_tokens, observation=payload_observation), image_count=len(result_images), observation=payload_observation)", "unresolved"],
@@ -5726,12 +5738,12 @@
         ["thread_pool", "await asyncio.get_running_loop().run_in_executor(None, worker)", "unresolved"]
       ],
       "_finish_shell_capture": [
-        ["wrapper", "await finish_close(asyncio.create_task(_record_completed_shell(tracker, ctx, call_id, coordinator, tool_errored)))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
+        ["wrapper", "await finish_close(asyncio.create_task(_record_completed_shell(tracker, ctx, call_id, coordinator, tool_errored, allow_literal_proof=allow_literal_proof)))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "_record_completed_shell": [
         ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_track_shell_scan_after), ctx.shell_scan_before, tracker)", "unresolved"],
         ["wrapper", "await _track_git_calibrate_after(ctx, ctx.git_calibrator, same_call_paths)", "unresolved", "chrys.service.mutations.pipeline._track_git_calibrate_after"],
-        ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_settle_shell_observations), tracker, ctx, observations, call_id, truncated)", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_settle_shell_observations), tracker, ctx, observations, call_id, truncated, tool_errored, allow_literal_proof)", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_coordinate_after_detection), tracker, ctx, coordinator, tool_errored, proven)", "unresolved"]
       ],
       "_track_git_calibrate_after": [
@@ -5743,19 +5755,27 @@
       "finalize_mutation_tracking": [
         ["thread_pool", "await loop.run_in_executor(None, ctx.observe(partial(tracker.record_after, ctx.file_mutation, settled=True)))", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_read_file_snapshot_with_status), tracker, ctx.file_mutation)", "unresolved"],
-        ["wrapper", "await _finish_shell_capture(tracker, ctx, call_id, coordinator, tool_errored)", "unresolved", "chrys.service.mutations.pipeline._finish_shell_capture"],
+        ["wrapper", "await _finish_shell_capture(tracker, ctx, call_id, coordinator, tool_errored, allow_literal_proof=allow_literal_proof)", "unresolved", "chrys.service.mutations.pipeline._finish_shell_capture"],
         ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_read_shell_snapshots), tracker, shell_mutations)", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_coordinate_after_detection), tracker, ctx, coordinator, tool_errored, [])", "unresolved"]
       ],
       "prepare_mutation_tracking": [
-        ["wrapper", "await _acquire_for_prepare(partial(coordinator.open_window, scope, fallback_root=workspace_cwd), coordinator.close_window)", "unresolved", "chrys.service.mutations.pipeline._acquire_for_prepare"],
+        ["awaitable", "await advertise(args)", "unresolved"],
         ["wrapper", "await _acquire_for_prepare(partial(allocate_trace_file, tracker.store.mutations_dir), lambda reserved: discard_trace_file(reserved[1]))", "unresolved", "chrys.service.mutations.pipeline._acquire_for_prepare"],
         ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_track_file_mutation_before), tracker, tool_name, args, call_id, workspace_cwd, tool_operation_id)", "unresolved"],
-        ["wrapper", "await _track_git_capture_before(tracker, args, ctx)", "unresolved", "chrys.service.mutations.pipeline._track_git_capture_before"],
-        ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_track_shell_scan_before), tracker, args, workspace_cwd, ctx.shell_capture)", "unresolved"]
+        ["awaitable", "await scan(args)", "unresolved"]
+      ],
+      "prepare_mutation_tracking.advertise": [
+        ["wrapper", "await _acquire_for_prepare(partial(coordinator.open_window, scope, fallback_root=workspace_cwd), coordinator.close_window)", "unresolved", "chrys.service.mutations.pipeline._acquire_for_prepare"],
+        ["thread_pool", "await loop.run_in_executor(None, coordinator.close_window, previous)", "unresolved"]
+      ],
+      "prepare_mutation_tracking.scan": [
+        ["awaitable", "await advertise(approved)", "unresolved"],
+        ["wrapper", "await _track_git_capture_before(tracker, approved, ctx)", "unresolved", "chrys.service.mutations.pipeline._track_git_capture_before"],
+        ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_track_shell_scan_before), tracker, approved, workspace_cwd, ctx.shell_capture, tool_name)", "unresolved"]
       ],
       "settle_cancelled_tool": [
-        ["wrapper", "await _finish_shell_capture(tracker, ctx, call_id, coordinator, False)", "unresolved", "chrys.service.mutations.pipeline._finish_shell_capture"]
+        ["wrapper", "await _finish_shell_capture(tracker, ctx, call_id, coordinator, False, allow_literal_proof=False)", "unresolved", "chrys.service.mutations.pipeline._finish_shell_capture"]
       ]
     },
     "chrys.service.plugins.managed_extensions": {

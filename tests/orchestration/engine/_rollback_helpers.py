@@ -27,6 +27,18 @@ from tests.support.event_capture import collect_events
 from tests.support.loaded_agents import install_loaded_agent
 
 
+def interrupted_restore_warnings(recovery_path: str) -> list[str]:
+    """An interrupted restore must report both its retained copies and the unknown result."""
+    assert recovery_path
+    directory = Path(recovery_path)
+    index = json.loads((directory / "index.json").read_text(encoding="utf-8"))
+    assert index and all((directory / name).is_file() for name in index)
+    return [
+        f"Rollback recovery files remain in {directory}, so check index.json against the original paths.",
+        "File restoration results are unknown. Check the working files.",
+    ]
+
+
 def _make_engine(
     tmp_path: Path,
     *,

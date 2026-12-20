@@ -253,10 +253,68 @@ async def test_git_does_not_observe_backups_written_by_the_targeted_detector(
         cwd = workspace.with_name("WORK")
         if not cwd.is_dir():
             pytest.skip("The workspace filesystem is case-sensitive")
-    await _shell_call(tracker, cwd, "touch README.md", command)
+    await _shell_call(tracker, cwd, "printf changed > README.md", command)
 
     plan = tracker.get_rollback_plan(1)
     (path,) = plan.paths
     assert Path(path).samefile(target)
     assert all(result.ok for result in tracker.rollback(1))
     assert target.read_bytes() == contents
+
+
+def test_rejected_shell_releases_capture_without_adopting_it(tmp_path: Path) -> None:
+    target = tmp_path / "a"
+    target.write_bytes(b"before")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    capture = tracker.begin_shell_capture()
+    assert capture is not None
+    tracker.pre_snapshot([str(target)], capture=capture)
+    assert capture in tracker._pending_shell_captures and capture.pinned
+    ctx = MutationContext(implicit_detection=True, shell_capture=capture)
+    abort_mutation_tracking(ctx, None, tracker=tracker, may_have_run=False)
+    assert capture not in tracker._pending_shell_captures
+    assert not tracker.log.snapshots
+    assert not tracker.get_turn_mutations(1).detection_truncated
+    tracker.cleanup_discarded_shell_captures()
+    assert all(tracker.store.read_blob(digest) is None for digest in capture.pinned)
+
+
+async def test_approved_workdir_is_covered_before_deferred_scan(tmp_path: Path) -> None:
+    workspace = tmp_path / "project"
+    approved = tmp_path / "elsewhere"
+    workspace.mkdir()
+    approved.mkdir()
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    coordinator = create_autospec(MutationCoordinator, instance=True)
+    coordinator.open_window.side_effect = ["original", "approved"]
+    ctx = await prepare_mutation_tracking(
+        tracker, "bash", {"command": "true"}, "one", True, str(workspace), coordinator, defer_shell_scan=True
+    )
+    try:
+        assert ctx.shell_capture is not None and ctx.shell_capture.prepare is not None
+        await ctx.shell_capture.prepare({"command": "true", "workdir": str(approved)})
+        assert coordinator.open_window.call_args.args[0] == [str(workspace.resolve()), str(approved.resolve())]
+        coordinator.close_window.assert_called_once_with("original")
+    finally:
+        abort_mutation_tracking(ctx, coordinator, tracker=tracker, may_have_run=False)
+    assert coordinator.close_window.call_args.args == ("approved",)
+
+
+@pytest.mark.parametrize("completed", [False, True])
+async def test_unfinished_copy_cannot_certify_a_later_input(tmp_path: Path, completed: bool) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "source").write_bytes(b"original")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    ctx = await prepare_mutation_tracking(tracker, "bash", {"command": "cp source copy"}, "one", True, str(root))
+    (root / "copy").write_bytes(b"original")
+    await pipeline.finalize_mutation_tracking(tracker, ctx, "one", allow_literal_proof=completed)
+    row = next(row for row in tracker.get_turn_mutations(1).mutations if row.path == str(root / "copy"))
+    assert row.copy_source == str(root / "source")
+    assert bool(row.output_revision) is completed
+    (root / "source").write_bytes(b"later")
+    tracker.rollback_turns({1})
+    assert (root / "copy").read_bytes() == b"original"

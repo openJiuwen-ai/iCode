@@ -53,6 +53,7 @@ from tests.orchestration.engine._rollback_helpers import (
     fake_reset,
     fake_restore_factory,
     fake_start_factory,
+    interrupted_restore_warnings,
     seed_turns,
 )
 from tests.support.background_tasks import HeldProcess
@@ -652,11 +653,7 @@ async def test_file_outcome_survives_restart(
         from chrys.app.tui.screens.main.ports import RollbackView
         from tests.app.tui.screens.main.test_rollback_controller import _make_rollback_controller
 
-        expected = (
-            ["File restoration results are unknown. Check the working files."]
-            if file_outcome == "interrupted-batch"
-            else []
-        )
+        expected = interrupted_restore_warnings(outcome.recovery_path) if file_outcome == "interrupted-batch" else []
         assert json.loads(json.dumps(_rollback_result_payload(outcome)))["warnings"] == expected
         view = Mock(spec=RollbackView)
         await _make_rollback_controller(view=view, workspace_cwd=lambda: str(tmp_path)).on_result(outcome)
@@ -1677,7 +1674,7 @@ class TestRollbackSwap:
         assert engine.session_generation == 0
 
     async def test_rollback_reverts_workspace_files_after_successful_swap(
-        self, tmp_path: Path, *, engine_services
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, engine_services
     ) -> None:
         """A successful target-turn swap still applies requested file restores."""
         engine = _make_engine(tmp_path, engine_services=engine_services)
@@ -1708,7 +1705,17 @@ class TestRollbackSwap:
 
         engine.lifecycle.on_session_restore = _fake_restore  # type: ignore[assignment]
 
+        owner = threading.get_ident()
+        workers = []
+        restore = tracker.store.restore
+
+        def observed_restore(snapshot, *, content=None, before_write=None):
+            workers.append(threading.get_ident())
+            return restore(snapshot, content=content, before_write=before_write)
+
+        monkeypatch.setattr(tracker.store, "restore", observed_restore)
         await engine._on_user_rollback(UserRollback(target_turn=1, revert_changes=True))
+        assert len(workers) == 1 and owner not in workers
 
         assert workspace_file.read_text(encoding="utf-8") == "original"
         assert [turn.turn_id for turn in tracker.get_all_turns()] == []

@@ -422,3 +422,29 @@ async def test_background_task_files_are_never_tracked(tmp_path) -> None:
     turn = tracker.get_turn_mutations(1)
     assert turn is not None
     assert [mutation.path for mutation in turn.mutations] == [str(other)]
+
+
+@pytest.mark.parametrize("previous_shell", [True, False])
+@pytest.mark.parametrize("content", [b"editor draft", b"\x89PNG\r\n\x1a\n" + bytes(500)])
+async def test_failure_before_publication_does_not_adopt_concurrent_editor_write(
+    tmp_path, previous_shell: bool, content: bytes
+) -> None:
+    root = tmp_path.resolve() / "work"
+    root.mkdir()
+    path = root / "f"
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    if previous_shell:
+        ctx = await prepare_mutation_tracking(
+            tracker, "shell", {"command": "printf created >f"}, "first", True, str(root)
+        )
+        path.write_bytes(b"created")
+        await finalize_mutation_tracking(tracker, ctx, "first")
+    tool = "edit_file" if previous_shell else "write_file"
+    ctx = await prepare_mutation_tracking(tracker, tool, {"path": "f"}, "failed", False, str(root))
+    path.write_bytes(content)
+    result = await finalize_mutation_tracking(tracker, ctx, "failed", tool_errored=True)
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    tracker.rollback_turns({1})
+    assert path.read_bytes() == content
+    assert result.file_bytes_changed is False
