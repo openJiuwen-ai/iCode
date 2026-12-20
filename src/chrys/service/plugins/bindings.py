@@ -20,9 +20,10 @@ from chrys.foundation.models.plugins import (
     ConsumerPath,
     NativeRef,
     ScopeEntity,
+    canonical_json_bytes,
     path_safe_key,
 )
-from chrys.service.plugins.errors import ManifestError, PlanError
+from chrys.service.plugins.errors import ManifestError, PlanError, UnsupportedFeatureError
 from chrys.service.profiles.agents.loader import parse_agent_mapping, parse_mcp_server
 from chrys.service.profiles.agents.schema import MCPServerConfig
 from chrys.service.profiles.file_scan import ProfileLoadError, profile_file_view
@@ -31,6 +32,7 @@ from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_
 
 if TYPE_CHECKING:
     from chrys.service.mutations.restore_view import RollbackFiles
+    from chrys.service.plugins.composition import Provider
     from chrys.service.plugins.manifest import ComponentSpec, InputSpec, PluginManifest
 
 ATTACHMENTS = {"mcp": "mcp", "extensions": "extension"}
@@ -480,9 +482,9 @@ def validate_workflow_bindings(manifest: PluginManifest, slots: dict[str, Any]) 
             if not (
                 name.strip()
                 and isinstance(ref, str)
-                and set(entry) == {"ref"}
-                and ref in manifest.components
-                and manifest.components[ref].kind == kind
+                and set(entry) <= {"ref", "import"}
+                and ref.startswith(kind + "/")
+                and ("import" in entry or ref in manifest.components)
             ):
                 raise ManifestError(f"Invalid workflow {slot} binding for {name!r}.", code="invalid_binding")
 
@@ -491,7 +493,8 @@ def _input_spec(expr: Any, manifest: PluginManifest, expected: str, *, prefix: b
     _check(
         isinstance(expr, dict)
         and set(expr) <= ({"input", "prefix"} if prefix else {"input"})
-        and isinstance(expr.get("input"), str),
+        and isinstance(expr.get("input"), str)
+        and expr["input"] in manifest.inputs,
         "Expected an input binding.",
     )
     key = expr["input"]
@@ -590,6 +593,37 @@ def effective_inputs(manifest: PluginManifest, *layers: Choices) -> dict[str, An
     return values
 
 
+def _instance_config(
+    manifest: PluginManifest, comp: ComponentSpec, settings: dict[str, Any], overrides: Any
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Use literal setting values and remap typed references, never raw local input values."""
+    _check(isinstance(overrides, dict) and not overrides.keys() - {"settings", "inputs"}, "Invalid binding 'with'.")
+    edits = overrides.get("settings", {})
+    refs = overrides.get("inputs", {})
+    _check(isinstance(edits, dict) and not edits.keys() - comp.instance_settings, "Invalid instance settings.")
+    _check(isinstance(refs, dict) and not refs.keys() - comp.instance_inputs, "Invalid instance inputs.")
+    for key, value in edits.items():
+        manifest.validate_setting(key, value)
+    sources = {key: key for key in comp.inputs}
+    for key, expr in refs.items():
+        expected = manifest.inputs[key]
+        source = _input_spec(expr, manifest, expected.input_type)
+        _check((source.kind or "file") == (expected.kind or "file"), f"Wrong input kind for {key!r}.")
+        sources[key] = source.key
+    return {**settings, **edits} if edits else settings, sources
+
+
+def consumed_inputs(manifest: PluginManifest, path: ConsumerPath, component: ComponentSpec) -> set[str]:
+    """Include absent optional inputs in inheritance invalidation, under their selected source names."""
+    if path.hops and (hop := path.hops[-1]).slot in ATTACHMENTS:
+        parent = path.hops[-2].provider_ref.component_id if len(path.hops) > 1 else path.root.rsplit(":", 1)[-1]
+        for item in manifest.bindings.get(parent, {}).get(hop.slot, []):
+            if "import" not in item and item["ref"] == component.component_id and item.get("as", "") == hop.instance_id:
+                _, sources = _instance_config(manifest, component, {}, item.get("with", {}))
+                return set(sources.values())
+    return set(component.inputs)
+
+
 def compile_bindings(
     manifest: PluginManifest,
     origin: str,
@@ -597,89 +631,123 @@ def compile_bindings(
     settings: dict[str, Any],
     local: Choices,
     parent: Choices,
+    providers: dict[str, Provider] | None = None,
+    unavailable: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Resolve once for preview. The snapshot and every grant cover the same paths."""
-    from chrys.service.plugins.manifest import component_support_problem
+    from chrys.service.plugins.composition import linked_provider, resource_bindings
+    from chrys.service.plugins.manifest import component_support_problem, valid_instance
 
     inherited = {k: v for k, v in parent.mounts.items() if k not in local.hidden}
     mounts = {**inherited, **local.mounts}
     values = effective_inputs(manifest, parent, local)
     nodes: dict[ConsumerPath, tuple[dict[str, Any], dict[str, Any]]] = {}
+    instances: dict[ConsumerPath, dict[str, Any]] = {}
     skipped = []
     pid = manifest.plugin_id
 
-    def visit(cid: str, path: ConsumerPath, consumer: str, optional: bool = False) -> None:
+    def resolve(owner: Provider | None, item: dict[str, Any], kind: str) -> tuple[ComponentRef, Provider | None]:
+        linked = linked_provider(owner.manifest if owner else manifest, item, providers) or owner
+        package = linked.manifest if linked else manifest
+        ref = item["ref"]
+        _check(ref in package.components and package.components[ref].kind == kind, f"Wrong component for {kind!r}.")
+        return ComponentRef(package.plugin_id, linked.origin if linked else origin, ref), linked
+
+    def visit(
+        cid: str,
+        path: ConsumerPath,
+        consumer: str,
+        owner: Provider | None = None,
+        optional: bool = False,
+    ) -> None:
         _check(len(nodes) < 1000 and len(path.hops) < 32, "Plugin dependency graph is too large.")
-        comp = manifest.components[cid]
+        package = owner.manifest if owner else manifest
+        comp = package.components[cid]
         if path in nodes:
             if not optional:
                 nodes[path][0]["optional"] = False
             return
-        if problem := component_support_problem(manifest, comp):
+        if problem := component_support_problem(package, comp):
             raise ManifestError(problem, code="unsupported_component")
+        overrides = instances.get(path, {})
+        options, sources = _instance_config(package, comp, owner.settings if owner else settings, overrides)
+        available = owner.inputs if owner else values
         inputs = {}
-        for key in comp.inputs:
-            spec = manifest.inputs[key]
-            value = values.get(key)
+        for key, source in sources.items():
+            spec = package.inputs[key]
+            value = available.get(source)
             if value is None:
-                _check(spec.optional, f"Bind required input {key!r}.")
+                _check(spec.optional, f"Bind required input {source!r}.")
                 continue
             _check(spec.is_known_type, f"Unsupported input {key!r}.")
-            inputs[key] = _pin_input(spec, value)
+            inputs[key] = _pin_input(package.inputs[source], value)
         node: dict[str, Any] = {"component": cid, "path": path.to_dict(), "consumer": consumer, "optional": optional}
-        slots = manifest.bindings.get(cid, {})
+        slots = package.bindings.get(cid, {})
         if comp.kind == "mcp":
-            node["server"] = _server(manifest, comp, settings, inputs)
+            node["server"] = _server(package, comp, options, inputs)
+            if path.hops[-1].instance_id:
+                node["server"]["name"] = path.hops[-1].instance_id
         elif comp.kind == "extension":
+            if resources := resource_bindings(package, cid, providers or {}):
+                node["resources"] = resources
+            if overrides or owner:
+                node["settings"] = {k: options[k] for k in comp.settings if k in options}
+                node["inputs"] = {k: pin["path"] for k, pin in inputs.items()}
             node["exports"] = comp.exports
             node["uses_model"] = comp.raw.get("uses_model", False)
         elif comp.kind == "hook":
             from chrys.service.plugins.managed_hooks import compile_hook
 
-            node["hook"] = compile_hook(manifest, comp, manifest.files, settings, inputs)
+            node["hook"] = compile_hook(package, comp, package.files, options, inputs)
         elif comp.kind == "model":
             if "api_key" in slots:
-                node["api_key"] = _input(slots["api_key"], manifest, inputs, "secret")
+                node["api_key"] = _input(slots["api_key"], package, inputs, "secret")
                 _check(node["api_key"], "Missing model API key reference.")
             node["endpoint"] = model_target(parse_model_mapping(dict(comp.profile or {}), Path(comp.path)))
         elif comp.kind == "workflow":
             if "interpreter" in slots:
-                node["interpreter"] = _input(slots["interpreter"], manifest, inputs, "interpreter")
+                node["interpreter"] = _input(slots["interpreter"], package, inputs, "interpreter")
                 _check(node["interpreter"], "Missing workflow interpreter.")
             for slot in ("agents", "models"):
                 for name, entry in slots.get(slot, {}).items():
-                    ref = entry["ref"]
-                    hop = ConsumerHop(slot, name, ComponentRef(pid, origin, ref))
+                    provider, linked = resolve(owner, entry, "agent" if slot == "agents" else "model")
+                    hop = ConsumerHop(slot, name, provider)
                     prefix = "chat:" if slot == "agents" else ""
-                    visit(ref, ConsumerPath(path.root, (hop,)), f"{prefix}{pid}:{cid}/{slot}:{name}")
+                    visit(entry["ref"], ConsumerPath(path.root, (hop,)), f"{prefix}{pid}:{cid}/{slot}:{name}", linked)
         elif comp.kind == "agent":
-            if path.hops and path.hops[-1].slot == "sub_agents":
-                _check(not slots.get("sub_agents"), "Nested sub-agent dispatch is not supported.")
+            children: dict[str, ComponentRef] = {}
             for slot, entries in slots.items():
                 if slot.startswith("x-"):
                     continue
                 if slot == "model":
                     if isinstance(entries, dict) and "input" in entries:
-                        node["model"] = _input(entries, manifest, inputs, "host_ref")
+                        node["model"] = _input(entries, package, inputs, "host_ref")
                         continue
                     entries = [entries]
                 _check(isinstance(entries, list), f"Invalid agent slot {slot!r}.")
                 for item in entries:
                     _check(
                         isinstance(item, dict)
-                        and set(item) <= ({"ref", "optional"} if slot in ATTACHMENTS else {"ref"})
+                        and set(item)
+                        <= ({"ref", "import", "as", "with", "optional"} if slot in ATTACHMENTS else {"ref", "import"})
+                        and valid_instance(item)
                         and isinstance(item.get("ref"), str)
                         and type(item.get("optional", False)) is bool,
                         f"Invalid binding for {slot!r}.",
                     )
                     ref = item["ref"]
                     kind = "agent" if slot == "sub_agents" else ATTACHMENTS.get(slot, slot)
-                    _check(
-                        ref in manifest.components and manifest.components[ref].kind == kind,
-                        f"Wrong component for {slot!r}.",
-                    )
-                    optional_binding = item.get("optional", False) and ref not in comp.requires
-                    exports = manifest.components[ref].exports or {}
+                    provider, linked = resolve(owner, item, kind)
+                    target_package = linked.manifest if linked else manifest
+                    if slot == "sub_agents":
+                        if problem := target_package.sub_agent_problem(ref):
+                            raise ManifestError(problem, code="unsupported_component")
+                        _check(
+                            children.setdefault(ref, provider) == provider,
+                            f"Duplicate sub-agent tool name for {ref!r}.",
+                        )
+                    optional_binding = item.get("optional", False) and ("import" in item or ref not in comp.requires)
+                    exports = target_package.components[ref].exports or {}
                     _check(
                         not (
                             kind == "extension"
@@ -688,13 +756,20 @@ def compile_bindings(
                         ),
                         "Extensions with tool hooks cannot be optional.",
                     )
-                    subpath = ConsumerPath(
-                        path.root, (*path.hops, ConsumerHop(slot, "", ComponentRef(pid, origin, ref)))
-                    )
-                    target = consumer if slot != "sub_agents" else f"{consumer}/sub_agents:{pid}:{ref}"
+                    subpath = ConsumerPath(path.root, (*path.hops, ConsumerHop(slot, item.get("as", ""), provider)))
+                    target = consumer if slot != "sub_agents" else f"{consumer}/sub_agents:{provider.qualified_route}"
+                    overrides_for_child = item.get("with", {})
+                    previous = instances.setdefault(subpath, overrides_for_child)
+                    # JSON distinguishes true from 1, including inside nested setting values.
+                    if previous is not overrides_for_child:
+                        try:
+                            same = canonical_json_bytes(previous) == canonical_json_bytes(overrides_for_child)
+                        except ValueError:
+                            same = False
+                        _check(same, f"Conflicting overrides for {ref!r}. Select another instance with 'as'.")
                     checkpoint = len(nodes)
                     try:
-                        visit(ref, subpath, target, optional_binding)
+                        visit(ref, subpath, target, linked, optional_binding)
                     except ManifestError as exc:
                         if not optional_binding:
                             raise
@@ -702,16 +777,33 @@ def compile_bindings(
                         while len(nodes) > checkpoint:
                             nodes.popitem()
                         skipped.append(f"{ref}: {exc}")
-        nodes[path] = node, inputs
+        # Keep missing optional sources so a later provider binding also requires confirmation.
+        nodes[path] = node, {source: inputs.get(key) for key, source in sources.items()}
+
+    def link(cid: str, path: ConsumerPath, consumer: str) -> bool:
+        # Only host capability failures may shrink defaults and retained selections.
+        checkpoint = len(nodes)
+        try:
+            visit(cid, path, consumer)
+            return True
+        except ManifestError as exc:
+            if exc.code != "unsupported_component":
+                raise
+            if unavailable is None:
+                raise UnsupportedFeatureError(str(exc), code=exc.code) from exc
+            unavailable[cid] = str(exc)
+            while len(nodes) > checkpoint:
+                nodes.popitem()
+            return False
 
     # Hook short-circuiting makes declaration order observable, independent of --select order.
     selected = set(roots)
     for cid in manifest.components:
         if cid in selected and cid.startswith(("agent/", "model/", "hook/", "workflow/")):
             route = f"{pid}:{cid}"
-            visit(cid, ConsumerPath(f"discovery:{route}"), "*" if cid.startswith("hook/") else consumer_name(route))
+            link(cid, ConsumerPath(f"discovery:{route}"), "*" if cid.startswith("hook/") else consumer_name(route))
     native = None
-    for record in mounts.values():
+    for key, record in mounts.items():
         if record.get("status") == "stale":
             continue
         consumer = record["consumer"]
@@ -722,7 +814,10 @@ def compile_bindings(
         )
         if consumer.startswith(f"chat:{pid}:agent/"):
             own = consumer.removeprefix("chat:")
-            _check(own.removeprefix(f"{pid}:") in roots, "Enable the target agent before attaching a component.")
+            if unavailable and record["profile"] in unavailable:
+                mounts[key] = {**record, "status": "stale"}
+                continue
+            _check(own.removeprefix(f"{pid}:") in selected, "Enable the target agent before attaching a component.")
             root = f"discovery:{own}"
         else:
             if native is None:
@@ -732,11 +827,24 @@ def compile_bindings(
                 target and all(target[k] == record[k] for k in ("profile", "parent")), f"Consumer {consumer!r} changed."
             )
             root = consumer
-        visit(ref, ConsumerPath(root, (ConsumerHop(record["slot"], "", ComponentRef(pid, origin, ref)),)), consumer)
+        path = ConsumerPath(root, (ConsumerHop(record["slot"], "", ComponentRef(pid, origin, ref)),))
+        if not link(ref, path, consumer):
+            mounts[key] = {**record, "status": "stale"}
     if not nodes and not mounts and not local.hidden:
         return {}
-    pins = {key: value for _, inputs in nodes.values() for key, value in inputs.items()}
+    pins: dict[str, Any] = {}
+    imported: dict[str, dict[str, Any]] = {}
+    for path, (_, used) in nodes.items():
+        owner_id = path.hops[-1].provider_ref.plugin_id if path.hops else pid
+        present = {key: pin for key, pin in used.items() if pin is not None}
+        if owner_id == pid:
+            pins.update(present)
+        elif providers:
+            record = imported.setdefault(owner_id, {"inputs": {}, "pins": {}})
+            record["inputs"].update({key: providers[owner_id].inputs.get(key) for key in used})
+            record["pins"].update(present)
     return {
+        **({"providers": imported} if imported else {}),
         "nodes": [node for node, _ in nodes.values()],
         "inputs": {k: values[k] for k in pins},
         "pins": pins,
@@ -747,7 +855,7 @@ def compile_bindings(
 
 def recheck_bindings(manifest: PluginManifest, graph: dict[str, Any], *, files: RollbackFiles | None = None) -> None:
     for name, value in graph.get("inputs", {}).items():
-        if _pin_input(manifest.inputs[name], value, files=files) != graph["pins"][name]:
+        if value is not None and _pin_input(manifest.inputs[name], value, files=files) != graph["pins"][name]:
             raise PlanError(f"Input {name!r} changed. Preview the activation again.", code="input_changed")
     native = None
     for record in graph.get("mounts", {}).values():

@@ -7,7 +7,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 from pathlib import PurePosixPath
 from typing import Any, Final
@@ -18,6 +18,7 @@ from chrys.foundation.models.plugins import (
     PLUGIN_API_VERSION,
     TEXT_COMPONENT_KINDS,
     PluginDiagnostic,
+    is_valid_sha256,
     validate_data_format,
     validate_member_id,
     validate_plugin_id,
@@ -41,6 +42,8 @@ SUPPORTED_HOST_FEATURES: Final[frozenset[str]] = frozenset(
         "tool_result_images",
         "inputs",
         "bindings",
+        "groups",
+        "imports",
     }
 )
 
@@ -57,6 +60,8 @@ _ALLOWED_TOP_LEVEL_KEYS: Final[frozenset[str]] = frozenset(
         "components",
         "resources",
         "bindings",
+        "imports",
+        "groups",
         "executable_files",
         "requires_features",
     }
@@ -108,6 +113,16 @@ _MAX_YAML_DEPTH = 32
 
 
 @dataclass(frozen=True, slots=True)
+class ImportSpec:
+    """Exact provider source and revision expected by an importing package."""
+
+    plugin_id: str
+    origin: str
+    revision: str
+    tree: str
+
+
+@dataclass(frozen=True, slots=True)
 class InputSpec:
     """Declared typed external input in ``inputs:``."""
 
@@ -156,6 +171,7 @@ class ComponentSpec:
     requires: tuple[str, ...] = ()
     binding_refs: tuple[str, ...] = ()
     required_refs: tuple[str, ...] = ()
+    required_imports: tuple[tuple[ImportSpec, str], ...] = ()
     requires_features: tuple[str, ...] = ()
     exports: dict[str, Any] | None = None
     raw: dict[str, Any] = field(default_factory=dict)
@@ -193,6 +209,7 @@ class PluginManifest:
     public: tuple[str, ...] = ()
     settings: dict[str, dict[str, Any]] = field(default_factory=dict)
     inputs: dict[str, InputSpec] = field(default_factory=dict)
+    imports: dict[str, ImportSpec] = field(default_factory=dict)
     components: dict[str, ComponentSpec] = field(default_factory=dict)
     resources: dict[str, ResourceSpec] = field(default_factory=dict)
     bindings: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -211,6 +228,28 @@ class PluginManifest:
     @property
     def package_name(self) -> str:
         return self.plugin_id.split("/", 1)[1]
+
+    @property
+    def missing_host_features(self) -> set[str]:
+        return set(self.requires_features) - SUPPORTED_HOST_FEATURES
+
+    def check_host_features(self) -> None:
+        """Package requirements also cover public exports and standalone resources."""
+        if missing := self.missing_host_features:
+            raise ManifestError(
+                f"{self.plugin_id} requires unsupported features: {', '.join(sorted(missing))}.",
+                code="unsupported_component",
+            )
+
+    def sub_agent_problem(self, ref: str) -> str | None:
+        """Check the constraints that apply only when exposing an agent as a tool."""
+        if "." in ref:
+            return f"Cannot use {ref} as a sub-agent. Tool names cannot contain dots."
+        if ref == "agent/sleep":
+            return f"Cannot use {ref} as a sub-agent. Every agent already has the sleep tool."
+        if self.bindings.get(ref, {}).get("sub_agents"):
+            return f"Nested sub-agent dispatch via {ref} is not supported."
+        return None
 
     def validate_setting(self, key: str, value: Any) -> None:
         schema = self.settings.get(key)
@@ -231,6 +270,7 @@ class PluginManifest:
             "description": self.description,
             "unsupported_api_version": self.unsupported_api_version,
             "public": list(self.public),
+            **({"imports": {key: asdict(value) for key, value in self.imports.items()}} if self.imports else {}),
             "settings": self.settings,
             "inputs": {
                 key: {"type": spec.input_type, "optional": spec.optional, **({"kind": spec.kind} if spec.kind else {})}
@@ -585,6 +625,33 @@ def _section(raw: Mapping[str, Any], key: str) -> dict[str, Any]:
     return value
 
 
+def _resource_entry(rid: str, spec: Any) -> tuple[str, str, str]:
+    """A missing or ambiguous host match disables only consumers of this resource."""
+    if not isinstance(spec, dict) or "variants" not in spec:
+        return _member(rid, spec, "resource")
+    from platform import libc_ver
+    from sysconfig import get_config_var
+
+    from chrys.foundation.platform import get_platform
+
+    variants = spec["variants"]
+    if "path" in spec or not isinstance(variants, list) or not variants or not rid.startswith("exec/"):
+        raise ManifestError(f"Expected a list of executable variants instead of path for {rid!r}.")
+    host = get_platform()
+    abi = host.os_name
+    if host.os_name == "linux":
+        abi = "musl" if "musl" in (get_config_var("HOST_GNU_TYPE") or "") else libc_ver()[0]
+    target = {"os": host.os_name, "arch": host.arch, "abi": abi}
+    matches = []
+    for variant in variants:
+        _, _, path = _member(rid, variant, "resource")
+        if set(variant) - {"path", *target} or any(not isinstance(v, str) or not v for v in variant.values()):
+            raise ManifestError(f"Invalid platform selector for {rid!r}.")
+        if all(variant.get(k, v) == v for k, v in target.items()):
+            matches.append(path)
+    return "exec", rid.split("/", 1)[1], matches[0] if len(matches) == 1 else ""
+
+
 def _member(member_id: str, spec: Any, category: str) -> tuple[str, str, str]:
     try:
         kind, local_id = validate_member_id(member_id)
@@ -599,6 +666,79 @@ def _member(member_id: str, spec: Any, category: str) -> tuple[str, str, str]:
         return kind, local_id, normalize_manifest_relpath(path, field_name=f"{category}s.{member_id}.path")
     except SourceError as exc:
         raise ManifestError(str(exc), code=exc.code) from exc
+
+
+def valid_instance(entry: dict[str, Any]) -> bool:
+    return "as" not in entry or (isinstance(entry["as"], str) and bool(_ALIAS_RE.fullmatch(entry["as"])))
+
+
+def _imports(raw: dict[str, Any]) -> dict[str, ImportSpec]:
+    imports = {}
+    for alias, item in _section(raw, "imports").items():
+        if (
+            not _ALIAS_RE.fullmatch(alias)
+            or not isinstance(item, dict)
+            or set(item) != {"plugin_id", "origin", "revision", "tree"}
+            or not all(isinstance(value, str) and value.strip() for value in item.values())
+            or not is_valid_sha256(item["tree"])
+        ):
+            raise ManifestError(f"Expected a pinned import for {alias!r}.", code="invalid_import")
+        try:
+            validate_plugin_id(item["plugin_id"])
+        except ValueError as exc:
+            raise ManifestError(str(exc), code="invalid_import") from exc
+        if item["plugin_id"] == raw["id"]:
+            raise ManifestError("A plugin cannot import itself.", code="import_cycle")
+        imports[alias] = ImportSpec(**item)
+    return imports
+
+
+def _expand_groups(groups: dict[str, Any], bindings: dict[str, Any]) -> None:
+    """Expand ordered lists before collecting dependencies. Bound the entire expansion, even for a DAG."""
+    dependencies: dict[str, list[str]] = {}
+    for alias, items in groups.items():
+        if not _ALIAS_RE.fullmatch(alias) or not isinstance(items, list):
+            raise ManifestError(f"Expected a binding list for group {alias!r}.", code="invalid_group")
+        dependencies[alias] = []
+        for item in items:
+            if not isinstance(item, dict) or not ({"ref", "group"} & item.keys()):
+                raise ManifestError("Expected a component or group reference.", code="invalid_group")
+            if "group" in item:
+                name = item["group"]
+                if not isinstance(name, str) or name not in groups:
+                    raise ManifestError("Expected a declared group reference.", code="invalid_group")
+                dependencies[alias].append(name)
+
+    expanded: dict[str, list[dict[str, Any]]] = {}
+    budget = 10000
+
+    def expand(entries: list[Any]) -> list[dict[str, Any]]:
+        nonlocal budget
+        result = []
+        for entry in entries:
+            if isinstance(entry, dict) and "group" in entry:
+                name = entry["group"]
+                if set(entry) != {"group"} or not isinstance(name, str) or name not in expanded:
+                    raise ManifestError("Expected a declared group reference.", code="invalid_group")
+                result.extend(expanded[name])
+            else:
+                result.append(entry)
+            if len(result) > budget:
+                raise ManifestError("Expanded binding groups are too large.", code="invalid_group")
+        budget -= len(result)
+        return result
+
+    try:
+        for name in TopologicalSorter(dependencies).static_order():
+            expanded[name] = expand(groups[name])
+    except CycleError as exc:
+        raise ManifestError(f"Group cycle detected: {' -> '.join(exc.args[1])}.", code="group_cycle") from exc
+    for cid, slots in bindings.items():
+        if cid.startswith("agent/"):
+            for slot in ("mcp", "extensions"):
+                entries = slots.get(slot)
+                if isinstance(entries, list) and any(isinstance(e, dict) and "group" in e for e in entries):
+                    slots[slot] = expand(entries)
 
 
 def parse_manifest(text: str, *, allow_unsupported_api: bool = False) -> PluginManifest:
@@ -700,6 +840,9 @@ def parse_manifest(text: str, *, allow_unsupported_api: bool = False) -> PluginM
         if not isinstance(slots, dict):
             raise ManifestError(f"Bindings for '{target_id}' must be a mapping.", code="invalid_bindings")
 
+    imports = _imports(raw)
+    _expand_groups(_section(raw, "groups"), bindings_map)
+
     # components & resources share kind/local-id namespace
     components_map: dict[str, ComponentSpec] = {}
     for cid, cval in component_specs.items():
@@ -716,7 +859,7 @@ def parse_manifest(text: str, *, allow_unsupported_api: bool = False) -> PluginM
             raise ManifestError(str(exc), code="invalid_data_format") from exc
 
         prefix = f"components.{cid}."
-        bindings = _binding_keys(kind, bindings_map.get(cid, {}))
+        bindings, required_imports = _binding_keys(kind, bindings_map.get(cid, {}), imports)
         comp_settings = tuple(dict.fromkeys((*_strings(cval, "settings", prefix), *bindings["setting"])))
         comp_inputs = tuple(dict.fromkeys((*_strings(cval, "inputs", prefix), *bindings["input"])))
         inst_settings = _strings(cval, "instance_settings", prefix)
@@ -754,6 +897,7 @@ def parse_manifest(text: str, *, allow_unsupported_api: bool = False) -> PluginM
             requires=_strings(cval, "requires", prefix),
             binding_refs=tuple(dict.fromkeys(bindings["ref"])),
             required_refs=tuple(dict.fromkeys(bindings["required"])),
+            required_imports=tuple(dict.fromkeys(required_imports)),
             requires_features=_strings(cval, "requires_features", prefix),
             exports=_section(cval, "exports") if "exports" in cval else None,
             raw=dict(cval),
@@ -772,7 +916,7 @@ def parse_manifest(text: str, *, allow_unsupported_api: bool = False) -> PluginM
 
     resources_map: dict[str, ResourceSpec] = {}
     for rid, rval in _section(raw, "resources").items():
-        kind, local_id, norm_path = _member(rid, rval, "resource")
+        kind, local_id, norm_path = _resource_entry(rid, rval)
         if rid in components_map:
             raise ManifestError(f"Duplicate component/resource id {rid!r}.", code="duplicate_member_id")
         res = ResourceSpec(
@@ -824,6 +968,7 @@ def parse_manifest(text: str, *, allow_unsupported_api: bool = False) -> PluginM
         public=public_list,
         settings=settings_map,
         inputs=inputs_map,
+        imports=imports,
         components=components_map,
         resources=resources_map,
         bindings=bindings_map,
@@ -849,7 +994,7 @@ _MCP_SETTINGS: Final = {"tool_name_prefix", "allowed_tools", "request_timeout", 
 PROFILE_SLOTS: Final = {
     "workflow": frozenset(_REFERENCE_SLOTS["workflow"]),
     "agent": frozenset({"mcp", "model", "sub_agents", "extensions"}),
-    "extension": frozenset(),
+    "extension": frozenset({"resources"}),
     "hook": frozenset({"run.path", "interpreter", "args", "env"}),
     "model": frozenset({"api_key"}),
     "mcp": frozenset(_MCP_SETTINGS | _REFERENCE_SLOTS["mcp"] | {"env", "headers"}),
@@ -875,6 +1020,14 @@ def _profile_entry(manifest: PluginManifest, comp: ComponentSpec, files: Mapping
     if comp.kind == "hook":
         from chrys.service.plugins.managed_hooks import validate_hook
 
+        script = slots.get("run.path")
+        if (
+            isinstance(script, dict)
+            and isinstance(ref := script.get("ref"), str)
+            and ref in manifest.resources
+            and not manifest.resources[ref].path
+        ):
+            return replace(comp, unsupported=f"No unique executable for {ref!r} on this platform.")
         validate_hook(manifest, comp, files)
         return replace(comp, profile={})
     if comp.kind == "workflow":
@@ -912,8 +1065,11 @@ def _profile_entry(manifest: PluginManifest, comp: ComponentSpec, files: Mapping
     return replace(comp, profile=data)
 
 
-def _binding_keys(kind: str, slots: Mapping[str, Any]) -> dict[str, list[str]]:
-    """Collect local dependencies and consumed keys without resolving inputs or traversing literal data."""
+def _binding_keys(
+    kind: str, slots: Mapping[str, Any], imports: dict[str, ImportSpec]
+) -> tuple[dict[str, list[str]], list[tuple[ImportSpec, str]]]:
+    """Collect dependencies and consumed keys without resolving inputs or traversing literal data."""
+    required_imports: list[tuple[ImportSpec, str]] = []
     keys: dict[str, list[str]] = {"ref": [], "required": [], "setting": [], "input": []}
 
     def collect(value: Any, *allowed: str) -> None:
@@ -921,7 +1077,13 @@ def _binding_keys(kind: str, slots: Mapping[str, Any]) -> dict[str, list[str]]:
             for item in value:
                 collect(item, *allowed)
             return
-        if not isinstance(value, dict) or "import" in value:
+        if not isinstance(value, dict):
+            return
+        if "import" in value:
+            if not isinstance(value["import"], str) or value["import"] not in imports:
+                raise ManifestError("Binding references an undeclared import.", code="invalid_import")
+            if "ref" in allowed and not value.get("optional") and isinstance(value.get("ref"), str):
+                required_imports.append((imports[value["import"]], value["ref"]))
             return
         for key in allowed:
             if key in value:
@@ -938,7 +1100,16 @@ def _binding_keys(kind: str, slots: Mapping[str, Any]) -> dict[str, list[str]]:
                     collect(child, *allowed)
 
     for slot, value in slots.items():
-        if kind == "mcp" and slot in _MCP_SETTINGS:
+        if kind == "extension" and slot == "resources":
+            for name, entry in _section(slots, slot).items():
+                if not _ALIAS_RE.fullmatch(name) or not isinstance(entry, dict) or set(entry) - {"ref", "import"}:
+                    raise ManifestError("Expected a named resource reference.", code="invalid_binding")
+                try:
+                    validate_member_id(entry.get("ref"), allowed_kinds=KNOWN_RESOURCE_KINDS)
+                except ValueError as exc:
+                    raise ManifestError(str(exc), code="invalid_binding") from exc
+                collect(entry, "ref")
+        elif kind == "mcp" and slot in _MCP_SETTINGS:
             collect(value, "setting")
         elif kind == "mcp" and slot in ("env", "headers") and isinstance(value, dict):
             for entry in value.values():
@@ -962,7 +1133,7 @@ def _binding_keys(kind: str, slots: Mapping[str, Any]) -> dict[str, list[str]]:
             if slot in ("agents", "models", "commands") and isinstance(value, dict):
                 value = list(value.values())
             collect(value, "ref", "input")
-    return keys
+    return keys, required_imports
 
 
 def _dependency_order(manifest: PluginManifest) -> tuple[str, ...]:
@@ -1018,20 +1189,25 @@ def parse_package_manifest(
             continue
         if comp.kind in PROFILE_SLOTS:
             comp = _profile_entry(manifest, comp, files)
+            if any(
+                ref in manifest.resources and not manifest.resources[ref].path
+                for ref in (*comp.requires, *comp.binding_refs)
+            ):
+                comp = replace(comp, unsupported=f"No unique executable for {cid!r} on this platform.")
             # Only actual bindings have a runtime that can establish availability.
-            unbound = sorted(set(comp.requires) - set(comp.binding_refs))
+            available = set(comp.binding_refs)
+            if comp.kind == "extension":
+                available.update(rid for rid, resource in manifest.resources.items() if resource.is_known_kind)
+                if set(comp.binding_refs) - manifest.resources.keys():
+                    raise ManifestError("Expected an extension resource.", code="invalid_binding")
+            unbound = sorted(set(comp.requires) - available)
             if unbound:
                 comp = replace(comp, unsupported=f"{cid} has unbound requirements: {', '.join(unbound)}.")
             elif comp.kind in ("agent", "workflow") and not comp.unsupported:
                 for ref in (*comp.required_refs, *comp.requires):
                     sub_agent = comp.kind == "agent" and ref.startswith("agent/")
-                    if sub_agent and "." in ref:
-                        comp = replace(
-                            comp, unsupported=f"{cid} cannot use {ref} as a sub-agent. Tool names cannot contain dots."
-                        )
-                        break
-                    if sub_agent and manifest.bindings.get(ref, {}).get("sub_agents"):
-                        comp = replace(comp, unsupported=f"{cid} requires nested sub-agent dispatch via {ref}.")
+                    if sub_agent and (problem := manifest.sub_agent_problem(ref)):
+                        comp = replace(comp, unsupported=f"{cid}: {problem}")
                         break
                     if ref in components and components[ref].unsupported:
                         comp = replace(comp, unsupported=f"{cid} requires unavailable component {ref}.")
@@ -1042,7 +1218,8 @@ def parse_package_manifest(
                 uses = comp.raw["uses"]
                 if not isinstance(uses, list) or not all(
                     isinstance(item, dict)
-                    and set(item) == {"ref", "tools"}
+                    and set(item) - {"as"} == {"ref", "tools"}
+                    and valid_instance(item)
                     and isinstance(item["ref"], str)
                     and item["ref"].startswith("extension/")
                     and item["ref"] in components
@@ -1080,11 +1257,15 @@ def parse_package_manifest(
                     f"Tree resource '{rid}' at {res.path!r} must contain at least one file.",
                     code="empty_tree_resource",
                 )
-        elif res.path not in files and (res.is_known_kind or res.path not in directories):
-            raise ManifestError(
-                f"Resource '{rid}' path {res.path!r} does not exist in package tree.",
-                code="missing_resource_file",
-            )
+            continue
+        # Validate the entire package, even when this host selects a different executable.
+        paths = [normalize_manifest_relpath(v["path"]) for v in res.raw.get("variants", ())]
+        for path in paths or [res.path]:
+            if path not in files and (res.is_known_kind or path not in directories):
+                raise ManifestError(
+                    f"Resource '{rid}' path {path!r} does not exist in package tree.",
+                    code="missing_resource_file",
+                )
     return replace(
         manifest,
         components=components,
@@ -1152,6 +1333,7 @@ def _read_text_entry(comp: ComponentSpec, files: Mapping[str, bytes]) -> TextEnt
 __all__ = [
     "SUPPORTED_HOST_FEATURES",
     "ComponentSpec",
+    "ImportSpec",
     "InputSpec",
     "PluginManifest",
     "ResourceSpec",
@@ -1159,4 +1341,5 @@ __all__ = [
     "load_yaml_strict",
     "parse_manifest",
     "parse_package_manifest",
+    "valid_instance",
 ]

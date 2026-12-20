@@ -1499,6 +1499,7 @@ class RuntimeExtensionDetails:
     runtime: str = ""
     binding_id: str | None = None
     uses_model: bool | None = None
+    instance_id: str = ""
 
 
 @dataclass

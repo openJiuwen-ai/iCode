@@ -38,15 +38,21 @@ def _target(
         data.update(action="load_workflow", plugin=asdict(source.plugin))
         target = source
     elif component_id.startswith("mcp/"):
-        view = resolve_scope_view(config_dir, state, scope, only_plugin=plugin_id, bindings_only=True)
+        view = resolve_scope_view(config_dir, state, scope, bindings_only=True)
         catalog = catalog_from_view(view)
         for item in view.plugins:
             for node, grant in zip(item.bindings.get("nodes", ()), item.binding_grants, strict=True):
-                if node["component"] != component_id:
+                if grant.component_ref.qualified_route != route:
                     continue
                 pin = canonical_sha256([scope, grant.to_dict()])
                 server = next(s for s in catalog.servers[node["consumer"]] if s.grant == pin)
-                data.update(action="list_tools", binding=pin, consumer=node["consumer"], server=node["server"])
+                data.update(
+                    action="list_tools",
+                    binding=pin,
+                    consumer=node["consumer"],
+                    server=node["server"],
+                    instance_id=grant.consumer_path.hops[-1].instance_id,
+                )
                 target = server
                 break
             else:

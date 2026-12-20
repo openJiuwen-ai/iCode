@@ -226,11 +226,17 @@ class ToolContext:
     settings: Mapping[str, Any] = field(default_factory=dict, repr=False, compare=False)
     inputs: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
     model_capabilities: frozenset[str] = frozenset()
+    _resources: Mapping[str, Path] = field(default_factory=dict, repr=False, compare=False)
     _uses_model: bool = field(default=True, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "settings", _freeze(self.settings))
         object.__setattr__(self, "inputs", _freeze(self.inputs))
+        object.__setattr__(self, "_resources", _freeze(self._resources))
+
+    def resource_path(self, name: str) -> Path:
+        """Treat this declared package path as read-only. Unknown names raise KeyError."""
+        return self._resources[name]
 
     _data_dir: Callable[[], Path] = field(repr=False, compare=False)
     _session_data_dir: Callable[[], Path | None] = field(repr=False, compare=False)
@@ -263,6 +269,7 @@ class ToolContext:
         runtime: Any = None,
         model: Model | None = None,
         snapshot: bytes | None = None,
+        resources: Mapping[str, Path] | None = None,
         binding_id: str | None = None,
         data_format: str | None = None,
         settings: Mapping[str, Any] | None = None,
@@ -280,6 +287,7 @@ class ToolContext:
             runtime=runtime,
             model=model,
             snapshot=snapshot,
+            _resources=resources or {},
             binding_id=binding_id,
             data_format=data_format,
             settings=settings or {},
@@ -312,6 +320,7 @@ class TurnContext(ToolContext):
         runtime: Any = None,
         model: Model | None = None,
         snapshot: bytes | None = None,
+        resources: Mapping[str, Path] | None = None,
         binding_id: str | None = None,
         data_format: str | None = None,
         settings: Mapping[str, Any] | None = None,
@@ -326,6 +335,7 @@ class TurnContext(ToolContext):
             runtime=runtime,
             model=model,
             snapshot=snapshot,
+            _resources=resources or {},
             binding_id=binding_id,
             data_format=data_format,
             settings=settings or {},

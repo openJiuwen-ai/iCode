@@ -63,13 +63,24 @@ def test_tui_probe_shows_the_target_and_credential_reference(tmp_path, monkeypat
         "workdir": str(tmp_path),
         "component": "acme/kit:mcp/docs",
         "consumer": "chat:Code",
-        "server": {"url": "https://docs.example.org/mcp", "headers": {"Authorization": {"env": "REVIEW_TOKEN"}}},
+        "instance_id": "docs",
+        "server": {
+            "name": "docs",
+            "url": "https://docs.example.org/mcp",
+            "headers": {"Authorization": {"env": "REVIEW_TOKEN"}},
+        },
         "digest": "private-handle",
     }
     text = PluginSummary().preview(Preview(tmp_path, ("acme/kit", "mcp/docs"), payload)).plain
     assert all(
         field in text
-        for field in ("Code", str(tmp_path), "https://docs.example.org/mcp", "Authorization  ←  $REVIEW_TOKEN")
+        for field in (
+            "acme/kit:mcp/docs  ·  docs",
+            "Code",
+            str(tmp_path),
+            "https://docs.example.org/mcp",
+            "Authorization  ←  $REVIEW_TOKEN",
+        )
     )
     assert "never-display" not in text and "private-handle" not in text and "{" not in text
 

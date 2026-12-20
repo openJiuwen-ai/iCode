@@ -11,7 +11,7 @@ import importlib.util
 import re
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -100,6 +100,8 @@ class ManagedExtension:
     exports: dict[str, Any]
     optional: bool
     uses_model: bool
+    instance_id: str = ""
+    resources: dict[str, Path] = field(default_factory=dict)
 
     @property
     def id(self) -> str:

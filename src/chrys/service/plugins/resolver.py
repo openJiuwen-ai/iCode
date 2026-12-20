@@ -19,7 +19,7 @@ from chrys.foundation.models.plugins import (
     PluginDiagnostic,
     canonical_sha256,
 )
-from chrys.service.plugins.bindings import recheck_bindings
+from chrys.service.plugins.composition import Provider, verify_graph
 from chrys.service.plugins.errors import ManifestError, PlanError, StateError, StoreCorruptionError
 from chrys.service.plugins.manifest import (
     PluginManifest,
@@ -64,16 +64,18 @@ class ManagedShortcutEntry:
     description: str
     content: str
     pin: ManagedComponentPin
-    uses: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    uses: tuple[tuple[str, str, tuple[str, ...]], ...] = ()
 
 
 def missing_shortcut_tools(
-    uses: tuple[tuple[str, tuple[str, ...]], ...], extensions: dict[str, RuntimeExtensionDetails]
+    uses: tuple[tuple[str, str, tuple[str, ...]], ...], extensions: dict[str, RuntimeExtensionDetails]
 ) -> tuple[str, ...]:
     missing = []
-    for route, required in uses:
+    for route, instance, required in uses:
         matches = [
-            value for name, value in extensions.items() if value.binding_id and name == f"{route}@{value.binding_id}"
+            value
+            for name, value in extensions.items()
+            if value.binding_id and value.instance_id == instance and name == f"{route}@{value.binding_id}"
         ]
         available = matches[0].tools if len(matches) == 1 else ()
         missing.extend(tool for tool in required if tool not in available)
@@ -96,6 +98,7 @@ class EffectivePluginStatus:
     bindings: dict[str, Any] = field(default_factory=dict)
     manifest: PluginManifest | None = field(default=None, repr=False)
     binding_grants: tuple[GrantRecord, ...] = ()
+    providers: dict[str, Provider] = field(default_factory=dict, repr=False)
     inherited_consumers: tuple[str, ...] = ()
     diagnostics: tuple[PluginDiagnostic, ...] = ()
 
@@ -167,7 +170,11 @@ class ActivationVerifier:
         matches: dict[ConsumerPath, GrantRecord] = {}
         for grant in self._grants.get((act.scope_key, inst.plugin_id), ()):
             cid = grant.component_ref.component_id
-            ref = ComponentRef(plugin_id=inst.plugin_id, origin=origin, component_id=cid)
+            ref = (
+                grant.consumer_path.hops[-1].provider_ref
+                if grant.consumer_path.hops
+                else ComponentRef(inst.plugin_id, origin, cid)
+            )
             if (
                 grant.origin == origin
                 and grant.revision == inst.revision
@@ -176,10 +183,10 @@ class ActivationVerifier:
                 and grant.state_generation == self._generation
                 and grant.config_digest == grant.config_blob_sha256 == act.config_digest
                 and grant.component_ref == ref
+                and (ref.plugin_id != inst.plugin_id or ref.origin == origin)
                 and (
-                    grant.consumer_path.hops[-1].provider_ref == ref
-                    if grant.consumer_path.hops
-                    else grant.consumer_path == ConsumerPath(root=f"discovery:{ref.qualified_route}")
+                    grant.consumer_path.hops
+                    or grant.consumer_path == ConsumerPath(root=f"discovery:{ref.qualified_route}")
                 )
             ):
                 matches.setdefault(grant.consumer_path, grant)
@@ -201,7 +208,9 @@ class ActivationVerifier:
         paths = {ConsumerPath(f"discovery:{inst.plugin_id}:{cid}") for cid in act.selected_roots}
         paths.update(ConsumerPath.from_dict(node["path"]) for node in graph.get("nodes", []))
         # A stale attachment blocks its consumer but grants no access.
-        return bool(paths or graph.get("mounts")) and paths.issubset(self.matching_grants(inst, act))
+        return bool(paths or graph.get("mounts") or graph.get("public")) and paths.issubset(
+            self.matching_grants(inst, act)
+        )
 
 
 def select_activation(
@@ -220,6 +229,16 @@ def select_activation(
     if local and not (user and parent and parent.enabled and not parent.masked):
         return local, override
     return user, parent
+
+
+def has_workdir_provider(state: PluginState, scope: str, graph: dict[str, Any]) -> bool:
+    """A directory-selected provider needs a directory grant even when the roots follow the user."""
+    if scope != USER_SCOPE_KEY:
+        for pid in graph.get("providers", {}):
+            _, act = select_activation(state, scope, pid)
+            if act and act.scope_key == scope:
+                return True
+    return False
 
 
 def select_mount_source(local: ActivationRecord | None, parent: ActivationRecord | None) -> ActivationRecord | None:
@@ -365,12 +384,11 @@ def resolve_scope_view(
         repair, repair_scope = "update", inst.scope_key
         try:
             payload_dir, files = store.read_verified_tree(inst.tree_sha256)
-            manifest = parse_package_manifest(
-                files, roots=None if act.has_bindings and include is None else frozenset(roots)
-            )
+            manifest = parse_package_manifest(files, roots=None if act.has_bindings else frozenset(roots))
             if manifest.plugin_id != plugin_id:
                 raise StoreCorruptionError("The installed manifest does not match the selected plugin.")
 
+            manifest.check_host_features()
             repair, repair_scope = "enable", auth_scope
             effective_settings = compute_effective_settings(
                 manifest,
@@ -379,14 +397,22 @@ def resolve_scope_view(
             )
             graph = _verify_settings(store, act, effective_settings)
             grants = verifier.matching_grants(inst, act)
+            providers = {}
             bound = []
-            if graph and include is None:
-                recheck_bindings(manifest, graph, files=rollback_files)
+            if graph:
+                if has_workdir_provider(state, execution_scope, graph):
+                    repair_scope = execution_scope
+                providers = verify_graph(manifest, state, store, execution_scope, graph, files=rollback_files)
                 for node in graph["nodes"]:
                     grant = grants.get(ConsumerPath.from_dict(node["path"]))
                     if grant is None or grant.component_ref.component_id != node["component"]:
                         raise PlanError("The component binding needs a new grant.")
-                    bound.append(grant)
+                    provider = providers.get(grant.component_ref.plugin_id)
+                    owner = provider.manifest if provider else manifest
+                    if problem := component_support_problem(owner, owner.components[node["component"]]):
+                        raise PlanError(problem)
+                    if include is None:
+                        bound.append(grant)
         except (StoreCorruptionError, ManifestError, PlanError, OSError, ValueError) as exc:
             layer = "user" if repair_scope == USER_SCOPE_KEY else "workdir"
             diag = PluginDiagnostic(
@@ -407,6 +433,11 @@ def resolve_scope_view(
                 continue
             comp = manifest.components.get(root_id)
             if comp is None:
+                resource = manifest.resources.get(root_id)
+                if resource and resource.selectable and resource.path:
+                    grant = grants.get(ConsumerPath(f"discovery:{plugin_id}:{root_id}"))
+                    if grant:
+                        active_grants.append(grant)
                 continue
             problem = component_support_problem(manifest, comp)
             if problem is not None:
@@ -458,7 +489,8 @@ def resolve_scope_view(
                         alias=comp.alias or comp.local_id,
                         shortcut_path=payload_dir / comp.path,
                         uses=tuple(
-                            (f"{plugin_id}:{item['ref']}", tuple(item["tools"])) for item in comp.raw.get("uses", ())
+                            (f"{plugin_id}:{item['ref']}", item.get("as", ""), tuple(item["tools"]))
+                            for item in comp.raw.get("uses", ())
                         ),
                         content=text.content,
                         description=text.description,
@@ -473,7 +505,8 @@ def resolve_scope_view(
         statuses.append(
             replace(
                 status,
-                status="active" if active_grants or bound else "blocked",
+                status="active" if active_grants or bound or graph.get("public") else "blocked",
+                providers=providers,
                 bindings=graph,
                 manifest=manifest if bound else None,
                 binding_grants=tuple(bound),

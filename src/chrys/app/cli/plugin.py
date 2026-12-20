@@ -154,9 +154,15 @@ def _show_plan(plan: PlanDocument) -> None:
                 sys.stdout.write(f"  remove {kind}: {', '.join(removed)}\n")
         if bindings := PluginSummary().bindings(op, plan.plugin_id):
             sys.stdout.write(bindings.plain + "\n")
+    providers = (op or {}).get("config_snapshot", {}).get("bindings", {}).get("providers", {})
     for grant in plan.grants_to_issue:
-        component = grant["component_ref"]["component_id"]
-        sys.stdout.write(f"  grant: {component} from {grant['origin']!r} at {grant['revision']!r}\n")
+        ref = grant["component_ref"]
+        component = ref["component_id"]
+        source = grant
+        if ref["plugin_id"] != plan.plugin_id:
+            component = f"{ref['plugin_id']}:{component}"
+            source = providers[ref["plugin_id"]]["authorization"]
+        sys.stdout.write(f"  grant: {component} from {source['origin']!r} at {source['revision']!r}\n")
     _show_diagnostics(plan.diagnostics)
 
 

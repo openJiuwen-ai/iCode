@@ -313,6 +313,7 @@ class BoundExtension:
             observers=observer_events(self.runtime.observers) if self.runtime else [],
             runtime="build" if self.runtime and self.runtime.declaration else "",
             binding_id=self.managed.binding if self.managed else None,
+            instance_id=self.managed.instance_id if self.managed else "",
             uses_model=self.managed.uses_model if self.managed else None,
             tools=[tool.name for tool in self.tools],
             contexts=[context.declaration.name for context in self.contexts],
@@ -403,6 +404,7 @@ def _context_fields(extension_id: str, build: ToolBuild, managed: ManagedExtensi
     return {
         "binding_id": managed.binding if managed else None,
         "settings": managed.settings if managed else {},
+        "_resources": managed.resources if managed else {},
         "inputs": managed.inputs if managed else {},
         "data_format": managed.data_format if managed else None,
         "_uses_model": managed.uses_model if managed else True,

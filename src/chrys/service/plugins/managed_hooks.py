@@ -640,8 +640,8 @@ def _verify_effective(target: ManagedTarget) -> PluginState:
             and status.status == "active"
             and any(g.grant_id == target.grant_id for g in grants)
         ):
-            # Input paths and native profiles can change without a plugin state revision.
-            if not status.bindings.get("inputs") and not status.bindings.get("mounts"):
+            # Local or imported paths and native profiles can change without a state revision.
+            if not any(status.bindings.get(field) for field in ("inputs", "mounts", "providers")):
                 if len(_VERIFIED) > 64:
                     _VERIFIED.clear()
                 _VERIFIED.add(key)

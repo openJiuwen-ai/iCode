@@ -526,7 +526,7 @@ class PluginState:
                     sk == USER_SCOPE_KEY
                     or pid in installations.get(sk, {})
                     or not act.inherited_origin
-                    or (not act.settings_overrides and act.choices.empty)
+                    or (not act.settings_overrides and act.choices.empty and not act.has_bindings)
                     or act.excluded_roots
                 ):
                     raise StateCorruptionError("Invalid inherited workdir selection.")

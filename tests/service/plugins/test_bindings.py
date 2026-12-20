@@ -984,13 +984,14 @@ async def test_separately_enabled_plugin_judge_rechecks_its_grant(installed: Pat
         await judge.aclose()
 
 
-def test_dotted_sub_agent_id_only_blocks_the_parent(tmp_path: Path) -> None:
-    manifest = _MANIFEST.replace("agent/helper", "agent/code.review").replace(
+@pytest.mark.parametrize("child", ["agent/code.review", "agent/sleep"])
+def test_invalid_sub_agent_tool_name_only_blocks_the_parent(tmp_path: Path, child: str) -> None:
+    manifest = _MANIFEST.replace("agent/helper", child).replace(
         "path: helper.yaml, default_enabled: false", "path: helper.yaml"
     )
     directory = _install(tmp_path, manifest)
     plan = plan_enable(directory, _PID, scope="user")
-    assert plan.operation and tuple(plan.operation["selected_roots"]) == ("agent/code.review",)
+    assert plan.operation and tuple(plan.operation["selected_roots"]) == (child,)
 
 
 def test_nested_dispatch_skips_only_the_outer_agent(tmp_path: Path) -> None:
