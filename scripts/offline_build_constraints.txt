@@ -1,6 +1,6 @@
 # Build requirements for the locked sdists the offline distribution compiles
-# where PyPI has no wheel (watchdog on macOS; cryptography, grpcio and
-# setproctitle on Windows on Arm). build_offline_dist.sh and .ps1 pass this
+# where PyPI has no wheel (including cryptography on Intel Macs and grpcio
+# on Windows on Arm). build_offline_dist.sh and .ps1 pass this
 # file to uv, which verifies each hash; build requirements not listed here
 # resolve to their newest release.
 #
