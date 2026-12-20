@@ -45,7 +45,11 @@ def extension_problem(manifest: PluginManifest, comp: ComponentSpec, files: Mapp
     if _entry(comp.path) not in files:
         return f"Missing Python entry for {comp.component_id}."
     exports = comp.exports
-    if exports is None or set(exports) - _LISTS - {"runtime"} or exports.get("runtime", "build") != "build":
+    if (
+        exports is None
+        or set(exports) - _LISTS - {"runtime"}
+        or exports.get("runtime", "build") not in ("build", "session")
+    ):
         return "Declare supported extension exports before enabling."
     for key in _LISTS:
         names = exports.get(key, [])
@@ -55,6 +59,8 @@ def extension_problem(manifest: PluginManifest, comp: ComponentSpec, files: Mapp
             or len(names) != len(set(names))
         ):
             return f"Invalid exports.{key}."
+    if exports.get("runtime") == "session" and exports.get("observers"):
+        return "Session runtimes cannot declare observers."
     if set(exports.get("observers", [])) - set(_EVENTS.values()):
         return "Unsupported extension observer."
     return ""
@@ -79,7 +85,8 @@ def _verify(extension: Extension, exports: dict[str, Any]) -> None:
     for key, names in actual.items():
         if sorted(names) != sorted(exports.get(key, [])):
             raise ValueError(f"Declared exports.{key} does not match the extension.")
-    if ("runtime" in exports) != (extension.runtime_factory is not None):
+    factory = extension.runtime_factory
+    if exports.get("runtime") != (factory.scope if factory else None):
         raise ValueError("Declared runtime does not match the extension.")
 
 
@@ -102,6 +109,7 @@ class ManagedExtension:
     uses_model: bool
     instance_id: str = ""
     resources: dict[str, Path] = field(default_factory=dict)
+    session_key: str = ""
 
     @property
     def id(self) -> str:

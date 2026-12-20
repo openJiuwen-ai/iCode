@@ -894,6 +894,13 @@ class AgentLoader:
             # build is cancelled. Its prefix and memory must already agree.
             loaded = completed.loaded
             try:
+                # Only a soft rebuild of the live chat can transfer ownership.
+                # New, restored and forked sessions install through separate paths.
+                successor = loaded.conversation.extension_scope
+                if successor is not None and replaced.loaded is not None:
+                    previous = replaced.loaded.conversation.extension_scope
+                    if previous is not None:
+                        successor.inherit_session_resources(previous)
                 backend = loaded.bindings.backend
                 reminders = loaded.reminder_middleware
                 reuse = bool(old_service_session_id) and _can_reuse_responses_service_session(

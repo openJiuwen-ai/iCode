@@ -690,7 +690,9 @@ def compile_bindings(
         elif comp.kind == "extension":
             if resources := resource_bindings(package, cid, providers or {}):
                 node["resources"] = resources
-            if overrides or owner:
+            # An explicit override can equal the default. Put both effective
+            # configurations in the plan so the preview can group them exactly.
+            if overrides or owner or (comp.exports or {}).get("runtime") == "session":
                 node["settings"] = {k: options[k] for k in comp.settings if k in options}
                 node["inputs"] = {k: pin["path"] for k, pin in inputs.items()}
             node["exports"] = comp.exports

@@ -37,6 +37,7 @@ SUPPORTED_HOST_FEATURES: Final[frozenset[str]] = frozenset(
         "model",
         "mcp",
         "extension",
+        "session_runtime",
         "hook",
         "workflow",
         "tool_result_images",
@@ -902,6 +903,8 @@ def parse_manifest(text: str, *, allow_unsupported_api: bool = False) -> PluginM
             exports=_section(cval, "exports") if "exports" in cval else None,
             raw=dict(cval),
         )
+        if kind == "extension" and comp.exports and comp.exports.get("runtime") == "session":
+            comp = replace(comp, requires_features=tuple(dict.fromkeys((*comp.requires_features, "session_runtime"))))
         components_map[cid] = comp
         if not comp.is_known_kind:
             diagnostics.append(

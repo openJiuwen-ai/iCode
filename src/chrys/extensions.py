@@ -58,6 +58,7 @@ __all__ = [
     "ObservedResult",
     "RequestMessage",
     "RequestResult",
+    "SessionRuntimeContext",
     "ToolCall",
     "ToolContext",
     "ToolError",
@@ -195,6 +196,36 @@ def _test_dir(path: Path) -> Callable[[], Path]:
         return path
 
     return make
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SessionRuntimeContext:
+    """Immutable resource configuration shared by authorized agents in one chat."""
+
+    settings: Mapping[str, Any] = field(repr=False)
+    inputs: Mapping[str, str] = field(repr=False)
+    data_format: str | None
+    cwd: Path
+    workspace_dirs: tuple[Path, ...]
+    _data_dir: Callable[[], Path] = field(repr=False, compare=False)
+    _session_data_dir: Callable[[], Path | None] = field(repr=False, compare=False)
+    _resources: Mapping[str, Path] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "settings", _freeze(self.settings))
+        object.__setattr__(self, "inputs", _freeze(self.inputs))
+        object.__setattr__(self, "_resources", _freeze(self._resources))
+
+    @property
+    def data_dir(self) -> Path:
+        return self._data_dir()
+
+    @property
+    def session_data_dir(self) -> Path | None:
+        return self._session_data_dir()
+
+    def resource_path(self, name: str) -> Path:
+        return self._resources[name]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -566,11 +597,14 @@ class ObserverDeclaration:
 
 @dataclass(frozen=True, slots=True)
 class RuntimeDeclaration:
-    func: Callable[[ToolContext], Awaitable[Any]]
+    func: Callable[..., Awaitable[Any]]
     timeout: float
+    scope: Literal["build", "session"] = "build"
 
 
-RuntimeFunction = TypeVar("RuntimeFunction", bound=Callable[[ToolContext], Awaitable[Any]])
+RuntimeFunction = TypeVar(
+    "RuntimeFunction", bound=Callable[[ToolContext], Awaitable[Any]] | Callable[[SessionRuntimeContext], Awaitable[Any]]
+)
 ContextFunction = TypeVar("ContextFunction", bound=Callable[[TurnContext], Awaitable[str | None]])
 BeforeToolFunction = TypeVar("BeforeToolFunction", bound=Callable[[ToolCall], Awaitable[dict[str, Any] | None]])
 AfterToolFunction = TypeVar("AfterToolFunction", bound=Callable[[ToolCall, ToolResult], Awaitable[str | None]])
@@ -645,22 +679,36 @@ class Extension:
     def runtime(self, func: RuntimeFunction, /) -> RuntimeFunction: ...
 
     @overload
-    def runtime(self, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> Callable[[RuntimeFunction], RuntimeFunction]: ...
+    def runtime(
+        self, *, timeout: float = DEFAULT_TIMEOUT_SECONDS, scope: Literal["build", "session"] = "build"
+    ) -> Callable[[RuntimeFunction], RuntimeFunction]: ...
 
     def runtime(
-        self, func: RuntimeFunction | None = None, /, *, timeout: float = DEFAULT_TIMEOUT_SECONDS
+        self,
+        func: RuntimeFunction | None = None,
+        /,
+        *,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        scope: Literal["build", "session"] = "build",
     ) -> RuntimeFunction | Callable[[RuntimeFunction], RuntimeFunction]:
-        """Declare an async factory taking a ToolContext and returning an instance with async aclose().
+        """Declare an async factory returning an instance with async aclose().
+
+        Build factories take a ToolContext. Managed session factories take a
+        SessionRuntimeContext and may retain resources across agent switches.
 
         Tools, contexts and hooks in the same conversation share the instance.
         The timeout applies separately to opening and closing it.
         """
 
+        if scope not in ("build", "session"):
+            raise ValueError("Runtime scope must be 'build' or 'session'.")
+
         def declare(f: RuntimeFunction) -> RuntimeFunction:
-            label = _check_callback(f, "Runtime", "one parameter, the ToolContext", 1)
+            context = "SessionRuntimeContext" if scope == "session" else "ToolContext"
+            label = _check_callback(f, "Runtime", f"one parameter, the {context}", 1)
             if self._runtime is not None:
                 raise ValueError("An extension can declare only one runtime.")
-            self._runtime = RuntimeDeclaration(f, _check_timeout(timeout, label))
+            self._runtime = RuntimeDeclaration(f, _check_timeout(timeout, label), scope)
             return f
 
         return declare if func is None else declare(func)

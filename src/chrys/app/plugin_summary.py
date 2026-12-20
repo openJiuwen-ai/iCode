@@ -16,6 +16,7 @@ from chrys.foundation.models.plugins import USER_SCOPE_KEY
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.command_line import join_windows_command_line
 from chrys.service.plugins.plan import PlanDocument
+from chrys.service.plugins.runtime import session_group
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -78,6 +79,8 @@ _READ = msg("tui.plugins.read", fallback="Read access")
 _WRITE = msg("tui.plugins.write", fallback="Write access")
 _CREDENTIALS = msg("tui.plugins.credentials", fallback="Credential variables")
 _CONSUMER = msg("tui.plugins.consumer", fallback="Used by")
+_SESSION_SHARED = msg("tui.plugins.session_shared", fallback="Share one instance in this chat")
+_PUBLIC = msg("tui.plugins.public", fallback="Available to other plugins")
 _ENDPOINT = msg("tui.plugins.endpoint", fallback="Endpoint")
 _EXTENSION = msg("tui.plugins.extension", fallback="Runs in the host process")
 _HOOKS = msg("tui.plugins.hooks", fallback="Hooks")
@@ -179,15 +182,18 @@ class PluginSummary:
     def bindings(self, op: dict[str, Any], plugin: str) -> Text:
         graph = op.get("config_snapshot", {}).get("bindings", {})
         self._choices(op.get("choices", {}), graph)
+        if graph.get("public"):
+            self.line(graph["public"], _PUBLIC)
         for pid, provider in graph.get("providers", {}).items():
             auth = provider["authorization"]
             self.line(f"{pid}  ·  {auth['origin']}  ·  {auth['revision']}", _DEPENDS)
         groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for node in graph.get("nodes", []):
             cid = _binding_label(plugin, node["component"], node.get("path", {}))
-            groups.setdefault(
-                (cid, node["consumer"] if "settings" in node or "inputs" in node or node.get("server") else ""), []
-            ).append(node)
+            key = session_group(node)
+            if not key and ("settings" in node or "inputs" in node or node.get("server")):
+                key = node["consumer"]
+            groups.setdefault((cid, key), []).append(node)
         for (cid, _), uses in groups.items():
             node = uses[0]
             consumers = [_consumer(n["consumer"], plugin) for n in uses]
@@ -205,7 +211,8 @@ class PluginSummary:
                     self.line(hook["interpreter"]["path"], _INTERPRETER)
             elif node["component"].startswith("extension/"):
                 self.line(cid, heading=True)
-                self.line(consumers, _CONSUMER)
+                shared = len(uses) > 1 and session_group(node)
+                self.line(consumers, _SESSION_SHARED if shared else _CONSUMER)
                 self.line(node.get("exports") or "✓", _EXTENSION)
                 if node.get("settings"):
                     self.line(node["settings"], _SETTINGS)

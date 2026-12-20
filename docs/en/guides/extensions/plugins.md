@@ -189,10 +189,18 @@ icode plugin configure acme/check-kit --scope workdir --set strict=true
 
 - An agent in the same package can declare `extensions: [{ref: extension/checks}]`. A shortcut can require existing tools with `uses: [{ref: extension/checks, tools: [check_mode]}]`. Sending and retrying both check the selected agent. A shortcut never attaches a missing tool.
 - When attaching several extensions from one plugin to the same agent, pass `--attach` in the order their hooks should run. Attaching one again keeps its position.
-- List registrations in `exports` under `tools`, `contexts`, `before_tool_hooks`, `after_tool_hooks` and `observers`. Use decorator names for observers. Add `exports.runtime: build` for a runtime factory. Declare `uses_model: true` on the component to request access to the active model through `ctx.model`.
+- List registrations in `exports` under `tools`, `contexts`, `before_tool_hooks`, `after_tool_hooks` and `observers`. Use decorator names for observers. Declare `uses_model: true` on the component to request access to the active model through `ctx.model`.
 - `ctx.settings` and `ctx.inputs` provide read-only values for declared settings and absolute paths. Use `ctx.binding_id` to distinguish bindings and `data_format` to separate storage formats. Disabling or upgrading preserves extension data directories. The binding ID stays stable when settings change. Managed extension tools follow their approval declarations and the host policy. A matching rule can require approval, but a same-name exemption does not apply.
 - Check `"vision" in ctx.model_capabilities` before sending an image. Use `ToolOutput(text="...", images=(ImageData(data, "image/png"),))` for PNG, JPEG or WebP. Review hooks receive text and an image count. Returning an empty string from Python `after_tool` withholds text and images together. A [script hook](../../reference/hooks.md#result-file) uses `withhold_result: true` for this. Check whether an action took effect before retrying.
 - For large Shell and Skill outputs, iCode saves a separate file only if the review keeps the original result. The `before_model` observer sees the committed tool text. An image-only result has empty text even when the model receives a placeholder.
+
+### Keep a browser open when switching agents
+
+For a factory that runs once per build, use `exports.runtime: build` with `@extension.runtime`. To keep a resource such as a browser tab across agent switches, use `exports.runtime: session` and `@extension.runtime(scope="session")` together. iCode infers the `session_runtime` feature. Review every participating agent in the preview before confirming. They can use the same live resource.
+
+A session factory receives a `SessionRuntimeContext` with read-only settings, path inputs, data format and directories. Return an object with `async aclose()`. Keep observers and `snapshot()` in a separate build-scoped extension. Tools still receive the current agent’s `ToolContext` and access the shared object through `ctx.runtime`.
+
+Sharing requires the same active chat, component version, source, instance, configuration and grants. Switching to an agent outside that group or rebuilding after a membership or grant change releases the previous instance. Sub-agent calls, workflow nodes, forks and reopened chats get independent instances.
 
 ## Package a script Hook
 

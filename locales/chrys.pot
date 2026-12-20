@@ -11423,6 +11423,12 @@ msgstr ""
 msgid "tui.plugins.preview_only"
 msgstr ""
 
+#. English: Available to other plugins
+#. chrys-meta={"fingerprint":"8ff314ba976a85dd21af60d52023ccd695d79827f4a3163d433035b9ccc35612","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.public"
+msgstr ""
+
 #. English: Read access
 #. chrys-meta={"fingerprint":"424cffb31806c8f93914d932c04f5a4239d94f73edaab8ec966e1abc2bb2778c","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py
@@ -11457,6 +11463,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"7d20829560373fb3d1d89f2ef4eef3654c3f15b284b0c53a912602e57a36a248","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.scope"
+msgstr ""
+
+#. English: Share one instance in this chat
+#. chrys-meta={"fingerprint":"028b9596c5f09754b908ea92b318a1984b54299c70388180ba2f8f4a34b1a5a0","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.session_shared"
 msgstr ""
 
 #. English: Settings
@@ -12136,10 +12148,22 @@ msgstr ""
 msgid "tui.runtime_details.extension.before_tool"
 msgstr ""
 
+#. English: Recreated when the agent reloads
+#. chrys-meta={"fingerprint":"ce545f11e52b63758e059d1cca75ed9feadd966caf574adc3bdb9b0b2add6bd7","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/runtime_details.py
+msgid "tui.runtime_details.extension.build"
+msgstr ""
+
 #. English: Context each turn: {name}
 #. chrys-meta={"fingerprint":"ac01b90dc082ae43b76af98a7fbc52e3295c09078d586a7696a215f6c270c70c","multiline":false,"placeholders":["name"]}
 #: src/chrys/app/tui/screens/dialogs/runtime_details.py
 msgid "tui.runtime_details.extension.context"
+msgstr ""
+
+#. English: Can stay open when switching agents
+#. chrys-meta={"fingerprint":"7e130aacef27b63c4d7e0559439a82206c6715d9626e04ef186b42bca311d023","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/runtime_details.py
+msgid "tui.runtime_details.extension.session"
 msgstr ""
 
 #. English: Files

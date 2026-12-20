@@ -4973,21 +4973,28 @@
       "ExtensionHandoff.wait": [
         ["sync_primitive", "await predecessor.released.wait()", "unresolved"]
       ],
-      "ExtensionScope.aclose": [
+      "ExtensionScope._close": [
         ["sync_primitive", "async with self._lock", "unresolved"],
         ["awaitable", "await self._resources.aclose()", "unresolved"]
+      ],
+      "ExtensionScope._release_session": [
+        ["awaitable", "await bound.close(self._session_instances.pop(bound), self.handoff.blocked)", "unresolved"]
+      ],
+      "ExtensionScope.aclose": [
+        ["awaitable", "await self._close_once()", "unresolved"]
       ],
       "ExtensionScope.activate": [
         ["sync_primitive", "async with self._lock", "unresolved"],
         ["sync_primitive", "await self.handoff.wait()", "unresolved"],
-        ["async_context", "async with AsyncExitStack()", "unresolved"],
         ["awaitable", "await runtime.open(origin, snapshot)", "unresolved"],
+        ["wrapper", "await finish_close(asyncio.create_task(runtime.close(instance, self.handoff.blocked)))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
         ["awaitable", "await events.change('restart', reset=True)", "unresolved"],
-        ["awaitable", "await events.restore(record)", "unresolved"]
+        ["awaitable", "await events.restore(record)", "unresolved"],
+        ["wrapper", "await finish_close(asyncio.create_task(opening.aclose()))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "ExtensionScope.restart": [
         ["sync_primitive", "async with self._lock", "unresolved"],
-        ["awaitable", "await self._resources.aclose()", "unresolved"]
+        ["wrapper", "await finish_close(asyncio.create_task(self._resources.aclose()))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "ExtensionScope.withdraw": [
         ["awaitable", "await self.events.flush_changes()", "unresolved"]

@@ -177,6 +177,18 @@ def workflow_model_id(workflow: str, alias: str) -> str:
     return f"{consumer_name(workflow)}:model/{alias}"
 
 
+def session_group(node: dict[str, Any]) -> str:
+    """Group main-chat bindings within one activation, for both preview and runtime."""
+    if node.get("exports", {}).get("runtime") != "session":
+        return ""
+    consumer = node["consumer"]
+    # Only a direct chat binding has one hop. Native sub-agent mounts name the child in the root.
+    hops = node["path"]["hops"]
+    if len(hops) != 1 or not consumer.startswith("chat:") or "/sub_agents:" in consumer:
+        return ""
+    return canonical_sha256([hops[0], node.get("settings"), node.get("inputs")])
+
+
 def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False, workflow: bool = False) -> Catalog:
     catalog = Catalog(skills=view.skills, workflow=workflow)
     for item in view.plugins:
@@ -206,6 +218,9 @@ def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False, w
         if not manifest:
             continue
         agents = {}
+        # Membership is confined to a single activation. Every member appeared in the
+        # confirmed graph and must still have its own matching grant.
+        sessions: dict[str, list[tuple[str, int, str]]] = {}
         for node, grant in zip(item.bindings["nodes"], item.binding_grants, strict=True):
             ref = grant.component_ref
             cid = ref.component_id
@@ -289,11 +304,11 @@ def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False, w
                         revision=installation.revision,
                         tree=installation.tree_sha256,
                         resources=resources,
-                        instance_id=path.hops[-1].instance_id,
                         component=cid,
                         path=comp.path,
                         binding=BindingRef(view.execution_scope, path).safe_key,
                         authorization=identity,
+                        instance_id=path.hops[-1].instance_id,
                         partition=path_safe_key(
                             [view.execution_scope, installation.data_domain, cid, comp.data_format]
                         ),
@@ -305,6 +320,10 @@ def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False, w
                         uses_model=node["uses_model"],
                     )
                 )
+                if not workflow and (group := session_group(node)):
+                    entries = catalog.extensions[consumer]
+                    domain = canonical_sha256([entries[-1].partition, group])
+                    sessions.setdefault(domain, []).append((consumer, len(entries) - 1, identity))
             elif comp.kind == "hook":
                 scope = "workdir" if item.auth_scope == view.workdir_scope_key else "user"
                 hook = {**node["hook"], "scope": scope, "execution_scope": view.execution_scope}
@@ -326,6 +345,12 @@ def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False, w
                     authorization="",
                 )
                 catalog.servers.setdefault(consumer, []).append(server)
+        for domain, members in sessions.items():
+            session_key = canonical_sha256([domain, sorted(identity for _, _, identity in members)])
+            for consumer, index, _ in members:
+                entries = catalog.extensions[consumer]
+                entries[index] = replace(entries[index], session_key=session_key)
+                catalog.identities[consumer].append((entries[index].id, session_key))
         for node, grant in zip(item.bindings["nodes"], item.binding_grants, strict=True):
             cid = node["component"]
             consumer = node["consumer"]

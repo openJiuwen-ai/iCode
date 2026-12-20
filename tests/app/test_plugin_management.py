@@ -116,6 +116,58 @@ def test_extension_preview_shows_model_permission_only_when_requested(uses_model
     assert ("can call the current model" in text) is uses_model
 
 
+def test_preview_names_only_agents_that_share_the_same_live_instance(tmp_path):
+    from chrys.service.plugins.plan import plan_install
+
+    package = tmp_path / "kit"
+    package.mkdir()
+    (package / "agent.yaml").write_text("name: Review\ninstructions: Review.\n", encoding="utf-8")
+    (package / "browser.py").write_text("", encoding="utf-8")
+    (package / "flow.py").write_text("", encoding="utf-8")
+    (package / "icode.plugin.yaml").write_text(
+        """\
+plugin_api: 1
+id: acme/agents
+version: 1.0.0
+public: [extension/browser]
+settings:
+  language: {type: string, default: en}
+components:
+  agent/one: {path: agent.yaml}
+  agent/two: {path: agent.yaml}
+  agent/three: {path: agent.yaml}
+  workflow/check: {path: flow.py}
+  extension/browser:
+    path: browser.py
+    runtime: host
+    exports: {runtime: session}
+    settings: [language]
+    instance_settings: [language]
+bindings:
+  agent/one:
+    extensions: [{ref: extension/browser}, {ref: extension/browser, as: spare}]
+    sub_agents: [{ref: agent/two}]
+  agent/two:
+    extensions: [{ref: extension/browser, with: {settings: {language: en}}}]
+  agent/three:
+    extensions: [{ref: extension/browser, with: {settings: {language: fr}}}]
+  workflow/check:
+    agents: {reviewer: {ref: agent/two}}
+""",
+        encoding="utf-8",
+    )
+    plan, _ = plan_install(get_platform().config_dir, str(package), scope="user")
+    text = PluginSummary().bindings(plan.operation, plan.plugin_id).plain
+    assert "Available to other plugins  extension/browser" in text
+    assert [line for line in text.splitlines() if line.startswith("Share one instance")] == [
+        "Share one instance in this chat  agent/one, agent/two"
+    ]
+    assert "extension/browser  ·  spare" in text
+    assert "agent/three" in text and "language=fr" in text
+    assert "agent/one → acme/agents:agent/two" in text
+    assert "workflow/check → reviewer" in text
+
+
 async def test_summary_separates_inherited_bindings_from_a_dormant_install(tmp_path):
     config = get_platform().config_dir
     package = tmp_path / "kit"

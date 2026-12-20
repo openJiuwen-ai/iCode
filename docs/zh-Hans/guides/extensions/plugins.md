@@ -189,10 +189,18 @@ icode plugin configure acme/check-kit --scope workdir --set strict=true
 
 - 包内 Agent 可声明 `extensions: [{ref: extension/checks}]`。快捷指令可用 `uses: [{ref: extension/checks, tools: [check_mode]}]` 要求当前 Agent 已具备指定工具。发送和重试都会核验，缺少工具时不会自动挂载。
 - 给同一个 Agent 挂载同一插件的多个扩展时，请按工具钩子的预期执行顺序传入多个 `--attach`。重复挂载已有扩展会保留原位置。
-- 在 `exports` 中列出工具、上下文、工具钩子和观察者，分别使用 `tools`、`contexts`、`before_tool_hooks`、`after_tool_hooks` 和 `observers`。观察者按装饰器名列出。使用运行时工厂时加上 `exports.runtime: build`。需要通过 `ctx.model` 调用当前模型时，在组件上声明 `uses_model: true`。
+- 在 `exports` 中列出工具、上下文、工具钩子和观察者，分别使用 `tools`、`contexts`、`before_tool_hooks`、`after_tool_hooks` 和 `observers`。观察者按装饰器名列出。需要通过 `ctx.model` 调用当前模型时，在组件上声明 `uses_model: true`。
 - `ctx.settings` 和 `ctx.inputs` 只提供声明的只读设置和绝对路径。用 `ctx.binding_id` 区分绑定，用 `data_format` 区分数据格式。停用或升级会保留扩展的数据目录。修改设置后绑定 ID 保持不变。扩展工具按自身审批声明和宿主策略执行，已有规则可要求审批，同名免审规则不自动适用。
 - 按 `"vision" in ctx.model_capabilities` 判断模型能否看图。通过 `ToolOutput(text="...", images=(ImageData(data, "image/png"),))` 返回 PNG、JPEG 或 WebP。审查钩子只收到文字和图片数。Python `after_tool` 返回空字符串时会同时扣留文字和图片。[脚本钩子](../../reference/hooks.md) 用 `withhold_result: true` 达到相同效果。若动作可能已执行，先核对结果再决定是否重试。
 - Shell 和 Skill 的长输出只有在审查后保留原结果时才会另存为文件。`before_model` 观察者读取已提交的工具正文。纯图结果的正文为空，即使模型收到图片占位符也是如此。
+
+### 切换 Agent 时保留浏览器
+
+每次构建独立创建实例时，使用 `exports.runtime: build` 和 `@extension.runtime`。要在切换 Agent 时保留浏览器标签页等资源，同时声明 `exports.runtime: session` 和 `@extension.runtime(scope="session")`。iCode 会自动推导 `session_runtime` 能力。确认前请逐一核对预览中的参与 Agent，它们可以使用同一份运行中的资源。
+
+会话工厂接收 `SessionRuntimeContext`，仅提供只读设置、路径输入、数据格式和目录。返回的对象必须实现 `async aclose()`。需要观察者或 `snapshot()` 时，请将它们放入单独的构建级扩展。工具仍接收当前 Agent 的 `ToolContext`，通过 `ctx.runtime` 访问共享对象。
+
+仅同一活跃主会话中来源、组件版本、实例、配置和授权均匹配的成员可以共享。切到组外 Agent，或成员、授权变化后重建，都会释放原实例。子 Agent 调用、工作流节点、分叉和重开的会话各自创建实例。
 
 ## 随包分发脚本 Hook
 
