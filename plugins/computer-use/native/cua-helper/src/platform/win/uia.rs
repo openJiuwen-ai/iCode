@@ -77,6 +77,10 @@ pub struct Sample {
 }
 
 impl Sample {
+    fn required<T>(&mut self, value: windows::core::Result<T>) -> Option<T> {
+        value.map_err(|_| self.truncated += 1).ok()
+    }
+
     fn edge(
         &mut self,
         result: windows::core::Result<IUIAutomationElement>,
@@ -230,7 +234,8 @@ impl UiaContext {
     ) -> Option<(UiElement, StoredRef)> {
         unsafe {
             let fresh = stored.element.BuildUpdatedCache(&self.cache_req).ok()?;
-            self.extract_cached_element(&fresh, stored.hwnd, target)
+            // A missing entry invalidates local refresh and forces a full walk.
+            self.extract_cached_element(&fresh, stored.hwnd, target, &mut Sample::default())
         }
     }
 
@@ -343,7 +348,8 @@ impl UiaContext {
 
                 if raw_depth > 0
                     && !is_wrapper
-                    && let Some(entry) = self.extract_cached_element(&el, hwnd, win_info)
+                    && let Some(entry) =
+                        self.extract_cached_element(&el, hwnd, win_info, &mut sample)
                 {
                     if sample.entries.len() < limits.elements {
                         sample.entries.push(entry);
@@ -437,6 +443,7 @@ impl UiaContext {
         el: &IUIAutomationElement,
         hwnd: HWND,
         win_info: &WindowInfo,
+        sample: &mut Sample,
     ) -> Option<(UiElement, StoredRef)> {
         unsafe {
             if el
@@ -446,15 +453,9 @@ impl UiaContext {
             {
                 return None;
             }
-            let ctrl_type = el.CachedControlType().ok()?;
+            let ctrl_type = sample.required(el.CachedControlType())?;
             let role = control_type_label(ctrl_type.0);
-            let name = el
-                .CachedName()
-                .ok()
-                .map(|b| b.to_string())
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+            let name = control_name(sample.required(el.CachedName())?);
 
             // Fail-closed password protection: expose ValuePattern ONLY when IsPassword is explicitly false.
             let explicitly_not_password = matches!(el.CachedIsPassword(), Ok(b) if !b.as_bool())
@@ -576,6 +577,27 @@ impl UiaContext {
             Some((ui_el, stored))
         }
     }
+}
+
+pub(super) fn control_name(name: BSTR) -> String {
+    name.to_string().trim().to_owned()
+}
+
+#[test]
+fn failed_identity_reads_are_not_empty_labels() {
+    let mut sample = Sample::default();
+    assert_eq!(control_name(BSTR::from(" Prepare ")), "Prepare");
+    assert_eq!(
+        control_name(sample.required(Ok(BSTR::default())).unwrap()),
+        ""
+    );
+    assert_eq!(sample.truncated, 0);
+    assert!(
+        sample
+            .required::<BSTR>(Err(windows::core::Error::empty()))
+            .is_none()
+    );
+    assert_eq!(sample.truncated, 1);
 }
 
 /// Re-query live visibility, enabled state, and bounding rectangle right before HID interaction.
@@ -874,6 +896,52 @@ pub(super) fn focused_child(field: &StoredRef, target: &WindowInfo) -> Option<HW
     .then_some(child)
 }
 
+fn commit_button(
+    kind: i32,
+    push: bool,
+    cancel: &AtomicBool,
+    verify: impl FnOnce() -> Result<(), HelperError>,
+    click: impl FnOnce() -> Result<bool, HelperError>,
+) -> Result<bool, HelperError> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
+    };
+    let supported = if push {
+        matches!(kind, BS_PUSHBUTTON | BS_DEFPUSHBUTTON)
+    } else {
+        kind == BS_AUTOCHECKBOX
+    };
+    if !supported {
+        return Ok(false);
+    }
+    verify()?;
+    super::commit_input(cancel, click)
+}
+
+#[test]
+fn cancelled_native_control_check_never_clicks() {
+    use windows::Win32::UI::WindowsAndMessaging::{BS_AUTOCHECKBOX, BS_PUSHBUTTON};
+    for (kind, push) in [(BS_PUSHBUTTON, true), (BS_AUTOCHECKBOX, false)] {
+        let cancel = AtomicBool::new(false);
+        let mut clicks = 0;
+        let result = commit_button(
+            kind,
+            push,
+            &cancel,
+            || {
+                cancel.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || {
+                clicks += 1;
+                Ok(true)
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(clicks, 0, "kind={kind}");
+    }
+}
+
 /// Some Win32 UIA proxies synthesize desktop input for Invoke. Use the native
 /// button message for standard push buttons or automatic checkboxes only.
 pub(super) fn activate_button(
@@ -883,9 +951,8 @@ pub(super) fn activate_button(
 ) -> Result<bool, HelperError> {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        BM_CLICK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BS_TYPEMASK, GA_ROOT,
-        GWL_STYLE, GetAncestor, GetClassNameW, GetWindowLongW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
-        SendMessageTimeoutW,
+        BM_CLICK, BS_TYPEMASK, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW, GetWindowLongW,
+        SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW,
     };
     unsafe {
         let el = &stored.element;
@@ -900,44 +967,49 @@ pub(super) fn activate_button(
         let kind = GetWindowLongW(hwnd, GWL_STYLE) & BS_TYPEMASK;
         if len <= 0
             || !String::from_utf16_lossy(&buf[..len as usize]).eq_ignore_ascii_case("button")
-            || match push_name {
-                Some(_) => !matches!(kind, BS_PUSHBUTTON | BS_DEFPUSHBUTTON),
-                None => kind != BS_AUTOCHECKBOX,
-            }
         {
             return Ok(false);
         }
-        if push_name
-            .is_some_and(|name| name.is_empty() || !el.CurrentName().is_ok_and(|n| n == name))
-            || !el.CurrentNativeWindowHandle().is_ok_and(|id| id == hwnd)
-            || GetAncestor(hwnd, GA_ROOT) != stored.hwnd
-            || !super::windows_util::verify_window_identity(
-                hwnd,
-                stored.pid,
-                stored.process_create_time,
-            )
-            || cancel.load(Ordering::SeqCst)
-        {
-            return Err(HelperError::new(
-                "blocked",
-                "Cannot verify the native button before activation.",
-            ));
-        }
-        verify_control(stored)?;
-        if SendMessageTimeoutW(
-            hwnd,
-            BM_CLICK,
-            WPARAM(0),
-            LPARAM(0),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            1000,
-            None,
+        commit_button(
+            kind,
+            push_name.is_some(),
+            cancel,
+            || {
+                if push_name.is_some_and(|name| {
+                    name.is_empty() || !el.CurrentName().is_ok_and(|n| control_name(n) == name)
+                }) || !el.CurrentNativeWindowHandle().is_ok_and(|id| id == hwnd)
+                    || GetAncestor(hwnd, GA_ROOT) != stored.hwnd
+                    || !super::windows_util::verify_window_identity(
+                        hwnd,
+                        stored.pid,
+                        stored.process_create_time,
+                    )
+                    || cancel.load(Ordering::SeqCst)
+                {
+                    return Err(HelperError::new(
+                        "blocked",
+                        "Cannot verify the native button before activation.",
+                    ));
+                }
+                verify_control(stored)
+            },
+            || {
+                if SendMessageTimeoutW(
+                    hwnd,
+                    BM_CLICK,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                    1000,
+                    None,
+                )
+                .0 == 0
+                {
+                    return Err(uncertain_action());
+                }
+                Ok(true)
+            },
         )
-        .0 == 0
-        {
-            return Err(uncertain_action());
-        }
-        Ok(true)
     }
 }
 

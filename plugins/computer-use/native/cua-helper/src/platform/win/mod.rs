@@ -330,6 +330,15 @@ fn before_input(cancel: &AtomicBool) -> Result<(), HelperError> {
     Ok(())
 }
 
+// Run only the irreversible part here. All blocking reads must precede it.
+fn commit_input<T>(
+    cancel: &AtomicBool,
+    send: impl FnOnce() -> Result<T, HelperError>,
+) -> Result<T, HelperError> {
+    before_input(cancel)?;
+    send()
+}
+
 fn clear_field(
     cancel: &AtomicBool,
     mut send: impl FnMut(&str) -> Result<(), HelperError>,
@@ -380,6 +389,16 @@ pub struct PlatformBackend {
     last_target_window: Option<WindowInfo>,
     policy: PolicyGuard,
     uia: UiaContext,
+}
+
+// Subsequent refresh and follow-up capture must use the actual match, even
+// when a different window was observed before the batch.
+fn adopt_wait_target(last: &mut Option<WindowInfo>, matched: &WindowInfo) -> bool {
+    let switched = last
+        .as_ref()
+        .is_none_or(|previous| previous.window_id != matched.window_id);
+    *last = Some(matched.clone());
+    switched
 }
 
 fn wait_for_launch(
@@ -839,6 +858,10 @@ impl PlatformBackend {
                         cancel,
                     )
                     .map_err(map_err)?;
+                if adopt_wait_target(&mut self.last_target_window, &target) {
+                    self.watch = None;
+                    self.frame_pending = None;
+                }
                 let resolved = if step.checkpoint {
                     conditions::resolve(&remaining[1..], &sample, &self.view, &self.uia, &target)
                         .map_err(map_err)?
@@ -905,7 +928,7 @@ impl PlatformBackend {
                     let stored = resolve_ref()?;
                     if !step.expected_name.is_empty()
                         && !unsafe { stored.element.CurrentName() }
-                            .is_ok_and(|n| n == step.expected_name.as_str())
+                            .is_ok_and(|n| uia::control_name(n) == step.expected_name.as_str())
                     {
                         return Err(make_err("blocked", "Action name changed before dispatch."));
                     }
@@ -1536,7 +1559,11 @@ impl DesktopPlatform for PlatformBackend {
         })
     }
 
-    fn app(&mut self, params: &AppParams) -> Result<AppActionResult, HelperError> {
+    fn app(
+        &mut self,
+        params: &AppParams,
+        cancel: &AtomicBool,
+    ) -> Result<AppActionResult, HelperError> {
         let allow_elevated = params.allow_elevated || self.policy.allow_elevated;
         if params.action == "open" {
             let target = if params.app_id.is_empty() {
@@ -1549,7 +1576,7 @@ impl DesktopPlatform for PlatformBackend {
             self.policy
                 .check_app_token(&resolved_exe.to_string_lossy())?;
             let before = enumerate_windows_checked(true);
-            let mut child = launch_app(&resolved_exe)?;
+            let mut child = launch_app(&resolved_exe, cancel)?;
             self.view.invalidate();
             self.last_target_window = None;
             self.frame_pending = None;
@@ -1561,6 +1588,9 @@ impl DesktopPlatform for PlatformBackend {
                 &before,
                 child.id(),
                 || {
+                    if cancel.load(Ordering::SeqCst) {
+                        return None;
+                    }
                     let current = enumerate_windows_checked(true);
                     matches!(child.try_wait(), Ok(None)).then_some(current)
                 },
@@ -1569,13 +1599,13 @@ impl DesktopPlatform for PlatformBackend {
                     if left.is_zero() {
                         return false;
                     }
-                    thread::sleep(left.min(Duration::from_millis(50)));
-                    true
+                    !sleep_cancellable(left.as_millis().clamp(1, 50) as u64, cancel)
                 },
             );
+            before_input(cancel)?;
             if let Some(target) = candidate
                 && let Ok((state, _)) =
-                    self.observe_state("", &target.window_id, None, true, &AtomicBool::new(false))
+                    self.observe_state("", &target.window_id, None, true, cancel)
                 && state.target_window_id == target.window_id
             {
                 return Ok(AppActionResult {
@@ -1603,19 +1633,14 @@ impl DesktopPlatform for PlatformBackend {
         };
         self.policy.enforce_window(&info, allow_elevated)?;
         if params.action == "focus" {
-            focus_hwnd_strict(
-                hwnd,
-                info.pid,
-                info.process_create_time,
-                &AtomicBool::new(false),
-            )?;
+            focus_hwnd_strict(hwnd, info.pid, info.process_create_time, cancel)?;
         } else {
-            manage_hwnd(hwnd, &params.action)?;
-            thread::sleep(Duration::from_millis(80));
+            manage_hwnd(hwnd, &params.action, cancel)?;
+            sleep_cancellable(80, cancel);
         }
-        let no_cancel = AtomicBool::new(false);
+        before_input(cancel)?;
         let (state, _) = self
-            .observe_state(&info.app_id, &info.window_id, None, false, &no_cancel)
+            .observe_state(&info.app_id, &info.window_id, None, false, cancel)
             .unwrap_or_else(|_| (self.base_state(self.visible_windows()), None));
         if params.action == "focus"
             && (state.target_window_id != info.window_id
@@ -1633,14 +1658,18 @@ impl DesktopPlatform for PlatformBackend {
         })
     }
 
-    fn clipboard(&mut self, params: &ClipboardParams) -> Result<ClipboardResult, HelperError> {
+    fn clipboard(
+        &mut self,
+        params: &ClipboardParams,
+        cancel: &AtomicBool,
+    ) -> Result<ClipboardResult, HelperError> {
         match params.action.as_str() {
             "read" => {
                 let (text, truncated) = read_clipboard_text()?;
                 Ok(ClipboardResult { text, truncated })
             }
             "write" => {
-                write_clipboard_text(&params.text)?;
+                write_clipboard_text(&params.text, cancel)?;
                 Ok(ClipboardResult {
                     text: params.text.clone(),
                     truncated: false,
@@ -1750,6 +1779,18 @@ impl DesktopPlatform for PlatformBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matched_window_replaces_the_previous_capture_target() {
+        let window = |id: &str| WindowInfo {
+            window_id: id.into(),
+            ..Default::default()
+        };
+        let mut last = Some(window("A"));
+        assert!(adopt_wait_target(&mut last, &window("B")));
+        assert_eq!(last.as_ref().unwrap().window_id, "B");
+        assert!(!adopt_wait_target(&mut last, &window("B")));
+    }
 
     #[test]
     fn process_selection_ignores_misleading_titles() {

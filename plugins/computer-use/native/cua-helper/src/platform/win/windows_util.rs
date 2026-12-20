@@ -6,6 +6,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -550,10 +551,9 @@ pub fn focus_hwnd_strict(
         request_once(
             || {
                 verify()?;
-                focus_sample(
-                    !unsafe { IsIconic(hwnd) }.as_bool(),
-                    Instant::now() >= deadline,
-                )
+                let restored = !unsafe { IsIconic(hwnd) }.as_bool();
+                super::before_input(cancel)?;
+                focus_sample(restored, Instant::now() >= deadline)
             },
             || unsafe {
                 let _ = ShowWindowAsync(hwnd, SW_RESTORE);
@@ -567,6 +567,7 @@ pub fn focus_hwnd_strict(
             if unsafe { IsIconic(hwnd) }.as_bool() {
                 return Err(HelperError::new("occluded", FOCUS_REQUIRED));
             }
+            super::before_input(cancel)?;
             focus_sample(active, Instant::now() >= deadline)
         },
         || unsafe {
@@ -576,7 +577,7 @@ pub fn focus_hwnd_strict(
     )
 }
 
-pub fn manage_hwnd(hwnd: HWND, action: &str) -> Result<(), HelperError> {
+pub fn manage_hwnd(hwnd: HWND, action: &str, cancel: &AtomicBool) -> Result<(), HelperError> {
     unsafe {
         if !IsWindow(hwnd).as_bool() {
             return Err(HelperError::new(
@@ -584,6 +585,7 @@ pub fn manage_hwnd(hwnd: HWND, action: &str) -> Result<(), HelperError> {
                 "Target window no longer exists.",
             ));
         }
+        super::before_input(cancel)?;
         match action {
             "minimize" => {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
@@ -793,7 +795,10 @@ pub fn scrubbed_child_env_pairs(
 
 /// Spawn a detached GUI app strictly outside the helper's KILL_ON_JOB_CLOSE JobObject with scrubbed env.
 /// Never falls back into the kill-on-close Job and never relies on CreateProcess CWD search.
-pub fn launch_app(resolved_exe: &Path) -> Result<std::process::Child, HelperError> {
+pub fn launch_app(
+    resolved_exe: &Path,
+    cancel: &AtomicBool,
+) -> Result<std::process::Child, HelperError> {
     if !resolved_exe.is_absolute() || !resolved_exe.is_file() {
         return Err(HelperError::new(
             "bad_request",
@@ -801,22 +806,23 @@ pub fn launch_app(resolved_exe: &Path) -> Result<std::process::Child, HelperErro
         ));
     }
     let clean_env = scrubbed_child_env_pairs(std::env::vars_os());
-    Command::new(resolved_exe)
+    let mut command = Command::new(resolved_exe);
+    command
         .env_clear()
         .envs(clean_env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP)
-        .spawn()
-        .map_err(|e| {
-            HelperError::new(
-                "unavailable",
-                format!(
-                    "Failed to launch detached application {resolved_exe:?} outside helper Job: {e}"
-                ),
-            )
-        })
+        .creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP);
+    super::before_input(cancel)?;
+    command.spawn().map_err(|e| {
+        HelperError::new(
+            "unavailable",
+            format!(
+                "Failed to launch detached application {resolved_exe:?} outside helper Job: {e}"
+            ),
+        )
+    })
 }
 
 // Writes need a non-null owner through CloseClipboard. Reads do not.
@@ -921,19 +927,67 @@ fn read_unicode(hglobal: HGLOBAL) -> Result<(String, bool), HelperError> {
     }
 }
 
-pub fn write_clipboard_text(text: &str) -> Result<(), HelperError> {
+// Cancellation is safe until EmptyClipboard. Once emptied, finish the transfer.
+fn replace_clipboard(
+    cancel: &AtomicBool,
+    empty: impl FnOnce() -> Result<(), HelperError>,
+    publish: impl FnOnce() -> Result<(), HelperError>,
+) -> Result<(), HelperError> {
+    super::commit_input(cancel, || {
+        empty()?;
+        publish()
+    })
+}
+
+#[test]
+fn clipboard_commit_is_indivisible_after_empty() {
+    let cancel = AtomicBool::new(true);
+    assert!(
+        replace_clipboard(
+            &cancel,
+            || panic!("cleared after cancel"),
+            || panic!("wrote after cancel")
+        )
+        .is_err()
+    );
+    cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut written = false;
+    replace_clipboard(
+        &cancel,
+        || {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        },
+        || {
+            written = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(written);
+}
+
+pub fn write_clipboard_text(text: &str, cancel: &AtomicBool) -> Result<(), HelperError> {
     publish_unicode(text, |owner, hmem| unsafe {
         OpenClipboard(owner).map_err(|e| {
             HelperError::new("unavailable", format!("Failed to open clipboard: {e}"))
         })?;
         let _guard = ClipboardGuard;
-        EmptyClipboard().map_err(|e| {
-            HelperError::new("unavailable", format!("Failed to empty clipboard: {e}"))
-        })?;
-        SetClipboardData(CF_UNICODETEXT, windows::Win32::Foundation::HANDLE(hmem.0)).map_err(
-            |e| HelperError::new("unavailable", format!("SetClipboardData failed: {e}")),
-        )?;
-        Ok(())
+        replace_clipboard(
+            cancel,
+            || {
+                EmptyClipboard().map_err(|e| {
+                    HelperError::new("unavailable", format!("Failed to empty clipboard: {e}"))
+                })
+            },
+            || {
+                SetClipboardData(CF_UNICODETEXT, windows::Win32::Foundation::HANDLE(hmem.0))
+                    .map(|_| ())
+                    .map_err(|e| {
+                        HelperError::new("unavailable", format!("SetClipboardData failed: {e}"))
+                    })
+            },
+        )
     })
 }
 
@@ -943,6 +997,12 @@ fn publish_unicode(
     text: &str,
     publish: impl FnOnce(HWND, HGLOBAL) -> Result<(), HelperError>,
 ) -> Result<(), HelperError> {
+    if text.contains('\0') {
+        return Err(HelperError::new(
+            "bad_request",
+            "Clipboard text cannot contain NUL.",
+        ));
+    }
     let wide: Vec<u16> = OsStr::new(text)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -975,7 +1035,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancelled_app_operations_stop_before_the_system_call() {
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
+        let cancel = AtomicBool::new(true);
+        let owner = ClipboardOwner::new().unwrap();
+        assert_eq!(
+            manage_hwnd(owner.0, "close", &cancel).unwrap_err().code,
+            "unavailable"
+        );
+        assert!(
+            !unsafe { PeekMessageW(&mut MSG::default(), owner.0, WM_CLOSE, WM_CLOSE, PM_REMOVE) }
+                .as_bool()
+        );
+        // An existing non-executable keeps this probe safe even if the guard regresses.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert!(
+            launch_app(&path, &cancel)
+                .unwrap_err()
+                .message
+                .contains("cancelled")
+        );
+    }
+
+    #[test]
     fn unicode_replacement_transfers_real_memory_with_a_live_owner() {
+        assert_eq!(
+            publish_unicode("A\0B", |_, _| panic!("invalid text reached clipboard"))
+                .unwrap_err()
+                .code,
+            "bad_request"
+        );
         let mut clipboard = GlobalAllocGuard(None);
         for text in ["existing", "中文 — 🧭"] {
             let mut hwnd = HWND::default();
@@ -1050,7 +1139,7 @@ mod tests {
             SetThreadDesktop(desktop).unwrap();
         }
         for value in ["existing", "中文 — 🧭"] {
-            write_clipboard_text(value).unwrap();
+            write_clipboard_text(value, &AtomicBool::new(false)).unwrap();
             assert_eq!(read_clipboard_text().unwrap(), (value.to_string(), false));
         }
     }

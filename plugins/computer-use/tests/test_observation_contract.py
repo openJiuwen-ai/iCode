@@ -373,3 +373,34 @@ def test_empty_requires_positive_value_evidence_and_receipts_need_complete_histo
         el = replace(EDIT, value="", states=states)
         checks = verify_outcome([{"role": "edit", "value": ""}], BASE, outcome(replace(BASE, elements=(el,))))
         assert checks.checks == (expected,)
+
+
+def test_uniform_references_and_hotkeys():
+    assert p.normalize_hotkey("Ctrl + Enter") == "ctrl+enter"
+    for invalid in ["Ctrl++", "Ctrl+Shift++", "+A", "Ctrl+  +B"]:
+        with pytest.raises(p.ComputerError):
+            p.normalize_hotkey(invalid)
+    steps = p.validate_steps(
+        [{"op": "click", "ref": "e4"}, {"op": "type", "ref": "@e3", "text": "hello", "clear": True, "view_id": "V"}]
+    )
+    assert [s.view_id for s in steps] == ["V", "V"]
+    button = p.UiElement("e4", "button", "Next", patterns=("invoke",), window_id="w")
+    state = replace(BASE, elements=(*BASE.elements, button))
+    cfg = ComputerConfig(guarded_actions=frozenset({"submit"}))
+    checks = [{"role": "edit", "value": "hello", "ref": "@e3"}]
+    plan = prepare_actions(steps, state, cfg, [], checks, "Ready")
+    assert plan.track_refs == ("e3",)
+
+
+def test_delta_budget_and_screenshot_path(tmp_path):
+    from icode_computer_use.egress import render_screenshot, render_view_section, truncate_head_tail
+
+    path = tmp_path / "Work  Files" / "my screenshot.png"
+    path.parent.mkdir()
+    path.write_bytes(b"png")
+    output = render_screenshot(p.ObserveOutcome(BASE, "screenshot", p.ScreenshotOutcome(b"png")), path, "")
+    assert str(path) in output
+    assert "1 lines omitted" not in truncate_head_tail(["a" * 100, "b" * 100], 180)
+    fields = tuple(replace(EDIT, ref=f"e{i}", changed=i == 15) for i in range(30))
+    text = render_view_section(replace(BASE, delta_from="old", elements=(*fields, LABEL)), max_chars=400)
+    assert "e15" in text and len(text) <= 400

@@ -310,18 +310,7 @@ impl InputController {
         cancel: &AtomicBool,
     ) -> Result<(), HelperError> {
         self.pre_hid_check()?;
-        let parts: Vec<&str> = combo
-            .split('+')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if parts.is_empty() {
-            return Err(HelperError::new("bad_request", "Empty key specification."));
-        }
-        let mut vks = Vec::with_capacity(parts.len());
-        for part in parts {
-            vks.push(parse_vk(part)?);
-        }
+        let vks = parse_combo(combo)?;
         for (idx, &vk) in vks.iter().enumerate() {
             if idx > 0
                 && let Err(err) = self.ensure_not_taken_over()
@@ -514,6 +503,18 @@ fn vk_input(vk: u16, key_up: bool) -> INPUT {
         },
         key_up,
     )
+}
+
+fn parse_combo(combo: &str) -> Result<Vec<u16>, HelperError> {
+    combo.split('+').map(|part| parse_vk(part.trim())).collect()
+}
+
+#[test]
+fn never_drop_missing_keys() {
+    for invalid in ["ctrl++", "ctrl+shift++", "+a", "a+ +b"] {
+        assert!(parse_combo(invalid).is_err());
+    }
+    assert_eq!(parse_combo("ctrl + enter").unwrap().len(), 2);
 }
 
 pub fn parse_vk(token: &str) -> Result<u16, HelperError> {

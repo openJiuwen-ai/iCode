@@ -359,3 +359,69 @@ async def test_missing_managed_binary_never_falls_back_to_discovery(tmp_path: Pa
     )
     with pytest.raises(ToolError, match="desktop helper"):
         await computer_list_apps(ctx)
+
+
+async def test_invalid_input_cannot_modify_desktop(tmp_path: Path) -> None:
+    driver = FakeDriver()
+    configure_driver_factory(lambda *_: driver, ComputerConfig(lease_dir=str(tmp_path / "lease")))
+    ctx = ToolContext.for_testing(tmp_path, data_dir=tmp_path / "data", session_id="s", invocation_type="turn")
+    with pytest.raises(ToolError) as failure:
+        await computer_clipboard(ctx, action="write", text="A\0B")
+    assert failure.value.code == "bad_request" and driver.clipboard_text == "initial clipboard"
+    driver._state = replace(driver._state, truncated_elements=1, target_window_id="w:1001")
+    with pytest.raises(ToolError, match="complete"):
+        await computer_act(ctx, [{"op": "click", "ref": "e1"}], expect=[{"role": "text", "new_text": "Submitted "}])
+    assert not driver.act_calls
+    await computer_close(ctx)
+
+
+async def test_capture_failure_preserves_receipt(tmp_path: Path) -> None:
+    class Driver(FakeDriver):
+        async def observe(self, request):
+            raise p.ComputerError("unavailable", "no screenshot")
+
+        async def act(self, *args, **kwargs):
+            outcome = await super().act(*args, **kwargs)
+            return replace(
+                outcome,
+                state=replace(
+                    outcome.state, elements=(*outcome.state.elements, p.UiElement("e99", "text", "Submitted 42"))
+                ),
+            )
+
+    driver = Driver()
+    driver._state = replace(driver._state, target_window_id="w:1001")
+    configure_driver_factory(lambda *_: driver, ComputerConfig(lease_dir=str(tmp_path / "lease")))
+    ctx = ToolContext.for_testing(tmp_path, data_dir=tmp_path / "data", session_id="s", invocation_type="turn")
+    result = await computer_act(
+        ctx, [{"op": "click", "ref": "e1"}], expect=[{"role": "text", "new_text": "Submitted "}], screenshot=True
+    )
+    assert "effect=checks_verified" in result and "Postconditions unconfirmed" not in result
+    assert "Follow-up screenshot unavailable" in result and "e99" not in result and len(driver.act_calls) == 1
+    await computer_close(ctx)
+
+
+async def test_matched_window_is_used_for_screenshot(tmp_path: Path) -> None:
+    class Driver(FakeDriver):
+        async def observe(self, request):
+            assert request.window_id == "B"
+            return await super().observe(request)
+
+        async def act(self, *args, **kwargs):
+            outcome = await super().act(*args, **kwargs)
+            self._state = replace(outcome.state, target_window_id="B")
+            return replace(outcome, state=self._state)
+
+    driver = Driver()
+    driver._state = replace(driver._state, target_window_id="A")
+    configure_driver_factory(lambda *_: driver, ComputerConfig(lease_dir=str(tmp_path / "lease")))
+    ctx = ToolContext.for_testing(
+        tmp_path,
+        data_dir=tmp_path / "data",
+        session_data_dir=tmp_path / "session",
+        session_id="s",
+        invocation_type="turn",
+    )
+    result = await computer_act(ctx, [{"op": "wait_text", "window_id": "B", "text": "Submit"}], screenshot=True)
+    assert "[SCREENSHOT]" in result and "target=B" in result
+    await computer_close(ctx)

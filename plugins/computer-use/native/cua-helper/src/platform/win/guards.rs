@@ -33,7 +33,9 @@ pub(super) fn invoke(
             verify_control(control)?;
             let el = &control.element;
             if let Some(name) = &guard.name
-                && !el.CurrentName().is_ok_and(|n| n == name.as_str())
+                && !el
+                    .CurrentName()
+                    .is_ok_and(|n| super::uia::control_name(n) == name.as_str())
             {
                 return Err(blocked());
             }
@@ -59,7 +61,7 @@ pub(super) fn invoke(
         if !button
             .element
             .CurrentName()
-            .is_ok_and(|n| n == step.expected_name.as_str())
+            .is_ok_and(|n| super::uia::control_name(n) == step.expected_name.as_str())
             || cancel.load(Ordering::SeqCst)
         {
             return Err(blocked());

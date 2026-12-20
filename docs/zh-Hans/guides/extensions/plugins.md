@@ -252,6 +252,8 @@ icode plugin show icode/computer-use --scope workdir
 
 截图保存在本地，可能含有敏感信息。若还需要直接发送给视觉模型，执行 `icode plugin configure icode/computer-use --scope workdir --set inline_screenshots=true` 后重新加载。请先关闭工具，再执行 `icode plugin disable icode/computer-use --scope workdir` 停用插件。
 
+快捷键用 + 分隔非空键名，例如 Ctrl + Enter。Ctrl++ 等含空段的写法会被拒绝。computer_observe 的 max_chars 限制界面树长度，状态头、截图路径和帧 ID 单独返回。
+
 ## 管理与验证
 
 在 TUI 中输入 `/plugins` 查看插件，输入 `/plugins show acme/review-kit` 查看设置与绑定。用 `/plugins plan ./review-kit --scope workdir` 预览安装计划。要安装时，用 `/plugins install ./review-kit --scope workdir` 核对并确认。预览会标出允许调用当前模型的扩展。

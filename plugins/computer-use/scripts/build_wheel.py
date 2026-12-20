@@ -71,7 +71,8 @@ def repack_wheel_with_helper(
     out_wheel = out_dir / f"{'-'.join(parts)}.whl"
 
     helper_bytes = helper_path.read_bytes()
-    helper_arcname = f"icode_computer_use/bin/{helper_path.name}"
+    helper_name = "icode-cua-helper.exe" if tag.startswith("win") else "icode-cua-helper"
+    helper_arcname = f"icode_computer_use/bin/{helper_name}"
 
     records: list[tuple[str, str, str]] = []
     record_arcname = ""

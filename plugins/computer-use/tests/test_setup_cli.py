@@ -337,7 +337,7 @@ def test_cluster3_setup_cli_imports_without_chrys_installed() -> None:
     assert "STANDALONE_IMPORT_OK True" in res.stdout
 
 
-def test_build_wheel_repacks_self_contained_platform_wheel(tmp_path: Path) -> None:
+def test_build_wheel_repacks_self_contained_platform_wheel(tmp_path: Path, monkeypatch) -> None:
     """Bundled platform wheels embed the native helper under icode_computer_use/bin/ with valid WHEEL + RECORD."""
     import importlib.util
     import zipfile
@@ -357,7 +357,7 @@ def test_build_wheel_repacks_self_contained_platform_wheel(tmp_path: Path) -> No
         )
         zf.writestr("icode_computer_use-0.1.0.dist-info/RECORD", "")
 
-    fake_helper = tmp_path / "icode-cua-helper.exe"
+    fake_helper = tmp_path / "my-helper.exe"
     fake_helper.write_bytes(b"MZ-fake-helper-binary")
 
     out_dir = tmp_path / "out"
@@ -373,3 +373,15 @@ def test_build_wheel_repacks_self_contained_platform_wheel(tmp_path: Path) -> No
         assert "Tag: py3-none-win_amd64" in wheel_meta
         record_text = zf.read("icode_computer_use-0.1.0.dist-info/RECORD").decode("utf-8")
         assert "icode_computer_use/bin/icode-cua-helper.exe,sha256=" in record_text
+
+        root = tmp_path / "extracted"
+        zf.extractall(root)
+    from types import SimpleNamespace
+
+    from icode_computer_use.helper import process
+
+    package = root / "icode_computer_use"
+    monkeypatch.setattr(process, "__file__", str(package / "helper" / "process.py"))
+    monkeypatch.setattr(process, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(process, "default_user_helper_dir", lambda: tmp_path / "empty")
+    assert process.locate_helper() == (package / "bin" / "icode-cua-helper.exe", "bundled")

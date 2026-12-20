@@ -150,7 +150,7 @@ fn dispatch<B: DesktopPlatform>(
             }),
         "app" => serde_json::from_value::<AppParams>(req.params.clone())
             .map_err(|e| HelperError::new("bad_request", format!("Invalid app params: {e}")))
-            .and_then(|params| backend.app(&params))
+            .and_then(|params| backend.app(&params,cancel))
             .map(|out| {
                 json!({
                     "state": out.state.to_wire_json(),
@@ -159,7 +159,7 @@ fn dispatch<B: DesktopPlatform>(
             }),
         "clipboard" => serde_json::from_value::<ClipboardParams>(req.params.clone())
             .map_err(|e| HelperError::new("bad_request", format!("Invalid clipboard params: {e}")))
-            .and_then(|params| backend.clipboard(&params))
+            .and_then(|params| backend.clipboard(&params,cancel))
             .map(|out| {
                 json!({
                     "text": out.text,
@@ -893,6 +893,25 @@ mod tests {
         release_calls: Arc<Mutex<usize>>,
     }
 
+    #[test]
+    fn desktop_mutations_share_the_request_cancellation_latch() {
+        for (method, action) in [
+            ("app", "open"),
+            ("app", "focus"),
+            ("app", "close"),
+            ("clipboard", "write"),
+        ] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let request = RpcRequest {
+                id: 1,
+                method: method.into(),
+                params: json!({"action":action}),
+            };
+            dispatch(&mut MockBackend::default(), &request, &cancel);
+            assert!(cancel.load(Ordering::SeqCst), "{method} {action}");
+        }
+    }
+
     impl Default for MockBackend {
         fn default() -> Self {
             Self {
@@ -969,14 +988,24 @@ mod tests {
             })
         }
 
-        fn app(&mut self, _params: &AppParams) -> Result<AppActionResult, HelperError> {
+        fn app(
+            &mut self,
+            _params: &AppParams,
+            cancel: &AtomicBool,
+        ) -> Result<AppActionResult, HelperError> {
+            cancel.store(true, Ordering::SeqCst);
             Ok(AppActionResult {
                 state: DesktopState::default(),
                 warning: String::new(),
             })
         }
 
-        fn clipboard(&mut self, _params: &ClipboardParams) -> Result<ClipboardResult, HelperError> {
+        fn clipboard(
+            &mut self,
+            _params: &ClipboardParams,
+            cancel: &AtomicBool,
+        ) -> Result<ClipboardResult, HelperError> {
+            cancel.store(true, Ordering::SeqCst);
             Ok(ClipboardResult {
                 text: String::new(),
                 truncated: false,

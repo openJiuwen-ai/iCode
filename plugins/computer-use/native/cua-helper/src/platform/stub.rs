@@ -60,11 +60,19 @@ impl DesktopPlatform for PlatformBackend {
         Err(Self::unsupported())
     }
 
-    fn app(&mut self, _params: &AppParams) -> Result<AppActionResult, HelperError> {
+    fn app(
+        &mut self,
+        _params: &AppParams,
+        _cancel: &AtomicBool,
+    ) -> Result<AppActionResult, HelperError> {
         Err(Self::unsupported())
     }
 
-    fn clipboard(&mut self, _params: &ClipboardParams) -> Result<ClipboardResult, HelperError> {
+    fn clipboard(
+        &mut self,
+        _params: &ClipboardParams,
+        _cancel: &AtomicBool,
+    ) -> Result<ClipboardResult, HelperError> {
         Err(Self::unsupported())
     }
 

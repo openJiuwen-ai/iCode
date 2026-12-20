@@ -7,7 +7,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol, Required, TypedDict, TypeGuard, get_args
 
 ErrorCode = Literal[
@@ -273,6 +273,8 @@ class ActionOutcome:
     wait_status: Literal["", "matched", "timeout", "elapsed"] = ""
 
     checks: tuple[str, ...] = ()
+    capture_warning: str = ""
+    capture_takeover: bool = False
 
     @property
     def preflight_failure(self) -> StepReport | None:
@@ -371,8 +373,9 @@ def normalize_ref(raw: str) -> str:
 
 
 def normalize_hotkey(raw: str) -> str:
-    cleaned = "+".join(part.strip().lower() for part in raw.strip().split("+") if part.strip())
-    if not cleaned or not _KEY_TOKEN_RE.fullmatch(cleaned):
+    parts = [part.strip().lower() for part in raw.split("+")]
+    cleaned = "+".join(parts)
+    if not all(parts) or not _KEY_TOKEN_RE.fullmatch(cleaned):
         raise ComputerError("bad_request", f"Invalid key or hotkey {raw!r}.")
     return cleaned
 
@@ -586,7 +589,6 @@ def validate_steps(steps: Sequence[ActionStep], *, view_id: str = "") -> tuple[N
                 amount=amount,
                 clear=clear,
                 checked=checked,
-                view_id=view_id if ref else "",
                 match_role=_match_role(raw.get("match_role", ""), text_wait=op == "wait_text"),
                 app_id=app_id,
                 window_id=window_id,
@@ -595,4 +597,4 @@ def validate_steps(steps: Sequence[ActionStep], *, view_id: str = "") -> tuple[N
         )
     if view_id and not any(s.ref for s in out):
         raise ComputerError("bad_request", "view_id requires a ref. Use frame_id for raw typing.")
-    return tuple(out)
+    return tuple(replace(step, view_id=view_id) if step.ref else step for step in out)

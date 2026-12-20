@@ -252,6 +252,8 @@ Reload iCode in this directory. The attachment applies only to Code chat. Ask Co
 
 Screenshots are saved locally. To also send them directly to a vision model, run `icode plugin configure icode/computer-use --scope workdir --set inline_screenshots=true` and reload. Screenshots can contain sensitive information. Close the tool before running `icode plugin disable icode/computer-use --scope workdir`.
 
+For keyboard shortcuts, separate nonempty keys with + (for example Ctrl + Enter). Empty segments such as Ctrl++ are rejected. In computer_observe, max_chars limits the UI tree. The state header, screenshot path and frame ID are separate.
+
 ## Manage and test plugins
 
 In the TUI, enter `/plugins` to list plugins or `/plugins show acme/review-kit` to inspect settings and bindings. Use `/plugins plan ./review-kit --scope workdir` to preview an installation. Use `/plugins install ./review-kit --scope workdir` to review and confirm it. The preview identifies extensions that can call the current model.

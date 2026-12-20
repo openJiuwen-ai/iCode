@@ -136,7 +136,9 @@ async def _gate[T](
         async def _run(driver: p.ComputerDriver) -> tuple[T, float]:
             first = registry.invocation_start(owner.key, ctx.invocation_id, started)
             result = await op(driver)
-            if isinstance(result, p.ActionOutcome) and result.stop_reason == "human_takeover":
+            if isinstance(result, p.ActionOutcome) and (
+                result.stop_reason == "human_takeover" or result.capture_takeover
+            ):
                 registry.yield_input(owner.key, ctx.invocation_id)
             return result, first
 
@@ -197,7 +199,9 @@ async def computer_observe(
     max_elements: Annotated[
         int, "Maximum interactive UI elements returned in [VIEW] (10-300)"
     ] = p.DEFAULT_MAX_ELEMENTS,
-    max_chars: Annotated[int, "Maximum output characters (400-12000)"] = p.DEFAULT_VIEW_CHARS,
+    max_chars: Annotated[
+        int, "Maximum characters for the UI tree (400-12000), excluding state and screenshot details"
+    ] = p.DEFAULT_VIEW_CHARS,
     region: Annotated[
         list[int], "Optional [left,top,width,height] in original window pixels. Requires window_id. Returns a 2x crop."
     ] = _NO_REGION,
@@ -259,9 +263,11 @@ async def _action_tool(
             return result
         window_id = result.state.target_window_id
         if not window_id:
-            return replace(result, warning="No verified window for follow-up capture. Inspect before continuing.")
+            return replace(
+                result, capture_warning="No verified window for follow-up capture. Inspect before continuing."
+            )
         # Retain confirmed dispatch even if the registry has to terminate a hung capture.
-        dispatched = replace(result, state=p.DesktopState(), warning=unavailable)
+        dispatched = replace(result, state=p.DesktopState(), capture_warning=unavailable)
         try:
             observation, saved, rel = await _observe(ctx, driver, p.ObserveRequest("screenshot", window_id=window_id))
             if saved is None or observation.state.target_window_id != window_id:
@@ -271,7 +277,7 @@ async def _action_tool(
             return replace(result, state=observation.state)
         except p.ComputerError as exc:
             if exc.code == "human_takeover":
-                return replace(dispatched, stop_reason="human_takeover")
+                return replace(dispatched, capture_takeover=True)
             return dispatched
         except OSError:
             return dispatched
@@ -397,6 +403,8 @@ async def computer_clipboard(
     with _tool_errors():
         if action not in {"read", "write"}:
             raise p.ComputerError("bad_request", f"Invalid clipboard action {action!r}; use 'read' or 'write'.")
+        if action == "write" and "\0" in text:
+            raise p.ComputerError("bad_request", "Clipboard text cannot contain NUL.")
         if action == "write" and len(text) > p.MAX_CLIPBOARD_CHARS:
             raise p.ComputerError("bad_request", f"Clipboard write text exceeds {p.MAX_CLIPBOARD_CHARS} characters.")
     return await _gate(

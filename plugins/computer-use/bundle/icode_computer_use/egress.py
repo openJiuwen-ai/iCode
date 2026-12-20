@@ -101,8 +101,9 @@ def truncate_head_tail(
     usable = max(80, max_chars - 80)
     head = _take(lines, int(usable * 0.8))
     tail = list(reversed(_take(list(reversed(lines[len(head) :])), usable - int(usable * 0.8))))
-    omitted = max(1, len(lines) - len(head) - len(tail))
-    rendered = "\n".join([*head, f"... ({omitted} lines omitted; {hint}) ...", *tail])
+    omitted = len(lines) - len(head) - len(tail)
+    note = f"{omitted} lines omitted" if omitted else "lines shortened"
+    rendered = "\n".join([*head, f"... ({note}; {hint}) ...", *tail])
     return rendered[: max(1, max_chars - 1)] + "…" if len(rendered) > max_chars else rendered
 
 
@@ -178,32 +179,24 @@ def _render_element(el: p.UiElement) -> str:
 
 
 def render_view_section(state: p.DesktopState, *, max_chars: int = p.DEFAULT_VIEW_CHARS) -> str:
-    if state.delta_from and not state.truncated_elements and not state.observation_notes:
-        # Always expose fresh action refs. Static labels can be requested via a full observe.
-        visible = [
-            el for el in state.elements if el.changed or el.patterns or "focused" in el.states or el.role != "text"
-        ]
-        omitted = len(state.elements) - len(visible)
-        if omitted:
-            header = f"[VIEW] delta base={state.delta_from} reused={state.reused} hidden={omitted} unchanged labels. New refs only."
-            return (
-                header
-                + "\n"
-                + truncate_head_tail([_render_element(el) for el in visible], max(120, max_chars - len(header) - 1))
-            )
-    lines = [_render_element(el) for el in state.elements]
-    if sum(map(len, lines)) + len(lines) > max_chars:
-        priority = sorted(
-            zip(state.elements, lines, strict=True),
-            key=lambda pair: not (pair[0].changed or "focused" in pair[0].states),
-        )
-        lines = [line for _, line in priority]
+    elements = state.elements
     trunc = f", {state.truncated_elements} truncated" if state.truncated_elements > 0 else ""
     notes = "; " + "; ".join(_one(n, 80) for n in state.observation_notes if n) if state.observation_notes else ""
-    header = f"[VIEW] ({len(state.elements)} elements{trunc}, screen coords, * = new/changed{notes})"
-    if not lines:
-        return f"{header}\n(empty)"
-    return f"{header}\n{truncate_head_tail(lines, max(120, max_chars - len(header) - 1))}"
+    header = f"[VIEW] ({len(elements)} elements{trunc}, screen coords, * = new/changed{notes})"
+    if state.delta_from and not trunc and not notes:
+        elements = tuple(
+            el for el in elements if el.changed or el.patterns or "focused" in el.states or el.role != "text"
+        )
+        if omitted := len(state.elements) - len(elements):
+            header = f"[VIEW] delta base={state.delta_from} reused={state.reused} hidden={omitted} unchanged labels. New refs only."
+    budget = max_chars - len(header) - 1
+    if budget <= 0:
+        return header[:max_chars]
+    rows = [(_render_element(el), el.changed or "focused" in el.states) for el in elements]
+    if sum(len(row) + 1 for row, _ in rows) > budget + 1:
+        rows.sort(key=lambda row: not row[1])
+    body = truncate_head_tail([row for row, _ in rows], budget) if rows else "(empty)"
+    return f"{header}\n{body[:budget]}"
 
 
 def render_app_list(outcome: p.AppListOutcome, max_tokens: int) -> str:
@@ -243,7 +236,7 @@ def render_screenshot(outcome: p.ObserveOutcome, screenshot_path: Path, session_
     origin = f"origin=({shot.origin_x},{shot.origin_y}), "
     # Preserve real filesystem path verbatim (no secret-regex mangling or mid-path truncation),
     # while still stripping control characters, newlines, BiDi, and section-spoof markers.
-    safe_path = sanitize_text(str(screenshot_path), single_line=True, redact_secrets=False)
+    safe_path = sanitize_text(str(screenshot_path), redact_secrets=False).replace("\n", " ")
     shot_lines = [
         f"[SCREENSHOT] saved={safe_path} ({_one(shot.mime_type, 32)}, {dims}{origin}{len(shot.data)} bytes)",
     ]
@@ -254,7 +247,7 @@ def render_screenshot(outcome: p.ObserveOutcome, screenshot_path: Path, session_
             "In chats, skip search if the title matches. Check title, input field and draft before submitting."
         )
     if session_rel_path:
-        safe_rel = sanitize_text(session_rel_path, single_line=True, redact_secrets=False)
+        safe_rel = sanitize_text(session_rel_path, redact_secrets=False).replace("\n", " ")
         shot_lines.append(f"Session file: {safe_rel}")
     shot_lines.append(
         "If no image is attached, inspect the absolute path with view_image (never read_file). Without it use actionable UI refs only."
@@ -276,7 +269,7 @@ def render_observe_outcome(
     if outcome.mode == "screenshot":
         return prefix
     return _fit(
-        lambda chars: f"{prefix}\n{render_view_section(outcome.state, max_chars=max(120, chars - len(prefix) - 1))}",
+        lambda chars: f"{prefix}\n{render_view_section(outcome.state, max_chars=chars)}",
         outcome.max_chars,
         max_tokens,
         floor=200,
@@ -292,7 +285,7 @@ def _effect(outcome: p.ActionOutcome) -> str:
 
 
 def _recovery(outcome: p.ActionOutcome, effect: str) -> str:
-    if outcome.stop_reason == "human_takeover":
+    if outcome.stop_reason == "human_takeover" or outcome.capture_takeover:
         return TAKEOVER_HINT
     if any(step.status == "uncertain" for step in outcome.steps):
         return "Effects unknown. Inspect the target. Never replay the batch."
@@ -347,6 +340,10 @@ def render_action_outcome(
         sections.append("[RECOVERY] " + hint)
     if screenshot:
         sections.append(screenshot)
+    if outcome.capture_takeover:
+        sections.append("[WARNING] human_takeover during capture.")
+    if outcome.capture_warning:
+        sections.append(f"[WARNING] {_one(outcome.capture_warning, 200)}")
     if outcome.warning:
         sections.append(f"[WARNING] {_one(outcome.warning, 200)}")
     prefix = "\n".join(sections)

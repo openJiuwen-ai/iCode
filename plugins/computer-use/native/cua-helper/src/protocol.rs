@@ -86,6 +86,7 @@ pub struct DisplayInfo {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WindowInfo {
+    #[cfg(windows)]
     #[serde(skip)]
     pub dpi: u32,
     pub window_id: String,
@@ -121,6 +122,7 @@ pub struct UiElement {
 
 impl UiElement {
     // Reuse display data only. Every element still has a fresh native object and ref.
+    #[cfg(any(windows, test))]
     pub fn same_content(&self, old: &Self) -> bool {
         self.window_id == old.window_id
             && self.role == old.role
@@ -202,6 +204,8 @@ pub struct ScreenshotPayload {
 }
 
 #[derive(Debug, Default, Deserialize)]
+// The non-Windows stub deserializes the same requests without consuming desktop fields.
+#[cfg_attr(not(windows), expect(dead_code))]
 pub struct HelloParams {
     #[serde(default)]
     pub local_refresh: bool,
@@ -218,6 +222,7 @@ pub struct HelloParams {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(not(windows), expect(dead_code))]
 pub struct ObserveParams {
     pub region: Option<Bounds>,
     #[serde(default = "default_observe_mode")]
@@ -233,6 +238,7 @@ pub struct ObserveParams {
 }
 
 pub const DEFAULT_UIA_DEPTH: usize = 14;
+#[cfg(windows)]
 pub const MAX_UIA_DEPTH: usize = 24;
 
 fn default_observe_mode() -> String {
@@ -246,6 +252,7 @@ fn default_max_elements() -> usize {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(not(windows), expect(dead_code))]
 pub struct LiveGuard {
     pub name: Option<String>,
     pub reference: String,
@@ -254,6 +261,7 @@ pub struct LiveGuard {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(not(windows), expect(dead_code))]
 pub struct StepInput {
     #[serde(default)]
     pub new_role: String,
@@ -304,6 +312,7 @@ fn default_timeout_ms() -> u64 {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(not(windows), expect(dead_code))]
 pub struct ActParams {
     #[serde(default)]
     pub track_refs: Vec<String>,
@@ -329,6 +338,7 @@ pub struct StepReport {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(not(windows), expect(dead_code))]
 pub struct AppParams {
     pub action: String,
     #[serde(default)]
@@ -342,6 +352,7 @@ pub struct AppParams {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(not(windows), expect(dead_code))]
 pub struct ClipboardParams {
     pub action: String,
     #[serde(default)]
@@ -349,6 +360,7 @@ pub struct ClipboardParams {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(not(windows), expect(dead_code))]
 pub struct WaitParams {
     #[serde(default)]
     pub match_role: String,

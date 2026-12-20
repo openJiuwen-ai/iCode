@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 from .policy import ComputerConfig
-from .protocol import MAX_BATCH_STEPS, ComputerError, DesktopState, Expectation, Frame, NormalizedStep
+from .protocol import MAX_BATCH_STEPS, ComputerError, DesktopState, Expectation, Frame, NormalizedStep, normalize_ref
 from .verification import bind_guards, complete_target, label_present, select_controls
 
 
@@ -75,6 +75,18 @@ def _bind_input(step: NormalizedStep, state: DesktopState | None, frame_id: str)
     return step
 
 
+def _canonical_checks(checks: Sequence[Expectation]) -> list[Expectation]:
+    normalized = []
+    for check in checks:
+        item = check.copy()
+        if "ref" in item:
+            item["ref"] = normalize_ref(item["ref"])
+            if not item["ref"]:
+                raise ComputerError("bad_request", "Empty control reference.")
+        normalized.append(item)
+    return normalized
+
+
 def prepare_actions(
     steps: tuple[NormalizedStep, ...],
     state: DesktopState | None,
@@ -85,6 +97,9 @@ def prepare_actions(
     frame_id: str = "",
 ) -> ActionPlan:
     """Never upgrade a stale ref by guessing a corresponding name or ordinal."""
+    require, expect = _canonical_checks(require), _canonical_checks(expect)
+    if expect and (state is None or not complete_target(state)):
+        raise ComputerError("blocked", "Postconditions require a complete initial view. Observe the target again.")
     if frame_id and (not any(s.global_input for s in steps) or any(s.ref or s.op == "focus" for s in steps)):
         raise ComputerError("bad_request", "Use frame_id with system input only. Focus and ref actions are separate.")
     if any(s.needs_keyboard_frame for s in steps):

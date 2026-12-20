@@ -54,8 +54,16 @@ pub trait DesktopPlatform {
         params: &ActParams,
         cancel: &Arc<AtomicBool>,
     ) -> Result<ActResult, HelperError>;
-    fn app(&mut self, params: &AppParams) -> Result<AppActionResult, HelperError>;
-    fn clipboard(&mut self, params: &ClipboardParams) -> Result<ClipboardResult, HelperError>;
+    fn app(
+        &mut self,
+        params: &AppParams,
+        cancel: &AtomicBool,
+    ) -> Result<AppActionResult, HelperError>;
+    fn clipboard(
+        &mut self,
+        params: &ClipboardParams,
+        cancel: &AtomicBool,
+    ) -> Result<ClipboardResult, HelperError>;
     fn wait(
         &mut self,
         params: &WaitParams,
