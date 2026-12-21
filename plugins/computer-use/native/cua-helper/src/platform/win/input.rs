@@ -47,6 +47,7 @@ pub struct InputController {
     sends: usize,
     last_known_cursor: Option<(i32, i32)>,
     last_input_tick: u32,
+    takeover_latched: bool,
 }
 
 fn guarded_check<T>(
@@ -72,11 +73,13 @@ impl InputController {
             sends: 0,
             last_known_cursor: None,
             last_input_tick: 0,
+            takeover_latched: false,
         }
     }
 
     pub fn begin_batch(&mut self) {
         self.sends = 0;
+        self.takeover_latched = false;
         self.last_known_cursor = get_cursor_pos();
         self.last_input_tick = get_last_input_tick();
     }
@@ -100,6 +103,9 @@ impl InputController {
     /// messages during readback. LastInputInfo has no source, so a tick alone
     /// at that point cannot establish takeover when the same child retains focus.
     pub(super) fn conflict_during_refresh(&self, acknowledged: Option<KeyboardTarget>) -> bool {
+        if self.takeover_latched {
+            return true;
+        }
         if let (Some((ex, ey)), Some((cx, cy))) = (self.last_known_cursor, get_cursor_pos())
             && ((cx - ex).abs() > TAKEOVER_CURSOR_PX || (cy - ey).abs() > TAKEOVER_CURSOR_PX)
         {
@@ -211,15 +217,12 @@ impl InputController {
                 if self.right {
                     send_mouse(MOUSEEVENTF_RIGHTDOWN, 0).map_err(map_err)?;
                     self.ctrl.held_right_mouse = true;
-                    send_mouse(MOUSEEVENTF_RIGHTUP, 0).map_err(mark_uncertain)?;
-                    self.ctrl.held_right_mouse = false;
                 } else {
                     send_mouse(MOUSEEVENTF_LEFTDOWN, 0).map_err(map_err)?;
                     self.ctrl.held_left_mouse = true;
-                    send_mouse(MOUSEEVENTF_LEFTUP, 0).map_err(mark_uncertain)?;
-                    self.ctrl.held_left_mouse = false;
                 }
                 self.ctrl.record_synthetic_state();
+                self.ctrl.release_held_inputs().map_err(mark_uncertain)?;
                 Ok(())
             }
 
@@ -263,9 +266,7 @@ impl InputController {
                 thread::sleep(Duration::from_millis(12));
             }
             self.check_interrupted(cancel)?;
-            send_mouse(MOUSEEVENTF_LEFTUP, 0)?;
-            self.held_left_mouse = false;
-            self.record_synthetic_state();
+            self.release_held_inputs()?;
             Ok(())
         })();
         if let Err(err) = drag_res {
@@ -343,10 +344,12 @@ impl InputController {
             }
             self.check_interrupted(cancel).map_err(map_err)?;
             if let Err((sent, err)) = send_inputs_counted(&batch) {
-                if let Some(unpaired) = unpaired_unicode_unit(chunk, sent)
-                    && send_inputs(&[unicode_key_input(unpaired, true)]).is_err()
-                {
+                if sent > 0 {
+                    self.record_synthetic_state();
+                }
+                if let Some(unpaired) = unpaired_unicode_unit(chunk, sent) {
                     self.held_unicode.push(unpaired);
+                    let _ = self.release_held_inputs();
                 }
                 return Err(map_err(err));
             }
@@ -382,17 +385,7 @@ impl InputController {
             self.held_vks.push(vk);
             self.record_synthetic_state();
         }
-        for &vk in vks.iter().rev() {
-            if let Err(err) = send_inputs(&[vk_input(vk, true)]) {
-                let _ = self.release_held_inputs();
-                return Err(mark_uncertain(err));
-            }
-            if let Some(pos) = self.held_vks.iter().rposition(|&k| k == vk) {
-                self.held_vks.remove(pos);
-            }
-            self.record_synthetic_state();
-        }
-        Ok(())
+        self.release_held_inputs().map_err(mark_uncertain)
     }
 
     pub(super) fn has_held_inputs(&self) -> bool {
@@ -405,16 +398,37 @@ impl InputController {
     /// Release all held mouse buttons and modifier keys.
     /// Keeps any item whose key-up failed so retries remain honest and never reports false success.
     pub fn release_held_inputs(&mut self) -> Result<(), HelperError> {
+        self.release_with(
+            Self::check_user_input_activity,
+            |event| send_inputs(&[event]),
+            Self::record_synthetic_state,
+        )
+    }
+
+    // A release cannot be vetoed. Preserve evidence before each release and
+    // advance the baseline only after Windows accepts that individual event.
+    fn release_with(
+        &mut self,
+        activity: impl Fn(&Self) -> bool,
+        mut send: impl FnMut(INPUT) -> Result<(), HelperError>,
+        record: impl Fn(&mut Self),
+    ) -> Result<(), HelperError> {
+        let mut release = |ctrl: &mut Self, event| {
+            ctrl.takeover_latched |= activity(ctrl);
+            send(event)?;
+            record(ctrl);
+            Ok::<(), HelperError>(())
+        };
         let mut failures = Vec::new();
         if self.held_left_mouse {
-            if send_mouse(MOUSEEVENTF_LEFTUP, 0).is_ok() {
+            if release(self, mouse_input(MOUSEEVENTF_LEFTUP, 0)).is_ok() {
                 self.held_left_mouse = false;
             } else {
                 failures.push("left_mouse".to_string());
             }
         }
         if self.held_right_mouse {
-            if send_mouse(MOUSEEVENTF_RIGHTUP, 0).is_ok() {
+            if release(self, mouse_input(MOUSEEVENTF_RIGHTUP, 0)).is_ok() {
                 self.held_right_mouse = false;
             } else {
                 failures.push("right_mouse".to_string());
@@ -422,7 +436,7 @@ impl InputController {
         }
         let mut remaining = Vec::new();
         while let Some(vk) = self.held_vks.pop() {
-            if send_inputs(&[vk_input(vk, true)]).is_err() {
+            if release(self, vk_input(vk, true)).is_err() {
                 remaining.push(vk);
                 failures.push(format!("vk:{vk:#x}"));
             }
@@ -431,7 +445,7 @@ impl InputController {
         self.held_vks = remaining;
         let mut remaining_unicode = Vec::new();
         while let Some(unit) = self.held_unicode.pop() {
-            if send_inputs(&[unicode_key_input(unit, true)]).is_err() {
+            if release(self, unicode_key_input(unit, true)).is_err() {
                 remaining_unicode.push(unit);
                 failures.push(format!("unicode:{unit:#x}"));
             }
@@ -602,7 +616,10 @@ fn send_inputs(inputs: &[INPUT]) -> Result<(), HelperError> {
 }
 
 fn send_mouse(flags: MOUSE_EVENT_FLAGS, data: u32) -> Result<(), HelperError> {
-    let input = INPUT {
+    send_inputs(&[mouse_input(flags, data)])
+}
+fn mouse_input(flags: MOUSE_EVENT_FLAGS, data: u32) -> INPUT {
+    INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
@@ -614,8 +631,7 @@ fn send_mouse(flags: MOUSE_EVENT_FLAGS, data: u32) -> Result<(), HelperError> {
                 dwExtraInfo: 0,
             },
         },
-    };
-    send_inputs(&[input])
+    }
 }
 
 fn keyboard_event(mut key: KEYBDINPUT, release: bool) -> INPUT {
@@ -1139,6 +1155,35 @@ mod tests {
                 assert_eq!(res.unwrap_err().code, "uncertain");
                 assert_eq!(ops.presses, 1);
             }
+        }
+    }
+}
+
+#[test]
+fn cleanup_accounts_for_its_own_events_without_erasing_prior_takeover() {
+    for mouse in [false, true] {
+        for user in [false, true] {
+            let mut ctrl = InputController::new();
+            ctrl.last_input_tick = 60;
+            if mouse {
+                ctrl.held_left_mouse = true;
+            } else {
+                ctrl.held_vks.push(0x11);
+            }
+            let mut count = 0;
+            ctrl.release_with(
+                |c| user || c.last_input_tick != 60,
+                |_| {
+                    count += 1;
+                    Ok(())
+                },
+                |c| c.last_input_tick = 110,
+            )
+            .unwrap();
+            assert_eq!(count, 1);
+            assert!(!ctrl.has_held_inputs());
+            assert_eq!(ctrl.last_input_tick, 110);
+            assert_eq!(ctrl.takeover_latched, user);
         }
     }
 }

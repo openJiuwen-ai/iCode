@@ -335,7 +335,7 @@ def _effect(outcome: p.ActionOutcome) -> str:
 
 
 def _recovery(outcome: p.ActionOutcome, effect: str) -> str:
-    if outcome.stop_reason == "human_takeover" or outcome.capture_takeover:
+    if outcome.yielded_control:
         return TAKEOVER_HINT
     if any(step.status == "uncertain" for step in outcome.steps):
         return "Effects unknown. Inspect the target. Never replay the batch."

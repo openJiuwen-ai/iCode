@@ -1366,3 +1366,41 @@ async def test_final_disconnect_keeps_image_but_retires_interaction_state(
         assert adapter.registry.peek_state(adapter._owner(ctx).key) is None
     finally:
         await computer_close(ctx)
+
+
+@pytest.mark.parametrize("code", ["bad_request", "blocked", "elevated_target", "stale_ref"])
+async def test_takeover_supersedes_initial_rejection(tmp_path: Path, code: str) -> None:
+    calls = []
+
+    class _UncertainTakeoverDriver(FakeDriver):
+        async def act(self, steps: object, **kwargs: object) -> p.ActionOutcome:
+            calls.append(steps)
+            return p.ActionOutcome(
+                state=self._state,
+                steps=(
+                    p.StepReport(
+                        1,
+                        "type",
+                        "error",
+                        detail="Original refusal",
+                        error_code=code,
+                    ),
+                ),
+                stop_reason="human_takeover",
+                total_steps=1,
+            )
+
+    drv = _UncertainTakeoverDriver()
+    configure_driver_factory(lambda *_: drv, ComputerConfig(lease_dir=str(tmp_path / "lease-ut")))
+    ctx = ToolContext.for_testing(
+        tmp_path, data_dir=tmp_path / "data", session_id="s-ut", invocation_type="turn", invocation_id="turn-ut"
+    )
+    out = await computer_act(ctx, [{"op": "type", "ref": "e1", "text": "hello"}])
+    assert (
+        "Original refusal" in out and "retrying" not in out and "human_takeover" in out and "End this turn now" in out
+    )
+    with pytest.raises(ToolError) as blocked:
+        await computer_act(ctx, [{"op": "click", "ref": "e2"}])
+    assert blocked.value.code == "human_takeover"
+    assert len(calls) == 1
+    await computer_close(ctx)

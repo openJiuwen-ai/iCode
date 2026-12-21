@@ -280,15 +280,16 @@ class ActionOutcome:
     cleanup_warning: str = ""
 
     @property
+    def yielded_control(self) -> bool:
+        return self.stop_reason == "human_takeover" or self.capture_takeover
+
+    @property
     def preflight_failure(self) -> StepReport | None:
-        first = self.steps[0] if len(self.steps) == 1 else None
-        if (
-            first
-            and first.status == "error"
-            and first.error_code in {"bad_request", "stale_ref", "blocked", "elevated_target"}
-        ):
-            return first
-        return None
+        if self.yielded_control or len(self.steps) != 1:
+            return None
+        first = self.steps[0]
+        rejected = {"bad_request", "stale_ref", "blocked", "elevated_target"}
+        return first if first.status == "error" and first.error_code in rejected else None
 
     @property
     def batch_complete(self) -> bool:

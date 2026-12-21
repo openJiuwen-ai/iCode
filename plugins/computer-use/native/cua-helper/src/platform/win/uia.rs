@@ -813,33 +813,35 @@ pub(super) fn checked(pattern: &IUIAutomationTogglePattern) -> Option<bool> {
 /// A missing pattern permits fallback. Once called, a provider may have acted even on error.
 pub fn try_uia_invoke(
     stored: &StoredRef,
-    cancel: &AtomicBool,
+    gate: super::Dispatch<'_>,
 ) -> Result<Option<&'static str>, HelperError> {
-    let (action, result) = if let Some(button) = stored.invoke_pattern() {
-        super::before_input(cancel)?;
-        ("uia_invoke", unsafe { button.Invoke() })
-    } else if let Some(toggle) = stored.toggle_pattern() {
-        super::before_input(cancel)?;
-        ("uia_toggle", unsafe { toggle.Toggle() })
-    } else {
-        let selection: windows::core::Result<IUIAutomationSelectionItemPattern> = unsafe {
-            stored
-                .element
-                .GetCurrentPatternAs(access::UIA_SelectionItemPatternId)
-        };
-        let Ok(item) = selection else { return Ok(None) };
-        super::before_input(cancel)?;
-        ("uia_select", unsafe { item.Select() })
+    if let Some(button) = stored.invoke_pattern() {
+        return invoke_provider(gate, "uia_invoke", || unsafe { button.Invoke() });
+    }
+    if let Some(toggle) = stored.toggle_pattern() {
+        return invoke_provider(gate, "uia_toggle", || unsafe { toggle.Toggle() });
+    }
+    let selection: windows::core::Result<IUIAutomationSelectionItemPattern> = unsafe {
+        stored
+            .element
+            .GetCurrentPatternAs(access::UIA_SelectionItemPatternId)
     };
-    result
-        .map(|()| Some(action))
-        .map_err(|_| uncertain_action())
+    let Ok(item) = selection else { return Ok(None) };
+    invoke_provider(gate, "uia_select", || unsafe { item.Select() })
+}
+
+fn invoke_provider(
+    gate: super::Dispatch<'_>,
+    route: &'static str,
+    send: impl FnOnce() -> windows::core::Result<()>,
+) -> Result<Option<&'static str>, HelperError> {
+    gate.commit(|| send().map(|()| Some(route)).map_err(|_| uncertain_action()))
 }
 
 pub fn set_checked(
     stored: &StoredRef,
     desired: bool,
-    cancel: &AtomicBool,
+    gate: super::Dispatch<'_>,
 ) -> Result<&'static str, HelperError> {
     unsafe {
         let toggle = stored.toggle_pattern().ok_or_else(|| {
@@ -855,12 +857,11 @@ pub fn set_checked(
         if current == desired {
             return Ok("already_checked_state");
         }
-        let native = activate_button(stored, None, cancel)?;
+        let native = activate_button(stored, None, gate)?;
         if !native {
-            super::before_input(cancel)?;
-            toggle.Toggle().map_err(|_| uncertain_action())?;
+            gate.commit(|| toggle.Toggle().map_err(|_| uncertain_action()))?;
         }
-        if !super::polling::confirm(cancel, std::time::Duration::from_millis(500), || {
+        if !super::polling::confirm(gate.cancel, std::time::Duration::from_millis(500), || {
             read() == Some(desired)
         }) {
             return Err(uncertain_action());
@@ -874,19 +875,18 @@ pub fn set_checked(
 }
 
 fn commit_value(
-    cancel: &AtomicBool,
+    gate: super::Dispatch<'_>,
     read_only: Option<bool>,
     set: impl FnOnce() -> windows::core::Result<()>,
 ) -> Result<(), HelperError> {
-    super::before_input(cancel)?;
-    match read_only {
+    gate.commit(|| match read_only {
         Some(false) => set().map_err(|_| uncertain_action()),
         Some(true) => Err(HelperError::new("blocked", "The target is read-only.")),
         None => Err(HelperError::new(
             "blocked",
             "Cannot verify whether target is read-only (fail-closed).",
         )),
-    }
+    })
 }
 
 #[test]
@@ -896,7 +896,12 @@ fn cancellation_during_property_read_prevents_write() {
         cancel.store(true, Ordering::SeqCst);
         Some(false)
     };
-    assert!(commit_value(&cancel, read_property(), || panic!("unexpected write")).is_err());
+    assert!(
+        commit_value(super::Dispatch::quiet(&cancel), read_property(), || panic!(
+            "unexpected write"
+        ))
+        .is_err()
+    );
 }
 
 /// Set or append text via UIA ``ValuePattern``.
@@ -905,7 +910,7 @@ pub fn try_uia_set_value(
     stored: &StoredRef,
     text: &str,
     clear: bool,
-    cancel: &AtomicBool,
+    gate: super::Dispatch<'_>,
 ) -> Result<bool, HelperError> {
     unsafe {
         let Some(vp) = stored.value_pattern() else {
@@ -927,7 +932,7 @@ pub fn try_uia_set_value(
         };
         let bstr = BSTR::from(target_text.as_str());
         commit_value(
-            cancel,
+            gate,
             vp.CurrentIsReadOnly().ok().map(|v| v.as_bool()),
             || vp.SetValue(&bstr),
         )?;
@@ -1164,7 +1169,7 @@ pub(super) fn focused_child(field: &StoredRef, target: &WindowInfo) -> Option<HW
 fn commit_button(
     kind: i32,
     push: bool,
-    cancel: &AtomicBool,
+    gate: super::Dispatch<'_>,
     verify: impl FnOnce() -> Result<(), HelperError>,
     click: impl FnOnce() -> Result<bool, HelperError>,
 ) -> Result<bool, HelperError> {
@@ -1180,7 +1185,7 @@ fn commit_button(
         return Ok(false);
     }
     verify()?;
-    super::commit_input(cancel, click)
+    gate.commit(click)
 }
 
 #[test]
@@ -1192,7 +1197,7 @@ fn cancelled_native_control_check_never_clicks() {
         let result = commit_button(
             kind,
             push,
-            &cancel,
+            super::Dispatch::quiet(&cancel),
             || {
                 cancel.store(true, Ordering::SeqCst);
                 Ok(())
@@ -1212,7 +1217,7 @@ fn cancelled_native_control_check_never_clicks() {
 pub(super) fn activate_button(
     stored: &StoredRef,
     push_name: Option<&str>,
-    cancel: &AtomicBool,
+    gate: super::Dispatch<'_>,
 ) -> Result<bool, HelperError> {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -1238,7 +1243,7 @@ pub(super) fn activate_button(
         commit_button(
             kind,
             push_name.is_some(),
-            cancel,
+            gate,
             || {
                 if push_name.is_some_and(|name| {
                     name.is_empty() || !el.CurrentName().is_ok_and(|n| control_name(n) == name)
@@ -1249,7 +1254,6 @@ pub(super) fn activate_button(
                         stored.pid,
                         stored.process_create_time,
                     )
-                    || cancel.load(Ordering::SeqCst)
                 {
                     return Err(HelperError::new(
                         "blocked",
@@ -1401,16 +1405,18 @@ mod tests {
     #[test]
     fn commit_value_fails_closed_when_readonly_unreadable() {
         let cancel = AtomicBool::new(false);
-        let err = commit_value(&cancel, None, || {
+        let err = commit_value(super::super::Dispatch::quiet(&cancel), None, || {
             panic!("must not write on unreadable readonly")
         })
         .unwrap_err();
         assert_eq!(err.code, "blocked");
-        let ro_err =
-            commit_value(&cancel, Some(true), || panic!("must not write readonly")).unwrap_err();
+        let ro_err = commit_value(super::super::Dispatch::quiet(&cancel), Some(true), || {
+            panic!("must not write readonly")
+        })
+        .unwrap_err();
         assert_eq!(ro_err.code, "blocked");
         let mut wrote = false;
-        commit_value(&cancel, Some(false), || {
+        commit_value(super::super::Dispatch::quiet(&cancel), Some(false), || {
             wrote = true;
             Ok(())
         })
@@ -1639,5 +1645,80 @@ mod tests {
         }
         assert_eq!(sibling_clicks, 0);
         assert_eq!(sibling_res.unwrap_err().code, "stale_ref");
+    }
+}
+
+#[test]
+fn activity_during_final_property_read_revokes_ui_actions() {
+    use std::cell::Cell;
+    let cancel = AtomicBool::new(false);
+    for foreground in [true, false] {
+        let changed = Cell::new(false);
+        let check = || {
+            if foreground && changed.get() {
+                Err(HelperError::new("human_takeover", "physical input"))
+            } else {
+                Ok(())
+            }
+        };
+        let gate = super::Dispatch {
+            cancel: &cancel,
+            activity: &check,
+        };
+        let mut field = String::from("draft");
+        let planned = format!("{field}+agent");
+        let mut writes = 0;
+        let result = commit_value(
+            gate,
+            {
+                field.push_str("+human");
+                changed.set(true);
+                Some(false)
+            },
+            || {
+                writes += 1;
+                field = planned;
+                Ok(())
+            },
+        );
+        if foreground {
+            assert_eq!(result.unwrap_err().code, "human_takeover");
+            assert_eq!(field, "draft+human");
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(writes, usize::from(!foreground));
+        changed.set(false);
+        let mut calls = 0;
+        let result = super::guards::commit_guarded(
+            gate,
+            {
+                changed.set(true);
+                true
+            },
+            || {
+                calls += 1;
+                Ok(())
+            },
+        );
+        if foreground {
+            assert_eq!(result.unwrap_err().code, "human_takeover");
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(calls, usize::from(!foreground));
+        for route in ["uia_invoke", "uia_toggle", "uia_select"] {
+            let mut dispatched = false;
+            let result = invoke_provider(gate, route, || {
+                dispatched = true;
+                Ok(())
+            });
+            assert_eq!(dispatched, !foreground);
+            if foreground {
+                assert_eq!(result.unwrap_err().code, "human_takeover");
+            } else {
+                assert_eq!(result.unwrap(), Some(route));
+            }
+        }
     }
 }

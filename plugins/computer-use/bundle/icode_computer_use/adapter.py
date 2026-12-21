@@ -142,9 +142,7 @@ async def _gate[T](
         async def _run(driver: p.ComputerDriver) -> tuple[T, float]:
             first = registry.invocation_start(owner.key, ctx.invocation_id, started)
             result = await op(driver)
-            if isinstance(result, p.ActionOutcome) and (
-                result.stop_reason == "human_takeover" or result.capture_takeover
-            ):
+            if isinstance(result, p.ActionOutcome) and result.yielded_control:
                 registry.yield_input(owner.key, ctx.invocation_id)
             return result, first
 

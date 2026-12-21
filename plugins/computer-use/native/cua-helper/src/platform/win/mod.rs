@@ -375,13 +375,29 @@ pub(super) fn mark_uncertain(err: HelperError) -> HelperError {
     }
 }
 
-// Run only the irreversible part here. All blocking reads must precede it.
-fn commit_input<T>(
-    cancel: &AtomicBool,
-    send: impl FnOnce() -> Result<T, HelperError>,
-) -> Result<T, HelperError> {
-    before_input(cancel)?;
-    send()
+// A provider must finish every blocking query before entering this boundary.
+// The caller chooses activity scope at admission, never at the provider call site.
+#[derive(Clone, Copy)]
+struct Dispatch<'a> {
+    cancel: &'a AtomicBool,
+    activity: &'a dyn Fn() -> Result<(), HelperError>,
+}
+impl<'a> Dispatch<'a> {
+    fn check(self) -> Result<(), HelperError> {
+        (self.activity)()?;
+        before_input(self.cancel)
+    }
+    fn commit<T>(self, send: impl FnOnce() -> Result<T, HelperError>) -> Result<T, HelperError> {
+        self.check()?;
+        send()
+    }
+    #[cfg(test)]
+    fn quiet(cancel: &'a AtomicBool) -> Self {
+        Self {
+            cancel,
+            activity: &|| Ok(()),
+        }
+    }
 }
 
 fn clear_field(
@@ -400,11 +416,10 @@ fn clear_field(
 fn focus_element_strict(
     stored: &StoredRef,
     ref_id: &str,
-    cancel: &AtomicBool,
+    gate: Dispatch<'_>,
 ) -> Result<(), HelperError> {
-    focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time, cancel)?;
-    before_input(cancel)?;
-    if !try_uia_focus(stored) {
+    focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time, gate)?;
+    if !gate.commit(|| Ok(try_uia_focus(stored)))? {
         return Err(HelperError::new(
             "occluded",
             format!("UIA SetFocus failed for control {ref_id}."),
@@ -431,6 +446,13 @@ struct CapturedFrame {
 struct InputBaseline {
     window: Option<WindowInfo>,
     keyboard: Option<KeyboardTarget>,
+}
+
+/// Frozen before any blocking enumeration or UIA query for this step.
+struct StepAdmission {
+    block_system_input: bool,
+    allow_elevated: bool,
+    interactive: bool,
 }
 
 impl InputBaseline {
@@ -540,6 +562,10 @@ impl PlatformBackend {
         cancel: &AtomicBool,
     ) -> Result<AppActionResult, HelperError> {
         let allow_elevated = params.allow_elevated || self.policy.allow_elevated;
+        let gate = Dispatch {
+            cancel,
+            activity: &|| self.input.ensure_not_taken_over(),
+        };
         if params.action == "open" {
             let target = if params.app_id.is_empty() {
                 &params.app_name
@@ -552,7 +578,7 @@ impl PlatformBackend {
                 .check_app_token(&resolved_exe.to_string_lossy())?;
             let before = enumerate_windows_checked(true);
             self.input.ensure_not_taken_over()?;
-            let mut child = launch_app(&resolved_exe, cancel)?;
+            let mut child = launch_app(&resolved_exe, gate)?;
             self.view.invalidate();
             self.last_target_window = None;
             self.watch = None;
@@ -615,7 +641,7 @@ impl PlatformBackend {
         self.policy.enforce_window(&info, allow_elevated)?;
         if params.action == "focus" {
             self.input.guarded(cancel, || {
-                focus_hwnd_strict(hwnd, info.pid, info.process_create_time, cancel)
+                focus_hwnd_strict(hwnd, info.pid, info.process_create_time, gate)
             })?;
         } else {
             self.input.ensure_not_taken_over()?;
@@ -624,7 +650,7 @@ impl PlatformBackend {
                 info.pid,
                 info.process_create_time,
                 &params.action,
-                cancel,
+                gate,
             )?;
             if params.action == "close" {
                 sleep_cancellable(80, cancel);
@@ -912,10 +938,14 @@ impl PlatformBackend {
         idx: usize,
         remaining: &[StepInput],
         baseline: &InputBaseline,
-        block_system_input: bool,
-        allow_elevated: bool,
+        admission: StepAdmission,
         cancel: &Arc<AtomicBool>,
     ) -> StepExecResult {
+        let StepAdmission {
+            block_system_input,
+            allow_elevated,
+            interactive,
+        } = admission;
         let step = &remaining[0];
         let target_label = if !step.ref_id.is_empty() {
             step.ref_id.clone()
@@ -1026,6 +1056,27 @@ impl PlatformBackend {
             uia::verify_control(stored).map_err(map_err)
         };
 
+        // Background-only UIA does not own the physical desktop. If the window
+        // becomes foreground during a query, require the same batch baseline.
+        let gate = Dispatch {
+            cancel,
+            activity: &|| {
+                if interactive
+                    || self
+                        .view
+                        .refs
+                        .get(&step.ref_id)
+                        .is_some_and(|r| foreground_root_matches(r.hwnd))
+                {
+                    self.input.ensure_not_taken_over()?;
+                }
+                Ok(())
+            },
+        };
+        let desktop = Dispatch {
+            cancel,
+            activity: &|| self.input.ensure_not_taken_over(),
+        };
         let resolve_ref = || {
             let stored = self.view.refs.get(&step.ref_id).ok_or_else(|| {
                 make_err(
@@ -1117,7 +1168,14 @@ impl PlatformBackend {
                     let stored = resolve_ref()?;
                     self.input
                         .guarded(cancel, || {
-                            focus_element_strict(stored, &step.ref_id, cancel)
+                            focus_element_strict(
+                                stored,
+                                &step.ref_id,
+                                Dispatch {
+                                    cancel,
+                                    activity: &|| self.input.ensure_not_taken_over(),
+                                },
+                            )
                         })
                         .map_err(map_err)?;
                     focused_target_hwnd = Some(stored.hwnd);
@@ -1133,7 +1191,7 @@ impl PlatformBackend {
                         .map_err(map_err)?;
                     self.input
                         .guarded(cancel, || {
-                            focus_hwnd_strict(hwnd, info.pid, info.process_create_time, cancel)
+                            focus_hwnd_strict(hwnd, info.pid, info.process_create_time, gate)
                         })
                         .map_err(map_err)?;
                     if !self.view.window_id().is_empty()
@@ -1150,7 +1208,7 @@ impl PlatformBackend {
                     .checked
                     .ok_or_else(|| make_err("bad_request", "set_checked requires checked."))?;
                 return Ok(success(
-                    uia::set_checked(resolve_ref()?, desired, cancel).map_err(map_err)?,
+                    uia::set_checked(resolve_ref()?, desired, gate).map_err(map_err)?,
                 ));
             }
             "click" | "double_click" | "right_click" => {
@@ -1165,19 +1223,19 @@ impl PlatformBackend {
                         return Err(make_err("blocked", "Action name changed before dispatch."));
                     }
                     if !step.guards.is_empty() {
-                        guards::invoke(&self.view, stored, step, cancel).map_err(map_err)?;
+                        guards::invoke(&self.view, stored, step, gate).map_err(map_err)?;
                         return Ok(success("guarded_invoke"));
                     }
                     if step.op == "click"
                         && remaining.get(1).is_some_and(|next| next.checkpoint)
-                        && uia::activate_button(stored, Some(&step.expected_name), cancel)
+                        && uia::activate_button(stored, Some(&step.expected_name), gate)
                             .map_err(map_err)?
                     {
                         return Ok(success("native_button"));
                     }
                     if !right
                         && !double
-                        && let Some(route) = try_uia_invoke(stored, cancel).map_err(map_err)?
+                        && let Some(route) = try_uia_invoke(stored, gate).map_err(map_err)?
                     {
                         return Ok(success(route));
                     }
@@ -1201,7 +1259,7 @@ impl PlatformBackend {
                     };
                     let point = self
                         .input
-                        .guarded(cancel, || hid_target.resolve_after_focus(cancel))
+                        .guarded(cancel, || hid_target.resolve_after_focus(desktop))
                         .map_err(map_err)?;
                     focused_target_hwnd = Some(hwnd);
                     self.input
@@ -1246,7 +1304,7 @@ impl PlatformBackend {
                     };
                     let pt = self
                         .input
-                        .guarded(cancel, || hid_target.resolve_after_focus(cancel))
+                        .guarded(cancel, || hid_target.resolve_after_focus(desktop))
                         .map_err(map_err)?;
                     focused_target_hwnd = Some(stored.hwnd);
                     pt
@@ -1304,7 +1362,7 @@ impl PlatformBackend {
                 let mut dispatched = false;
                 let keyboard = if !step.ref_id.is_empty() {
                     let stored = resolve_ref()?;
-                    if try_uia_set_value(stored, &step.text, step.clear, cancel).map_err(map_err)? {
+                    if try_uia_set_value(stored, &step.text, step.clear, gate).map_err(map_err)? {
                         return Ok(success("uia_value"));
                     }
                     if block_system_input {
@@ -1328,7 +1386,7 @@ impl PlatformBackend {
                     };
                     let point = self
                         .input
-                        .guarded(cancel, || hid_target.resolve_after_focus(cancel))
+                        .guarded(cancel, || hid_target.resolve_after_focus(desktop))
                         .map_err(map_err)?;
                     focused_target_hwnd = Some(hwnd);
                     self.input
@@ -1339,7 +1397,14 @@ impl PlatformBackend {
                     dispatched = true;
                     self.input
                         .guarded(cancel, || {
-                            focus_element_strict(stored, &step.ref_id, cancel)
+                            focus_element_strict(
+                                stored,
+                                &step.ref_id,
+                                Dispatch {
+                                    cancel,
+                                    activity: &|| self.input.ensure_not_taken_over(),
+                                },
+                            )
                         })
                         .map_err(|e| map_err(mark_uncertain(e)))?;
                     self.input
@@ -1684,8 +1749,11 @@ impl DesktopPlatform for PlatformBackend {
                 idx,
                 &params.steps[i..],
                 &input_baseline,
-                params.block_system_input || restricted,
-                allow_elevated,
+                StepAdmission {
+                    block_system_input: params.block_system_input || restricted,
+                    allow_elevated,
+                    interactive,
+                },
                 cancel,
             );
             if (interactive || self.input.is_hid_engaged())
@@ -1822,7 +1890,6 @@ impl DesktopPlatform for PlatformBackend {
         // final UIA refresh. Emergency key/button releases change LastInputInfo
         // themselves, so sample before cleanup when anything is still held.
         monitor_desktop |= self.input.is_hid_engaged();
-        let emergency_release = self.input.has_held_inputs();
         let took_over = monitor_desktop && self.input.conflict_during_refresh(acknowledged_hid);
         if let Err(rel_err) = self.input.release_held_inputs() {
             if !warning.is_empty() {
@@ -1883,11 +1950,7 @@ impl DesktopPlatform for PlatformBackend {
         }
         // Completed effects remain completed. A later takeover only stops the
         // continuation, including a second tool call in this invocation.
-        if took_over
-            || (monitor_desktop
-                && !emergency_release
-                && self.input.conflict_during_refresh(acknowledged_hid))
-        {
+        if took_over || (monitor_desktop && self.input.conflict_during_refresh(acknowledged_hid)) {
             stop_reason = "human_takeover".to_string();
         }
         if stop_reason.is_empty()
@@ -1941,8 +2004,15 @@ impl DesktopPlatform for PlatformBackend {
                 if self.frame_pending.is_none() {
                     self.input.begin_batch();
                 }
-                self.input
-                    .guarded(cancel, || write_clipboard_text(&params.text, cancel))?;
+                self.input.guarded(cancel, || {
+                    write_clipboard_text(
+                        &params.text,
+                        Dispatch {
+                            cancel,
+                            activity: &|| self.input.ensure_not_taken_over(),
+                        },
+                    )
+                })?;
                 Ok(ClipboardResult {
                     text: params.text.clone(),
                     truncated: false,
@@ -2118,7 +2188,7 @@ impl HidTargetCheck<'_> {
         self.uia.verify_point_hits_control(self.stored, cx, cy)
     }
 
-    fn resolve_after_focus(&self, cancel: &AtomicBool) -> Result<(i32, i32), HelperError> {
+    fn resolve_after_focus(&self, gate: Dispatch<'_>) -> Result<(i32, i32), HelperError> {
         relocate_and_verify_hid_point(
             self.ref_id,
             self.expected_name,
@@ -2127,9 +2197,9 @@ impl HidTargetCheck<'_> {
                     self.stored.hwnd,
                     self.stored.pid,
                     self.stored.process_create_time,
-                    cancel,
+                    gate,
                 )?;
-                if sleep_cancellable(25, cancel) {
+                if sleep_cancellable(25, gate.cancel) {
                     return Err(HelperError::new(
                         "unavailable",
                         "Input cancelled in flight.",

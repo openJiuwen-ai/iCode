@@ -49,7 +49,16 @@ def focus_control(hwnd: int, control: Literal["edit", "check"]) -> int:
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    # A concurrent oracle read briefly prevents replacement on Windows.
+    # Never publish a partial JSON document or swallow a persistent failure.
+    for attempt in range(10):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.01)
 
 
 def _run_win32_testbed(state_file: Path, *, title: str, timeout_s: float, scenario: str) -> int:

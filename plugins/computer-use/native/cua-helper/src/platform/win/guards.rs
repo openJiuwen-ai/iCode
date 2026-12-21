@@ -2,9 +2,28 @@
 
 //! Last-mile checks for a single semantic action. Never use the display cache as evidence.
 
+use super::Dispatch;
 use super::uia::{PublishedView, StoredRef, verify_control};
 use crate::protocol::{HelperError, StepInput};
-use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(super) fn commit_guarded(
+    gate: Dispatch<'_>,
+    name_matches: bool,
+    invoke: impl FnOnce() -> windows::core::Result<()>,
+) -> Result<(), HelperError> {
+    gate.commit(|| {
+        if !name_matches {
+            return Err(blocked());
+        }
+        invoke().map_err(|_| {
+            HelperError::new(
+                "uncertain",
+                "Invoke attempted. Verify the result before further input.",
+            )
+        })
+    })
+}
+
 fn blocked() -> HelperError {
     HelperError::new(
         "blocked",
@@ -16,7 +35,7 @@ pub(super) fn invoke(
     view: &PublishedView,
     button: &StoredRef,
     step: &StepInput,
-    cancel: &AtomicBool,
+    gate: Dispatch<'_>,
 ) -> Result<(), HelperError> {
     if !(1..=8).contains(&step.guards.len()) || step.expected_name.is_empty() {
         return Err(blocked());
@@ -58,19 +77,10 @@ pub(super) fn invoke(
             }
         }
         verify_control(button)?;
-        if !button
+        let name_matches = button
             .element
             .CurrentName()
-            .is_ok_and(|n| super::uia::control_name(n) == step.expected_name.as_str())
-            || cancel.load(Ordering::SeqCst)
-        {
-            return Err(blocked());
-        }
-        invoke.Invoke().map_err(|_| {
-            HelperError::new(
-                "uncertain",
-                "Invoke attempted. Verify the result before further input.",
-            )
-        })
+            .is_ok_and(|n| super::uia::control_name(n) == step.expected_name.as_str());
+        commit_guarded(gate, name_matches, || invoke.Invoke())
     }
 }

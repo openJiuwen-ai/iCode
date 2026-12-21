@@ -252,6 +252,8 @@ Reload iCode in this directory. The attachment applies only to Code chat. Ask Co
 
 When a double-click stops with `uncertain`, the first press may already have changed the application. Check the result before continuing. User input during target or focus checks can also cause `human_takeover`. End the turn even if the step is also marked `uncertain`. After the final verified mouse or keyboard action, a change to the Windows input timestamp alone cannot distinguish software-generated events from typing in the same focused control. Leave the desktop idle until the tool returns. If the helper disconnects, the saved screenshot remains available. Use `computer_observe` again to obtain fresh references and a frame ID.
 
+The helper checks for takeover again after reading foreground control properties, immediately before writing or invoking an action. If a target error accompanies `human_takeover`, keep the error for diagnosis and end the turn immediately. Unrelated desktop activity alone does not stop passive work on background controls.
+
 Screenshots are saved locally. To also send them directly to a vision model, run `icode plugin configure icode/computer-use --scope workdir --set inline_screenshots=true` and reload. Screenshots can contain sensitive information. Close the tool before running `icode plugin disable icode/computer-use --scope workdir`.
 
 For keyboard shortcuts, separate nonempty keys with + (for example Ctrl + Enter). Empty segments such as Ctrl++ are rejected. In computer_observe, max_chars limits the UI tree. The state header, screenshot path and frame ID are separate.

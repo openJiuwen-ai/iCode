@@ -252,6 +252,8 @@ icode plugin show icode/computer-use --scope workdir
 
 双击返回 `uncertain` 时，第一击可能已经生效，请先核实结果。核对目标或焦点时发生的用户输入也可能触发 `human_takeover`。即使步骤同时标记为 `uncertain`，也应结束本轮操作。最后一次鼠标或键盘操作完成校验后，若焦点和指针保持不变，Windows 输入时间戳无法区分软件注入和在原控件中继续打字。请等工具返回后再操作桌面。若 helper 断连，已保存的截图仍可查看，继续操作前用 `computer_observe` 获取新引用和帧 ID。
 
+助手在读取前台控件属性后、实际写入或激活前再次检查用户接管。若回执同时包含目标错误和 `human_takeover`，请保留错误供排查，并立即结束本轮。被动操作后台控件时，无关的桌面活动不会单独触发接管。
+
 截图保存在本地，可能含有敏感信息。若还需要直接发送给视觉模型，执行 `icode plugin configure icode/computer-use --scope workdir --set inline_screenshots=true` 后重新加载。请先关闭工具，再执行 `icode plugin disable icode/computer-use --scope workdir` 停用插件。
 
 快捷键用 + 分隔非空键名，例如 Ctrl + Enter。Ctrl++ 等含空段的写法会被拒绝。computer_observe 的 max_chars 限制界面树长度，状态头、截图路径和帧 ID 单独返回。

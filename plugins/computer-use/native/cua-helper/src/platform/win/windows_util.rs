@@ -6,6 +6,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -511,7 +512,7 @@ pub fn focus_hwnd_strict(
     hwnd: HWND,
     pid: u32,
     created: u64,
-    cancel: &std::sync::atomic::AtomicBool,
+    gate: super::Dispatch<'_>,
 ) -> Result<(), HelperError> {
     let deadline = Instant::now() + Duration::from_millis(250);
     let initial_tick = get_last_input_tick();
@@ -541,7 +542,7 @@ pub fn focus_hwnd_strict(
             ));
         }
         let active = foreground_hwnd();
-        super::before_input(cancel)?;
+        gate.check()?;
         if !unsafe { IsWindowEnabled(hwnd) }.as_bool()
             || (active.is_some() && active != initial_foreground && active != Some(hwnd))
         {
@@ -556,7 +557,7 @@ pub fn focus_hwnd_strict(
             || {
                 verify()?;
                 let restored = !unsafe { IsIconic(hwnd) }.as_bool();
-                super::before_input(cancel)?;
+                gate.check()?;
                 focus_sample(restored, Instant::now() >= deadline)
             },
             || unsafe {
@@ -571,7 +572,7 @@ pub fn focus_hwnd_strict(
             if unsafe { IsIconic(hwnd) }.as_bool() {
                 return Err(HelperError::new("occluded", FOCUS_REQUIRED));
             }
-            super::before_input(cancel)?;
+            gate.check()?;
             focus_sample(active, Instant::now() >= deadline)
         },
         || unsafe {
@@ -636,7 +637,7 @@ pub fn manage_hwnd(
     pid: u32,
     created: u64,
     action: &str,
-    cancel: &AtomicBool,
+    gate: super::Dispatch<'_>,
 ) -> Result<(), HelperError> {
     if !verify_window_identity(hwnd, pid, created) {
         return Err(HelperError::new(
@@ -644,7 +645,7 @@ pub fn manage_hwnd(
             "Target window no longer exists.",
         ));
     }
-    super::before_input(cancel)?;
+    gate.check()?;
     match action {
         "minimize" | "maximize" | "restore" => {
             let was_iconic = unsafe { IsIconic(hwnd).as_bool() };
@@ -653,11 +654,12 @@ pub fn manage_hwnd(
                 "maximize" => SW_MAXIMIZE,
                 _ => SW_RESTORE,
             };
+            gate.check()?;
             show_window_and_confirm(
                 action,
                 || unsafe { ShowWindowAsync(hwnd, cmd).as_bool() },
                 || {
-                    super::before_input(cancel)?;
+                    gate.check()?;
                     if !verify_window_identity(hwnd, pid, created) {
                         return Err(HelperError::new(
                             "not_found",
@@ -669,7 +671,10 @@ pub fn manage_hwnd(
                     Ok(window_action_settled(action, was_iconic, iconic, zoomed))
                 },
                 |step| {
-                    super::polling::sleep_cancellable(step.as_millis().clamp(1, 15) as u64, cancel)
+                    super::polling::sleep_cancellable(
+                        step.as_millis().clamp(1, 15) as u64,
+                        gate.cancel,
+                    )
                 },
                 Instant::now,
                 Duration::from_millis(500),
@@ -1009,7 +1014,7 @@ pub fn scrubbed_child_env_pairs(
 /// Never falls back into the kill-on-close Job and never relies on CreateProcess CWD search.
 pub fn launch_app(
     resolved_exe: &Path,
-    cancel: &AtomicBool,
+    gate: super::Dispatch<'_>,
 ) -> Result<std::process::Child, HelperError> {
     if !resolved_exe.is_absolute() || !resolved_exe.is_file() {
         return Err(HelperError::new(
@@ -1026,7 +1031,7 @@ pub fn launch_app(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP);
-    super::before_input(cancel)?;
+    gate.check()?;
     command.spawn().map_err(|e| {
         HelperError::new(
             "unavailable",
@@ -1141,11 +1146,11 @@ fn read_unicode(hglobal: HGLOBAL) -> Result<(String, bool), HelperError> {
 
 // Cancellation is safe until EmptyClipboard. Once emptied, finish the transfer.
 fn replace_clipboard(
-    cancel: &AtomicBool,
+    gate: super::Dispatch<'_>,
     empty: impl FnOnce() -> Result<(), HelperError>,
     publish: impl FnOnce() -> Result<(), HelperError>,
 ) -> Result<(), HelperError> {
-    super::commit_input(cancel, || {
+    gate.commit(|| {
         empty()?;
         publish()
     })
@@ -1156,7 +1161,7 @@ fn clipboard_commit_is_indivisible_after_empty() {
     let cancel = AtomicBool::new(true);
     assert!(
         replace_clipboard(
-            &cancel,
+            super::Dispatch::quiet(&cancel),
             || panic!("cleared after cancel"),
             || panic!("wrote after cancel")
         )
@@ -1165,7 +1170,7 @@ fn clipboard_commit_is_indivisible_after_empty() {
     cancel.store(false, std::sync::atomic::Ordering::SeqCst);
     let mut written = false;
     replace_clipboard(
-        &cancel,
+        super::Dispatch::quiet(&cancel),
         || {
             cancel.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
@@ -1179,14 +1184,14 @@ fn clipboard_commit_is_indivisible_after_empty() {
     assert!(written);
 }
 
-pub fn write_clipboard_text(text: &str, cancel: &AtomicBool) -> Result<(), HelperError> {
+pub fn write_clipboard_text(text: &str, gate: super::Dispatch<'_>) -> Result<(), HelperError> {
     publish_unicode(text, |owner, hmem| unsafe {
         OpenClipboard(owner).map_err(|e| {
             HelperError::new("unavailable", format!("Failed to open clipboard: {e}"))
         })?;
         let _guard = ClipboardGuard;
         replace_clipboard(
-            cancel,
+            gate,
             || {
                 EmptyClipboard().map_err(|e| {
                     HelperError::new("unavailable", format!("Failed to empty clipboard: {e}"))
@@ -1254,9 +1259,15 @@ mod tests {
         let pid = unsafe { GetCurrentProcessId() };
         let (_, created, _) = query_process_meta(pid);
         assert_eq!(
-            manage_hwnd(owner.0, pid, created, "close", &cancel)
-                .unwrap_err()
-                .code,
+            manage_hwnd(
+                owner.0,
+                pid,
+                created,
+                "close",
+                super::super::Dispatch::quiet(&cancel)
+            )
+            .unwrap_err()
+            .code,
             "unavailable"
         );
         assert!(
@@ -1266,7 +1277,7 @@ mod tests {
         // An existing non-executable keeps this probe safe even if the guard regresses.
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         assert!(
-            launch_app(&path, &cancel)
+            launch_app(&path, super::super::Dispatch::quiet(&cancel))
                 .unwrap_err()
                 .message
                 .contains("cancelled")
@@ -1355,7 +1366,11 @@ mod tests {
             SetThreadDesktop(desktop).unwrap();
         }
         for value in ["existing", "中文 — 🧭"] {
-            write_clipboard_text(value, &AtomicBool::new(false)).unwrap();
+            write_clipboard_text(
+                value,
+                super::super::Dispatch::quiet(&AtomicBool::new(false)),
+            )
+            .unwrap();
             assert_eq!(read_clipboard_text().unwrap(), (value.to_string(), false));
         }
     }
