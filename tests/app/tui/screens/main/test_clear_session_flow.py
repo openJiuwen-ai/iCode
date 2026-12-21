@@ -413,7 +413,7 @@ async def test_clear_rechecks_the_owner_after_blocking_input() -> None:
         await make_session_handler(screen).delete_current_and_new(_SESSION_ID)
     assert requests == []
     assert screen._state.session.foreground_transition is None
-    assert screen._state.run.agent_loading
+    assert screen._state.runtime.main_usage_source_id == "another-session"
 
 
 @pytest.mark.parametrize("action", ["new", "clear"])
