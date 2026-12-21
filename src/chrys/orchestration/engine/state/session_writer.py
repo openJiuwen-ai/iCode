@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
 from chrys.foundation.models.plugins import MANAGED_PLUGIN_BINDINGS_KEY
 from chrys.foundation.recovery import RecoveryPersistOutcome
-from chrys.service.agent_middleware.reminders.archive_pointer import CATALOG_POINTER_RECORD_COUNT_STATE_KEY
 from chrys.service.agent_middleware.system_reminder import SERVICE_CATALOGS_KEY
 from chrys.service.profiles.models.schema import API_STYLE_RESPONSES
 from chrys.service.session import checkpoint as session_checkpoint
@@ -22,6 +21,7 @@ from chrys.service.trajectory.items import ensure_history_item_ids
 if TYPE_CHECKING:
     from chrys.foundation.models.session_surface import SessionSurface
     from chrys.foundation.models.workspace import Workspace
+    from chrys.orchestration.engine.build.loaded import LoadedAgent
     from chrys.orchestration.engine.run.turn_state import TurnRuntimeState
     from chrys.orchestration.engine.state.active_session import ActiveSession
     from chrys.orchestration.engine.state.current_agent import CurrentAgent
@@ -60,6 +60,17 @@ class RecoveryCheckpoints(Protocol):
     async def persist_now(self) -> bool: ...
     async def persist_barrier(self) -> RecoveryPersistOutcome: ...
     async def flush(self) -> None: ...
+
+
+def _capture_compaction(loaded: LoadedAgent) -> session_checkpoint.CompactionSnapshot:
+    """Read the note, dropped calls, budget and catalog count from one build without yielding."""
+    last_words = loaded.last_words
+    return session_checkpoint.CompactionSnapshot(
+        last_words=last_words.get_last_words(),
+        manifest=last_words.get_last_words_manifest(),
+        breaker=last_words.get_last_words_breaker_state(),
+        catalog_pointer_record_count=loaded.reminder_middleware.sources.archive_pointer.record_count_state(),
+    )
 
 
 class SessionWriter:
@@ -179,39 +190,8 @@ class SessionWriter:
         else:
             self._current.loaded.bindings.backend.history_state.pop("chrys_todos", None)
         self._current.loaded.bindings.backend.history_state.update(self._session.runtime_meta.to_state_dict())
-        # Persist the Phase 4 LAST_WORDS note so a post-restart resume can
-        # re-inject it — the compacted turn's tool-call history is already
-        # dropped from ``messages``, and the note is its only replacement.
-        if self._current.loaded is not None:
-            last_words = self._current.loaded.last_words.get_last_words()
-            if last_words:
-                self._current.loaded.bindings.backend.history_state["last_words"] = last_words
-            else:
-                self._current.loaded.bindings.backend.history_state.pop("last_words", None)
-            manifest = self._current.loaded.last_words.get_last_words_manifest()
-            if manifest:
-                self._current.loaded.bindings.backend.history_state["last_words_manifest"] = manifest
-            else:
-                self._current.loaded.bindings.backend.history_state.pop("last_words_manifest", None)
-            breaker = self._current.loaded.last_words.get_last_words_breaker_state()
-            if breaker:
-                self._current.loaded.bindings.backend.history_state["last_words_breaker"] = breaker
-            else:
-                self._current.loaded.bindings.backend.history_state.pop("last_words_breaker", None)
-            catalog_pointer_record_count = (
-                self._current.loaded.reminder_middleware.sources.archive_pointer.record_count_state()
-            )
-            if catalog_pointer_record_count is not None:
-                self._current.loaded.bindings.backend.history_state[CATALOG_POINTER_RECORD_COUNT_STATE_KEY] = (
-                    catalog_pointer_record_count
-                )
-            else:
-                self._current.loaded.bindings.backend.history_state.pop(CATALOG_POINTER_RECORD_COUNT_STATE_KEY, None)
-        else:
-            # Note + manifest are erasure-protected while middleware is
-            # temporarily unavailable. The breaker is deliberately not:
-            # failed-attempt truth must be written unconditionally.
-            self._current.loaded.bindings.backend.history_state.pop("last_words_breaker", None)
+        compaction = _capture_compaction(self._current.loaded)
+        compaction.apply_to(self._current.loaded.bindings.backend.history_state, detach=False)
         if self._current.manifest.active_profile is None:
             service_session_id = None
         elif (
@@ -314,20 +294,7 @@ class SessionWriter:
             user_reminder_source=self._current.loaded.bindings.inputs.input_properties,
             consumed_injections=list(self._current.loaded.consumed_injections),
             insert_index=self._turn_state.history_start_index,
-            last_words=self._current.loaded.last_words.get_last_words() if self._current.loaded is not None else None,
-            last_words_manifest=(
-                self._current.loaded.last_words.get_last_words_manifest() if self._current.loaded is not None else None
-            ),
-            last_words_breaker=(
-                self._current.loaded.last_words.get_last_words_breaker_state()
-                if self._current.loaded is not None
-                else None
-            ),
-            catalog_pointer_record_count=(
-                self._current.loaded.reminder_middleware.sources.archive_pointer.record_count_state()
-                if self._current.loaded is not None
-                else None
-            ),
+            compaction=_capture_compaction(self._current.loaded),
             todos=self._session.todo_tracker.serialize() if self._session.todo_tracker is not None else None,
         )
         if snapshot is not None:
