@@ -379,6 +379,27 @@ async def test_new_only_forwards_the_supplied_request_while_its_confirmation_is_
     assert len(requests) == 1 and requests[0] is request
 
 
+async def test_workspace_confirmation_expires_while_confirming_background_tasks() -> None:
+    bus = EventBus()
+    loading: list[bool] = []
+    screen = _make_clear_screen(bus, loading, [])
+    sessions = make_session_handler(screen)
+    current = True
+
+    async def confirm() -> bool:
+        nonlocal current
+        current = False
+        return True
+
+    sessions._callbacks = replace(sessions._callbacks, confirm_stopping_background_tasks=confirm)
+    async with capture_event_sequence(bus, SessionNew) as requests:
+        await sessions.create_new_session(SessionNew(workspace_id="team"), confirmation_is_current=lambda: current)
+    assert not current
+    assert requests == []
+    assert loading == []
+    assert not screen._state.transition_busy
+
+
 async def test_clear_rechecks_the_owner_after_blocking_input() -> None:
     bus = EventBus()
     screen = _make_clear_screen(bus, [], [])
@@ -417,6 +438,49 @@ async def test_cancelled_new_and_clear_only_reset_their_own_ui(action: str, owne
     assert screen._state.session.foreground_transition is None
     assert sessions.agent_loading is owner_changed
     assert sessions.creating_new_session is owner_changed
+
+
+@pytest.mark.parametrize("action", ["new", "clear"])
+async def test_cancelled_transition_finishes_its_result_once_before_releasing_the_claim(action: str) -> None:
+    bus = EventBus()
+    screen = _make_clear_screen(bus, [], [])
+    sessions = make_session_handler(screen)
+    finish = sessions._callbacks.finish_transition
+    finished: list[SessionTransitionResult] = []
+    requests: list[SessionNew | SessionClear] = []
+
+    async def cancel(request: SessionNew | SessionClear) -> None:
+        requests.append(request)
+        if len(requests) > 1:
+            return
+        # The engine writes the result in its finally block even on cancellation.
+        request.result = SessionTransitionResult(
+            request_id=request.event_id,
+            runtime_session_id=_SESSION_ID,
+            error=Error(code="session_transition_cancelled", message="Cancelled"),
+        )
+        raise asyncio.CancelledError
+
+    async def finish_and_retry(result: SessionTransitionResult) -> None:
+        finished.append(result)
+        await finish(result)
+        # Loading has ended. Only the foreground claim still blocks another request.
+        assert not sessions.agent_loading
+        assert screen._state.session.foreground_transition is not None
+        await sessions.create_new_session()
+        await sessions.delete_current_and_new(_SESSION_ID)
+
+    sessions._callbacks = replace(sessions._callbacks, finish_transition=finish_and_retry)
+    await bus.subscribe(SessionNew, cancel)
+    await bus.subscribe(SessionClear, cancel)
+    with pytest.raises(asyncio.CancelledError):
+        if action == "new":
+            await sessions.create_new_session()
+        else:
+            await sessions.delete_current_and_new(_SESSION_ID)
+    assert len(requests) == len(finished) == 1
+    assert finished[0] is requests[0].result
+    assert not screen._state.transition_busy
 
 
 def test_session_clear_error_toasts_and_keeps_session_without_retry_mode() -> None:
