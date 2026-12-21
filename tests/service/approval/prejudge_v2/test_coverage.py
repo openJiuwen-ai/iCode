@@ -36,9 +36,20 @@ def test_non_ascii_prefix_prevents_using_heredoc_byte_offsets_as_string_indices(
 
 @pytest.mark.parametrize(
     ("tail", "argv"),
-    [("0<&-", ("cat",)), ("0>&-", ("cat",)), ("0 <&-", ("cat", "0")), ("'0'<&-", ("cat", "0"))],
+    [
+        ("0<&-", ("cat",)),
+        ("0>&-", ("cat",)),
+        ("0</dev/null", ("cat",)),
+        ("0<&- 0>&-", ("cat",)),
+        ("2>log 0</dev/null", ("cat",)),
+        ("0 <&-", ("cat", "0")),
+        ("'0'<&-", ("cat", "0")),
+        ("0 </dev/null", ("cat", "0")),
+        (r"\0</dev/null", ("cat", "0")),
+        ("0&>log", ("cat", "0")),
+    ],
 )
-def test_only_attached_unquoted_zero_is_a_close_descriptor(tail, argv):
+def test_only_attached_unquoted_zero_is_a_file_descriptor(tail, argv):
     command = f"cat {tail}"
     analysis = analyze(command)
     (node,) = analysis.executable_nodes
