@@ -21,7 +21,6 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.hosted_tools import HOSTED_TOOL_DEFAULT_KIND_BY_FAMILY, HostedToolStatus
 from chrys.foundation.io.result_content import extract_result_images, extract_result_text
-from chrys.foundation.platform.paths import resolve_workspace_path
 from chrys.foundation.tool_call_context import resolve_tool_call_context
 from chrys.foundation.tool_execution_stamp import write_execution_stamp
 from chrys.foundation.tool_kinds import KIND_SHELL, KIND_SUB_AGENT, get_tool_kind
@@ -95,11 +94,11 @@ from chrys.service.agent_middleware.events.tool_error_text import tool_card_erro
 from chrys.service.agent_middleware.events.tool_settlement import abort_unexecuted_mutations, settle_tool_mutations
 from chrys.service.mutations.pipeline import (
     abort_mutation_tracking,
+    mutation_lock,
     observe_file_writes,
     prepare_mutation_tracking,
     settle_cancelled_tool,
 )
-from chrys.service.mutations.tool_names import _FILE_TOOLS, uses_implicit_window
 from chrys.service.tools.result_metadata import process_effects_completed, tool_result_metadata
 from chrys.service.tools.spill import close_deferred_spills, open_deferred_spills
 from chrys.service.trajectory.preparation import (
@@ -544,28 +543,27 @@ class SubAgentEventMiddleware(FunctionMiddleware):
         async def _blocked_call_next() -> None:
             return None
 
-        # Serialize concurrent mutations to the same file (same rationale
-        # as ToolEventMiddleware — framework uses asyncio.gather()).
-        file_lock_path = _file_lock_path(tool_name, args, self._workspace_cwd)
-        implicit_window = uses_implicit_window(tool_name, tool_kind)
+        lock = None
         if blocked:
-            await self._process_tool_call(
-                context, _blocked_call_next, call_id, provider_call_id, tool_name, args, trajectory, preamble, origin
-            )
-        elif self._serialize_implicit_windows and implicit_window and self._mutation_tracker is not None:
-            async with preparation_lock(self._mutation_tracker.get_implicit_window_lock(), preamble):
-                await self._process_tool_call(
-                    context, call_next, call_id, provider_call_id, tool_name, args, trajectory, preamble, origin
-                )
-        elif file_lock_path and self._mutation_tracker is not None:
-            async with preparation_lock(self._mutation_tracker.get_file_lock(file_lock_path), preamble):
-                await self._process_tool_call(
-                    context, call_next, call_id, provider_call_id, tool_name, args, trajectory, preamble, origin
-                )
+            call_next = _blocked_call_next
         else:
+            lock = mutation_lock(
+                self._mutation_tracker,
+                tool_name,
+                tool_kind,
+                args,
+                workspace_cwd=self._workspace_cwd,
+                serialize_implicit_windows=self._serialize_implicit_windows,
+            )
+        if lock is None:
             await self._process_tool_call(
                 context, call_next, call_id, provider_call_id, tool_name, args, trajectory, preamble, origin
             )
+        else:
+            async with preparation_lock(lock, preamble):
+                await self._process_tool_call(
+                    context, call_next, call_id, provider_call_id, tool_name, args, trajectory, preamble, origin
+                )
 
     async def _process_tool_call(
         self,
@@ -893,16 +891,6 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                     if trajectory is not None:
                         trajectory.finished_soon(outcome=ToolOutcome.INTERRUPTED, duration_ms=elapsed_ms)
                     raise
-
-
-def _file_lock_path(tool_name: str, args: dict[str, Any], workspace_cwd: str = "") -> str:
-    """Return a file path for write/edit serialization, or empty when absent."""
-    if tool_name not in _FILE_TOOLS:
-        return ""
-    path = args.get("path")
-    if not isinstance(path, str) or not path:
-        return ""
-    return resolve_workspace_path(path, base_cwd=workspace_cwd or None)
 
 
 def _observe_task_exception(task: asyncio.Task[None]) -> None:

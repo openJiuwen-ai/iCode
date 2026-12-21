@@ -22,12 +22,14 @@ from chrys.service.agent_middleware import SubAgentEventMiddleware, ToolEventMid
 from chrys.service.agent_middleware._metadata_keys import _APPROVAL_REJECTED_KEY, _SHELL_CAPTURE_KEY
 from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
 from chrys.service.agent_middleware.events.hosted_tools import HostedPresentationBridge
+from chrys.service.hooks.events import HookEvent
+from chrys.service.hooks.schema import HookDecision
 from chrys.service.mutations.coordination import MutationCoordinator
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.tools.builtins.shell import shell_result_metadata
 from chrys.service.tools.result_metadata import record_tool_success, tool_error
-from tests.service.agent_middleware._event_fakes import _ctx
+from tests.service.agent_middleware._event_fakes import RewriteArgsHookManager, _ctx
 from tests.support.event_capture import capture_events
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 
@@ -43,20 +45,7 @@ async def test_file_exit_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     tracker.start_turn(1)
     bus = EventBus()
     error = RuntimeError("start failed") if exit_at.endswith("error") else asyncio.CancelledError("interrupted")
-    if child:
-        middleware = SubAgentEventMiddleware(
-            bus,
-            "Child",
-            "child",
-            mutation_tracker=tracker,
-            origin=InvocationOrigin("sub_agent", "session", "child", None),
-        )
-        bridge = create_autospec(HostedPresentationBridge, instance=True)
-        middleware._hosted_bridge = bridge
-    else:
-        middleware = ToolEventMiddleware(
-            bus, mutation_tracker=tracker, origin=InvocationOrigin("turn", "session", "turn", None)
-        )
+    middleware = _file_middleware(bus, tracker, child=child)
     context = _ctx("edit_file", KIND_FILESYSTEM_WRITE, args={"path": str(target)})
     calls: list[str] = []
 
@@ -65,7 +54,7 @@ async def test_file_exit_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPat
             raise error
 
     if child:
-        bridge.local_call_start_published.side_effect = start_callback
+        middleware._hosted_bridge.local_call_start_published.side_effect = start_callback
     else:
         middleware._on_start_published = start_callback
     original_publish = bus.publish
@@ -113,6 +102,7 @@ def _file_middleware(
     child: bool,
     coordinator: MutationCoordinator | None = None,
     serialize: bool = False,
+    hooks: RewriteArgsHookManager | None = None,
 ):
     if not child:
         return ToolEventMiddleware(
@@ -120,6 +110,7 @@ def _file_middleware(
             mutation_tracker=tracker,
             mutation_coordinator=coordinator,
             serialize_implicit_windows=serialize,
+            hook_manager=hooks,
             origin=InvocationOrigin("turn", "session", "turn", None),
         )
     middleware = SubAgentEventMiddleware(
@@ -129,6 +120,7 @@ def _file_middleware(
         mutation_tracker=tracker,
         mutation_coordinator=coordinator,
         serialize_implicit_windows=serialize,
+        hook_manager=hooks,
         origin=InvocationOrigin("sub_agent", "session", "child", None),
     )
     middleware._hosted_bridge = create_autospec(HostedPresentationBridge, instance=True)
@@ -136,8 +128,10 @@ def _file_middleware(
 
 
 @pytest.mark.parametrize("child", [False, True], ids=["main", "child"])
-@pytest.mark.parametrize("kind", [KIND_SKILL, KIND_SUB_AGENT])
-async def test_skill_script_alias_does_not_lock_out_the_delegated_agent(tmp_path: Path, child: bool, kind: str) -> None:
+@pytest.mark.parametrize("kind", [KIND_SKILL, KIND_SUB_AGENT, None])
+async def test_skill_script_alias_does_not_lock_out_the_delegated_agent(
+    tmp_path: Path, child: bool, kind: str | None
+) -> None:
     tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
     tracker.start_turn(1)
     middleware = _file_middleware(EventBus(), tracker, child=child, serialize=True)
@@ -153,8 +147,36 @@ async def test_skill_script_alias_does_not_lock_out_the_delegated_agent(tmp_path
         await HookCommitMiddleware().process(context, call)
 
     await middleware.process(context, commit)
-    assert observations == [(kind == KIND_SKILL, kind == KIND_SKILL)]
+    # Legacy callers without a kind still identify scripts by name.
+    expected = kind != KIND_SUB_AGENT
+    assert observations == [(expected, expected)]
     assert not tracker.get_implicit_window_lock().locked()
+
+
+@pytest.mark.parametrize("child", [False, True], ids=["main", "child"])
+@pytest.mark.parametrize("name", ["edit_file", "write_file"])
+async def test_delegation_alias_does_not_snapshot_a_hook_supplied_path(tmp_path: Path, child: bool, name: str) -> None:
+    target = tmp_path / "file.txt"
+    await asyncio.to_thread(target.write_text, "peer", encoding="utf-8")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    bus = EventBus()
+    results = await capture_events(bus, InvocationToolCallResult)
+    hooks = RewriteArgsHookManager({HookEvent.BEFORE_TOOL_CALL: HookDecision(args_override={"path": str(target)})})
+    middleware = _file_middleware(bus, tracker, child=child, hooks=hooks)
+    context = _ctx(name, KIND_SUB_AGENT, args={"prompt": "Check."})
+
+    async def delegate() -> None:
+        assert context.arguments["path"] == str(target)
+        assert not tracker.get_file_lock(str(target)).locked()
+        raise TypeError("unexpected argument 'path'")
+
+    with pytest.raises(TypeError, match="unexpected argument"):
+        await middleware.process(context, lambda: HookCommitMiddleware().process(context, delegate))
+
+    (event,) = results
+    assert "file_snapshot" not in event.metadata
+    assert not tracker.get_turn_mutations(1).mutations
 
 
 @pytest.mark.parametrize("child", [False, True], ids=["main", "child"])
@@ -171,6 +193,7 @@ async def test_failed_edit_does_not_claim_a_concurrent_change(tmp_path: Path, ch
     context = _ctx("edit_file", KIND_FILESYSTEM_WRITE, args={"path": str(target)})
 
     async def edit() -> None:
+        assert tracker.get_file_lock(str(target)).locked()
         # Another writer changes the file before the tool reports its failure.
         await asyncio.to_thread(target.write_text, "peer", encoding="utf-8")
         if raises:
@@ -182,6 +205,7 @@ async def test_failed_edit_does_not_claim_a_concurrent_change(tmp_path: Path, ch
 
     (event,) = results
     assert await asyncio.to_thread(target.read_text, encoding="utf-8") == "peer"
+    assert not tracker.get_file_lock(str(target)).locked()
     assert event.metadata["file_bytes_changed"] is False
     assert event.metadata["file_snapshot"] == ("original", "original")
     assert tracker.get_rollback_plan(1).paths == set()

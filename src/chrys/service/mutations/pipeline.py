@@ -36,7 +36,7 @@ from chrys.foundation.util.once_close import finish_close
 from chrys.service.mutations.coordination import canonical_key, fold_case, landing_key
 from chrys.service.mutations.git_state import entry_display_path
 from chrys.service.mutations.path_identity import directory_states, same_directory_entry
-from chrys.service.mutations.tool_names import _FILE_TOOLS, is_implicit_write_tool
+from chrys.service.mutations.tool_names import is_file_write_tool, is_implicit_write_tool, uses_implicit_window
 from chrys.service.mutations.trace import (
     allocate_trace_file,
     discard_trace_file,
@@ -57,7 +57,7 @@ from chrys.service.mutations.types import (
 from chrys.service.tools.background import BACKGROUND_DIR_NAME
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Mapping
     from contextvars import Token
 
     from chrys.service.mutations.coordination import MutationCoordinator
@@ -2206,6 +2206,27 @@ async def _acquire_for_prepare[T](acquire: Callable[[], T | None], release: Call
         raise
 
 
+def mutation_lock(
+    tracker: MutationTracker | None,
+    tool_name: str,
+    tool_kind: str,
+    args: Mapping[str, object],
+    *,
+    workspace_cwd: str,
+    serialize_implicit_windows: bool,
+) -> asyncio.Lock | None:
+    """Serialize each file's before/after pair and optionally all implicit observations."""
+    if tracker is None:
+        return None
+    if serialize_implicit_windows and uses_implicit_window(tool_name, tool_kind):
+        return tracker.get_implicit_window_lock()
+    if is_file_write_tool(tool_name, tool_kind):
+        path = args.get("path")
+        if isinstance(path, str) and path:
+            return tracker.get_file_lock(resolve_workspace_path(path, base_cwd=workspace_cwd or None))
+    return None
+
+
 async def prepare_mutation_tracking(
     tracker: MutationTracker | None,
     tool_name: str,
@@ -2286,8 +2307,9 @@ async def prepare_mutation_tracking(
         # File mutation snapshot (write_file / edit_file)
         # A sandboxed tool can receive its path grant after preparation and
         # release it before finalization. Choose the capture site once per call.
-        ctx.capture_at_publication = tool_name in _FILE_TOOLS and guard.current().active
-        if tool_name in _FILE_TOOLS and not ctx.capture_at_publication:
+        writes_file = is_file_write_tool(tool_name, tool_kind)
+        ctx.capture_at_publication = writes_file and guard.current().active
+        if writes_file and not ctx.capture_at_publication:
             ctx.file_mutation = await loop.run_in_executor(
                 None,
                 ctx.observe(_track_file_mutation_before),

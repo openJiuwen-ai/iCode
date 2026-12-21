@@ -17,6 +17,11 @@ scanning (no command string to parse).  Shell tools get both.
 """
 
 
+def is_file_write_tool(tool_name: str, tool_kind: str) -> bool:
+    """A delegation alias cannot identify a file to lock or snapshot."""
+    return tool_kind != KIND_SUB_AGENT and tool_name in _FILE_TOOLS
+
+
 def is_implicit_write_tool(tool_name: str, tool_kind: str) -> bool:
     """A delegation alias must not hold the window its child tools need."""
     return tool_kind != KIND_SUB_AGENT and tool_name in _IMPLICIT_WRITE_TOOLS
