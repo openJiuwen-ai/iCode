@@ -101,7 +101,7 @@ from chrys.service.profiles.models.schema import API_STYLE_CHAT_COMPLETIONS, API
 from chrys.service.session.persistence import agent_profile_context_fingerprint, model_profile_context_fingerprint
 from chrys.service.state.serializers import serialized_message_payload
 from chrys.service.todos.reminder import format_todo_reminder
-from chrys.service.tools.names import chrys_reserved_tool_names
+from chrys.service.tools.names import reserved_names_for_mcp, taken_names_for_extensions
 
 if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
@@ -732,11 +732,6 @@ async def build_agent(
             from chrys.service.mcp.adapter import MCPAdapter
             from chrys.service.mcp.thinking_warning import warn_if_tool_loading_unbinds_thinking
 
-            reserved_tool_names = chrys_reserved_tool_names()
-            reserved_tool_names.update(tool.name for tool in tools)
-            # A provider-hosted web tool owns its name too, so a clashing MCP tool fails
-            # the build with the guidance to rename or exclude it.
-            reserved_tool_names.update(web_tools.hosted)
             mcp_adapter = MCPAdapter(
                 bus=bus,
                 session_id=session_id,
@@ -744,7 +739,7 @@ async def build_agent(
                 stdio_cwd=runtime.cwd,
                 workspace_roots=tuple(workspace_roots),
                 session_dir=effective_session_dir,
-                reserved_tool_names=reserved_tool_names,
+                reserved_tool_names=reserved_names_for_mcp(tools, web_tools),
             )
             prepared.own(mcp_adapter.disconnect_all)
             enabled_mcp = [config for config in profile.tools.mcp if config.enabled]
@@ -790,11 +785,7 @@ async def build_agent(
             tool_build,
             profile.extensions,
             managed=profile.managed_extensions if isinstance(profile, BoundAgentProfile) else (),
-            taken=[
-                *(tool.name for tool in tools),
-                *web_tools.hosted,
-                *(mcp_adapter.tool_namespace if mcp_adapter is not None else ()),
-            ],
+            taken=taken_names_for_extensions(tools, web_tools, mcp_adapter),
         )
         for warning in extensions.warnings:
             await bus.publish(warning)

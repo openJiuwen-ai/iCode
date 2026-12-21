@@ -137,7 +137,7 @@ from chrys.service.session.sub_agent_logs import (
 from chrys.service.state.serializers import serialized_message_payload
 from chrys.service.tools import packs as tool_packs
 from chrys.service.tools.background import TaskScope
-from chrys.service.tools.names import chrys_reserved_tool_names
+from chrys.service.tools.names import reserved_names_for_mcp, taken_names_for_extensions
 from chrys.service.tools.result_metadata import tool_error, tool_result_metadata
 from chrys.service.trajectory.sub_agents import SubAgentStatus as TrajectorySubAgentStatus
 from chrys.service.trajectory.sub_agents import SubAgentTrace
@@ -687,11 +687,6 @@ class SubAgentTools:
             # Load MCP tools from the sub-agent's profile
             mcp_adapter: MCPAdapter | None = None
             if profile.tools.mcp:
-                reserved_tool_names = chrys_reserved_tool_names()
-                reserved_tool_names.update(tool.name for tool in tools)
-                # A provider-hosted web tool owns its name too, so a clashing MCP tool fails
-                # the build with the guidance to rename or exclude it.
-                reserved_tool_names.update(web_tools.hosted)
                 mcp_adapter = MCPAdapter(
                     bus=self._bus,
                     session_id=self._session_id,
@@ -699,7 +694,7 @@ class SubAgentTools:
                     stdio_cwd=runtime_cwd,
                     workspace_roots=tuple(self._workspace_roots),
                     session_dir=self._session_dir,
-                    reserved_tool_names=reserved_tool_names,
+                    reserved_tool_names=reserved_names_for_mcp(tools, web_tools),
                 )
                 prepared.own(mcp_adapter.disconnect_all)
 
@@ -725,11 +720,7 @@ class SubAgentTools:
                 tool_build,
                 profile.extensions,
                 managed=profile.managed_extensions if isinstance(profile, BoundAgentProfile) else (),
-                taken=[
-                    *(tool.name for tool in tools),
-                    *web_tools.hosted,
-                    *(mcp_adapter.tool_namespace if mcp_adapter is not None else ()),
-                ],
+                taken=taken_names_for_extensions(tools, web_tools, mcp_adapter),
             )
             if self._bus is not None:
                 for warning in extensions.warnings:

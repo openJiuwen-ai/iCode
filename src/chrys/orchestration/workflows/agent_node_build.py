@@ -87,7 +87,7 @@ from chrys.service.session.sub_agent_logs import SubAgentLogStats
 from chrys.service.skills.adapter import create_skills_provider
 from chrys.service.state.serializers import serialized_message_payload
 from chrys.service.tools import packs as tool_packs
-from chrys.service.tools.names import chrys_reserved_tool_names
+from chrys.service.tools.names import reserved_names_for_mcp, taken_names_for_extensions
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -308,17 +308,12 @@ async def _build_kernel_node(
         tools.extend(sub_agent_tools.get_tools())
     mcp_adapter: MCPAdapter | None = None
     if profile.tools.mcp:
-        reserved_names = chrys_reserved_tool_names()
-        reserved_names.update(tool.name for tool in tools)
-        # A provider-hosted web tool owns its name too, so a clashing MCP tool fails
-        # the build with the guidance to rename or exclude it.
-        reserved_names.update(web_tools.hosted)
         mcp_adapter = MCPAdapter(
             cache=res.mcp_cache,
             stdio_cwd=environment.cwd,
             workspace_roots=tuple(workspace_roots),
             session_dir=res.session_dir,
-            reserved_tool_names=reserved_names,
+            reserved_tool_names=reserved_names_for_mcp(tools, web_tools),
         )
         conversation.own(mcp_adapter.disconnect_all)
         tools.extend(await mcp_adapter.connect_all(profile.tools.mcp, acquisition_scope=initialization.mcp))
@@ -328,11 +323,7 @@ async def _build_kernel_node(
         tool_build,
         profile.extensions,
         managed=profile.managed_extensions if isinstance(profile, BoundAgentProfile) else (),
-        taken=[
-            *(tool.name for tool in tools),
-            *web_tools.hosted,
-            *(mcp_adapter.tool_namespace if mcp_adapter is not None else ()),
-        ],
+        taken=taken_names_for_extensions(tools, web_tools, mcp_adapter),
     )
     for warning in extensions.warnings:
         await res.bus.publish(warning)

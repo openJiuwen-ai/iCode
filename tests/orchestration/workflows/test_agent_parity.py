@@ -15,6 +15,7 @@ import pytest
 import chrys.orchestration.sub_agents.tools as sub_agent_module
 import chrys.orchestration.workflows.agent_node as agent_node_module
 import chrys.orchestration.workflows.agent_node_build as agent_node_build_module
+import chrys.service.mcp._connection as mcp_connection_module
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.types import (
     ApprovalRequest,
@@ -34,7 +35,7 @@ from chrys.foundation.platform import get_platform
 from chrys.foundation.text.model_json import model_path
 from chrys.foundation.tool_result_metadata import TOOL_RESULT_METADATA_KEY
 from chrys.foundation.util.chrys_headers import RequestRole, RequestScope
-from chrys.kernel import ChatResponseUpdate, Content
+from chrys.kernel import ChatResponseUpdate, Content, FunctionTool
 from chrys.orchestration.invoker.resources import Conversation
 from chrys.orchestration.invoker.runtime import ApprovalInputs
 from chrys.orchestration.workflows.agent_node_build import KernelNodeParts
@@ -44,6 +45,7 @@ from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.mutations.tracker import MutationTracker, ShellCapture
 from chrys.service.profiles.agents.schema import (
     AgentProfile,
+    MCPServerConfig,
     MemoryConfig,
     SkillsConfig,
     SubAgentRef,
@@ -66,6 +68,8 @@ from tests.orchestration.workflows._hosting import (
 )
 from tests.orchestration.workflows._transcript_support import ArchiveClient
 from tests.orchestration.workflows._transcript_support import source as archive_source
+from tests.service.extensions.test_assembly import _extension_naming
+from tests.service.mcp.test_cache import _FakeMCPTool
 from tests.support.event_capture import capture_events
 from tests.support.extensions import install_file_extension
 from tests.support.scripted_clients import ErrorMockChatClient, FrameworkBoom
@@ -655,6 +659,53 @@ async def test_a_node_runs_its_extension_tool_hooks_around_its_calls(
         messages = client.call_history[index][0]
         sent = [c.result for m in messages for c in m.contents if c.type == "function_result"]
         assert sent == reviewed[:index]
+
+
+async def test_tool_names_and_order_across_chat_child_and_workflow_node(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The catalog owns "remote" even before disclosure. Only the delegating agents own "Child".
+    server = _FakeMCPTool()
+    monkeypatch.setattr(
+        mcp_connection_module,
+        "_create_mcp_tool",
+        create_autospec(mcp_connection_module._create_mcp_tool, return_value=server),
+    )
+    install_file_extension(monkeypatch, "deferred", _extension_naming("remote", "also_skipped"))
+    install_file_extension(monkeypatch, "hosted", _extension_naming("web_search", "web_only"))
+    install_file_extension(monkeypatch, "delegate", _extension_naming("Child", "child_only"))
+    install_file_extension(monkeypatch, "available", _extension_naming("last_b", "last_a"))
+    profiles = [_delegating_profile(), _child_profile()]
+    for profile in profiles:
+        profile.tools.mcp = [
+            MCPServerConfig(name="srv", transport="stdio", command="unused", use_progressive_disclosure=True)
+        ]
+        profile.extensions = ["deferred", "hosted", "delegate", "available"]
+
+    main = MockChatClient(responses=[_delegate("inspect"), MockResponse(text="done")])
+    child = MockChatClient(responses=[MockResponse(text="done")])
+    node = MockChatClient(responses=[MockResponse(text="done")])
+    patch_runtime(monkeypatch, [main, node], builtin_tools=True)
+    _hand_out_child_client(monkeypatch, child)
+    project = make_workdir(tmp_path)
+    write_workflow(project, "tools", _WORKFLOW)
+    host = make_host(tmp_path, project=project, profiles=profiles, chat_options='{"tools":[{"type":"web_search"}]}')
+    try:
+        await host.run_until_final("Go")
+        await confirm(host, "tools")
+        result, _events = await run(host, "tools", input_text="Go")
+        assert result.outcome.value == "completed"
+    finally:
+        await host.shutdown()
+
+    def assembled_names(client: MockChatClient) -> list[str]:
+        # Runtime context and skill tools follow the last extension and vary by agent.
+        names = [tool.name for tool in client.call_history[0][1]["tools"] if isinstance(tool, FunctionTool)]
+        return names[: names.index("last_a") + 1]
+
+    controls = ["mcp_srv_list_mcp_tools", "mcp_srv_load_tool", "mcp_srv_unload_tool"]
+    assert assembled_names(main) == assembled_names(node) == ["sleep", "Child", *controls, "last_b", "last_a"]
+    assert assembled_names(child) == ["sleep", *controls, "Child", "child_only", "last_b", "last_a"]
 
 
 @pytest.mark.parametrize("enabled", [True, False], ids=["on", "off"])
