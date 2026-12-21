@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import inspect
 import logging
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypeGuard
 
 from chrys.extensions import ToolResult
@@ -226,49 +226,58 @@ def result_hooks_installed(
     )
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AfterToolCall:
+    """Facts captured before result review. Hook rewrites must not change the execution outcome."""
+
+    tool_name: str
+    kind: str
+    call_id: str
+    args: dict[str, Any]
+    result_text: str
+    duration_ms: int
+    errored: bool
+    rejected: bool
+    terminated: bool
+    raised_text: str | None
+    raised_error_kind: str | None
+    target_operation_id: str | None
+    origin: InvocationOrigin | None
+
+
 async def fire_after_tool_hooks(
     *,
+    call: AfterToolCall,
+    context: FunctionInvocationContext,
     manager: HookManager | None,
+    extension_hooks: ExtensionToolHooks | None,
     session_id: str | None,
     profile_name: str,
-    tool_name: str,
-    kind: str,
-    call_id: str,
-    args: dict[str, Any],
-    result_text: str,
-    duration_ms: int,
-    errored: bool,
-    failed: bool,
-    approval_rejected: bool,
-    rejection_source: str,
     workspace_cwd: str,
+    failed: bool,
+    rejection_source: str,
     hook_confirmation: str = "",
-    target_operation_id: str | None = None,
-    origin: InvocationOrigin | None = None,
-    context: FunctionInvocationContext,
-    raised_text: str | None,
     deferred_spills: list[DeferredSpill],
-    extension_hooks: ExtensionToolHooks | None,
     metadata: dict[str, Any],
 ) -> tuple[str, str, HookDecision]:
     """Review once, commit once, then notify observers of both result events."""
+    result_text = call.result_text
     # A cancellation during review may persist the status, never the unreviewed output.
     invalid_notice = result_text if metadata.pop(INVALID_TOOL_OUTPUT_KEY, False) else None
     status = result_status_metadata(metadata)
-    write_result_carriage(context, metadata=status, tool_context=resolve_tool_call_context(context.function, args))
-    original_text = result_text
+    write_result_carriage(context, metadata=status, tool_context=resolve_tool_call_context(context.function, call.args))
     extension_override = await apply_after_tool_extensions(
         extension_hooks,
         context,
-        tool_name=tool_name,
-        kind=kind,
-        call_id=call_id,
-        args=args,
+        tool_name=call.tool_name,
+        kind=call.kind,
+        call_id=call.call_id,
+        args=call.args,
         result_text=result_text,
-        raised_text=raised_text,
-        failed=errored or failed or approval_rejected,
-        rejected=approval_rejected,
-        duration_ms=duration_ms,
+        raised_text=call.raised_text,
+        failed=call.errored or failed or call.rejected,
+        rejected=call.rejected,
+        duration_ms=call.duration_ms,
     )
     if extension_override is not None:
         result_text = extension_override
@@ -277,17 +286,17 @@ async def fire_after_tool_hooks(
     if manager is not None:
         if manager.has_hooks_for(HookEvent.AFTER_TOOL_CALL):
             events.append(HookEvent.AFTER_TOOL_CALL)
-        if errored and manager.has_hooks_for(HookEvent.TOOL_ERROR):
+        if call.errored and manager.has_hooks_for(HookEvent.TOOL_ERROR):
             events.append(HookEvent.TOOL_ERROR)
-    image_count = len(extract_result_images(context.result)) if raised_text is None else 0
+    image_count = len(extract_result_images(context.result)) if call.raised_text is None else 0
     result = {
         "text": result_text,
-        "duration_ms": duration_ms,
+        "duration_ms": call.duration_ms,
         "image_count": image_count,
-        "error": errored,
+        "error": call.errored,
         "failed": failed,
-        "approval_rejected": approval_rejected,
-        "outcome": _tool_outcome_name(errored=errored, failed=failed, approval_rejected=approval_rejected),
+        "approval_rejected": call.rejected,
+        "outcome": _tool_outcome_name(errored=call.errored, failed=failed, approval_rejected=call.rejected),
     }
     if rejection_source:
         result["rejection_source"] = rejection_source
@@ -298,12 +307,12 @@ async def fire_after_tool_hooks(
     payload = _build_payload(
         session_id=session_id,
         profile_name=profile_name,
-        tool_name=tool_name,
-        kind=kind,
-        call_id=call_id,
-        args=args,
+        tool_name=call.tool_name,
+        kind=call.kind,
+        call_id=call.call_id,
+        args=call.args,
         workspace_cwd=workspace_cwd,
-        origin=origin,
+        origin=call.origin,
     )
     payload["result"] = result
 
@@ -315,8 +324,8 @@ async def fire_after_tool_hooks(
             latest = await manager.fire(
                 event,
                 {**payload, "result": dict(result)},
-                target_operation_id=target_operation_id,
-                origin=origin,
+                target_operation_id=call.target_operation_id,
+                origin=call.origin,
                 phase="blocking",
             )
             _merge_decision(decision, latest)
@@ -326,7 +335,7 @@ async def fire_after_tool_hooks(
                 result["text"] = decision.result_override
 
     cancelled = None
-    if deferred_spills and raised_text is None and not decision.withheld and decision.result_override is None:
+    if deferred_spills and call.raised_text is None and not decision.withheld and decision.result_override is None:
         original = (
             extract_result_text([i for i in context.result if i.type == "text"])
             if isinstance(context.result, list)
@@ -341,13 +350,13 @@ async def fire_after_tool_hooks(
         if spilled != original:
             context.result = spilled if isinstance(spilled, list) else _with_result_text(context.result, spilled)
             result_text = extract_result_text(context.result)
-    card, model = finish_result_hooks(context, result_text, raised_text, decision, invalid_notice=invalid_notice)
+    card, model = finish_result_hooks(context, result_text, call.raised_text, decision, invalid_notice=invalid_notice)
     replacement = decision.result_override if decision.result_override is not None else extension_override
     if decision.withheld:
         metadata.clear()
         metadata.update(status)
     else:
-        if replacement is not None and replacement != original_text and (failed or errored):
+        if replacement is not None and replacement != call.result_text and (failed or call.errored):
             clear_error_details(metadata)
         write_result_carriage(context, metadata=metadata)
     if cancelled is not None:
@@ -356,7 +365,7 @@ async def fire_after_tool_hooks(
         result["text"] = model
         for event in events:
             await manager.fire(
-                event, payload, target_operation_id=target_operation_id, origin=origin, phase="nonblocking"
+                event, payload, target_operation_id=call.target_operation_id, origin=call.origin, phase="nonblocking"
             )
     return card, model, decision
 

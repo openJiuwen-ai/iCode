@@ -20,25 +20,18 @@ from chrys.foundation.events.types import (
     InvocationToolCallStatusUpdated,
 )
 from chrys.foundation.hosted_tools import HOSTED_TOOL_DEFAULT_KIND_BY_FAMILY, HostedToolStatus
-from chrys.foundation.io.result_content import extract_result_images, extract_result_text
+from chrys.foundation.io.result_content import extract_result_text
 from chrys.foundation.tool_call_context import resolve_tool_call_context
-from chrys.foundation.tool_execution_stamp import write_execution_stamp
 from chrys.foundation.tool_kinds import KIND_SHELL, KIND_SUB_AGENT, get_tool_kind
 from chrys.foundation.tool_result_metadata import (
     HOOK_RESULT_PENDING_KEY,
-    TOOL_ERROR_KIND_METADATA_KEY,
-    TOOL_ERRORED_METADATA_KEY,
-    TOOL_INTERRUPTED_METADATA_KEY,
     tool_payload_observation,
-    tool_result_metadata_failure_state,
 )
 from chrys.foundation.trajectory.context import bind_tool_operation, reset_tool_operation
 from chrys.foundation.trajectory.event_types import ToolOutcome
 from chrys.foundation.trajectory_timing import build_trajectory_timing, stamp_trajectory_timing
 from chrys.foundation.util.sub_agent_context import (
-    SUB_AGENT_PROGRESS_METADATA_KEY,
     SUB_AGENT_RESULT_COMMIT_CALLBACK_KEY,
-    SUB_AGENT_TRANSCRIPT_FINAL_TEXT_METADATA_KEY,
     SubAgentParentResultMetadata,
     sub_agent_parent_call_id,
     sub_agent_parent_result_metadata,
@@ -51,13 +44,11 @@ from chrys.service.agent_middleware._metadata_keys import (
     _APPROVAL_REJECTED_KEY,
     _SHELL_CAPTURE_KEY,
     _SHORT_ID_LEN,
-    _SLEEP_INTERRUPTED_KEY,
-    _SLEEP_SKIPPED_KEY,
 )
 from chrys.service.agent_middleware.events.hook_dispatch import (
+    AfterToolCall,
     apply_before_tool_hooks,
     final_tool_args,
-    fire_after_tool_hooks,
     get_call_id,
     get_provider_call_id,
     get_tool_invocation_order,
@@ -78,20 +69,12 @@ from chrys.service.agent_middleware.events.hosted_tools import (
     PresentationSinkOperation,
     next_hosted_run_generation,
 )
-from chrys.service.agent_middleware.events.rejection_metadata import (
-    hook_confirmation,
-    rejection_result_metadata,
-    rejection_source,
-)
-from chrys.service.agent_middleware.events.result_persistence import (
-    RESULT_SLEEP_INTERRUPTED_METADATA_KEY,
-    RESULT_SLEEP_SKIPPED_METADATA_KEY,
-    RESULT_SUB_AGENT_AUDIT_COMPLETE_METADATA_KEY,
-    RESULT_SUB_AGENT_INVOCATION_ID_METADATA_KEY,
-    RESULT_SUB_AGENT_LOG_FILE_METADATA_KEY,
-)
 from chrys.service.agent_middleware.events.tool_error_text import tool_card_error_text
-from chrys.service.agent_middleware.events.tool_settlement import abort_unexecuted_mutations, settle_tool_mutations
+from chrys.service.agent_middleware.events.tool_settlement import (
+    abort_unexecuted_mutations,
+    review_tool_result,
+    settle_tool_mutations,
+)
 from chrys.service.mutations.pipeline import (
     abort_mutation_tracking,
     mutation_lock,
@@ -759,7 +742,7 @@ class SubAgentEventMiddleware(FunctionMiddleware):
             if not cancelled:
                 try:
                     result_text = error_text or extract_result_text(context.result)
-                    _meta = context.metadata
+                    invocation_metadata = context.metadata
                     # Refresh to the final (approval-modified) args — everything
                     # below (after-tool hooks, persisted provenance) must see the
                     # arguments the tool actually ran with, same as the main
@@ -775,7 +758,7 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                     )
                     self._count_tool_call()
 
-                    metadata = await settle_tool_mutations(
+                    settled_metadata = await settle_tool_mutations(
                         generic_metadata=generic_metadata,
                         shell_metadata=shell_metadata,
                         tracker=self._mutation_tracker,
@@ -784,83 +767,43 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                         call_id=call_id,
                         errored=errored,
                     )
-                    if rejected:
-                        metadata.update(rejection_result_metadata(_meta))
-                    if isinstance(_meta, dict) and _meta.get(_SLEEP_SKIPPED_KEY, False):
-                        metadata[RESULT_SLEEP_SKIPPED_METADATA_KEY] = True
-                    if isinstance(_meta, dict) and _meta.get(_SLEEP_INTERRUPTED_KEY, False):
-                        metadata[RESULT_SLEEP_INTERRUPTED_METADATA_KEY] = True
-                    if sub_agent_metadata is not None:
-                        if sub_agent_metadata.sub_agent_invocation_id:
-                            metadata[RESULT_SUB_AGENT_INVOCATION_ID_METADATA_KEY] = (
-                                sub_agent_metadata.sub_agent_invocation_id
-                            )
-                        if sub_agent_metadata.sub_agent_log_file:
-                            metadata[RESULT_SUB_AGENT_LOG_FILE_METADATA_KEY] = sub_agent_metadata.sub_agent_log_file
-                        if sub_agent_metadata.sub_agent_audit_complete:
-                            metadata[RESULT_SUB_AGENT_AUDIT_COMPLETE_METADATA_KEY] = True
-                        if sub_agent_metadata.transcript_final_text is not None:
-                            metadata[SUB_AGENT_TRANSCRIPT_FINAL_TEXT_METADATA_KEY] = (
-                                sub_agent_metadata.transcript_final_text
-                            )
-                        if sub_agent_metadata.progress is not None and (
-                            progress := sub_agent_metadata.progress.to_metadata()
-                        ):
-                            metadata[SUB_AGENT_PROGRESS_METADATA_KEY] = progress
-                    if terminated:
-                        metadata[TOOL_INTERRUPTED_METADATA_KEY] = True
-                    if errored:
-                        metadata[TOOL_ERRORED_METADATA_KEY] = True
-                    structured_failed = tool_result_metadata_failure_state(metadata) is True
-                    source = rejection_source(_meta) if rejected else ""
-                    card_text, model_text, _ = await fire_after_tool_hooks(
+                    reviewed = await review_tool_result(
+                        call=AfterToolCall(
+                            tool_name=tool_name,
+                            kind=tool_kind,
+                            call_id=call_id,
+                            args=args,
+                            result_text=result_text,
+                            duration_ms=duration_ms,
+                            errored=errored,
+                            rejected=rejected,
+                            terminated=terminated,
+                            raised_text=raised_text,
+                            raised_error_kind=raised_error_kind,
+                            target_operation_id=trajectory.operation_id if trajectory is not None else None,
+                            origin=origin,
+                        ),
                         context=context,
-                        extension_hooks=self._extension_hooks,
-                        metadata=metadata,
-                        raised_text=raised_text,
+                        invocation_metadata=invocation_metadata,
+                        metadata=settled_metadata,
+                        sub_agent_metadata=sub_agent_metadata,
                         deferred_spills=deferred_spills,
                         manager=self._hook_manager,
+                        extension_hooks=self._extension_hooks,
                         session_id=self._session_id,
                         profile_name=self._profile_name,
-                        tool_name=tool_name,
-                        kind=tool_kind,
-                        call_id=call_id,
-                        args=args,
-                        result_text=result_text,
-                        duration_ms=duration_ms,
-                        errored=errored,
-                        failed=structured_failed,
-                        approval_rejected=rejected,
-                        rejection_source=source,
-                        hook_confirmation=hook_confirmation(_meta),
                         workspace_cwd=self._workspace_cwd,
-                        target_operation_id=trajectory.operation_id if trajectory is not None else None,
-                        origin=origin,
                     )
-                    structured_error_kind = metadata.get(TOOL_ERROR_KIND_METADATA_KEY)
-                    if not isinstance(context.metadata, dict):
-                        context.metadata = {}
-                    if not terminated:
-                        write_execution_stamp(
-                            context.metadata,
-                            context.arguments,
-                            outcome="error" if errored or structured_failed else "ok",
-                            error_kind=(
-                                raised_error_kind
-                                or (structured_error_kind if isinstance(structured_error_kind, str) else None)
-                            ),
-                        )
-                    result_images = extract_result_images(context.result)
                     await self._bus.publish(
                         InvocationToolCallResult(
                             origin=origin,
                             agent_name=self._agent_name,
                             tool_name=tool_name,
                             call_id=call_id,
-                            result=card_text,
-                            image_contents=result_images,
+                            result=reviewed.card_text,
+                            image_contents=reviewed.images,
                             duration_ms=duration_ms,
-                            metadata=metadata,
+                            metadata=reviewed.metadata,
                             session_id=self._session_id,
                         )
                     )
@@ -869,19 +812,22 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                         # same call in ``tool_events``.
                         await trajectory.payload_observed(
                             result_text=preview_result_ceiling(
-                                model_text,
+                                reviewed.model_text,
                                 self._tool_result_ceiling_tokens,
                                 observation=payload_observation,
                             ),
-                            image_count=len(result_images),
+                            image_count=len(reviewed.images),
                             observation=payload_observation,
                         )
                         await trajectory.finished(
                             outcome=tool_outcome(
-                                cancelled=terminated, rejected=rejected, errored=errored, result_metadata=metadata
+                                cancelled=terminated,
+                                rejected=rejected,
+                                errored=errored,
+                                result_metadata=reviewed.metadata,
                             ),
                             duration_ms=elapsed_ms,
-                            result_metadata=metadata,
+                            result_metadata=reviewed.metadata,
                             error_kind=raised_error_kind,
                         )
                     await self._publish_progress()
