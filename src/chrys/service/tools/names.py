@@ -1,10 +1,19 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Canonical Chrys-owned tool names reserved from MCP catalogs."""
+"""Tool names already claimed when an agent adds MCP servers and then extensions."""
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from chrys.foundation.platform import get_platform
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from chrys.kernel import FunctionTool
+    from chrys.service.mcp.adapter import MCPAdapter
+    from chrys.service.tools.builtins.web.build import WebTools
 
 _FIXED_CHRYS_TOOL_NAMES = frozenset(
     {
@@ -45,3 +54,21 @@ def chrys_reserved_tool_names() -> set[str]:
         platform.shell.name,
         *(shell.name for shell in platform.extra_shells),
     }
+
+
+def _active_names(tools: Iterable[FunctionTool], web: WebTools) -> set[str]:
+    # Delegations are in the current tool list. Provider-hosted tools are not.
+    return {tool.name for tool in tools} | web.hosted
+
+
+def reserved_names_for_mcp(tools: Iterable[FunctionTool], web: WebTools) -> set[str]:
+    """Protect built-in names even when the profile omits the corresponding tools."""
+    return chrys_reserved_tool_names() | _active_names(tools, web)
+
+
+def taken_names_for_extensions(tools: Iterable[FunctionTool], web: WebTools, mcp: MCPAdapter | None) -> set[str]:
+    """Include deferred MCP tools and loading controls. Extension assembly adds the built-in reservations."""
+    names = _active_names(tools, web)
+    if mcp is not None:
+        names.update(mcp.tool_namespace)
+    return names
