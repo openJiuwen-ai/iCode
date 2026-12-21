@@ -165,6 +165,33 @@ def test_rejected_file_call_respects_pending_shell_snapshot(
         assert target.read_bytes() == b"peer"
 
 
+@pytest.mark.parametrize("failed_create", [False, True])
+def test_late_shell_acceptance_cannot_reclaim_released_absence(tmp_path: Path, failed_create: bool) -> None:
+    target = tmp_path / "peer.txt"
+    path = str(target)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    capture = tracker.begin_shell_capture()
+    assert capture is not None
+    tracker.pre_snapshot([path], capture=capture)
+    attempt = tracker.record(path, MutationOp.CREATE, MutationSource.WRITE_FILE, "attempt")
+    assert attempt is not None
+    if failed_create:
+        tracker.settle_failed_publication(attempt)
+    else:
+        tracker.settle_unexecuted(attempt)
+    capture.accept()
+    tracker.finish_shell_backups(capture)
+
+    target.write_bytes(b"peer")
+    edit = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+    assert edit is not None
+    target.write_bytes(b"edited")
+    tracker.record_after(edit, settled=True)
+    tracker.rollback_turns({1})
+    assert target.read_bytes() == b"peer"
+
+
 @pytest.mark.parametrize("prior_attempt", [False, True])
 def test_failed_exclusive_create_cannot_override_a_later_observed_file(tmp_path: Path, prior_attempt: bool) -> None:
     target = tmp_path / "peer.txt"

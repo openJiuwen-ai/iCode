@@ -641,6 +641,10 @@ class MutationTracker:
                 continue
             used: set[str] = set()
             for path, saved in capture.before.items():
+                # Acceptance can follow a rejected file call. Only recording
+                # an actual change may reclaim that command's released input.
+                if path in capture.released_paths:
+                    continue
                 if isinstance(saved, FileSnapshot):
                     key = MutationLog.snapshot_key(path, period.period_index)
                     if key not in self._snapshotted or (self._protected_snapshot(key) and saved.content_hash):
@@ -1064,6 +1068,7 @@ class MutationTracker:
                 # An exclusive create failure can instead mean a peer won.
                 if failed_create and not before.existed:
                     capture.released_paths.discard(path)
+                    del capture.before[path]
                 else:
                     capture.released_paths.add(path)
 
