@@ -254,6 +254,8 @@ def _track_shell_scan_before(
     )
     proof = prove_command_outputs(command, cwd, shell=tool_name)
     proof_cwd_ids = {directory: _entry_id(directory) for directory in proof.proven_cwds}
+    empty_cwds = {directory for output in evidence.empty_outputs.values() for directory in output.cwds}
+    empty_cwd_ids = {directory: _entry_id(directory) for directory in empty_cwds}
     removed_children = evidence.removed_children
     if truncated:
         tracker.note_shell_detection_truncated(capture)
@@ -999,6 +1001,14 @@ def _track_shell_scan_before(
         "siblings": siblings,
         "lineage": lineage,
         "metadata": {entry_display_path(p) for p in evidence.metadata},
+        # Only consider an operand whose alternatives were all absent before
+        # execution. Preserve the other candidates for the after-scan.
+        "empty_outputs": {
+            path: (directories, choices - {path})
+            for path, (directories, choices) in evidence.empty_outputs.items()
+            if all(resolved.get(p) == p and p in probes and not probes[p].existed for p in choices)
+        },
+        "empty_cwd_ids": empty_cwd_ids,
         "targets": scan_targets,
         "cwd": cwd,
         "probes": probes,
@@ -2753,8 +2763,23 @@ def _settle_shell_observations(
         verified_proven_outputs: set[str] = set()
         verified_proven_inplace_edits: set[str] = set()
         verified_proven_filters: dict[str, dict[str, str]] = {}
+        empty_outputs: set[str] = set()
         if allow_literal_proof and not tool_errored and not ctx.opaque_writer and ctx.shell_scan_before is not None:
             before = ctx.shell_scan_before
+            # A renamed cwd invalidates its own candidates, not independent
+            # literal outputs or other possible locations after a skipped cd.
+            stable_dirs = {
+                directory
+                for directory, identity in before.get("empty_cwd_ids", {}).items()
+                if _same_entry(directory, identity)
+            }
+            empty_outputs = {
+                path
+                for path, (directories, alternatives) in before.get("empty_outputs", {}).items()
+                if directories <= stable_dirs
+                and entry_display_path(path) == path
+                and not any(_observation_key(other) in observed for other in alternatives)
+            }
             proof = before.get("proof")
             proof_cwd_ids: dict[str, tuple[int, int] | None] = before.get("proof_cwd_ids", {})
             cwds_valid = all(
@@ -2966,14 +2991,20 @@ def _settle_shell_observations(
                 if row.path in stale or not stale.isdisjoint(row.move_sources):
                     return False
                 after_sym = bool(row.after_symlink)
-                # Proof 3: unchanged bytes (metadata-only) or newly created 0-byte regular file.
+                # Proof 3: unchanged bytes (metadata-only).
                 if (
                     row.before_hash is not None
                     and row.after_hash == row.before_hash
                     and before_symlink[row.path] == after_sym
                 ):
                     return True
-                if row.operation is MutationOp.CREATE and row.after_hash == empty_hash and not after_sym:
+                # A peer can create an empty file while a conditional writer is skipped.
+                if (
+                    row.operation is MutationOp.CREATE
+                    and row.path in empty_outputs
+                    and row.after_hash == empty_hash
+                    and not after_sym
+                ):
                     return True
                 # Proof 2: closed literal-output, self-only in-place edit (non-symlink), or pure-filter proof.
                 if (

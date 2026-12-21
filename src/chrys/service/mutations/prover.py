@@ -660,6 +660,17 @@ def _plain_file(path: str, *, allow_missing: bool = False) -> bool:
     return stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1
 
 
+def supports_empty_output_tracking(command: str) -> bool:
+    """Whether this POSIX command leaves the enclosing shell's control flow predictable."""
+    return (
+        command in _LITERAL_WRITERS
+        or command in _READONLY_COMMANDS
+        # chmod can prevent a later group redirection from opening its target.
+        or (command in _SAFE_EXTERNAL_MUTATORS and command != "chmod")
+        or command in ("cd", "unlink", "/bin/touch", "/usr/bin/touch")
+    )
+
+
 def prove_command_outputs(command: str, cwd: str, *, shell: str = "shell") -> LiteralProof:
     """Prove which output paths in *command* are strictly reproducible literals or pure filters."""
     if not command or not command.strip() or "\x00" in command or "\x00" in cwd:

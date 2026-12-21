@@ -45,6 +45,7 @@ from typing import NamedTuple
 from chrys.foundation.platform import get_platform
 from chrys.service.mutations.coordination import landing_key
 from chrys.service.mutations.git_state import entry_display_path
+from chrys.service.mutations.path_identity import spelling_key
 from chrys.service.mutations.types import MutationOp
 
 _QUOTED = r"""'[^']*'|"(?:\\.|[^"\\])*"|\\."""
@@ -132,6 +133,13 @@ def _worktree_revision(args: list[str], cwd: str, modes: list[str]) -> GitRevisi
     return GitRevision(cwd, tuple(modes), revision, paths, command)
 
 
+class EmptyOutput(NamedTuple):
+    """A creation and any subsequent moves depend on stable working directories."""
+
+    cwds: set[str]
+    candidates: set[str]
+
+
 @dataclass(slots=True)
 class ShellEvidence:
     """Keep scan priority separate from evidence of the last writer."""
@@ -144,6 +152,8 @@ class ShellEvidence:
     git_revisions: list[GitRevision] = field(default_factory=list)
     git_removals: dict[tuple[str, tuple[str, ...]], set[str]] = field(default_factory=dict)
     metadata: set[str] = field(default_factory=set)
+    # A single operand can resolve to different paths after a conditional cd.
+    empty_outputs: dict[str, EmptyOutput] = field(default_factory=dict)
     link_sources: dict[str, set[str]] = field(default_factory=dict)
     link_replacements: set[str] = field(default_factory=set)
     link_copies: set[ShellTransfer] = field(default_factory=set)
@@ -236,6 +246,7 @@ class ShellMutationDetector:
     ) -> tuple[list[tuple[str, MutationOp]], list[ShellTransfer], bool]:
         """Return candidate paths, ordered transfers and whether any scope was dropped."""
         from chrys.foundation.util.shell_tokens import split_with_operators
+        from chrys.service.mutations.prover import supports_empty_output_tracking
 
         targets: list[tuple[str, MutationOp]] = []
         transfers: list[ShellTransfer] = []
@@ -266,6 +277,50 @@ class ShellMutationDetector:
         type Location = tuple[str, str | None]
 
         evidence = evidence or ShellEvidence()
+        # The scanner also visits skipped branches. Only use simple foreground
+        # commands as additional evidence for otherwise unverified empty files.
+        control_known = (
+            not windows_paths
+            and not any(token in command for token in ("$", "`", "<<", "{", "}", "PATH="))
+            # POSIX treats carriage returns as filename bytes, not separators.
+            and not re.search(r"[^\S \t\n]", command)
+            and not any(op in ("|", "&") for _, op in segments)
+        )
+
+        directories_may_change = False
+
+        def note_empty_outputs(start: int, directory: str) -> None:
+            # A missing alternative cannot be entered unless a preceding step
+            # can create it. Keep its path as a competing observation anyway.
+            reachable = True
+            if len(active) > 1 and not directories_may_change:
+                try:
+                    os.lstat(directory)
+                except FileNotFoundError:
+                    reachable = False
+                except OSError:
+                    pass  # Keep the dependency so identity verification fails closed.
+            for index, (path, _) in enumerate(targets[start:]):
+                # Every alternative depends on the same set of directories.
+                # A moved cwd can put the actual output outside all candidates.
+                output = empty_operands.setdefault(index, EmptyOutput(set(), set()))
+                output.candidates.add(path)
+                if reachable:
+                    output.cwds.add(directory)
+                    evidence.empty_outputs[path] = output
+
+        def single_redirect(text: str) -> bool:
+            # A failed earlier redirection skips later opens and the command
+            # itself, even if the following command returns success.
+            return bool(re.fullmatch(r"\s*[012]?>\|?\s*[\w./-]+\s*", text))
+
+        def group_keeps_output(path: str) -> bool:
+            # A group opens its redirection before running the body. A move
+            # through an alias can remove that name even under another spelling.
+            name = spelling_key(os.path.basename(path))
+            return not evidence.removals and not any(
+                t.pattern or spelling_key(os.path.basename(t.source)) == name for t in transfers if t.move
+            )
 
         links: dict[Path, set[Path]] = {}
         uncertain_names: set[str] = set()
@@ -279,7 +334,7 @@ class ShellMutationDetector:
             return cls._strip_redirects(text, directory, targets, windows_paths, evidence.input_paths)
 
         def inspect(segment: str, location: Location, *, piped: bool) -> Location:
-            nonlocal removes_entries, truncated
+            nonlocal removes_entries, truncated, control_known, directories_may_change
             resolve_cwd, previous_cwd = location
             start_targets = len(targets)
             segment_text = segment
@@ -290,6 +345,7 @@ class ShellMutationDetector:
             try:
                 tokens = shlex.split(segment)
             except ValueError:
+                control_known = False
                 tokens = segment.split()
             try:
                 powershell_tokens = [cls._strip_powershell_quotes(token) for token in shlex.split(segment, posix=False)]
@@ -298,6 +354,8 @@ class ShellMutationDetector:
             if windows_paths and "\\" in segment:
                 tokens = powershell_tokens
             if not tokens:
+                if explicit and not segment.strip() and single_redirect(segment_text):
+                    note_empty_outputs(start_targets, resolve_cwd)
                 return location
 
             # Skip env var assignments
@@ -308,9 +366,13 @@ class ShellMutationDetector:
                 return location
 
             cmd_name = tokens[idx]
+            if not supports_empty_output_tracking(cmd_name) or "(" in re.sub(_QUOTED, "", segment):
+                control_known = False
             args = tokens[idx + 1 :]
             # Strip path prefix (e.g. /usr/bin/rm -> rm)
             cmd_base = os.path.basename(cmd_name).lower()
+            if cmd_base in {"mkdir", "rmdir", "mv", "cp", "ln", "rm", "unlink"}:
+                directories_may_change = True
 
             # Budget priority uses only original, unexpanded operands.
             # Wrappers, subshells and new cwd semantics can add observations
@@ -542,6 +604,34 @@ class ShellMutationDetector:
                 )
             if cmd_base in {"touch", "chmod", "chown", "chgrp"} and len(segments) == 1:
                 evidence.metadata.update(p for p, _ in targets[operand_start:])
+            # A compound command can lose its literal proof after a transfer.
+            # Keep explicit empty creations separate from possible scan targets.
+            if (
+                (explicit or simple_touch_list)
+                and segment == segment_text
+                and cmd_name in ("touch", "/usr/bin/touch", "/bin/touch")
+                and (args[:1] == ["--"] or all(not arg.startswith("-") for arg in args))
+            ):
+                note_empty_outputs(operand_start, command_cwd)
+            if cmd_base in cls._DELETE_CMDS or cmd_base in cls._MOVE_CMDS or cmd_base == "rmdir":
+                # Globs and directory operations can invalidate several earlier
+                # names. Carry only a directly moved temporary file forward.
+                prior = evidence.empty_outputs
+                evidence.empty_outputs = {}
+                if (
+                    explicit
+                    and segment == segment_text
+                    and len(active) == 1
+                    and cmd_name == "mv"
+                    and len(args) == 2
+                    and len(transfers) == start + 1
+                ):
+                    move = transfers[start]
+                    source = prior.get(move.source)
+                    if source and source.candidates == {move.source} and not move.pattern:
+                        destinations = [p for p, op in targets[operand_start:] if op is MutationOp.MOVE]
+                        dest = destinations[-1]
+                        evidence.empty_outputs[dest] = EmptyOutput(source.cwds | {command_cwd}, {dest})
             # Classify by role before resolving relative and absolute names.
             baseline = {path for path, _ in targets[start_targets:operand_start]}
             if len(transfers) == start:
@@ -646,7 +736,15 @@ class ShellMutationDetector:
         success = failure = [initial]
         previous = ""
         subshells: list[tuple[list[Location], list[Location], list[Location], str]] = []
-        for segment, operator in segments:
+        # Only a successful trailing && chain establishes completion. Earlier
+        # commands can fail silently, so keep only plain lists of local touches.
+        simple_touch_list = all(
+            op in (";", "\n", "") and re.fullmatch(r"\s*touch(?:\s+[\w.][\w.-]*)+\s*", part) for part, op in segments
+        )
+        final_start = len(segments) - 1
+        while final_start > 0 and segments[final_start - 1][1] == "&&":
+            final_start -= 1
+        for index, (segment, operator) in enumerate(segments):
             if previous == "&&":
                 active = success
             elif previous == "||":
@@ -675,19 +773,42 @@ class ShellMutationDetector:
                             if len(ends) == len(subshells):
                                 break
             body = segment[: ends[0]].rstrip() if ends else segment
+            empty_operands: dict[int, EmptyOutput] = {}
+            explicit = (
+                control_known
+                and not subshells
+                and index >= final_start
+                and previous != "||"
+                and not glob.has_magic(body)
+                and "~" not in body
+            )
             changed = [inspect(body, location, piped=operator == "|") for location in active]
             for i, end in enumerate(ends):
                 active, success, failure, previous = subshells.pop()
                 changed = active
                 redirects = segment[end + 1 : ends[i + 1] if i + 1 < len(ends) else None]
+                empty_operands = {}
                 for outer, _ in active:
+                    start = len(targets)
                     redirects_for(redirects, outer)
+                    if (
+                        len(targets) > start
+                        and control_known
+                        and previous not in ("&&", "||")
+                        and not any(s[-1] in ("&&", "||") for s in subshells)
+                        and single_redirect(redirects)
+                        and "/" not in redirects
+                        and group_keeps_output(targets[start][0])
+                    ):
+                        note_empty_outputs(start, outer)
             if operator in ("|", "&") or previous == "|":
                 changed = active
             success = bounded(changed + (success if previous == "||" else []))
             failure = bounded(active + (failure if previous == "&&" else []))
             previous = operator
 
+        if not control_known or truncated:
+            evidence.empty_outputs.clear()
         if hardlinks and not removes_entries:
             transfers = [item for i, item in enumerate(transfers) if i not in hardlinks]
         return targets, transfers, truncated
