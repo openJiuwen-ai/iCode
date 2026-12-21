@@ -7,14 +7,38 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.tool_result_metadata import SHELL_BACKGROUND_TASK_METADATA_KEY, tool_result_metadata_failure_state
+from chrys.service.agent_middleware.events.hook_dispatch import tool_may_have_run
 from chrys.service.mutations.pipeline import abort_mutation_tracking, finalize_mutation_tracking
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from chrys.kernel.middleware import FunctionInvocationContext
     from chrys.service.mutations.coordination import MutationCoordinator
     from chrys.service.mutations.pipeline import MutationContext
     from chrys.service.mutations.tracker import MutationTracker
+
+
+def abort_unexecuted_mutations(
+    context: FunctionInvocationContext,
+    mut_ctx: MutationContext | None,
+    *,
+    rejected: bool,
+    terminated: bool,
+    tracker: MutationTracker | None,
+    coordinator: MutationCoordinator | None,
+) -> MutationContext | None:
+    """Close a skipped call's observation window, or keep its context for finalization."""
+    if mut_ctx is None:
+        return None
+
+    capture = mut_ctx.shell_capture
+    unexecuted_shell = capture is not None and not capture.accepted
+    writes_file = mut_ctx.file_mutation is not None
+    if rejected or unexecuted_shell or ((terminated or writes_file) and not tool_may_have_run(context)):
+        abort_mutation_tracking(mut_ctx, coordinator, tracker=tracker, may_have_run=False)
+        return None
+    return mut_ctx
 
 
 async def settle_tool_mutations(

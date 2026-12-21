@@ -10,6 +10,7 @@ realpath'd, and ``<unknown>`` stands in for unresolvable paths.
 
 from __future__ import annotations
 
+import asyncio
 import stat
 import subprocess
 import sys
@@ -655,11 +656,12 @@ class TestAbortReleasesTrace:
         assert tracker.get_turn_mutations(1).detection_truncated is True
 
     @pytest.mark.parametrize("child", [False, True], ids=["main", "sub_agent"])
-    async def test_cancel_during_finalize_releases_trace_and_window(self, tmp_path, monkeypatch, child: bool):
-        """An interrupt landing DURING finalize (its executor hops) bypasses
-        the ``cancelled`` flag (which only covers call_next) — the middleware
-        must still abort synchronously on the way out."""
-        import asyncio
+    @pytest.mark.parametrize("failure", [asyncio.CancelledError, RuntimeError])
+    async def test_finalize_failure_releases_trace_and_window(
+        self, tmp_path, monkeypatch, child: bool, failure: type[BaseException]
+    ):
+        """Failures during finalize bypass call_next's cancellation handling.
+        The middleware must still abort synchronously on the way out."""
         from types import SimpleNamespace
         from unittest.mock import create_autospec
 
@@ -697,10 +699,9 @@ class TestAbortReleasesTrace:
                 origin=turn,
             )
 
-        cancelled_finalize = create_autospec(
-            tool_settlement.finalize_mutation_tracking, side_effect=asyncio.CancelledError
-        )
-        monkeypatch.setattr(tool_settlement, "finalize_mutation_tracking", cancelled_finalize)
+        error = failure("during finalize")
+        finalize = create_autospec(tool_settlement.finalize_mutation_tracking, side_effect=error)
+        monkeypatch.setattr(tool_settlement, "finalize_mutation_tracking", finalize)
         ctx = SimpleNamespace(
             function=SimpleNamespace(name="shell", chrys_kind=KIND_SHELL),
             arguments={"command": "true"},
@@ -714,10 +715,11 @@ class TestAbortReleasesTrace:
         async def ok_next() -> None:
             await HookCommitMiddleware().process(ctx, tool)
 
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(failure) as raised:
             await mw.process(ctx, ok_next)
 
-        cancelled_finalize.assert_awaited_once()
+        assert raised.value is error
+        finalize.assert_awaited_once()
         assert shell_trace_argv.get() is None
         assert not trace_file.exists()
         own = _read_own_registry(tmp_path, root, session_id="s1")

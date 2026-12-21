@@ -92,7 +92,7 @@ from chrys.service.agent_middleware.events.result_persistence import (
     RESULT_SUB_AGENT_LOG_FILE_METADATA_KEY,
 )
 from chrys.service.agent_middleware.events.tool_error_text import tool_card_error_text
-from chrys.service.agent_middleware.events.tool_settlement import settle_tool_mutations
+from chrys.service.agent_middleware.events.tool_settlement import abort_unexecuted_mutations, settle_tool_mutations
 from chrys.service.mutations.pipeline import (
     abort_mutation_tracking,
     observe_file_writes,
@@ -773,20 +773,14 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                     # arguments the tool actually ran with, same as the main
                     # ToolEventMiddleware.
                     args = final_tool_args(context, args)
-                    writes_file = mut_ctx is not None and mut_ctx.file_mutation is not None
-                    capture = mut_ctx.shell_capture if mut_ctx is not None else None
-                    unexecuted_shell = capture is not None and not capture.accepted
-                    skipped = (
-                        rejected or unexecuted_shell or ((terminated or writes_file) and not tool_may_have_run(context))
+                    mut_ctx = abort_unexecuted_mutations(
+                        context,
+                        mut_ctx,
+                        rejected=rejected,
+                        terminated=terminated,
+                        tracker=self._mutation_tracker,
+                        coordinator=self._mutation_coordinator,
                     )
-                    if skipped and mut_ctx is not None:
-                        # Ended post-prepare, before the tool ran: finalize is
-                        # deliberately skipped (the tool never executed), so
-                        # release the trace wrapper and close the observation
-                        # window here.
-                        abort_mutation_tracking(
-                            mut_ctx, self._mutation_coordinator, tracker=self._mutation_tracker, may_have_run=False
-                        )
                     self._count_tool_call()
 
                     metadata = await settle_tool_mutations(
@@ -794,7 +788,7 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                         shell_metadata=shell_metadata,
                         tracker=self._mutation_tracker,
                         coordinator=self._mutation_coordinator,
-                        mut_ctx=None if skipped else mut_ctx,
+                        mut_ctx=mut_ctx,
                         call_id=call_id,
                         errored=errored,
                     )
