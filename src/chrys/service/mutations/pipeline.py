@@ -147,6 +147,7 @@ class _ShellObservation:
     before_symlink_dir: bool | None = None
     shared_id: tuple[int, int] | None = None
     shared_nlink: int | None = None
+    appeared_after_scan: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1873,6 +1874,7 @@ def _track_shell_scan_after(before_info: dict, tracker: MutationTracker) -> tupl
     unchanged: set[str] = set()
     before_info["unchanged"] = unchanged
     still_absent: set[str] = set()
+    late_creations: list[_ShellObservation] = []
     changed_paths = {path for path, _ in changes}
     for path in links.keys() - changed_paths - probes.keys():
         # Only an absent parent establishes that an unprobed child is new.
@@ -1899,6 +1901,10 @@ def _track_shell_scan_after(before_info: dict, tracker: MutationTracker) -> tupl
             else:
                 if stat.S_ISLNK(entry.st_mode):
                     changes.append((path, MutationOp.CREATE))
+                elif stat.S_ISREG(entry.st_mode) and path not in after_scan:
+                    # The stat scan already finished without this file. Record
+                    # its arrival, but even matching bytes cannot prove ownership.
+                    late_creations.append(_ShellObservation(path, MutationOp.CREATE, appeared_after_scan=True))
             continue
         if not before_probe.content_hash:
             continue
@@ -1919,7 +1925,9 @@ def _track_shell_scan_after(before_info: dict, tracker: MutationTracker) -> tupl
             changes.append((path, MutationOp.MODIFY))
 
     before_info["still_absent"] = still_absent
-    return [_ShellObservation(path=path, operation=operation) for path, operation in changes], truncated
+    observations = [_ShellObservation(path, operation) for path, operation in changes]
+    observations.extend(late_creations)
+    return observations, truncated
 
 
 def _git_calibration_scope_paths(cwd: str, workspace_cwd: str | None) -> list[str]:
@@ -2975,6 +2983,7 @@ def _settle_shell_observations(
             }
             if capture is not None:
                 stale.update(capture.interrupted)
+            stale.update(row.path for row in observations if row.appeared_after_scan)
             empty_hash = tracker.store.content_hash(b"")
 
             def _before_is_symlink(path: str) -> bool:

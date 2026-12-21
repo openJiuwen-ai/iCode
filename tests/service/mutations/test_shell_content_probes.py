@@ -99,6 +99,42 @@ async def test_shell_content_probe_preserves_latest_content_and_earliest_backup(
         assert route.parent.is_symlink()
 
 
+@pytest.mark.parametrize(
+    ("command", "content"),
+    [('true || touch peer; cd "$PWD"', b"original"), ("touch peer", b""), ("printf original > peer", b"original")],
+)
+async def test_file_appearing_after_the_shell_scan_is_not_owned_by_the_command(
+    tmp_path: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch, command: str, content: bytes
+) -> None:
+    target = workspace / "peer"
+    store = SnapshotStore(tmp_path / "session")
+    tracker = MutationTracker(store)
+    tracker.start_turn(1)
+    ctx = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "s", True, str(workspace))
+    scan_paths = WorkspaceScanner.scan_paths
+
+    def scan_then_create(scanner, paths, **kwargs):
+        result = scan_paths(scanner, paths, **kwargs)
+        assert str(target) in paths and str(target) not in result
+        target.write_bytes(content)
+        return result
+
+    # Place the external creation exactly between the stat scan and the final probe.
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkspaceScanner, "scan_paths", scan_then_create)
+        await finalize_mutation_tracking(tracker, ctx, "s")
+    plan = tracker.get_rollback_plan_for_turns({1})
+    assert dict(plan.exclusions)[str(target)] is RollbackExclusionReason.UNVERIFIED_CONTENT
+
+    edit = await prepare_mutation_tracking(tracker, "edit_file", {"path": str(target)}, "e", False)
+    await asyncio.to_thread(target.write_bytes, b"edited")
+    await finalize_mutation_tracking(tracker, edit, "e")
+    tracker.cleanup_unused_snapshots()
+    tracker = MutationTracker.deserialize(tracker.serialize(), store)
+    await asyncio.to_thread(tracker.rollback_turns, {1})
+    assert await asyncio.to_thread(target.read_bytes) == content
+
+
 @pytest.mark.parametrize("phase", ["before", "after"])
 async def test_unreadable_shell_content_probe_marks_detection_incomplete(
     tmp_path: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch, phase: str
