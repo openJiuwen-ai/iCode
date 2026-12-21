@@ -2926,7 +2926,7 @@ def _settle_shell_observations(
                 tracker.note_shell_detection_truncated(capture)
                 return [], []
             if truncated:
-                tracker.mark_detection_truncated()
+                tracker.note_shell_detection_truncated(capture)
             if ctx.shell_scan_before and (watched := ctx.shell_scan_before.get("watched_dirs")):
                 tracker.observe_directories(
                     watched,
@@ -3088,6 +3088,9 @@ def _settle_shell_observations(
         if ctx.trace_file is not None:
             _trace_write_keys(ctx, set())
         if capture is not None:
+            # A failed settlement cannot establish which inputs went unused.
+            if not ctx.shell_recorded:
+                tracker.note_shell_detection_truncated(capture)
             tracker.finish_shell_backups(capture)
 
 

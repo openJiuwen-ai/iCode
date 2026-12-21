@@ -327,6 +327,87 @@ async def _shell_call(tracker, cwd, command, body, *, approve=True, coordinator=
     await middleware.process(context, dispatch)
 
 
+@pytest.mark.parametrize("reopen", [False, True])
+async def test_skipped_shell_target_does_not_claim_a_later_file(tmp_path: Path, reopen: bool) -> None:
+    root = tmp_path / "work"
+    root.mkdir()
+    peer = root / "peer"
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+
+    async def command() -> None:
+        pass  # The shell succeeds without running touch.
+
+    await _shell_call(tracker, root, "true || touch peer", command)
+    if reopen:
+        tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    await asyncio.to_thread(peer.write_bytes, b"peer")
+    edit = await prepare_mutation_tracking(tracker, "edit_file", {"path": str(peer)}, "edit", is_shell=False)
+    await asyncio.to_thread(peer.write_bytes, b"edited")
+    await pipeline.finalize_mutation_tracking(tracker, edit, "edit")
+
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    await asyncio.to_thread(tracker.rollback_turns, {1})
+    assert await asyncio.to_thread(peer.read_bytes) == b"peer"
+
+
+async def test_failed_shell_scan_keeps_the_original_absence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "work"
+    root.mkdir()
+    target = root / "peer"
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+
+    async def command() -> None:
+        await asyncio.to_thread(target.write_bytes, b"shell")
+
+    def fail_scan(*args: object) -> None:
+        raise OSError("after-scan failed")
+
+    monkeypatch.setattr(pipeline, "_track_shell_scan_after", fail_scan)
+    await _shell_call(tracker, root, "printf shell > peer", command)
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    snapshot = tracker.get_snapshot(str(target), 1)
+    assert snapshot is not None and not snapshot.existed
+
+
+@pytest.mark.parametrize("outcome", ["idle", "created", "interrupted"])
+@pytest.mark.parametrize("idle_first", [True, False])
+def test_skipped_target_respects_another_shell_capture(tmp_path: Path, outcome: str, idle_first: bool) -> None:
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    target = tmp_path / "peer"
+    path = str(target)
+    idle = tracker.begin_shell_capture()
+    other = tracker.begin_shell_capture()
+    assert idle is not None and other is not None
+    for capture in (idle, other):
+        tracker.pre_snapshot([path], capture=capture)
+        capture.accept()
+    if idle_first:
+        tracker.finish_shell_backups(idle)
+        assert tracker.get_snapshot(path, 1) is not None
+
+    if outcome == "created":
+        target.write_bytes(b"shell")
+        _record_shell_create(tracker, other, path)
+    elif outcome == "interrupted":
+        tracker.note_shell_detection_truncated(other)
+    tracker.finish_shell_backups(other)
+    if not idle_first:
+        tracker.finish_shell_backups(idle)
+
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    snapshot = tracker.get_snapshot(path, 1)
+    if outcome == "idle":
+        assert snapshot is None
+    else:
+        assert snapshot is not None and not snapshot.existed
+    if outcome == "created":
+        tracker.rollback_turns({1})
+        assert not target.exists()
+
+
 async def test_stale_shell_closes_its_observation_window(tmp_path: Path) -> None:
     tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
     tracker.start_turn(1)

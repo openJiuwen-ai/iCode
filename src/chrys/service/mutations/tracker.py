@@ -290,6 +290,7 @@ class ShellCapture:
     before: dict[str, FileSnapshot | BlobSaveResult] = field(default_factory=dict)
     cached_links: set[str] = field(default_factory=set)
     released_paths: set[str] = field(default_factory=set)
+    unclaimed_absences: set[str] = field(default_factory=set)
     interrupted: dict[str, FileSnapshot] = field(default_factory=dict)
     created: set[str] = field(default_factory=set)
     pinned: set[str] = field(default_factory=set)
@@ -549,6 +550,35 @@ class MutationTracker:
             self._adopt_shell_captures()
             self._pending_shell_captures.discard(capture)
             self._unclaimed_shell_hashes.update(capture.created)
+            if capture.accepted and self._shell_capture_is_live(capture):
+                self._release_unused_absences(capture)
+
+    def _release_unused_absences(self, capture: ShellCapture) -> None:
+        """Release missing targets only after the last observing command finishes."""
+        unused = capture.unclaimed_absences
+        for pending in self._pending_shell_captures:
+            if not pending.accepted or not self._shell_capture_is_live(pending):
+                continue
+            if capture.truncated:
+                # This command may have written a path without reporting a row.
+                pending.unclaimed_absences.difference_update(capture.before)
+            else:
+                shared = unused.intersection(pending.before)
+                pending.unclaimed_absences.update(shared)
+                unused.difference_update(shared)
+        if capture.truncated:
+            return
+        for path in unused:
+            key = MutationLog.snapshot_key(path, capture.period.period_index)
+            snapshot = self._log.snapshots.get(key)
+            if snapshot is not None and not snapshot.existed and not snapshot.from_before_unbacked_move:
+                self._drop_missing_snapshot(path, key)
+
+    def _drop_missing_snapshot(self, path: str, key: str) -> None:
+        del self._log.snapshots[key]
+        self._snapshotted.discard(key)
+        self._last_known_hash.pop(path, None)
+        self._last_known_skip.pop(path, None)
 
     def _prepare_shell_before(self, paths: list[str], capture: ShellCapture, *, refresh_cached: bool) -> None:
         prior_rows: dict[str, list[FileMutation]] | None = None
@@ -649,6 +679,8 @@ class MutationTracker:
                     key = MutationLog.snapshot_key(path, period.period_index)
                     if key not in self._snapshotted or (self._protected_snapshot(key) and saved.content_hash):
                         self._register_snapshot(saved, key=key)
+                        if not saved.existed:
+                            capture.unclaimed_absences.add(path)
                         if saved.content_hash is not None:
                             used.add(saved.content_hash)
                 if path not in self._last_known_hash:
@@ -890,6 +922,16 @@ class MutationTracker:
 
     # -- Recording mutations --
 
+    def _append_mutation(self, period: MutationPeriod, row: FileMutation) -> None:
+        # A recorded write or move now owns its baseline. A file tool that
+        # never executes releases it separately in _settle_unwritten_file.
+        for capture in self._pending_shell_captures:
+            capture.unclaimed_absences.discard(row.path)
+            if row.old_path:
+                capture.unclaimed_absences.discard(row.old_path)
+        period.mutations.append(row)
+        self._index_parents(row)
+
     def record(
         self,
         path: str,
@@ -1001,8 +1043,7 @@ class MutationTracker:
                 before_skip=before_skip,
                 provenance=provenance,
             )
-            turn.mutations.append(mutation)
-            self._index_parents(mutation)
+            self._append_mutation(turn, mutation)
 
             # For shell mutations (recorded post-execution): capture the
             # post-execution state as after_hash and update last known hash.
@@ -1054,10 +1095,7 @@ class MutationTracker:
                     sole_row = False
             if slot is None:
                 return
-            del self._log.snapshots[key]
-            self._snapshotted.discard(key)
-            self._last_known_hash.pop(path, None)
-            self._last_known_skip.pop(path, None)
+            self._drop_missing_snapshot(path, key)
             if failed_create and sole_row:
                 del period.mutations[slot]
             for capture in self._pending_shell_captures:
@@ -1290,8 +1328,7 @@ class MutationTracker:
                 self.record_after(mutation)
             else:
                 self._apply_shell_backup(mutation, shell_backup)
-            turn.mutations.append(mutation)
-            self._index_parents(mutation)
+            self._append_mutation(turn, mutation)
             return mutation
 
     def get_changed_files_set(self) -> set[str]:
