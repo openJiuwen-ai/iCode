@@ -275,13 +275,14 @@ def _prepare_skill_paths(
     warnings: list[SkillProviderWarning] = []
     missing_seen: set[str] = set()
     for raw in config.paths:
+        # Optional relative paths must not suppress a warning for the same absolute path.
+        if not _is_absolute_config_path(raw):
+            continue
         resolved = _resolve_config_path(raw, runtime)
         if resolved in missing_seen:
             continue
         missing_seen.add(resolved)
-        # Relative skill paths are cwd-scoped and often optional across session
-        # restores or directory changes; warn only for stable absolute config.
-        if not Path(resolved).is_dir() and _is_absolute_config_path(raw):
+        if not Path(resolved).is_dir():
             warnings.append(
                 SkillProviderWarning(
                     code="skill_path_missing",

@@ -8,12 +8,13 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from chrys.foundation.events.types import Error, Warning
+from chrys.foundation.events.types import Error
 from chrys.foundation.models.hook_confirmations import RefusedInput
 from chrys.foundation.models.plugins import ManagedComponentPin, looks_like_qualified_plugin_route
 from chrys.foundation.text.slash import parse_slash_draft
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.orchestration.engine.run.input_refs import format_skill_reference_reminder, parse_skill_reference
+from chrys.orchestration.skill_warnings import publish_skill_warnings
 
 if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
@@ -208,8 +209,7 @@ class RuntimeSkillRefresher:
         """Publish captured warnings and manifest values for one committed refresh."""
         if committed is None:
             return
-        for warning in committed.warnings:
-            await self._bus.publish(Warning(code=warning.code, message=warning.message, session_id=session_id))
+        await publish_skill_warnings(self._bus, committed.warnings, session_id=session_id)
         await self._publish_runtime_update(committed.manifest, session_id=session_id)
 
     async def _publish_runtime_update(self, manifest: AgentManifest, *, session_id: str | None) -> None:

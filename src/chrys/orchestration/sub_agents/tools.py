@@ -36,7 +36,6 @@ from chrys.foundation.events.types import (
     InvocationContextPressure,
     InvocationRetryAttempt,
     InvocationStarted,
-    Warning,
 )
 from chrys.foundation.models.approval_evidence import (
     InheritedApprovalContext,
@@ -96,6 +95,7 @@ from chrys.orchestration.invoker.runtime import (
     create_validation,
     prepare_extensions,
 )
+from chrys.orchestration.skill_warnings import publish_skill_warnings
 from chrys.orchestration.sub_agents.kernel_policy import KernelSubAgentPolicy
 from chrys.service.agent_middleware import (
     ApprovalMiddleware,
@@ -799,9 +799,7 @@ class SubAgentTools:
                 shared_providers.append(skills_provider)
             if progressive_resume_provider is not None:
                 shared_providers.append(progressive_resume_provider)
-            if self._bus is not None:
-                for warn in skill_warnings:
-                    await self._bus.publish(Warning(code=warn.code, message=warn.message))
+            await publish_skill_warnings(self._bus, skill_warnings, session_id=self._session_id)
 
             # Sub-agents get their own SystemReminderMiddleware for runtime
             # context injection (no usage/switch — single-turn agents).
@@ -1123,10 +1121,7 @@ class SubAgentTools:
         except Exception:
             logger.exception("Failed to refresh runtime skills for sub-agent '%s'", tool_name)
             return
-        if self._bus is None:
-            return
-        for warn in skill_warnings:
-            await self._bus.publish(Warning(code=warn.code, message=warn.message, session_id=self._session_id))
+        await publish_skill_warnings(self._bus, skill_warnings, session_id=self._session_id)
 
     async def register_acp(
         self,

@@ -686,7 +686,7 @@
         ["awaitable", "await bus.publish(warning)", "unresolved"],
         ["awaitable", "await _progress(AGENT_LOAD_PHASE_SKILLS, 'Loading skills', status=AGENT_LOAD_STATUS_RUNNING)", "unresolved"],
         ["wrapper", "await create_skills_provider(profile.skills, runtime=runtime, session_dir=effective_session_dir, workdir_skills_enabled=settings.workdir_skills_enabled, discovery_scope=initialization.skills, include_managed=include_managed_skills)", "unresolved", "chrys.service.skills.adapter.create_skills_provider"],
-        ["awaitable", "await bus.publish(Warning(code=warn.code, message=warn.message, session_id=session_id))", "unresolved"],
+        ["wrapper", "await publish_skill_warnings(bus, skill_warnings, session_id=session_id)", "unresolved", "chrys.orchestration.skill_warnings.publish_skill_warnings"],
         ["awaitable", "await _progress(AGENT_LOAD_PHASE_SKILLS, 'Skills loaded', current=len(skill_names), total=len(skill_names), status=AGENT_LOAD_STATUS_DONE)", "unresolved"],
         ["awaitable", "await bus.publish(memory_truncated_warning(memory_content, session_id=session_id))", "unresolved"],
         ["awaitable", "await _progress(AGENT_LOAD_PHASE_AGENT, 'Finalizing agent', status=AGENT_LOAD_STATUS_RUNNING)", "unresolved"],
@@ -1643,7 +1643,7 @@
         ["awaitable", "await self._bus.publish(manifest.runtime_update(session_id))", "unresolved"]
       ],
       "RuntimeSkillRefresher.publish_committed_refresh": [
-        ["awaitable", "await self._bus.publish(Warning(code=warning.code, message=warning.message, session_id=session_id))", "unresolved"],
+        ["wrapper", "await publish_skill_warnings(self._bus, committed.warnings, session_id=session_id)", "unresolved", "chrys.orchestration.skill_warnings.publish_skill_warnings"],
         ["wrapper", "await self._publish_runtime_update(committed.manifest, session_id=session_id)", "unresolved", "chrys.orchestration.engine.run.runtime_skills.RuntimeSkillRefresher._publish_runtime_update"]
       ],
       "RuntimeSkillRefresher.refresh": [
@@ -2961,6 +2961,11 @@
         ["gather", "await asyncio.gather(*tuple(self._usage_tasks), return_exceptions=True)", "unresolved"]
       ]
     },
+    "chrys.orchestration.skill_warnings": {
+      "publish_skill_warnings": [
+        ["awaitable", "await bus.publish(Warning(code=warning.code, message=warning.message, session_id=session_id))", "unresolved"]
+      ]
+    },
     "chrys.orchestration.sub_agents.acp_policy": {
       "AcpSubAgentPolicy.cancel_active": [
         ["awaitable", "await self.backend.cancel_transport(self._shell.owner_close_cause or AbortCause.CASCADE, after_permissions=self._shell.schedule_cascade_event)", "unresolved"]
@@ -3174,7 +3179,7 @@
         ["awaitable", "await on_initialization_progress('skills', '', 'running')", "unresolved"],
         ["wrapper", "await create_skills_provider(profile.skills, runtime=runtime, session_dir=self._session_dir, workdir_skills_enabled=settings.workdir_skills_enabled, discovery_scope=initialization.skills, managed_snapshot=self._managed_skills)", "unresolved", "chrys.service.skills.adapter.create_skills_provider"],
         ["awaitable", "await on_initialization_progress('skills', '', 'done' if skills_provider is not None else 'failed')", "unresolved"],
-        ["awaitable", "await self._bus.publish(Warning(code=warn.code, message=warn.message))", "unresolved"],
+        ["wrapper", "await publish_skill_warnings(self._bus, skill_warnings, session_id=self._session_id)", "unresolved", "chrys.orchestration.skill_warnings.publish_skill_warnings"],
         ["awaitable", "await agent.__aenter__()", "unresolved"],
         ["awaitable", "await prepared.own_or_release(lambda: agent.__aexit__(None, None, None))", "unresolved"],
         ["awaitable", "await mcp_adapter.disconnect(server.name)", "unresolved"]
@@ -3211,7 +3216,7 @@
       ],
       "SubAgentTools._refresh_skill_catalog": [
         ["awaitable", "await provider.refresh_context()", "unresolved"],
-        ["awaitable", "await self._bus.publish(Warning(code=warn.code, message=warn.message, session_id=self._session_id))", "unresolved"]
+        ["wrapper", "await publish_skill_warnings(self._bus, skill_warnings, session_id=self._session_id)", "unresolved", "chrys.orchestration.skill_warnings.publish_skill_warnings"]
       ],
       "SubAgentTools.cascade_abort_all": [
         ["gather", "await asyncio.gather(*(controller.cascade_abort() for controller in controllers), return_exceptions=True)", "unresolved"]
@@ -3384,7 +3389,7 @@
         ["wrapper", "await tool_packs.assemble_extensions(tool_build, profile.extensions, managed=profile.managed_extensions if isinstance(profile, BoundAgentProfile) else (), taken=taken_names_for_extensions(tools, web_tools, mcp_adapter))", "unresolved", "chrys.service.tools.packs.assemble_extensions"],
         ["awaitable", "await res.bus.publish(warning)", "unresolved"],
         ["wrapper", "await create_skills_provider(profile.skills, runtime=environment, session_dir=res.session_dir, workdir_skills_enabled=res.settings.workdir_skills_enabled, discovery_scope=initialization.skills, managed_snapshot=binding.managed_skills)", "unresolved", "chrys.service.skills.adapter.create_skills_provider"],
-        ["awaitable", "await res.bus.publish(Warning(code=warn.code, message=warn.message, session_id=session_id))", "unresolved"],
+        ["wrapper", "await publish_skill_warnings(res.bus, skill_warnings, session_id=session_id)", "unresolved", "chrys.orchestration.skill_warnings.publish_skill_warnings"],
         ["wrapper", "await run_abandonable('icode-workspace-folders', read_node_memory)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["awaitable", "await res.bus.publish(memory_truncated_warning(memory_content, session_id=session_id))", "unresolved"],
         ["awaitable", "await agent.__aenter__()", "unresolved"],
