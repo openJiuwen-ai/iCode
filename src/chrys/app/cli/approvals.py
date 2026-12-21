@@ -201,8 +201,21 @@ def _stores(config_dir: Path, session: str | None, *, shared_only: bool) -> list
         selector = session.strip()
         if not selector:
             raise ValueError("Session ID must not be empty")
-        session_grants_path(config_dir, selector)
+        projected = session_grants_path(config_dir, selector).parent
         sessions_dir = resolve_sessions_dir(config_dir, create=False)
+        named = sessions_dir / selector
+        if named.is_dir():
+            # A selector such as `abcdef012345-backup` names a real directory while its
+            # short projection points at `abcdef012345`: a missing identity on the
+            # projected store would make it the sole candidate and let `clear` rewrite
+            # another session's grants, so a real directory that is not the projection
+            # is a conflict regardless of what identities either side holds.
+            try:
+                same = projected.is_dir() and named.samefile(projected)
+            except OSError:
+                same = False
+            if not same:
+                raise ValueError(f"Ambiguous session ID {selector!r}; pass the full session UUID")
         candidates = _candidate_session_dirs(sessions_dir, selector)
         if not candidates:
             raise ValueError("Session directory does not exist")
@@ -259,7 +272,19 @@ def _session_hint_refusal(config_dir: Path, name: str, path: Path) -> str | None
         maps_back = session_grants_path(config_dir, name) == path
     except ValueError:
         return "the directory name is not a session ID"
-    return None if maps_back else "the directory name does not resolve to this store"
+    if not maps_back:
+        return "the directory name does not resolve to this store"
+    try:
+        # `clear` resolves a selector through the same store selection: on a
+        # case-sensitive filesystem a sibling folder differing only in case still
+        # collides on the normalized short ID, so path projection alone would offer
+        # a command that `clear --session` then rejects as ambiguous.
+        selected = _stores(config_dir, name, shared_only=False)
+    except ValueError:
+        return "the session ID does not uniquely select this store"
+    if len(selected) != 1 or selected[0].path != path:
+        return "the session ID does not uniquely select this store"
+    return None
 
 
 def build_parser() -> argparse.ArgumentParser:

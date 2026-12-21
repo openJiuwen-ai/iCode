@@ -387,6 +387,47 @@ def test_cli_hint_for_a_round_tripping_session_name_repairs_that_store(grants, c
     assert [rule.scope for rule in binding.service.rules()] == ["WORKDIR"]
 
 
+def test_cli_does_not_offer_a_clear_that_case_variants_make_ambiguous(tmp_path, monkeypatch, capsys):
+    """A short ID the filesystem resolves to two folders is not a usable repair hint."""
+    from pathlib import Path
+
+    config_dir = tmp_path / "config"
+    _setup_cli_env(tmp_path, monkeypatch, config_dir)
+    sessions_dir = resolve_sessions_dir(config_dir, create=False)
+    lower = sessions_dir / "4201eebcca45"
+    lower.mkdir(parents=True)
+    atomic_write_owner_only_text(lower / GRANTS_FILE, "{")
+    # A second real folder with the same name up to case lets the selector collide
+    # exactly as it would on a case-sensitive filesystem.
+    upper = tmp_path / "case-variant" / "4201EEBCCA45"
+    upper.mkdir(parents=True)
+    original_iterdir = Path.iterdir
+    original_glob = Path.glob
+
+    def dual_iterdir(self: Path):
+        if self == sessions_dir:
+            return iter([lower, upper])
+        return original_iterdir(self)
+
+    def dual_glob(self: Path, pattern: str):
+        if self == sessions_dir and pattern == f"*/{GRANTS_FILE}":
+            return iter([lower / GRANTS_FILE])
+        return original_glob(self, pattern)
+
+    monkeypatch.setattr(Path, "iterdir", dual_iterdir)
+    monkeypatch.setattr(Path, "glob", dual_glob)
+
+    assert approvals.main(["list"]) == 1
+    err = capsys.readouterr().err
+    assert no_session_clear_command(err)
+    assert escaped(str(lower / GRANTS_FILE)) in err
+    with pytest.raises(SystemExit) as error:
+        approvals.main(["clear", "--session", "4201eebcca45"])
+    assert error.value.code == 2
+    assert "Ambiguous session ID" in capsys.readouterr().err
+    assert (lower / GRANTS_FILE).read_text(encoding="utf-8") == "{"
+
+
 @pytest.mark.parametrize("action", ["list", "clear"])
 def test_cli_rejects_a_session_folder_that_maps_to_another_store(grants, capsys, action):
     binding, _ = grants
@@ -395,8 +436,25 @@ def test_cli_rejects_a_session_folder_that_maps_to_another_store(grants, capsys,
     with pytest.raises(SystemExit) as error:
         approvals.main([action, "--session", "abcdef012345-backup"])
     assert error.value.code == 2
-    assert "does not match requested session ID" in capsys.readouterr().err
+    assert "Ambiguous session ID" in capsys.readouterr().err
     assert stored_scopes(healthy) == ["SESSION"]
+
+
+@pytest.mark.parametrize("action", ["list", "clear"])
+def test_cli_rejects_a_backup_selector_that_projects_to_a_broken_session(grants, capsys, action):
+    """A suffix folder must not clear the broken store its short projection names."""
+    binding, _ = grants
+    original = session_folder(binding, "abcdef012345")
+    original.mkdir(parents=True, exist_ok=True)
+    atomic_write_owner_only_text(original / GRANTS_FILE, "{")
+    before = (original / GRANTS_FILE).read_bytes()
+    session_folder(binding, "abcdef012345-backup").mkdir(parents=True)
+
+    with pytest.raises(SystemExit) as error:
+        approvals.main([action, "--session", "abcdef012345-backup"])
+    assert error.value.code == 2
+    assert "Ambiguous session ID" in capsys.readouterr().err
+    assert (original / GRANTS_FILE).read_bytes() == before
 
 
 def test_cli_keeps_session_grants_when_a_shared_store_holds_a_directory(grants, capsys):
@@ -957,6 +1015,11 @@ def test_target_blocker_reports_a_junction_parent_before_a_data_reparse_leaf(gra
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(Path, "lstat", fake_lstat)
         patch.setattr(platform_files, "_is_windows", lambda: True)
+        # POSIX stat results carry no Windows attributes; ancestors that are not the
+        # simulated junction must read as plain entries instead of raising AttributeError.
+        patch.setattr(
+            platform_files, "_windows_stat_file_attributes", lambda info: getattr(info, "st_file_attributes", 0)
+        )
         blocker = ApprovalGrantStore(link / GRANTS_FILE).target_blocker()
 
     assert blocker is not None
