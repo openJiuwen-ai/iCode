@@ -638,6 +638,7 @@ async def test_a_node_runs_its_extension_tool_hooks_around_its_calls(
     profile = make_profile(builtins=["filesystem.read"])
     profile.extensions = ["acme_sign"]
     host = make_host(tmp_path, project=project, profiles=[profile], allow_user_interaction=True)
+    cards = await capture_events(host.event_bus, InvocationToolCallResult)
     try:
         await confirm(host, "archive")
         result, _events = await run(host, "archive", input_text="Read twice")
@@ -649,6 +650,7 @@ async def test_a_node_runs_its_extension_tool_hooks_around_its_calls(
     assert len(sent) == 1
     assert "Retained work" in sent[0]
     assert sent[0].endswith("[acme read input.txt]")
+    assert [card.result for card in cards if card.origin.kind == "workflow_node"] == [sent[0], sent[0]]
 
 
 @pytest.mark.parametrize("enabled", [True, False], ids=["on", "off"])

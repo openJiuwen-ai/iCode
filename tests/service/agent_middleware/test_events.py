@@ -59,6 +59,7 @@ from chrys.service.agent_middleware._metadata_keys import (
 )
 from chrys.service.agent_middleware.events import hook_dispatch
 from chrys.service.agent_middleware.events.hook_dispatch import (
+    AfterToolCall,
     apply_result_hooks,
     before_tool_context,
     fire_after_tool_hooks,
@@ -1087,23 +1088,29 @@ async def test_failed_tool_call_merges_after_and_error_hook_decisions() -> None:
         }
     )
     _, _, decision = await fire_after_tool_hooks(
+        call=AfterToolCall(
+            tool_name="read_file",
+            kind="filesystem.read",
+            call_id="call-1",
+            args={"path": "/tmp/x"},
+            result_text="Error: failed",
+            duration_ms=12,
+            errored=True,
+            rejected=False,
+            terminated=False,
+            raised_text="Error: failed",
+            raised_error_kind="RuntimeError",
+            target_operation_id=None,
+            origin=None,
+        ),
         context=FunctionInvocationContext(FunctionTool(name="read_file"), {}),
-        raised_text="Error: failed",
         deferred_spills=[],
         extension_hooks=None,
         metadata={},
         manager=manager,  # type: ignore[arg-type]
         session_id="s1",
         profile_name="Code",
-        tool_name="read_file",
-        kind="filesystem.read",
-        call_id="call-1",
-        args={"path": "/tmp/x"},
-        result_text="Error: failed",
-        duration_ms=12,
-        errored=True,
         failed=True,
-        approval_rejected=False,
         rejection_source="",
         workspace_cwd="/tmp",
     )
