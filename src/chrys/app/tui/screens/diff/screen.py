@@ -310,20 +310,23 @@ class CheckableTree(Tree):
         # ``event.stop()`` only halts bubbling to parents; it does not
         # stop sibling MRO handlers from being invoked on this widget.
         event.prevent_default()
-        meta = event.style.meta
-        line = meta.get("line")
-        if meta.get(_CHECK_TOGGLE_META_KEY) and line is not None:
-            node = self.get_node_at_line(line)
-            if node is not None:
-                # Move the cursor so the user sees which row they just
-                # toggled; skip scrolling so it's a pure visual hint.
-                self.cursor_line = line
-                self.post_message(self.CheckToggled(node))
-                event.stop()
-                return
+        if (node := self.check_node_at(event.style)) is not None:
+            self.post_message(self.CheckToggled(node))
+            event.stop()
+            return
         # Not a checkbox click — let the base class do its thing
         # (select + fire NodeSelected, or expand/collapse the guide).
         await super()._on_click(event)
+
+    def check_node_at(self, style: Style) -> TreeNode | None:  # type: ignore[type-arg]
+        """Resolve a checkbox hit and move the cursor without selecting the file."""
+        line = style.meta.get("line")
+        if line is None or not style.meta.get(_CHECK_TOGGLE_META_KEY):
+            return None
+        node = self.get_node_at_line(line)
+        if node is not None:
+            self.cursor_line = line
+        return node
 
 
 # ---------------------------------------------------------------------------
@@ -1261,16 +1264,42 @@ class DiffPeriodPane(Widget):
             if isinstance(dv, DiffView):
                 dv.display = False
 
-    def toggle_view(self) -> None:
-        """Toggle split/unified for the active file."""
+    def toggle_view(self) -> DiffView | None:
+        """Schedule a normal split/unified toggle in the full diff screen."""
+        return self._toggle_view(recompose=True)
+
+    async def update_preview(self, entry: DiffFileEntry | None) -> None:
+        """Finish a file selection or view toggle before the next rollback pane action."""
+        if entry is not None:
+            await self._show_file(entry)
+        elif (view := self._toggle_view(recompose=False)) is not None:
+            # Pruning a focused column would move focus to a different
+            # traversal stop. The unified column is also the right side.
+            screen = self.screen
+            focused = screen.focused
+            inside = focused is not None and view in focused.ancestors_with_self
+            if inside:
+                screen.set_focus(None)
+            await view.recompose()
+            if inside and composed_live(view) and screen.is_current and screen.focused is None:
+                screen.set_focus(view.query_one(".code-right"), scroll_visible=False)
+
+    def _toggle_view(self, *, recompose: bool) -> DiffView | None:
         from chrys.app.tui.widgets.diff_view import DiffView
 
-        if self._active_path and self._active_path in self._diff_cache:
-            dv = self._diff_cache[self._active_path]
-            if isinstance(dv, DiffView):
-                new_split = not dv.split
-                dv.split = new_split
-                self._view_overrides[self._active_path] = new_split
+        if not self._active_path:
+            return None
+        view = self._diff_cache.get(self._active_path)
+        if not isinstance(view, DiffView):
+            return None
+        split = not view.split
+        if recompose:
+            view.split = split
+        else:
+            # update_preview awaits the recompose itself. Don't schedule another.
+            view.set_reactive(DiffView.split, split)
+        self._view_overrides[self._active_path] = split
+        return view
 
 
 # ---------------------------------------------------------------------------

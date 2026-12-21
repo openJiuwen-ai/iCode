@@ -5,13 +5,16 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import pytest
+from textual import events
 from textual.widgets import Button, Select
 
 from chrys.app.tui.i18n import LocaleController
 from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog
 from chrys.app.tui.screens.diff.rollback_modal import RollbackModal
+from chrys.app.tui.screens.diff.screen import CheckableTree, DiffPeriodPane
 from chrys.app.tui.widgets.chat.messages import (
     AgentMessage,
     ErrorMessage,
@@ -33,6 +36,7 @@ from chrys.service.mutations.types import MutationOp, MutationSource
 from chrys.service.state.folds import FoldItem
 from tests.app.tui.screens.test_prompt_shortcut_send import hold_next, notices, running_session
 from tests.support.event_capture import capture_events
+from tests.support.pilot_barrier import screen_is_settled
 from tests.support.rollback_spec import drain
 from tests.support.tui_helpers import ChatPanelApp, click_when_settled
 from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT, wait_for, with_wait_deadline
@@ -457,3 +461,97 @@ async def test_existing_input_is_preserved_on_one_click_rollback(agent_engine, t
         await wait_for(lambda: bool(results) and session.app.screen is session.main, pilot=session.pilot)
         assert session.chat.text == "my existing draft"
         assert session.engine.current_turn_number == 1
+
+
+def _click_app(app, x: int, y: int) -> None:
+    for event_type in (events.MouseDown, events.MouseUp):
+        app.post_message(event_type(None, x, y, 0, 0, 1, False, False, False))
+
+
+@pytest.mark.parametrize("stepwise", [True, False], ids=["stepwise", "batched"])
+async def test_tree_shift_space_batch_rolls_back_only_checked_files(agent_engine, tmp_path, monkeypatch, stepwise):
+    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
+        await submit(session, "first")
+        await submit(session, "second")
+        cwd = Path.cwd()
+        (cwd / "a").mkdir()
+        files = [cwd / name for name in ("a/a.txt", "a/b.txt", "z.txt")]
+        tracker = session.engine.mutation_tracker
+        for path in files:
+            path.write_text("original", encoding="utf-8")
+            mutation = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, path.name)
+            assert mutation is not None
+            path.write_text("changed", encoding="utf-8")
+            tracker.record_after(mutation)
+        requests = await capture_events(session.bus, ev.UserRollback)
+        await click_message_rollback(session, "second")
+        await wait_for(
+            lambda: (
+                isinstance(session.app.screen, RollbackModal)
+                and session.app.screen.is_mounted
+                and session.app.screen._content_ready
+                and bool(session.app.screen.query_one(CheckableTree).root.children)
+                and screen_is_settled(session.app, session.app.screen)
+            ),
+            pilot=session.pilot,
+            timeout=ENGINE_TURN_TIMEOUT,
+            description="rollback tree ready",
+        )
+        modal = session.app.screen
+        assert isinstance(modal, RollbackModal)
+        assert len(modal.query_one(DiffPeriodPane).selected_paths()) == 3
+        tree = modal.query_one(CheckableTree)
+        folder = tree.root.children[0]
+        modal.set_focus(tree)
+        await session.pilot.press("home")
+        await wait_for(
+            lambda: (
+                tree.has_focus
+                and tree.cursor_line == 0
+                and folder.is_expanded
+                and screen_is_settled(session.app, modal)
+            ),
+            pilot=session.pilot,
+            description="expanded folder at home",
+        )
+        button = modal.query_one("#btn-rollback", Button)
+        assert not button.disabled
+        for token in ("shift+space", "down", "x", "click"):
+            if token == "click":
+                if session.app.screen is modal:
+                    _click_app(session.app, button.region.x + 1, button.region.y + 1)
+            else:
+                session.app.post_message(
+                    events.Key(token, " " if token == "space" else token if len(token) == 1 else None)
+                )
+            if stepwise:
+                await session.pilot.pause()
+                await wait_for(
+                    lambda: session.app.screen is not modal or screen_is_settled(session.app, modal),
+                    pilot=session.pilot,
+                    timeout=ENGINE_TURN_TIMEOUT,
+                    description="rollback input settled",
+                )
+        await session.pilot.pause()
+        await wait_for(
+            lambda: (
+                bool(requests)
+                and all(request.result is not None for request in requests)
+                and session.chat.text == "second"
+                and session.app.screen is session.main
+                and not session.main._rollback_controller._entry_pending
+                and screen_is_settled(session.app, session.main)
+            ),
+            pilot=session.pilot,
+            timeout=ENGINE_TURN_TIMEOUT,
+            description="rollback outcome delivered",
+        )
+        assert len(requests) == 1
+        request = requests[0]
+        assert request.target_turn == 1
+        assert request.revert_changes is True
+        selected = {Path(path).relative_to(cwd).as_posix() for path in (request.selected_paths or [])}
+        assert selected == {"a/a.txt", "a/b.txt"}
+        assert [path.read_text(encoding="utf-8") for path in files] == ["original", "original", "changed"]
+        assert session.engine.current_turn_number == 1
+        assert [message.text for message in session.main.query(UserMessage)] == ["first"]

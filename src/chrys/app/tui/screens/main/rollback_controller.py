@@ -271,6 +271,7 @@ class RollbackController:
                             _finish()
 
                     self._view.open_confirm_dialog(
+                        rollback=True,
                         title=ROLLBACK_TITLE.bind(),
                         message=_CONFIRM_LATEST_TURN.bind(turn=target + 1),
                         confirm_label=ROLLBACK_TITLE.bind(),

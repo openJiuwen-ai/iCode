@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
 from rich.cells import cell_len
+from textual import events
 from textual.widgets import Button, Static
 
 from chrys.app.tui.i18n import LocaleController
@@ -270,6 +272,173 @@ async def test_blocked_copy_stays_backup_only_when_source_returns_before_confirm
     assert target.read_bytes() == b"original"
     assert choice == (0, True, [], (str(target),))
     assert any(p.read_bytes() == b"prior" for folder in recovery for p in Path(folder).glob("[0-9]*"))
+
+
+@pytest.mark.parametrize("stepwise", [True, False], ids=["stepwise", "burst"])
+async def test_cancelled_backup_export_survives_burst_and_late_selection_notification(
+    tmp_path: Path, stepwise: bool
+) -> None:
+    root = tmp_path / "work"
+    tracker = await _copy_then_edit_source(root)
+    source = root / "source"
+    modal, host = _session_start_preview(tracker, root)
+    async with host.run_test(size=(120, 40)) as pilot:
+        await _wait_for_content_ready(modal, pilot)
+        tree = modal.query_one(".workspace-tree", CheckableTree)
+        cb = modal.query_one("#revert-checkbox", Checkbox)
+        button = modal.query_one("#btn-rollback", Button)
+        modal.set_focus(tree)
+        await wait_for(lambda: tree.has_focus and screen_is_settled(host, modal), pilot=pilot)
+        assert tree.cursor_node.data.path == str(source)
+        host.post_message(events.Key("x", "x"))
+        if stepwise:
+            await wait_for(
+                lambda: "Save file copies" in str(cb.label) and cb.value and screen_is_settled(host, modal),
+                pilot=pilot,
+                description="source cancellation leaves only the blocked copy",
+            )
+        x, y = cb.region.x + 1, cb.region.y
+        assert host.get_widget_at(x, y)[0] is cb
+        for event_type in (events.MouseDown, events.MouseUp):
+            host.post_message(event_type(None, x, y, 0, 0, 1, False, False, False))
+        await pilot.pause()
+        await wait_for(
+            lambda: (
+                "Save file copies" in str(cb.label)
+                and cb.value is False
+                and "Discard chat only" in str(button.label)
+                and screen_is_settled(host, modal)
+            ),
+            pilot=pilot,
+            description="explicit backup cancellation stays selected",
+        )
+        await click_when_settled(pilot, button)
+        await wait_for(lambda: host.dismiss_result != "<unset>", pilot=pilot, description="rollback result delivered")
+    assert host.dismiss_result == (0, False, None)
+
+
+async def test_cancelled_backup_export_survives_slow_preview_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.app.tui.widgets.diff_view import DiffView
+
+    root = tmp_path / "work"
+    tracker = await _copy_then_edit_source(root)
+    source = root / "source"
+    modal, host = _session_start_preview(tracker, root)
+    async with host.run_test(size=(120, 40)) as pilot:
+        await _wait_for_content_ready(modal, pilot)
+        tree = modal.query_one(".workspace-tree", CheckableTree)
+        cb = modal.query_one("#revert-checkbox", Checkbox)
+        button = modal.query_one("#btn-rollback", Button)
+        modal.set_focus(tree)
+        await wait_for(lambda: tree.has_focus and screen_is_settled(host, modal), pilot=pilot)
+        assert tree.cursor_node.data.path == str(source)
+        ready, release = asyncio.Event(), asyncio.Event()
+        prepare = DiffView.prepare
+
+        async def hold_preview(view: DiffView) -> None:
+            ready.set()
+            await release.wait()
+            await prepare(view)
+
+        monkeypatch.setattr(DiffView, "prepare", hold_preview)
+        try:
+            for key in ("down", "enter"):
+                host.post_message(events.Key(key, None))
+            await wait_for(ready.is_set)
+            host.post_message(events.Key("up", None))
+            host.post_message(events.Key("x", "x"))
+            await wait_for(lambda: "Save file copies" in str(cb.label) and cb.value)
+            await modal.wait_for_refresh()
+            x, y = cb.region.x + 1, cb.region.y
+            assert host.get_widget_at(x, y)[0] is cb
+            for event_type in (events.MouseDown, events.MouseUp):
+                host.post_message(event_type(None, x, y, 0, 0, 1, False, False, False))
+            await wait_for(lambda: not cb.value)
+            await modal.wait_for_refresh()
+            assert str(button.label) == "Discard chat only"
+        finally:
+            release.set()
+        await pilot.pause()
+        await wait_for(
+            lambda: (
+                "Save file copies" in str(cb.label)
+                and cb.value is False
+                and "Discard chat only" in str(button.label)
+                and screen_is_settled(host, modal)
+            ),
+            pilot=pilot,
+            description="cancelled backup export stays off after preview completes",
+        )
+        await click_when_settled(pilot, button)
+        await wait_for(lambda: host.dismiss_result != "<unset>", pilot=pilot, description="rollback result delivered")
+    assert host.dismiss_result == (0, False, None)
+
+
+@pytest.mark.parametrize("transfer", ["copy", "move"])
+async def test_footer_select_all_reselects_source_for_blocked_new_destination(tmp_path: Path, transfer: str) -> None:
+    from chrys.foundation.platform import get_platform
+    from chrys.service.mutations.pipeline import (
+        finalize_mutation_tracking,
+        observe_file_writes,
+        prepare_mutation_tracking,
+    )
+    from chrys.service.tools.builtins.filesystem import _edit_file_impl
+    from tests.service.mutations.shell_capture import run_and_reopen
+
+    if get_platform().is_windows:
+        pytest.skip("POSIX shell")
+    root = tmp_path / "work"
+    root.mkdir()
+    source, target = root / "source", root / "target"
+    source.write_bytes(b"original")
+    if transfer == "move":
+        tracker = await run_and_reopen(root, "mv source target")
+    else:
+        tracker = await run_and_reopen(root, "cp source target")
+        ctx = await prepare_mutation_tracking(tracker, "edit_file", {"path": str(source)}, "edit", False, str(root))
+        with observe_file_writes(ctx, tracker, "edit_file", "edit"):
+            _edit_file_impl(str(source), "original", "changed")
+        await finalize_mutation_tracking(tracker, ctx, "edit")
+
+    modal, host = _session_start_preview(tracker, root)
+    async with host.run_test(size=(120, 40)) as pilot:
+        await _wait_for_content_ready(modal, pilot)
+        tree = modal.query_one(".workspace-tree", CheckableTree)
+        pane = modal.query_one(DiffPeriodPane)
+        cb = modal.query_one("#revert-checkbox", Checkbox)
+        button = modal.query_one("#btn-rollback", Button)
+        modal.set_focus(tree)
+        await wait_for(lambda: tree.has_focus and screen_is_settled(host, modal), pilot=pilot)
+        assert tree.cursor_node.data.path == str(source)
+        await pilot.press("x")
+        await wait_for(
+            lambda: (
+                pane.selected_paths() == [str(target)]
+                and cb.value is False
+                and "Also restore all files" in str(cb.label)
+                and "Discard chat only" in str(button.label)
+                and screen_is_settled(host, modal)
+            ),
+            pilot=pilot,
+            description="source cancelled and only blocked target remains",
+        )
+        await click_when_settled(pilot, cb)
+        await wait_for(
+            lambda: (
+                set(pane.selected_paths()) == {str(source), str(target)}
+                and cb.value is True
+                and "Also restore 2 files" in str(cb.label)
+                and "Discard & restore" in str(button.label)
+                and screen_is_settled(host, modal)
+            ),
+            pilot=pilot,
+            description="footer select-all reselects source and target",
+        )
+        await click_when_settled(pilot, button)
+        await wait_for(lambda: host.dismiss_result != "<unset>", pilot=pilot, description="rollback result delivered")
+    assert host.dismiss_result == (0, True, [str(source), str(target)])
 
 
 @pytest.mark.parametrize("changed_after_preview", [False, True])

@@ -9,8 +9,14 @@ from collections.abc import Callable
 from typing import Any, ClassVar, TypeVar
 
 from textual import events
+from textual.actions import SkipAction
 from textual.await_complete import AwaitComplete
+from textual.binding import Binding
+from textual.css.query import NoMatches
+from textual.errors import NoWidget
 from textual.screen import ModalScreen
+from textual.widget import Widget
+from textual.widgets import Button
 
 from chrys.app.tui.behaviors.click_outside_dismiss import ClickOutsideDismissMixin
 from chrys.app.tui.behaviors.insert_clipboard import INSERT_CLIPBOARD_BINDINGS, InsertClipboardScreenMixin
@@ -90,6 +96,120 @@ class BaseDialog(
     def _before_dismiss(self, _result: object | None = None) -> None:
         """Hook for subclasses that need cleanup before the modal closes."""
         return
+
+
+def dismiss_rollback_layer[Result](
+    dialog: BaseDialog[Result], dismiss: Callable[[object | None], AwaitComplete], result: object | None
+) -> AwaitComplete:
+    """Hand Enter back only when popping a rollback layer exposes the composer."""
+    if dialog._chrys_dismiss_await_complete is not None:
+        return dialog._chrys_dismiss_await_complete
+    if not dialog.is_attached or dialog.app.screen is not dialog:
+        dialog.dismiss_when_topmost(result)
+        return AwaitComplete.nothing()
+
+    complete = dismiss(result)
+    if dialog.app.screen is not dialog:
+        from chrys.app.tui.widgets.chrome.input_bar import InputBar
+
+        try:
+            bar = dialog.app.screen.query_one(InputBar)
+        except NoMatches:
+            pass
+        else:
+            bar.resume_after_rollback()
+    return complete
+
+
+class RollbackDecisionDialog[Result](BaseDialog[Result]):
+    """Settle a rollback decision at input time, before queued button messages."""
+
+    BINDINGS: ClassVar[list] = [
+        Binding("tab", "move_focus(1)", show=False, priority=True),
+        Binding("shift+tab", "move_focus(-1)", show=False, priority=True),
+        Binding("enter", "decide", show=False, priority=True),
+    ]
+    _decided = False
+    _pressed_target: Widget | None = None
+
+    def dismiss(self, result: object | None = None) -> AwaitComplete:
+        return dismiss_rollback_layer(self, super().dismiss, result)
+
+    async def action_move_focus(self, direction: int) -> None:
+        self._move_decision_focus(direction)
+
+    def _move_decision_focus(self, direction: int) -> None:
+        if not self._decided:
+            if direction > 0:
+                self.focus_next()
+            else:
+                self.focus_previous()
+
+    async def action_decide(self) -> None:
+        if self._decided or self._pressed_target is self:
+            return
+        if not isinstance(self.focused, Button):
+            raise SkipAction
+        self._press_decision(self.focused)
+
+    def _press_decision(self, button: Button) -> None:
+        if button.is_disabled or not button.display or self._decided:
+            return
+        with button.prevent(Button.Pressed):
+            button.press()
+        self._decide(self._button_result(button))
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        # Programmatic activation goes through the same single decision.
+        event.prevent_default()
+        event.stop()
+        if not event.button.is_disabled and event.button.display:
+            self._decide(self._button_result(event.button))
+
+    def _button_result(self, button: Button) -> Result:
+        raise NotImplementedError
+
+    def _decide(self, result: Result) -> None:
+        if self._decided or self.dismiss_requested:
+            return
+        self._decided = True
+        # Keep ownership through the pressed frame, including trailing input
+        # in the same batch as an Escape or a backdrop click.
+        self.refresh()
+        if not self.call_after_refresh(self.dismiss_when_topmost, result):
+            self.dismiss_when_topmost(result)
+
+    def _forward_event(self, event: events.Event) -> None:
+        if isinstance(event, (events.MouseDown, events.MouseUp, events.Click)) and not event.is_forwarded:
+            if self._decided or (isinstance(event, events.Click) and event.button != 1):
+                return
+            if event.button == 1:
+                try:
+                    target, _ = self.get_widget_at(*event.screen_offset)
+                except NoWidget:
+                    self._pressed_target = None
+                    return
+                if isinstance(event, events.MouseDown):
+                    self._pressed_target = None if target.is_disabled else target
+                elif target is not self._pressed_target:
+                    self._pressed_target = None
+                    if isinstance(event, events.Click):
+                        return
+                if isinstance(event, events.Click):
+                    self._pressed_target = None
+                if self._handle_pointer(target, event):
+                    return
+        super()._forward_event(event)
+
+    def _handle_pointer(self, target: Widget, event: events.MouseDown | events.MouseUp | events.Click) -> bool:
+        if isinstance(event, events.Click):
+            if isinstance(target, Button):
+                self._press_decision(target)
+                return True
+            if target is self and self._allow_click_outside_dismiss():
+                self._decide(self._default_dismiss_result())
+                return True
+        return False
 
 
 async def ask_dialog[ResultT](

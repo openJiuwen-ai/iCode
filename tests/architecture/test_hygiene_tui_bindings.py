@@ -32,6 +32,25 @@ _TUI_BINDING_DISPLAY_MODULE = _TUI_ROOT / "binding_display.py"
 
 
 _TUI_BINDING_CONSTRUCTION_ALLOWLIST = {
+    (
+        Path("src/chrys/app/tui/screens/diff/rollback_modal.py"),
+        "_TurnPicker",
+        "Binding",
+        "enter,up,down",
+        "open_turns",
+        None,
+        False,
+    ),
+    # Rollback: keep native focus navigation and activation in input order.
+    *{
+        (Path(f"src/chrys/app/tui/screens/dialogs/{module}.py"), owner, "Binding", key, action, None, False)
+        for module, owner, key, action in (
+            ("base", "RollbackDecisionDialog", "tab", "move_focus(1)"),
+            ("base", "RollbackDecisionDialog", "shift+tab", "move_focus(-1)"),
+            ("base", "RollbackDecisionDialog", "enter", "decide"),
+            ("confirm", "RollbackConfirmDialog", "left,right", "switch_focus"),
+        )
+    },
     # Editable model picker: undisplayed navigation into its floating list.
     (
         Path("src/chrys/app/tui/screens/models/model_picker.py"),
@@ -672,7 +691,7 @@ def test_tui_binding_display_guard_allowlist_entries_are_live_and_unambiguous() 
                 if isinstance(item, ast.Tuple) and len(item.elts) in {2, 3}
             )
 
-    assert len(_TUI_BINDING_CONSTRUCTION_ALLOWLIST) == 57
+    assert len(_TUI_BINDING_CONSTRUCTION_ALLOWLIST) == 62
     assert len(observed) == len(set(observed))
     assert set(observed) == _TUI_BINDING_CONSTRUCTION_ALLOWLIST
 

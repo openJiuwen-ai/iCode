@@ -972,7 +972,7 @@ async def test_rollback_default_state_dismisses_with_full_revert(tmp_path: Path)
 
         # Press the single Rollback button.
         host.screen.query_one("#btn-rollback", Button).press()
-        await pilot.pause()
+        await wait_for(lambda: host.dismiss_result != "<unset>", pilot=pilot, description="rollback result delivered")
 
     assert isinstance(host.dismiss_result, tuple), f"expected tuple dismiss, got {host.dismiss_result!r}"
     target, revert, paths = host.dismiss_result
@@ -999,7 +999,7 @@ async def test_rollback_with_checkbox_unchecked_skips_revert(tmp_path: Path) -> 
         cb.value = False
         await pilot.pause()
         host.screen.query_one("#btn-rollback", Button).press()
-        await pilot.pause()
+        await wait_for(lambda: host.dismiss_result != "<unset>", pilot=pilot, description="rollback result delivered")
 
     target, revert, paths = host.dismiss_result
     assert target == 0
@@ -1044,7 +1044,7 @@ async def test_rollback_with_all_files_unselected_skips_revert(tmp_path: Path) -
         assert "Also restore all files" in str(cb.label)
 
         host.screen.query_one("#btn-rollback", Button).press()
-        await pilot.pause()
+        await wait_for(lambda: host.dismiss_result != "<unset>", pilot=pilot, description="rollback result delivered")
 
     _target, revert, paths = host.dismiss_result
     assert revert is False
@@ -1052,8 +1052,53 @@ async def test_rollback_with_all_files_unselected_skips_revert(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("clear_via", ["footer", "tree"])
+async def test_rollback_reselected_file_after_clearing_restores_only_that_file(
+    tmp_path: Path,
+    clear_via: str,
+) -> None:
+    """Clearing all files and rechecking one must restore just that file."""
+    tracker = _make_tracker_with_two_changes(tmp_path)
+    modal = _mk_modal(tracker, tmp_path)
+    modal._selected_turn = 0
+
+    host = _ModalHostApp(modal)
+    async with host.run_test() as pilot:
+        await _wait_for_content_ready(modal, pilot)
+        pane = modal.query_one(DiffPeriodPane)
+        tree = modal.query_one(".workspace-tree", CheckableTree)
+        cb = modal.query_one("#revert-checkbox", Checkbox)
+        leaves = [child for child in tree.root.children if isinstance(child.data, DiffFileEntry)]
+
+        if clear_via == "footer":
+            cb.value = False
+        else:
+            for leaf in leaves:
+                pane.toggle_check_node(leaf)
+        await wait_for(
+            lambda: pane.selected_paths() == [] and cb.value is False,
+            pilot=pilot,
+            description="rollback selection cleared",
+        )
+        assert "Also restore all files" in str(cb.label)
+
+        file_a = str(tmp_path / "a.txt")
+        leaf_a = next(leaf for leaf in leaves if leaf.data.path == file_a)
+        pane.toggle_check_node(leaf_a)
+        await wait_for(
+            lambda: pane.selected_paths() == [file_a] and cb.value is True and "Also restore 1 file" in str(cb.label),
+            pilot=pilot,
+            description="reselected file is restored by the footer checkbox",
+        )
+        modal.query_one("#btn-rollback", Button).press()
+        await wait_for(lambda: host.dismiss_result != "<unset>", pilot=pilot, description="reselected file confirmed")
+
+    assert host.dismiss_result == (0, True, [file_a])
+
+
+@pytest.mark.asyncio
 async def test_rollback_label_reflects_partial_selection(tmp_path: Path) -> None:
-    """Un-ticking one file updates the checkbox label to "Also restore 1 checked
+    """Un-ticking one file updates the checkbox label to "Also restore 1
     file" (singular) and the dismissal carries only that path."""
     tracker = _make_tracker_with_two_changes(tmp_path)
     modal = _mk_modal(tracker, tmp_path)
@@ -1084,7 +1129,7 @@ async def test_rollback_label_reflects_partial_selection(tmp_path: Path) -> None
         assert cb.value is True
 
         host.screen.query_one("#btn-rollback", Button).press()
-        await pilot.pause()
+        await wait_for(lambda: host.dismiss_result != "<unset>", pilot=pilot, description="rollback result delivered")
 
     _target, revert, paths = host.dismiss_result
     assert revert is True
@@ -1099,8 +1144,8 @@ async def test_rollback_label_reflects_partial_selection(tmp_path: Path) -> None
 
 @pytest.mark.asyncio
 async def test_unchecking_footer_checkbox_clears_tree_selection(tmp_path: Path) -> None:
-    """Clicking the footer checkbox off → every leaf in the tree
-    becomes unchecked; re-checking brings them all back.
+    """Partial selection keeps the footer checked; clearing it empties the tree,
+    and checking it again selects every file.
     """
     tracker = _make_tracker_with_two_changes(tmp_path)
     modal = _mk_modal(tracker, tmp_path)
@@ -1111,27 +1156,74 @@ async def test_unchecking_footer_checkbox_clears_tree_selection(tmp_path: Path) 
         await pilot.pause()
         await _wait_for_content_ready(modal, pilot)
         pane = host.screen.query_one(DiffPeriodPane)
+        tree = host.screen.query_one(".workspace-tree", CheckableTree)
         cb = host.screen.query_one("#revert-checkbox", Checkbox)
+        leaves = [child for child in tree.root.children if isinstance(child.data, DiffFileEntry)]
 
         assert set(pane.selected_paths()) == {
             str(tmp_path / "a.txt"),
             str(tmp_path / "b.txt"),
         }
+
+        # Partial selection keeps the footer checkbox on and the count fresh.
+        pane.toggle_check_node(leaves[0])
+        await wait_for(
+            lambda: (
+                set(pane.selected_paths()) == {leaves[1].data.path}
+                and cb.value is True
+                and "Also restore 1 file" in str(cb.label)
+            ),
+            pilot=pilot,
+            description="partial selection reflected by the footer checkbox",
+        )
 
         # Uncheck the footer checkbox → tree should empty out.
         cb.value = False
-        await pilot.pause()
-        assert pane.selected_paths() == []
-        assert "Also restore all files" in str(cb.label)
+        await wait_for(
+            lambda: pane.selected_paths() == [] and cb.value is False and "Also restore all files" in str(cb.label),
+            pilot=pilot,
+            description="footer checkbox clears the tree",
+        )
 
         # Re-check → tree should re-populate.
         cb.value = True
+        await wait_for(
+            lambda: (
+                set(pane.selected_paths()) == {str(tmp_path / "a.txt"), str(tmp_path / "b.txt")}
+                and cb.value is True
+                and "Also restore 2 files" in str(cb.label)
+            ),
+            pilot=pilot,
+            description="footer checkbox selects all files again",
+        )
+
+
+@pytest.mark.asyncio
+async def test_footer_checkbox_cascade_does_not_loop(tmp_path: Path) -> None:
+    """A delayed tree-side SelectionChanged must not overwrite a newer footer click."""
+    tracker = _make_tracker_with_two_changes(tmp_path)
+    modal = _mk_modal(tracker, tmp_path)
+    modal._selected_turn = 0
+    host = _ModalHostApp(modal)
+    async with host.run_test() as pilot:
+        await _wait_for_content_ready(modal, pilot)
+        pane = host.screen.query_one(DiffPeriodPane)
+        cb = host.screen.query_one("#revert-checkbox", Checkbox)
+        tree = host.screen.query_one(".workspace-tree", CheckableTree)
+        leaves = [c for c in tree.root.children if isinstance(c.data, DiffFileEntry)]
+        pane.toggle_check_node(leaves[0])
         await pilot.pause()
-        assert set(pane.selected_paths()) == {
-            str(tmp_path / "a.txt"),
-            str(tmp_path / "b.txt"),
-        }
-        assert "Also restore 2 files" in str(cb.label)
+        assert len(pane.selected_paths()) == 1
+        cb.value = False
+        await pilot.pause()
+        assert pane.selected_paths() == []
+        cb.value = True
+        # A queued SelectionChanged(0) from the footer clear can arrive after
+        # the re-check; its programmatic value write must not cascade back.
+        modal._sync_revert_checkbox(selected=0, total=2)
+        await pilot.pause()
+        assert len(pane.selected_paths()) == 2
+        assert cb.value is True
 
 
 @pytest.mark.asyncio
@@ -1171,50 +1263,6 @@ async def test_footer_checkbox_label_updates_without_selection_changed_message(
             str(tmp_path / "b.txt"),
         }
         assert "Also restore 2 files" in str(cb.label)
-
-
-@pytest.mark.asyncio
-async def test_footer_checkbox_cascade_does_not_loop(tmp_path: Path) -> None:
-    """Re-entrancy check: cascading checkbox → tree → (SelectionChanged)
-    → checkbox must not re-fire the cascade. Programmatic checkbox changes
-    from ``_sync_revert_checkbox`` must suppress their queued
-    ``Checkbox.Changed`` message or a delayed tree event can overwrite a
-    newer footer click.
-    """
-    tracker = _make_tracker_with_two_changes(tmp_path)
-    modal = _mk_modal(tracker, tmp_path)
-    modal._selected_turn = 0  # session start (non-empty diff in fixture)
-
-    host = _ModalHostApp(modal)
-    async with host.run_test() as pilot:
-        await pilot.pause()
-        await _wait_for_content_ready(modal, pilot)
-        pane = host.screen.query_one(DiffPeriodPane)
-        cb = host.screen.query_one("#revert-checkbox", Checkbox)
-
-        # Uncheck one leaf manually; then toggle checkbox off + on and
-        # confirm the selection ends back at "all checked" cleanly.
-        tree = host.screen.query_one(".workspace-tree", CheckableTree)
-        leaves = [c for c in tree.root.children if isinstance(c.data, DiffFileEntry)]
-        pane.toggle_check_node(leaves[0])
-        await pilot.pause()
-        assert len(pane.selected_paths()) == 1
-
-        cb.value = False
-        await pilot.pause()
-        assert pane.selected_paths() == []
-
-        cb.value = True
-        # Model the Windows CI interleaving: the previous tree-side
-        # SelectionChanged(0) arrives after the user has already re-checked
-        # the footer. Its programmatic value write must not enqueue a stale
-        # Checkbox.Changed(False) behind the user's queued True event.
-        modal._sync_revert_checkbox(selected=0, total=2)
-        await pilot.pause()
-        assert len(pane.selected_paths()) == 2
-        # Checkbox value stayed True — message prevention blocked the stale
-        # programmatic change from cascading back into the tree.
-        assert cb.value is True
 
 
 # ---------------------------------------------------------------------------
@@ -1343,40 +1391,6 @@ async def test_turn_picker_layout_with_gapped_available_turns(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_turn_picker_snaps_back_when_preview_refresh_in_flight(tmp_path: Path) -> None:
-    """A turn change landing while a preview refresh is in flight cannot
-    be honored.  It must snap the Select back rather than silently drop:
-    the dropdown would otherwise display a turn ``_selected_turn``
-    doesn't hold, and the destructive confirm dismisses with
-    ``_selected_turn``."""
-    tracker = _make_tracker_with_two_changes(tmp_path)
-    modal = RollbackModal(
-        tracker=tracker,
-        available_turns=[0, 1],
-        cwd=str(tmp_path),
-        turn_prompts={},
-    )
-    host = _ModalHostApp(modal)
-    async with host.run_test() as pilot:
-        await pilot.pause()
-        await _wait_for_content_ready(modal, pilot)
-        select = host.screen.query_one("#rollback-turn-select", Select)
-        assert select.value == 1
-        modal._preview_refreshing = True
-        try:
-            select.value = 0
-            await wait_for(
-                lambda: select.value == 1,
-                pilot=pilot,
-                description="rollback turn selector reaches turn one",
-            )
-        finally:
-            modal._preview_refreshing = False
-        assert select.value == 1
-        assert modal._selected_turn == 1
-
-
-@pytest.mark.asyncio
 async def test_empty_turn_collapses_modal_height(tmp_path: Path) -> None:
     """Turn with no file changes → container gets the ``empty`` class
     so the CSS collapses the 90% overlay to content-height.  Switching
@@ -1401,8 +1415,6 @@ async def test_empty_turn_collapses_modal_height(tmp_path: Path) -> None:
 
         for turn in (0, 1):
             select.value = turn
-            # The class changes before the pane finishes mounting. A second
-            # selection during that interval is intentionally rejected.
             await wait_for(
                 lambda turn=turn: modal._selected_turn == turn and not modal._preview_refreshing,
                 pilot=pilot,
@@ -1681,7 +1693,7 @@ async def test_modal_offers_skipped_create_for_revert(tmp_path: Path) -> None:
         pane = host.screen.query_one(DiffPeriodPane)
         assert sorted(pane.selected_paths()) == sorted([str(big), str(small)])
         host.screen.query_one("#btn-rollback", Button).press()
-        await pilot.pause()
+        await wait_for(lambda: host.dismiss_result != "<unset>", pilot=pilot, description="rollback result delivered")
 
     target, revert, paths = host.dismiss_result
     assert target == 0
@@ -1958,4 +1970,24 @@ async def test_backup_removed_consequences_and_cancel_remain_visible(
         assert wrapper.content_region.contains_region(note.region)
         assert note.region.bottom <= close.region.y
         await click_when_settled(pilot, "#btn-close")
+        await wait_for(lambda: host.dismiss_result != "<unset>", pilot=pilot, description="rollback result delivered")
         assert host.dismiss_result is None
+
+
+@pytest.mark.asyncio
+async def test_selected_tree_paths_are_not_vetoed_by_a_lagging_footer_checkbox(tmp_path: Path) -> None:
+    tracker = _make_tracker_with_two_changes(tmp_path)
+    modal = _mk_modal(tracker, tmp_path)
+    modal._selected_turn = 0
+    host = _ModalHostApp(modal)
+    async with host.run_test() as pilot:
+        await _wait_for_content_ready(modal, pilot)
+        pane = modal.query_one(DiffPeriodPane)
+        cb = modal.query_one("#revert-checkbox", Checkbox)
+        cb.value = False
+        await wait_for(lambda: pane.selected_paths() == [], pilot=pilot)
+        assert cb.value is False
+        pane.set_all_checked(True)
+        assert cb.value is False
+        button = modal.query_one("#btn-rollback", Button)
+        assert modal._button_result(button) == (0, True, [str(tmp_path / "a.txt"), str(tmp_path / "b.txt")])

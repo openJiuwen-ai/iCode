@@ -19,7 +19,7 @@ from textual.widgets import Button, Static, Tooltip
 
 from chrys.app.tui.binding_display import CANCEL_BINDING, localized_binding
 from chrys.app.tui.i18n import render_str
-from chrys.app.tui.screens.dialogs.base import BaseDialog
+from chrys.app.tui.screens.dialogs.base import BaseDialog, RollbackDecisionDialog
 from chrys.app.tui.widgets import DialogButtonRow, DialogButtonSpec
 from chrys.app.tui.widgets.task_summary import TaskSummary, TaskSummaryData, display_command
 from chrys.foundation.i18n import MessageRef, msg
@@ -300,3 +300,73 @@ class NoticeDialog(ConfirmDialog):
     def _focus_confirm_button(self) -> None:
         if self.is_attached and self.app.screen is self and not self.dismiss_requested:
             super()._focus_confirm_button()
+
+
+class RollbackConfirmDialog(ConfirmDialog, RollbackDecisionDialog[bool]):
+    """Confirmation of a rollback without a file picker."""
+
+    BINDINGS: ClassVar[list] = [
+        Binding("left,right", "switch_focus", show=False, priority=True),
+    ]
+
+    # Textual inherits CSS from the first DOM base. Handle presses here
+    # before ConfirmDialog's immediate-dismiss handlers run.
+    on_button_pressed = RollbackDecisionDialog.on_button_pressed
+
+    def __init__(
+        self,
+        *,
+        title: ConfirmLabel = _DEFAULT_CONFIRM_TITLE,
+        message: ConfirmMessage = _DEFAULT_CONFIRM_MESSAGE,
+        confirm_label: ConfirmLabel = _DEFAULT_CONFIRM_LABEL,
+        confirm_variant: str = "primary",
+        locale_controller: LocaleController | None = None,
+        tasks: tuple[TaskSummaryData, ...] = (),
+        impact: tuple[ConfirmLabel, ...] = (),
+    ) -> None:
+        super().__init__(
+            title=title,
+            message=message,
+            confirm_label=confirm_label,
+            confirm_variant=confirm_variant,
+            locale_controller=locale_controller,
+            tasks=tasks,
+            impact=impact,
+        )
+
+    def action_switch_focus(self, direction: int = 1) -> None:
+        if self._decided:
+            return
+        yes = self.query_one("#confirm-yes", Button)
+        self.set_focus(self.query_one("#confirm-no", Button) if self.focused is yes else yes)
+
+    def _button_result(self, button: Button) -> bool:
+        return button.id == "confirm-yes"
+
+    def action_cancel(self) -> None:
+        self._decide(False)
+
+
+class RollbackNoticeDialog(NoticeDialog, RollbackConfirmDialog):
+    """The task-stop question shown during rollback."""
+
+    def __init__(
+        self,
+        *,
+        title: ConfirmLabel = _DEFAULT_CONFIRM_TITLE,
+        message: ConfirmMessage = _DEFAULT_CONFIRM_MESSAGE,
+        confirm_label: ConfirmLabel = _DEFAULT_CONFIRM_LABEL,
+        confirm_variant: str = "primary",
+        locale_controller: LocaleController | None = None,
+        tasks: tuple[TaskSummaryData, ...] = (),
+        impact: tuple[ConfirmLabel, ...] = (),
+    ) -> None:
+        super().__init__(
+            title=title,
+            message=message,
+            confirm_label=confirm_label,
+            confirm_variant=confirm_variant,
+            locale_controller=locale_controller,
+            tasks=tasks,
+            impact=impact,
+        )

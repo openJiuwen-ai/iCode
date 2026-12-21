@@ -308,6 +308,7 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
     ) -> None:
         self._capture_submit = capture_submit
         self._request_shell_mode = request_shell_mode
+        self.accept_enter_after = 0.0
         self._enter_actions: WeakKeyDictionary[events.Key, _InputButtonAction] = WeakKeyDictionary()
         self._readonly_keys: WeakSet[events.Key] = WeakSet()
         self._draft_changed = draft_changed
@@ -331,6 +332,8 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
             if isinstance(message, events.Key):
                 self._readonly_keys.add(message)
         if isinstance(message, events.Key) and message.key == "enter":
+            if message.time < self.accept_enter_after:
+                return False
             # Earlier character events in this pump still belong to this Enter.
             # Freeze run/lock ownership now, and the draft only when the key runs.
             self._enter_actions[message] = replace(self._capture_submit(), draft_revision=None)
@@ -600,11 +603,14 @@ class _InputBarButton(NonSelectableTextMixin, Button):
 
     def __init__(self, label: Text, *, capture_action: Callable[[], _InputButtonAction], **kwargs: Any) -> None:
         self._capture_action = capture_action
+        self.accept_enter_after = 0.0
         self._gesture_actions: WeakKeyDictionary[events.Click | events.Key, _InputButtonAction] = WeakKeyDictionary()
         super().__init__(label, **kwargs)
 
     def post_message(self, message: Message) -> bool:
         if isinstance(message, events.Click) or (isinstance(message, events.Key) and message.key == "enter"):
+            if isinstance(message, events.Key) and message.time < self.accept_enter_after:
+                return False
             self._gesture_actions[message] = self._capture_action()
         # Button.press posts synchronously for both pointer and keyboard
         # activation. Keep its animation and guards, but freeze the action
@@ -1697,6 +1703,20 @@ class InputBar(Widget):
         self._unlock()
         self.focus_input()
         self._refresh_interaction_state()
+
+    def resume_after_rollback(self) -> None:
+        """Ignore Enter parsed before the composer was visible again, even if delivered later."""
+        controls = (self.query_one("#chat-input", _ChatTextArea), *self.query(_InputBarButton))
+        for control in controls:
+            control.accept_enter_after = float("inf")
+
+        def resume() -> None:
+            cutoff = monotonic()
+            for control in controls:
+                control.accept_enter_after = cutoff
+
+        if not self.screen.call_after_refresh(resume):
+            resume()
 
     def focus_input(self, *, cursor_at_end: bool = False) -> None:
         """Focus the visible composer without activating a hidden Chat draft."""

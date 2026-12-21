@@ -30,7 +30,7 @@ from textual.widgets import Button, Log, Static, TabbedContent, TabPane
 from chrys.app.tui.binding_display import CLOSE_BINDING, COPY_BINDING, localized_binding
 from chrys.app.tui.i18n import render_str, widget_locale_controller, widget_localizer
 from chrys.app.tui.screens.dialogs.base import BaseDialog
-from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog, NoticeDialog
+from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog, NoticeDialog, RollbackNoticeDialog
 from chrys.app.tui.screens.dialogs.tool_view import (
     COPIED_OUTPUT,
     COPIED_OUTPUT_TOO_LARGE,
@@ -133,7 +133,8 @@ def confirm_stopping(
     *exiting* when the action quits, so its button says so.
     """
     now = time.time()
-    return NoticeDialog(
+    dialog = RollbackNoticeDialog if note is ROLLBACK_NOTE else NoticeDialog
+    return dialog(
         title=_STOP_ALL_TITLE.bind(),
         message=_STOP_ALL_MESSAGE.bind(count=len(tasks)),
         tasks=tuple(TaskSummaryData(task.command, task_duration(task, now), task.reason) for task in tasks),

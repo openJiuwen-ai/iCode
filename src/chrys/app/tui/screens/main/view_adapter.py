@@ -784,12 +784,14 @@ class MainScreenViewAdapter:
         confirm_label: StatusMessage,
         confirm_variant: str,
         on_result: object,
+        rollback: bool = False,
     ) -> None:
-        from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog
+        from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog, RollbackConfirmDialog
 
+        dialog = RollbackConfirmDialog if rollback else ConfirmDialog
         _push_screen_untyped(
             self._screen.app,
-            ConfirmDialog(
+            dialog(
                 title=title,
                 message=message,
                 confirm_label=confirm_label,

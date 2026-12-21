@@ -91,7 +91,9 @@ class _EntryView:
         confirm_label: MessageRef,
         confirm_variant: str,
         on_result: Callable[[bool], None],
+        rollback: bool,
     ) -> None:
+        assert rollback is True
         assert confirm_variant == "error"
         self.confirms.append((format_message(message), on_result))
 
