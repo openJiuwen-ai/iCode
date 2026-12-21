@@ -1428,7 +1428,7 @@ for line in sys.stdin:
             "ok": True,
             "result": {{
                 "protocol_version": 2,
-                "capabilities": ["targeted_hid"],
+                "capabilities": ["targeted_hid", "continuous_capture"],
                 "state": {{"platform": "windows", "target_window_id": "w:1001:42:99", "active_window": WIN}},
             }},
         }})
@@ -1522,3 +1522,58 @@ for line in sys.stdin:
     finally:
         await computer_close(ctx)
         reset_runtime_for_testing()
+
+
+async def test_legacy_focus_keeps_state_without_replay_or_automatic_capture(tmp_path: Path) -> None:
+    import base64
+    import sys
+
+    from chrys.extensions import ToolContext
+    from fake_driver import MINI_PNG
+    from icode_computer_use import adapter
+
+    calls = tmp_path / "calls"
+    helper = tmp_path / "legacy.py"
+    helper.write_text(
+        f"""import sys, json
+win = dict(window_id="w:1001:42:99", pid=42, title="Legacy", app_id="demo")
+state = dict(platform="windows", active_window=win, target_window_id=win["window_id"], windows=[win],
+             elements=[dict(ref="e1", role="button", name="Buy", window_id=win["window_id"])])
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request["method"]
+    with open({str(calls)!r}, "a") as log:
+        print(method, file=log)
+    result = dict(state=state, shutdown=method == "shutdown")
+    if method == "hello":
+        result.update(protocol_version=2, capabilities=["targeted_hid", "keyboard_focus"])
+    if method == "observe":
+        result["screenshot"] = dict(data_base64={base64.b64encode(MINI_PNG).decode()!r},
+            mime_type="image/png", width=1, height=1, scale_factor=1.0, origin_x=0, origin_y=0, zoom=1)
+    print(json.dumps(dict(id=request["id"], ok=True, result=result)), flush=True)
+    if method == "shutdown":
+        break
+""",
+        encoding="utf-8",
+    )
+    python = getattr(sys, "_base_executable", sys.executable)
+    adapter.configure_driver_factory(
+        lambda o, c: HelperDriver(o, c, helper_argv=[python, "-u", str(helper)]),
+        ComputerConfig(lease_dir=str(tmp_path / "lease"), session_idle_seconds=0.0),
+    )
+    ctx = ToolContext.for_testing(tmp_path, data_dir=tmp_path / "data", session_id="legacy", invocation_type="turn")
+    try:
+        wid = "w:1001:42:99"
+        result = await adapter.computer_app(ctx, action="focus", window_id=wid, screenshot=True)
+        state = adapter.registry.peek_state(adapter._owner(ctx).key)
+        assert state and state.view_id and state.target_window_id == wid
+        assert f"target={wid}" in result and f"view_id={state.view_id}" in result and 'active="Legacy"' in result
+        assert "Upgrade" in result and "computer_observe" in result and "frame_id=" not in result
+        assert "observe" not in calls.read_text().splitlines()
+        shot = await adapter.computer_observe(ctx, mode="screenshot", window_id=wid)
+        assert "frame_id=" in shot
+        methods = calls.read_text().splitlines()
+        assert methods.count("app") == methods.count("observe") == 1
+    finally:
+        await adapter.computer_close(ctx)
+        adapter.reset_runtime_for_testing()

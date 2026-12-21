@@ -3,7 +3,7 @@
 //! Last-mile checks for a single semantic action. Never use the display cache as evidence.
 
 use super::Dispatch;
-use super::uia::{PublishedView, StoredRef, verify_control};
+use super::uia::{PublishedView, StoredRef, verify_for_dispatch};
 use crate::protocol::{HelperError, StepInput};
 
 pub(super) fn commit_guarded(
@@ -41,7 +41,7 @@ pub(super) fn invoke(
         return Err(blocked());
     }
     unsafe {
-        let invoke = button.invoke_pattern().ok_or_else(blocked)?;
+        let invoke = gate.read(button.invoke_pattern())?.ok_or_else(blocked)?;
         for guard in &step.guards {
             let control = view.refs.get(&guard.reference).ok_or_else(blocked)?;
             if (button.hwnd, button.pid, button.process_create_time)
@@ -49,26 +49,30 @@ pub(super) fn invoke(
             {
                 return Err(blocked());
             }
-            verify_control(control)?;
+            verify_for_dispatch(control, gate)?;
             let el = &control.element;
             if let Some(name) = &guard.name
-                && !el
-                    .CurrentName()
+                && !gate
+                    .read(el.CurrentName())?
                     .is_ok_and(|n| super::uia::control_name(n) == name.as_str())
             {
                 return Err(blocked());
             }
             let ok = match (&guard.value, guard.checked) {
                 (Some(expected), None) => {
-                    if el.CurrentIsPassword().map_err(|_| blocked())?.as_bool() {
+                    if gate
+                        .read(el.CurrentIsPassword())?
+                        .map_err(|_| blocked())?
+                        .as_bool()
+                    {
                         return Err(blocked());
                     }
-                    let pattern = control.value_pattern().ok_or_else(blocked)?;
-                    pattern.CurrentValue().map_err(|_| blocked())? == expected.as_str()
+                    let pattern = gate.read(control.value_pattern())?.ok_or_else(blocked)?;
+                    gate.read(pattern.CurrentValue())?.map_err(|_| blocked())? == expected.as_str()
                 }
                 (None, Some(expected)) => {
-                    let pattern = control.toggle_pattern().ok_or_else(blocked)?;
-                    super::uia::checked(&pattern) == Some(expected)
+                    let pattern = gate.read(control.toggle_pattern())?.ok_or_else(blocked)?;
+                    gate.read(super::uia::checked(&pattern))? == Some(expected)
                 }
                 _ => false,
             };
@@ -76,7 +80,7 @@ pub(super) fn invoke(
                 return Err(blocked());
             }
         }
-        verify_control(button)?;
+        verify_for_dispatch(button, gate)?;
         let name_matches = button
             .element
             .CurrentName()

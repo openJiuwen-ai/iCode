@@ -187,7 +187,10 @@ def render_state_header(state: p.DesktopState) -> str:
         if "targeted_hid" not in state.capabilities:
             mode += " hid=upgrade_required"
         elif state.target_window_id and (not active or active.window_id != state.target_window_id):
-            mode += " hid=focus_required (focus once with screenshot=true. If denied, ask the user to activate it.)"
+            capture = (
+                "with screenshot=true" if "continuous_capture" in state.capabilities else "then use computer_observe"
+            )
+            mode += f" hid=focus_required (focus once {capture}. If denied, ask the user to activate it.)"
     if state.truncated_elements or state.observation_notes:
         mode += " uia=partial"
     elif state.elements and all(

@@ -387,6 +387,13 @@ impl<'a> Dispatch<'a> {
         (self.activity)()?;
         before_input(self.cancel)
     }
+    // Sample after each provider read, before interpreting even a failed
+    // query or attempting a fallback.
+    fn read<T>(self, value: T) -> Result<T, HelperError> {
+        self.check()?;
+        Ok(value)
+    }
+
     fn commit<T>(self, send: impl FnOnce() -> Result<T, HelperError>) -> Result<T, HelperError> {
         self.check()?;
         send()
@@ -605,6 +612,9 @@ impl PlatformBackend {
                         "Target window was not found for screenshot.",
                     ));
                 };
+                if params.follow_up {
+                    self.input.watch(info.is_active);
+                }
                 self.policy.check_window_allowed(&info)?;
                 let mut state = self.base_state(visible);
                 state.target_window_id = info.window_id.clone();
@@ -639,12 +649,21 @@ impl PlatformBackend {
                     self.input.begin_batch();
                 }
                 let keyboard = capture_hwnd.and_then(KeyboardTarget::capture);
+                if params.follow_up {
+                    self.input.check_exposure(
+                        keyboard.is_some() || capture_hwnd.is_some_and(foreground_root_matches),
+                    )?;
+                }
                 let (shot, masked_count) = capture_png(
                     capture_hwnd,
                     &state.display,
                     &mask_rects,
                     params.region.as_ref(),
                 )?;
+                if params.follow_up {
+                    self.input
+                        .check_exposure(capture_hwnd.is_some_and(foreground_root_matches))?;
+                }
                 before_input(cancel)?;
                 if let Some(hwnd) = capture_hwnd {
                     let live =
@@ -652,6 +671,9 @@ impl PlatformBackend {
                             .ok_or_else(|| {
                                 HelperError::new("stale_ref", "Window closed during capture.")
                             })?;
+                    if params.follow_up {
+                        self.input.watch(live.is_active);
+                    }
                     target::verify(
                         self.last_target_window.as_ref(),
                         &state.target_window_id,
@@ -1154,6 +1176,19 @@ impl PlatformBackend {
             verify_input_target(&info)
         };
 
+        // Background-only UIA does not own the physical desktop. If the window
+        // becomes foreground during a query, require the same batch baseline.
+        let gate = Dispatch {
+            cancel,
+            activity: &|| {
+                self.input.check_exposure(
+                    self.view
+                        .refs
+                        .get(&step.ref_id)
+                        .is_some_and(|r| foreground_root_matches(r.hwnd)),
+                )
+            },
+        };
         let check_ref_target = |stored: &StoredRef| -> Result<(), Box<(StepReport, &'static str)>> {
             if !verify_window_identity(stored.hwnd, stored.pid, stored.process_create_time) {
                 return Err(make_err(
@@ -1183,22 +1218,9 @@ impl PlatformBackend {
                     "Target window is disabled. Check for a modal dialog.",
                 ));
             }
-            uia::verify_control(stored).map_err(map_err)
+            uia::verify_for_dispatch(stored, gate).map_err(map_err)
         };
 
-        // Background-only UIA does not own the physical desktop. If the window
-        // becomes foreground during a query, require the same batch baseline.
-        let gate = Dispatch {
-            cancel,
-            activity: &|| {
-                self.input.check_exposure(
-                    self.view
-                        .refs
-                        .get(&step.ref_id)
-                        .is_some_and(|r| foreground_root_matches(r.hwnd)),
-                )
-            },
-        };
         let desktop = Dispatch {
             cancel,
             activity: &|| self.input.ensure_not_taken_over(),
@@ -1618,9 +1640,16 @@ impl DesktopPlatform for PlatformBackend {
         // The previous action owns the entire capture RPC, including lookup,
         // validation failures and the gap between the two requests. A standalone
         // observation may establish its own baseline even after a takeover.
+        let exposed = || {
+            parse_window_token(&params.window_id)
+                .is_some_and(|(hwnd, _, _)| foreground_root_matches(hwnd))
+        };
+        if params.follow_up {
+            self.input.watch(exposed());
+        }
         let result = self.observe_inner(params, cancel);
         if params.follow_up
-            && let Err(conflict) = self.input.ensure_not_taken_over()
+            && let Err(conflict) = self.input.check_exposure(exposed())
         {
             self.invalidate_observation();
             self.last_target_window = None;
@@ -2019,6 +2048,7 @@ impl DesktopPlatform for PlatformBackend {
     ) -> Result<AppActionResult, HelperError> {
         self.frame_pending = None;
         self.input.begin_batch();
+        self.input.watch(true);
         let result = self.app_command(params, cancel);
         if self.input.check_user_input_activity() {
             return Err(HelperError::new(

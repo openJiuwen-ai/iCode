@@ -97,6 +97,7 @@ class FakeDriver:
         ]
         self._state = DesktopState(
             platform="windows",
+            capabilities=("continuous_capture",),
             display=DisplayInfo(1920, 1080, 1.0, 0, 0, 1920, 1080),
             active_window=self._win,
             windows=(self._win,),

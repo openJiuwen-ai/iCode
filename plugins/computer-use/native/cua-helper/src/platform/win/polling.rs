@@ -21,15 +21,17 @@ pub(super) fn sleep_cancellable(ms: u64, cancel: &AtomicBool) -> bool {
 pub(super) fn confirm(
     cancel: &AtomicBool,
     timeout: Duration,
-    mut satisfied: impl FnMut() -> bool,
+    mut satisfied: impl FnMut() -> Result<bool, HelperError>,
 ) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         if cancel.load(Ordering::SeqCst) {
             return false;
         }
-        if satisfied() {
-            return true;
+        match satisfied() {
+            Ok(true) => return true,
+            Ok(false) => (),
+            Err(_) => return false,
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() || sleep_cancellable(left.as_millis().clamp(1, 20) as u64, cancel) {
@@ -74,7 +76,13 @@ mod tests {
     #[test]
     fn confirmation_reads_are_bounded_and_cancellable() {
         let cancel = AtomicBool::new(false);
-        assert!(!confirm(&cancel, Duration::ZERO, || false));
+        assert!(!confirm(&cancel, Duration::ZERO, || Ok(false)));
+        let mut reads = 0;
+        assert!(!confirm(&cancel, Duration::from_secs(1), || {
+            reads += 1;
+            Err(HelperError::new("human_takeover", "input during readback"))
+        }));
+        assert_eq!(reads, 1);
         cancel.store(true, Ordering::SeqCst);
         assert!(!confirm(&cancel, Duration::from_secs(1), || panic!(
             "read after cancellation"

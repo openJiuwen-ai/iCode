@@ -275,6 +275,12 @@ async def _action_tool(
             return replace(
                 result, capture_warning="No verified window for follow-up capture. Inspect before continuing."
             )
+        if "continuous_capture" not in result.state.capabilities:
+            return replace(
+                result,
+                capture_warning="Automatic screenshot not requested from this helper. Upgrade the helper or use "
+                "computer_observe separately. Do not replay the action.",
+            )
         # Retain confirmed dispatch even if the registry has to terminate a hung capture.
         dispatched = replace(result, state=p.DesktopState(), capture_warning=unavailable)
         try:
@@ -364,7 +370,7 @@ async def computer_act(
     frame_id: Annotated[
         str,
         "Use the latest window frame_id for image pixels, one pointer action per frame. Otherwise use screen pixels. "
-        "Raw typing and all keystrokes need a fresh frame_id each, one step per call. Use screenshot=true and check the draft before Enter.",
+        "Raw typing and all keystrokes need a fresh frame_id each, one step per call. Check a new screenshot before Enter (screenshot=true with continuous_capture, otherwise computer_observe).",
     ] = "",
 ) -> str | ToolOutput:
     """Execute 1-8 actions on current refs. UIA needs no focus click. Inspect the returned [VIEW] before retrying partial work. Protected actions require a separate click with live checks. Stop on human_takeover."""

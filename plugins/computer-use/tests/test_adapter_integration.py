@@ -203,7 +203,7 @@ async def test_action_follow_up_never_replays_or_discards_input(tmp_path: Path, 
                 target_window_id=request.window_id,
                 elements=(),
                 input_mode="uia+hid",
-                capabilities=("targeted_hid",),
+                capabilities=("targeted_hid", "continuous_capture"),
                 frame=p.Frame(f"frame{self.observations}", p.Bounds(120, 200, 1, 1), 1),
             )
             return await super().observe(request)
@@ -922,7 +922,7 @@ async def test_post_action_cleanup_failure_with_screenshot_omits_dead_frame_id(t
                     target_window_id=request.window_id or "w:1001",
                     elements=(),
                     input_mode="uia+hid",
-                    capabilities=("targeted_hid",),
+                    capabilities=("targeted_hid", "continuous_capture"),
                     frame=p.Frame("frame-dead", p.Bounds(120, 200, 1, 1), 1),
                 )
             outcome = await super().observe(request)
@@ -1359,7 +1359,7 @@ async def test_final_disconnect_keeps_image_but_retires_interaction_state(
         target_window_id="w:1001",
         elements=(),
         input_mode="uia+hid",
-        capabilities=("targeted_hid",),
+        capabilities=("targeted_hid", "continuous_capture"),
         frame=p.Frame("obsolete", p.Bounds(120, 200, 1, 1), 1),
     )
     configure_driver_factory(

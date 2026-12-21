@@ -45,6 +45,9 @@ def test_no_controls_and_unknown_foreground_have_specific_recovery() -> None:
         capabilities=("targeted_hid",),
     )
     header = render_state_header(state)
+    assert "screenshot=true" not in header and "computer_observe" in header
+    modern = replace(state, capabilities=(*state.capabilities, "continuous_capture"))
+    assert "screenshot=true" in render_state_header(modern)
     assert "focus_required" in header and "no_actionable_refs" in header
     assert "focus_required" not in render_state_header(replace(state, input_mode="uia_only"))
     assert "no_actionable_refs" not in render_state_header(replace(state, truncated_elements=2))

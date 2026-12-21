@@ -708,11 +708,26 @@ fn failed_identity_reads_are_not_empty_labels() {
     assert_eq!(sample.truncated, 1);
 }
 
-/// Re-query live visibility, enabled state, and bounding rectangle right before HID interaction.
-/// Fail-closed: unknown/unreadable offscreen or enabled properties reject HID interaction.
-pub fn verify_control(stored: &StoredRef) -> Result<(), HelperError> {
+fn verify_control(stored: &StoredRef) -> Result<(), HelperError> {
+    verify_properties(stored, || Ok(()))
+}
+
+pub(super) fn verify_for_dispatch(
+    stored: &StoredRef,
+    gate: super::Dispatch<'_>,
+) -> Result<(), HelperError> {
+    verify_properties(stored, || gate.check())
+}
+
+// A background control can become foreground between the two COM calls.
+fn verify_properties(
+    stored: &StoredRef,
+    after_read: impl Fn() -> Result<(), HelperError>,
+) -> Result<(), HelperError> {
     unsafe {
-        let is_offscreen = stored.element.CurrentIsOffscreen().map_err(|_| {
+        let is_offscreen = stored.element.CurrentIsOffscreen();
+        after_read()?;
+        let is_offscreen = is_offscreen.map_err(|_| {
             HelperError::new(
                 "stale_ref",
                 "Cannot verify whether UI element is offscreen (fail-closed).",
@@ -724,7 +739,9 @@ pub fn verify_control(stored: &StoredRef) -> Result<(), HelperError> {
                 "UI element is currently offscreen.",
             ));
         }
-        let is_enabled = stored.element.CurrentIsEnabled().map_err(|_| {
+        let is_enabled = stored.element.CurrentIsEnabled();
+        after_read()?;
+        let is_enabled = is_enabled.map_err(|_| {
             HelperError::new(
                 "stale_ref",
                 "Cannot verify whether UI element is enabled (fail-closed).",
@@ -815,10 +832,10 @@ pub fn try_uia_invoke(
     stored: &StoredRef,
     gate: super::Dispatch<'_>,
 ) -> Result<Option<&'static str>, HelperError> {
-    if let Some(button) = stored.invoke_pattern() {
+    if let Some(button) = gate.read(stored.invoke_pattern())? {
         return invoke_provider(gate, "uia_invoke", || unsafe { button.Invoke() });
     }
-    if let Some(toggle) = stored.toggle_pattern() {
+    if let Some(toggle) = gate.read(stored.toggle_pattern())? {
         return invoke_provider(gate, "uia_toggle", || unsafe { toggle.Toggle() });
     }
     let selection: windows::core::Result<IUIAutomationSelectionItemPattern> = unsafe {
@@ -826,7 +843,9 @@ pub fn try_uia_invoke(
             .element
             .GetCurrentPatternAs(access::UIA_SelectionItemPatternId)
     };
-    let Ok(item) = selection else { return Ok(None) };
+    let Ok(item) = gate.read(selection)? else {
+        return Ok(None);
+    };
     invoke_provider(gate, "uia_select", || unsafe { item.Select() })
 }
 
@@ -844,11 +863,11 @@ pub fn set_checked(
     gate: super::Dispatch<'_>,
 ) -> Result<&'static str, HelperError> {
     unsafe {
-        let toggle = stored.toggle_pattern().ok_or_else(|| {
+        let toggle = gate.read(stored.toggle_pattern())?.ok_or_else(|| {
             HelperError::new("bad_request", "Control does not support TogglePattern.")
         })?;
         let read = || checked(&toggle);
-        let current = read().ok_or_else(|| {
+        let current = gate.read(read())?.ok_or_else(|| {
             HelperError::new(
                 "blocked",
                 "Cannot safely toggle an unreadable or mixed state.",
@@ -862,7 +881,7 @@ pub fn set_checked(
             gate.commit(|| toggle.Toggle().map_err(|_| uncertain_action()))?;
         }
         if !super::polling::confirm(gate.cancel, std::time::Duration::from_millis(500), || {
-            read() == Some(desired)
+            gate.read(read() == Some(desired))
         }) {
             return Err(uncertain_action());
         }
@@ -913,14 +932,13 @@ pub fn try_uia_set_value(
     gate: super::Dispatch<'_>,
 ) -> Result<bool, HelperError> {
     unsafe {
-        let Some(vp) = stored.value_pattern() else {
+        let Some(vp) = gate.read(stored.value_pattern())? else {
             return Ok(false);
         };
         let target_text = if clear {
             text.to_string()
         } else {
-            let existing = vp
-                .CurrentValue()
+            let existing = gate.read(vp.CurrentValue())?
                 .map_err(|_| {
                     HelperError::new(
                         "unavailable",
@@ -1226,7 +1244,7 @@ pub(super) fn activate_button(
     };
     unsafe {
         let el = &stored.element;
-        let Ok(hwnd) = el.CachedNativeWindowHandle() else {
+        let Ok(hwnd) = gate.read(el.CachedNativeWindowHandle())? else {
             return Ok(false);
         };
         if hwnd.0.is_null() || hwnd == stored.hwnd {
@@ -1245,9 +1263,19 @@ pub(super) fn activate_button(
             push_name.is_some(),
             gate,
             || {
-                if push_name.is_some_and(|name| {
-                    name.is_empty() || !el.CurrentName().is_ok_and(|n| control_name(n) == name)
-                }) || !el.CurrentNativeWindowHandle().is_ok_and(|id| id == hwnd)
+                let name_matches = match push_name {
+                    Some(name) => {
+                        !name.is_empty()
+                            && gate
+                                .read(el.CurrentName())?
+                                .is_ok_and(|n| control_name(n) == name)
+                    }
+                    None => true,
+                };
+                if !name_matches
+                    || !gate
+                        .read(el.CurrentNativeWindowHandle())?
+                        .is_ok_and(|id| id == hwnd)
                     || GetAncestor(hwnd, GA_ROOT) != stored.hwnd
                     || !super::windows_util::verify_window_identity(
                         hwnd,
@@ -1260,7 +1288,7 @@ pub(super) fn activate_button(
                         "Cannot verify the native button before activation.",
                     ));
                 }
-                verify_control(stored)
+                verify_for_dispatch(stored, gate)
             },
             || {
                 if SendMessageTimeoutW(
@@ -1645,6 +1673,59 @@ mod tests {
         }
         assert_eq!(sibling_clicks, 0);
         assert_eq!(sibling_res.unwrap_err().code, "stale_ref");
+    }
+}
+
+#[test]
+fn transient_foreground_between_provider_reads_revokes_write_and_submit() {
+    use std::cell::Cell;
+    let cancel = AtomicBool::new(false);
+    for exposed in [false, true] {
+        for submit in [false, true] {
+            let input = super::input::InputController::new();
+            let foreground = Cell::new(false);
+            let changed = Cell::new(false);
+            let gate = super::Dispatch {
+                cancel: &cancel,
+                activity: &|| {
+                    if input.watch(foreground.get()) && changed.get() {
+                        return Err(HelperError::new("human_takeover", "physical input"));
+                    }
+                    Ok(())
+                },
+            };
+            gate.check().unwrap();
+            let mut field = String::from("draft");
+            let original = gate
+                .read({
+                    foreground.set(exposed);
+                    field.clone()
+                })
+                .unwrap();
+            foreground.set(false);
+            changed.set(true);
+            field.push_str("+human");
+            let mut calls = 0;
+            let result = if submit {
+                super::guards::commit_guarded(gate, true, || {
+                    calls += 1;
+                    Ok(())
+                })
+            } else {
+                commit_value(gate, Some(false), || {
+                    calls += 1;
+                    field = format!("{original}+agent");
+                    Ok(())
+                })
+            };
+            assert_eq!(calls, usize::from(!exposed));
+            if exposed {
+                assert_eq!(result.unwrap_err().code, "human_takeover");
+                assert_eq!(field, "draft+human");
+            } else {
+                result.unwrap();
+            }
+        }
     }
 }
 

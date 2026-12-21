@@ -114,7 +114,7 @@ All environment variables are snapshotted once and fail closed on malformed secu
 
 Read `target` and `view_id` from `[STATE]`. `active` describes the foreground window, which can differ from the target. `mode=uia_only` means system input is disabled. `caps` comes from the running helper handshake. A legacy helper advertises `base`. Upgrade it before using `set_checked`, role-constrained waits or refs after an in-batch text wait.
 
-Once a target enters the foreground, user activity monitoring continues through the action, its refresh and a requested follow-up screenshot. On `human_takeover`, end the turn. A completed action remains recorded even when its screenshot is discarded. A separate read-only observation remains available. Upgrade older helpers for the `continuous_capture` capability before requesting automatic screenshots.
+Once a provider read or another checkpoint observes the target in the foreground, user activity monitoring continues through the action, its refresh and a requested follow-up screenshot. On `human_takeover`, end the turn. A completed action remains recorded even when its screenshot is discarded. A separate read-only observation remains available. An entirely passive background action retains its scope during capture. Without `continuous_capture`, the action result retains its confirmed state. Upgrade the helper or take a separate screenshot without replaying the action.
 
 Prefer direct operations on `uia=invoke`, `uia=value` and `uia=toggle` controls. For example, given refs and a view ID from the same snapshot, send the following `computer_act` steps.
 
@@ -175,7 +175,7 @@ Inspect the saved 320 × 144 image. Substitute the latest `frame_id` in this exa
 
 若在定位或键盘校验时发现用户接管，优先报告接管。打字停止时，定位点击可能已经发出。最后一次鼠标或键盘操作完成校验后，若焦点和指针保持不变，Windows 输入时间戳无法区分软件注入和在原控件中继续打字。请等工具返回后再操作桌面。聚焦失败时请用户将窗口切到前台，再重新观察。遇到 `human_takeover` 立即结束本轮，不要切换到命令行模拟输入。同一轮内仍可查看状态或关闭助手，等待、桌面操作和剪贴板写入会被拒绝，关闭助手也不会解除限制。收到新的用户请求后再继续。
 
-助手在读取前台控件属性后、实际写入或激活前再次检查用户接管。若回执同时包含目标错误和 `human_takeover`，请保留错误供排查，并立即结束本轮。被动操作后台控件时，无关的桌面活动不会单独触发接管。
+助手在读取控件属性后检查目标是否进入前台。一旦检测到前台状态，接管检查持续到关联截图结束。全程被动的后台操作保留原监控范围。旧版助手不支持自动截图时，保留已确认的状态，升级助手或单独截图即可，不要重放动作。若回执同时包含目标错误和 `human_takeover`，请保留错误供排查，并立即结束本轮。被动操作后台控件时，无关的桌面活动不会单独触发接管。
 
 `ok` 表示步骤已执行，`checks_verified` 只确认指定条件。提交前核对对象和内容，提交后检查新回执。截图失败或超时应先观察当前状态，避免重复提交。用 iCode 所在环境的 `icode-cua-setup --check` 核对实际加载路径、哈希和缺失能力。
 

@@ -181,8 +181,8 @@ def prepare_actions(
         if len(steps) != 1 or not frame_id:
             raise ComputerError(
                 "blocked",
-                "Check the target and field in a fresh window screenshot. Send one keyboard step with frame_id and "
-                "screenshot=true. Check the draft and recipient before a separate Enter with the new frame_id.",
+                "Check the target and field in a fresh window screenshot. Send one keyboard step with frame_id. "
+                "Get a new screenshot. Check the draft and recipient before a separate Enter with the new frame_id.",
             )
         if steps[0].op == "type" and any(c in steps[0].text for c in "\r\n"):
             raise ComputerError(

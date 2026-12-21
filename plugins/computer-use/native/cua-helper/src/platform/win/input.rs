@@ -46,7 +46,7 @@ pub struct InputController {
     held_right_mouse: bool,
     sends: usize,
     last_known_cursor: Option<(i32, i32)>,
-    last_input_tick: u32,
+    last_input_tick: std::cell::Cell<u32>,
     // UIA can activate its own root during a blocking call. Neither losing
     // foreground again nor observing a later passive step ends this interval.
     monitoring: std::cell::Cell<bool>,
@@ -75,7 +75,7 @@ impl InputController {
             held_right_mouse: false,
             sends: 0,
             last_known_cursor: None,
-            last_input_tick: 0,
+            last_input_tick: 0.into(),
             monitoring: false.into(),
             takeover_latched: false.into(),
         }
@@ -86,7 +86,7 @@ impl InputController {
         self.takeover_latched.set(false);
         self.monitoring.set(false);
         self.last_known_cursor = get_cursor_pos();
-        self.last_input_tick = get_last_input_tick();
+        self.last_input_tick.set(get_last_input_tick());
     }
 
     pub(super) fn watch(&self, exposed: bool) -> bool {
@@ -131,15 +131,25 @@ impl InputController {
             self.takeover_latched.set(true);
             return true;
         }
-        if self.last_input_tick != 0 {
-            let now_tick = get_last_input_tick();
-            if now_tick != 0 && now_tick != self.last_input_tick {
-                let conflict = acknowledged.is_none_or(|target| target.verify().is_err());
-                self.takeover_latched.set(conflict);
-                return conflict;
-            }
+        self.check_tick(get_last_input_tick(), || {
+            acknowledged.is_some_and(|target| target.verify().is_ok())
+        })
+    }
+
+    fn check_tick(&self, sampled: u32, acknowledge: impl FnOnce() -> bool) -> bool {
+        let baseline = self.last_input_tick.get();
+        if baseline == 0 || sampled == 0 || baseline == sampled {
+            return false;
         }
-        false
+        if acknowledge() {
+            // Only commit the verified sample. Input during focus verification
+            // must still be visible to the next strict check.
+            self.last_input_tick.set(sampled);
+            false
+        } else {
+            self.takeover_latched.set(true);
+            true
+        }
     }
 
     pub fn ensure_not_taken_over(&self) -> Result<(), HelperError> {
@@ -155,7 +165,7 @@ impl InputController {
     fn record_synthetic_state(&mut self) {
         // A key, wheel or button transition cannot authorize a pointer move.
         self.sends += 1;
-        self.last_input_tick = get_last_input_tick();
+        self.last_input_tick.set(get_last_input_tick());
     }
 
     /// The same gate applies before the first HID event and after a synthetic baseline.
@@ -790,6 +800,39 @@ mod tests {
     }
 
     #[test]
+    fn follow_up_inherits_scope_and_can_only_promote_it() {
+        for (action, during, conflict) in [
+            (false, false, false),
+            (false, true, true),
+            (true, false, true),
+        ] {
+            let mut ctrl = InputController::new();
+            ctrl.watch(action);
+            ctrl.check_exposure(during).unwrap();
+            // A later observation of background cannot erase an earlier exposure.
+            ctrl.takeover_latched.set(true);
+            assert_eq!(ctrl.check_exposure(false).is_err(), conflict);
+            ctrl.begin_batch();
+            assert!(!ctrl.watch(false));
+        }
+    }
+
+    #[test]
+    fn follow_up_only_accepts_the_exact_acknowledged_tick() {
+        let ctrl = InputController::new();
+        ctrl.last_input_tick.set(110);
+        let clock = std::cell::Cell::new(111);
+        assert!(!ctrl.check_tick(clock.get(), || {
+            clock.set(112);
+            true
+        }));
+        assert!(!ctrl.check_tick(111, || panic!("already acknowledged")));
+        assert!(ctrl.check_tick(clock.get(), || false));
+        assert!(ctrl.check_user_input_activity());
+        assert_eq!(ctrl.last_input_tick.get(), 111);
+    }
+
+    #[test]
     fn non_motion_events_never_authorize_a_new_pointer_location() {
         let mut input = InputController::new();
         input.begin_batch();
@@ -1244,7 +1287,7 @@ fn cleanup_accounts_for_its_own_events_without_erasing_prior_takeover() {
     for mouse in [false, true] {
         for user in [false, true] {
             let mut ctrl = InputController::new();
-            ctrl.last_input_tick = 60;
+            ctrl.last_input_tick.set(60);
             if mouse {
                 ctrl.held_left_mouse = true;
             } else {
@@ -1252,17 +1295,17 @@ fn cleanup_accounts_for_its_own_events_without_erasing_prior_takeover() {
             }
             let mut count = 0;
             ctrl.release_with(
-                |c| user || c.last_input_tick != 60,
+                |c| user || c.last_input_tick.get() != 60,
                 |_| {
                     count += 1;
                     Ok(())
                 },
-                |c| c.last_input_tick = 110,
+                |c| c.last_input_tick.set(110),
             )
             .unwrap();
             assert_eq!(count, 1);
             assert!(!ctrl.has_held_inputs());
-            assert_eq!(ctrl.last_input_tick, 110);
+            assert_eq!(ctrl.last_input_tick.get(), 110);
             assert_eq!(ctrl.takeover_latched.get(), user);
         }
     }
