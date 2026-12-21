@@ -2206,6 +2206,17 @@ async def _acquire_for_prepare[T](acquire: Callable[[], T | None], release: Call
         raise
 
 
+async def _wait_for_file_snapshot(worker: asyncio.Future[None]) -> None:
+    """Keep the file lock until the worker stops mutating the current turn."""
+    try:
+        await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # A late snapshot error must not turn an interrupt into a tool failure.
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await finish_close(worker)
+        raise
+
+
 def mutation_lock(
     tracker: MutationTracker | None,
     tool_name: str,
@@ -2310,16 +2321,15 @@ async def prepare_mutation_tracking(
         writes_file = is_file_write_tool(tool_name, tool_kind)
         ctx.capture_at_publication = writes_file and guard.current().active
         if writes_file and not ctx.capture_at_publication:
-            ctx.file_mutation = await loop.run_in_executor(
-                None,
-                ctx.observe(_track_file_mutation_before),
-                tracker,
-                tool_name,
-                args,
-                call_id,
-                workspace_cwd,
-                tool_operation_id,
-            )
+
+            def capture_before() -> None:
+                # record() appends to the current turn. Hand the row to abort
+                # before the wait re-raises cancellation and the lock exits.
+                ctx.file_mutation = _track_file_mutation_before(
+                    tracker, tool_name, args, call_id, workspace_cwd, tool_operation_id
+                )
+
+            await _wait_for_file_snapshot(loop.run_in_executor(None, ctx.observe(capture_before)))
             if ctx.file_mutation is not None:
                 # Tight write-interval lower bound: record() runs pre-write.
                 ctx.file_mutation.t_start = ctx.file_mutation.timestamp
@@ -2389,11 +2399,14 @@ async def finalize_mutation_tracking(
             # writer. Do not adopt it as a rollback endpoint.
             if tool_errored and ctx.file_mutation.t_end is None:
                 tracker.settle_failed_publication(ctx.file_mutation)
+                ctx.file_mutation.t_end = time.time()
             else:
-                await loop.run_in_executor(
-                    None, ctx.observe(partial(tracker.record_after, ctx.file_mutation, settled=True))
-                )
-            ctx.file_mutation.t_end = time.time()
+
+                def capture_after(mutation: FileMutation) -> None:
+                    tracker.record_after(mutation, settled=True)
+                    mutation.t_end = time.time()
+
+                await _wait_for_file_snapshot(loop.run_in_executor(None, ctx.observe(capture_after), ctx.file_mutation))
         result.file_changed_at = ctx.file_mutation.changed_at
         before_text, after_text, before_missing, after_missing = await loop.run_in_executor(
             None, ctx.observe(_read_file_snapshot_with_status), tracker, ctx.file_mutation

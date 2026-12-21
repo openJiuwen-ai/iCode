@@ -5758,8 +5758,12 @@
       "_track_git_capture_before": [
         ["thread_pool", "await asyncio.get_running_loop().run_in_executor(None, ctx.observe(_capture))", "unresolved"]
       ],
+      "_wait_for_file_snapshot": [
+        ["shield", "await asyncio.shield(worker)", "unresolved"],
+        ["wrapper", "await finish_close(worker)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
+      ],
       "finalize_mutation_tracking": [
-        ["thread_pool", "await loop.run_in_executor(None, ctx.observe(partial(tracker.record_after, ctx.file_mutation, settled=True)))", "unresolved"],
+        ["wrapper", "await _wait_for_file_snapshot(loop.run_in_executor(None, ctx.observe(capture_after), ctx.file_mutation))", "unresolved", "chrys.service.mutations.pipeline._wait_for_file_snapshot"],
         ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_read_file_snapshot_with_status), tracker, ctx.file_mutation)", "unresolved"],
         ["wrapper", "await _finish_shell_capture(tracker, ctx, call_id, coordinator, tool_errored, allow_literal_proof=allow_literal_proof)", "unresolved", "chrys.service.mutations.pipeline._finish_shell_capture"],
         ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_read_shell_snapshots), tracker, shell_mutations)", "unresolved"],
@@ -5768,7 +5772,7 @@
       "prepare_mutation_tracking": [
         ["awaitable", "await advertise(args)", "unresolved"],
         ["wrapper", "await _acquire_for_prepare(partial(allocate_trace_file, tracker.store.mutations_dir), lambda reserved: discard_trace_file(reserved[1]))", "unresolved", "chrys.service.mutations.pipeline._acquire_for_prepare"],
-        ["thread_pool", "await loop.run_in_executor(None, ctx.observe(_track_file_mutation_before), tracker, tool_name, args, call_id, workspace_cwd, tool_operation_id)", "unresolved"],
+        ["wrapper", "await _wait_for_file_snapshot(loop.run_in_executor(None, ctx.observe(capture_before)))", "unresolved", "chrys.service.mutations.pipeline._wait_for_file_snapshot"],
         ["awaitable", "await scan(args)", "unresolved"]
       ],
       "prepare_mutation_tracking.advertise": [

@@ -250,6 +250,86 @@ async def test_only_successful_foreground_shell_certifies_output(tmp_path: Path,
 
 
 @pytest.mark.parametrize("child", [False, True], ids=["main", "child"])
+@pytest.mark.parametrize("pause", ["before-record", "before-return", "after-tool", "record-error"])
+async def test_cancel_drains_file_snapshot_under_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child: bool, pause: str
+) -> None:
+    target = tmp_path / "file.txt"
+    await asyncio.to_thread(target.write_bytes, b"original")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    middleware = _file_middleware(EventBus(), tracker, child=child)
+    context = _ctx("edit_file", KIND_FILESYSTEM_WRITE, args={"path": str(target)})
+    entered, release = threading.Event(), threading.Event()
+    record, record_after = tracker.record, tracker.record_after
+
+    def pause_worker() -> None:
+        entered.set()
+        if not release.wait(ENGINE_TURN_TIMEOUT):
+            raise TimeoutError("snapshot worker was not released")
+
+    def prepare(path, operation, source, tool_call_id, *, tool_operation_id=None):
+        if pause in {"before-record", "record-error"}:
+            pause_worker()
+        if pause == "record-error":
+            raise OSError("snapshot failed while draining")
+        row = record(path, operation, source, tool_call_id, tool_operation_id=tool_operation_id)
+        if pause == "before-return":
+            pause_worker()
+        return row
+
+    def finalize(mutation, *, settled=False):
+        if settled:
+            pause_worker()
+        record_after(mutation, settled=settled)
+
+    if pause == "after-tool":
+        monkeypatch.setattr(tracker, "record_after", finalize)
+    else:
+        monkeypatch.setattr(tracker, "record", prepare)
+
+    async def edit() -> None:
+        await asyncio.to_thread(target.write_bytes, b"edited")
+        context.result = "done"
+
+    task = asyncio.create_task(middleware.process(context, lambda: HookCommitMiddleware().process(context, edit)))
+    try:
+        await wait_for(lambda: entered.is_set() or task.done(), description="file snapshot in flight")
+        if task.done():
+            await task
+        assert entered.is_set()
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert tracker.get_file_lock(str(target)).locked()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert task.cancelled()
+    assert not tracker.get_file_lock(str(target)).locked()
+    if pause == "record-error":
+        assert not tracker.get_turn_mutations(1).mutations
+        return
+    tracker.start_turn(2)
+    (row,) = tracker.get_turn_mutations(1).mutations
+    assert not tracker.get_turn_mutations(2).mutations
+    assert row.settled
+    executed = pause == "after-tool"
+    assert tracker.store.read_blob(row.after_hash) == (b"edited" if executed else b"original")
+    assert tracker.get_rollback_plan(2).paths == ({str(target)} if executed else set())
+    if executed:
+        assert row.t_end is not None
+    else:
+        assert await asyncio.to_thread(target.read_bytes) == b"original"
+        await asyncio.to_thread(target.write_bytes, b"peer")
+    await asyncio.to_thread(tracker.rollback, 2)
+    assert await asyncio.to_thread(target.read_bytes) == (b"original" if executed else b"peer")
+
+
+@pytest.mark.parametrize("child", [False, True], ids=["main", "child"])
 @pytest.mark.parametrize("committed", [True, False], ids=["writer-running", "awaiting-approval"])
 async def test_interrupted_edit_proves_no_change_only_when_it_cannot_still_write(
     tmp_path: Path, child: bool, committed: bool
