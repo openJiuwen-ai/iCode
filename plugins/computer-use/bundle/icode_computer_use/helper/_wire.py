@@ -53,6 +53,7 @@ CAPABILITIES = (
     "targeted_hid",
     "region",
     "keyboard_focus",
+    "continuous_capture",
 )
 
 
@@ -441,6 +442,10 @@ def serialize_step(step: NormalizedStep) -> dict[str, Any]:
 def observe_params(request: ObserveRequest, capabilities: tuple[str, ...]) -> dict[str, Any]:
     params = asdict(request)
     params.pop("max_chars")
+    if not request.follow_up:
+        params.pop("follow_up")
+    elif "continuous_capture" not in capabilities:
+        raise ComputerError("blocked", "Upgrade the helper for a follow-up capture.")
     if not request.region:
         params.pop("region")
     elif "region" not in capabilities:

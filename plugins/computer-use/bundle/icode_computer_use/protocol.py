@@ -203,6 +203,7 @@ class ObserveRequest:
     max_elements: int = DEFAULT_MAX_ELEMENTS
     max_chars: int = DEFAULT_VIEW_CHARS
     region: Bounds | None = None
+    follow_up: bool = False  # Internal continuation of an action, never a public observe argument.
 
 
 @dataclass(frozen=True, slots=True)

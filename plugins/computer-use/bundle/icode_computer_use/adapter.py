@@ -278,7 +278,9 @@ async def _action_tool(
         # Retain confirmed dispatch even if the registry has to terminate a hung capture.
         dispatched = replace(result, state=p.DesktopState(), capture_warning=unavailable)
         try:
-            observation, saved, rel = await _observe(ctx, driver, p.ObserveRequest("screenshot", window_id=window_id))
+            observation, saved, rel = await _observe(
+                ctx, driver, p.ObserveRequest("screenshot", window_id=window_id, follow_up=True)
+            )
             if saved is None or observation.state.target_window_id != window_id:
                 raise p.ComputerError("unavailable", "No matching window screenshot.")
             attachment = _inline(ctx, observation.screenshot)

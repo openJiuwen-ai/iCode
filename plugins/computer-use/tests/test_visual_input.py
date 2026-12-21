@@ -260,3 +260,13 @@ def test_region_shape_and_capability_are_checked_before_capture() -> None:
 def test_unknown_or_malformed_protocol_is_not_legacy(hello: dict[str, object]) -> None:
     with pytest.raises(p.ComputerError):
         parse_capabilities(hello)
+
+
+def test_only_linked_capture_requires_continuous_monitoring() -> None:
+    single = p.ObserveRequest("screenshot", window_id="w:1")
+    linked = replace(single, follow_up=True)
+    assert "follow_up" not in observe_params(single, ())
+    with pytest.raises(p.ComputerError, match="Upgrade the helper"):
+        observe_params(linked, ("targeted_hid",))
+    features = parse_capabilities({"protocol_version": 2, "capabilities": ["continuous_capture"]})
+    assert observe_params(linked, features)["follow_up"] is True

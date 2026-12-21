@@ -996,7 +996,7 @@ for line in sys.stdin:
             "ok": True,
             "result": {{
                 "protocol_version": 2,
-                "capabilities": ["targeted_hid"],
+                "capabilities": ["targeted_hid", "continuous_capture"],
                 "state": {{"platform": "windows", "target_window_id": "w:1001:42:99", "active_window": WIN}},
             }},
         }}

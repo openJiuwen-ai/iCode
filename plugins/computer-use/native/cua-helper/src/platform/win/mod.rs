@@ -452,7 +452,6 @@ struct InputBaseline {
 struct StepAdmission {
     block_system_input: bool,
     allow_elevated: bool,
-    interactive: bool,
 }
 
 impl InputBaseline {
@@ -556,6 +555,138 @@ impl Drop for PlatformBackend {
 }
 
 impl PlatformBackend {
+    fn observe_inner(
+        &mut self,
+        params: &ObserveParams,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<ObserveResult, HelperError> {
+        self.frame_pending = None;
+        let need_tree = params.mode != "screenshot";
+        let need_shot = params.mode != "ui_tree";
+        let explicit = !params.app_id.is_empty() || !params.window_id.is_empty();
+
+        if params.follow_up && (params.mode != "screenshot" || params.window_id.is_empty()) {
+            return Err(HelperError::new(
+                "bad_request",
+                "A follow-up needs a targeted screenshot.",
+            ));
+        }
+        if params.region.is_some() && (!need_shot || params.window_id.is_empty()) {
+            return Err(HelperError::new(
+                "bad_request",
+                "Region capture requires a window_id and image mode.",
+            ));
+        }
+        before_input(cancel)?;
+        let (mut state, target_hwnd) = if need_tree {
+            self.observe_state(
+                &params.app_id,
+                &params.window_id,
+                Some(SampleLimits {
+                    depth: params.max_depth.clamp(1, MAX_UIA_DEPTH),
+                    elements: params.max_elements.clamp(10, 300),
+                }),
+                true,
+                cancel,
+            )?
+        } else {
+            let all_windows = enumerate_windows();
+            let visible = all_windows
+                .iter()
+                .filter(|w| !self.policy.is_window_disallowed(w))
+                .cloned()
+                .collect();
+            if explicit {
+                let Some((hwnd, info)) =
+                    self.resolve_target_window(&params.app_id, &params.window_id, "", &all_windows)
+                else {
+                    return Err(HelperError::new(
+                        "not_found",
+                        "Target window was not found for screenshot.",
+                    ));
+                };
+                self.policy.check_window_allowed(&info)?;
+                let mut state = self.base_state(visible);
+                state.target_window_id = info.window_id.clone();
+                self.last_target_window = Some(info);
+                (state, Some(hwnd))
+            } else {
+                if let Some(fg) = foreground_window_info() {
+                    self.policy.check_window_allowed(&fg)?;
+                }
+                (self.base_state(visible), None)
+            }
+        };
+
+        if !need_tree {
+            self.invalidate_observation();
+            if !explicit {
+                self.last_target_window = None;
+            }
+        }
+        let screenshot = if need_shot {
+            let capture_hwnd = if explicit { target_hwnd } else { None };
+            let shot_result = (|| -> Result<_, HelperError> {
+                before_input(cancel)?;
+                let mask_rects = if capture_hwnd.is_none() {
+                    self.disallowed_window_rects()?
+                } else {
+                    Vec::new()
+                };
+                before_input(cancel)?;
+                // Retain the input baseline through the model's image inspection, not just within a batch.
+                if !params.follow_up {
+                    self.input.begin_batch();
+                }
+                let keyboard = capture_hwnd.and_then(KeyboardTarget::capture);
+                let (shot, masked_count) = capture_png(
+                    capture_hwnd,
+                    &state.display,
+                    &mask_rects,
+                    params.region.as_ref(),
+                )?;
+                before_input(cancel)?;
+                if let Some(hwnd) = capture_hwnd {
+                    let live =
+                        window_info_for_hwnd(hwnd, foreground_hwnd().unwrap_or_default(), false)
+                            .ok_or_else(|| {
+                                HelperError::new("stale_ref", "Window closed during capture.")
+                            })?;
+                    target::verify(
+                        self.last_target_window.as_ref(),
+                        &state.target_window_id,
+                        &live,
+                    )?;
+                    let frame = CapturedFrame {
+                        keyboard: keyboard.filter(|k| Some(*k) == KeyboardTarget::capture(hwnd)),
+                        window: live,
+                    };
+                    self.frame_pending = Some(frame);
+                }
+                Ok((shot, masked_count))
+            })();
+            match shot_result {
+                Ok((shot, masked_count)) => {
+                    if masked_count > 0 {
+                        state.observation_notes.push(format!(
+                            "Masked {masked_count} disallowed/unidentified window(s) in desktop screenshot"
+                        ));
+                    }
+                    Some(shot)
+                }
+                Err(err) => {
+                    self.invalidate_observation();
+                    self.last_target_window = None;
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
+        Ok(ObserveResult { state, screenshot })
+    }
+
     fn app_command(
         &mut self,
         params: &AppParams,
@@ -944,7 +1075,6 @@ impl PlatformBackend {
         let StepAdmission {
             block_system_input,
             allow_elevated,
-            interactive,
         } = admission;
         let step = &remaining[0];
         let target_label = if !step.ref_id.is_empty() {
@@ -1061,16 +1191,12 @@ impl PlatformBackend {
         let gate = Dispatch {
             cancel,
             activity: &|| {
-                if interactive
-                    || self
-                        .view
+                self.input.check_exposure(
+                    self.view
                         .refs
                         .get(&step.ref_id)
-                        .is_some_and(|r| foreground_root_matches(r.hwnd))
-                {
-                    self.input.ensure_not_taken_over()?;
-                }
-                Ok(())
+                        .is_some_and(|r| foreground_root_matches(r.hwnd)),
+                )
             },
         };
         let desktop = Dispatch {
@@ -1084,11 +1210,13 @@ impl PlatformBackend {
                     "UI ref not in the current view. Observe the target again.",
                 )
             })?;
-            let foreground = foreground_root_matches(stored.hwnd);
+            self.input
+                .check_exposure(foreground_root_matches(stored.hwnd))
+                .map_err(map_err)?;
             let checked = check_ref_target(stored);
-            if foreground || self.input.is_hid_engaged() {
-                self.input.ensure_not_taken_over().map_err(map_err)?;
-            }
+            self.input
+                .check_exposure(foreground_root_matches(stored.hwnd))
+                .map_err(map_err)?;
             checked?;
             Ok::<_, Box<(StepReport, &'static str)>>(stored)
         };
@@ -1487,122 +1615,18 @@ impl DesktopPlatform for PlatformBackend {
         params: &ObserveParams,
         cancel: &Arc<AtomicBool>,
     ) -> Result<ObserveResult, HelperError> {
-        self.frame_pending = None;
-        let need_tree = params.mode != "screenshot";
-        let need_shot = params.mode != "ui_tree";
-        let explicit = !params.app_id.is_empty() || !params.window_id.is_empty();
-
-        if params.region.is_some() && (!need_shot || params.window_id.is_empty()) {
-            return Err(HelperError::new(
-                "bad_request",
-                "Region capture requires a window_id and image mode.",
-            ));
-        }
-        before_input(cancel)?;
-        let (mut state, target_hwnd) = if need_tree {
-            self.observe_state(
-                &params.app_id,
-                &params.window_id,
-                Some(SampleLimits {
-                    depth: params.max_depth.clamp(1, MAX_UIA_DEPTH),
-                    elements: params.max_elements.clamp(10, 300),
-                }),
-                true,
-                cancel,
-            )?
-        } else {
-            let all_windows = enumerate_windows();
-            let visible = all_windows
-                .iter()
-                .filter(|w| !self.policy.is_window_disallowed(w))
-                .cloned()
-                .collect();
-            if explicit {
-                let Some((hwnd, info)) =
-                    self.resolve_target_window(&params.app_id, &params.window_id, "", &all_windows)
-                else {
-                    return Err(HelperError::new(
-                        "not_found",
-                        "Target window was not found for screenshot.",
-                    ));
-                };
-                self.policy.check_window_allowed(&info)?;
-                let mut state = self.base_state(visible);
-                state.target_window_id = info.window_id.clone();
-                self.last_target_window = Some(info);
-                (state, Some(hwnd))
-            } else {
-                if let Some(fg) = foreground_window_info() {
-                    self.policy.check_window_allowed(&fg)?;
-                }
-                (self.base_state(visible), None)
-            }
-        };
-
-        if !need_tree {
+        // The previous action owns the entire capture RPC, including lookup,
+        // validation failures and the gap between the two requests. A standalone
+        // observation may establish its own baseline even after a takeover.
+        let result = self.observe_inner(params, cancel);
+        if params.follow_up
+            && let Err(conflict) = self.input.ensure_not_taken_over()
+        {
             self.invalidate_observation();
-            if !explicit {
-                self.last_target_window = None;
-            }
+            self.last_target_window = None;
+            return Err(conflict);
         }
-        let screenshot = if need_shot {
-            let capture_hwnd = if explicit { target_hwnd } else { None };
-            let shot_result = (|| -> Result<_, HelperError> {
-                before_input(cancel)?;
-                let mask_rects = if capture_hwnd.is_none() {
-                    self.disallowed_window_rects()?
-                } else {
-                    Vec::new()
-                };
-                before_input(cancel)?;
-                // Retain the input baseline through the model's image inspection, not just within a batch.
-                self.input.begin_batch();
-                let keyboard = capture_hwnd.and_then(KeyboardTarget::capture);
-                let (shot, masked_count) = capture_png(
-                    capture_hwnd,
-                    &state.display,
-                    &mask_rects,
-                    params.region.as_ref(),
-                )?;
-                before_input(cancel)?;
-                if let Some(hwnd) = capture_hwnd {
-                    let live =
-                        window_info_for_hwnd(hwnd, foreground_hwnd().unwrap_or_default(), false)
-                            .ok_or_else(|| {
-                                HelperError::new("stale_ref", "Window closed during capture.")
-                            })?;
-                    target::verify(
-                        self.last_target_window.as_ref(),
-                        &state.target_window_id,
-                        &live,
-                    )?;
-                    self.frame_pending = Some(CapturedFrame {
-                        keyboard: keyboard.filter(|k| Some(*k) == KeyboardTarget::capture(hwnd)),
-                        window: live,
-                    });
-                }
-                Ok((shot, masked_count))
-            })();
-            match shot_result {
-                Ok((shot, masked_count)) => {
-                    if masked_count > 0 {
-                        state.observation_notes.push(format!(
-                            "Masked {masked_count} disallowed/unidentified window(s) in desktop screenshot"
-                        ));
-                    }
-                    Some(shot)
-                }
-                Err(err) => {
-                    self.invalidate_observation();
-                    self.last_target_window = None;
-                    return Err(err);
-                }
-            }
-        } else {
-            None
-        };
-
-        Ok(ObserveResult { state, screenshot })
+        result
     }
 
     fn act(
@@ -1635,12 +1659,12 @@ impl DesktopPlatform for PlatformBackend {
             self.input.begin_batch();
         }
         let input_baseline = InputBaseline::capture(frame, self.last_target_window.as_ref());
-        let mut monitor_desktop = from_frame;
+        self.input.watch(from_frame);
         let mut acknowledged_hid = None;
         // Monitor human input across the entire checked continuation, including
         // a background preparation control that can activate its own root.
         let checked_batch = params.steps.iter().any(|s| s.checkpoint);
-        let mut foreground_mutated = checked_batch;
+        self.input.watch(checked_batch);
         let mut restricted = false;
 
         for (i, step) in params.steps.iter().enumerate() {
@@ -1659,7 +1683,7 @@ impl DesktopPlatform for PlatformBackend {
             }
             // Check human takeover on HID batches AND on foreground UIA mutations (without false-triggering
             // background non-interactive desktop sessions where foreground is NULL or unrelated).
-            let takeover_active = self.input.is_hid_engaged() || foreground_mutated;
+            let takeover_active = self.input.watch(false);
             if (from_frame || (i > 0 && takeover_active)) && self.input.check_user_input_activity()
             {
                 reports.push(StepReport {
@@ -1704,7 +1728,7 @@ impl DesktopPlatform for PlatformBackend {
             // Passive, unrelated background UIA work does not claim the physical desktop.
             let interactive = !matches!(step.op.as_str(), "wait" | "wait_text")
                 && (from_frame || takeover_active || step_targets_foreground || step.op == "focus");
-            monitor_desktop |= interactive;
+            self.input.watch(interactive);
             let pre_win_ids: HashSet<String> = if has_more {
                 let pre_enum = enumerate_windows_checked(false);
                 if pre_enum.incomplete {
@@ -1732,7 +1756,7 @@ impl DesktopPlatform for PlatformBackend {
                 HashSet::new()
             };
 
-            if interactive && self.input.check_user_input_activity() {
+            if self.input.watch(false) && self.input.check_user_input_activity() {
                 let (rep, stop) = step_error_report(
                     idx,
                     &step.op,
@@ -1752,12 +1776,15 @@ impl DesktopPlatform for PlatformBackend {
                 StepAdmission {
                     block_system_input: params.block_system_input || restricted,
                     allow_elevated,
-                    interactive,
                 },
                 cancel,
             );
-            if (interactive || self.input.is_hid_engaged())
-                && self.input.check_user_input_activity()
+            if self.input.watch(
+                self.view
+                    .refs
+                    .get(&step.ref_id)
+                    .is_some_and(|r| foreground_root_matches(r.hwnd)),
+            ) && self.input.check_user_input_activity()
             {
                 let sent = match &result {
                     Ok(_) => true,
@@ -1782,10 +1809,6 @@ impl DesktopPlatform for PlatformBackend {
             let focused_hwnd = match result {
                 Ok((rep, focused)) => {
                     reports.push(rep);
-                    if step_targets_foreground && !matches!(step.op.as_str(), "wait" | "wait_text")
-                    {
-                        foreground_mutated = true;
-                    }
                     focused
                 }
                 Err(boxed) => {
@@ -1889,8 +1912,16 @@ impl DesktopPlatform for PlatformBackend {
         // Retain the physical-input baseline through window transitions and the
         // final UIA refresh. Emergency key/button releases change LastInputInfo
         // themselves, so sample before cleanup when anything is still held.
-        monitor_desktop |= self.input.is_hid_engaged();
-        let took_over = monitor_desktop && self.input.conflict_during_refresh(acknowledged_hid);
+        let touched_foreground = |this: &Self| {
+            params.steps.iter().take(reports.len()).any(|step| {
+                this.view
+                    .refs
+                    .get(&step.ref_id)
+                    .is_some_and(|r| foreground_root_matches(r.hwnd))
+            })
+        };
+        let took_over = self.input.watch(touched_foreground(self))
+            && self.input.conflict_during_refresh(acknowledged_hid);
         if let Err(rel_err) = self.input.release_held_inputs() {
             if !warning.is_empty() {
                 warning.push(' ');
@@ -1950,7 +1981,15 @@ impl DesktopPlatform for PlatformBackend {
         }
         // Completed effects remain completed. A later takeover only stops the
         // continuation, including a second tool call in this invocation.
-        if took_over || (monitor_desktop && self.input.conflict_during_refresh(acknowledged_hid)) {
+        let now_foreground = self
+            .last_target_window
+            .as_ref()
+            .and_then(|target| parse_window_token(&target.window_id))
+            .is_some_and(|(hwnd, _, _)| foreground_root_matches(hwnd));
+        if took_over
+            || (self.input.watch(now_foreground)
+                && self.input.conflict_during_refresh(acknowledged_hid))
+        {
             stop_reason = "human_takeover".to_string();
         }
         if stop_reason.is_empty()
@@ -2031,6 +2070,7 @@ impl DesktopPlatform for PlatformBackend {
         cancel: &Arc<AtomicBool>,
     ) -> Result<AppActionResult, HelperError> {
         self.frame_pending = None;
+        self.input.begin_batch();
         let timeout_ms = params.timeout_ms.clamp(100, 15000);
         let timeout = Duration::from_millis(timeout_ms);
         let mut matched = true;
@@ -2613,6 +2653,7 @@ mod tests {
         let err = backend
             .observe(
                 &ObserveParams {
+                    follow_up: false,
                     region: None,
                     mode: "both".into(),
                     app_id: String::new(),

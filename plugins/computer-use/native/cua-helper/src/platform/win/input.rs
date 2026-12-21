@@ -47,7 +47,10 @@ pub struct InputController {
     sends: usize,
     last_known_cursor: Option<(i32, i32)>,
     last_input_tick: u32,
-    takeover_latched: bool,
+    // UIA can activate its own root during a blocking call. Neither losing
+    // foreground again nor observing a later passive step ends this interval.
+    monitoring: std::cell::Cell<bool>,
+    takeover_latched: std::cell::Cell<bool>,
 }
 
 fn guarded_check<T>(
@@ -73,15 +76,31 @@ impl InputController {
             sends: 0,
             last_known_cursor: None,
             last_input_tick: 0,
-            takeover_latched: false,
+            monitoring: false.into(),
+            takeover_latched: false.into(),
         }
     }
 
     pub fn begin_batch(&mut self) {
         self.sends = 0;
-        self.takeover_latched = false;
+        self.takeover_latched.set(false);
+        self.monitoring.set(false);
         self.last_known_cursor = get_cursor_pos();
         self.last_input_tick = get_last_input_tick();
+    }
+
+    pub(super) fn watch(&self, exposed: bool) -> bool {
+        if exposed || self.is_hid_engaged() {
+            self.monitoring.set(true);
+        }
+        self.monitoring.get()
+    }
+
+    pub(super) fn check_exposure(&self, exposed: bool) -> Result<(), HelperError> {
+        if self.watch(exposed) {
+            self.ensure_not_taken_over()?;
+        }
+        Ok(())
     }
 
     pub fn is_hid_engaged(&self) -> bool {
@@ -103,18 +122,21 @@ impl InputController {
     /// messages during readback. LastInputInfo has no source, so a tick alone
     /// at that point cannot establish takeover when the same child retains focus.
     pub(super) fn conflict_during_refresh(&self, acknowledged: Option<KeyboardTarget>) -> bool {
-        if self.takeover_latched {
+        if self.takeover_latched.get() {
             return true;
         }
         if let (Some((ex, ey)), Some((cx, cy))) = (self.last_known_cursor, get_cursor_pos())
             && ((cx - ex).abs() > TAKEOVER_CURSOR_PX || (cy - ey).abs() > TAKEOVER_CURSOR_PX)
         {
+            self.takeover_latched.set(true);
             return true;
         }
         if self.last_input_tick != 0 {
             let now_tick = get_last_input_tick();
             if now_tick != 0 && now_tick != self.last_input_tick {
-                return acknowledged.is_none_or(|target| target.verify().is_err());
+                let conflict = acknowledged.is_none_or(|target| target.verify().is_err());
+                self.takeover_latched.set(conflict);
+                return conflict;
             }
         }
         false
@@ -131,8 +153,8 @@ impl InputController {
     }
 
     fn record_synthetic_state(&mut self) {
+        // A key, wheel or button transition cannot authorize a pointer move.
         self.sends += 1;
-        self.last_known_cursor = get_cursor_pos();
         self.last_input_tick = get_last_input_tick();
     }
 
@@ -166,8 +188,9 @@ impl InputController {
                 }
             })?;
         }
+        self.last_known_cursor = Some((x, y));
         self.record_synthetic_state();
-        Ok(())
+        self.ensure_not_taken_over()
     }
 
     pub fn click(
@@ -414,7 +437,9 @@ impl InputController {
         record: impl Fn(&mut Self),
     ) -> Result<(), HelperError> {
         let mut release = |ctrl: &mut Self, event| {
-            ctrl.takeover_latched |= activity(ctrl);
+            if activity(ctrl) {
+                ctrl.takeover_latched.set(true);
+            }
             send(event)?;
             record(ctrl);
             Ok::<(), HelperError>(())
@@ -734,6 +759,61 @@ pub fn parse_vk(token: &str) -> Result<u16, HelperError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_exposure_survives_fallback_to_background_and_refresh() {
+        for exposed in [true, false] {
+            let mut ctrl = InputController::new();
+            ctrl.begin_batch();
+            assert!(!ctrl.watch(false));
+            assert_eq!(ctrl.watch(exposed), exposed);
+            ctrl.takeover_latched.set(true);
+            let mut calls = 0;
+            let cancel = AtomicBool::new(false);
+            let gate = super::super::Dispatch {
+                cancel: &cancel,
+                activity: &|| ctrl.check_exposure(false),
+            };
+            let result = gate.commit(|| {
+                calls += 1;
+                Ok(())
+            });
+            assert_eq!(calls, usize::from(!exposed));
+            assert_eq!(result.is_err(), exposed);
+            assert_eq!(
+                ctrl.watch(false) && ctrl.conflict_during_refresh(None),
+                exposed
+            );
+            ctrl.begin_batch();
+            assert!(!ctrl.watch(false));
+        }
+    }
+
+    #[test]
+    fn non_motion_events_never_authorize_a_new_pointer_location() {
+        let mut input = InputController::new();
+        input.begin_batch();
+        let expected = Some((-100_000, -100_000));
+        input.last_known_cursor = expected;
+        input.record_synthetic_state();
+        assert_eq!(input.last_known_cursor, expected);
+        input.held_vks.push(keys::VK_CONTROL.0);
+        input
+            .release_with(
+                |_| false,
+                |_| Ok(()),
+                InputController::record_synthetic_state,
+            )
+            .unwrap();
+        assert_eq!(input.last_known_cursor, expected);
+        if get_cursor_pos().is_some() {
+            assert!(input.check_user_input_activity());
+            // Returning to the original pointer location cannot undo a conflict.
+            input.last_known_cursor = get_cursor_pos();
+            input.record_synthetic_state();
+            assert!(input.check_user_input_activity());
+        }
+    }
 
     #[test]
     fn key_release_preserves_the_encoding_and_identity() {
@@ -1183,7 +1263,7 @@ fn cleanup_accounts_for_its_own_events_without_erasing_prior_takeover() {
             assert_eq!(count, 1);
             assert!(!ctrl.has_held_inputs());
             assert_eq!(ctrl.last_input_tick, 110);
-            assert_eq!(ctrl.takeover_latched, user);
+            assert_eq!(ctrl.takeover_latched.get(), user);
         }
     }
 }

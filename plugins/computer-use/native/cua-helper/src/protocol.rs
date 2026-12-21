@@ -229,6 +229,8 @@ pub struct HelloParams {
 #[derive(Debug, Deserialize)]
 #[cfg_attr(not(windows), expect(dead_code))]
 pub struct ObserveParams {
+    #[serde(default)]
+    pub follow_up: bool,
     pub region: Option<Bounds>,
     #[serde(default = "default_observe_mode")]
     pub mode: String,

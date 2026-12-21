@@ -177,10 +177,21 @@ async def test_action_follow_up_never_replays_or_discards_input(tmp_path: Path, 
     class VisualDriver(FakeDriver):
         observations = 0
 
+        control_calls = 0
+
+        async def app(self, **kwargs) -> p.ActionOutcome:
+            self.control_calls += 1
+            return await super().app(**kwargs)
+
+        async def wait(self, request: p.WaitRequest) -> p.ActionOutcome:
+            self.control_calls += 1
+            return await super().wait(request)
+
         async def observe(self, request: p.ObserveRequest) -> p.ObserveOutcome:
             assert request.window_id == "w:1001" and request.mode == "screenshot"
             self.observations += 1
-            if self.observations > 1:
+            assert request.follow_up == (self.observations == 2)
+            if self.observations == 2:
                 if capture == "takeover":
                     raise p.ComputerError("human_takeover", "User took control during capture.")
                 if capture == "failure":
@@ -229,9 +240,15 @@ async def test_action_follow_up_never_replays_or_discards_input(tmp_path: Path, 
         with pytest.raises(ToolError) as wait:
             await computer_wait(ctx, until="text", text="ready")
         assert wait.value.code == "human_takeover"
+        with pytest.raises(ToolError) as focus:
+            await computer_app(ctx, action="focus", window_id="w:1001")
+        assert focus.value.code == "human_takeover"
+        assert drv.control_calls == 0
     else:
         assert "Follow-up screenshot unavailable" in result and "[SCREENSHOT]" not in result
     assert len(drv.act_calls) == 1 and drv.observations == 2
+    if capture == "takeover":
+        assert "frame_id=frame3" in await computer_observe(ctx, window_id="w:1001", mode="screenshot")
     if capture == "timeout":
         assert not drv.is_open
 

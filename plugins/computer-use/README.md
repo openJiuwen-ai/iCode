@@ -114,6 +114,8 @@ All environment variables are snapshotted once and fail closed on malformed secu
 
 Read `target` and `view_id` from `[STATE]`. `active` describes the foreground window, which can differ from the target. `mode=uia_only` means system input is disabled. `caps` comes from the running helper handshake. A legacy helper advertises `base`. Upgrade it before using `set_checked`, role-constrained waits or refs after an in-batch text wait.
 
+Once a target enters the foreground, user activity monitoring continues through the action, its refresh and a requested follow-up screenshot. On `human_takeover`, end the turn. A completed action remains recorded even when its screenshot is discarded. A separate read-only observation remains available. Upgrade older helpers for the `continuous_capture` capability before requesting automatic screenshots.
+
 Prefer direct operations on `uia=invoke`, `uia=value` and `uia=toggle` controls. For example, given refs and a view ID from the same snapshot, send the following `computer_act` steps.
 
 ```json
