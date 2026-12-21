@@ -1,6 +1,6 @@
 # Structured Shell Pre-Judge
 
-iCode can optionally inspect Bash commands with Tree-sitter and literal YAML rules before ordinary tool approval. It is **off by default** and returns only **ALLOW** (auto-approve shortcut) or **DEFER** (continue to normal approval); Pre-Judge never denies a command on its own. Existing hooks, the read-only shortcut, remembered approvals, and the pre-execution Shell Command Filter retain their normal behavior.
+iCode can optionally inspect Bash commands with Tree-sitter and literal YAML rules before ordinary tool approval. It is **off by default** and returns only **ALLOW** (auto-approve shortcut) or **DEFER** (continue to normal approval); Pre-Judge never denies a command on its own. Existing hooks, the built-in approval-safe shortcut, remembered approvals, and the pre-execution Shell Command Filter retain their normal behavior.
 
 Structured `ALLOW` applies **only to Bash and Git Bash**; zsh (macOS default) and PowerShell (Windows default) always `DEFER` to ordinary approval. On macOS, launch with `SHELL=/bin/bash icode` to use Bash; on Windows, only calls made through the `git_bash` tool (available when Git Bash is installed) qualify.
 
@@ -60,14 +60,14 @@ Verify the installed versions in that environment with `python -c "from importli
 
 Structured `ALLOW` triggers only when syntax coverage is complete, no sensitive target is touched, and **every executable command** matches an `ALLOW` rule:
 
-- Dynamic expansions, redirections, globs, most control-flow constructs, wrappers (such as `command`, `env`, `time`, `eval`, or child shells), and directory-changing compound commands (such as `cd sub && git status`) all `DEFER` to ordinary approval (the existing read-only shortcut still applies after `DEFER`).
+- Dynamic expansions, redirections, globs, most control-flow constructs, wrappers (such as `command`, `env`, `time`, `eval`, or child shells), and directory-changing compound commands (such as `cd sub && git status`) all `DEFER` to ordinary approval (the built-in approval-safe shortcut still applies after `DEFER`).
 - Eligible commands run via `bash --noprofile --norc` with `BASH_ENV`, `ENV`, and `BASH_FUNC_*` stripped, so commands relying on shell startup scripts or inherited functions may behave differently.
 - If any `PATH` entry or target executable is relative or inside a workspace (such as an activated project `.venv` or using your home directory as a workspace), structured `ALLOW` is skipped (`reason=untrusted_launch_context`) and the call falls back to normal approval. Keep trusted executables and search directories outside paths the agent can modify.
 
 ## Approval boundaries and policy lifetime
 
 - **Skipped in `BYPASS`**: `BYPASS` mode (including `icode run` and `icode workflow run`) skips Pre-Judge completely, including shadow logging and file validation.
-- **Approval order**: Mandatory sensitive-target checks run first. An eligible structured `ALLOW` or the existing read-only shortcut can satisfy `shell: require` before remembered approvals, the AUTO judge, or manual prompts. In `enforce` mode, if Pre-Judge detects a hidden sensitive target in decoded arguments or an uninspectable subshell/wrapper command, it routes the call to normal approval even under `shell: auto` or `rules: []`.
+- **Approval order**: Mandatory sensitive-target checks run first. An eligible structured `ALLOW` or the built-in approval-safe shortcut can satisfy `shell: require` before remembered approvals, the AUTO judge, or manual prompts. In `enforce` mode, if Pre-Judge detects a hidden sensitive target in decoded arguments or an uninspectable subshell/wrapper command, it routes the call to normal approval even under `shell: auto` or `rules: []`.
 - **Human edits and command filter**: Commands edited and approved by a user are not re-evaluated by Pre-Judge or the judge model, but still pass through `before_tool_call` hooks and the pre-execution Shell Command Filter (see [Configure approval modes](./approval.md)). Pre-Judge is an approval shortcut—not a sandbox—and is independent of the `shell_filter: read_only` preset.
 - **Process-level snapshot**: `prejudge.yaml` loads once per iCode process (or on the first switch to `MANUAL`/`AUTO` if started in `BYPASS`). `/new`, resuming chats, and switching agents do not reload it—**restart iCode** after editing the policy or installing the parsers.
 

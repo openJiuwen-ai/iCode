@@ -144,6 +144,15 @@ shell_result_metadata: ContextVar[dict[str, object] | None] = ContextVar("shell_
 shell_background_request: ContextVar[asyncio.Event | None] = ContextVar("shell_background_request", default=None)
 """Set by ``ToolEventMiddleware`` for the main agent's shell calls: once set, the command moves to the background."""
 
+approval_safe_shell_call: ContextVar[bool | None] = ContextVar("approval_safe_shell_call", default=None)
+"""Whether the approval layer authorized the approval-safe execution plan.
+
+``None`` means execution was called directly without approval middleware (tests
+and internal callers keep the classifier fallback). ``True`` is set only around
+the built-in approval-safe auto-approval path; ``False`` marks every other
+approval outcome: policy fast paths, explicit approval, reuse and bypass.
+"""
+
 
 def _record_shell_exit_code(returncode: int) -> None:
     metadata = shell_result_metadata.get(None)
@@ -434,34 +443,27 @@ def _direct_argv_variants(argv: Sequence[str]) -> list[tuple[str, ...]]:
 
 
 def _shell_launch(
-    shell: ShellInfo, command: str, *, pipe: bool = False
-) -> tuple[list[tuple[str, ...]], dict[str, str]]:
-    approved = isolated_shell_call.get()
-    if approved is None:
-        payload = _prepare_pipe_command(command, shell) if pipe else command
-        return _shell_argv_variants(shell, payload), build_shell_subprocess_env()
-    approved.require_launch(shell, command)
-    return _shell_argv_variants(shell, command, startup_args=("--noprofile", "--norc")), approved.environment
-
-
-def _command_launch(
     shell: ShellInfo,
     command: str,
     *,
-    pipe: bool,
-    direct_argv: Sequence[str] | None,
-    sanitized: bool,
+    pipe: bool = False,
+    direct_argv: Sequence[str] | None = None,
+    sanitized: bool = False,
 ) -> tuple[list[tuple[str, ...]], dict[str, str]]:
-    """Pick the argv and environment for a command that was classified safe.
+    """Build the argv variants and environment for every host shell launch.
 
     A structured pre-judge approval binds the command to its own isolated shell
     launch, so that path wins. Otherwise a validated direct argv runs without a
-    shell and an approval-safe command gets the sanitized environment.
+    shell only when the configured shell keeps its standard ``-c`` startup;
+    custom shell arguments retain their configured launch. An approval-safe
+    command gets the sanitized environment.
     """
-    if isolated_shell_call.get() is not None:
-        return _shell_launch(shell, command, pipe=pipe)
+    approved = isolated_shell_call.get()
+    if approved is not None:
+        approved.require_launch(shell, command)
+        return _shell_argv_variants(shell, command, startup_args=("--noprofile", "--norc")), approved.environment
     env = _approval_safe_env() if sanitized else build_shell_subprocess_env()
-    if direct_argv is not None:
+    if direct_argv is not None and shell.args == ["-c"]:
         return _direct_argv_variants(direct_argv), env
     payload = _prepare_pipe_command(command, shell) if pipe else command
     return _shell_argv_variants(shell, payload), env
@@ -784,7 +786,7 @@ async def _spawn_pty(
         # stdio fds are inherited, ``setsid`` applies to fsatrace, and
         # the shell inherits its process group — draining and
         # group-kill behave exactly as untraced.
-        argv_variants, env = _command_launch(shell, command, pipe=False, direct_argv=direct_argv, sanitized=sanitized)
+        argv_variants, env = _shell_launch(shell, command, pipe=False, direct_argv=direct_argv, sanitized=sanitized)
         proc: asyncio.subprocess.Process | None = None
         chosen_argv: tuple[str, ...] | None = None
         for index, launch_argv in enumerate(argv_variants):
@@ -884,7 +886,7 @@ async def _spawn_pipe(
     stopped with it. *direct_argv* and *sanitized* have the same meaning as in
     :func:`_spawn_pty`.
     """
-    argv_variants, env = _command_launch(shell, command, pipe=True, direct_argv=direct_argv, sanitized=sanitized)
+    argv_variants, env = _shell_launch(shell, command, pipe=True, direct_argv=direct_argv, sanitized=sanitized)
     proc: ManagedStdioProcess | None = None
     chosen_argv: tuple[str, ...] | None = None
     for index, launch_argv in enumerate(argv_variants):
@@ -1200,9 +1202,14 @@ class ShellTools:
         decision = classify_shell_for_approval(command, shell_name=self._shell.name)
         argv = None
         sanitized = False
-        if approved_shell is None and decision.safe and decision.command is not None:
+        if (
+            approved_shell is None
+            and approval_safe_shell_call.get() is not False
+            and decision.safe
+            and decision.command is not None
+        ):
             sanitized = True
-            if decision.command.execution == "exec":
+            if decision.command.execution == "exec" and self._shell.args == ["-c"]:
                 argv = decision.command.argv
         if tasks is None:
             return await self._run(command, reason, cwd, timeout, budget, workdir, argv=argv, sanitized=sanitized)

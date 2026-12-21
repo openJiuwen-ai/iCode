@@ -108,7 +108,7 @@ class Policy:
 def _warn_unsupported_dialect(dialect: str) -> None:
     logger.warning(
         "Structured Pre-Judge ALLOW rules are inactive for unsupported shell %r; "
-        "AST rules cannot evaluate this dialect; ordinary approval, including the legacy readonly shortcut, applies",
+        "AST rules cannot evaluate this dialect; ordinary approval, including the built-in approval-safe shortcut, applies",
         dialect,
     )
 

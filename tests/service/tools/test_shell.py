@@ -70,11 +70,12 @@ async def test_direct_argv_is_what_the_real_spawn_runs(shell: ShellTools) -> Non
     """
     argv = (sys.executable, "-c", "print('direct-argv-ok')")
     command = "echo should-not-run"
+    configured = ShellInfo(name="bash", path="bash", args=["-c"])
 
     if IS_UNIX:
-        output, returncode = await shell._execute_pty(command, shell._shell, cwd=".", timeout=15, argv=argv)
+        output, returncode = await shell._execute_pty(command, configured, cwd=".", timeout=15, argv=argv)
     else:
-        output, returncode, stderr = await shell._execute_pipe(command, shell._shell, cwd=".", timeout=15, argv=argv)
+        output, returncode, stderr = await shell._execute_pipe(command, configured, cwd=".", timeout=15, argv=argv)
         assert stderr.text() == ""
 
     text = output.text()

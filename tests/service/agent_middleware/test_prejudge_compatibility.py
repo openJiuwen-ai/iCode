@@ -11,10 +11,9 @@ import pytest
 
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse
-from chrys.foundation.platform import get_platform
-from chrys.foundation.tool_kinds import KIND_SHELL, set_tool_kind
+from chrys.foundation.models.session_env import SessionEnvironment
+from chrys.foundation.platform import ShellInfo, get_platform
 from chrys.kernel.middleware import FunctionInvocationContext
-from chrys.kernel.tools import FunctionTool
 from chrys.service.agent_middleware.control import approval as approval_module
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.approval import prejudge_v2
@@ -24,6 +23,12 @@ from chrys.service.profiles.agents.schema import ApprovalConfig
 from chrys.service.tools.builtins import shell_filter
 from chrys.service.tools.builtins.shell import ShellTools
 from tests.support.prejudge import bound_bash_tool, require_grammars, set_fixture_search_path
+
+
+def _bound_tool(shell_name: str):
+    args = {"powershell": ["-Command"], "pwsh": ["-Command"], "cmd": ["/c"]}.get(shell_name, ["-c"])
+    shell = ShellInfo(name=shell_name, path=shell_name, args=args)
+    return ShellTools(SessionEnvironment.capture(), shell=shell).tools()[0]
 
 
 def _write_policy() -> Path:
@@ -45,20 +50,20 @@ def allow_policy() -> Path:
 
 
 @pytest.mark.parametrize(
-    ("shell", "command", "readonly"),
+    ("shell", "command", "auto_approved"),
     [
-        ("bash", "ls *.py", True),
-        ("bash", "ls 2>/dev/null", True),
+        ("bash", "ls *.py", False),
+        ("bash", "ls 2>/dev/null", False),
         ("bash", "sed -n 1,10p f", True),
         ("bash", "sort f", True),
         ("bash", "uniq -c f", True),
-        ("bash", "cat file.txt | head -20 | grep pattern", True),
-        ("bash", "git --no-optional-locks status --short", True),
+        ("bash", "cat file.txt | head -20 | grep pattern", False),
+        ("bash", "git --no-optional-locks status --short", False),
         ("bash", "git status --short", False),
         ("bash", "git push origin main", False),
         ("bash", "find . -delete", False),
-        ("bash", "git log --oneline -5", True),
-        ("bash", "git log --no-ext-diff --no-textconv -p -1", True),
+        ("bash", "git log --oneline -5", False),
+        ("bash", "git log --no-ext-diff --no-textconv -p -1", False),
         ("bash", "git log -p -1", False),
         ("bash", "git log --oneline --output=history.txt -5", False),
         ("bash", "awk '{print $1}' file.txt", True),
@@ -67,31 +72,29 @@ def allow_policy() -> Path:
         ("bash", "awk '{print $1}' --source='BEGIN {system(\"unsafe_tool\")}'", False),
         ("bash", "python3 --version", True),
         ("bash", "python3 script.py", False),
-        ("bash", "pip list", True),
+        ("bash", "pip list", False),
         ("bash", "pip install package", False),
         ("bash", "ruff check --no-cache --no-fix src tests", True),
         ("bash", "ruff check --fix src", False),
         ("bash", "ls > output.txt", False),
         ("bash", "echo $(python3 script.py)", False),
-        ("bash", "echo rm", False),
+        ("bash", "echo rm", True),
         ("bash", "echo 'find -delete is dangerous'", True),
-        ("git_bash", "ls *.py", True),
+        ("git_bash", "ls *.py", False),
         ("zsh", "ls", True),
         ("sh", "ls", True),
         ("dash", "ls", True),
-        ("powershell", "Get-ChildItem", True),
-        ("pwsh", "Get-ChildItem", True),
-        ("cmd", "dir", True),
+        ("powershell", "Get-ChildItem", False),
+        ("pwsh", "Get-ChildItem", False),
+        ("cmd", "dir", False),
     ],
 )
-async def test_defer_keeps_legacy_readonly_approval(
-    allow_policy: Path, shell: str, command: str, readonly: bool
+async def test_defer_keeps_approval_safe_shortcut(
+    allow_policy: Path, shell: str, command: str, auto_approved: bool
 ) -> None:
-    assert shell_filter.is_safe_readonly_command(command, shell_name=shell) is readonly
     policy = prejudge_v2.load_policy(allow_policy)
     assert prejudge_v2.route(command, shell, policy).route is prejudge_v2.Route.DEFER
-    tool = FunctionTool(name=shell)
-    set_tool_kind(tool, KIND_SHELL)
+    tool = _bound_tool(shell)
     bus = EventBus()
     requests: list[ApprovalRequest] = []
 
@@ -110,8 +113,6 @@ async def test_defer_keeps_legacy_readonly_approval(
 
     try:
         await middleware.process(context, execute)
-        # Ordinary syntax review takes precedence even when the readonly filter accepts a glob.
-        auto_approved = readonly and command != "ls *.py"
         assert executed is auto_approved
         assert len(requests) == (0 if auto_approved else 1)
     finally:
@@ -121,7 +122,7 @@ async def test_defer_keeps_legacy_readonly_approval(
 
 async def test_structured_allow_precedes_legacy_readonly(allow_policy: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def forbidden_readonly(command: str, *, shell_name: str = "") -> bool:
-        pytest.fail("An eligible structured ALLOW must return before the legacy readonly shortcut")
+        pytest.fail("An eligible structured ALLOW must return before the approval-safe shortcut")
 
     monkeypatch.setattr(shell_filter, "is_safe_readonly_command", forbidden_readonly)
     await set_fixture_search_path(monkeypatch, allow_policy.parent)
@@ -148,8 +149,7 @@ async def test_structured_allow_precedes_legacy_readonly(allow_policy: Path, mon
 
 
 async def test_readonly_fallback_keeps_sensitive_data_approval(allow_policy: Path) -> None:
-    tool = FunctionTool(name="bash")
-    set_tool_kind(tool, KIND_SHELL)
+    tool = bound_bash_tool()
     bus = EventBus()
     requests: list[ApprovalRequest] = []
 
@@ -187,8 +187,7 @@ async def test_leaving_bypass_with_bad_policy_requires_ordinary_approval(
             raise RuntimeError("tree-sitter not installed")
 
     monkeypatch.setattr(prejudge_v2, "_ensure_bash_parser", ensure_parser)
-    tool = FunctionTool(name="bash")
-    set_tool_kind(tool, KIND_SHELL)
+    tool = bound_bash_tool()
     policy = ApprovalPolicy(ApprovalConfig(default="require"), tools=[tool])
     bus = EventBus()
     requests: list[ApprovalRequest] = []

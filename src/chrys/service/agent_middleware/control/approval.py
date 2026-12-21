@@ -90,7 +90,7 @@ from chrys.service.approval.safety_classifier import (
 from chrys.service.sandbox import tool_calls
 from chrys.service.tools.approval_targets import ApprovedTargets, approved_targets
 from chrys.service.tools.builtins.filesystem import FilesystemTools
-from chrys.service.tools.builtins.shell import ShellTools
+from chrys.service.tools.builtins.shell import ShellTools, approval_safe_shell_call
 from chrys.service.tools.result_metadata import tool_error
 from chrys.service.trajectory.approvals import ApprovalTrace
 from chrys.service.trajectory.tools import tool_operation_id
@@ -534,11 +534,13 @@ class ApprovalMiddleware(FunctionMiddleware):
         token = current_approval_evidence.set(evidence)
         guard_token = self._guard_validity.set(validity)
         mode_token = self._guard_mode.set(mode)
+        plan_token = approval_safe_shell_call.set(False)
         try:
             await self._guard_calls.run(
                 context, lambda: self._process_with_evidence(context, call_next, evidence, pass_binding, mode)
             )
         finally:
+            approval_safe_shell_call.reset(plan_token)
             self._guard_mode.reset(mode_token)
             self._guard_validity.reset(guard_token)
             current_approval_evidence.reset(token)
@@ -864,7 +866,11 @@ class ApprovalMiddleware(FunctionMiddleware):
                         tool_order=tool_order,
                     )
                 )
-                await call_next()
+                plan_token = approval_safe_shell_call.set(True)
+                try:
+                    await call_next()
+                finally:
+                    approval_safe_shell_call.reset(plan_token)
                 return
             if approval_safe is not None and not approval_safe.safe:
                 _log.debug("Shell command requires approval (%s)", approval_safe.reason)

@@ -175,7 +175,7 @@ These operations normally run without prompting:
 - Bash commands matching an optional user-level [Structured Shell Pre-Judge](./prejudge.md) policy (applies across agent profiles and workspaces, satisfying `shell: require` before remembered approvals or the AUTO judge; mandatory sensitive-target checks and the Shell Command Filter still apply, and `DEFER` falls back to normal approval).
 - File writes inside a Git repository in the session's working directories that do not touch sensitive targets (can be turned off under **Settings → Safety → Approval → Allow file edits in Git repositories**).
 
-With `approval.default: auto` and `approval.overrides: {}` explicitly set, Bash commands such as `if command -v git; then echo ok; fi` and `xargs -n1 wc -l` can run without prompting (omitting `approval.overrides` keeps the default `shell: require` override). With `shell: require`, `xargs -n1 wc -l` does not qualify for the read-only shortcut; use `xargs -n 1 wc -l` instead.
+With `approval.default: auto` and `approval.overrides: {}` explicitly set, Shell calls are allowed by the approval policy itself; sensitive-target and unresolved-syntax checks still apply. Omitting `approval.overrides` keeps the default `shell: require` override. Under that override, only the built-in approval-safe shortcut skips prompting for simple read-only commands such as `ls -la`, `cat README.md`, or `grep TODO README.md`; commands with pipes, redirections, `xargs`, or `git` require approval.
 
 These operations are protected by default in MANUAL and AUTO modes (BYPASS skips them):
 

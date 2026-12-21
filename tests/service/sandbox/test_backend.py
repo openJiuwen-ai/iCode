@@ -680,6 +680,27 @@ async def test_exec_env_remove_requires_a_supporting_server(monkeypatch: pytest.
     assert _paths(script) == [("GET", "/health"), ("GET", "/api/v1/capabilities")]
 
 
+async def test_exec_env_remove_rejects_malformed_capability_fields(monkeypatch: pytest.MonkeyPatch):
+    """A malformed list entry fails as an unsupported service, not a TypeError."""
+    script = _Script()
+    script.capabilities = {
+        "default_runtime": "process",
+        "exec_env_remove": {"process": ["env_remove", {"unexpected": True}]},
+    }
+    _install(monkeypatch, script)
+    settings = _Settings(sandbox_token="")
+
+    with pytest.raises(SandboxError, match="approval-safe environment cleanup"):
+        await run_shell(
+            settings,
+            argv=("ls",),
+            cwd="/work",
+            timeout_seconds=12,
+            linux=True,
+            env_remove=("BASH_ENV",),
+        )
+
+
 async def test_exec_env_remove_rejects_a_conch_default_runtime(monkeypatch: pytest.MonkeyPatch):
     """The capability answer is per runtime, not a service-wide promise."""
     script = _Script()

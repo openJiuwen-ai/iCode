@@ -156,8 +156,15 @@ async def test_certified_bash_source_uses_the_configured_shell(bash_tool, source
     original_launch = shell_module._shell_launch
     seen: list[tuple[str, ...]] = []
 
-    def capture(shell: ShellInfo, command: str, *, pipe: bool = False):
-        variants, env = original_launch(shell, command, pipe=pipe)
+    def capture(
+        shell: ShellInfo,
+        command: str,
+        *,
+        pipe: bool = False,
+        direct_argv: tuple[str, ...] | None = None,
+        sanitized: bool = False,
+    ):
+        variants, env = original_launch(shell, command, pipe=pipe, direct_argv=direct_argv, sanitized=sanitized)
         seen.extend(variants)
         return variants, env
 
@@ -221,8 +228,15 @@ async def test_bash_startup_isolation_is_local_to_an_approved_call_and_retry(bas
     original_launch = shell_module._shell_launch
     observed: dict[str, tuple[list[tuple[str, ...]], dict[str, str]]] = {}
 
-    def capture(shell: ShellInfo, command: str, *, pipe: bool = False):
-        variants, env = original_launch(shell, command, pipe=pipe)
+    def capture(
+        shell: ShellInfo,
+        command: str,
+        *,
+        pipe: bool = False,
+        direct_argv: tuple[str, ...] | None = None,
+        sanitized: bool = False,
+    ):
+        variants, env = original_launch(shell, command, pipe=pipe, direct_argv=direct_argv, sanitized=sanitized)
         observed[command] = (variants, env.copy())
         return variants, env
 
@@ -311,7 +325,15 @@ async def test_uncertified_or_sensitive_bash_source_never_reaches_execution(
     assert decision.sensitive is expected_sensitive
     tool = bash_tool.tools()[0]
 
-    def forbidden(shell: ShellInfo, command: str, *, pipe: bool = False):
+    def forbidden(
+        shell: ShellInfo,
+        command: str,
+        *,
+        pipe: bool = False,
+        direct_argv: tuple[str, ...] | None = None,
+        sanitized: bool = False,
+    ):
+        del shell, command, pipe, direct_argv, sanitized
         pytest.fail("Uncertified or protected source reached the subprocess boundary")
 
     monkeypatch.setattr(shell_module, "_shell_launch", forbidden)
@@ -331,7 +353,15 @@ async def test_bash_approval_invalidates_when_identity_changes(bash_tool, change
     tool = bash_tool.tools()[0]
     context = FunctionInvocationContext(tool, {"command": source, "reason": "Check authorization binding"})
 
-    def forbidden(shell: ShellInfo, command: str, *, pipe: bool = False):
+    def forbidden(
+        shell: ShellInfo,
+        command: str,
+        *,
+        pipe: bool = False,
+        direct_argv: tuple[str, ...] | None = None,
+        sanitized: bool = False,
+    ):
+        del shell, command, pipe, direct_argv, sanitized
         pytest.fail("A changed invocation reached the subprocess boundary")
 
     monkeypatch.setattr(shell_module, "_shell_launch", forbidden)
@@ -523,19 +553,60 @@ async def test_custom_shell_args_defer_before_launch(bash_tool, mode, caplog, mo
     normal_launch = shell_module._shell_launch
     launches = []
 
-    def record(shell: ShellInfo, command: str, *, pipe: bool = False):
+    def record(
+        shell: ShellInfo,
+        command: str,
+        *,
+        pipe: bool = False,
+        direct_argv: tuple[str, ...] | None = None,
+        sanitized: bool = False,
+    ):
         assert isolated_shell_call.get() is None
-        launches.append((shell.args, command))
-        return normal_launch(shell, command, pipe=pipe)
+        launches.append((shell.args, command, direct_argv, sanitized))
+        return normal_launch(shell, command, pipe=pipe, direct_argv=direct_argv, sanitized=sanitized)
 
     monkeypatch.setattr(shell_module, "_shell_launch", record)
     async with _approval(tool) as (middleware, requests):
         context = await _invoke(middleware, tool, source)
         assert _stdout(context.result) == "normal-launch"
-        assert launches == [(custom_shell.args, source)]
+        assert launches == [(custom_shell.args, source, None, True)]
         assert not requests
         assert [entry["status"] for entry in middleware.drain_decisions()] == ["auto_approved"]
         assert f"{mode} route=defer reason=unsupported_shell_configuration" in caplog.text
+
+
+async def test_custom_shell_args_keep_direct_commands_on_the_shell(bash_tool, monkeypatch):
+    """A command that could run directly still uses the configured shell and its args."""
+    source = "ls"
+    await _write_policy([], mode="enforce")
+    custom_shell = replace(bash_tool.shell, args=["-e", "-c"])
+    tool = ShellTools(SessionEnvironment.capture(), shell=custom_shell).tools()[0]
+    normal_launch = shell_module._shell_launch
+    launches: list[tuple[tuple[str, ...], str, tuple[str, ...] | None, bool]] = []
+
+    def record(
+        shell: ShellInfo,
+        command: str,
+        *,
+        pipe: bool = False,
+        direct_argv: tuple[str, ...] | None = None,
+        sanitized: bool = False,
+    ):
+        launches.append((shell.args, command, direct_argv, sanitized))
+        return normal_launch(shell, command, pipe=pipe, direct_argv=direct_argv, sanitized=sanitized)
+
+    monkeypatch.setattr(shell_module, "_shell_launch", record)
+    async with _approval(tool) as (middleware, requests):
+        context = FunctionInvocationContext(tool, {"command": source, "reason": "Use configured shell args"})
+
+        async def execute() -> None:
+            context.result = await tool.invoke(context=context, skip_parsing=True)
+
+        await middleware.process(context, execute)
+        assert context.result.endswith("[exit_code: 0]")
+        assert not requests
+        assert [entry["status"] for entry in middleware.drain_decisions()] == ["auto_approved"]
+    assert launches == [(custom_shell.args, source, None, True)]
 
 
 def _directory_alias(link: Path, target: Path) -> None:

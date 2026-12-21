@@ -20,7 +20,7 @@ from chrys.kernel.middleware import FunctionInvocationContext
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.profiles.agents.schema import ApprovalConfig
-from chrys.service.tools.builtins.shell import ShellTools
+from chrys.service.tools.builtins.shell import ShellTools, approval_safe_shell_call
 from tests.support.waiting import wait_for
 
 
@@ -85,6 +85,64 @@ async def test_safe_shell_commands_skip_the_dialog(command: str) -> None:
     called = AsyncMock()
 
     await middleware.process(FunctionInvocationContext(_shell_tool(), {"command": command}), called)
+
+    called.assert_awaited_once()
+    assert requests == []
+
+
+async def test_auto_approved_command_enables_the_safe_plan() -> None:
+    bus = EventBus()
+    middleware = _middleware(bus)
+    plans: list[bool | None] = []
+
+    async def called() -> None:
+        plans.append(approval_safe_shell_call.get())
+
+    await middleware.process(FunctionInvocationContext(_shell_tool(), {"command": "ls -la"}), called)
+
+    assert plans == [True]
+
+
+async def test_policy_skipped_command_does_not_enable_the_safe_plan() -> None:
+    bus = EventBus()
+    middleware = _middleware(bus, default="skip")
+    plans: list[bool | None] = []
+
+    async def called() -> None:
+        plans.append(approval_safe_shell_call.get())
+
+    await middleware.process(FunctionInvocationContext(_shell_tool(), {"command": "ls -la"}), called)
+
+    assert plans == [False]
+
+
+async def test_user_approved_sensitive_command_does_not_enable_the_safe_plan() -> None:
+    bus = EventBus()
+    requests = await _record_requests(bus)
+    middleware = _middleware(bus)
+    plans: list[bool | None] = []
+
+    async def called() -> None:
+        plans.append(approval_safe_shell_call.get())
+
+    task = asyncio.create_task(
+        middleware.process(FunctionInvocationContext(_shell_tool(), {"command": "cat .env"}), called)
+    )
+    await wait_for(lambda: len(requests) == 1, description="sensitive shell approval request")
+    await bus.publish(ApprovalResponse(request_id=requests[0].request_id, approved=True))
+    await task
+
+    assert plans == [False]
+
+
+async def test_env_with_plain_subcommand_is_not_an_environment_dump() -> None:
+    """``env ls`` runs ``ls``; only ``env`` with no child or assignments dumps the environment."""
+    bus = EventBus()
+    requests = await _record_requests(bus)
+    middleware = _middleware(bus, default="skip")
+    called = AsyncMock()
+
+    await middleware.process(FunctionInvocationContext(_shell_tool(), {"command": "env ls"}), called)
 
     called.assert_awaited_once()
     assert requests == []
@@ -189,7 +247,6 @@ async def test_kind_shell_tool_without_a_command_skips_shell_identity_checks() -
         "rg secret .en''v",
         "env A=",
         "'env'",
-        "en''v café",
         "cat café.txt .en''v",
         "rg secret café.txt .en''v",
     ],

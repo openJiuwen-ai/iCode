@@ -725,6 +725,33 @@ async def test_sandbox_receives_the_validated_argv_and_approval_pins(
     _assert_host_idle(counts)
 
 
+async def test_sandbox_approved_safe_command_does_not_request_env_cleanup(
+    runtime: SessionEnvironment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicitly approved safe command keeps the ordinary shell path and environment."""
+    counts = _spy_host(monkeypatch)
+    calls: list[_ShellCall] = []
+    _patch_run_shell(monkeypatch, calls, SandboxExec(0, "ok", ""))
+    shell = ShellTools(
+        runtime,
+        shell=ShellInfo(name="bash", path="/bin/bash", args=["-c"], version="5.2"),
+        settings=Settings(sandbox_enabled=True),
+    )
+    token = shell_mod.approval_safe_shell_call.set(False)
+    try:
+        result = await shell.execute("ls -la src", reason="test")
+    finally:
+        shell_mod.approval_safe_shell_call.reset(token)
+
+    assert result.endswith("[exit_code: 0]")
+    assert len(calls) == 1
+    assert calls[0].argv == _pipe_argv(shell.shell, "ls -la src")
+    assert calls[0].env is None
+    assert calls[0].env_remove == ()
+    assert calls[0].env_remove_prefixes == ()
+    _assert_host_idle(counts)
+
+
 async def test_sandbox_command_outside_the_boundary_keeps_shell_argv_and_env(
     runtime: SessionEnvironment, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -149,6 +149,20 @@ async def test_unexpandable_or_unapproved_command_keeps_shell_path(
     assert calls == [(command, None, False)]
 
 
+async def test_approved_or_policy_skipped_command_does_not_enable_the_safe_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, tuple[str, ...] | None, bool]] = []
+    await _capture_spawn(monkeypatch, calls)
+    token = shell_module.approval_safe_shell_call.set(False)
+    try:
+        await _shell().execute("ls -la src", reason="test")
+    finally:
+        shell_module.approval_safe_shell_call.reset(token)
+
+    assert calls == [("ls -la src", None, False)]
+
+
 def test_shell_name_for_tool_requires_the_bound_shell_name() -> None:
     shell = _shell()
     tool = shell.tools()[0]

@@ -175,7 +175,7 @@ approval:
 - 符合可选的[结构化 Shell Pre-Judge](./prejudge.md) 用户级策略的 Bash 命令（跨智能体配置和工作区生效，在已记住审批或自动审批裁判之前放行；敏感目标检查与独立的 Shell 命令过滤器仍照常生效；返回 `DEFER` 后仍可由原有审批流程批准）。
 - 会话工作目录的 Git 仓库内、不涉及敏感目标的文件写入（可在 **设置 → 安全管控 → 审批** 关闭“允许直接修改 Git 仓库内的文件”）。
 
-设置 `approval.default: auto` 且显式设置 `approval.overrides: {}` 时，`if command -v git; then echo ok; fi` 和 `xargs -n1 wc -l` 等 Bash 命令可以免审批执行（省略 `approval.overrides` 仍会保留默认的 `shell: require` 覆盖规则）。在 `shell: require` 下，`xargs -n1 wc -l` 不符合只读免审批条件，可改用 `xargs -n 1 wc -l`。
+设置 `approval.default: auto` 且显式设置 `approval.overrides: {}` 时，Shell 调用由审批策略本身放行；敏感目标和无法解析的 Shell 语法检查仍然生效。省略 `approval.overrides` 会保留默认的 `shell: require` 覆盖规则。在该规则下，只有内置的审批安全快捷放行可以让 `ls -la`、`cat README.md`、`grep TODO README.md` 这类简单只读命令跳过弹窗；包含管道、重定向、`xargs` 或 `git` 的命令仍需要审批。
 
 以下操作默认受安全保护，在手动和自动模式下均需审批（绕过模式会跳过保护）：
 

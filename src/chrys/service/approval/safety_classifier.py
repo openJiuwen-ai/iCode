@@ -1216,7 +1216,7 @@ def _words_are_env_dump(words: tuple[tuple[str, bool], ...]) -> bool:
         return False
     if any(word in _REDIRECT_OPERATORS or word in _POSIX_CONTROL_OPERATORS for word, _ in words):
         return False
-    name = words[0][0]
+    name = posixpath.basename(words[0][0])
     if name == "printenv":
         return True
     if name != "env":
@@ -1229,7 +1229,7 @@ def _words_are_env_dump(words: tuple[tuple[str, bool], ...]) -> bool:
     if rest[0].startswith("-"):
         return False
     if not _POSIX_ENV_ASSIGNMENT_RE.fullmatch(rest[0]):
-        return True
+        return posixpath.basename(rest[0]) in {"env", "printenv"}
     index = 0
     while index < len(rest) and _POSIX_ENV_ASSIGNMENT_RE.fullmatch(rest[index]):
         index += 1

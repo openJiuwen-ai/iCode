@@ -560,7 +560,9 @@ async def _supports_env_remove(client: httpx.AsyncClient) -> bool:
     if not isinstance(runtime, str) or not isinstance(capabilities, dict):
         return False
     fields = capabilities.get(runtime)
-    return isinstance(fields, list) and {"env_remove", "env_remove_prefixes"} <= set(fields)
+    if not isinstance(fields, list) or not all(isinstance(field, str) for field in fields):
+        return False
+    return {"env_remove", "env_remove_prefixes"} <= set(fields)
 
 
 def _reject_unhidden_private_dirs(cwd: str, workspace_root: str | None, workspace_dirs: Sequence[str]) -> None:

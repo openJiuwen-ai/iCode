@@ -11,17 +11,20 @@ import pytest
 
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalResponse
+from chrys.kernel.middleware import FunctionInvocationContext
+from chrys.kernel.tools import FunctionTool
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.approval.judge import JudgeVerdict
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.profiles.agents.schema import ApprovalConfig
-from tests.service.agent_middleware.test_approval import _ctx, _FakeJudge, _Harness, _mock_tool
+from tests.service.agent_middleware.test_approval import _FakeJudge, _Harness
+from tests.support.prejudge import bound_bash_tool
 from tests.support.waiting import wait_until
 
 
-def _policy(require: bool) -> ApprovalPolicy:
+def _policy(require: bool, tool: FunctionTool) -> ApprovalPolicy:
     config = ApprovalConfig(default="auto", overrides={"shell": "require"} if require else {})
-    return ApprovalPolicy(config, tools=[_mock_tool("bash", "shell")])
+    return ApprovalPolicy(config, tools=[tool])
 
 
 @pytest.mark.parametrize(
@@ -52,12 +55,15 @@ def _policy(require: bool) -> ApprovalPolicy:
     ],
 )
 async def test_explicit_shell_auto_override(command, needs_review):
-    config = ApprovalConfig(default="require", overrides={"shell": "auto"})
-    policy = ApprovalPolicy(config, tools=[_mock_tool("bash", "shell")])
+    tool = bound_bash_tool()
+    policy = ApprovalPolicy(
+        ApprovalConfig(default="require", overrides={"shell": "auto"}),
+        tools=[tool],
+    )
     bus = EventBus()
     mw = ApprovalMiddleware(policy, bus, approval_mode=ApprovalMode.MANUAL)
     h = await _Harness.attach(bus)
-    task = h.start(mw, _ctx("bash", "shell", {"command": command}))
+    task = h.start(mw, FunctionInvocationContext(tool, {"command": command}))
     try:
         assert await wait_until(lambda: task.done() or bool(h.requests))
         if needs_review:
@@ -101,11 +107,14 @@ async def test_explicit_shell_auto_override(command, needs_review):
     ],
 )
 async def test_shell_command_enters_approval(tmp_path, command, require, mode):
+    tool = bound_bash_tool()
     bus = EventBus()
     judge = _FakeJudge(JudgeVerdict(approved=True, reason="reviewed")) if mode is ApprovalMode.AUTO else None
-    mw = ApprovalMiddleware(_policy(require), bus, approval_mode=mode, approval_judge=judge, approval_log_dir=tmp_path)
+    mw = ApprovalMiddleware(
+        _policy(require, tool), bus, approval_mode=mode, approval_judge=judge, approval_log_dir=tmp_path
+    )
     h = await _Harness.attach(bus)
-    task = h.start(mw, _ctx("bash", "shell", {"command": command}))
+    task = h.start(mw, FunctionInvocationContext(tool, {"command": command}))
     try:
         assert await wait_until(lambda: task.done() or bool(h.requests))
         (request,) = h.requests
@@ -126,49 +135,51 @@ async def test_shell_command_enters_approval(tmp_path, command, require, mode):
 
 
 @pytest.mark.parametrize(
-    ("command", "require"),
+    "command",
     [
-        ("ls >/dev/null", True),
-        ("ls >| /dev/null", True),
-        ("ls | wc -l", True),
-        ("find . -name '*.py' | xargs -I {} wc -l {}", True),
-        ("xargs -L 1 wc -l", True),
-        ("xargs -E EOF wc -l", True),
-        ("xargs -E '' wc -l", True),
-        ("xargs --replace={} wc -l {}", True),
-        ("xargs --max-lines=1 wc -l", True),
-        ("xargs --eof=EOF wc -l", True),
-        ("xargs --eof= wc -l", True),
-        ("for i in 1 2; do xargs -n 1 wc -l; done", True),
-        ("for i in 1 2; do LANG=C xargs -n 1 wc -l; done", True),
-        ("cat <<'EOF'\nhello (world)\nEOF", False),
-        ("cat <<'EOF' | grep hello\nhello (world)\nEOF", False),
-        ("cat <<'EOF' > notes.txt\nhello (world)\nEOF", False),
-        ("cd dir && cat <<'EOF'\nhello (world)\nEOF", False),
-        ("if command -v git >/dev/null; then echo ok; fi", False),
-        ("if ! command -v git >/dev/null; then echo missing; fi", False),
-        ("while command -V git >/dev/null; do echo ok; done", False),
-        ("if command -pv git; then echo ok; fi", False),
-        ("find . -name '*.py' | xargs -n1 wc -l", False),
-        ("find . -name '*.py' | xargs -P4 wc -l", False),
-        ("find . -name '*.py' | xargs -I{} wc -l {}", False),
-        ("xargs -L1 wc -l", False),
-        ("xargs -EEOF wc -l", False),
-        ("env -u BAR ls", False),
+        "ls -la",
+        "cat README.md",
+        "grep TODO README.md",
+        "echo hello",
+        "sed -n 1p README.md",
+        "sort README.md",
+        "uniq -c README.md",
+        "python3 --version",
+        "ruff format --check --no-cache README.md",
     ],
 )
-async def test_benign_shell_shortcut_skips_prompt(command, require):
+async def test_approval_safe_shortcut_skips_prompt(command):
+    tool = bound_bash_tool()
     bus = EventBus()
-    mw = ApprovalMiddleware(_policy(require), bus, approval_mode=ApprovalMode.MANUAL)
+    mw = ApprovalMiddleware(_policy(True, tool), bus, approval_mode=ApprovalMode.MANUAL)
     h = await _Harness.attach(bus)
-    task = h.start(mw, _ctx("bash", "shell", {"command": command}))
+    task = h.start(mw, FunctionInvocationContext(tool, {"command": command}))
     try:
         assert await wait_until(lambda: task.done() or bool(h.requests))
         assert not h.requests
         await task
         assert h.called
-        if require:
-            assert mw.drain_decisions()[0]["status"] == "auto_approved"
+        assert mw.drain_decisions()[0]["status"] == "auto_approved"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await mw.close()
+
+
+@pytest.mark.parametrize("command", ["env ls", "env -u BAR ls", "xargs -n1 wc -l"])
+async def test_policy_auto_shell_skip_is_not_an_approval_safe_shortcut(command):
+    """With the approval policy itself allowing shell, these skip without a safe-plan decision."""
+    tool = bound_bash_tool()
+    bus = EventBus()
+    mw = ApprovalMiddleware(_policy(False, tool), bus, approval_mode=ApprovalMode.MANUAL)
+    h = await _Harness.attach(bus)
+    task = h.start(mw, FunctionInvocationContext(tool, {"command": command}))
+    try:
+        assert await wait_until(lambda: task.done() or bool(h.requests))
+        assert not h.requests
+        await task
+        assert h.called
+        assert mw.drain_decisions() == []
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
