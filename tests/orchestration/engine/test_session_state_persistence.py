@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from functools import partial
 from pathlib import Path
@@ -287,11 +288,19 @@ async def test_recovery_checkpoint_includes_poll_confirmed_reminders(tmp_path: P
     assert user.additional_properties[key] == sent
 
 
-async def test_recovery_checkpoint_carries_manifest_and_breaker(tmp_path: Path) -> None:
-
+@pytest.mark.parametrize("case", ["manifest", "breaker-only", "cleared"])
+async def test_primary_and_recovery_persist_same_compaction_state(tmp_path: Path, case: str) -> None:
     store = JsonFileStateStore(tmp_path)
     engine = _seed_checkpoint_engine(store, "lw_family_sidecar")
     install_loaded_agent(engine, **reminder_resources())
+    history = engine.current.loaded.bindings.backend.history_state
+    stale = {
+        "last_words": "previous note",
+        "last_words_manifest": [{"record_id": "old"}],
+        "last_words_breaker": {"version": 1, "attempts": 7},
+        CATALOG_POINTER_RECORD_COUNT_STATE_KEY: 42,
+    }
+    history.update(copy.deepcopy(stale))
     entry = ManifestEntry(
         record_id="r1",
         group_id="g1",
@@ -305,19 +314,31 @@ async def test_recovery_checkpoint_carries_manifest_and_breaker(tmp_path: Path) 
         outcome="unknown",
         size_chars=10,
     )
-    engine.current.loaded.last_words.append_manifest([entry])
-    breaker = DropRoundBreakerState(attempts=2, side_call_tokens=333)
-    engine.current.loaded.last_words.set_drop_round_breaker(breaker)
-    engine.current.loaded.reminder_middleware.sources.archive_pointer.restore_record_count(0)
+    expected: dict[str, Any] = {}
+    if case == "manifest":
+        engine.current.loaded.last_words.append_manifest([entry])
+        expected["last_words_manifest"] = [entry.to_state()]
+        engine.current.loaded.reminder_middleware.sources.archive_pointer.restore_record_count(0)
+        expected[CATALOG_POINTER_RECORD_COUNT_STATE_KEY] = 0
+    if case != "cleared":
+        breaker = DropRoundBreakerState(attempts=2, side_call_tokens=333)
+        engine.current.loaded.last_words.set_drop_round_breaker(breaker)
+        expected["last_words_breaker"] = breaker.to_state()
+
+    def fields(state: dict[str, Any]) -> dict[str, Any]:
+        return {key: state[key] for key in stale if key in state}
 
     await engine.writer.save_checkpoint()
     await engine.writer.flush()
+    recovery = await store.load_session("lw_family_sidecar", prefer_recovery=True)
+    assert recovery is not None
+    assert fields(recovery) == expected
+    assert fields(history) == stale
 
-    loaded = await store.load_session("lw_family_sidecar", prefer_recovery=True)
-    assert loaded is not None
-    assert loaded["last_words_manifest"] == [entry.to_state()]
-    assert loaded["last_words_breaker"] == breaker.to_state()
-    assert loaded[CATALOG_POINTER_RECORD_COUNT_STATE_KEY] == 0
+    assert await engine.writer.save_current_session()
+    primary = await store.load_session("lw_family_sidecar")
+    assert primary is not None
+    assert fields(primary) == fields(history) == expected
 
 
 async def test_recovery_sidecar_keeps_new_same_text_injection_alongside_earlier_one(tmp_path: Path) -> None:
