@@ -73,6 +73,7 @@ from chrys.orchestration.invoker.runtime import (
     create_runtime,
     create_validation,
 )
+from chrys.orchestration.skill_warnings import publish_skill_warnings
 from chrys.orchestration.sub_agents.registration import (
     acp_sub_agent_depth,
     sub_agent_registration_state,
@@ -811,8 +812,7 @@ async def build_agent(
             # and newly advertised always-load tools can detect every visible
             # name before contributing to this invocation.
             context_providers.append(progressive_resume_provider)
-        for warn in skill_warnings:
-            await bus.publish(Warning(code=warn.code, message=warn.message, session_id=session_id))
+        await publish_skill_warnings(bus, skill_warnings, session_id=session_id)
         skill_names = skills_provider.skill_names() if skills_provider else []
         skill_sources = skills_provider.skill_sources() if skills_provider else {}
         skill_details = skills_provider.skill_details() if skills_provider else []

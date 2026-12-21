@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation import guard
-from chrys.foundation.events.types import Warning
 from chrys.foundation.models.approval_evidence import InheritedApprovalContext
 from chrys.foundation.models.execution_validity import ALWAYS_VALID, ExecutionValidity
 from chrys.foundation.models.session_env import SessionEnvironment
@@ -60,6 +59,7 @@ from chrys.orchestration.invoker.runtime import (
     create_runtime,
     create_validation,
 )
+from chrys.orchestration.skill_warnings import publish_skill_warnings
 from chrys.orchestration.sub_agents.registration import (
     acp_sub_agent_depth,
     sub_agent_registration_state,
@@ -337,8 +337,7 @@ async def _build_kernel_node(
         discovery_scope=initialization.skills,
         managed_snapshot=binding.managed_skills,
     )
-    for warn in skill_warnings:
-        await res.bus.publish(Warning(code=warn.code, message=warn.message, session_id=session_id))
+    await publish_skill_warnings(res.bus, skill_warnings, session_id=session_id)
 
     def read_node_memory() -> MemoryContent:
         # The node's workspace can differ from the chat's. Open the reader

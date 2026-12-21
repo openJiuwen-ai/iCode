@@ -26,6 +26,7 @@ from chrys.foundation.events.types import (
     InvocationToolCallResult,
     InvocationToolCallStart,
     SetApprovalMode,
+    Warning,
     WorkflowNodeRetryRequest,
     WorkflowNodeStateChanged,
     WorkflowRollbackRequest,
@@ -126,6 +127,34 @@ def _hand_out_child_client(
 
 def _delegate(prompt: str) -> MockResponse:
     return MockResponse(tool_calls=[("Child", "call-1", {"prompt": prompt})])
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_child_skill_warnings_reach_chat_and_workflow_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    patch_runtime(monkeypatch, [MockChatClient(responses=[MockResponse(text="done")]) for _ in range(2)])
+    _hand_out_child_client(monkeypatch, MockChatClient(responses=[]))
+    project = make_workdir(tmp_path)
+    write_workflow(project, "warnings", _WORKFLOW)
+    child = _child_profile()
+    missing = str(tmp_path / "missing-child-skills")
+    child.skills = SkillsConfig(paths=[missing, missing])
+    host = make_host(tmp_path, project=project, profiles=[_delegating_profile(), child])
+    try:
+        chat = await host.run_until_final("Go", keep_events=True)
+        await confirm(host, "warnings")
+        result, events = await run(host, "warnings", input_text="Go")
+        assert result.outcome.value == "completed"
+        workflow_session_id = host.workflow_session_id
+    finally:
+        await host.shutdown()
+
+    assert chat.session_id and workflow_session_id and chat.session_id != workflow_session_id
+    for session_id, stream in ((chat.session_id, chat.events), (workflow_session_id, events)):
+        warnings = [e for e in stream if isinstance(e, Warning) and e.code == "skill_path_missing"]
+        assert [warning.session_id for warning in warnings] == [session_id]
+        assert missing in warnings[0].message
 
 
 @pytest.mark.parametrize("delegate", [False, True], ids=["node", "node-child"])

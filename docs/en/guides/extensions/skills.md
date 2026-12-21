@@ -53,6 +53,8 @@ Verify that a skill is loaded in either of two ways:
 * Type `/` followed by the skill name prefix (for example, `/release-`) in the input field. If it appears under **Loaded Skills** in the autocomplete list, it is loaded.
 * Enter `/runtime`, or click the skill count at the right end of the status bar above the input field, and inspect the **Skills** tab in **Runtime Details**.
 
+If an absolute path in an agent or sub-agent profile points to a missing skill directory, iCode skips that directory. In text mode, `icode run` and `icode workflow run` show a warning with the missing path.
+
 If a skill does not appear, check in order:
 
 * The corresponding source is enabled (working directory skills also require “Load working directory skills”), or the custom directory is added to the current agent.
