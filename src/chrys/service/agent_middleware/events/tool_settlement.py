@@ -151,7 +151,7 @@ async def review_tool_result(
     *,
     call: AfterToolCall,
     context: FunctionInvocationContext,
-    invocation_metadata: Mapping[str, Any],
+    invocation_metadata: dict[str, Any],
     metadata: dict[str, Any],
     sub_agent_metadata: SubAgentParentResultMetadata | None,
     deferred_spills: list[DeferredSpill],

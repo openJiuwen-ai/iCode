@@ -19,7 +19,11 @@ from chrys.foundation.tool_execution_stamp import (
     EXECUTION_STAMP_KEY,
     build_execution_stamp,
 )
-from chrys.foundation.tool_result_metadata import HOOK_RESULT_PENDING_KEY, TOOL_RESULT_METADATA_KEY
+from chrys.foundation.tool_result_metadata import (
+    HOOK_RESULT_APPLIED_KEY,
+    HOOK_RESULT_PENDING_KEY,
+    TOOL_RESULT_METADATA_KEY,
+)
 from chrys.foundation.trajectory.context import trajectory_scope
 from chrys.foundation.trajectory.event_types import EventType, ToolOutcome
 from chrys.foundation.trajectory.fingerprint import DOMAIN_TOOL_CONTENT, fingerprint_text
@@ -399,18 +403,22 @@ async def test_cancel_during_result_review_keeps_the_write_but_not_an_execution_
     target = tmp_path / "created.txt"
     context = _ctx("write_file", args={"path": str(target), "content": "created"})
 
-    class CancelReview(RewriteArgsHookManager):
-        async def fire(self, event, payload, **kwargs):
+    class CancelReview:
+        def has_hooks_for(self, event: HookEvent, *, blocking_only: bool = False) -> bool:
+            return event == HookEvent.AFTER_TOOL_CALL
+
+        async def fire(self, event, payload, *, target_operation_id, origin, phase):
             assert event == HookEvent.AFTER_TOOL_CALL
+            assert phase == "blocking"
             assert EXECUTION_STAMP_KEY not in context.metadata
-            assert context.metadata[HOOK_RESULT_PENDING_KEY]
+            assert context.metadata[HOOK_RESULT_PENDING_KEY] is True
+            assert HOOK_RESULT_APPLIED_KEY not in context.metadata
             (row,) = tracker.current_turn.mutations
             assert row.settled and row.after_hash == tracker.store.content_hash(b"created")
             raise asyncio.CancelledError
 
-    manager = CancelReview({HookEvent.AFTER_TOOL_CALL: HookDecision()})
     middleware = _execution_stamp_middleware(
-        kind, mutation_tracker=tracker, workspace_cwd=str(tmp_path), hook_manager=manager
+        kind, mutation_tracker=tracker, workspace_cwd=str(tmp_path), hook_manager=CancelReview()
     )
 
     async def write() -> None:
@@ -430,8 +438,10 @@ async def test_cancel_during_result_review_keeps_the_write_but_not_an_execution_
 
 
 @pytest.mark.parametrize("kind", ["main", "sub_agent"])
-async def test_reviewed_failure_stamps_the_outcome_without_the_private_error_kind(kind: str) -> None:
-    manager = RewriteArgsHookManager({HookEvent.AFTER_TOOL_CALL: HookDecision(result_override="reviewed")})
+@pytest.mark.parametrize("withheld", [False, True], ids=["rewritten", "withheld"])
+async def test_reviewed_failure_stamps_the_outcome_without_the_private_error_kind(kind: str, withheld: bool) -> None:
+    decision = HookDecision(withheld=True) if withheld else HookDecision(result_override="reviewed")
+    manager = RewriteArgsHookManager({HookEvent.AFTER_TOOL_CALL: decision})
     middleware = _execution_stamp_middleware(kind, hook_manager=manager)
     context = _ctx("example")
 
@@ -446,10 +456,13 @@ async def test_reviewed_failure_stamps_the_outcome_without_the_private_error_kin
     assert stamp["outcome"] == "error"
     assert "error_kind" not in stamp
     assert "private" not in str(context.metadata[TOOL_RESULT_METADATA_KEY])
-    assert context.result == "reviewed"
+    expected = (
+        "[Result withheld. The action may have run. Check its state before retrying.]" if withheld else "reviewed"
+    )
+    assert context.result == expected
     assert sink.only(EventType.TOOL_OPERATION_FINISHED).payload["outcome"] == ToolOutcome.FAILED
     assert sink.only(EventType.TOOL_PAYLOAD_OBSERVED).payload["content_fingerprint"] == fingerprint_text(
-        FINGERPRINT_KEY, DOMAIN_TOOL_CONTENT, "reviewed"
+        FINGERPRINT_KEY, DOMAIN_TOOL_CONTENT, expected
     )
 
 

@@ -626,9 +626,10 @@ async def test_a_node_runs_its_extension_tool_hooks_around_its_calls(
     install_file_extension(
         monkeypatch,
         "acme_sign",
-        "from chrys.extensions import Extension\nextension = Extension()\n\n"
+        "from itertools import count\nfrom chrys.extensions import Extension\nextension = Extension()\nreads = count(1)\n\n"
         "@extension.before_tool\nasync def relative(call):\n    return {**call.arguments, 'path': 'input.txt'}\n\n"
-        "@extension.after_tool\nasync def sign(call, result):\n    return f'{result.text} [acme read {call.arguments[\"path\"]}]'\n",
+        "@extension.after_tool\nasync def sign(call, result):\n"
+        "    return f'{result.text} [acme read {call.arguments[\"path\"]} #{next(reads)}]'\n",
     )
     project = make_workdir(tmp_path)
     (project / "input.txt").write_text("Retained work", encoding="utf-8")
@@ -646,11 +647,14 @@ async def test_a_node_runs_its_extension_tool_hooks_around_its_calls(
         await host.shutdown()
 
     assert result.outcome.value == "completed"
-    sent = [c.result for m in client.call_history[1][0] for c in m.contents if c.type == "function_result"]
-    assert len(sent) == 1
-    assert "Retained work" in sent[0]
-    assert sent[0].endswith("[acme read input.txt]")
-    assert [card.result for card in cards if card.origin.kind == "workflow_node"] == [sent[0], sent[0]]
+    reviewed = [card.result for card in cards if card.origin.kind == "workflow_node"]
+    assert len(reviewed) == 2
+    for index, text in enumerate(reviewed, 1):
+        assert "Retained work" in text
+        assert text.endswith(f"[acme read input.txt #{index}]")
+        messages = client.call_history[index][0]
+        sent = [c.result for m in messages for c in m.contents if c.type == "function_result"]
+        assert sent == reviewed[:index]
 
 
 @pytest.mark.parametrize("enabled", [True, False], ids=["on", "off"])
