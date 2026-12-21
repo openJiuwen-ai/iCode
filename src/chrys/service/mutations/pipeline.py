@@ -2896,7 +2896,7 @@ def _settle_shell_observations(
                         and path not in committed
                         and ctx.git_calibrator.restored_from_index(path, digest, tracker.store)
                     }
-        with tracker.shell_recording(capture) as owns_period:
+        with tracker.shell_recording(capture, backups) as owns_period:
             if not owns_period:
                 tracker.note_shell_detection_truncated(capture)
                 return [], []

@@ -26,7 +26,7 @@ from chrys.service.mutations.pipeline import (
     prepare_mutation_tracking,
 )
 from chrys.service.mutations.store import SnapshotStore
-from chrys.service.mutations.tracker import MutationTracker
+from chrys.service.mutations.tracker import MutationTracker, ShellCapture
 from chrys.service.mutations.types import MutationOp, MutationSource
 from tests.support.symlinks import symlink_or_skip
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
@@ -51,6 +51,192 @@ async def test_abort_file_captures_only_the_appropriate_endpoint(tmp_path: Path,
     assert row.after_skip is None
     coordinator.close_window.assert_called_once_with("window")
     assert tracker.get_turn_mutations(1).detection_truncated is False
+
+
+@pytest.mark.parametrize("tool", ["write_file", "edit_file"])
+@pytest.mark.parametrize("next_turn", [False, True])
+async def test_rejected_missing_file_does_not_authorize_deleting_a_later_file(
+    tmp_path: Path, tool: str, next_turn: bool
+) -> None:
+    target = tmp_path / "file.txt"
+    args = {"path": str(target)}
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    for call_id in ("denied", "retry"):
+        ctx = await prepare_mutation_tracking(tracker, tool, args, call_id, is_shell=False)
+        abort_mutation_tracking(ctx, None, tracker=tracker, may_have_run=False)
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    if next_turn:
+        tracker.start_turn(2)
+    await asyncio.to_thread(target.write_bytes, b"peer")
+    edit = await prepare_mutation_tracking(tracker, "edit_file", args, "edit", is_shell=False)
+    await asyncio.to_thread(target.write_bytes, b"edited")
+    await pipeline.finalize_mutation_tracking(tracker, edit, "edit")
+
+    assert tracker.get_file_edit_snapshots() == [("", ""), ("", ""), ("peer", "edited")]
+    assert tracker.store.read_blob(tracker.get_session_file_summary()[str(target)].before) == b"peer"
+    (result,) = await asyncio.to_thread(tracker.rollback_turns, {1, 2} if next_turn else {1})
+    assert result.ok
+    assert await asyncio.to_thread(target.read_bytes) == b"peer"
+
+
+@pytest.mark.parametrize("before", [None, b"peer"])
+@pytest.mark.parametrize("cached", [False, True])
+def test_missing_file_replay_slot_does_not_claim_a_later_calibrated_snapshot(
+    tmp_path: Path, before: bytes | None, cached: bool
+) -> None:
+    target = tmp_path / "file.txt"
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    if cached:
+        tracker.pre_snapshot([str(target)])
+    denied = tracker.record(str(target), MutationOp.MODIFY, MutationSource.EDIT_FILE, "denied")
+    assert denied is not None
+    tracker.settle_unexecuted(denied)
+    target.write_bytes(b"changed")
+    operation = MutationOp.CREATE if before is None else MutationOp.MODIFY
+    tracker.record_calibrated(str(target), operation, before_data=before)
+
+    plan = tracker.get_rollback_plan(1)
+    assert not plan.exclusions
+    ((path, snapshot),) = plan.entries
+    assert path == str(target)
+    assert tracker.store.read_content(snapshot) == before
+
+
+def _record_shell_create(tracker: MutationTracker, capture: ShellCapture, path: str) -> None:
+    backup = tracker.stage_shell_backup(capture, path, MutationOp.CREATE, calibrated=False, before_data=None)
+    assert backup is not None
+    backups = {path: backup}
+    with tracker.shell_recording(capture, backups) as live:
+        assert live
+        tracker.record(path, MutationOp.CREATE, MutationSource.SHELL, "shell", shell_backup=backups[path])
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("accept_at", ["before", "during", "after"])
+@pytest.mark.parametrize("shell_writes", [False, True])
+def test_rejected_file_call_respects_pending_shell_snapshot(
+    tmp_path: Path, cached: bool, accept_at: str, shell_writes: bool
+) -> None:
+    target = tmp_path / "file.txt"
+    path = str(target)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    if cached:
+        tracker.pre_snapshot([path])
+    capture = tracker.begin_shell_capture()
+    assert capture is not None
+    tracker.pre_snapshot([path], capture=capture)
+    if accept_at == "before":
+        capture.accept()
+    denied = tracker.record(path, MutationOp.CREATE, MutationSource.WRITE_FILE, "denied")
+    assert denied is not None
+    if accept_at == "during":
+        capture.accept()
+    if accept_at == "after":
+        tracker.settle_unexecuted(denied)
+        capture.accept()
+    if shell_writes:
+        target.write_bytes(b"shell")
+    if accept_at != "after":
+        tracker.settle_unexecuted(denied)
+    # Another observation before the shell reports its output must not
+    # turn that output into the original file.
+    edit = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+    assert edit is not None
+    tracker.settle_unexecuted(edit)
+    if shell_writes:
+        _record_shell_create(tracker, capture, path)
+    else:
+        # An unrelated creator and an edit can land before an idle shell
+        # has finished reporting its empty observation set.
+        target.write_bytes(b"peer")
+        written = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "written")
+        assert written is not None
+        target.write_bytes(b"edited")
+        tracker.record_after(written, settled=True)
+    tracker.finish_shell_backups(capture)
+    (result,) = tracker.rollback_turns({1})
+    assert result.changed
+    if shell_writes:
+        assert not target.exists()
+    else:
+        assert target.read_bytes() == b"peer"
+
+
+@pytest.mark.parametrize("prior_attempt", [False, True])
+def test_failed_exclusive_create_cannot_override_a_later_observed_file(tmp_path: Path, prior_attempt: bool) -> None:
+    target = tmp_path / "peer.txt"
+    path = str(target)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    if prior_attempt:
+        prior = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "earlier")
+        assert prior is not None
+        tracker.settle_unexecuted(prior)
+    capture = tracker.begin_shell_capture()
+    assert capture is not None
+    tracker.pre_snapshot([path], capture=capture)
+    capture.accept()
+    failed = tracker.record(path, MutationOp.CREATE, MutationSource.WRITE_FILE, "failed")
+    assert failed is not None
+    target.write_bytes(b"")
+    tracker.settle_failed_publication(failed)
+    edit = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "denied")
+    assert edit is not None
+    tracker.settle_unexecuted(edit)
+    # A shell scan can report the same empty file without having created it.
+    _record_shell_create(tracker, capture, path)
+    tracker.finish_shell_backups(capture)
+    tracker.rollback_turns({1})
+    assert target.read_bytes() == b""
+
+
+@pytest.mark.parametrize("peer_created", [False, True])
+@pytest.mark.parametrize("observed_content", [None, b"unverified", b"other"])
+def test_rejected_call_preserves_shell_input_before_rollback_protection(
+    tmp_path: Path, peer_created: bool, observed_content: bytes | None
+) -> None:
+    target = tmp_path / "file.txt"
+    path = str(target)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    denied = tracker.record(path, MutationOp.CREATE, MutationSource.WRITE_FILE, "denied")
+    assert denied is not None
+    if peer_created:
+        target.write_bytes(b"peer")
+    capture = tracker.begin_shell_capture()
+    assert capture is not None
+    tracker.pre_snapshot([path], capture=capture)
+    capture.accept()
+    tracker.settle_unexecuted(denied)
+    if observed_content is not None:
+        target.write_bytes(observed_content)
+        observed = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "observed")
+        assert observed is not None
+        tracker.settle_unexecuted(observed)
+    target.write_bytes(b"unverified")
+    operation = MutationOp.MODIFY if peer_created else MutationOp.CREATE
+    backup = tracker.stage_shell_backup(capture, path, operation, calibrated=True, before_data=None)
+    assert backup is not None
+    # The peer writes again while Git verifies the staged output. Restoring
+    # our own pre-scan must not make this later version the command's output.
+    target.write_bytes(b"later")
+    backups = {path: backup}
+    with tracker.shell_recording(capture, backups) as live:
+        assert live
+        row = tracker.record_calibrated(path, operation, before_data=None, shell_backup=backups[path])
+        assert row is not None and row.after_hash == backup.after.content_hash
+        snapshot = tracker.get_snapshot(path, 1)
+        assert snapshot is not None
+        expected = b"peer" if peer_created else None
+        assert tracker.store.read_content(snapshot) == (b"other" if observed_content == b"other" else expected)
+        tracker.protect_unbacked_moves(lambda name: name == path)
+    tracker.finish_shell_backups(capture)
+    assert tracker.get_rollback_plan().exclusions
+    tracker.rollback_turns({1})
+    assert target.read_bytes() == b"later"
 
 
 @pytest.mark.parametrize("may_have_run", [False, True])

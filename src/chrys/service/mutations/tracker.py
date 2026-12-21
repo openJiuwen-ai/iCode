@@ -91,6 +91,15 @@ logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 
+def _observed_absence_only(row: FileMutation) -> bool:
+    """An empty file-tool replay slot cannot own a later operation's snapshot."""
+    return (
+        row.before_hash is None
+        and row.source in (MutationSource.WRITE_FILE, MutationSource.EDIT_FILE)
+        and row.proves_no_change
+    )
+
+
 def _latest_entry_write(path: str, newest_first: Iterable[FileMutation]) -> FileMutation | None:
     """An intervening write may have used another spelling of this directory entry."""
     key = spelling_key(path)
@@ -280,6 +289,7 @@ class ShellCapture:
     prior_count: int
     before: dict[str, FileSnapshot | BlobSaveResult] = field(default_factory=dict)
     cached_links: set[str] = field(default_factory=set)
+    released_paths: set[str] = field(default_factory=set)
     interrupted: dict[str, FileSnapshot] = field(default_factory=dict)
     created: set[str] = field(default_factory=set)
     pinned: set[str] = field(default_factory=set)
@@ -306,6 +316,7 @@ class ShellBackup:
     """Stored endpoints available before a group of Shell rows is published."""
 
     path: str
+    operation: MutationOp
     after: BlobSaveResult
     prior: BlobSaveResult | None
     parent_id: ParentChain
@@ -450,14 +461,52 @@ class MutationTracker:
             for endpoint in (snapshot, git_before, after):
                 if endpoint is not None and endpoint.content_hash is not None:
                     capture.pinned.add(endpoint.content_hash)
-            return ShellBackup(norm, after, self._known_shell_endpoint(norm), parent, snapshot, git_before)
+            return ShellBackup(norm, operation, after, self._known_shell_endpoint(norm), parent, snapshot, git_before)
 
     @contextmanager
-    def shell_recording(self, capture: ShellCapture | None) -> Generator[bool]:
+    def shell_recording(
+        self, capture: ShellCapture | None, backups: dict[str, ShellBackup] | None = None
+    ) -> Generator[bool]:
         """Keep a command's rows and their attribution in one ledger update."""
         with self._state_lock:
             self._adopt_shell_captures()
-            yield bool(self._log.periods) and (capture is None or self._shell_capture_is_live(capture))
+            live = bool(self._log.periods) and (capture is None or self._shell_capture_is_live(capture))
+            if live and capture is not None and capture.released_paths and backups:
+                self._restore_shell_inputs(capture, backups)
+            yield live
+
+    def _restore_shell_inputs(self, capture: ShellCapture, backups: dict[str, ShellBackup]) -> None:
+        """Reattach the command's own inputs before recording and checking rollback safety."""
+        pending = capture.released_paths
+        for row in capture.period.mutations:
+            if not row.proves_no_change:
+                pending.discard(row.path)
+                if row.old_path:
+                    pending.discard(row.old_path)
+        for name, backup in backups.items():
+            path = backup.path
+            if path not in pending:
+                continue
+            before = capture.before.get(path)
+            if not isinstance(before, FileSnapshot):
+                continue
+            key = MutationLog.snapshot_key(path, capture.period.period_index)
+            current = self._log.snapshots.get(key)
+            if current is not None:
+                # An intervening no-op can have observed the command's output.
+                # Never override a different baseline or an unbacked move.
+                output = ShellEndpoint(backup.after.content_hash, backup.after.is_symlink, backup.after.skip_reason)
+                expected = MutationOp.MODIFY if before.existed else MutationOp.CREATE
+                if backup.operation is not expected or not current.existed or current.from_before_unbacked_move:
+                    continue
+                if not output.matches(current):
+                    continue
+            self._register_snapshot(before, key=key)
+            self._last_known_hash[path] = before.content_hash
+            self._last_known_skip[path] = before.skip_reason
+            # Reattaching this input is not a write. Only adjust the staged
+            # comparison for paths whose input we actually restored.
+            backups[name] = replace(backup, prior=self._known_shell_endpoint(path))
 
     def _known_shell_endpoint(self, path: str) -> BlobSaveResult | None:
         if path not in self._last_known_hash:
@@ -530,7 +579,13 @@ class MutationTracker:
                     if prior and prior.path != norm and len(capture.period.mutations) == capture.prior_count:
                         self._last_known_hash.pop(norm, None)
                         self._last_known_skip.pop(norm, None)
-                    if not refresh_cached and norm in self._last_known_hash:
+                    # A missing snapshot may be released by a rejected file
+                    # call before this command is accepted. Capture it locally.
+                    if (
+                        not refresh_cached
+                        and norm in self._last_known_hash
+                        and (self._log.snapshots[key].existed or self._last_known_hash[norm] is not None)
+                    ):
                         if previous[1]:
                             capture.cached_links.add(norm)
                         continue
@@ -597,7 +652,8 @@ class MutationTracker:
                     self._last_known_skip[path] = saved.skip_reason
                     if saved.content_hash is not None:
                         used.add(saved.content_hash)
-            self._pending_shell_captures.discard(capture)
+            # Keep the capture until finish_shell_backups. Its before image
+            # can still be needed by a shell whose rows have not arrived.
             self._unclaimed_shell_hashes.update(capture.created - used)
 
     def cleanup_discarded_shell_captures(self) -> None:
@@ -956,33 +1012,60 @@ class MutationTracker:
             return mutation
 
     def settle_unexecuted(self, mutation: FileMutation) -> None:
-        """Close a file-tool row whose tool never ran: after equals before."""
+        """Keep a replay slot for a file tool that never ran."""
+        self._settle_unwritten_file(mutation, discard_failed_create=False)
+
+    def settle_failed_publication(self, mutation: FileMutation) -> None:
+        """Discard a failed exclusive create when it owns the missing baseline."""
+        self._settle_unwritten_file(mutation, discard_failed_create=True)
+
+    def _settle_unwritten_file(self, mutation: FileMutation, *, discard_failed_create: bool) -> None:
         with self._state_lock:
+            self._adopt_shell_captures()
             mutation.after_hash = mutation.before_hash
             mutation.after_symlink = mutation.before_symlink
             mutation.after_skip = mutation.before_skip
             mutation.settled = True
 
-    def settle_failed_publication(self, mutation: FileMutation) -> None:
-        """A failed atomic create cannot establish absence for a later edit."""
-        with self._state_lock:
-            self.settle_unexecuted(mutation)
+            # A skipped write or edit cannot establish absence for a later
+            # edit. A peer may create the file before that edit starts.
             period = self.current_period
-            if period is None or mutation.operation is not MutationOp.CREATE:
+            if period is None or mutation.before_hash is not None or mutation.before_skip is not None:
                 return
-            key = MutationLog.snapshot_key(mutation.path, period.period_index)
+            path = mutation.path
+            key = MutationLog.snapshot_key(path, period.period_index)
             snapshot = self._log.snapshots.get(key)
-            if snapshot is None or snapshot.existed:
+            if snapshot is None or snapshot.existed or snapshot.from_before_unbacked_move:
                 return
-            # Keep any earlier write's rollback baseline, including a move source.
-            if any(m is not mutation and mutation.path in (m.path, m.old_path) for m in period.mutations):
-                return
+
+            slot = None
+            failed_create = discard_failed_create and mutation.operation is MutationOp.CREATE
+            sole_row = True
             for index, row in enumerate(period.mutations):
                 if row is mutation:
-                    del period.mutations[index]
-                    del self._log.snapshots[key]
-                    self._snapshotted.discard(key)
-                    break
+                    slot = index
+                elif path in (row.path, row.old_path):
+                    if not row.proves_no_change:
+                        return  # An earlier write or move still owns the baseline.
+                    sole_row = False
+            if slot is None:
+                return
+            del self._log.snapshots[key]
+            self._snapshotted.discard(key)
+            self._last_known_hash.pop(path, None)
+            self._last_known_skip.pop(path, None)
+            if failed_create and sole_row:
+                del period.mutations[slot]
+            for capture in self._pending_shell_captures:
+                before = capture.before.get(path)
+                if not isinstance(before, FileSnapshot) or not self._shell_capture_is_live(capture):
+                    continue
+                # Only a command reporting a change may reclaim its pre-scan.
+                # An exclusive create failure can instead mean a peer won.
+                if failed_create and not before.existed:
+                    capture.released_paths.discard(path)
+                else:
+                    capture.released_paths.add(path)
 
     def record_after(self, mutation: FileMutation, *, settled: bool = False) -> None:
         """Snapshot the file AFTER mutation and store the hash.
@@ -1463,6 +1546,8 @@ class MutationTracker:
                 for m in turn.mutations:
                     if badges.observe(m):
                         continue  # foreign row — never folds into endpoints
+                    if _observed_absence_only(m):
+                        continue
                     # A denied or interrupted edit can observe a temporary
                     # version without changing it. Keep the last real change
                     # in the summary without treating the tool as settled.
@@ -1605,6 +1690,8 @@ class MutationTracker:
                         foreign_touched.add(path)
                     if m.contested:
                         contested.add(path)
+                    if _observed_absence_only(m):
+                        continue
                     if not m.proves_no_change:
                         changed.add(path)
                         # The command may itself exchange directories. Across
