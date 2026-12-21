@@ -7,7 +7,6 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from typing import Any, TypeGuard
 
 from acp import schema as acp_schema
@@ -33,17 +32,7 @@ from chrys.foundation.models.turns import turn_slices
 from chrys.foundation.tool_result_metadata import tool_result_metadata_failure_state
 from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY
 from chrys.kernel import Content
-from chrys.kernel.exchanges import (
-    LEGACY_CALL_CONTENT_TYPE,
-    TOOL_CALL_CONTENT_TYPES,
-    TOOL_RESULT_CONTENT_TYPES,
-    DictAccessor,
-    EmptyIdPolicy,
-    NoneIdPolicy,
-    PairingPolicy,
-    iter_exchanges,
-    pair_results,
-)
+from chrys.kernel.exchanges import TOOL_CALL_CONTENT_TYPES
 from chrys.service.agent_middleware.events.hosted_tools import (
     HostedToolView,
     adapt_hosted_tool,
@@ -55,6 +44,7 @@ from chrys.service.session.message_metadata import (
     is_compaction_tool_summary,
     persisted_tool_call_kind,
 )
+from chrys.service.session.replay_pairing import index_replay_tools
 from chrys.service.state.folds import FoldItem, message_properties
 from chrys.service.state.store import SessionTranscript, StateStore, normalize_transcript_message
 from chrys.service.trajectory.state import TurnRecord
@@ -62,35 +52,12 @@ from chrys.service.trajectory.state import TurnRecord
 from .bridge import acp_tool_kind, with_chrys_metadata, with_hosted_metadata
 from .tool_status import tool_result_failed
 
-# Replay streams every function call as a tool card, informational ones
-# included. Id-less occurrences pair positionally within their exchange —
-# the None-id and empty-id streams stay separate, and a non-string id joins
-# the None stream. Presentation ids keep their own globally coerced
-# missing-call-id minting space below, independent of pairing.
-_REPLAY_PAIRING_POLICY = PairingPolicy(
-    call_types=TOOL_CALL_CONTENT_TYPES | {LEGACY_CALL_CONTENT_TYPE},
-    include_informational_calls=True,
-    result_types=TOOL_RESULT_CONTENT_TYPES,
-    none_id=NoneIdPolicy.POSITIONAL,
-    empty_id=EmptyIdPolicy.POSITIONAL,
-    malformed_id="treat_as_none",
-)
-
 _TEXT_FALLBACK_LIMIT = 4_000
 
 
 def _is_string_object_dict(value: object) -> TypeGuard[dict[str, object]]:
     """Narrow persisted JSON objects, whose keys are necessarily strings."""
     return isinstance(value, dict) and all(isinstance(key, str) for key in value)
-
-
-@dataclass(frozen=True)
-class _ReplayPairingIndex:
-    """Exchange-scoped replay associations plus unpaired hosted outputs."""
-
-    result_for_call: dict[tuple[int, int], tuple[int, int] | None]
-    call_for_result: dict[tuple[int, int], tuple[int, int]]
-    standalone_hosted_results: set[tuple[int, int]]
 
 
 class _TurnMessageView:
@@ -147,61 +114,6 @@ def index_turns(
         record = by_opening_item.get(item_id) if isinstance(item_id, str) else None
         aligned.append((record, start, end) if record is not None else None)
     return aligned
-
-
-def _paired_result_coordinates(
-    messages: list[dict[str, object]],
-) -> _ReplayPairingIndex:
-    """Return paired coordinates and canonical hosted results without a call."""
-    accessor = DictAccessor()
-    result_for_call: dict[tuple[int, int], tuple[int, int] | None] = {}
-    call_for_result: dict[tuple[int, int], tuple[int, int]] = {}
-    standalone_hosted_results: set[tuple[int, int]] = set()
-    for exchange in iter_exchanges(messages, accessor):
-        pairing = pair_results(messages, exchange, accessor, _REPLAY_PAIRING_POLICY)
-        for assignments in (*pairing.truthy_assignments.values(), *pairing.falsy_assignments.values()):
-            for call, result in assignments:
-                call_coordinate = (call.message_index, call.content_index)
-                result_for_call[call_coordinate] = (
-                    (result.message_index, result.content_index) if result is not None else None
-                )
-                if result is not None:
-                    call_for_result[(result.message_index, result.content_index)] = (
-                        call.message_index,
-                        call.content_index,
-                    )
-        for call in pairing.unpairable_calls:
-            result_for_call.setdefault((call.message_index, call.content_index), None)
-        unconsumed_results = [
-            result
-            for results in (*pairing.unconsumed_results.values(), *pairing.falsy_unconsumed_results.values())
-            for result in results
-        ]
-        for result in [*unconsumed_results, *pairing.unpairable_results]:
-            coordinate = (result.message_index, result.content_index)
-            candidate = _indexed_contents(messages[result.message_index])
-            content = next((item for index, item in candidate if index == result.content_index), None)
-            if content is not None and _is_hosted_result(content):
-                standalone_hosted_results.add(coordinate)
-
-    # Orphan output messages do not form exchanges by definition. The
-    # exchange walker above remains the sole pairing authority; this pass
-    # merely inventories hosted result occurrences that it did not assign.
-    for message_index, message in enumerate(messages):
-        additional = message_properties(message)
-        if HistoryMarkerKind.KEY in additional:
-            continue
-        if message.get("role", "") not in {"assistant", "tool"}:
-            continue
-        for content_index, content in _indexed_contents(message):
-            coordinate = (message_index, content_index)
-            if coordinate not in call_for_result and _is_hosted_result(content):
-                standalone_hosted_results.add(coordinate)
-    return _ReplayPairingIndex(
-        result_for_call=result_for_call,
-        call_for_result=call_for_result,
-        standalone_hosted_results=standalone_hosted_results,
-    )
 
 
 async def replay_session_history(
@@ -301,7 +213,8 @@ async def _replay_segment(
             meta["compressedContextId"] = fold.context_id
         return meta
 
-    pairing_index = _paired_result_coordinates(raw_messages)
+    # Non-string ids join the missing-id queue, independent of presentation ids.
+    pairing_index = index_replay_tools(raw_messages, malformed_id="treat_as_none")
     replay_id_by_call: dict[tuple[int, int], str] = {}
     replay_id_by_standalone_result: dict[tuple[int, int], str] = {}
     pending_tool_names: dict[str, str] = {}
@@ -319,17 +232,10 @@ async def _replay_segment(
     # their exchange-scoped card without forcing the normal replay path to
     # emit all starts ahead of the message's text and results.
     for message_index, message in enumerate(raw_messages):
-        additional = message_properties(message)
-        if HistoryMarkerKind.KEY in additional:
-            continue
-        role = str(message.get("role", ""))
-        if role not in {"assistant", "tool"}:
-            continue
         for content_index, content in _indexed_contents(message):
             coordinate = (message_index, content_index)
-            is_call = role == "assistant" and content.get("type") in _REPLAY_PAIRING_POLICY.call_types
             is_standalone_hosted_result = coordinate in pairing_index.standalone_hosted_results
-            if not is_call and not is_standalone_hosted_result:
+            if coordinate not in pairing_index.result_for_call and not is_standalone_hosted_result:
                 continue
             occurrence_index += 1
             replay_id = _replay_tool_call_id(
@@ -462,14 +368,11 @@ async def _replay_segment(
                     emitted_text = True
                 continue
             coordinate = (message_index, content_index)
-            if role == "assistant" and content_type in _REPLAY_PAIRING_POLICY.call_types:
+            if (replay_id := replay_id_by_call.get(coordinate)) is not None:
                 await emit_call_start(coordinate)
-                replay_id = replay_id_by_call.get(coordinate)
-                hosted = pending_hosted.get(replay_id) if replay_id is not None else None
+                hosted = pending_hosted.get(replay_id)
                 if (
-                    replay_id is not None
-                    and coordinate in pairing_index.result_for_call
-                    and pairing_index.result_for_call.get(coordinate) is None
+                    pairing_index.result_for_call[coordinate] is None
                     and hosted is not None
                     and _hosted_view_is_terminal(hosted[1])
                 ):
@@ -491,8 +394,6 @@ async def _replay_segment(
                     pending_hosted.pop(replay_id, None)
                     pending_tool_names.pop(replay_id, None)
                     pending_tool_kinds.pop(replay_id, None)
-                continue
-            if content_type not in _REPLAY_PAIRING_POLICY.result_types:
                 continue
             call_coordinate = pairing_index.call_for_result.get(coordinate)
             if call_coordinate is None:
@@ -771,13 +672,6 @@ def _tool_call_start(content: dict[str, object], replay_id: str, kind: str) -> a
 
 def _is_hosted_call(content: dict[str, object]) -> bool:
     return bool(content.get("provider_hosted")) or content.get("type") in TOOL_CALL_CONTENT_TYPES - {"function_call"}
-
-
-def _is_hosted_result(content: dict[str, object]) -> bool:
-    content_type = content.get("type")
-    return content_type in TOOL_RESULT_CONTENT_TYPES - {"function_result"} or (
-        content_type == "function_result" and bool(content.get("provider_hosted"))
-    )
 
 
 def _hosted_acp_kind(family: str) -> acp_schema.ToolKind:
