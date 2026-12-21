@@ -1872,6 +1872,7 @@ def _track_shell_scan_after(before_info: dict, tracker: MutationTracker) -> tupl
     # incomplete; policy-skipped endpoints stay unclaimed without a warning.
     unchanged: set[str] = set()
     before_info["unchanged"] = unchanged
+    still_absent: set[str] = set()
     changed_paths = {path for path, _ in changes}
     for path in links.keys() - changed_paths - probes.keys():
         # Only an absent parent establishes that an unprobed child is new.
@@ -1886,9 +1887,20 @@ def _track_shell_scan_after(before_info: dict, tracker: MutationTracker) -> tupl
         if not same_parent(path):
             truncated = True
             continue
+        if not before_probe.existed:
+            # A command can be only partly understood while this specific
+            # target was verifiably absent on both sides of execution.
+            try:
+                entry = os.lstat(path)
+            except FileNotFoundError:
+                still_absent.add(path)
+            except OSError, ValueError:
+                truncated = True
+            else:
+                if stat.S_ISLNK(entry.st_mode):
+                    changes.append((path, MutationOp.CREATE))
+            continue
         if not before_probe.content_hash:
-            if not before_probe.existed and os.path.islink(path):
-                changes.append((path, MutationOp.CREATE))
             continue
         after_probe = tracker.store.probe(path)
         if after_probe.skip_reason is SnapshotSkipReason.UNREADABLE:
@@ -1906,6 +1918,7 @@ def _track_shell_scan_after(before_info: dict, tracker: MutationTracker) -> tupl
         elif after_probe.content_hash:
             changes.append((path, MutationOp.MODIFY))
 
+    before_info["still_absent"] = still_absent
     return [_ShellObservation(path=path, operation=operation) for path, operation in changes], truncated
 
 
@@ -3095,7 +3108,8 @@ def _settle_shell_observations(
             # A failed settlement cannot establish which inputs went unused.
             if not ctx.shell_recorded:
                 tracker.note_shell_detection_truncated(capture)
-            tracker.finish_shell_backups(capture)
+            scan = ctx.shell_scan_before if ctx.shell_recorded else None
+            tracker.finish_shell_backups(capture, still_absent=scan.get("still_absent", ()) if scan else ())
 
 
 def _coordinate_after_detection(

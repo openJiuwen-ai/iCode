@@ -366,7 +366,10 @@ async def _shell_call(tracker, cwd, command, body, *, approve=True, coordinator=
 
 
 @pytest.mark.parametrize("reopen", [False, True])
-async def test_skipped_shell_target_does_not_claim_a_later_file(tmp_path: Path, reopen: bool) -> None:
+@pytest.mark.parametrize("shell_command", ["true || touch peer", 'true || touch peer; cd "$PWD"'])
+async def test_skipped_shell_target_does_not_claim_a_later_file(
+    tmp_path: Path, reopen: bool, shell_command: str
+) -> None:
     root = tmp_path / "work"
     root.mkdir()
     peer = root / "peer"
@@ -376,7 +379,9 @@ async def test_skipped_shell_target_does_not_claim_a_later_file(tmp_path: Path, 
     async def command() -> None:
         pass  # The shell succeeds without running touch.
 
-    await _shell_call(tracker, root, "true || touch peer", command)
+    await _shell_call(tracker, root, shell_command, command)
+    if "$PWD" in shell_command:
+        assert tracker.get_turn_mutations(1).detection_truncated
     if reopen:
         tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
     await asyncio.to_thread(peer.write_bytes, b"peer")
@@ -406,6 +411,29 @@ async def test_failed_shell_scan_keeps_the_original_absence(tmp_path: Path, monk
     await _shell_call(tracker, root, "printf shell > peer", command)
     tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
     snapshot = tracker.get_snapshot(str(target), 1)
+    assert snapshot is not None and not snapshot.existed
+
+
+@pytest.mark.parametrize("partial_first", [True, False])
+def test_partial_scan_releases_only_confirmed_absences_across_observers(tmp_path: Path, partial_first: bool) -> None:
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    absent, unknown = str(tmp_path / "absent"), str(tmp_path / "unknown")
+    idle = tracker.begin_shell_capture()
+    partial = tracker.begin_shell_capture()
+    assert idle is not None and partial is not None
+    for capture in (idle, partial):
+        tracker.pre_snapshot([absent, unknown], capture=capture)
+        capture.accept()
+    tracker.note_shell_detection_truncated(partial)
+    if not partial_first:
+        tracker.finish_shell_backups(idle)
+    tracker.finish_shell_backups(partial, still_absent={absent})
+    if partial_first:
+        tracker.finish_shell_backups(idle)
+
+    assert tracker.get_snapshot(absent, 1) is None
+    snapshot = tracker.get_snapshot(unknown, 1)
     assert snapshot is not None and not snapshot.existed
 
 

@@ -547,29 +547,29 @@ class MutationTracker:
             finally:
                 self._state_lock.release()
 
-    def finish_shell_backups(self, capture: ShellCapture) -> None:
+    def finish_shell_backups(self, capture: ShellCapture, *, still_absent: Collection[str] = ()) -> None:
         with self._state_lock:
             self._adopt_shell_captures()
             self._pending_shell_captures.discard(capture)
             self._unclaimed_shell_hashes.update(capture.created)
             if capture.accepted and self._shell_capture_is_live(capture):
-                self._release_unused_absences(capture)
+                self._release_unused_absences(capture, still_absent)
 
-    def _release_unused_absences(self, capture: ShellCapture) -> None:
+    def _release_unused_absences(self, capture: ShellCapture, still_absent: Collection[str]) -> None:
         """Release missing targets only after the last observing command finishes."""
         unused = capture.unclaimed_absences
+        # An incomplete scan can miss a write. Keep those baselines regardless
+        # of which observer owns them, except where the after-scan proved absence.
+        uncertain = capture.before.keys() - still_absent if capture.truncated else set()
+        for path in unused.keys() & uncertain:
+            del unused[path]
         for pending in self._pending_shell_captures:
             if not pending.accepted or not self._shell_capture_is_live(pending):
                 continue
-            if capture.truncated:
-                # This command may have written a path without reporting a row.
-                for path in pending.unclaimed_absences.keys() & capture.before.keys():
-                    del pending.unclaimed_absences[path]
-            else:
-                for path in unused.keys() & pending.before.keys():
-                    pending.unclaimed_absences[path] = unused.pop(path)
-        if capture.truncated:
-            return
+            for path in pending.unclaimed_absences.keys() & uncertain:
+                del pending.unclaimed_absences[path]
+            for path in unused.keys() & pending.before.keys():
+                pending.unclaimed_absences[path] = unused.pop(path)
         for path, fallback in unused.items():
             key = MutationLog.snapshot_key(path, capture.period.period_index)
             snapshot = self._log.snapshots.get(key)

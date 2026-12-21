@@ -441,6 +441,10 @@ class ShellMutationDetector:
                     if option == "--":
                         break
                     physical_cd = option == "-P"
+                if len(args) > 1:
+                    # zsh can substitute two operands in the current path.
+                    # The last operand is only a scan hint, never proof of a landing.
+                    control_known = False
                 operand = args[-1] if args else "~"
                 if not args or re.search(r"(?:^|\s)~(?:[/\\]|$)", segment.rstrip()):
                     operand = os.path.expanduser(operand)

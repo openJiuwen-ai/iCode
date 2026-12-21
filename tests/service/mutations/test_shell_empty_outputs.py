@@ -117,6 +117,26 @@ async def test_shell_cannot_claim_a_concurrent_empty_file(tmp_path: Path, comman
         assert set(root.iterdir()) == {peer, root / "sub"}
 
 
+@pytest.mark.parametrize("change_directory", ["cd foo bar", "cd -- foo bar"])
+async def test_multi_operand_cd_cannot_prove_an_empty_output(tmp_path: Path, change_directory: str) -> None:
+    root = tmp_path / "work"
+    (root / "foo/bar").mkdir(parents=True)
+    (root / "bar").mkdir()
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    command = f"cd foo && {change_directory} && touch -- -peer"
+    ctx = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "call", True, str(root))
+    # zsh replaces 'foo' in the current path. A peer writes at the guessed location.
+    (root / "bar/-peer").touch()
+    external = root / "foo/bar/-peer"
+    external.touch()
+    await finalize_mutation_tracking(tracker, ctx, "call")
+
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    tracker.rollback_turns({1})
+    assert external.read_bytes() == b""
+
+
 @pytest.mark.parametrize(
     "command",
     [
