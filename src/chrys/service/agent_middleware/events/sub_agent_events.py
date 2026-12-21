@@ -616,21 +616,14 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                     session_id=self._session_id,
                 )
             )
+            if self._hosted_bridge is not None:
+                await self._hosted_bridge.local_call_start_published(provider_call_id)
         except BaseException:
             if mut_ctx is not None:
                 abort_mutation_tracking(
                     mut_ctx, self._mutation_coordinator, tracker=self._mutation_tracker, may_have_run=False
                 )
             raise
-        if self._hosted_bridge is not None:
-            try:
-                await self._hosted_bridge.local_call_start_published(provider_call_id)
-            except BaseException:
-                if mut_ctx is not None:
-                    abort_mutation_tracking(
-                        mut_ctx, self._mutation_coordinator, tracker=self._mutation_tracker, may_have_run=False
-                    )
-                raise
 
         # A delegation from this invocation (a workflow node's, or a nested sub-agent's) binds its
         # child to this call the same way ToolEventMiddleware binds a chat turn's: the child reads

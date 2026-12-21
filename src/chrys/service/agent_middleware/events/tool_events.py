@@ -372,6 +372,9 @@ class ToolEventMiddleware(FunctionMiddleware):
                 _meta[_SHELL_CAPTURE_KEY] = mut_ctx.shell_capture
 
         tool_kind = get_tool_kind(context.function) or ""
+        background_token = None
+        move_to_background: Callable[[ShellToBackground], Awaitable[None]] | None = None
+        # Finish the fallible startup awaits before binding per-call ContextVars.
         try:
             await self._bus.publish(
                 InvocationToolCallStart(
@@ -383,21 +386,26 @@ class ToolEventMiddleware(FunctionMiddleware):
                     session_id=self._session_id,
                 )
             )
+            if self._on_start_published is not None:
+                await self._on_start_published(provider_call_id)
+            if is_shell and origin.kind == "turn":
+                # Only the main agent's commands can be backgrounded from the TUI.
+                from chrys.service.tools.builtins.shell import shell_background_request
+
+                background_request = asyncio.Event()
+
+                async def _move_to_background(_event: ShellToBackground) -> None:
+                    background_request.set()
+
+                move_to_background = _move_to_background
+                await self._bus.subscribe(ShellToBackground, move_to_background)
+                background_token = shell_background_request.set(background_request)
         except BaseException:
             if mut_ctx is not None:
                 abort_mutation_tracking(
                     mut_ctx, self._mutation_coordinator, tracker=self._mutation_tracker, may_have_run=False
                 )
             raise
-        if self._on_start_published is not None:
-            try:
-                await self._on_start_published(provider_call_id)
-            except BaseException:
-                if mut_ctx is not None:
-                    abort_mutation_tracking(
-                        mut_ctx, self._mutation_coordinator, tracker=self._mutation_tracker, may_have_run=False
-                    )
-                raise
 
         # Propagate parent call_id into the sub-agent's ``_invoke`` via
         # ContextVar so it can bind invocation_id ↔ parent call_id for the
@@ -442,8 +450,6 @@ class ToolEventMiddleware(FunctionMiddleware):
         progress_token = None
         shell_metadata_token = None
         shell_metadata: dict[str, object] | None = None
-        background_token = None
-        move_to_background: Callable[[ShellToBackground], Awaitable[None]] | None = None
         generic_metadata: dict[str, object] = {}
         generic_metadata_token = tool_result_metadata.set(generic_metadata)
         review_result = result_hooks_installed(self._hook_manager, self._extension_hooks)
@@ -472,25 +478,6 @@ class ToolEventMiddleware(FunctionMiddleware):
             progress_token = shell_progress_callback.set(_emit_progress)
             shell_metadata = {}
             shell_metadata_token = shell_result_metadata.set(shell_metadata)
-            if origin.kind == "turn":
-                # Only the main agent's commands: the TUI moves those to the background on request.
-                from chrys.service.tools.builtins.shell import shell_background_request
-
-                background_request = asyncio.Event()
-
-                async def _move_to_background(_event: ShellToBackground) -> None:
-                    background_request.set()
-
-                move_to_background = _move_to_background
-                try:
-                    await bus.subscribe(ShellToBackground, move_to_background)
-                except BaseException:
-                    if mut_ctx is not None:
-                        abort_mutation_tracking(
-                            mut_ctx, self._mutation_coordinator, tracker=self._mutation_tracker, may_have_run=False
-                        )
-                    raise
-                background_token = shell_background_request.set(background_request)
 
         started_at = datetime.now(UTC)
         start = time.monotonic()

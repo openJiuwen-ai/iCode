@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from contextlib import nullcontext
+from contextvars import copy_context
 from pathlib import Path
 from unittest.mock import create_autospec
 
@@ -308,10 +309,12 @@ async def test_pre_execution_shell_exits_close_the_window_without_truncation(
         calls.append("executed")
 
     context = _ctx("shell", KIND_SHELL, args={"command": "true", "workdir": str(tmp_path)})
+    caller_context = copy_context()
     with pytest.raises(failure) as raised:
         await middleware.process(context, execute)
 
     assert raised.value is error
+    assert copy_context() == caller_context
     assert calls == []
     coordinator.close_window.assert_called_once_with("window")
     assert tracker.get_turn_mutations(1).detection_truncated is False
