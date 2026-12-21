@@ -939,6 +939,28 @@ async def test_conditional_file_redirect_preserves_auto_approval(monkeypatch, ca
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("argv", ["command -v git", "bash ./build.sh"])
+@pytest.mark.parametrize(
+    "redirects",
+    [
+        "2>&- 0</dev/null",
+        "2>/dev/null 0</dev/null",
+        ">log 0<&- 0>&-",
+        "2>&- </dev/null",
+        "0</dev/null 2>&-",
+        "2>&1 0</dev/null",
+        "2>&- 0>>log",
+    ],
+)
+async def test_conditional_redirect_chain_preserves_auto_approval(monkeypatch, caplog, mode, argv, redirects):
+    command = f"if {argv} {redirects}; then echo ok; fi"
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, argv.split()[0], "clear", clear_reason="if_statement"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
 @pytest.mark.parametrize(
     ("argv", "redirect", "body"),
     [("bash ./build.sh", "2>build.log", "yes"), ("env LC_ALL=C grep -q ready", ">/dev/null", "ready")],
@@ -991,6 +1013,17 @@ async def test_partial_ast_defers_compounds_to_ordinary_review(
     [
         pytest.param("if bash -s >build.log; then echo done; fi", "bash", None, id="redirect-stdin-shell"),
         pytest.param("if bash 0<&-; then echo ok; fi", "bash", None, id="close-stdin-shell"),
+        pytest.param("if bash 0</dev/null; then echo ok; fi", "bash", None, id="redirect-stdin-no-script"),
+        pytest.param("if command -v git >log 0 </dev/null; then echo ok; fi", "command", None, id="separate-zero"),
+        pytest.param(
+            "if command -v git >log extra 0</dev/null; then echo ok; fi", "command", None, id="extra-before-fd"
+        ),
+        pytest.param(
+            "if command -v git 2>&- 0<$src; then echo ok; fi",
+            "command",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="dynamic-after-close",
+        ),
         pytest.param("if command -v git 2>&- extra; then echo ok; fi", "command", None, id="word-after-close"),
         pytest.param(
             "if command -v git 2>&$fd; then echo ok; fi",

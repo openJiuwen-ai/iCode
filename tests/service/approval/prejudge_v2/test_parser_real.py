@@ -41,6 +41,27 @@ def test_rule_matches_are_grouped_by_command_node():
 
 
 @pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("cat 0</dev/null", (CommandMatch((0, 3), ("plain",)),)),
+        ("cat 0<&- 0>&-", (CommandMatch((0, 3), ("plain",)),)),
+        ("cat 0 </dev/null", (CommandMatch((0, 5), ("zero",)),)),
+        ("! cat 0</dev/null", (CommandMatch((2, 5), ("plain",)),)),
+        ("cat 0</dev/null extra", ()),
+        ("cat >log 0 </dev/null", ()),
+    ],
+)
+def test_shadow_exact_match_distinguishes_descriptors_from_arguments(command, expected):
+    rules = (
+        Rule("plain", Matcher("argv_exact", ("cat",))),
+        Rule("zero", Matcher("argv_exact", ("cat", "0"))),
+    )
+    result = route(command, "bash", Policy("shadow", "fixture", rules))
+    assert result.route is result.policy_candidate is Route.DEFER
+    assert result.matches == expected
+
+
+@pytest.mark.parametrize(
     ("header", "expected_argv"),
     [
         ("cat >out.txt <<'TAG' file", ("cat", "file")),
