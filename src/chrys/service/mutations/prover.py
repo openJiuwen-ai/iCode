@@ -660,6 +660,22 @@ def _plain_file(path: str, *, allow_missing: bool = False) -> bool:
     return stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1
 
 
+def touch_has_time_operand(operands: list[str]) -> bool:
+    """BSD touch can interpret the first operand as MMDDhhmm[YY], even after --."""
+    return len(operands) > 1 and re.fullmatch(r"[0-9]{8}(?:[0-9]{2})?", operands[0]) is not None
+
+
+def supports_empty_output_tracking(command: str) -> bool:
+    """Whether this POSIX command leaves the enclosing shell's control flow predictable."""
+    return (
+        command in _LITERAL_WRITERS
+        or command in _READONLY_COMMANDS
+        # chmod can prevent a later group redirection from opening its target.
+        or (command in _SAFE_EXTERNAL_MUTATORS and command != "chmod")
+        or command in ("cd", "unlink", "/bin/touch", "/usr/bin/touch")
+    )
+
+
 def prove_command_outputs(command: str, cwd: str, *, shell: str = "shell") -> LiteralProof:
     """Prove which output paths in *command* are strictly reproducible literals or pure filters."""
     if not command or not command.strip() or "\x00" in command or "\x00" in cwd:
@@ -978,6 +994,8 @@ def prove_command_outputs(command: str, cwd: str, *, shell: str = "shell") -> Li
         if not windows_paths and cmd_base == "touch" and redirect is None and not has_unknown:
             touch_raw = [arg for arg, _ in args]
             if touch_raw and all(op and not op.startswith("-") for op in touch_raw):
+                if touch_has_time_operand(touch_raw):
+                    touch_raw = touch_raw[1:]
                 for op in touch_raw:
                     raw_p, target_phys = _resolve_raw(raw_cwd, op)
                     key = landing_key(target_phys)

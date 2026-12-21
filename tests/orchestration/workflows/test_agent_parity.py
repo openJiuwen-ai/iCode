@@ -30,6 +30,7 @@ from chrys.foundation.events.types import (
     WorkflowRollbackRequest,
     WorkflowRollbackResult,
 )
+from chrys.foundation.platform import get_platform
 from chrys.foundation.text.model_json import model_path
 from chrys.foundation.tool_result_metadata import TOOL_RESULT_METADATA_KEY
 from chrys.foundation.util.chrys_headers import RequestRole, RequestScope
@@ -40,6 +41,7 @@ from chrys.orchestration.workflows.agent_node_build import KernelNodeParts
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.llm.mock import MockChatClient, MockResponse
+from chrys.service.mutations.tracker import MutationTracker, ShellCapture
 from chrys.service.profiles.agents.schema import (
     AgentProfile,
     MemoryConfig,
@@ -765,6 +767,40 @@ async def test_the_text_a_node_child_wrote_never_stops_its_retry(
     assert paused == []
     (delegated,) = [event for event in tool_results if event.origin.kind == "workflow_node"]
     assert delegated.result == "child retried answer"
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_node_shell_observes_the_session_parallelism_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parallel: bool
+) -> None:
+    # Observe the lock at the start of tracking, without relying on task scheduling.
+    locked: list[bool] = []
+    begin = MutationTracker.begin_shell_capture
+
+    def observe(tracker: MutationTracker) -> ShellCapture | None:
+        locked.append(tracker.get_implicit_window_lock().locked())
+        return begin(tracker)
+
+    monkeypatch.setattr(MutationTracker, "begin_shell_capture", observe)
+    shell = (get_platform().shell.name, "call-1", {"command": "echo ready", "reason": "check"})
+    client = MockChatClient(responses=[MockResponse(tool_calls=[shell]), MockResponse(text="done")])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), client], builtin_tools=True)
+    project = await asyncio.to_thread(make_workdir, tmp_path)
+    await asyncio.to_thread(write_workflow, project, "parallel", _WORKFLOW)
+    host = make_host(
+        tmp_path,
+        project=project,
+        profiles=[make_profile(builtins=["shell"])],
+        settings=Settings(model_profile="mock-profile", parallel_implicit_tools=parallel),
+    )
+    try:
+        await confirm(host, "parallel")
+        result, _events = await run(host, "parallel", input_text="Check.")
+    finally:
+        await host.shutdown()
+
+    assert result.outcome.value == "completed"
+    assert locked == [not parallel]
 
 
 async def test_a_mode_change_during_node_construction_reaches_its_sub_agents(

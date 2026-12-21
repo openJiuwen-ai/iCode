@@ -461,6 +461,7 @@ async def _build_kernel_node(
         profile_name=profile.name,
         session_id=session_id,
         workspace_cwd=res.workspace.primary_cwd,
+        serialize_implicit_windows=not res.settings.parallel_implicit_tools,
         mutation_coordinator=res.mutation_coordinator,
         tool_result_ceiling_tokens=res.settings.tool_result_ceiling_tokens,
         stats=stats,

@@ -99,6 +99,42 @@ async def test_shell_content_probe_preserves_latest_content_and_earliest_backup(
         assert route.parent.is_symlink()
 
 
+@pytest.mark.parametrize(
+    ("command", "content"),
+    [('true || touch peer; cd "$PWD"', b"original"), ("touch peer", b""), ("printf original > peer", b"original")],
+)
+async def test_file_appearing_after_the_shell_scan_is_not_owned_by_the_command(
+    tmp_path: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch, command: str, content: bytes
+) -> None:
+    target = workspace / "peer"
+    store = SnapshotStore(tmp_path / "session")
+    tracker = MutationTracker(store)
+    tracker.start_turn(1)
+    ctx = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "s", True, str(workspace))
+    scan_paths = WorkspaceScanner.scan_paths
+
+    def scan_then_create(scanner, paths, **kwargs):
+        result = scan_paths(scanner, paths, **kwargs)
+        assert str(target) in paths and str(target) not in result
+        target.write_bytes(content)
+        return result
+
+    # Place the external creation exactly between the stat scan and the final probe.
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkspaceScanner, "scan_paths", scan_then_create)
+        await finalize_mutation_tracking(tracker, ctx, "s")
+    plan = tracker.get_rollback_plan_for_turns({1})
+    assert dict(plan.exclusions)[str(target)] is RollbackExclusionReason.UNVERIFIED_CONTENT
+
+    edit = await prepare_mutation_tracking(tracker, "edit_file", {"path": str(target)}, "e", False)
+    await asyncio.to_thread(target.write_bytes, b"edited")
+    await finalize_mutation_tracking(tracker, edit, "e")
+    tracker.cleanup_unused_snapshots()
+    tracker = MutationTracker.deserialize(tracker.serialize(), store)
+    await asyncio.to_thread(tracker.rollback_turns, {1})
+    assert await asyncio.to_thread(target.read_bytes) == content
+
+
 @pytest.mark.parametrize("phase", ["before", "after"])
 async def test_unreadable_shell_content_probe_marks_detection_incomplete(
     tmp_path: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch, phase: str
@@ -754,13 +790,31 @@ async def test_glob_never_borrows_an_unrelated_same_name_backup(
     assert await asyncio.to_thread((out / "b.txt").read_bytes) == b"second"
 
 
-async def test_file_move_does_not_own_children_of_a_replacement_directory(tmp_path: Path, workspace: Path) -> None:
+@pytest.mark.parametrize("command", ["(true) >& peer; true", "chmod 500 .; (true) > peer; chmod 700 ."])
+async def test_failed_group_redirect_cannot_claim_empty_file(tmp_path: Path, workspace: Path, command: str) -> None:
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    ctx = await prepare_mutation_tracking(tracker, "git_bash", {"command": command}, "group", True, str(workspace))
+    # Simulate a failed redirect masked by the last command, independent of shell dialect and user privileges.
+    peer = workspace / "peer"
+    await asyncio.to_thread(peer.touch)
+    await finalize_mutation_tracking(tracker, ctx, "group")
+    plan = tracker.get_rollback_plan()
+    assert dict(plan.exclusions)[str(peer)] is RollbackExclusionReason.UNVERIFIED_CONTENT
+    await asyncio.to_thread(tracker.rollback_turns, {1}, plan=plan)
+    assert await asyncio.to_thread(peer.read_bytes) == b""
+
+
+@pytest.mark.parametrize("shell", ["git_bash", "pwsh", "cmd"])
+async def test_file_move_does_not_own_children_of_a_replacement_directory(
+    tmp_path: Path, workspace: Path, shell: str
+) -> None:
     original, dest = workspace / "f", workspace / "d"
     await asyncio.to_thread(original.write_bytes, b"user")
     tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
     tracker.start_turn(1)
     command = "mv f d && rm d && mkdir d && touch d/n"
-    ctx = await prepare_mutation_tracking(tracker, "shell", {"command": command}, "move", True, str(workspace))
+    ctx = await prepare_mutation_tracking(tracker, shell, {"command": command}, "move", True, str(workspace))
     await asyncio.to_thread(original.rename, dest)
     await asyncio.to_thread(dest.unlink)
     await asyncio.to_thread(dest.mkdir)
@@ -768,7 +822,9 @@ async def test_file_move_does_not_own_children_of_a_replacement_directory(tmp_pa
     await finalize_mutation_tracking(tracker, ctx, "move")
     await asyncio.to_thread(tracker.rollback_turns, {1})
     assert await asyncio.to_thread(original.read_bytes) == b"user"
-    assert not await asyncio.to_thread((dest / "n").exists)
+    # Only the POSIX command establishes that touch created the child.
+    # The preceding file move alone cannot authorize removing it.
+    assert await asyncio.to_thread((dest / "n").exists) is (shell != "git_bash")
 
 
 @pytest.mark.parametrize("missing", ["missing", "final/missing"])

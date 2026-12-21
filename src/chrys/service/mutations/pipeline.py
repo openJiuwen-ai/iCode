@@ -36,7 +36,7 @@ from chrys.foundation.util.once_close import finish_close
 from chrys.service.mutations.coordination import canonical_key, fold_case, landing_key
 from chrys.service.mutations.git_state import entry_display_path
 from chrys.service.mutations.path_identity import directory_states, same_directory_entry
-from chrys.service.mutations.tool_names import _FILE_TOOLS, _IMPLICIT_WRITE_TOOLS
+from chrys.service.mutations.tool_names import is_file_write_tool, is_implicit_write_tool, uses_implicit_window
 from chrys.service.mutations.trace import (
     allocate_trace_file,
     discard_trace_file,
@@ -57,7 +57,7 @@ from chrys.service.mutations.types import (
 from chrys.service.tools.background import BACKGROUND_DIR_NAME
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Mapping
     from contextvars import Token
 
     from chrys.service.mutations.coordination import MutationCoordinator
@@ -147,6 +147,7 @@ class _ShellObservation:
     before_symlink_dir: bool | None = None
     shared_id: tuple[int, int] | None = None
     shared_nlink: int | None = None
+    appeared_after_scan: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +255,8 @@ def _track_shell_scan_before(
     )
     proof = prove_command_outputs(command, cwd, shell=tool_name)
     proof_cwd_ids = {directory: _entry_id(directory) for directory in proof.proven_cwds}
+    empty_cwds = {directory for output in evidence.empty_outputs.values() for directory in output.cwds}
+    empty_cwd_ids = {directory: _entry_id(directory) for directory in empty_cwds}
     removed_children = evidence.removed_children
     if truncated:
         tracker.note_shell_detection_truncated(capture)
@@ -999,6 +1002,14 @@ def _track_shell_scan_before(
         "siblings": siblings,
         "lineage": lineage,
         "metadata": {entry_display_path(p) for p in evidence.metadata},
+        # Only consider an operand whose alternatives were all absent before
+        # execution. Preserve the other candidates for the after-scan.
+        "empty_outputs": {
+            path: output
+            for path, output in evidence.empty_outputs.items()
+            if all(resolved.get(p) == p and p in probes and not probes[p].existed for p in output.candidates)
+        },
+        "empty_cwd_ids": empty_cwd_ids,
         "targets": scan_targets,
         "cwd": cwd,
         "probes": probes,
@@ -1862,6 +1873,8 @@ def _track_shell_scan_after(before_info: dict, tracker: MutationTracker) -> tupl
     # incomplete; policy-skipped endpoints stay unclaimed without a warning.
     unchanged: set[str] = set()
     before_info["unchanged"] = unchanged
+    still_absent: set[str] = set()
+    late_creations: list[_ShellObservation] = []
     changed_paths = {path for path, _ in changes}
     for path in links.keys() - changed_paths - probes.keys():
         # Only an absent parent establishes that an unprobed child is new.
@@ -1876,9 +1889,24 @@ def _track_shell_scan_after(before_info: dict, tracker: MutationTracker) -> tupl
         if not same_parent(path):
             truncated = True
             continue
+        if not before_probe.existed:
+            # A command can be only partly understood while this specific
+            # target was verifiably absent on both sides of execution.
+            try:
+                entry = os.lstat(path)
+            except FileNotFoundError:
+                still_absent.add(path)
+            except OSError, ValueError:
+                truncated = True
+            else:
+                if stat.S_ISLNK(entry.st_mode):
+                    changes.append((path, MutationOp.CREATE))
+                elif stat.S_ISREG(entry.st_mode) and path not in after_scan:
+                    # The stat scan already finished without this file. Record
+                    # its arrival, but even matching bytes cannot prove ownership.
+                    late_creations.append(_ShellObservation(path, MutationOp.CREATE, appeared_after_scan=True))
+            continue
         if not before_probe.content_hash:
-            if not before_probe.existed and os.path.islink(path):
-                changes.append((path, MutationOp.CREATE))
             continue
         after_probe = tracker.store.probe(path)
         if after_probe.skip_reason is SnapshotSkipReason.UNREADABLE:
@@ -1896,7 +1924,10 @@ def _track_shell_scan_after(before_info: dict, tracker: MutationTracker) -> tupl
         elif after_probe.content_hash:
             changes.append((path, MutationOp.MODIFY))
 
-    return [_ShellObservation(path=path, operation=operation) for path, operation in changes], truncated
+    before_info["still_absent"] = still_absent
+    observations = [_ShellObservation(path, operation) for path, operation in changes]
+    observations.extend(late_creations)
+    return observations, truncated
 
 
 def _git_calibration_scope_paths(cwd: str, workspace_cwd: str | None) -> list[str]:
@@ -2206,6 +2237,38 @@ async def _acquire_for_prepare[T](acquire: Callable[[], T | None], release: Call
         raise
 
 
+async def _wait_for_file_snapshot(worker: asyncio.Future[None]) -> None:
+    """Keep the file lock until the worker stops mutating the current turn."""
+    try:
+        await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # A late snapshot error must not turn an interrupt into a tool failure.
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await finish_close(worker)
+        raise
+
+
+def mutation_lock(
+    tracker: MutationTracker | None,
+    tool_name: str,
+    tool_kind: str,
+    args: Mapping[str, object],
+    *,
+    workspace_cwd: str,
+    serialize_implicit_windows: bool,
+) -> asyncio.Lock | None:
+    """Serialize each file's before/after pair and optionally all implicit observations."""
+    if tracker is None:
+        return None
+    if serialize_implicit_windows and uses_implicit_window(tool_name, tool_kind):
+        return tracker.get_implicit_window_lock()
+    if is_file_write_tool(tool_name, tool_kind):
+        path = args.get("path")
+        if isinstance(path, str) and path:
+            return tracker.get_file_lock(resolve_workspace_path(path, base_cwd=workspace_cwd or None))
+    return None
+
+
 async def prepare_mutation_tracking(
     tracker: MutationTracker | None,
     tool_name: str,
@@ -2217,6 +2280,8 @@ async def prepare_mutation_tracking(
     tool_operation_id: str | None = None,
     session_id: str | None = None,
     defer_shell_scan: bool = False,
+    *,
+    tool_kind: str = "",
 ) -> MutationContext:
     """Capture pre-execution mutation state.
 
@@ -2228,7 +2293,7 @@ async def prepare_mutation_tracking(
     if tracker is None:
         return ctx
 
-    ctx.opaque_writer = tool_name in _IMPLICIT_WRITE_TOOLS
+    ctx.opaque_writer = is_implicit_write_tool(tool_name, tool_kind)
     ctx.implicit_detection = is_shell or ctx.opaque_writer
     if ctx.implicit_detection:
         ctx.shell_capture = tracker.begin_shell_capture()
@@ -2284,18 +2349,18 @@ async def prepare_mutation_tracking(
         # File mutation snapshot (write_file / edit_file)
         # A sandboxed tool can receive its path grant after preparation and
         # release it before finalization. Choose the capture site once per call.
-        ctx.capture_at_publication = tool_name in _FILE_TOOLS and guard.current().active
-        if tool_name in _FILE_TOOLS and not ctx.capture_at_publication:
-            ctx.file_mutation = await loop.run_in_executor(
-                None,
-                ctx.observe(_track_file_mutation_before),
-                tracker,
-                tool_name,
-                args,
-                call_id,
-                workspace_cwd,
-                tool_operation_id,
-            )
+        writes_file = is_file_write_tool(tool_name, tool_kind)
+        ctx.capture_at_publication = writes_file and guard.current().active
+        if writes_file and not ctx.capture_at_publication:
+
+            def capture_before() -> None:
+                # record() appends to the current turn. Hand the row to abort
+                # before the wait re-raises cancellation and the lock exits.
+                ctx.file_mutation = _track_file_mutation_before(
+                    tracker, tool_name, args, call_id, workspace_cwd, tool_operation_id
+                )
+
+            await _wait_for_file_snapshot(loop.run_in_executor(None, ctx.observe(capture_before)))
             if ctx.file_mutation is not None:
                 # Tight write-interval lower bound: record() runs pre-write.
                 ctx.file_mutation.t_start = ctx.file_mutation.timestamp
@@ -2365,11 +2430,14 @@ async def finalize_mutation_tracking(
             # writer. Do not adopt it as a rollback endpoint.
             if tool_errored and ctx.file_mutation.t_end is None:
                 tracker.settle_failed_publication(ctx.file_mutation)
+                ctx.file_mutation.t_end = time.time()
             else:
-                await loop.run_in_executor(
-                    None, ctx.observe(partial(tracker.record_after, ctx.file_mutation, settled=True))
-                )
-            ctx.file_mutation.t_end = time.time()
+
+                def capture_after(mutation: FileMutation) -> None:
+                    tracker.record_after(mutation, settled=True)
+                    mutation.t_end = time.time()
+
+                await _wait_for_file_snapshot(loop.run_in_executor(None, ctx.observe(capture_after), ctx.file_mutation))
         result.file_changed_at = ctx.file_mutation.changed_at
         before_text, after_text, before_missing, after_missing = await loop.run_in_executor(
             None, ctx.observe(_read_file_snapshot_with_status), tracker, ctx.file_mutation
@@ -2716,8 +2784,27 @@ def _settle_shell_observations(
         verified_proven_outputs: set[str] = set()
         verified_proven_inplace_edits: set[str] = set()
         verified_proven_filters: dict[str, dict[str, str]] = {}
+        empty_outputs: set[str] = set()
         if allow_literal_proof and not tool_errored and not ctx.opaque_writer and ctx.shell_scan_before is not None:
             before = ctx.shell_scan_before
+            # A renamed cwd invalidates its own candidates, not independent
+            # literal outputs or other possible locations after a skipped cd.
+            stable_dirs = {
+                directory
+                for directory, identity in before.get("empty_cwd_ids", {}).items()
+                if _same_entry(directory, identity)
+            }
+            stable_outputs = {
+                path
+                for path, output in before.get("empty_outputs", {}).items()
+                if output.cwds <= stable_dirs
+                and entry_display_path(path) == path
+                and not any(_observation_key(other) in observed for other in output.candidates if other != path)
+                and _observation_key(path) in observed
+            }
+            empty_outputs = {
+                path for path in stable_outputs if before["empty_outputs"][path].enclosing <= stable_outputs
+            }
             proof = before.get("proof")
             proof_cwd_ids: dict[str, tuple[int, int] | None] = before.get("proof_cwd_ids", {})
             cwds_valid = all(
@@ -2859,12 +2946,12 @@ def _settle_shell_observations(
                         and path not in committed
                         and ctx.git_calibrator.restored_from_index(path, digest, tracker.store)
                     }
-        with tracker.shell_recording(capture) as owns_period:
+        with tracker.shell_recording(capture, backups) as owns_period:
             if not owns_period:
                 tracker.note_shell_detection_truncated(capture)
                 return [], []
             if truncated:
-                tracker.mark_detection_truncated()
+                tracker.note_shell_detection_truncated(capture)
             if ctx.shell_scan_before and (watched := ctx.shell_scan_before.get("watched_dirs")):
                 tracker.observe_directories(
                     watched,
@@ -2896,6 +2983,7 @@ def _settle_shell_observations(
             }
             if capture is not None:
                 stale.update(capture.interrupted)
+            stale.update(row.path for row in observations if row.appeared_after_scan)
             empty_hash = tracker.store.content_hash(b"")
 
             def _before_is_symlink(path: str) -> bool:
@@ -2929,14 +3017,20 @@ def _settle_shell_observations(
                 if row.path in stale or not stale.isdisjoint(row.move_sources):
                     return False
                 after_sym = bool(row.after_symlink)
-                # Proof 3: unchanged bytes (metadata-only) or newly created 0-byte regular file.
+                # Proof 3: unchanged bytes (metadata-only).
                 if (
                     row.before_hash is not None
                     and row.after_hash == row.before_hash
                     and before_symlink[row.path] == after_sym
                 ):
                     return True
-                if row.operation is MutationOp.CREATE and row.after_hash == empty_hash and not after_sym:
+                # A peer can create an empty file while a conditional writer is skipped.
+                if (
+                    row.operation is MutationOp.CREATE
+                    and row.path in empty_outputs
+                    and row.after_hash == empty_hash
+                    and not after_sym
+                ):
                     return True
                 # Proof 2: closed literal-output, self-only in-place edit (non-symlink), or pure-filter proof.
                 if (
@@ -3020,7 +3114,11 @@ def _settle_shell_observations(
         if ctx.trace_file is not None:
             _trace_write_keys(ctx, set())
         if capture is not None:
-            tracker.finish_shell_backups(capture)
+            # A failed settlement cannot establish which inputs went unused.
+            if not ctx.shell_recorded:
+                tracker.note_shell_detection_truncated(capture)
+            scan = ctx.shell_scan_before if ctx.shell_recorded else None
+            tracker.finish_shell_backups(capture, still_absent=scan.get("still_absent", ()) if scan else ())
 
 
 def _coordinate_after_detection(
