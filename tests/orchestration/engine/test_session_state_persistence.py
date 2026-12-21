@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from functools import partial
 from pathlib import Path
@@ -299,7 +300,7 @@ async def test_primary_and_recovery_persist_same_compaction_state(tmp_path: Path
         "last_words_breaker": {"version": 1, "attempts": 7},
         CATALOG_POINTER_RECORD_COUNT_STATE_KEY: 42,
     }
-    history.update(stale)
+    history.update(copy.deepcopy(stale))
     entry = ManifestEntry(
         record_id="r1",
         group_id="g1",
