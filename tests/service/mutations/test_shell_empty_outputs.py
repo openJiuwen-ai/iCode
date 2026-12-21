@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
 from pathlib import Path
 
@@ -64,6 +65,8 @@ _BSD_TOUCH = pytest.mark.skipif(not get_platform().is_macos, reason="BSD touch t
         ("false && cd sub; > peer", "sub/peer"),
         ('f=sub; cd "$f"; touch peer', "peer"),
         ("cd sub; (true) > peer", "peer"),
+        ("cd readonly; (true) > peer; true", "peer"),
+        ("cd readonly; ( (true) > inner ) > peer || true", "peer"),
         ("cd sub && mv ../sub ../moved; touch peer", "peer"),
         ("mkdir new && cd new && mv ../new ../moved; touch peer", "peer"),
         ("cd sub/b && cd ../a && mv ../a ../../other/a; touch peer", "sub/b/peer"),
@@ -85,6 +88,10 @@ _BSD_TOUCH = pytest.mark.skipif(not get_platform().is_macos, reason="BSD touch t
 async def test_shell_cannot_claim_a_concurrent_empty_file(tmp_path: Path, command: str, external: str) -> None:
     root = tmp_path / "work"
     (root / "sub/dir").mkdir(parents=True)
+    if "cd readonly" in command:
+        (root / "readonly").mkdir(mode=0o500)
+        if os.access(root / "readonly", os.W_OK):
+            pytest.skip("requires a directory without write access")
     if "cd sub/b" in command:
         for directory in ("sub/a", "sub/b", "other"):
             (root / directory).mkdir()

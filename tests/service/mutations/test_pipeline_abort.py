@@ -165,6 +165,44 @@ def test_rejected_file_call_respects_pending_shell_snapshot(
         assert target.read_bytes() == b"peer"
 
 
+@pytest.mark.parametrize("finish_at", ["before_rejection", "after_rejection", "after_edit"])
+@pytest.mark.parametrize(("original", "expected"), [(b"peer", b"peer"), (b"peer\x00", b"edited")])
+def test_idle_shell_releases_absence_when_a_file_tool_already_saw_the_peer(
+    tmp_path: Path, finish_at: str, original: bytes, expected: bytes
+) -> None:
+    target = tmp_path / "peer"
+    path = str(target)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    capture = tracker.begin_shell_capture()
+    assert capture is not None
+    tracker.pre_snapshot([path], capture=capture)
+    capture.accept()
+
+    # An external creation lands between the empty after-scan and its settlement.
+    target.write_bytes(original)
+    denied = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "denied")
+    assert denied is not None
+    if finish_at == "before_rejection":
+        tracker.finish_shell_backups(capture)
+    tracker.settle_unexecuted(denied)
+    if finish_at == "after_rejection":
+        tracker.finish_shell_backups(capture)
+
+    edit = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+    assert edit is not None
+    target.write_bytes(b"edited")
+    tracker.record_after(edit, settled=True)
+    if finish_at == "after_edit":
+        tracker.finish_shell_backups(capture)
+
+    tracker.cleanup_unused_snapshots()
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    tracker.rollback_turns({1})
+    # A skipped binary backup cannot restore the original, but never permits deletion.
+    assert target.read_bytes() == expected
+
+
 @pytest.mark.parametrize("failed_create", [False, True])
 def test_late_shell_acceptance_cannot_reclaim_released_absence(tmp_path: Path, failed_create: bool) -> None:
     target = tmp_path / "peer.txt"
@@ -373,7 +411,10 @@ async def test_failed_shell_scan_keeps_the_original_absence(tmp_path: Path, monk
 
 @pytest.mark.parametrize("outcome", ["idle", "created", "interrupted"])
 @pytest.mark.parametrize("idle_first", [True, False])
-def test_skipped_target_respects_another_shell_capture(tmp_path: Path, outcome: str, idle_first: bool) -> None:
+@pytest.mark.parametrize("observed_by_edit", [False, True])
+def test_skipped_target_respects_another_shell_capture(
+    tmp_path: Path, outcome: str, idle_first: bool, observed_by_edit: bool
+) -> None:
     tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
     tracker.start_turn(1)
     target = tmp_path / "peer"
@@ -384,12 +425,19 @@ def test_skipped_target_respects_another_shell_capture(tmp_path: Path, outcome: 
     for capture in (idle, other):
         tracker.pre_snapshot([path], capture=capture)
         capture.accept()
+    if outcome == "created":
+        target.write_bytes(b"shell")
+    if observed_by_edit:
+        if outcome != "created":
+            target.write_bytes(b"peer")
+        denied = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "denied")
+        assert denied is not None
+        tracker.settle_unexecuted(denied)
     if idle_first:
         tracker.finish_shell_backups(idle)
         assert tracker.get_snapshot(path, 1) is not None
 
     if outcome == "created":
-        target.write_bytes(b"shell")
         _record_shell_create(tracker, other, path)
     elif outcome == "interrupted":
         tracker.note_shell_detection_truncated(other)
@@ -400,7 +448,10 @@ def test_skipped_target_respects_another_shell_capture(tmp_path: Path, outcome: 
     tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
     snapshot = tracker.get_snapshot(path, 1)
     if outcome == "idle":
-        assert snapshot is None
+        if observed_by_edit:
+            assert snapshot is not None and tracker.store.read_content(snapshot) == b"peer"
+        else:
+            assert snapshot is None
     else:
         assert snapshot is not None and not snapshot.existed
     if outcome == "created":

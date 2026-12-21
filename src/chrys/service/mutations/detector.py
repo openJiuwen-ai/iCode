@@ -835,18 +835,21 @@ class ShellMutationDetector:
                 changed = active
                 redirects = segment[end + 1 : ends[i + 1] if i + 1 < len(ends) else None]
                 empty_operands = {}
+                simple_output = (
+                    control_known
+                    and previous not in ("&&", "||")
+                    and not any(s.previous in ("&&", "||") for s in subshells)
+                    and single_redirect(redirects)
+                    and "/" not in redirects
+                )
+                # A later success can mask a failed open in a read-only cwd.
+                # An empty file in another candidate is then ambiguous.
+                if simple_output and index < final_start and len(active) > 1:
+                    simple_output = all(os.access(directory, os.W_OK | os.X_OK) for directory, _ in active)
                 for outer, _ in active:
                     start = len(targets)
                     redirects_for(redirects, outer)
-                    if (
-                        len(targets) > start
-                        and control_known
-                        and previous not in ("&&", "||")
-                        and not any(s.previous in ("&&", "||") for s in subshells)
-                        and single_redirect(redirects)
-                        and "/" not in redirects
-                        and group_keeps_output(targets[start][0])
-                    ):
+                    if simple_output and len(targets) > start and group_keeps_output(targets[start][0]):
                         note_empty_outputs(start, outer)
                 # The outer redirection opens before anything inside runs.
                 # Require a single observable landing or drop the inner claims.
