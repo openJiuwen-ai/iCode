@@ -81,7 +81,7 @@ def _tool_errors() -> Generator[None]:
     try:
         yield
     except p.ComputerError as exc:
-        message = TAKEOVER_HINT if exc.code == "human_takeover" else exc.message
+        message = f"{TAKEOVER_HINT} {exc.cleanup_warning}".strip() if exc.code == "human_takeover" else exc.message
         raise ToolError(sanitize_error(message), code=exc.code) from exc
 
 
@@ -158,7 +158,10 @@ async def _gate[T](
                 ) from exc
             raise
         if isinstance(result, p.ActionOutcome) and (failed := result.preflight_failure) and failed.error_code:
-            raise p.ComputerError(failed.error_code, f"{failed.op} rejected. {failed.detail} Observe before retrying.")
+            detail = f"{failed.op} rejected. {failed.detail} Observe before retrying."
+            if result.cleanup_warning:
+                detail = f"{detail} {result.cleanup_warning}"
+            raise p.ComputerError(failed.error_code, detail)
         if name == "computer_clipboard":
             return render(result, spec.max_tokens)
         text = render(result, spec.max_tokens - 40)

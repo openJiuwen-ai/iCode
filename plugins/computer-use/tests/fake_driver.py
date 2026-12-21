@@ -107,6 +107,10 @@ class FakeDriver:
     def is_open(self) -> bool:
         return self._open
 
+    @property
+    def is_connected(self) -> bool:
+        return self._open
+
     def peek_state(self) -> DesktopState | None:
         return self._state if self._open else None
 

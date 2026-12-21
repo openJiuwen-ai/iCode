@@ -63,6 +63,7 @@ _DISCONNECT_TOKENS = (
     "pipe is being closed",
     "winerror 109",
     "winerror 232",
+    "failed writing to cua helper: [errno 22]",
 )
 
 

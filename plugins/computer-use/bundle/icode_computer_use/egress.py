@@ -227,6 +227,7 @@ def render_view_section(state: p.DesktopState, *, max_chars: int = p.DEFAULT_VIE
 
 def render_app_list(outcome: p.AppListOutcome, max_tokens: int) -> str:
     header = render_state_header(outcome.state)
+    warn = f"\n[WARNING] {_one(outcome.cleanup_warning, 200)}" if outcome.cleanup_warning else ""
     lines: list[str] = []
     for win in outcome.windows:
         flags = []
@@ -243,10 +244,11 @@ def render_app_list(outcome: p.AppListOutcome, max_tokens: int) -> str:
         )
     section_hdr = f"[APPS] ({len(lines)} visible windows)"
     if not lines:
-        return f"{header}\n{section_hdr}\n(none)"
+        return f"{header}{warn}\n{section_hdr}\n(none)"
     return _fit(
         lambda chars: (
-            f"{header}\n{section_hdr}\n{truncate_head_tail(lines, max(120, chars - len(header) - len(section_hdr) - 2))}"
+            f"{header}{warn}\n{section_hdr}\n"
+            f"{truncate_head_tail(lines, max(120, chars - len(header) - len(warn) - len(section_hdr) - 2))}"
         ),
         4000,
         max_tokens,
@@ -266,7 +268,7 @@ def render_screenshot(outcome: p.ObserveOutcome, screenshot_path: Path, session_
     shot_lines = [
         f"[SCREENSHOT] saved={safe_path} ({_one(shot.mime_type, 32)}, {dims}{origin}{len(shot.data)} bytes)",
     ]
-    if (frame := outcome.state.frame) and outcome.state.input_mode == "uia+hid":
+    if (frame := outcome.state.frame) and not outcome.cleanup_warning and outcome.state.input_mode == "uia+hid":
         shot_lines.append(
             f"frame_id={frame.id} zoom={frame.zoom}x. Pass frame_id for image pixels from top left. "
             "One pointer action per frame. Each raw keyboard step needs a fresh frame_id. "
@@ -291,6 +293,8 @@ def render_observe_outcome(
     sections = [render_state_header(outcome.state)]
     if outcome.screenshot is not None and screenshot_path is not None:
         sections.append(render_screenshot(outcome, screenshot_path, session_rel_path))
+    if outcome.cleanup_warning:
+        sections.append(f"[WARNING] {_one(outcome.cleanup_warning, 200)}")
     prefix = "\n".join(sections)
     if outcome.mode == "screenshot":
         return prefix

@@ -97,10 +97,11 @@ class ActionStep(TypedDict, total=False):
 class ComputerError(Exception):
     """Expected, typed failure surfaced to the model as ``ToolError(message, code=code)``."""
 
-    def __init__(self, code: ErrorCode, message: str) -> None:
+    def __init__(self, code: ErrorCode, message: str, *, cleanup_warning: str = "") -> None:
         super().__init__(message)
         self.code: ErrorCode = code
         self.message: str = message
+        self.cleanup_warning: str = cleanup_warning
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +210,7 @@ class ObserveOutcome:
     mode: ObserveMode = "both"
     screenshot: ScreenshotOutcome | None = None
     max_chars: int = DEFAULT_VIEW_CHARS
+    cleanup_warning: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,10 +280,12 @@ class ActionOutcome:
 
     @property
     def preflight_failure(self) -> StepReport | None:
-        if len(self.steps) != 1:
-            return None
-        first = self.steps[0]
-        if first.status == "error" and first.error_code in {"bad_request", "stale_ref", "blocked", "elevated_target"}:
+        first = self.steps[0] if len(self.steps) == 1 else None
+        if (
+            first
+            and first.status == "error"
+            and first.error_code in {"bad_request", "stale_ref", "blocked", "elevated_target"}
+        ):
             return first
         return None
 
@@ -296,6 +300,7 @@ class ActionOutcome:
 class AppListOutcome:
     state: DesktopState
     windows: tuple[WindowInfo, ...] = ()
+    cleanup_warning: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,36 +330,22 @@ class ComputerDriver(Protocol):
 
     @property
     def is_open(self) -> bool: ...
-
+    @property
+    def is_connected(self) -> bool: ...
     def peek_state(self) -> DesktopState | None: ...
-
     async def start(self, *, on_disconnect: Callable[[], None] | None = None) -> None: ...
-
     async def list_apps(self) -> AppListOutcome: ...
-
     async def observe(self, request: ObserveRequest) -> ObserveOutcome: ...
-
     async def act(
         self, steps: Sequence[NormalizedStep], *, block_system_input: bool = False, track_refs: tuple[str, ...] = ()
     ) -> ActionOutcome: ...
-
     async def app(
-        self,
-        *,
-        action: AppAction,
-        app_id: str = "",
-        window_id: str = "",
-        app_name: str = "",
+        self, *, action: AppAction, app_id: str = "", window_id: str = "", app_name: str = ""
     ) -> ActionOutcome: ...
-
     async def clipboard(self, *, action: ClipboardAction, text: str = "") -> ClipboardOutcome: ...
-
     async def wait(self, request: WaitRequest) -> ActionOutcome: ...
-
     async def release_held_inputs(self) -> None: ...  # Idempotently release held modifiers/buttons.
-
     async def close(self) -> None: ...  # Release held inputs and gracefully shut down the helper.
-
     def terminate_sync(self) -> None: ...  # Force-kill helper process tree synchronously.
 
 

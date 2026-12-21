@@ -307,9 +307,9 @@ impl UiaContext {
             .is_ok_and(|v| v.as_bool())
     }
 
-    /// Confirm via live UIA hit-testing that `(x, y)` still resolves to `stored.element`
-    /// or one of its descendants (e.g. a text label nested inside a button).
-    /// Fail-closed: any COM error, unresolvable point, or mismatch returns `stale_ref`.
+    /// Confirm via live UIA hit-testing that `(x, y)` resolves to `stored.element`
+    /// directly or via purely decorative descendants (never an independent actionable child control).
+    /// Fail-closed: any COM error, unresolvable point, actionable child hit, or mismatch returns `stale_ref`.
     pub fn verify_point_hits_control(
         &self,
         stored: &StoredRef,
@@ -327,6 +327,26 @@ impl UiaContext {
                         format!("Cannot confirm UI element at ({x},{y}) (fail-closed)."),
                     )
                 })?;
+            match self.automation.CompareElements(&stored.element, &hit) {
+                Ok(same) if same.as_bool() => return Ok(()),
+                Err(_) => {
+                    return Err(HelperError::new(
+                        "stale_ref",
+                        format!("Cannot compare UI element at ({x},{y}) (fail-closed)."),
+                    ));
+                }
+                Ok(_) => {}
+            }
+            let target_ctrl_type = stored
+                .element
+                .CurrentControlType()
+                .map(|ct| ct.0)
+                .map_err(|_| {
+                    HelperError::new(
+                        "stale_ref",
+                        "Cannot verify target control type for hit-test verification (fail-closed).",
+                    )
+                })?;
             let walker = self.automation.RawViewWalker().map_err(|_| {
                 HelperError::new(
                     "stale_ref",
@@ -334,23 +354,21 @@ impl UiaContext {
                 )
             })?;
             let mut current = Some(hit);
-            for _ in 0..=MAX_ANCESTOR_HOPS {
-                let Some(candidate) = current else {
-                    break;
-                };
-                if self
-                    .automation
-                    .CompareElements(&stored.element, &candidate)
-                    .is_ok_and(|v| v.as_bool())
-                {
-                    return Ok(());
+            verify_hit_path(Some(target_ctrl_type), MAX_ANCESTOR_HOPS, x, y, |hop| {
+                let candidate = current.take()?;
+                if hop > 0 {
+                    match self.automation.CompareElements(&stored.element, &candidate) {
+                        Ok(same) if same.as_bool() => return Some(HitStep::Target),
+                        Err(_) => return Some(HitStep::Unreadable),
+                        Ok(_) => {}
+                    }
                 }
+                let Some(meta) = read_hit_node_meta(&candidate) else {
+                    return Some(HitStep::Unreadable);
+                };
                 current = walker.GetParentElement(&candidate).ok();
-            }
-            Err(HelperError::new(
-                "stale_ref",
-                format!("Control moved or another control now occupies ({x},{y}). Observe again."),
-            ))
+                Some(HitStep::Descendant(meta))
+            })
         }
     }
 
@@ -942,6 +960,99 @@ fn should_keep_element(
     bounds.is_some() || is_control || ctrl_type == access::UIA_TextControlTypeId.0
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HitNodeMeta {
+    control_type: i32,
+    has_action_pattern: bool,
+    keyboard_focusable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HitStep {
+    Target,
+    Descendant(HitNodeMeta),
+    Unreadable,
+}
+
+/// Whether a strict descendant (`cur != stored`) is an independent actionable control
+/// that must never be clicked when targeting an ancestor container.
+fn is_independent_actionable_child(target_control_type: Option<i32>, child: HitNodeMeta) -> bool {
+    // Win32 ComboBox hosts an intrinsic child Edit for its text entry area.
+    if target_control_type == Some(access::UIA_ComboBoxControlTypeId.0)
+        && child.control_type == access::UIA_EditControlTypeId.0
+    {
+        return false;
+    }
+    is_interactive_control(child.control_type)
+        || child.has_action_pattern
+        || child.keyboard_focusable
+}
+
+fn verify_hit_path(
+    target_control_type: Option<i32>,
+    max_hops: usize,
+    x: i32,
+    y: i32,
+    mut next_step: impl FnMut(usize) -> Option<HitStep>,
+) -> Result<(), HelperError> {
+    for hop in 0..=max_hops {
+        let Some(step) = next_step(hop) else {
+            break;
+        };
+        match step {
+            HitStep::Target => return Ok(()),
+            HitStep::Unreadable => {
+                return Err(HelperError::new(
+                    "stale_ref",
+                    format!(
+                        "Cannot verify UI element metadata along hit path at ({x},{y}) (fail-closed)."
+                    ),
+                ));
+            }
+            HitStep::Descendant(meta) => {
+                if is_independent_actionable_child(target_control_type, meta) {
+                    return Err(HelperError::new(
+                        "stale_ref",
+                        format!(
+                            "Point ({x},{y}) hits an independent actionable child control rather than the target control. Target the child directly or observe again."
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Err(HelperError::new(
+        "stale_ref",
+        format!("Control moved or another control now occupies ({x},{y}). Observe again."),
+    ))
+}
+
+unsafe fn read_hit_node_meta(el: &IUIAutomationElement) -> Option<HitNodeMeta> {
+    unsafe {
+        let control_type = el.CurrentControlType().ok()?.0;
+        let keyboard_focusable = el.CurrentIsKeyboardFocusable().ok()?.as_bool();
+        let mut has_action_pattern = false;
+        for prop in [
+            access::UIA_IsInvokePatternAvailablePropertyId,
+            access::UIA_IsTogglePatternAvailablePropertyId,
+            access::UIA_IsSelectionItemPatternAvailablePropertyId,
+            access::UIA_IsValuePatternAvailablePropertyId,
+            access::UIA_IsExpandCollapsePatternAvailablePropertyId,
+        ] {
+            let val = el.GetCurrentPropertyValue(prop).ok()?;
+            if bool::try_from(&val).ok()? {
+                has_action_pattern = true;
+                break;
+            }
+        }
+        Some(HitNodeMeta {
+            control_type,
+            has_action_pattern,
+            keyboard_focusable,
+        })
+    }
+}
+
 fn is_interactive_control(id: i32) -> bool {
     matches!(
         id,
@@ -1355,5 +1466,120 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn verify_hit_path_accepts_direct_and_decorative_descendants_but_rejects_actionable_children_and_siblings()
+     {
+        let decorative_text = HitNodeMeta {
+            control_type: access::UIA_TextControlTypeId.0,
+            has_action_pattern: false,
+            keyboard_focusable: false,
+        };
+        let decorative_group = HitNodeMeta {
+            control_type: UIA_GroupControlTypeId.0,
+            has_action_pattern: false,
+            keyboard_focusable: false,
+        };
+        let child_button = HitNodeMeta {
+            control_type: access::UIA_ButtonControlTypeId.0,
+            has_action_pattern: true,
+            keyboard_focusable: true,
+        };
+        let custom_invoke_group = HitNodeMeta {
+            control_type: UIA_GroupControlTypeId.0,
+            has_action_pattern: true,
+            keyboard_focusable: false,
+        };
+        let custom_focusable_pane = HitNodeMeta {
+            control_type: UIA_PaneControlTypeId.0,
+            has_action_pattern: false,
+            keyboard_focusable: true,
+        };
+        let combo_edit = HitNodeMeta {
+            control_type: access::UIA_EditControlTypeId.0,
+            has_action_pattern: true,
+            keyboard_focusable: true,
+        };
+
+        let run_path = |target_type: Option<i32>, steps: &[HitStep]| {
+            verify_hit_path(target_type, 24, 150, 200, |hop| steps.get(hop).copied())
+        };
+
+        // 1. Direct hit on target container -> Ok.
+        assert!(
+            run_path(
+                Some(access::UIA_DocumentControlTypeId.0),
+                &[HitStep::Target]
+            )
+            .is_ok()
+        );
+
+        // 2. Purely decorative Text/Group child inside Button or Document -> Ok.
+        assert!(
+            run_path(
+                Some(access::UIA_ButtonControlTypeId.0),
+                &[
+                    HitStep::Descendant(decorative_text),
+                    HitStep::Descendant(decorative_group),
+                    HitStep::Target,
+                ],
+            )
+            .is_ok()
+        );
+
+        // 3. Independent actionable child Button (directly or via its inner Text label) inside Document -> Err(stale_ref).
+        for path in [
+            vec![HitStep::Descendant(child_button), HitStep::Target],
+            vec![
+                HitStep::Descendant(decorative_text),
+                HitStep::Descendant(child_button),
+                HitStep::Target,
+            ],
+            vec![HitStep::Descendant(custom_invoke_group), HitStep::Target],
+            vec![HitStep::Descendant(custom_focusable_pane), HitStep::Target],
+            vec![HitStep::Unreadable, HitStep::Target],
+        ] {
+            let mut clicks = 0usize;
+            let res = run_path(Some(access::UIA_DocumentControlTypeId.0), &path);
+            if res.is_ok() {
+                clicks += 1;
+            }
+            assert_eq!(clicks, 0);
+            assert_eq!(res.unwrap_err().code, "stale_ref");
+        }
+
+        // 4. Win32 ComboBox intrinsic child Edit -> Ok when reaching ComboBox, Err when Edit is unrelated.
+        assert!(
+            run_path(
+                Some(access::UIA_ComboBoxControlTypeId.0),
+                &[HitStep::Descendant(combo_edit), HitStep::Target],
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            run_path(
+                Some(access::UIA_DocumentControlTypeId.0),
+                &[HitStep::Descendant(combo_edit), HitStep::Target],
+            )
+            .unwrap_err()
+            .code,
+            "stale_ref"
+        );
+
+        // 5. Unrelated sibling / desktop (never reaches Target) -> Err(stale_ref) with 0 clicks.
+        let mut sibling_clicks = 0usize;
+        let sibling_res = run_path(
+            Some(access::UIA_ButtonControlTypeId.0),
+            &[
+                HitStep::Descendant(decorative_text),
+                HitStep::Descendant(decorative_group),
+            ],
+        );
+        if sibling_res.is_ok() {
+            sibling_clicks += 1;
+        }
+        assert_eq!(sibling_clicks, 0);
+        assert_eq!(sibling_res.unwrap_err().code, "stale_ref");
     }
 }

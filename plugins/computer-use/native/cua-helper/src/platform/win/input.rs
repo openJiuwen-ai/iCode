@@ -15,6 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 
+use super::polling::sleep_cancellable;
 use super::target::KeyboardTarget;
 use super::windows_util::{foreground_root_matches, get_last_input_tick, is_point_occluded};
 use crate::protocol::HelperError;
@@ -173,32 +174,68 @@ impl InputController {
         double: bool,
         cancel: &AtomicBool,
     ) -> Result<(), HelperError> {
-        self.move_cursor(x, y, cancel)?;
-        let count = if double { 2 } else { 1 };
-        for i in 0..count {
-            let map_err = |err: HelperError| if i > 0 { mark_uncertain(err) } else { err };
-            if i > 0 {
-                self.ensure_not_taken_over().map_err(map_err)?;
+        self.click_verified(hwnd, (x, y), right, double, cancel, || Ok(()))
+    }
+
+    pub fn click_verified(
+        &mut self,
+        hwnd: HWND,
+        point: (i32, i32),
+        right: bool,
+        double: bool,
+        cancel: &AtomicBool,
+        verify_target: impl FnMut() -> Result<(), HelperError>,
+    ) -> Result<(), HelperError> {
+        struct LiveClickOps<'a> {
+            ctrl: &'a mut InputController,
+            hwnd: HWND,
+            point: (i32, i32),
+            right: bool,
+            cancel: &'a AtomicBool,
+        }
+        impl ClickOps for LiveClickOps<'_> {
+            fn move_cursor(&mut self) -> Result<(), HelperError> {
+                self.ctrl
+                    .move_cursor(self.point.0, self.point.1, self.cancel)
             }
-            check_destination(hwnd, (x, y)).map_err(map_err)?;
-            before_input(cancel).map_err(map_err)?;
-            if right {
-                send_mouse(MOUSEEVENTF_RIGHTDOWN, 0).map_err(map_err)?;
-                self.held_right_mouse = true;
-                send_mouse(MOUSEEVENTF_RIGHTUP, 0).map_err(mark_uncertain)?;
-                self.held_right_mouse = false;
-            } else {
-                send_mouse(MOUSEEVENTF_LEFTDOWN, 0).map_err(map_err)?;
-                self.held_left_mouse = true;
-                send_mouse(MOUSEEVENTF_LEFTUP, 0).map_err(mark_uncertain)?;
-                self.held_left_mouse = false;
+
+            fn ensure_not_taken_over(&self) -> Result<(), HelperError> {
+                self.ctrl.ensure_not_taken_over()
             }
-            self.record_synthetic_state();
-            if i + 1 < count {
-                thread::sleep(Duration::from_millis(45));
+
+            fn check_destination(&self) -> Result<(), HelperError> {
+                check_destination(self.hwnd, self.point)
+            }
+
+            fn dispatch_click(&mut self, sent_prior: bool) -> Result<(), HelperError> {
+                let map_err = |err: HelperError| if sent_prior { mark_uncertain(err) } else { err };
+                if self.right {
+                    send_mouse(MOUSEEVENTF_RIGHTDOWN, 0).map_err(map_err)?;
+                    self.ctrl.held_right_mouse = true;
+                    send_mouse(MOUSEEVENTF_RIGHTUP, 0).map_err(mark_uncertain)?;
+                    self.ctrl.held_right_mouse = false;
+                } else {
+                    send_mouse(MOUSEEVENTF_LEFTDOWN, 0).map_err(map_err)?;
+                    self.ctrl.held_left_mouse = true;
+                    send_mouse(MOUSEEVENTF_LEFTUP, 0).map_err(mark_uncertain)?;
+                    self.ctrl.held_left_mouse = false;
+                }
+                self.ctrl.record_synthetic_state();
+                Ok(())
+            }
+
+            fn sleep_between(&mut self) -> bool {
+                sleep_cancellable(45, self.cancel)
             }
         }
-        Ok(())
+        let mut ops = LiveClickOps {
+            ctrl: self,
+            hwnd,
+            point,
+            right,
+            cancel,
+        };
+        run_verified_click(&mut ops, double, cancel, verify_target)
     }
 
     pub fn drag(
@@ -403,6 +440,43 @@ impl InputController {
             ))
         }
     }
+}
+
+trait ClickOps {
+    fn move_cursor(&mut self) -> Result<(), HelperError>;
+    fn ensure_not_taken_over(&self) -> Result<(), HelperError>;
+    fn check_destination(&self) -> Result<(), HelperError>;
+    fn dispatch_click(&mut self, sent_prior: bool) -> Result<(), HelperError>;
+    fn sleep_between(&mut self) -> bool;
+}
+
+fn run_verified_click(
+    ops: &mut impl ClickOps,
+    double: bool,
+    cancel: &AtomicBool,
+    mut verify_target: impl FnMut() -> Result<(), HelperError>,
+) -> Result<(), HelperError> {
+    ops.move_cursor()?;
+    let count = if double { 2 } else { 1 };
+    for i in 0..count {
+        let sent_prior = i > 0;
+        let map_err = |err: HelperError| if sent_prior { mark_uncertain(err) } else { err };
+        if sent_prior {
+            ops.ensure_not_taken_over().map_err(map_err)?;
+        }
+        verify_target().map_err(map_err)?;
+        ops.ensure_not_taken_over().map_err(map_err)?;
+        ops.check_destination().map_err(map_err)?;
+        before_input(cancel).map_err(map_err)?;
+        ops.dispatch_click(sent_prior)?;
+        if i + 1 < count && ops.sleep_between() {
+            return Err(mark_uncertain(HelperError::new(
+                "unavailable",
+                "Input cancelled in flight.",
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl Drop for InputController {
@@ -680,5 +754,250 @@ mod tests {
         assert_eq!(unpaired_unicode_unit(&chunk, 2), None);
         assert_eq!(unpaired_unicode_unit(&chunk, 3), Some(0x4E2D));
         assert_eq!(unpaired_unicode_unit(&chunk, 6), None);
+    }
+
+    #[test]
+    fn verified_click_catches_hover_shift_mid_double_click_shift_and_passes_stable_control() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        struct MockClickOps {
+            control_under_cursor: Rc<RefCell<&'static str>>,
+            hover_shifts_to: Option<&'static str>,
+            click1_shifts_to: Option<&'static str>,
+            cancel_during_sleep: bool,
+            press_count: usize,
+            moves: usize,
+            cancel_flag: Rc<AtomicBool>,
+        }
+
+        impl ClickOps for MockClickOps {
+            fn move_cursor(&mut self) -> Result<(), HelperError> {
+                self.moves += 1;
+                if let Some(next) = self.hover_shifts_to {
+                    *self.control_under_cursor.borrow_mut() = next;
+                }
+                Ok(())
+            }
+
+            fn ensure_not_taken_over(&self) -> Result<(), HelperError> {
+                Ok(())
+            }
+
+            fn check_destination(&self) -> Result<(), HelperError> {
+                Ok(())
+            }
+
+            fn dispatch_click(&mut self, _sent_prior: bool) -> Result<(), HelperError> {
+                self.press_count += 1;
+                if self.press_count == 1
+                    && let Some(next) = self.click1_shifts_to
+                {
+                    *self.control_under_cursor.borrow_mut() = next;
+                }
+                Ok(())
+            }
+
+            fn sleep_between(&mut self) -> bool {
+                if self.cancel_during_sleep {
+                    self.cancel_flag
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    return true;
+                }
+                false
+            }
+        }
+
+        // (a) Hover (move_cursor) triggers layout shift -> 0 clicks sent, returns stale_ref.
+        let hovered = Rc::new(RefCell::new("target"));
+        let cancel_a = Rc::new(AtomicBool::new(false));
+        let mut ops_a = MockClickOps {
+            control_under_cursor: Rc::clone(&hovered),
+            hover_shifts_to: Some("other_control"),
+            click1_shifts_to: None,
+            cancel_during_sleep: false,
+            press_count: 0,
+            moves: 0,
+            cancel_flag: Rc::clone(&cancel_a),
+        };
+        let err_a = run_verified_click(&mut ops_a, false, &cancel_a, || {
+            if *hovered.borrow() == "target" {
+                Ok(())
+            } else {
+                Err(HelperError::new(
+                    "stale_ref",
+                    "hover shifted another control under cursor",
+                ))
+            }
+        })
+        .unwrap_err();
+        assert_eq!(ops_a.moves, 1);
+        assert_eq!(ops_a.press_count, 0);
+        assert_eq!(err_a.code, "stale_ref");
+
+        // (b) double_click: click 1 hits item 2, list shifts item 3 under cursor before click 2
+        //     -> click 2 is NOT sent (press_count == 1) and returns uncertain.
+        let active_item = Rc::new(RefCell::new("item_2"));
+        let cancel_b = Rc::new(AtomicBool::new(false));
+        let verify_calls = Cell::new(0usize);
+        let mut ops_b = MockClickOps {
+            control_under_cursor: Rc::clone(&active_item),
+            hover_shifts_to: None,
+            click1_shifts_to: Some("item_3"),
+            cancel_during_sleep: false,
+            press_count: 0,
+            moves: 0,
+            cancel_flag: Rc::clone(&cancel_b),
+        };
+        let err_b = run_verified_click(&mut ops_b, true, &cancel_b, || {
+            verify_calls.set(verify_calls.get() + 1);
+            if *active_item.borrow() == "item_2" {
+                Ok(())
+            } else {
+                Err(HelperError::new(
+                    "stale_ref",
+                    "item_3 shifted under cursor after click 1",
+                ))
+            }
+        })
+        .unwrap_err();
+        assert_eq!(verify_calls.get(), 2);
+        assert_eq!(ops_b.press_count, 1);
+        assert_eq!(err_b.code, "uncertain");
+
+        // (b2) double_click cancelled during 45ms sleep between click 1 and click 2 -> 1 click, uncertain.
+        let stable_cancel = Rc::new(RefCell::new("item_2"));
+        let cancel_b2 = Rc::new(AtomicBool::new(false));
+        let mut ops_b2 = MockClickOps {
+            control_under_cursor: Rc::clone(&stable_cancel),
+            hover_shifts_to: None,
+            click1_shifts_to: None,
+            cancel_during_sleep: true,
+            press_count: 0,
+            moves: 0,
+            cancel_flag: Rc::clone(&cancel_b2),
+        };
+        let err_b2 = run_verified_click(&mut ops_b2, true, &cancel_b2, || Ok(())).unwrap_err();
+        assert_eq!(ops_b2.press_count, 1);
+        assert_eq!(err_b2.code, "uncertain");
+
+        // (c) Stable layout control -> double_click verifies before both clicks and sends both cleanly (Ok).
+        let stable = Rc::new(RefCell::new("item_2"));
+        let cancel_c = Rc::new(AtomicBool::new(false));
+        let verify_c = Cell::new(0usize);
+        let mut ops_c = MockClickOps {
+            control_under_cursor: Rc::clone(&stable),
+            hover_shifts_to: None,
+            click1_shifts_to: None,
+            cancel_during_sleep: false,
+            press_count: 0,
+            moves: 0,
+            cancel_flag: Rc::clone(&cancel_c),
+        };
+        run_verified_click(&mut ops_c, true, &cancel_c, || {
+            verify_c.set(verify_c.get() + 1);
+            if *stable.borrow() == "item_2" {
+                Ok(())
+            } else {
+                Err(HelperError::new("stale_ref", "shifted"))
+            }
+        })
+        .unwrap();
+        assert_eq!(verify_c.get(), 2);
+        assert_eq!(ops_c.press_count, 2);
+    }
+
+    #[test]
+    fn verified_click_aborts_before_dispatch_on_takeover_or_destination_change_during_verify() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct MidVerifyOps {
+            taken_over: Rc<Cell<bool>>,
+            dest_lost: Rc<Cell<bool>>,
+            press_count: usize,
+        }
+
+        impl ClickOps for MidVerifyOps {
+            fn move_cursor(&mut self) -> Result<(), HelperError> {
+                Ok(())
+            }
+
+            fn ensure_not_taken_over(&self) -> Result<(), HelperError> {
+                if self.taken_over.get() {
+                    return Err(HelperError::new("human_takeover", "user moved mouse"));
+                }
+                Ok(())
+            }
+
+            fn check_destination(&self) -> Result<(), HelperError> {
+                if self.dest_lost.get() {
+                    return Err(HelperError::new("occluded", "focus or cursor shifted"));
+                }
+                Ok(())
+            }
+
+            fn dispatch_click(&mut self, _sent_prior: bool) -> Result<(), HelperError> {
+                self.press_count += 1;
+                Ok(())
+            }
+
+            fn sleep_between(&mut self) -> bool {
+                false
+            }
+        }
+
+        // 1. Human takeover happens DURING verify_target on click 1 -> 0 presses, human_takeover.
+        let taken = Rc::new(Cell::new(false));
+        let lost = Rc::new(Cell::new(false));
+        let mut ops1 = MidVerifyOps {
+            taken_over: Rc::clone(&taken),
+            dest_lost: Rc::clone(&lost),
+            press_count: 0,
+        };
+        let cancel = AtomicBool::new(false);
+        let err1 = run_verified_click(&mut ops1, false, &cancel, || {
+            taken.set(true);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(ops1.press_count, 0);
+        assert_eq!(err1.code, "human_takeover");
+
+        // 2. Cursor/foreground shift happens DURING verify_target on click 1 -> 0 presses, occluded.
+        let taken2 = Rc::new(Cell::new(false));
+        let lost2 = Rc::new(Cell::new(false));
+        let mut ops2 = MidVerifyOps {
+            taken_over: Rc::clone(&taken2),
+            dest_lost: Rc::clone(&lost2),
+            press_count: 0,
+        };
+        let err2 = run_verified_click(&mut ops2, false, &cancel, || {
+            lost2.set(true);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(ops2.press_count, 0);
+        assert_eq!(err2.code, "occluded");
+
+        // 3. Focus/cursor shift happens DURING verify_target on click 2 of double_click -> 1 press, uncertain.
+        let taken3 = Rc::new(Cell::new(false));
+        let lost3 = Rc::new(Cell::new(false));
+        let mut ops3 = MidVerifyOps {
+            taken_over: Rc::clone(&taken3),
+            dest_lost: Rc::clone(&lost3),
+            press_count: 0,
+        };
+        let calls = Cell::new(0usize);
+        let err3 = run_verified_click(&mut ops3, true, &cancel, || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                lost3.set(true);
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(ops3.press_count, 1);
+        assert_eq!(err3.code, "uncertain");
     }
 }

@@ -910,3 +910,191 @@ async def test_release_held_inputs_proc_death_race_surfaces_cleanup_warning_and_
     with pytest.raises(ComputerError) as closed_err:
         await drv_closed.release_held_inputs()
     assert closed_err.value.code == "unavailable"
+
+
+@pytest.mark.parametrize("tool_mode", ["observe_screenshot", "app_focus_screenshot", "observe_ui_tree", "list_apps"])
+@pytest.mark.parametrize("close_behavior", ["exit_after_eof", "stay_alive_after_eof"])
+async def test_post_screenshot_eof_strips_dead_frame_id_and_warns_across_non_act_tools(
+    tmp_path: Path, tool_mode: str, close_behavior: str
+) -> None:
+    """Real subprocess HelperDriver + ComputerRegistry + adapter: valid reply followed by immediate stdout EOF
+    must strip dead frame_id/view_id/refs, emit [WARNING] to re-observe, and close fast without shutdown RPC hang.
+    """
+    import base64
+    import sys
+    import time
+
+    from chrys.extensions import ToolContext
+    from fake_driver import MINI_PNG
+    from icode_computer_use.adapter import (
+        computer_app,
+        computer_close,
+        computer_list_apps,
+        computer_observe,
+        configure_driver_factory,
+        reset_runtime_for_testing,
+    )
+
+    png_b64 = base64.b64encode(MINI_PNG).decode("ascii")
+    helper_script = tmp_path / f"eof_helper_{tool_mode}_{close_behavior}.py"
+    stay_alive = close_behavior == "stay_alive_after_eof"
+    helper_script.write_text(
+        f"""\
+import json, os, sys, time
+
+WIN = {{
+    "window_id": "w:1001:42:99",
+    "app_id": "demo_app",
+    "pid": 42,
+    "title": "Demo Window",
+    "process_name": "demo_app.exe",
+    "process_create_time": 99,
+    "is_active": True,
+}}
+ELEMENTS = [
+    {{
+        "ref": "e1",
+        "role": "button",
+        "name": "Submit",
+        "bounds": {{"x": 100, "y": 200, "width": 80, "height": 30}},
+        "window_id": "w:1001:42:99",
+        "patterns": ["invoke"],
+    }}
+]
+
+def send_and_eof(reply):
+    sys.stdout.write(json.dumps(reply) + "\\n")
+    sys.stdout.flush()
+    os.close(1)
+    if {stay_alive!r}:
+        time.sleep(5.0)
+    os._exit(0)
+
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req["id"]
+    method = req["method"]
+    if method == "hello":
+        reply = {{
+            "id": rid,
+            "ok": True,
+            "result": {{
+                "protocol_version": 2,
+                "capabilities": ["targeted_hid"],
+                "state": {{"platform": "windows", "target_window_id": "w:1001:42:99", "active_window": WIN}},
+            }},
+        }}
+        sys.stdout.write(json.dumps(reply) + "\\n")
+        sys.stdout.flush()
+    elif method == "list_apps":
+        send_and_eof({{
+            "id": rid,
+            "ok": True,
+            "result": {{
+                "state": {{"platform": "windows", "target_window_id": "w:1001:42:99", "active_window": WIN, "windows": [WIN]}},
+                "windows": [WIN],
+            }},
+        }})
+    elif method == "app":
+        reply = {{
+            "id": rid,
+            "ok": True,
+            "result": {{
+                "warning": "",
+                "state": {{"platform": "windows", "target_window_id": "w:1001:42:99", "active_window": WIN}},
+            }},
+        }}
+        sys.stdout.write(json.dumps(reply) + "\\n")
+        sys.stdout.flush()
+    elif method == "observe":
+        want_shot = req.get("params", {{}}).get("mode") != "ui_tree"
+        result = {{
+            "state": {{
+                "platform": "windows",
+                "target_window_id": "w:1001:42:99",
+                "active_window": WIN,
+                "elements": [] if want_shot else ELEMENTS,
+            }},
+        }}
+        if want_shot:
+            result["screenshot"] = {{
+                "data_base64": {png_b64!r},
+                "mime_type": "image/png",
+                "width": 1,
+                "height": 1,
+                "scale_factor": 1.0,
+                "origin_x": 100,
+                "origin_y": 200,
+                "zoom": 1,
+            }}
+        send_and_eof({{"id": rid, "ok": True, "result": result}})
+""",
+        encoding="utf-8",
+    )
+
+    lease_dir = tmp_path / f"lease-{tool_mode}-{close_behavior}"
+    # Deliberately large close_timeout so any dead-reader shutdown RPC hang would trip the elapsed check.
+    cfg = ComputerConfig(
+        lease_dir=str(lease_dir),
+        close_timeout=4.0,
+        session_idle_seconds=0.0,
+    )
+    created: list[HelperDriver] = []
+
+    real_python = getattr(sys, "_base_executable", sys.executable)
+
+    def factory(owner: Owner, config: ComputerConfig) -> HelperDriver:
+        drv = HelperDriver(owner, config, helper_argv=[real_python, "-u", str(helper_script)])
+        created.append(drv)
+        return drv
+
+    configure_driver_factory(factory, cfg)
+    ctx = ToolContext.for_testing(
+        tmp_path,
+        data_dir=tmp_path / "data",
+        session_data_dir=tmp_path / "session",
+        session_id=f"s-{tool_mode}-{close_behavior}",
+        invocation_type="turn",
+    )
+    try:
+        if tool_mode == "observe_screenshot":
+            out = await computer_observe(ctx, mode="screenshot", window_id="w:1001:42:99")
+        elif tool_mode == "app_focus_screenshot":
+            out = await computer_app(ctx, action="focus", window_id="w:1001:42:99", screenshot=True)
+        elif tool_mode == "observe_ui_tree":
+            out = await computer_observe(ctx, mode="ui_tree", window_id="w:1001:42:99")
+        else:
+            out = await computer_list_apps(ctx)
+        assert isinstance(out, str)
+        assert "frame_id=" not in out
+        assert "Pass frame_id" not in out
+        assert "view_id=none" in out
+        assert "[e1]" not in out
+        assert "[WARNING]" in out and "re-observe" in out.lower()
+
+        if tool_mode in {"observe_screenshot", "app_focus_screenshot"}:
+            assert "[SCREENSHOT] saved=" in out
+            shots = list((tmp_path / "session" / "screenshots").glob("*.png"))
+            assert len(shots) == 1 and shots[0].read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        elif tool_mode == "list_apps":
+            assert "w:1001:42:99" in out
+
+        # Dead/EOF helper must be poisoned and terminated fast (never hanging on shutdown RPC).
+        close_started = time.monotonic()
+        contender = DesktopLease(lease_dir)
+        for _ in range(100):
+            if created and not created[0].is_open:
+                try:
+                    contender.acquire("after-eof-cleanup")
+                    break
+                except ComputerError:
+                    pass
+            await asyncio.sleep(0.02)
+        elapsed_close = time.monotonic() - close_started
+        assert created and not created[0].is_open
+        assert contender.held
+        assert elapsed_close < 1.5, f"Dead-reader close hung ({elapsed_close:.2f}s >= 1.5s)"
+        contender.release()
+    finally:
+        await computer_close(ctx)
+        reset_runtime_for_testing()

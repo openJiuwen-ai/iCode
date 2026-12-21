@@ -699,77 +699,6 @@ impl PlatformBackend {
         Ok((state, Some(hwnd)))
     }
 
-    fn resolve_live_hid_point(
-        &self,
-        stored: &StoredRef,
-        ref_id: &str,
-        expected_name: &str,
-        step_app_id: &str,
-        allow_elevated: bool,
-        cancel: &AtomicBool,
-    ) -> Result<(i32, i32), HelperError> {
-        relocate_and_verify_hid_point(
-            ref_id,
-            expected_name,
-            || {
-                focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time, cancel)?;
-                if sleep_cancellable(25, cancel) {
-                    return Err(HelperError::new(
-                        "unavailable",
-                        "Input cancelled in flight.",
-                    ));
-                }
-                Ok(())
-            },
-            || {
-                if !verify_window_identity(stored.hwnd, stored.pid, stored.process_create_time) {
-                    return Err(HelperError::new(
-                        "stale_ref",
-                        "Target window exited or its HWND/PID was reused.",
-                    ));
-                }
-                if !unsafe {
-                    windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(stored.hwnd)
-                }
-                .as_bool()
-                {
-                    return Err(HelperError::new(
-                        "blocked",
-                        "Target window is disabled. Check for a modal dialog.",
-                    ));
-                }
-                query_live_bounds(stored)
-            },
-            || {
-                unsafe { stored.element.CurrentName() }
-                    .map(uia::control_name)
-                    .map_err(|_| {
-                        HelperError::new(
-                            "stale_ref",
-                            "Cannot verify UI element name after focus (fail-closed).",
-                        )
-                    })
-            },
-            |cx, cy| is_point_occluded(stored.hwnd, cx, cy),
-            |cx, cy| {
-                let Some(hit_info) = window_info_at_point(cx, cy) else {
-                    return Err(HelperError::new(
-                        "blocked",
-                        format!("Cannot identify target window at ({cx},{cy}) (fail-closed)."),
-                    ));
-                };
-                self.policy.enforce_window(&hit_info, allow_elevated)?;
-                if !step_app_id.is_empty() && !matches_process(&hit_info, step_app_id) {
-                    return Err(HelperError::new(
-                        "blocked",
-                        "Input target does not match the requested application.",
-                    ));
-                }
-                self.uia.verify_point_hits_control(stored, cx, cy)
-            },
-        )
-    }
-
     /// Poll without publishing. Resolve the target once so a different window cannot
     /// satisfy the condition while the caller waits.
     fn wait_for_text(
@@ -1108,21 +1037,24 @@ impl PlatformBackend {
                             "Element does not expose UIA InvokePattern and system HID input is disabled.",
                         ));
                     }
-                    // Focus first, then relocate live bounds + confirm UIA hit-test before HID fallback.
+                    // Focus first, then relocate live bounds + confirm UIA hit-test before HID fallback
+                    // and re-verify live target identity/bounds/hit after move_cursor and before every press.
                     let hwnd = stored.hwnd;
-                    let (cx, cy) = self
-                        .resolve_live_hid_point(
-                            stored,
-                            &step.ref_id,
-                            &step.expected_name,
-                            &step.app_id,
-                            allow_elevated,
-                            cancel,
-                        )
-                        .map_err(map_err)?;
+                    let hid_target = HidTargetCheck {
+                        uia: &self.uia,
+                        policy: &self.policy,
+                        stored,
+                        ref_id: &step.ref_id,
+                        expected_name: &step.expected_name,
+                        step_app_id: &step.app_id,
+                        allow_elevated,
+                    };
+                    let point = hid_target.resolve_after_focus(cancel).map_err(map_err)?;
                     focused_target_hwnd = Some(hwnd);
                     self.input
-                        .click(hwnd, cx, cy, right, double, cancel)
+                        .click_verified(hwnd, point, right, double, cancel, || {
+                            hid_target.verify_at(point)
+                        })
                         .map_err(map_err)?;
                 } else {
                     if block_system_input {
@@ -1150,16 +1082,16 @@ impl PlatformBackend {
                 }
                 let (x, y) = if !step.ref_id.is_empty() {
                     let stored = resolve_ref()?;
-                    let pt = self
-                        .resolve_live_hid_point(
-                            stored,
-                            &step.ref_id,
-                            &step.expected_name,
-                            &step.app_id,
-                            allow_elevated,
-                            cancel,
-                        )
-                        .map_err(map_err)?;
+                    let hid_target = HidTargetCheck {
+                        uia: &self.uia,
+                        policy: &self.policy,
+                        stored,
+                        ref_id: &step.ref_id,
+                        expected_name: &step.expected_name,
+                        step_app_id: &step.app_id,
+                        allow_elevated,
+                    };
+                    let pt = hid_target.resolve_after_focus(cancel).map_err(map_err)?;
                     focused_target_hwnd = Some(stored.hwnd);
                     pt
                 } else {
@@ -1226,21 +1158,24 @@ impl PlatformBackend {
                         ));
                     }
                     target::validate_hid_text(&step.text).map_err(map_err)?;
-                    // Focus first, then relocate live bounds + confirm UIA hit-test before HID typing.
+                    // Focus first, then relocate live bounds + confirm UIA hit-test before HID typing
+                    // and re-verify live target identity/bounds/hit after move_cursor and before press.
                     let hwnd = stored.hwnd;
-                    let (cx, cy) = self
-                        .resolve_live_hid_point(
-                            stored,
-                            &step.ref_id,
-                            &step.expected_name,
-                            &step.app_id,
-                            allow_elevated,
-                            cancel,
-                        )
-                        .map_err(map_err)?;
+                    let hid_target = HidTargetCheck {
+                        uia: &self.uia,
+                        policy: &self.policy,
+                        stored,
+                        ref_id: &step.ref_id,
+                        expected_name: &step.expected_name,
+                        step_app_id: &step.app_id,
+                        allow_elevated,
+                    };
+                    let point = hid_target.resolve_after_focus(cancel).map_err(map_err)?;
                     focused_target_hwnd = Some(hwnd);
                     self.input
-                        .click(hwnd, cx, cy, false, false, cancel)
+                        .click_verified(hwnd, point, false, false, cancel, || {
+                            hid_target.verify_at(point)
+                        })
                         .map_err(map_err)?;
                     dispatched = true;
                     focus_element_strict(stored, &step.ref_id, cancel)
@@ -1984,6 +1919,149 @@ impl DesktopPlatform for PlatformBackend {
     }
 }
 
+struct HidTargetCheck<'a> {
+    uia: &'a UiaContext,
+    policy: &'a PolicyGuard,
+    stored: &'a StoredRef,
+    ref_id: &'a str,
+    expected_name: &'a str,
+    step_app_id: &'a str,
+    allow_elevated: bool,
+}
+
+impl HidTargetCheck<'_> {
+    fn query_live_bounds(&self) -> Result<Bounds, HelperError> {
+        if !verify_window_identity(
+            self.stored.hwnd,
+            self.stored.pid,
+            self.stored.process_create_time,
+        ) {
+            return Err(HelperError::new(
+                "stale_ref",
+                "Target window exited or its HWND/PID was reused.",
+            ));
+        }
+        if !unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(self.stored.hwnd)
+        }
+        .as_bool()
+        {
+            return Err(HelperError::new(
+                "blocked",
+                "Target window is disabled. Check for a modal dialog.",
+            ));
+        }
+        query_live_bounds(self.stored)
+    }
+
+    fn query_live_name(&self) -> Result<String, HelperError> {
+        unsafe { self.stored.element.CurrentName() }
+            .map(uia::control_name)
+            .map_err(|_| {
+                HelperError::new(
+                    "stale_ref",
+                    "Cannot verify UI element name before input (fail-closed).",
+                )
+            })
+    }
+
+    fn verify_point_policy_and_hit(&self, cx: i32, cy: i32) -> Result<(), HelperError> {
+        let Some(hit_info) = window_info_at_point(cx, cy) else {
+            return Err(HelperError::new(
+                "blocked",
+                format!("Cannot identify target window at ({cx},{cy}) (fail-closed)."),
+            ));
+        };
+        self.policy.enforce_window(&hit_info, self.allow_elevated)?;
+        if !self.step_app_id.is_empty() && !matches_process(&hit_info, self.step_app_id) {
+            return Err(HelperError::new(
+                "blocked",
+                "Input target does not match the requested application.",
+            ));
+        }
+        self.uia.verify_point_hits_control(self.stored, cx, cy)
+    }
+
+    fn resolve_after_focus(&self, cancel: &AtomicBool) -> Result<(i32, i32), HelperError> {
+        relocate_and_verify_hid_point(
+            self.ref_id,
+            self.expected_name,
+            || {
+                focus_hwnd_strict(
+                    self.stored.hwnd,
+                    self.stored.pid,
+                    self.stored.process_create_time,
+                    cancel,
+                )?;
+                if sleep_cancellable(25, cancel) {
+                    return Err(HelperError::new(
+                        "unavailable",
+                        "Input cancelled in flight.",
+                    ));
+                }
+                Ok(())
+            },
+            || self.query_live_bounds(),
+            || self.query_live_name(),
+            |cx, cy| is_point_occluded(self.stored.hwnd, cx, cy),
+            |cx, cy| self.verify_point_policy_and_hit(cx, cy),
+        )
+    }
+
+    fn verify_at(&self, point: (i32, i32)) -> Result<(), HelperError> {
+        verify_hid_target_at_point(
+            self.ref_id,
+            self.expected_name,
+            point,
+            || self.query_live_bounds(),
+            || self.query_live_name(),
+            |cx, cy| is_point_occluded(self.stored.hwnd, cx, cy),
+            |cx, cy| self.verify_point_policy_and_hit(cx, cy),
+        )
+    }
+}
+
+fn bounds_contains(bounds: &Bounds, x: i32, y: i32) -> bool {
+    bounds.width > 0
+        && bounds.height > 0
+        && x >= bounds.x
+        && x < bounds.x + bounds.width
+        && y >= bounds.y
+        && y < bounds.y + bounds.height
+}
+
+fn verify_hid_target_at_point(
+    ref_id: &str,
+    expected_name: &str,
+    (cx, cy): (i32, i32),
+    query_bounds: impl FnOnce() -> Result<Bounds, HelperError>,
+    query_name: impl FnOnce() -> Result<String, HelperError>,
+    is_occluded: impl FnOnce(i32, i32) -> bool,
+    verify_point: impl FnOnce(i32, i32) -> Result<(), HelperError>,
+) -> Result<(), HelperError> {
+    let bounds = query_bounds()?;
+    if !bounds_contains(&bounds, cx, cy) {
+        return Err(HelperError::new(
+            "stale_ref",
+            format!("Control {ref_id} moved away from ({cx},{cy}). Observe again."),
+        ));
+    }
+    if is_occluded(cx, cy) {
+        return Err(HelperError::new(
+            "occluded",
+            format!("Point ({cx},{cy}) for {ref_id} is occluded by another window."),
+        ));
+    }
+    verify_point(cx, cy)?;
+    if !expected_name.is_empty() && query_name()? != expected_name {
+        return Err(HelperError::new(
+            "stale_ref",
+            format!("Control {ref_id} label changed before input. Observe again."),
+        ));
+    }
+    Ok(())
+}
+
 fn relocate_and_verify_hid_point(
     ref_id: &str,
     expected_name: &str,
@@ -2001,22 +2079,17 @@ fn relocate_and_verify_hid_point(
             "UI element currently has empty bounds.",
         ));
     }
-    let cx = bounds.x + bounds.width / 2;
-    let cy = bounds.y + bounds.height / 2;
-    if is_occluded(cx, cy) {
-        return Err(HelperError::new(
-            "occluded",
-            format!("Point ({cx},{cy}) for {ref_id} is occluded by another window."),
-        ));
-    }
-    verify_point(cx, cy)?;
-    if !expected_name.is_empty() && query_name()? != expected_name {
-        return Err(HelperError::new(
-            "stale_ref",
-            format!("Control {ref_id} label changed after focus. Observe again."),
-        ));
-    }
-    Ok((cx, cy))
+    let point = (bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+    verify_hid_target_at_point(
+        ref_id,
+        expected_name,
+        point,
+        || Ok(bounds),
+        query_name,
+        is_occluded,
+        verify_point,
+    )?;
+    Ok(point)
 }
 
 #[cfg(test)]
@@ -2668,5 +2741,69 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok_pt, (250, 110));
+    }
+
+    #[test]
+    fn verify_hid_target_at_point_rejects_shifted_bounds_and_passes_contained_point() {
+        // Point (250, 110) inside live bounds [240..260, 100..120) -> Ok.
+        assert!(
+            verify_hid_target_at_point(
+                "e1",
+                "Submit",
+                (250, 110),
+                || {
+                    Ok(Bounds {
+                        x: 240,
+                        y: 100,
+                        width: 20,
+                        height: 20,
+                    })
+                },
+                || Ok("Submit".to_string()),
+                |_, _| false,
+                |_, _| Ok(()),
+            )
+            .is_ok()
+        );
+
+        // Hover/click-1 shifts control down to y=140 -> (250, 110) is no longer inside live bounds -> stale_ref.
+        let shifted = verify_hid_target_at_point(
+            "e1",
+            "Submit",
+            (250, 110),
+            || {
+                Ok(Bounds {
+                    x: 240,
+                    y: 140,
+                    width: 20,
+                    height: 20,
+                })
+            },
+            || Ok("Submit".to_string()),
+            |_, _| false,
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(shifted.code, "stale_ref");
+
+        // Control remains at bounds but label mutated before press 2 -> stale_ref.
+        let renamed = verify_hid_target_at_point(
+            "e1",
+            "Submit",
+            (250, 110),
+            || {
+                Ok(Bounds {
+                    x: 240,
+                    y: 100,
+                    width: 20,
+                    height: 20,
+                })
+            },
+            || Ok("Delete".to_string()),
+            |_, _| false,
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(renamed.code, "stale_ref");
     }
 }

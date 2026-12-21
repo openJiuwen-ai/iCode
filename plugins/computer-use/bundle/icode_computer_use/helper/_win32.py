@@ -12,13 +12,15 @@ import struct
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Final, cast
+from typing import IO, Any, Final, cast
 
 logger = logging.getLogger(__name__)
 
 _CREATE_NEW_CONSOLE: Final = 0x00000010
 _SYNCHRONIZE_ACCESS: Final = 0x00100000
 _ERROR_ACCESS_DENIED: Final = 5
+_ERROR_BROKEN_PIPE: Final = 109
+_ERROR_PIPE_NOT_CONNECTED: Final = 233
 _ERROR_MORE_DATA: Final = 234
 _WAIT_TIMEOUT: Final = 0x00000102
 
@@ -51,6 +53,17 @@ def _pin_process_exports(dll: Any) -> None:
     _pin(dll, "TerminateProcess", wintypes.BOOL, wintypes.HANDLE, wintypes.UINT)
     _pin(dll, "WaitForSingleObject", wintypes.DWORD, wintypes.HANDLE, wintypes.DWORD)
     _pin(dll, "OpenProcess", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _pin(
+        dll,
+        "PeekNamedPipe",
+        wintypes.BOOL,
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.LPDWORD,
+        wintypes.LPDWORD,
+        wintypes.LPDWORD,
+    )
 
 
 def windows_system_exe(*parts: str) -> str:
@@ -265,3 +278,44 @@ def terminate_windows(pid: int, job: int | None) -> None:
             dll.TerminateProcess(handle, 1)
         finally:
             dll.CloseHandle(handle)
+
+
+def pipe_is_closed(stream: IO[bytes] | None) -> bool:
+    """Non-blocking probe for whether the write end of a child's stdout pipe has hit EOF."""
+    if stream is None or stream.closed:
+        return True
+    try:
+        fd = stream.fileno()
+    except OSError, ValueError:
+        return False
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            handle = msvcrt.get_osfhandle(fd)
+        except OSError:
+            return True
+        avail = ctypes.c_uint32(0)
+        if _kernel32().PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None):
+            return False
+        return int(ctypes.get_last_error()) in {_ERROR_BROKEN_PIPE, _ERROR_PIPE_NOT_CONNECTED}
+    import fcntl
+    import select
+    import termios
+
+    poller = select.poll()
+    poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+    events = poller.poll(0)
+    if not events:
+        return False
+    mask = events[0][1]
+    if not (mask & (select.POLLHUP | select.POLLERR)):
+        return False
+    if not (mask & select.POLLIN):
+        return True
+    try:
+        buf = bytearray(4)
+        fcntl.ioctl(fd, termios.FIONREAD, buf)
+        return struct.unpack("i", buf)[0] == 0
+    except OSError:
+        return False

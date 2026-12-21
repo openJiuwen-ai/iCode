@@ -921,3 +921,88 @@ async def test_post_action_cleanup_failure_with_screenshot_omits_dead_frame_id(t
     assert "[e99]" not in out
     assert "[WARNING]" in out and "re-observe without replaying" in out.lower()
     await computer_close(ctx)
+
+
+@pytest.mark.parametrize("path_kind", ["op_raises_error", "op_raises_takeover", "preflight_stale_ref", "normal_return"])
+async def test_release_failure_surfaces_cleanup_warning_across_error_preflight_and_normal_paths(
+    tmp_path: Path, path_kind: str
+) -> None:
+    """All post-action outcomes (raised ComputerError, human_takeover, preflight stale_ref, and normal return)
+    must surface the held-input release failure & helper invalidation while preserving the original error code.
+    """
+
+    class _ReleaseFailsDriver(FakeDriver):
+        async def act(
+            self,
+            steps: Sequence[p.NormalizedStep],
+            *,
+            block_system_input: bool = False,
+            track_refs: tuple[str, ...] = (),
+        ) -> p.ActionOutcome:
+            if path_kind == "op_raises_error":
+                raise p.ComputerError("blocked", "Action blocked by native policy.")
+            if path_kind == "op_raises_takeover":
+                raise p.ComputerError("human_takeover", "Physical mouse moved.")
+            if path_kind == "preflight_stale_ref":
+                return p.ActionOutcome(
+                    state=replace(self._state, view_id="post-stale"),
+                    steps=(
+                        p.StepReport(1, "click", "error", target="e2", detail="Ref expired.", error_code="stale_ref"),
+                    ),
+                    stop_reason="step_failed",
+                    total_steps=1,
+                )
+            res = await super().act(steps, block_system_input=block_system_input, track_refs=track_refs)
+            return replace(res, state=replace(res.state, view_id="post-ok"))
+
+        async def release_held_inputs(self) -> None:
+            raise p.ComputerError("unavailable", "simulated release timeout")
+
+    drv = _ReleaseFailsDriver()
+    drv._state = replace(drv._state, target_window_id="w:1001", view_id="v1")
+    cfg = ComputerConfig(lease_dir=str(tmp_path / f"lease-p3-{path_kind}"), session_idle_seconds=0.0)
+    configure_driver_factory(lambda *_: drv, cfg)
+    ctx = ToolContext.for_testing(
+        tmp_path,
+        data_dir=tmp_path / "data",
+        session_id=f"s-p3-{path_kind}",
+        invocation_type="turn",
+    )
+    await computer_observe(ctx, mode="ui_tree")
+
+    if path_kind == "op_raises_error":
+        with pytest.raises(ToolError) as err:
+            await computer_act(ctx, [{"op": "click", "ref": "e2"}])
+        assert err.value.code == "blocked"
+        assert "Action blocked by native policy." in str(err.value)
+        assert "Failed to confirm held-input release" in str(err.value)
+        assert "helper is being restarted" in str(err.value)
+    elif path_kind == "op_raises_takeover":
+        with pytest.raises(ToolError) as err:
+            await computer_act(ctx, [{"op": "click", "ref": "e2"}])
+        assert err.value.code == "human_takeover"
+        assert "End this turn now." in str(err.value)
+        assert "Failed to confirm held-input release" in str(err.value)
+        assert "helper is being restarted" in str(err.value)
+    elif path_kind == "preflight_stale_ref":
+        with pytest.raises(ToolError) as err:
+            await computer_act(ctx, [{"op": "click", "ref": "e2"}])
+        assert err.value.code == "stale_ref"
+        assert "click rejected." in str(err.value)
+        assert "Failed to confirm held-input release" in str(err.value)
+        assert "helper is being restarted" in str(err.value)
+    else:
+        out = await computer_act(ctx, [{"op": "click", "ref": "e2"}])
+        assert isinstance(out, str)
+        assert "[WARNING]" in out
+        assert "Failed to confirm held-input release" in out
+        assert "helper is being restarted" in out
+        assert "view_id=none" in out
+        assert "view_id=post-ok" not in out
+
+    for _ in range(50):
+        if not drv.is_open:
+            break
+        await asyncio.sleep(0.02)
+    assert not drv.is_open
+    await computer_close(ctx)

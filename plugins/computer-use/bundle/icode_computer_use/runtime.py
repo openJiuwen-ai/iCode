@@ -31,7 +31,14 @@ from typing import Any, Literal
 
 from .lease import DesktopLease, default_private_lease_dir
 from .policy import ComputerConfig, Owner, OwnerKey
-from .protocol import ActionOutcome, ComputerDriver, ComputerError, DesktopState
+from .protocol import (
+    ActionOutcome,
+    AppListOutcome,
+    ComputerDriver,
+    ComputerError,
+    DesktopState,
+    ObserveOutcome,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,13 +69,10 @@ def _limit(seconds: float) -> float | None:
 
 
 def _attach_cleanup_failure(result: Any, note: str) -> Any:
-    def _strip(outcome: ActionOutcome) -> ActionOutcome:
-        return replace(outcome, state=DesktopState(), cleanup_warning=f"{outcome.cleanup_warning} {note}".strip())
-
-    if isinstance(result, ActionOutcome):
-        return _strip(result)
-    if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], ActionOutcome):
-        return (_strip(result[0]), result[1])
+    if isinstance(result, (ActionOutcome, ObserveOutcome, AppListOutcome)):
+        return replace(result, state=DesktopState(), cleanup_warning=f"{result.cleanup_warning} {note}".strip())
+    if isinstance(result, tuple) and result:
+        return (_attach_cleanup_failure(result[0], note), *result[1:])
     return result
 
 
@@ -185,16 +189,16 @@ class ComputerRegistry:
                     except ComputerError as exc:
                         if exc.code == "human_takeover":
                             self.yield_input(key, invocation_id)
-                        if release_inputs_after:
-                            await self._release_after_act(inst, slot)
+                        if cleanup_note := await self._post_run_check(inst, slot, release_inputs_after):
+                            msg = f"{exc.message} {cleanup_note}".strip()
+                            raise ComputerError(exc.code, msg, cleanup_warning=cleanup_note) from exc
                         raise
                     except _DeadlineExceeded as exc:
                         logger.warning("Desktop op for %s exceeded %gs; closing helper", key, self.config.op_timeout)
-                        inst.poisoned = True
-                        close_task = self._begin_close(slot, inst)
+                        close_task = self._begin_close(slot, inst, poison=True)
                         settled_closed = False
                         if close_task is not None:
-                            settle_limit = min(self.config.close_timeout if self.config.close_timeout > 0 else 3.0, 3.0)
+                            settle_limit = min(_limit(self.config.close_timeout) or 3.0, 3.0)
                             with contextlib.suppress(Exception):  # Never swallow caller CancelledError.
                                 await asyncio.wait_for(asyncio.shield(close_task), timeout=settle_limit)
                             settled_closed = inst.state == "CLOSED" and not inst.driver.is_open
@@ -204,17 +208,15 @@ class ComputerRegistry:
                             else "helper shutdown is still settling; desktop remains reserved until exit is confirmed."
                         )
                         raise ComputerError(
-                            "timeout",
-                            f"Desktop operation exceeded {self.config.op_timeout:g}s; {status_note}",
+                            "timeout", f"Desktop operation exceeded {self.config.op_timeout:g}s; {status_note}"
                         ) from exc
-                    if release_inputs_after and (cleanup_note := await self._release_after_act(inst, slot)):
+                    if cleanup_note := await self._post_run_check(inst, slot, release_inputs_after):
                         result = _attach_cleanup_failure(result, cleanup_note)
                     return result
                 except asyncio.CancelledError:
                     # Cancelled in-flight RPC may still run on wire; poison and close so it is never reused.
                     logger.warning("Desktop operation for %s cancelled in flight; poisoning and closing helper", key)
-                    inst.poisoned = True
-                    self._begin_close(slot, inst)
+                    self._begin_close(slot, inst, poison=True)
                     raise
                 finally:
                     self._settle(slot, inst)
@@ -222,18 +224,27 @@ class ComputerRegistry:
             slot.admitted -= 1
             self._maybe_drop_slot(key, slot)
 
-    async def _release_after_act(self, inst: _Instance, slot: _Slot) -> str:
-        disconnected = "Helper disconnected before held-input release could be confirmed; re-observe without replaying."
+    async def _post_run_check(self, inst: _Instance, slot: _Slot, release_inputs_after: bool) -> str:
+        disconnected = (
+            "Helper disconnected before held-input release could be confirmed; re-observe without replaying."
+            if release_inputs_after
+            else "Native CUA helper disconnected; re-observe before acting."
+        )
         if not self._usable(inst):
+            self._begin_close(slot, inst, poison=True)
             return disconnected
+        if not release_inputs_after:
+            return ""
         try:
             await asyncio.wait_for(inst.driver.release_held_inputs(), timeout=_RELEASE_INPUTS_TIMEOUT_SECONDS)
         except Exception:
             logger.warning("release_held_inputs failed for %s", inst.owner.key, exc_info=True)
-            inst.poisoned = True
-            self._begin_close(slot, inst)
+            self._begin_close(slot, inst, poison=True)
             return "Failed to confirm held-input release; helper is being restarted. Re-observe without replaying."
-        return "" if self._usable(inst) else disconnected
+        if not self._usable(inst):
+            self._begin_close(slot, inst, poison=True)
+            return disconnected
+        return ""
 
     async def close(self, key: OwnerKey, *, drop_takeover: bool = False) -> bool:
         """Close every helper instance *key* holds; raises ``ComputerError('unavailable')`` if kill fails."""
@@ -266,15 +277,12 @@ class ComputerRegistry:
             self._cancel_idle(slot)
         survivors: set[_Instance] = set()
         for inst in instances:
-            for pending in list(inst.pending_tasks):
-                with contextlib.suppress(RuntimeError):
-                    pending.cancel()
+            for task in (*inst.pending_tasks, inst.reap_task):
+                if task is not None and not task.done():
+                    with contextlib.suppress(RuntimeError):
+                        task.cancel()
             inst.pending_tasks.clear()
-            if inst.reap_task is not None and not inst.reap_task.done():
-                with contextlib.suppress(RuntimeError):
-                    inst.reap_task.cancel()
-            inst.reap_task = None
-            inst.close_task = None
+            inst.reap_task = inst.close_task = None
             if self._terminate(inst):
                 inst.state = "CLOSED"
             else:
@@ -311,7 +319,7 @@ class ComputerRegistry:
 
     @staticmethod
     def _usable(inst: _Instance) -> bool:
-        return inst.state == "READY" and inst.driver.is_open
+        return inst.state == "READY" and inst.driver.is_open and inst.driver.is_connected
 
     async def _await_bounded[T](
         self, coro: Awaitable[T], seconds: float, inst: _Instance, slot: _Slot | None = None
@@ -490,16 +498,12 @@ class ComputerRegistry:
         except BaseException as exc:
             logger.warning("Graceful close of CUA helper %s interrupted (%r); killing it", inst.owner.key, exc)
             try:
-                terminated = await asyncio.to_thread(self._terminate, inst)
-            except asyncio.CancelledError:
-                inst.close_task = None
-                self._arm_exit_watcher(inst)
-                raise
-            if terminated:
-                self._finish(inst)
-            else:
-                inst.close_task = None
-                self._arm_exit_watcher(inst)
+                if await asyncio.to_thread(self._terminate, inst):
+                    self._finish(inst)
+            finally:
+                if inst.state != "CLOSED":
+                    inst.close_task = None
+                    self._arm_exit_watcher(inst)
             raise
 
         if reason is None:
@@ -522,12 +526,10 @@ class ComputerRegistry:
 
     def _arm_exit_watcher(self, inst: _Instance) -> None:
         """Background reaper so a CLOSING instance that later exits (or finishes late-spawn reap) releases the lease."""
-        if inst.state == "CLOSED":
+        if inst.state == "CLOSED" or (inst.reap_task is not None and not inst.reap_task.done()):
             return
         if not inst.driver.is_open:
             self._finish(inst)
-            return
-        if inst.reap_task is not None and not inst.reap_task.done():
             return
         loop = _running_loop()
         if loop is None or loop.is_closed():
@@ -552,8 +554,7 @@ class ComputerRegistry:
     def _finish(self, inst: _Instance) -> None:
         inst.state = "CLOSED"
         inst.close_task = None
-        reap = inst.reap_task
-        inst.reap_task = None
+        reap, inst.reap_task = inst.reap_task, None
         if reap is not None and not reap.done() and reap is not asyncio.current_task():
             with contextlib.suppress(RuntimeError):
                 reap.cancel()
