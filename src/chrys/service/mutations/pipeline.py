@@ -1004,9 +1004,9 @@ def _track_shell_scan_before(
         # Only consider an operand whose alternatives were all absent before
         # execution. Preserve the other candidates for the after-scan.
         "empty_outputs": {
-            path: (directories, choices - {path})
-            for path, (directories, choices) in evidence.empty_outputs.items()
-            if all(resolved.get(p) == p and p in probes and not probes[p].existed for p in choices)
+            path: output
+            for path, output in evidence.empty_outputs.items()
+            if all(resolved.get(p) == p and p in probes and not probes[p].existed for p in output.candidates)
         },
         "empty_cwd_ids": empty_cwd_ids,
         "targets": scan_targets,
@@ -2773,12 +2773,16 @@ def _settle_shell_observations(
                 for directory, identity in before.get("empty_cwd_ids", {}).items()
                 if _same_entry(directory, identity)
             }
-            empty_outputs = {
+            stable_outputs = {
                 path
-                for path, (directories, alternatives) in before.get("empty_outputs", {}).items()
-                if directories <= stable_dirs
+                for path, output in before.get("empty_outputs", {}).items()
+                if output.cwds <= stable_dirs
                 and entry_display_path(path) == path
-                and not any(_observation_key(other) in observed for other in alternatives)
+                and not any(_observation_key(other) in observed for other in output.candidates if other != path)
+                and _observation_key(path) in observed
+            }
+            empty_outputs = {
+                path for path in stable_outputs if before["empty_outputs"][path].enclosing <= stable_outputs
             }
             proof = before.get("proof")
             proof_cwd_ids: dict[str, tuple[int, int] | None] = before.get("proof_cwd_ids", {})

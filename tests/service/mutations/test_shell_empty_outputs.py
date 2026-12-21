@@ -19,6 +19,7 @@ from tests.service.mutations.shell_capture import run_and_reopen
 from tests.support.symlinks import symlink_or_skip
 
 pytestmark = pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell control operators")
+_BSD_TOUCH = pytest.mark.skipif(not get_platform().is_macos, reason="BSD touch time operand")
 
 
 @pytest.mark.parametrize(
@@ -31,17 +32,30 @@ pytestmark = pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell c
         ("true || (true; touch peer)", "peer"),
         ("< missing > peer; true", "peer"),
         ("(true) < missing > peer; true", "peer"),
+        ("( (true) > peer ) < missing; true", "peer"),
+        ("( (true) > peer ) > sub; true", "peer"),
+        ("mkdir out; ( (true) > peer ) > out; true", "peer"),
+        ("ln -s sub log; ( (true) > peer ) > log; true", "peer"),
+        ("( (true) > peer ) > missing/out; true", "peer"),
         ("touch peer > sub; true", "peer"),
         ("> sub > peer; true", "peer"),
         ("(rm peer) > peer", "peer"),
         ("(mv peer other) > peer", "peer"),
         ("(mv via/peer other) > peer", "peer"),
         ("touch peer\r\ntouch other", "peer"),
+        ("touch peer\\\nother", "peer\nother"),
         ("PATH=/nonexistent; touch peer; true", "peer"),
         ("touch () ( true ); touch peer", "peer"),
         ("cd sub; touch sub/peer; true", "sub/peer"),
         ("cd sub && mv ../sub ../moved && touch peer", "sub/peer"),
         ("rm alias && mkdir alias && touch alias/peer", "sub/peer"),
+        ("ln -s sub/dir x && touch x/../peer", "peer"),
+        ("ln -s sub/dir x && > x/../peer", "peer"),
+        ("ln -s sub/dir x && touch tmp && mv tmp x/../peer", "peer"),
+        ("ln -s sub/dir x && cd x && cd -P .. && touch peer", "peer"),
+        ("ln -s sub/dir x && cd -P x && cd .. && touch peer", "peer"),
+        ("cd sub && OLDPWD=dir && cd - && touch peer", "peer"),
+        ("cd sub && OLDPWD+=/sub/dir && cd - && touch peer", "peer"),
         ("true || true | (true) > peer", "peer"),
         ("true || echo $(true; touch peer; true)", "peer"),
         ("true || cat <<EOF\ntouch peer\nEOF", "peer"),
@@ -55,6 +69,10 @@ pytestmark = pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell c
         ("cd sub/b && cd ../a && mv ../a ../../other/a; touch peer", "sub/b/peer"),
         ("cd sub/b && cd ../a && mv ../a ../../other/a; touch ../peer", "sub/peer"),
         ("touch -c peer", "peer"),
+        pytest.param("touch 12211122 out", "12211122", marks=_BSD_TOUCH),
+        pytest.param("touch -m 1221112201 out", "1221112201", marks=_BSD_TOUCH),
+        pytest.param("touch -- 12211122 out", "12211122", marks=_BSD_TOUCH),
+        pytest.param("touch -- 12211122 -out", "12211122", marks=_BSD_TOUCH),
         ("false && touch peer", "peer"),
         ("exit 0 && touch peer", "peer"),
         ("if false; then :; (true) > peer; fi", "peer"),
@@ -66,7 +84,7 @@ pytestmark = pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell c
 )
 async def test_shell_cannot_claim_a_concurrent_empty_file(tmp_path: Path, command: str, external: str) -> None:
     root = tmp_path / "work"
-    (root / "sub").mkdir(parents=True)
+    (root / "sub/dir").mkdir(parents=True)
     if "cd sub/b" in command:
         for directory in ("sub/a", "sub/b", "other"):
             (root / directory).mkdir()
@@ -88,6 +106,8 @@ async def test_shell_cannot_claim_a_concurrent_empty_file(tmp_path: Path, comman
     assert dict(plan.exclusions)[str(peer)] is RollbackExclusionReason.UNVERIFIED_CONTENT
     tracker.rollback_turns({1}, plan=plan)
     assert peer.read_bytes() == b""
+    if external.isdigit():
+        assert set(root.iterdir()) == {peer, root / "sub"}
 
 
 @pytest.mark.parametrize(
@@ -95,6 +115,10 @@ async def test_shell_cannot_claim_a_concurrent_empty_file(tmp_path: Path, comman
     [
         "touch empty",
         "touch -- empty",
+        "touch -m empty",
+        "touch -a empty",
+        "touch temp && mv -- temp empty",
+        "( (true) > empty ) > log",
         "touch empty; touch other",
         ": > empty",
         "> empty",
