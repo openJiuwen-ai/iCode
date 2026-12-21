@@ -616,11 +616,11 @@ class RollbackPlan:
                     pending.extend(self.move_sources.get(node, ()))
             yield group
 
-    def exclude_blocked_moves(self, selected: set[str] | None = None) -> RollbackPlan:
+    def exclude_blocked_moves(self) -> RollbackPlan:
         """Apply source exclusions to the preview, including later peer claims."""
         if not self.move_sources:
             return self
-        return self.select(selected).exclude_blocked_moves()
+        return self.select(None).exclude_blocked_moves()
 
     def exclude_unavailable(self, blocked: dict[str, RollbackExclusionReason]) -> RollbackPlan:
         """Keep the earlier bytes when the current destination cannot be replaced."""
@@ -711,19 +711,8 @@ class RollbackPlan:
         return self.select(selected).blocked_targets
 
     def displaced_outputs(self, only_paths: set[str] | None) -> list[FileSnapshot]:
-        outputs, _ = self.output_protection(only_paths)
+        outputs, _ = self.select(only_paths).output_protection()
         return outputs
-
-    def output_protection(
-        self, only_paths: set[str] | None
-    ) -> tuple[list[FileSnapshot], dict[str, list[FileSnapshot]]]:
-        return self.select(only_paths).output_protection()
-
-    def preserve_omitted_versions(self, only_paths: set[str] | None) -> RollbackPlan:
-        return self.select(only_paths).preserve_omitted_versions() if only_paths else self
-
-    def guarded_backups(self, only_paths: set[str] | None) -> list[FileSnapshot]:
-        return self.select(only_paths).guarded_backups()
 
     @property
     def paths(self) -> set[str]:
@@ -764,7 +753,7 @@ class RollbackSelection:
         Equal content does not imply a move or authorize restoring a peer.
         It only tells us which omitted backup can preserve those bytes.
         """
-        if not self.plan.endpoints:
+        if not self.plan.endpoints or not self.entries or len(self.entries) == len(self.plan.entries):
             return self.plan
         selected = dict(self.entries)
         blocked = self.blocked_targets

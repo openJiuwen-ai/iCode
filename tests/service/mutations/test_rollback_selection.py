@@ -75,7 +75,8 @@ async def test_hidden_intermediate_changed_after_projection(tmp_path: Path) -> N
     assert dst.read_bytes() == src.read_bytes() == b"unique"
 
 
-def test_export_only_alias_blocks_dependents_even_when_source_is_available() -> None:
+@pytest.mark.parametrize("only", [None, set(), {"target"}])
+def test_export_only_alias_blocks_dependents_even_when_source_is_available(only: set[str] | None) -> None:
     source = FileSnapshot("source", 1, existed=True, content_hash="original")
     target = FileSnapshot("target", 1, existed=False)
     plan = RollbackPlan(
@@ -85,10 +86,10 @@ def test_export_only_alias_blocks_dependents_even_when_source_is_available() -> 
         move_sources={"target": ("source",)},
     )
     assert not plan.blocked_selection({"target"})
-    assert plan.guarded_backups({"target"}) == []
-    assert plan.guarded_backups({"alias", "target"}) == [source]
+    assert plan.select({"target"}).guarded_backups() == []
+    assert plan.select({"alias", "target"}).guarded_backups() == [source]
 
-    confirmed = plan.for_confirmation({"target"}, ("alias",), before_peer_check=plan)
+    confirmed = plan.for_confirmation(only, ("alias",), before_peer_check=plan)
     assert not confirmed.entries
     assert confirmed.recovery_snapshots == (source,)
     assert dict(confirmed.exclusions) == {
@@ -105,5 +106,8 @@ def test_hidden_sources_propagate_blocks_without_becoming_targets() -> None:
         move_sources={"dst": ("mid",), "mid": ("src",)},
     )
     assert plan.blocked_selection({"alias"}) == {"dst"}
-    assert not plan.blocked_selection({"src", "alias"})
-    assert [s.path for s in plan.guarded_backups({"src", "alias"})] == ["src", "dst"]
+    selection = plan.select({"src", "alias"})
+    assert not selection.blocked_targets
+    assert selection.targets == {"src", "dst"}
+    assert selection.verify_only == {"mid"}
+    assert [s.path for s in selection.guarded_backups()] == ["src", "dst"]
