@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,10 +22,11 @@ from chrys.app.tui.screens.main.state import (
     SubmitCoordinator,
 )
 from chrys.foundation.events.bus import EventBus
-from chrys.foundation.events.types import Error, SessionClear, SessionDeleted, SessionTransitionResult
+from chrys.foundation.events.types import Error, SessionClear, SessionDeleted, SessionNew, SessionTransitionResult
 from chrys.foundation.i18n import MessageRef
 from chrys.foundation.i18n.formatting import format_message
 from chrys.service.state.store import JsonFileStateStore
+from tests.support.event_capture import capture_event_sequence
 from tests.support.tui_helpers import make_backend_handler, make_session_handler
 
 _SESSION_ID = "4201eebc-ca45-4328-8882-272f3d7c41cb"
@@ -340,6 +342,83 @@ def test_delete_current_and_new_is_ignored_while_busy(running: bool, loading: bo
     assert loading_calls == []
 
 
+@pytest.mark.parametrize("action", ["new", "clear"])
+@pytest.mark.parametrize("change", ["session", "submit"])
+async def test_new_and_clear_recheck_after_background_confirmation(action: str, change: str) -> None:
+    bus = EventBus()
+    loading: list[bool] = []
+    screen = _make_clear_screen(bus, loading, [])
+    sessions = make_session_handler(screen)
+
+    async def confirm() -> bool:
+        if change == "session":
+            screen._state.runtime.main_usage_source_id = "another-session"
+        else:
+            screen._state.submit.begin("hello")
+        return True
+
+    sessions._callbacks = replace(sessions._callbacks, confirm_stopping_background_tasks=confirm)
+    async with capture_event_sequence(bus, SessionNew, SessionClear) as requests:
+        if action == "new":
+            await sessions.create_new_session()
+        else:
+            await sessions.delete_current_and_new(_SESSION_ID)
+    assert requests == []
+    assert loading == []
+    assert not screen._state.transition_busy
+
+
+async def test_new_only_forwards_the_supplied_request_while_its_confirmation_is_current() -> None:
+    bus = EventBus()
+    sessions = make_session_handler(_make_clear_screen(bus, [], []))
+    request = SessionNew(workspace_id="team")
+    async with capture_event_sequence(bus, SessionNew) as requests:
+        await sessions.create_new_session(SessionNew(), confirmation_is_current=lambda: False)
+        assert requests == []
+        await sessions.create_new_session(request, confirmation_is_current=lambda: True)
+    assert len(requests) == 1 and requests[0] is request
+
+
+async def test_clear_rechecks_the_owner_after_blocking_input() -> None:
+    bus = EventBus()
+    screen = _make_clear_screen(bus, [], [])
+
+    def on_loading(loading: bool) -> None:
+        if loading:
+            screen._state.runtime.main_usage_source_id = "another-session"
+
+    screen._set_agent_loading = on_loading
+    async with capture_event_sequence(bus, SessionClear) as requests:
+        await make_session_handler(screen).delete_current_and_new(_SESSION_ID)
+    assert requests == []
+    assert screen._state.session.foreground_transition is None
+    assert screen._state.run.agent_loading
+
+
+@pytest.mark.parametrize("action", ["new", "clear"])
+@pytest.mark.parametrize("owner_changed", [False, True])
+async def test_cancelled_new_and_clear_only_reset_their_own_ui(action: str, owner_changed: bool) -> None:
+    bus = EventBus()
+    screen = _make_clear_screen(bus, [], [])
+    sessions = make_session_handler(screen)
+
+    async def cancel(_request: SessionNew | SessionClear) -> None:
+        if owner_changed:
+            screen._state.runtime.main_usage_source_id = "another-session"
+        raise asyncio.CancelledError
+
+    await bus.subscribe(SessionNew, cancel)
+    await bus.subscribe(SessionClear, cancel)
+    with pytest.raises(asyncio.CancelledError):
+        if action == "new":
+            await sessions.create_new_session()
+        else:
+            await sessions.delete_current_and_new(_SESSION_ID)
+    assert screen._state.session.foreground_transition is None
+    assert sessions.agent_loading is owner_changed
+    assert sessions.creating_new_session is owner_changed
+
+
 def test_session_clear_error_toasts_and_keeps_session_without_retry_mode() -> None:
     """``session_clear_failed`` is a toast + state reset, never the generic chat error / retry mode."""
     flashes: list[tuple[str, bool]] = []
@@ -430,7 +509,6 @@ async def test_successful_noop_releases_the_new_session_ui():
 async def test_new_session_preflight_blocks_concurrent_resume_and_cleans_up_on_failure(tmp_path):
     from chrys.app.tui.screens.main.state import MainScreenServices
     from chrys.foundation.events.bus import EventBus
-    from chrys.foundation.events.types import SessionNew
     from chrys.service.state.store import JsonFileStateStore
 
     bus = EventBus()
@@ -551,7 +629,6 @@ async def test_slow_session_start_hook_serializes_follow_up_new_clear_resume_and
     from chrys.app.tui.screens.main.input_flow import InputFlowController
     from chrys.app.tui.screens.main.state import MainScreenServices
     from chrys.foundation.events.bus import EventBus
-    from chrys.foundation.events.types import SessionClear, SessionNew
     from chrys.service.state.store import JsonFileStateStore
     from tests.support.waiting import wait_for
 
