@@ -827,6 +827,22 @@ async def test_create_provider_warns_for_missing_configured_path(
     assert str(missing) in warnings[0].message
 
 
+@pytest.mark.parametrize("relative_first", [True, False], ids=["relative-first", "absolute-first"])
+async def test_missing_skill_path_warns_once_for_mixed_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative_first: bool
+) -> None:
+    _isolate_auto_skill_dirs(tmp_path, monkeypatch)
+    cwd = tmp_path / "workdir"
+    cwd.mkdir()
+    absolute = str(cwd / "skills")
+    paths = ["skills", absolute] if relative_first else [absolute, "skills"]
+
+    _, warnings = await create_skills_provider(SkillsConfig(paths=paths), runtime=_make_runtime(cwd))
+
+    assert [warning.code for warning in warnings] == ["skill_path_missing"]
+    assert absolute in warnings[0].message
+
+
 async def test_create_provider_does_not_warn_for_missing_relative_configured_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
