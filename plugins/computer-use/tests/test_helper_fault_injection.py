@@ -723,3 +723,90 @@ async def test_cluster1_lone_surrogate_rpc_does_not_leak_pending_state(
         assert len(drv._unsettled_rpcs) == 0
     finally:
         await drv.close()
+
+
+async def test_reader_skips_malformed_ids_and_act_validates_receipt_before_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _QuirkyProc(_ControllableChildProcess):
+        def _on_write(self, line: bytes, *, reply_hello: bool) -> None:
+            req = json.loads(line.decode("utf-8"))
+            method = req.get("method")
+            req_id = req.get("id", 0)
+            if method == "list_apps":
+                # Emit malformed id lines first (None, bool, str) — reader thread MUST stay alive!
+                self.push_line(json.dumps({"id": None, "ok": True}).encode() + b"\n")
+                self.push_line(json.dumps({"id": True, "ok": True}).encode() + b"\n")
+                self.push_line(json.dumps({"id": "not-an-int", "ok": True}).encode() + b"\n")
+                self.push_line(
+                    json.dumps(
+                        {"id": req_id, "ok": True, "result": {"state": {"platform": "test"}, "windows": []}}
+                    ).encode()
+                    + b"\n"
+                )
+                return
+            if method == "act":
+                # Invalid receipt (missing steps) with a state payload that MUST NOT be published!
+                self.push_line(
+                    json.dumps(
+                        {
+                            "id": req_id,
+                            "ok": True,
+                            "result": {
+                                "state": {
+                                    "platform": "test",
+                                    "target_window_id": "w:1:2:3",
+                                    "elements": [{"ref": "e1", "role": "button", "name": "Bad"}],
+                                },
+                                "steps": [],
+                                "total_steps": 1,
+                            },
+                        }
+                    ).encode()
+                    + b"\n"
+                )
+                return
+            super()._on_write(line, reply_hello=reply_hello)
+
+    proc = _QuirkyProc(pid=75004, refuse_kill=False)
+    monkeypatch.setattr(driver_mod, "spawn_helper", lambda argv, log_path: proc)
+    (tmp_path / "fake.exe").write_bytes(b"")
+    cfg = ComputerConfig(helper_path=str(tmp_path / "fake.exe"), session_idle_seconds=0.0)
+    drv = HelperDriver(Owner(("s-quirky", "session", ""), "session", 0.0), cfg)
+    await drv.start()
+    try:
+        apps = await drv.list_apps()
+        assert apps.state.platform == "test"
+        with pytest.raises(ComputerError, match="Invalid batch receipt"):
+            await drv.act([NormalizedStep("wait", timeout_ms=50)])
+        assert drv.peek_state() is None
+        assert drv._view_id == ""
+    finally:
+        await drv.close()
+
+
+async def test_shutdown_broken_pipe_winerror_109_treated_as_already_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _ControllableChildProcess(pid=75005, refuse_kill=False)
+    monkeypatch.setattr(driver_mod, "spawn_helper", lambda argv, log_path: proc)
+    (tmp_path / "fake.exe").write_bytes(b"")
+    cfg = ComputerConfig(helper_path=str(tmp_path / "fake.exe"), session_idle_seconds=0.0)
+    drv = HelperDriver(Owner(("s-pipe", "session", ""), "session", 0.0), cfg)
+    await drv.start()
+
+    orig_write = drv._write_line
+
+    def fail_shutdown_pipe(p: Any, req_id: int, is_control: bool, payload: bytes) -> None:
+        if b'"method": "shutdown"' in payload:
+            proc._alive = False
+            proc.push_eof()
+            raise ComputerError(
+                "unavailable",
+                "Failed writing to CUA helper: [WinError 109] The pipe has been ended",
+            )
+        orig_write(p, req_id, is_control, payload)
+
+    monkeypatch.setattr(drv, "_write_line", fail_shutdown_pipe)
+    await drv.close()
+    assert not drv.is_open

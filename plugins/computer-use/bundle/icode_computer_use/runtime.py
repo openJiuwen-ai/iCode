@@ -31,7 +31,7 @@ from typing import Any, Literal
 
 from .lease import DesktopLease, default_private_lease_dir
 from .policy import ComputerConfig, Owner, OwnerKey
-from .protocol import ComputerDriver, ComputerError, DesktopState
+from .protocol import ActionOutcome, ComputerDriver, ComputerError, DesktopState
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +59,15 @@ def _default_driver_factory(owner: Owner, config: ComputerConfig) -> ComputerDri
 
 def _limit(seconds: float) -> float | None:
     return seconds if seconds > 0 else None
+
+
+def _append_release_warning(result: Any) -> Any:
+    note = "Failed to confirm held-input release; helper is being restarted."
+    if isinstance(result, ActionOutcome):
+        return replace(result, warning=f"{result.warning} {note}".strip())
+    if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], ActionOutcome):
+        return (replace(result[0], warning=f"{result[0].warning} {note}".strip()), result[1])
+    return result
 
 
 def _running_loop() -> asyncio.AbstractEventLoop | None:
@@ -188,8 +197,7 @@ class ComputerRegistry:
                         settled_closed = False
                         if close_task is not None:
                             settle_limit = min(self.config.close_timeout if self.config.close_timeout > 0 else 3.0, 3.0)
-                            # Suppress close errors/timeouts for status reporting, but NEVER swallow caller CancelledError!
-                            with contextlib.suppress(Exception):
+                            with contextlib.suppress(Exception):  # Never swallow caller CancelledError.
                                 await asyncio.wait_for(asyncio.shield(close_task), timeout=settle_limit)
                             settled_closed = inst.state == "CLOSED" and not inst.driver.is_open
                         status_note = (
@@ -201,12 +209,11 @@ class ComputerRegistry:
                             "timeout",
                             f"Desktop operation exceeded {self.config.op_timeout:g}s; {status_note}",
                         ) from exc
-                    if release_inputs_after:
-                        await self._release_after_act(inst, slot)
+                    if release_inputs_after and not await self._release_after_act(inst, slot):
+                        result = _append_release_warning(result)
                     return result
                 except asyncio.CancelledError:
-                    # Any cancelled in-flight RPC (act, app, clipboard, wait, observe) may still be running on the wire;
-                    # poison and initiate cancel-first shutdown so it is never reused.
+                    # Cancelled in-flight RPC may still run on wire; poison and close so it is never reused.
                     logger.warning("Desktop operation for %s cancelled in flight; poisoning and closing helper", key)
                     inst.poisoned = True
                     self._begin_close(slot, inst)
@@ -217,19 +224,23 @@ class ComputerRegistry:
             slot.admitted -= 1
             self._maybe_drop_slot(key, slot)
 
-    async def _release_after_act(self, inst: _Instance, slot: _Slot) -> None:
+    async def _release_after_act(self, inst: _Instance, slot: _Slot) -> bool:
         if not self._usable(inst):
-            return
+            return True
         try:
             await asyncio.wait_for(inst.driver.release_held_inputs(), timeout=_RELEASE_INPUTS_TIMEOUT_SECONDS)
+            return True
         except Exception:
             logger.warning("release_held_inputs failed for %s", inst.owner.key, exc_info=True)
             inst.poisoned = True
             self._begin_close(slot, inst)
+            return False
 
-    async def close(self, key: OwnerKey) -> bool:
+    async def close(self, key: OwnerKey, *, drop_takeover: bool = False) -> bool:
         """Close every helper instance *key* holds; raises ``ComputerError('unavailable')`` if kill fails."""
         self._bind_loop()
+        if drop_takeover and len(key) >= 2 and key[1] != "session":
+            self._takeovers.pop(key, None)
         slot = self._slots.get(key)
         targets = {inst for inst in self._quota if inst.owner.key == key}
         if slot is not None:
@@ -465,16 +476,12 @@ class ComputerRegistry:
         reason: str | None = None
         cleanup_error: ComputerError | None = None
         try:
-            # Never queue an ordinary release_held_inputs RPC ahead of close()/cancel/shutdown:
-            # the driver's own close() sends cancel-first when any RPC is unsettled and native shutdown/Drop
-            # releases held inputs cleanly on exit.
             await self._await_bounded(inst.driver.close(), self.config.close_timeout, inst)
             if inst.driver.is_open:
                 reason = "close() returned with driver still open"
         except ComputerError as exc:
             if not inst.driver.is_open:
-                # Process is confirmed dead, so quota/lease MUST be released, while propagating cleanup failure!
-                cleanup_error = exc
+                cleanup_error = exc  # Process is dead: release lease while propagating cleanup failure.
             else:
                 reason = repr(exc)
         except _DeadlineExceeded:

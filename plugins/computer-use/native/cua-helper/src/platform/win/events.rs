@@ -10,8 +10,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
-    EVENT_OBJECT_REORDER, EVENT_OBJECT_VALUECHANGE, MSG, PM_NOREMOVE, PeekMessageW,
-    WINEVENT_OUTOFCONTEXT,
+    EVENT_OBJECT_REORDER, EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_VALUECHANGE, MSG, PM_NOREMOVE,
+    PeekMessageW, WINEVENT_OUTOFCONTEXT,
 };
 
 #[derive(Default)]
@@ -28,7 +28,10 @@ impl Changes {
             || self.names.len() >= 256
         {
             self.reset = true;
-        } else if event == EVENT_OBJECT_NAMECHANGE || event == EVENT_OBJECT_VALUECHANGE {
+        } else if event == EVENT_OBJECT_NAMECHANGE
+            || event == EVENT_OBJECT_VALUECHANGE
+            || event == EVENT_OBJECT_STATECHANGE
+        {
             self.names.insert(id);
         }
     }
@@ -143,7 +146,9 @@ mod tests {
         let mut events = Changes::default();
         events.record(EVENT_OBJECT_NAMECHANGE, 42);
         events.record(EVENT_OBJECT_NAMECHANGE, 42);
-        assert_eq!(events.names.len(), 1);
+        events.record(EVENT_OBJECT_STATECHANGE, 99);
+        assert_eq!(events.names.len(), 2);
+        assert!(events.names.contains(&99));
         assert!(!events.reset);
         events.record(EVENT_OBJECT_CREATE, 42);
         assert!(events.reset);

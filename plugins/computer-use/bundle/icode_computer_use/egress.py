@@ -42,17 +42,26 @@ def token_units(text: str) -> int:
     return len(text) * 25 + sum(map(len, _CJK_RUN_RE.findall(text))) * 35
 
 
+def _clip(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    return "…" if limit == 1 else text[: limit - 1] + "…"
+
+
 def _fit(render: Callable[[int], str], max_chars: int, max_tokens: int, *, floor: int) -> str:
     if max_tokens <= 0:
         return render(max_chars)
     ceiling = int(max_tokens * 100 * _TOKEN_SAFETY)
-    chars = max(floor, max_chars)
+    effective_floor = min(floor, max(0, max_chars))
+    chars = max(effective_floor, max_chars)
     while True:
         text = render(chars)
         units = token_units(text)
-        if units <= ceiling or chars <= floor:
+        if units <= ceiling or chars <= effective_floor:
             return text
-        chars = max(floor, int(chars * ceiling / units * 0.95))
+        chars = max(effective_floor, int(chars * ceiling / units * 0.95))
 
 
 def sanitize_text(text: str, *, single_line: bool = False, redact_secrets: bool = True) -> str:
@@ -69,9 +78,7 @@ def sanitize_text(text: str, *, single_line: bool = False, redact_secrets: bool 
 def sanitize_error(message: str, *, max_chars: int = 400) -> str:
     """Sanitize and bound any error text before surfacing it to the model as ``ToolError``."""
     clean = sanitize_text(message, single_line=True, redact_secrets=True)
-    if len(clean) > max_chars:
-        return clean[: max(1, max_chars - 1)] + "…"
-    return clean
+    return _clip(clean, max_chars)
 
 
 def _one(text: str, limit: int, *, quote: bool = False) -> str:
@@ -80,13 +87,15 @@ def _one(text: str, limit: int, *, quote: bool = False) -> str:
 
 
 def _take(lines: Sequence[str], cap: int) -> list[str]:
+    if cap <= 0:
+        return []
     out: list[str] = []
     used = 0
     for line in lines:
         cost = len(line) + bool(out)
         if out and used + cost > cap:
             break
-        out.append(line if cost <= cap else line[: max(1, cap - 1)] + "…")
+        out.append(line if cost <= cap else _clip(line, cap))
         used += cost
         if cost > cap:
             break
@@ -96,15 +105,30 @@ def _take(lines: Sequence[str], cap: int) -> list[str]:
 def truncate_head_tail(
     lines: Sequence[str], max_chars: int, *, hint: str = "narrow with app_id/window_id or scroll"
 ) -> str:
+    if max_chars <= 0:
+        return ""
     if len(full := "\n".join(lines)) <= max_chars:
         return full
-    usable = max(80, max_chars - 80)
-    head = _take(lines, int(usable * 0.8))
-    tail = list(reversed(_take(list(reversed(lines[len(head) :])), usable - int(usable * 0.8))))
+    note_reserve = len(f"... ({len(lines)} lines omitted; {hint}) ...") + 2
+    usable = max_chars - note_reserve
+    if usable < 20:
+        short_note = f"... ({len(lines)} lines omitted) ..."
+        if len(short_note) <= max_chars:
+            avail = max_chars - len(short_note) - 1
+            head = _take(lines, avail) if avail > 0 else []
+            omitted = len(lines) - len(head)
+            marker = f"... ({omitted} lines omitted) ..." if omitted else "... (lines shortened) ..."
+            return _clip("\n".join([*head, marker]) if head else marker, max_chars)
+        return _clip(full, max_chars)
+    head_cap = int(usable * 0.8)
+    head = _take(lines, head_cap)
+    head_len = sum(len(item) for item in head) + max(0, len(head) - 1)
+    tail_cap = usable - head_len
+    tail = list(reversed(_take(list(reversed(lines[len(head) :])), tail_cap))) if tail_cap > 0 else []
     omitted = len(lines) - len(head) - len(tail)
     note = f"{omitted} lines omitted" if omitted else "lines shortened"
     rendered = "\n".join([*head, f"... ({note}; {hint}) ...", *tail])
-    return rendered[: max(1, max_chars - 1)] + "…" if len(rendered) > max_chars else rendered
+    return _clip(rendered, max_chars)
 
 
 def _fmt_bounds(bounds: p.Bounds | None) -> str:
@@ -191,12 +215,14 @@ def render_view_section(state: p.DesktopState, *, max_chars: int = p.DEFAULT_VIE
             header = f"[VIEW] delta base={state.delta_from} reused={state.reused} hidden={omitted} unchanged labels. New refs only."
     budget = max_chars - len(header) - 1
     if budget <= 0:
-        return header[:max_chars]
+        return _clip(header, max_chars)
+    if not elements:
+        return f"{header}\n(empty)" if budget >= len("(empty)") else _clip(header, max_chars)
     rows = [(_render_element(el), el.changed or "focused" in el.states) for el in elements]
     if sum(len(row) + 1 for row, _ in rows) > budget + 1:
         rows.sort(key=lambda row: not row[1])
-    body = truncate_head_tail([row for row, _ in rows], budget) if rows else "(empty)"
-    return f"{header}\n{body[:budget]}"
+    body = truncate_head_tail([row for row, _ in rows], budget)
+    return f"{header}\n{body}"
 
 
 def render_app_list(outcome: p.AppListOutcome, max_tokens: int) -> str:
@@ -365,15 +391,14 @@ def render_clipboard_outcome(outcome: p.ClipboardOutcome, max_tokens: int) -> st
     hdr = f"[CLIPBOARD] action=read chars={len(clean)}{suffix}"
     if not clean:
         return f"{hdr}\n(empty)"
-    return _fit(
-        lambda chars: (
-            f"{hdr}\n{clean[: max(64, chars - len(hdr) - 1)]}"
-            + ("…" if len(clean) > max(64, chars - len(hdr) - 1) else "")
-        ),
-        4000,
-        max_tokens,
-        floor=120,
-    )
+
+    def _render_clip(chars: int) -> str:
+        budget = chars - len(hdr) - 1
+        if budget <= 0:
+            return _clip(hdr, chars)
+        return f"{hdr}\n{_clip(clean, budget)}"
+
+    return _fit(_render_clip, 4000, max_tokens, floor=64)
 
 
 def render_timing(text: str, operation_ms: int, elapsed_ms: int, wall_time: str) -> str:

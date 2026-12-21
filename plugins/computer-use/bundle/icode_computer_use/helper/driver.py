@@ -37,11 +37,13 @@ from ..protocol import (
     ObserveRequest,
     ScreenshotOutcome,
     WaitRequest,
+    normalize_window_id,
 )
 from ._wire import (
     MAX_SCREENSHOT_BYTES,
     decode_screenshot_sync,
     delta_base,
+    is_disconnect_error,
     observe_params,
     parse_app,
     parse_batch,
@@ -57,9 +59,6 @@ from .process import ChildProcess, discover_helper, spawn_helper
 logger = logging.getLogger(__name__)
 
 MAX_RPC_LINE_BYTES = 32 * 1024 * 1024  # 32 MiB ceiling per JSONL reply frame
-# Only IO-control methods handled directly by the helper's IO thread (never queued on worker)
-# are exempt from closing rejection and unsettled-worker tracking. ``release_held_inputs`` runs
-# on the worker thread and MUST be tracked as an unsettled RPC!
 _IO_CONTROL_METHODS: frozenset[str] = frozenset({"cancel", "shutdown"})
 
 __all__ = ["MAX_RPC_LINE_BYTES", "MAX_SCREENSHOT_BYTES", "HelperDriver"]
@@ -257,9 +256,10 @@ class HelperDriver:
                 except UnicodeDecodeError, json.JSONDecodeError:
                     logger.warning("Ignoring malformed JSON line from CUA helper (pid=%d)", proc.pid)
                     continue
-                if not isinstance(msg, dict) or "id" not in msg:
+                if not isinstance(msg, dict) or type(msg.get("id")) is not int:
+                    logger.warning("Ignoring malformed RPC message from CUA helper (pid=%d)", proc.pid)
                     continue
-                req_id = int(msg["id"])
+                req_id = msg["id"]
                 with self._pending_lock:
                     fut = self._pending.pop(req_id, None)
                     self._unsettled_rpcs.discard(req_id)
@@ -398,7 +398,10 @@ class HelperDriver:
                 bounds = Bounds(shot.origin_x, shot.origin_y, shot.width, shot.height)
                 frame = Frame(secrets.token_hex(6), bounds, shot.zoom)
         state = self._publish(res, frame=frame)
-        if frame and (not state.target_window_id or request.window_id and request.window_id != state.target_window_id):
+        req_win = normalize_window_id(request.window_id)
+        if frame and (
+            not state.target_window_id or (req_win and req_win != normalize_window_id(state.target_window_id))
+        ):
             self._state = None
             self._view_id = ""
             raise ComputerError("stale_ref", "Screenshot window changed. Observe the target again.")
@@ -421,8 +424,8 @@ class HelperDriver:
                 "allow_elevated": self._config.allow_elevated,
             },
         )
-        state = self._publish(res, baseline=baseline)
-        return parse_batch(res, state, steps)
+        outcome = parse_batch(res, DesktopState(), steps)
+        return replace(outcome, state=self._publish(res, baseline=baseline))
 
     async def app(
         self,
@@ -536,15 +539,9 @@ class HelperDriver:
                         "Desktop helper exited without confirming clean shutdown/input release.",
                     )
             except ComputerError as exc:
-                # Preserve explicit native shutdown/release failures; ignore expected disconnect errors.
-                if (
-                    "disconnected" not in exc.message.lower()
-                    and "closed" not in exc.message.lower()
-                    and "not running" not in exc.message.lower()
-                ):
+                if not is_disconnect_error(exc.message):
                     shutdown_cleanup_err = ComputerError(
-                        exc.code,
-                        f"Desktop helper exited, but shutdown cleanup failed: {exc.message}",
+                        exc.code, f"Desktop helper exited, but shutdown cleanup failed: {exc.message}"
                     )
             except TimeoutError, OSError:
                 logger.debug("Graceful shutdown RPC timed out or pipe closed for CUA helper (pid=%d)", proc.pid)

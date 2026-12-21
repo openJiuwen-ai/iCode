@@ -126,6 +126,30 @@ def test_hotkey_canonicalization_blocks_dangerous_combos() -> None:
             check_steps_policy(steps, cfg)
         assert exc.value.code == "blocked", f"Expected {dangerous!r} to be blocked"
 
+    # All 8 input.rs::parse_vk alias pairs canonicalize identically in Python policy.
+    alias_cfg = ComputerConfig.from_env(
+        {
+            "ICODE_CUA_BLOCKED_HOTKEYS": (
+                "ctrl+enter,ctrl+backspace,ctrl+pageup,ctrl+pagedown,alt+left,alt+right,alt+up,alt+down"
+            )
+        }
+    )
+    for alias_combo, canonical in (
+        ("ctrl+return", "ctrl+enter"),
+        ("ctrl+bs", "ctrl+backspace"),
+        ("ctrl+pgup", "ctrl+pageup"),
+        ("ctrl+pgdn", "ctrl+pagedown"),
+        ("alt+arrowleft", "alt+left"),
+        ("alt+arrowright", "alt+right"),
+        ("alt+arrowup", "alt+up"),
+        ("alt+arrowdown", "alt+down"),
+    ):
+        assert canonicalize_hotkey(alias_combo) == canonical
+        steps = validate_steps([{"op": "hotkey", "key": alias_combo}])
+        with pytest.raises(ComputerError) as exc_alias:
+            check_steps_policy(steps, alias_cfg)
+        assert exc_alias.value.code == "blocked", f"Expected alias {alias_combo!r} to be blocked"
+
 
 def test_honest_block_system_input_never_exempts_scroll_or_raw_coords() -> None:
     """Directly prevents DSH's Windows scroll bypass bug."""

@@ -385,7 +385,11 @@ async def test_capture_failure_preserves_receipt(tmp_path: Path) -> None:
             return replace(
                 outcome,
                 state=replace(
-                    outcome.state, elements=(*outcome.state.elements, p.UiElement("e99", "text", "Submitted 42"))
+                    outcome.state,
+                    elements=(
+                        *outcome.state.elements,
+                        p.UiElement("e99", "text", "Submitted 42", bounds=p.Bounds(10, 20, 120, 24)),
+                    ),
                 ),
             )
 
@@ -424,4 +428,364 @@ async def test_matched_window_is_used_for_screenshot(tmp_path: Path) -> None:
     )
     result = await computer_act(ctx, [{"op": "wait_text", "window_id": "B", "text": "Submit"}], screenshot=True)
     assert "[SCREENSHOT]" in result and "target=B" in result
+    await computer_close(ctx)
+
+
+async def test_explicit_none_helper_and_expect_ref_view_id_validation(tmp_path: Path) -> None:
+    # Explicit helper=None in ctx.inputs fails cleanly with ToolError (not TypeError).
+    none_ctx = ToolContext.for_testing(
+        tmp_path,
+        session_id="s-none",
+        binding_id="b1",
+        inputs={"helper": None},
+    )
+    with pytest.raises(ToolError) as err:
+        await computer_list_apps(none_ctx)
+    assert err.value.code == "unavailable"
+
+    # Non-ref step + expect with ref MUST validate view_id (accept current, reject missing/stale).
+    driver = FakeDriver()
+    driver._state = replace(
+        driver._state,
+        target_window_id="w:1001",
+        view_id="v-cur",
+        elements=(p.UiElement("e1", "edit", "Name", value="Ada", patterns=("value",), window_id="w:1001"),),
+    )
+    configure_driver_factory(lambda *_: driver, ComputerConfig(lease_dir=str(tmp_path / "lease-vid")))
+    ctx = ToolContext.for_testing(tmp_path, data_dir=tmp_path / "data", session_id="s-vid", invocation_type="turn")
+    await computer_list_apps(ctx)
+    # Missing or stale view_id with expect ref MUST be rejected.
+    for bad_vid in ("", "v-stale"):
+        with pytest.raises(ToolError) as vid_err:
+            await computer_act(
+                ctx,
+                [{"op": "wait", "timeout_ms": 50}],
+                expect=[{"role": "edit", "ref": "e1", "value": "Ada"}],
+                view_id=bad_vid,
+            )
+        assert vid_err.value.code == "blocked"
+    # Current view_id is accepted even when steps has no refs.
+    res = await computer_act(
+        ctx,
+        [{"op": "wait", "timeout_ms": 50}],
+        expect=[{"role": "edit", "ref": "e1", "value": "Ada"}],
+        view_id="v-cur",
+    )
+    assert "ok=1/1" in res
+    await computer_close(ctx)
+
+
+async def test_uncertain_human_takeover_latches_yield_input_and_emits_takeover_hint(tmp_path: Path) -> None:
+    class _UncertainTakeoverDriver(FakeDriver):
+        async def act(self, steps: object, **kwargs: object) -> p.ActionOutcome:
+            return p.ActionOutcome(
+                state=self._state,
+                steps=(p.StepReport(1, "type", "uncertain", detail="User moved mouse", error_code="human_takeover"),),
+                stop_reason="human_takeover",
+                total_steps=1,
+            )
+
+    drv = _UncertainTakeoverDriver()
+    configure_driver_factory(lambda *_: drv, ComputerConfig(lease_dir=str(tmp_path / "lease-ut")))
+    ctx = ToolContext.for_testing(
+        tmp_path, data_dir=tmp_path / "data", session_id="s-ut", invocation_type="turn", invocation_id="turn-ut"
+    )
+    out = await computer_act(ctx, [{"op": "type", "ref": "e1", "text": "hello"}])
+    assert "uncertain" in out and "human_takeover" in out and "End this turn now" in out
+    with pytest.raises(ToolError) as blocked:
+        await computer_act(ctx, [{"op": "click", "ref": "e2"}])
+    assert blocked.value.code == "human_takeover"
+    await computer_close(ctx)
+
+
+async def test_zero_size_label_and_truncated_sample_never_verify_new_text(tmp_path: Path) -> None:
+    class _BoundsDriver(FakeDriver):
+        after_bounds: p.Bounds | None = p.Bounds(10, 20, 120, 24)
+
+        async def act(self, steps, **kwargs):
+            outcome = await super().act(steps, **kwargs)
+            after_label = p.UiElement("e99", "text", "Submitted 42", bounds=self.after_bounds, window_id="w:1001")
+            non_labels = tuple(e for e in outcome.state.elements if e.role != "text")
+            return replace(outcome, state=replace(outcome.state, elements=(*non_labels, after_label)))
+
+    driver = _BoundsDriver()
+    configure_driver_factory(lambda *_: driver, ComputerConfig(lease_dir=str(tmp_path / "lease-lbl")))
+    ctx = ToolContext.for_testing(tmp_path, data_dir=tmp_path / "data", session_id="s-lbl", invocation_type="turn")
+    await computer_list_apps(ctx)
+
+    # 1. Truncated sample (e.g. bounds COM read failure) rejects pre-dispatch with 0 driver calls.
+    driver._state = replace(driver._state, target_window_id="w:1001", truncated_elements=1)
+    with pytest.raises(ToolError) as trunc_err:
+        await computer_act(ctx, [{"op": "click", "ref": "e2"}], expect=[{"role": "text", "new_text": "Submitted "}])
+    assert trunc_err.value.code == "blocked"
+    assert not driver.act_calls
+
+    # 2. Zero-size (0x0) pre-existing text label kept with bounds=None on sample 1, sized on sample 2
+    #    -> new_text returns checks=unchanged (effect=unknown), NEVER checks_verified.
+    zero_label = p.UiElement("e9", "text", "Submitted 42", bounds=None, window_id="w:1001")
+    driver._state = replace(
+        driver._state,
+        target_window_id="w:1001",
+        truncated_elements=0,
+        elements=(*driver._state.elements, zero_label),
+    )
+    out = await computer_act(ctx, [{"op": "click", "ref": "e2"}], expect=[{"role": "text", "new_text": "Submitted "}])
+    assert "checks=unchanged" in out and "effect=unknown" in out and "checks_verified" not in out
+
+    # 3. Absent in before + newly-appearing 0x0 (bounds=None) label in after
+    #    -> new_text returns checks=missing (effect=unknown), NEVER checks_verified.
+    driver.after_bounds = None
+    driver._state = replace(
+        driver._state,
+        target_window_id="w:1001",
+        truncated_elements=0,
+        elements=tuple(e for e in driver._state.elements if e.role != "text"),
+    )
+    out_hidden = await computer_act(
+        ctx, [{"op": "click", "ref": "e2"}], expect=[{"role": "text", "new_text": "Submitted "}]
+    )
+    assert "checks=missing" in out_hidden and "effect=unknown" in out_hidden and "checks_verified" not in out_hidden
+    await computer_close(ctx)
+
+
+async def test_cross_window_expect_rejected_before_dispatch(tmp_path: Path) -> None:
+    class _WindowDriver(FakeDriver):
+        async def act(self, steps, **kwargs):
+            outcome = await super().act(steps, **kwargs)
+            receipt = p.UiElement("e99", "text", "Submitted 7", bounds=p.Bounds(10, 20, 120, 24), window_id="w:1001")
+            return replace(
+                outcome,
+                state=replace(
+                    outcome.state,
+                    target_window_id="w:1001",
+                    elements=(*outcome.state.elements, receipt),
+                ),
+            )
+
+    driver = _WindowDriver()
+    win_a = p.WindowInfo(
+        window_id="w:1001",
+        app_id="demo_app",
+        pid=4242,
+        title="Window A",
+        process_name="demo_app.exe",
+        process_create_time=999999,
+        bounds=p.Bounds(100, 100, 800, 600),
+        is_active=True,
+    )
+    win_b = p.WindowInfo(
+        window_id="w:2002",
+        app_id="other_app",
+        pid=5252,
+        title="Window B",
+        process_name="other_app.exe",
+        process_create_time=888888,
+        bounds=p.Bounds(200, 200, 800, 600),
+    )
+    driver._state = replace(driver._state, target_window_id="w:1001", active_window=win_a, windows=(win_a, win_b))
+    configure_driver_factory(lambda *_: driver, ComputerConfig(lease_dir=str(tmp_path / "lease-cw")))
+    ctx = ToolContext.for_testing(tmp_path, data_dir=tmp_path / "data", session_id="s-cw", invocation_type="turn")
+    await computer_list_apps(ctx)
+
+    expect: list[p.Expectation] = [{"role": "text", "new_text": "Submitted"}]
+
+    # 1. Observe A -> [click(A), wait_text(window_id="w:2002")] + expect -> blocked pre-dispatch, 0 driver calls.
+    with pytest.raises(ToolError, match="baseline for the target window") as cross_win:
+        await computer_act(
+            ctx,
+            [{"op": "click", "ref": "e2"}, {"op": "wait_text", "window_id": "w:2002", "text": "Submitted"}],
+            expect=expect,
+        )
+    assert cross_win.value.code == "blocked"
+    assert len(driver.act_calls) == 0
+
+    # 4. Cross-window app_id mismatch, path-form app_id, or cross-window focus with expect -> blocked, 0 driver calls.
+    for bad_steps in (
+        [{"op": "click", "ref": "e2"}, {"op": "wait_text", "app_id": "other_app", "text": "Submitted"}],
+        [{"op": "click", "ref": "e2"}, {"op": "wait_text", "app_id": "OTHER_APP.EXE", "text": "Submitted"}],
+        [{"op": "click", "ref": "e2"}, {"op": "wait_text", "app_id": r"C:\Apps\demo_app.exe", "text": "Submitted"}],
+        [{"op": "click", "ref": "e2"}, {"op": "wait_text", "app_id": "/usr/bin/demo_app", "text": "Submitted"}],
+        [{"op": "focus", "window_id": "w:2002"}],
+        [{"op": "focus", "app_id": "other_app"}],
+    ):
+        with pytest.raises(ToolError, match="baseline for the target window") as err:
+            await computer_act(ctx, bad_steps, expect=expect)
+        assert err.value.code == "blocked"
+    assert len(driver.act_calls) == 0
+
+    # 2. Same-window control (window_id="W:1001" normalized & unique same app_id with .EXE suffix) -> executes & verifies.
+    same_win = await computer_act(
+        ctx,
+        [{"op": "click", "ref": "e2"}, {"op": "wait_text", "window_id": "W:1001", "text": "Submit"}],
+        expect=expect,
+    )
+    assert "checks=verified" in same_win and "effect=checks_verified" in same_win
+    same_app = await computer_act(
+        ctx,
+        [{"op": "click", "ref": "e2"}, {"op": "wait_text", "app_id": "DEMO_APP.EXE", "text": "Submit"}],
+        expect=expect,
+    )
+    assert "checks=verified" in same_app and "effect=checks_verified" in same_app
+    assert len(driver.act_calls) == 2
+
+    # 5. Two windows of the same app (demo_app): app_id without window_id is ambiguous and rejected pre-dispatch (0 new calls),
+    #    while passing explicit window_id="w:1001" disambiguates and executes cleanly.
+    win_a_sibling = p.WindowInfo(
+        window_id="w:1003",
+        app_id="demo_app",
+        pid=4243,
+        title="Window A Sibling",
+        process_name="demo_app.exe",
+        process_create_time=999998,
+        bounds=p.Bounds(300, 300, 800, 600),
+    )
+    driver._state = replace(driver._state, windows=(win_a_sibling, win_a, win_b))
+    with pytest.raises(ToolError, match="baseline for the target window") as ambig:
+        await computer_act(
+            ctx,
+            [{"op": "click", "ref": "e2"}, {"op": "wait_text", "app_id": "demo_app", "text": "Submit"}],
+            expect=expect,
+        )
+    assert ambig.value.code == "blocked"
+    assert len(driver.act_calls) == 2
+    disambiguated = await computer_act(
+        ctx,
+        [
+            {"op": "click", "ref": "e2"},
+            {"op": "wait_text", "app_id": "demo_app", "window_id": "w:1001", "text": "Submit"},
+        ],
+        expect=expect,
+    )
+    assert "checks=verified" in disambiguated and len(driver.act_calls) == 3
+
+    # 6. Checkpoint batch (auto-generated expect) with a cross-window step -> rejected pre-dispatch (0 new calls).
+    driver._state = replace(driver._state, view_id="v-cp", windows=(win_a, win_b))
+    for cp_steps in (
+        [
+            {"op": "click", "ref": "e2", "window_id": "w:2002"},
+            {"op": "type", "ref": "e1", "text": "Ada", "clear": True},
+        ],
+        [
+            {"op": "click", "ref": "e2", "app_id": "other_app"},
+            {"op": "type", "ref": "e1", "text": "Ada", "clear": True},
+        ],
+    ):
+        with pytest.raises(ToolError, match="baseline for the target window") as cp_err:
+            await computer_act(ctx, cp_steps, checkpoint="Ready", view_id="v-cp")
+        assert cp_err.value.code == "blocked"
+    assert len(driver.act_calls) == 3
+
+    # 3. Cross-window wait_text WITHOUT expect still executes and succeeds.
+    no_expect = await computer_act(ctx, [{"op": "wait_text", "window_id": "w:2002", "text": "Submit"}])
+    assert "ok=1/1" in no_expect
+    assert len(driver.act_calls) == 4
+    await computer_close(ctx)
+
+
+async def test_multi_window_same_app_pinned_steps_and_non_ref_expect_verifiability(tmp_path: Path) -> None:
+    class _VerifyDriver(FakeDriver):
+        async def act(self, steps, **kwargs):
+            outcome = await super().act(steps, **kwargs)
+            receipt = p.UiElement("e99", "text", "Submitted 9", bounds=p.Bounds(10, 20, 120, 24), window_id="w:1001")
+            created = p.UiElement(
+                "e98",
+                "edit",
+                "FutureField",
+                value="created",
+                bounds=p.Bounds(10, 50, 120, 24),
+                window_id="w:1001",
+                patterns=("value",),
+            )
+            return replace(
+                outcome,
+                state=replace(
+                    outcome.state,
+                    target_window_id="w:1001",
+                    elements=(*outcome.state.elements, receipt, created),
+                ),
+            )
+
+    driver = _VerifyDriver()
+    win_1 = p.WindowInfo(
+        window_id="w:1001",
+        app_id="notepad",
+        pid=4242,
+        title="Note 1",
+        process_name="notepad.exe",
+        process_create_time=999999,
+        bounds=p.Bounds(100, 100, 800, 600),
+        is_active=True,
+    )
+    win_2 = p.WindowInfo(
+        window_id="w:1002",
+        app_id="notepad",
+        pid=4243,
+        title="Note 2",
+        process_name="notepad.exe",
+        process_create_time=999998,
+        bounds=p.Bounds(200, 200, 800, 600),
+    )
+    elements = (
+        *driver._state.elements,
+        p.UiElement(
+            "e3", "edit", "Secret", value="[PASSWORD]", states=("password",), patterns=("value",), window_id="w:1001"
+        ),
+        p.UiElement("e4", "edit", "PlainNoValue", value="", patterns=(), window_id="w:1001"),
+        p.UiElement("e5", "checkbox", "ReadonlyBox", patterns=(), window_id="w:1001"),
+    )
+    driver._state = replace(
+        driver._state,
+        target_window_id="w:1001",
+        view_id="v-multi",
+        active_window=win_1,
+        windows=(win_1, win_2),
+        elements=elements,
+        frame=p.Frame("frame1", p.Bounds(100, 100, 800, 600), 1),
+    )
+    configure_driver_factory(lambda *_: driver, ComputerConfig(lease_dir=str(tmp_path / "lease-mv")))
+    ctx = ToolContext.for_testing(tmp_path, data_dir=tmp_path / "data", session_id="s-mv", invocation_type="turn")
+    await computer_list_apps(ctx)
+
+    expect: list[p.Expectation] = [{"role": "text", "new_text": "Submitted"}]
+
+    # 1. Two notepad windows: pinned ref click and global-input coordinate click with app_id="notepad" SUCCEED.
+    ref_ok = await computer_act(ctx, [{"op": "click", "ref": "e2", "app_id": "notepad"}], expect=expect)
+    assert "checks=verified" in ref_ok and len(driver.act_calls) == 1
+
+    driver._state = replace(driver._state, frame=p.Frame("frame2", p.Bounds(100, 100, 800, 600), 1))
+    coord_ok = await computer_act(
+        ctx, [{"op": "click", "x": 100, "y": 100, "app_id": "notepad"}], frame_id="frame2", expect=expect
+    )
+    assert "checks=verified" in coord_ok and len(driver.act_calls) == 2
+    assert driver.act_calls[1][0][0].window_id == "w:1001"
+
+    # 2. Two notepad windows: unpinned wait_text(app_id="notepad") and focus(app_id="notepad") + expect STILL block.
+    for ambig_steps in (
+        [{"op": "click", "ref": "e2"}, {"op": "wait_text", "app_id": "notepad", "text": "Submit"}],
+        [{"op": "focus", "app_id": "notepad"}],
+    ):
+        with pytest.raises(ToolError, match="baseline for the target window") as err:
+            await computer_act(ctx, ambig_steps, expect=expect)
+        assert err.value.code == "blocked"
+    assert len(driver.act_calls) == 2
+
+    # 3. Non-ref expect matching existing password / non-value / non-toggle controls rejected pre-dispatch (0 new calls).
+    for uncheckable in (
+        [{"role": "edit", "name": "Secret", "value": "123"}],
+        [{"role": "edit", "name": "PlainNoValue", "value": "abc"}],
+        [{"role": "checkbox", "name": "ReadonlyBox", "checked": True}],
+        [{"role": "edit", "ref": "e1", "value": ""}, {"role": "edit", "name": "Secret", "value": "123"}],
+    ):
+        with pytest.raises(ToolError) as err:
+            await computer_act(ctx, [{"op": "click", "ref": "e2"}], expect=uncheckable, view_id="v-multi")
+        assert err.value.code == "blocked"
+    assert len(driver.act_calls) == 2
+
+    # 4. Non-ref expect with 0 matches in before (to-be-created control) still dispatches and verifies.
+    created_ok = await computer_act(
+        ctx,
+        [{"op": "click", "ref": "e2"}],
+        expect=[{"role": "edit", "name": "FutureField", "value": "created"}],
+    )
+    assert "checks=verified" in created_ok and len(driver.act_calls) == 3
     await computer_close(ctx)

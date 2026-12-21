@@ -15,6 +15,7 @@ import base64
 import csv
 import hashlib
 import io
+import os
 import platform
 import shutil
 import stat
@@ -35,6 +36,8 @@ def detect_wheel_platform_tag() -> str:
     if sys.platform == "win32":
         if machine in {"arm64", "aarch64"}:
             return "win_arm64"
+        if machine in {"x86", "i386", "i686"} or sys.maxsize <= 2**32:
+            return "win32"
         return "win_amd64"
     if sys.platform == "darwin":
         arch = "arm64" if machine in {"arm64", "aarch64"} else "x86_64"
@@ -80,8 +83,9 @@ def repack_wheel_with_helper(
     with zipfile.ZipFile(pure_wheel, "r") as zin, zipfile.ZipFile(out_wheel, "w", zipfile.ZIP_DEFLATED) as zout:
         for info in zin.infolist():
             name = info.filename
-            if name.endswith(".dist-info/RECORD"):
-                record_arcname = name
+            if name.endswith(".dist-info/RECORD") or name.startswith("icode_computer_use/bin/"):
+                if name.endswith(".dist-info/RECORD"):
+                    record_arcname = name
                 continue
             data = zin.read(name)
             if name.endswith(".dist-info/WHEEL"):
@@ -124,10 +128,13 @@ def _resolve_helper_path(explicit: str, build_rust: bool) -> Path:
             raise FileNotFoundError(f"Helper binary not found: {path}")
         return path
     manifest = PKG_ROOT / "native" / "cua-helper" / "Cargo.toml"
-    release_bin = PKG_ROOT / "native" / "cua-helper" / "target" / "release" / DEFAULT_HELPER_NAME
+    env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    target_dir = Path(env_target).expanduser().resolve() if env_target else manifest.parent / "target"
+    release_bin = target_dir / "release" / DEFAULT_HELPER_NAME
     if build_rust:
+        cmd = ["cargo", "build", "--release", "--locked", "--manifest-path", str(manifest)]
         subprocess.run(
-            ["cargo", "build", "--release", "--manifest-path", str(manifest)],
+            cmd,
             stdin=subprocess.DEVNULL,
             check=True,
         )

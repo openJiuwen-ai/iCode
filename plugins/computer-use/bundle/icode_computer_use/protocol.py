@@ -351,17 +351,11 @@ class ComputerDriver(Protocol):
 
     async def wait(self, request: WaitRequest) -> ActionOutcome: ...
 
-    async def release_held_inputs(self) -> None:
-        """Idempotently release any modifier keys or mouse buttons held by automation."""
-        ...
+    async def release_held_inputs(self) -> None: ...  # Idempotently release held modifiers/buttons.
 
-    async def close(self) -> None:
-        """Release held inputs and gracefully shut down the helper."""
-        ...
+    async def close(self) -> None: ...  # Release held inputs and gracefully shut down the helper.
 
-    def terminate_sync(self) -> None:
-        """Force-kill the helper process tree synchronously; safe before start, twice, and at exit."""
-        ...
+    def terminate_sync(self) -> None: ...  # Force-kill helper process tree synchronously.
 
 
 def normalize_ref(raw: str) -> str:
@@ -370,6 +364,11 @@ def normalize_ref(raw: str) -> str:
     if (match := _REF_RE.fullmatch(text)) is None:
         raise ComputerError("bad_request", f"Invalid UI ref {raw!r}; pass a short ref from [VIEW] such as 'e12'.")
     return f"e{match.group(1)}"
+
+
+def normalize_window_id(raw: str) -> str:
+    clean = raw.strip()
+    return clean.lower() if clean.lower().startswith("w:") else clean
 
 
 def normalize_hotkey(raw: str) -> str:
@@ -424,7 +423,7 @@ def validate_observe_request(
         region=Bounds(*region) if region else None,
         mode=mode,
         app_id=app_id.strip(),
-        window_id=window_id.strip(),
+        window_id=normalize_window_id(window_id),
         max_depth=max(1, min(MAX_MAX_DEPTH, max_depth)),
         max_elements=max(10, min(300, max_elements)),
         max_chars=max(400, min(12000, max_chars)),
@@ -445,7 +444,7 @@ def validate_wait_request(
     if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int):
         raise ComputerError("bad_request", "timeout_ms must be an integer.")
     clean_app = app_id.strip()
-    clean_win = window_id.strip()
+    clean_win = normalize_window_id(window_id)
     clean_text = text.strip()
     if until == "window" and not (clean_app or clean_win):
         raise ComputerError("bad_request", "wait until='window' requires app_id or window_id.")
@@ -465,7 +464,9 @@ def _is_step_op(raw: str) -> TypeGuard[StepOp]:
     return raw in get_args(StepOp)
 
 
-def validate_steps(steps: Sequence[ActionStep], *, view_id: str = "") -> tuple[NormalizedStep, ...]:
+def validate_steps(
+    steps: Sequence[ActionStep], *, view_id: str = "", allow_view_id: bool = False
+) -> tuple[NormalizedStep, ...]:
     """A batch can consume refs from exactly one published view."""
     if not isinstance(view_id, str):
         raise ComputerError("bad_request", "view_id must be a string.")
@@ -505,7 +506,8 @@ def validate_steps(steps: Sequence[ActionStep], *, view_id: str = "") -> tuple[N
         y = _finite_coord(raw.get("y"), "y", idx)
         to_x = _finite_coord(raw.get("to_x"), "to_x", idx)
         to_y = _finite_coord(raw.get("to_y"), "to_y", idx)
-        text = str(raw.get("text") or "")
+        raw_text = raw.get("text")
+        text = "" if raw_text is None else str(raw_text)
         key_raw = str(raw.get("key") or "").strip()
         key = normalize_hotkey(key_raw) if key_raw else ""
         if "amount" in raw and op != "scroll":
@@ -519,24 +521,20 @@ def validate_steps(steps: Sequence[ActionStep], *, view_id: str = "") -> tuple[N
         if not isinstance(clear, bool):
             raise ComputerError("bad_request", f"step[{idx}] clear must be a boolean.")
         app_id = str(raw.get("app_id") or "").strip()
-        window_id = str(raw.get("window_id") or "").strip()
+        window_id = normalize_window_id(str(raw.get("window_id") or ""))
 
         uses_xy = op in {"click", "double_click", "right_click", "move", "drag", "scroll"} and not ref
         if not uses_xy:
-            x = None
-            y = None
+            x = y = None
         if op != "drag":
-            to_x = None
-            to_y = None
+            to_x = to_y = None
         has_xy = x is not None and y is not None
         if uses_xy and (x is None) != (y is None):
             raise ComputerError("bad_request", f"step[{idx}] ({op}) must pass both x and y together.")
         if op == "drag" and (to_x is None) != (to_y is None):
             raise ComputerError("bad_request", f"step[{idx}] ({op}) must pass both to_x and to_y together.")
-        if op in {"click", "double_click", "right_click"} and not (ref or has_xy):
+        if op in {"click", "double_click", "right_click", "move"} and not (ref or has_xy):
             raise ComputerError("bad_request", f"step[{idx}] ({op}) requires ref or (x, y).")
-        if op == "move" and not (ref or has_xy):
-            raise ComputerError("bad_request", f"step[{idx}] (move) requires ref or (x, y).")
         if op == "drag" and not (has_xy and to_x is not None and to_y is not None):
             raise ComputerError("bad_request", f"step[{idx}] (drag) requires x, y, to_x, and to_y.")
         checked = raw.get("checked")
@@ -552,8 +550,10 @@ def validate_steps(steps: Sequence[ActionStep], *, view_id: str = "") -> tuple[N
             raise ComputerError("bad_request", "All refs in a batch must use the same view_id.")
         view_id = view_id or step_view
         if op == "type":
-            if raw.get("text") is None:
+            if raw_text is None:
                 raise ComputerError("bad_request", f"step[{idx}] (type) requires text.")
+            if "\0" in text:
+                raise ComputerError("bad_request", f"step[{idx}] (type) text cannot contain NUL.")
             if len(text) > MAX_TYPE_CHARS:
                 raise ComputerError("bad_request", f"step[{idx}] (type) text exceeds {MAX_TYPE_CHARS} characters.")
         if op in {"key", "press", "hotkey", "scroll"} and ref:
@@ -567,10 +567,7 @@ def validate_steps(steps: Sequence[ActionStep], *, view_id: str = "") -> tuple[N
             if not text.strip():
                 raise ComputerError("bad_request", f"step[{idx}] (wait_text) requires non-empty text.")
             if ref:
-                raise ComputerError(
-                    "bad_request",
-                    f"step[{idx}] (wait_text) matches text across the window and does not accept ref.",
-                )
+                raise ComputerError("bad_request", f"step[{idx}] (wait_text) does not accept ref.")
         if op == "focus" and not (ref or app_id or window_id):
             raise ComputerError("bad_request", f"step[{idx}] (focus) requires ref, app_id, or window_id.")
         out.append(
@@ -595,6 +592,6 @@ def validate_steps(steps: Sequence[ActionStep], *, view_id: str = "") -> tuple[N
                 timeout_ms=timeout_ms,
             )
         )
-    if view_id and not any(s.ref for s in out):
+    if view_id and not allow_view_id and not any(s.ref for s in out):
         raise ComputerError("bad_request", "view_id requires a ref. Use frame_id for raw typing.")
     return tuple(replace(step, view_id=view_id) if step.ref else step for step in out)

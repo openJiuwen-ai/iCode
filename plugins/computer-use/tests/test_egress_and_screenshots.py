@@ -165,6 +165,57 @@ def test_clipboard_read_redacts_inline_secrets() -> None:
     assert "[REDACTED]" in rendered
 
 
+def test_egress_tight_budgets_never_overflow_or_emit_broken_empty_markers() -> None:
+    from icode_computer_use.egress import render_view_section, sanitize_error, truncate_head_tail
+
+    assert sanitize_error("abcdef", max_chars=0) == ""
+    assert sanitize_error("abcdef", max_chars=1) == "…"
+    assert len(sanitize_error("abcdef", max_chars=3)) <= 3
+
+    lines = [f"line-{i:03d}-payload-content" for i in range(40)]
+    for cap in (0, 1, 10, 45, 100, 150):
+        out = truncate_head_tail(lines, cap)
+        assert len(out) <= cap, f"truncate_head_tail exceeded cap={cap}: len={len(out)}"
+    out_100 = truncate_head_tail(lines, 100)
+    assert "omitted" in out_100
+
+    # Empty view with 0 < budget < len('(empty)') must NOT output broken '(em'.
+    empty_state = DesktopState(platform="windows")
+    header_only = "[VIEW] (0 elements, screen coords, * = new/changed)"
+    for delta in (1, 2, 4, 6):
+        rendered = render_view_section(empty_state, max_chars=len(header_only) + delta)
+        assert "(em" not in rendered
+        assert len(rendered) <= len(header_only) + delta
+    full_empty = render_view_section(empty_state, max_chars=len(header_only) + 10)
+    assert full_empty.endswith("\n(empty)")
+
+    # Clipboard tight budget must never overshoot or add +1 ellipsis overflow.
+    clip = render_clipboard_outcome(ClipboardOutcome(action="read", text="A" * 5000), max_tokens=30)
+    assert token_units(clip) <= 30 * 100
+
+    # render_observe_outcome in screenshot & both modes with tight max_chars and max_tokens.
+    dense_state = DesktopState(
+        platform="windows",
+        elements=tuple(UiElement(ref=f"e{i}", role="button", name=f"Button {i}") for i in range(60)),
+    )
+    shot = ScreenshotOutcome(data=MINI_PNG, width=10, height=10)
+    shot_only = render_observe_outcome(
+        ObserveOutcome(state=dense_state, mode="screenshot", screenshot=shot, max_chars=120),
+        max_tokens=400,
+        screenshot_path=Path("C:/tmp/s.png"),
+    )
+    assert "[SCREENSHOT]" in shot_only and "[VIEW]" not in shot_only
+
+    both_tight = render_observe_outcome(
+        ObserveOutcome(state=dense_state, mode="both", screenshot=shot, max_chars=150),
+        max_tokens=300,
+        screenshot_path=Path("C:/tmp/s.png"),
+    )
+    assert "[SCREENSHOT]" in both_tight and "[VIEW]" in both_tight
+    view_part = both_tight[both_tight.index("[VIEW]") :]
+    assert len(view_part) <= 150
+
+
 async def test_save_screenshot_atomic_commit_prunes_and_rolls_back_on_cancel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

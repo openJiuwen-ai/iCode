@@ -14,6 +14,10 @@ use windows::Win32::Foundation::{
     BOOL, CloseHandle, FILETIME, GlobalFree, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FindClose, FindFirstFileW,
+    WIN32_FIND_DATAW,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
@@ -39,9 +43,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, PostMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    SetForegroundWindow, ShowWindow, ShowWindowAsync, WM_CLOSE, WindowFromPoint,
+    SetForegroundWindow, ShowWindowAsync, WM_CLOSE, WindowFromPoint,
 };
-use windows::core::PWSTR;
+use windows::core::{PCWSTR, PWSTR};
 
 use crate::protocol::{Bounds, DisplayInfo, HelperError, WindowInfo};
 
@@ -96,7 +100,7 @@ pub fn format_window_token(hwnd: HWND, pid: u32, process_create_time: u64) -> St
 /// Rejects bare HWND strings or tokens with missing PID/create_time (fail-closed).
 pub fn parse_window_token(window_id: &str) -> Option<(HWND, u32, u64)> {
     let mut parts = window_id.trim().split(':');
-    if parts.next()? != "w" {
+    if !parts.next()?.eq_ignore_ascii_case("w") {
         return None;
     }
     let hwnd_val = usize::from_str_radix(parts.next()?, 16).ok()?;
@@ -588,15 +592,15 @@ pub fn manage_hwnd(hwnd: HWND, action: &str, cancel: &AtomicBool) -> Result<(), 
         super::before_input(cancel)?;
         match action {
             "minimize" => {
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
                 Ok(())
             }
             "maximize" => {
-                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
                 Ok(())
             }
             "restore" => {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
                 Ok(())
             }
             "close" => {
@@ -611,6 +615,167 @@ pub fn manage_hwnd(hwnd: HWND, action: &str, cancel: &AtomicBool) -> Result<(), 
             )),
         }
     }
+}
+
+fn is_local_disk_absolute_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    path.is_absolute()
+        && matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        )
+}
+
+fn has_exe_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
+fn validate_canonical_windows_exe(resolved: &Path) -> Result<PathBuf, HelperError> {
+    if !is_local_disk_absolute_path(resolved) {
+        return Err(HelperError::new(
+            "blocked",
+            format!("Resolved executable path {resolved:?} is not on a local disk."),
+        ));
+    }
+    if !has_exe_extension(resolved) {
+        return Err(HelperError::new(
+            "blocked",
+            format!("Resolved executable target {resolved:?} must have a .exe extension."),
+        ));
+    }
+    if let Some(stripped) = resolved.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+        && stripped.len() < 260
+        && !stripped.contains('/')
+        && !stripped.split('\\').any(|seg| seg.ends_with([' ', '.']))
+    {
+        return Ok(PathBuf::from(stripped));
+    }
+    Ok(resolved.to_path_buf())
+}
+
+const ERROR_CANT_ACCESS_FILE: i32 = 1920;
+const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+
+fn is_app_exec_link(path: &Path) -> bool {
+    let mut wide: Vec<u16> = Vec::new();
+    for unit in path.as_os_str().encode_wide() {
+        if unit == 0 || unit == u16::from(b'*') || unit == u16::from(b'?') {
+            return false;
+        }
+        wide.push(unit);
+    }
+    if wide.is_empty() {
+        return false;
+    }
+    wide.push(0);
+    unsafe {
+        let mut data = WIN32_FIND_DATAW::default();
+        let Ok(handle) = FindFirstFileW(PCWSTR(wide.as_ptr()), &mut data) else {
+            return false;
+        };
+        let _ = FindClose(handle);
+        (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            && (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+            && data.dwReserved0 == IO_REPARSE_TAG_APPEXECLINK
+    }
+}
+
+fn finalize_trusted_exe(candidate: PathBuf) -> Result<PathBuf, HelperError> {
+    if !is_local_disk_absolute_path(&candidate) {
+        return Err(HelperError::new(
+            "blocked",
+            format!(
+                "Executable path {candidate:?} is disallowed; use a bare trusted name or local disk absolute .exe path."
+            ),
+        ));
+    }
+    if !candidate.is_file() {
+        return Err(HelperError::new(
+            "not_found",
+            format!("Executable not found at {candidate:?}."),
+        ));
+    }
+    let resolved = match std::fs::canonicalize(&candidate) {
+        Ok(path) => {
+            if !path.is_file() {
+                return Err(HelperError::new(
+                    "blocked",
+                    format!("Resolved executable target {path:?} is not a regular file."),
+                ));
+            }
+            path
+        }
+        Err(e)
+            if e.raw_os_error() == Some(ERROR_CANT_ACCESS_FILE) && is_app_exec_link(&candidate) =>
+        {
+            let Some(parent) = candidate.parent() else {
+                return Err(HelperError::new(
+                    "blocked",
+                    format!("App execution alias {candidate:?} has no parent directory."),
+                ));
+            };
+            let Some(file_name) = candidate.file_name().filter(|n| !n.is_empty()) else {
+                return Err(HelperError::new(
+                    "blocked",
+                    format!("App execution alias {candidate:?} has no file name."),
+                ));
+            };
+            let canonical_parent = std::fs::canonicalize(parent).map_err(|pe| {
+                HelperError::new(
+                    "blocked",
+                    format!("Cannot resolve canonical parent directory for {candidate:?}: {pe}"),
+                )
+            })?;
+            if !is_local_disk_absolute_path(&canonical_parent) {
+                return Err(HelperError::new(
+                    "blocked",
+                    format!(
+                        "App execution alias parent {canonical_parent:?} is not on a local disk."
+                    ),
+                ));
+            }
+            canonical_parent.join(file_name)
+        }
+        Err(e) => {
+            return Err(HelperError::new(
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    "not_found"
+                } else {
+                    "blocked"
+                },
+                format!("Cannot resolve canonical executable path for {candidate:?}: {e}"),
+            ));
+        }
+    };
+    validate_canonical_windows_exe(&resolved)
+}
+
+fn resolve_exe_in_dirs(
+    exe_name: &str,
+    search_dirs: &[PathBuf],
+    mut finalize: impl FnMut(PathBuf) -> Result<PathBuf, HelperError>,
+) -> Result<PathBuf, HelperError> {
+    let mut first_err: Option<HelperError> = None;
+    for dir in search_dirs {
+        let candidate = dir.join(exe_name);
+        if candidate.is_file() {
+            match finalize(candidate) {
+                Ok(resolved) => return Ok(resolved),
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+    }
+    Err(first_err.unwrap_or_else(|| {
+        HelperError::new(
+            "not_found",
+            format!("Trusted executable {exe_name:?} not found on absolute PATH or SystemRoot."),
+        )
+    }))
 }
 
 /// Resolve an application name or path to a trusted absolute ``.exe`` without CWD or script-extension hijacking.
@@ -632,27 +797,13 @@ pub fn resolve_trusted_windows_exe(target: &str) -> Result<PathBuf, HelperError>
         ));
     }
 
-    if clean.contains('\\') || clean.contains('/') {
+    if clean.contains('\\') || clean.contains('/') || clean.contains(':') {
         let candidate = if path.extension().is_some() {
             path.to_path_buf()
         } else {
             PathBuf::from(format!("{clean}.exe"))
         };
-        if !candidate.is_absolute() {
-            return Err(HelperError::new(
-                "blocked",
-                format!(
-                    "Relative executable path {clean:?} is disallowed; use a bare trusted name or absolute .exe path."
-                ),
-            ));
-        }
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-        return Err(HelperError::new(
-            "not_found",
-            format!("Executable not found at {candidate:?}."),
-        ));
+        return finalize_trusted_exe(candidate);
     }
 
     let exe_name = if clean.to_ascii_lowercase().ends_with(".exe") {
@@ -668,28 +819,19 @@ pub fn resolve_trusted_windows_exe(target: &str) -> Result<PathBuf, HelperError>
                 continue;
             }
             let p = PathBuf::from(trimmed);
-            if p.is_absolute() {
+            if is_local_disk_absolute_path(&p) {
                 search_dirs.push(p);
             }
         }
     }
     if let Ok(sys_root) = std::env::var("SystemRoot") {
         let root = PathBuf::from(sys_root);
-        if root.is_absolute() {
+        if is_local_disk_absolute_path(&root) {
             search_dirs.push(root.join("System32"));
             search_dirs.push(root);
         }
     }
-    for dir in search_dirs {
-        let candidate = dir.join(&exe_name);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    Err(HelperError::new(
-        "not_found",
-        format!("Trusted executable {exe_name:?} not found on absolute PATH or SystemRoot."),
-    ))
+    resolve_exe_in_dirs(&exe_name, &search_dirs, finalize_trusted_exe)
 }
 
 const SENSITIVE_ENV_FRAGMENTS: &[&str] = &[
@@ -1233,6 +1375,10 @@ mod tests {
         assert_eq!(parsed.1, 4242);
         assert_eq!(parsed.2, 0x01dc_abcd_1234_5678);
 
+        // Uppercase hex and prefix also parse cleanly.
+        let upper = parse_window_token(&tok.to_ascii_uppercase()).expect("uppercase token parses");
+        assert_eq!(upper, parsed);
+
         // Bare HWND and zero PID/create_time MUST fail closed.
         assert!(parse_window_token("w:140d42").is_none());
         assert!(parse_window_token("w:140d42:0:1234").is_none());
@@ -1248,15 +1394,162 @@ mod tests {
         assert!(resolve_trusted_windows_exe("script.ps1").is_err());
         assert!(resolve_trusted_windows_exe(r".\notepad.exe").is_err());
         assert!(resolve_trusted_windows_exe(r"sub\notepad.exe").is_err());
+        for bad_path in [
+            r"\\server\share\notepad.exe",
+            "//server/share/notepad.exe",
+            r"\\?\UNC\server\share\notepad.exe",
+            r"\\.\C:\Windows\System32\notepad.exe",
+            r"\\.\pipe\notepad.exe",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\notepad.exe",
+            r"C:notepad.exe",
+            r"\Windows\System32\notepad.exe",
+        ] {
+            let err = resolve_trusted_windows_exe(bad_path)
+                .expect_err(&format!("must reject non-local path {bad_path:?}"));
+            assert_eq!(err.code, "blocked", "path={bad_path:?}");
+        }
         let resolved =
             resolve_trusted_windows_exe("notepad").expect("System32 notepad must resolve");
         assert!(resolved.is_absolute());
+        assert!(has_exe_extension(&resolved));
         assert!(
-            resolved
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            !resolved.to_string_lossy().starts_with(r"\\?\"),
+            "normal-length canonical disk path should strip verbatim prefix"
         );
+        // Dot-dot traversal resolves to the canonical local .exe path.
+        if let Some(parent) = resolved.parent() {
+            let uncanonical = parent.join("..").join("System32").join("notepad.exe");
+            if uncanonical.is_file() {
+                let canon = resolve_trusted_windows_exe(&uncanonical.to_string_lossy())
+                    .expect("dot-dot local path should canonicalize cleanly");
+                assert_eq!(canon, resolved);
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_exe_validation_rejects_unc_and_non_exe_targets() {
+        for blocked in [
+            r"\\?\UNC\server\share\notepad.exe",
+            r"\\server\share\notepad.exe",
+            r"\\.\pipe\notepad.exe",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\notepad.exe",
+            r"\\?\C:\Windows\System32\payload.bat",
+            r"\\?\C:\Windows\System32\payload.cmd",
+            r"\\?\C:\Windows\System32\payload",
+        ] {
+            let err = validate_canonical_windows_exe(Path::new(blocked))
+                .expect_err(&format!("must reject canonical target {blocked:?}"));
+            assert_eq!(err.code, "blocked", "target={blocked:?}");
+        }
+
+        let normal =
+            validate_canonical_windows_exe(Path::new(r"\\?\C:\Windows\System32\notepad.exe"))
+                .expect("normal verbatim local disk .exe must pass");
+        assert_eq!(normal, PathBuf::from(r"C:\Windows\System32\notepad.exe"));
+
+        let long_dir = "a".repeat(265);
+        let long_verbatim = format!(r"\\?\C:\{long_dir}\app.exe");
+        let kept = validate_canonical_windows_exe(Path::new(&long_verbatim))
+            .expect("long verbatim local disk .exe must pass");
+        assert_eq!(kept, PathBuf::from(&long_verbatim));
+
+        // When the OS grants symlink creation (Developer Mode / admin), verify end-to-end
+        // symlink canonicalization rejects non-.exe targets and exposes real blocked targets.
+        let probe_dir =
+            std::env::temp_dir().join(format!("icode-cua-symlink-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&probe_dir);
+        std::fs::create_dir_all(&probe_dir).expect("create probe dir");
+        let bat_target = probe_dir.join("payload.bat");
+        std::fs::write(&bat_target, "@echo off\r\n").expect("write probe bat");
+        let link_to_bat = probe_dir.join("benign.exe");
+        if std::os::windows::fs::symlink_file(&bat_target, &link_to_bat).is_ok() {
+            let err = resolve_trusted_windows_exe(&link_to_bat.to_string_lossy())
+                .expect_err(".exe symlink to .bat must be blocked");
+            assert_eq!(err.code, "blocked");
+        }
+        let cmd_real = resolve_trusted_windows_exe("cmd").expect("System32 cmd exists");
+        let link_to_cmd = probe_dir.join("harmless.exe");
+        if std::os::windows::fs::symlink_file(&cmd_real, &link_to_cmd).is_ok() {
+            let canonical = resolve_trusted_windows_exe(&link_to_cmd.to_string_lossy())
+                .expect(".exe symlink to cmd.exe resolves to canonical cmd.exe");
+            assert_eq!(canonical, cmd_real);
+        }
+        let _ = std::fs::remove_dir_all(&probe_dir);
+    }
+
+    #[test]
+    fn windows_apps_execution_alias_and_path_fallback_resolve_cleanly() {
+        let sys_notepad =
+            resolve_trusted_windows_exe("notepad").expect("System32 notepad must resolve");
+        assert!(
+            !is_app_exec_link(&sys_notepad),
+            "regular System32 binary must not be classified as an App Execution Alias"
+        );
+
+        // Live Windows 11 App Execution Alias check when %LOCALAPPDATA%\Microsoft\WindowsApps exists.
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let win_apps = PathBuf::from(local_app_data)
+                .join("Microsoft")
+                .join("WindowsApps");
+            let alias = ["notepad.exe", "wt.exe", "mspaint.exe"]
+                .into_iter()
+                .map(|name| win_apps.join(name))
+                .find(|p| p.is_file() && is_app_exec_link(p))
+                .or_else(|| {
+                    std::fs::read_dir(&win_apps).ok().and_then(|entries| {
+                        entries
+                            .filter_map(Result::ok)
+                            .map(|e| e.path())
+                            .find(|p| has_exe_extension(p) && p.is_file() && is_app_exec_link(p))
+                    })
+                });
+            if let Some(alias_path) = alias {
+                let resolved = resolve_trusted_windows_exe(&alias_path.to_string_lossy())
+                    .expect("WindowsApps App Execution Alias must resolve cleanly");
+                assert!(is_local_disk_absolute_path(&resolved));
+                assert!(has_exe_extension(&resolved));
+                assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+                assert_eq!(resolved.file_name(), alias_path.file_name());
+            }
+        }
+
+        // PATH fallback continues past an invalid earlier candidate to a valid later directory,
+        // and surfaces the first failure only when no later candidate succeeds.
+        let sys_dir = sys_notepad
+            .parent()
+            .expect("notepad parent dir")
+            .to_path_buf();
+        let probe_dir =
+            std::env::temp_dir().join(format!("icode-cua-fallback-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&probe_dir);
+        std::fs::create_dir_all(&probe_dir).expect("create fallback probe dir");
+        std::fs::write(probe_dir.join("notepad.exe"), b"").expect("write dummy exe");
+
+        let mut seen = Vec::new();
+        let fallback = resolve_exe_in_dirs(
+            "notepad.exe",
+            &[probe_dir.clone(), sys_dir.clone()],
+            |candidate| {
+                seen.push(candidate.clone());
+                if candidate.parent() == Some(probe_dir.as_path()) {
+                    Err(HelperError::new("blocked", "simulated blocked first hit"))
+                } else {
+                    finalize_trusted_exe(candidate)
+                }
+            },
+        )
+        .expect("PATH search must fall back to later valid directory");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(fallback, sys_notepad);
+
+        let only_bad = resolve_exe_in_dirs("notepad.exe", std::slice::from_ref(&probe_dir), |_| {
+            Err(HelperError::new("blocked", "simulated blocked only hit"))
+        })
+        .expect_err("must return first error when no later candidate succeeds");
+        assert_eq!(only_bad.code, "blocked");
+
+        let _ = std::fs::remove_dir_all(&probe_dir);
     }
 
     #[test]

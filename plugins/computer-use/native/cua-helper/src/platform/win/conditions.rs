@@ -27,7 +27,14 @@ fn unique_label<'a>(
     text: &str,
 ) -> Result<bool, HelperError> {
     match elements
-        .filter(|el| el.role == "text" && el.name == text)
+        .filter(|el| {
+            el.role == "text"
+                && el.name == text
+                && el
+                    .bounds
+                    .as_ref()
+                    .is_some_and(|b| b.width > 0 && b.height > 0)
+        })
         .take(2)
         .count()
     {
@@ -112,12 +119,19 @@ pub(super) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Bounds;
 
     #[test]
     fn exact_label_can_arrive_after_a_partial_match() {
         let label = |name: &str| UiElement {
             role: "text".into(),
             name: name.into(),
+            bounds: Some(Bounds {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 24,
+            }),
             ..Default::default()
         };
         let labels = [label("Not Ready"), label("Ready"), label("Ready")];
@@ -127,5 +141,40 @@ mod tests {
             unique_label(labels.iter(), "Ready").unwrap_err().code,
             "blocked"
         );
+    }
+
+    #[test]
+    fn zero_size_labels_never_unlock_checkpoint() {
+        let hidden_none = UiElement {
+            role: "text".into(),
+            name: "Ready".into(),
+            bounds: None,
+            ..Default::default()
+        };
+        let hidden_zero = UiElement {
+            role: "text".into(),
+            name: "Ready".into(),
+            bounds: Some(Bounds {
+                x: 10,
+                y: 20,
+                width: 0,
+                height: 0,
+            }),
+            ..Default::default()
+        };
+        let visible = UiElement {
+            role: "text".into(),
+            name: "Ready".into(),
+            bounds: Some(Bounds {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 24,
+            }),
+            ..Default::default()
+        };
+        assert!(!unique_label([&hidden_none].into_iter(), "Ready").unwrap());
+        assert!(!unique_label([&hidden_zero].into_iter(), "Ready").unwrap());
+        assert!(unique_label([&hidden_none, &visible].into_iter(), "Ready").unwrap());
     }
 }

@@ -56,7 +56,7 @@ class _DesktopRuntime:
 
     async def aclose(self) -> None:
         while self.owners:
-            await registry.close(self.owners.pop())
+            await registry.close(self.owners.pop(), drop_takeover=True)
 
 
 @extension.runtime
@@ -86,7 +86,7 @@ def _tool_errors() -> Generator[None]:
 
 
 def _owner(ctx: ToolContext) -> Owner:
-    helper = ctx.inputs.get("helper", "")
+    helper = str(ctx.inputs.get("helper") or "")
     if ctx.binding_id is not None and (not Path(helper).is_absolute() or Path(helper).suffix.lower() != ".exe"):
         raise p.ComputerError("unavailable", "Bind the absolute path to the trusted Windows helper executable.")
     return resolve_owner(
@@ -344,14 +344,17 @@ async def computer_act(
     with _tool_errors():
         validate_expectations(require)
         validate_expectations(expect)
-        validated = p.validate_steps(steps, view_id=view_id)
+        has_check_refs = any("ref" in c for c in require) or any("ref" in c for c in expect)
+        validated = p.validate_steps(steps, view_id=view_id, allow_view_id=has_check_refs)
         check_steps_policy(validated, registry.config)
 
     async def _act(driver: p.ComputerDriver) -> p.ActionOutcome:
         before = driver.peek_state()
         if expect and (before is None or not before.target_window_id or not before.elements):
             raise p.ComputerError("bad_request", "Observe the target tree before requesting postconditions.")
-        plan = prepare_actions(validated, before, registry.config, require, expect, checkpoint, frame_id)
+        plan = prepare_actions(
+            validated, before, registry.config, require, expect, checkpoint, frame_id, view_id=view_id
+        )
         result = await driver.act(
             plan.steps,
             track_refs=plan.track_refs,
@@ -378,7 +381,7 @@ async def computer_app(
         if action not in {"open", "focus", "close", "minimize", "maximize", "restore"}:
             raise p.ComputerError("bad_request", f"Invalid app action {action!r}.")
         clean_app = app_id.strip()
-        clean_win = window_id.strip()
+        clean_win = p.normalize_window_id(window_id)
         clean_name = app_name.strip()
         if action == "open" and not (clean_app or clean_name):
             raise p.ComputerError("bad_request", "app_id or app_name is required when action='open'.")

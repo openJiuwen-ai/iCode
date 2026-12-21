@@ -62,6 +62,12 @@ impl KeyboardTarget {
 }
 
 pub(super) fn validate_hid_text(text: &str) -> Result<(), HelperError> {
+    if text.contains('\0') {
+        return Err(HelperError::new(
+            "bad_request",
+            "Type text cannot contain NUL.",
+        ));
+    }
     if text.contains(['\r', '\n']) {
         return Err(HelperError::new(
             "blocked",
@@ -73,6 +79,12 @@ pub(super) fn validate_hid_text(text: &str) -> Result<(), HelperError> {
 
 pub(super) fn validate_keyboard_steps(steps: &[StepInput]) -> Result<(), HelperError> {
     for step in steps {
+        if step.op == "type" && step.text.contains('\0') {
+            return Err(HelperError::new(
+                "bad_request",
+                "Type text cannot contain NUL.",
+            ));
+        }
         if step.ref_id.is_empty() && matches!(step.op.as_str(), "type" | "key" | "press" | "hotkey")
         {
             if steps.len() != 1 {
@@ -117,7 +129,9 @@ pub(super) fn verify(
             "Observe the target window before system input.",
         ));
     };
-    if requested.is_empty() || requested != window.window_id || actual.window_id != window.window_id
+    if requested.is_empty()
+        || !requested.eq_ignore_ascii_case(&window.window_id)
+        || !actual.window_id.eq_ignore_ascii_case(&window.window_id)
     {
         return Err(HelperError::new(
             "occluded",
@@ -158,6 +172,15 @@ mod tests {
         }
         let multiline = step(serde_json::json!({"op":"type", "text":"a\nb"}));
         assert!(validate_keyboard_steps(&[multiline]).is_err());
+        for nul_step in [
+            step(serde_json::json!({"op":"type", "text":"a\0b"})),
+            step(serde_json::json!({"op":"type", "ref":"e1", "text":"a\0b"})),
+        ] {
+            assert_eq!(
+                validate_keyboard_steps(&[nul_step]).unwrap_err().code,
+                "bad_request"
+            );
+        }
         let writes = [
             step(serde_json::json!({"op":"type", "ref":"e1", "text":"a\nb"})),
             step(serde_json::json!({"op":"type", "ref":"$new2", "new_role":"edit"})),
@@ -181,6 +204,7 @@ mod tests {
         };
         let id = &window.window_id;
         assert!(verify(Some(&window), id, &window).is_ok());
+        assert!(verify(Some(&window), &id.to_ascii_uppercase(), &window).is_ok());
         assert!(verify(None, id, &window).is_err());
         assert!(verify(Some(&window), "", &window).is_err());
         for other in ["w:456:42:17", "w:123:42:18"] {

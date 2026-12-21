@@ -69,12 +69,14 @@ def default_private_lease_dir() -> Path:
 
 
 def _ensure_private_dir(directory: Path) -> None:
-    """Create *directory* owner-only and reject symlinks or group/world-writable directories on POSIX."""
-    if directory.is_symlink():
-        raise ComputerError("permission_denied", f"Desktop lease directory {directory} must not be a symlink.")
+    """Create *directory* owner-only and reject symlinks, junctions, or group/world-writable directories on POSIX."""
+    if directory.is_symlink() or directory.is_junction():
+        raise ComputerError(
+            "permission_denied", f"Desktop lease directory {directory} must not be a symlink or junction."
+        )
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     st = directory.lstat()
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    if directory.is_junction() or stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise ComputerError("permission_denied", f"Desktop lease path {directory} is not a real directory.")
     if sys.platform != "win32":
         uid = os.getuid()
@@ -114,8 +116,10 @@ class DesktopLease:
         if self._fd is not None:
             return
         _ensure_private_dir(self._dir)
-        if self._path.is_symlink():
-            raise ComputerError("permission_denied", f"Desktop lease path {self._path} must not be a symlink.")
+        if self._path.is_symlink() or self._path.is_junction():
+            raise ComputerError(
+                "permission_denied", f"Desktop lease path {self._path} must not be a symlink or junction."
+            )
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         try:
             fd = os.open(str(self._path), flags, 0o600)

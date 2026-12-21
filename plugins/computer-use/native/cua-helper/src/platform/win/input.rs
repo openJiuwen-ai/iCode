@@ -1,6 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-use super::before_input;
+use super::{before_input, mark_uncertain};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::thread;
@@ -176,20 +176,21 @@ impl InputController {
         self.move_cursor(x, y, cancel)?;
         let count = if double { 2 } else { 1 };
         for i in 0..count {
+            let map_err = |err: HelperError| if i > 0 { mark_uncertain(err) } else { err };
             if i > 0 {
-                self.ensure_not_taken_over()?;
+                self.ensure_not_taken_over().map_err(map_err)?;
             }
-            check_destination(hwnd, (x, y))?;
-            before_input(cancel)?;
+            check_destination(hwnd, (x, y)).map_err(map_err)?;
+            before_input(cancel).map_err(map_err)?;
             if right {
-                send_mouse(MOUSEEVENTF_RIGHTDOWN, 0)?;
+                send_mouse(MOUSEEVENTF_RIGHTDOWN, 0).map_err(map_err)?;
                 self.held_right_mouse = true;
-                send_mouse(MOUSEEVENTF_RIGHTUP, 0)?;
+                send_mouse(MOUSEEVENTF_RIGHTUP, 0).map_err(mark_uncertain)?;
                 self.held_right_mouse = false;
             } else {
-                send_mouse(MOUSEEVENTF_LEFTDOWN, 0)?;
+                send_mouse(MOUSEEVENTF_LEFTDOWN, 0).map_err(map_err)?;
                 self.held_left_mouse = true;
-                send_mouse(MOUSEEVENTF_LEFTUP, 0)?;
+                send_mouse(MOUSEEVENTF_LEFTUP, 0).map_err(mark_uncertain)?;
                 self.held_left_mouse = false;
             }
             self.record_synthetic_state();
@@ -215,21 +216,25 @@ impl InputController {
         send_mouse(MOUSEEVENTF_LEFTDOWN, 0)?;
         self.held_left_mouse = true;
         self.record_synthetic_state();
-        let steps = 8;
-        for i in 1..=steps {
-            if let Err(err) = self.check_interrupted(cancel) {
-                let _ = self.release_held_inputs();
-                return Err(err);
+        let drag_res = (|| -> Result<(), HelperError> {
+            let steps = 8;
+            for i in 1..=steps {
+                self.check_interrupted(cancel)?;
+                let ix = x + ((to_x - x) * i) / steps;
+                let iy = y + ((to_y - y) * i) / steps;
+                self.move_cursor(ix, iy, cancel)?;
+                check_destination(hwnd, (ix, iy))?;
+                thread::sleep(Duration::from_millis(12));
             }
-            let ix = x + ((to_x - x) * i) / steps;
-            let iy = y + ((to_y - y) * i) / steps;
-            self.move_cursor(ix, iy, cancel)?;
-            check_destination(hwnd, (ix, iy))?;
-            thread::sleep(Duration::from_millis(12));
+            send_mouse(MOUSEEVENTF_LEFTUP, 0)?;
+            self.held_left_mouse = false;
+            self.record_synthetic_state();
+            Ok(())
+        })();
+        if let Err(err) = drag_res {
+            let _ = self.release_held_inputs();
+            return Err(mark_uncertain(err));
         }
-        send_mouse(MOUSEEVENTF_LEFTUP, 0)?;
-        self.held_left_mouse = false;
-        self.record_synthetic_state();
         Ok(())
     }
 
@@ -276,27 +281,37 @@ impl InputController {
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), HelperError> {
         let units: Vec<u16> = text.encode_utf16().collect();
-        for (chunk_idx, chunk) in units.chunks(TYPE_CHUNK_UNITS).enumerate() {
+        for (chunk_idx, chunk) in chunk_utf16_units(&units, TYPE_CHUNK_UNITS)
+            .into_iter()
+            .enumerate()
+        {
+            let map_err = |err: HelperError| {
+                if chunk_idx > 0 {
+                    mark_uncertain(err)
+                } else {
+                    err
+                }
+            };
             if chunk_idx == 0 {
                 self.pre_hid_check()?;
                 before_input(cancel)?;
             } else {
-                self.check_interrupted(cancel)?;
+                self.check_interrupted(cancel).map_err(map_err)?;
             }
-            target.verify()?;
+            target.verify().map_err(map_err)?;
             let mut batch: Vec<INPUT> = Vec::with_capacity(chunk.len() * 2);
             for &unit in chunk {
                 batch.push(unicode_key_input(unit, false));
                 batch.push(unicode_key_input(unit, true));
             }
-            before_input(cancel)?;
+            before_input(cancel).map_err(map_err)?;
             if let Err((sent, err)) = send_inputs_counted(&batch) {
                 if let Some(unpaired) = unpaired_unicode_unit(chunk, sent)
                     && send_inputs(&[unicode_key_input(unpaired, true)]).is_err()
                 {
                     self.held_unicode.push(unpaired);
                 }
-                return Err(err);
+                return Err(map_err(err));
             }
             self.record_synthetic_state();
         }
@@ -312,22 +327,29 @@ impl InputController {
         self.pre_hid_check()?;
         let vks = parse_combo(combo)?;
         for (idx, &vk) in vks.iter().enumerate() {
+            let map_err = |err: HelperError| if idx > 0 { mark_uncertain(err) } else { err };
             if idx > 0
                 && let Err(err) = self.ensure_not_taken_over()
             {
                 let _ = self.release_held_inputs();
-                return Err(err);
+                return Err(map_err(err));
             }
             if let Err(err) = target.verify().and_then(|_| before_input(cancel)) {
                 let _ = self.release_held_inputs();
-                return Err(err);
+                return Err(map_err(err));
             }
-            send_inputs(&[vk_input(vk, false)])?;
+            if let Err(err) = send_inputs(&[vk_input(vk, false)]) {
+                let _ = self.release_held_inputs();
+                return Err(map_err(err));
+            }
             self.held_vks.push(vk);
             self.record_synthetic_state();
         }
         for &vk in vks.iter().rev() {
-            send_inputs(&[vk_input(vk, true)])?;
+            if let Err(err) = send_inputs(&[vk_input(vk, true)]) {
+                let _ = self.release_held_inputs();
+                return Err(mark_uncertain(err));
+            }
             if let Some(pos) = self.held_vks.iter().rposition(|&k| k == vk) {
                 self.held_vks.remove(pos);
             }
@@ -398,6 +420,24 @@ pub(super) fn get_cursor_pos() -> Option<(i32, i32)> {
             None
         }
     }
+}
+
+fn chunk_utf16_units(units: &[u16], max_chunk: usize) -> Vec<&[u16]> {
+    let max_chunk = max_chunk.max(2);
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < units.len() {
+        let mut end = (start + max_chunk).min(units.len());
+        if end < units.len()
+            && (0xD800..=0xDBFF).contains(&units[end - 1])
+            && (0xDC00..=0xDFFF).contains(&units[end])
+        {
+            end -= 1;
+        }
+        chunks.push(&units[start..end]);
+        start = end;
+    }
+    chunks
 }
 
 fn unpaired_unicode_unit(chunk: &[u16], sent: usize) -> Option<u16> {
@@ -610,6 +650,26 @@ mod tests {
             assert_eq!(parse_vk(alias).unwrap(), keys::VK_LWIN.0, "alias={alias}");
         }
         assert!(parse_vk("not_a_key").is_err());
+    }
+
+    #[test]
+    fn utf16_chunking_never_splits_surrogate_pairs() {
+        // 7 ASCII units + 1 astral emoji (2 UTF-16 units) = 9 units; boundary at 8 falls inside the pair.
+        let text = "abcdefg😀Z";
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let chunks = chunk_utf16_units(&units, 8);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(String::from_utf16(chunks[0]).unwrap(), "abcdefg");
+        assert_eq!(String::from_utf16(chunks[1]).unwrap(), "😀Z");
+
+        // Odd chunk limit with consecutive emojis still preserves every pair.
+        let emojis: Vec<u16> = "😀🧭🎉".encode_utf16().collect();
+        let odd_chunks = chunk_utf16_units(&emojis, 3);
+        let rebuilt: String = odd_chunks
+            .iter()
+            .map(|c| String::from_utf16(c).expect("every chunk must be valid UTF-16"))
+            .collect();
+        assert_eq!(rebuilt, "😀🧭🎉");
     }
 
     #[test]

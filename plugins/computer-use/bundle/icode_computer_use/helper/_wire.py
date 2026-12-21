@@ -27,6 +27,7 @@ from ..protocol import (
     StopReason,
     UiElement,
     WindowInfo,
+    normalize_window_id,
 )
 
 MAX_SCREENSHOT_BYTES = 24 * 1024 * 1024  # 24 MiB decoded PNG ceiling
@@ -51,6 +52,23 @@ CAPABILITIES = (
     "region",
     "keyboard_focus",
 )
+
+
+_DISCONNECT_TOKENS = (
+    "disconnected",
+    "closed",
+    "not running",
+    "broken pipe",
+    "pipe has been ended",
+    "pipe is being closed",
+    "winerror 109",
+    "winerror 232",
+)
+
+
+def is_disconnect_error(message: str) -> bool:
+    low = message.lower()
+    return any(tok in low for tok in _DISCONNECT_TOKENS)
 
 
 def parse_reply(reply: Mapping[str, Any], method: str) -> dict[str, Any]:
@@ -123,8 +141,13 @@ def parse_app(raw: Mapping[str, Any], state: DesktopState, action: AppAction, wi
     warning = str(raw.get("warning", ""))
     # Older helpers reported denied activation as a successful reply with a warning.
     if action == "focus":
-        target = window_id or state.target_window_id
-        if warning or not target or not state.active_window or state.active_window.window_id != target:
+        target = normalize_window_id(window_id or state.target_window_id)
+        if (
+            warning
+            or not target
+            or not state.active_window
+            or normalize_window_id(state.active_window.window_id) != target
+        ):
             raise ComputerError(
                 "occluded",
                 "Foreground focus unconfirmed. Stop and ask the user to activate the window. Do not retry or use shell input.",

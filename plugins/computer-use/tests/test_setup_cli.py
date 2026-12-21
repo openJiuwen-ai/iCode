@@ -385,3 +385,87 @@ def test_build_wheel_repacks_self_contained_platform_wheel(tmp_path: Path, monke
     monkeypatch.setattr(process, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(process, "default_user_helper_dir", lambda: tmp_path / "empty")
     assert process.locate_helper() == (package / "bin" / "icode-cua-helper.exe", "bundled")
+
+    # Repacking a wheel that already has icode_computer_use/bin/* must NOT duplicate ZIP or RECORD entries.
+    repacked = mod.repack_wheel_with_helper(bundled, fake_helper, out_dir / "re2", platform_tag="win_amd64")
+    with zipfile.ZipFile(repacked, "r") as zf:
+        bin_entries = [n for n in zf.namelist() if n.startswith("icode_computer_use/bin/")]
+        assert bin_entries == ["icode_computer_use/bin/icode-cua-helper.exe"]
+        record_lines = [
+            ln
+            for ln in zf.read("icode_computer_use-0.1.0.dist-info/RECORD").decode("utf-8").splitlines()
+            if ln.startswith("icode_computer_use/bin/")
+        ]
+        assert len(record_lines) == 1
+
+    # 32-bit Windows platform tag detection and CARGO_TARGET_DIR resolution.
+    monkeypatch.setattr(mod.sys, "platform", "win32")
+    monkeypatch.setattr(mod.platform, "machine", lambda: "x86")
+    assert mod.detect_wheel_platform_tag() == "win32"
+
+    custom_target = tmp_path / "custom-target"
+    custom_bin = custom_target / "release" / mod.DEFAULT_HELPER_NAME
+    custom_bin.parent.mkdir(parents=True)
+    custom_bin.write_bytes(b"bin")
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(custom_target))
+    assert mod._resolve_helper_path("", build_rust=False) == custom_bin
+
+    # Relative CARGO_TARGET_DIR resolves against cwd (matching Cargo's own resolution).
+    rel_target = tmp_path / "rel-target"
+    rel_bin = rel_target / "release" / mod.DEFAULT_HELPER_NAME
+    rel_bin.parent.mkdir(parents=True)
+    rel_bin.write_bytes(b"rel-bin")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CARGO_TARGET_DIR", "rel-target")
+    assert mod._resolve_helper_path("", build_rust=False) == rel_bin
+
+
+def test_setup_cli_run_handshake_preserves_crash_stderr_and_kills_on_truncated_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    # 1. Startup crash with empty stdout MUST preserve exit code and stderr diagnostics.
+    class _CrashingProc:
+        def __init__(self) -> None:
+            self.pid = 12344
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"fatal: missing DLL\n")
+
+        def poll(self) -> int:
+            return 101
+
+        def wait(self, timeout: float = 1.0) -> int:
+            return 101
+
+    monkeypatch.setattr(setup_cli.subprocess, "Popen", lambda *a, **k: _CrashingProc())
+    rc, out, err = setup_cli._run_handshake(tmp_path / "crash.exe", timeout=2.0)
+    assert rc == 101 and out == "" and "missing DLL" in err
+    ok, detail = setup_cli._probe_helper(tmp_path / "crash.exe")
+    assert not ok and "101" in detail and "missing DLL" in detail
+
+    # 2. Non-empty unterminated stdout raises OSError AND kills still-running child process.
+    killed: list[int] = []
+
+    class _HungTruncatedProc:
+        def __init__(self) -> None:
+            self.pid = 12345
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(b'{"id": 1, "ok": true}')
+            self.stderr = io.BytesIO(b"err")
+            self.waited = False
+
+        def poll(self) -> int | None:
+            return None
+
+        def wait(self, timeout: float = 1.0) -> int:
+            self.waited = True
+            return -9
+
+    hung = _HungTruncatedProc()
+    monkeypatch.setattr(setup_cli.subprocess, "Popen", lambda *a, **k: hung)
+    monkeypatch.setattr(setup_cli, "_kill_probe_tree", lambda p: killed.append(p.pid))
+    with pytest.raises(OSError, match="newline"):
+        setup_cli._run_handshake(tmp_path / "fake.exe", timeout=2.0)
+    assert killed == [12345] and hung.waited is True

@@ -59,8 +59,16 @@ fn canonical_hotkey_token(raw: &str) -> String {
         "control" | "ctl" => "ctrl".to_string(),
         "option" | "opt" => "alt".to_string(),
         "command" | "cmd" | "windows" | "win" | "super" | "meta" => "meta".to_string(),
+        "enter" | "return" => "enter".to_string(),
+        "backspace" | "bs" => "backspace".to_string(),
         "del" | "delete" => "delete".to_string(),
         "esc" | "escape" => "escape".to_string(),
+        "pageup" | "pgup" => "pageup".to_string(),
+        "pagedown" | "pgdn" => "pagedown".to_string(),
+        "left" | "arrowleft" => "left".to_string(),
+        "right" | "arrowright" => "right".to_string(),
+        "up" | "arrowup" => "up".to_string(),
+        "down" | "arrowdown" => "down".to_string(),
         other => other.to_string(),
     }
 }
@@ -310,13 +318,40 @@ fn matches_app_rule(token: &str, rule: &str) -> bool {
 
 type StepExecResult = Result<(StepReport, Option<HWND>), Box<(StepReport, &'static str)>>;
 
+const UNCERTAIN_HUMAN_TAKEOVER: &str = "uncertain_human_takeover";
+
 fn stop_reason_for_code(code: &str) -> &'static str {
     match code {
         "elevated_target" => "elevated_target",
         "occluded" => "occluded",
-        "human_takeover" => "human_takeover",
+        "human_takeover" | UNCERTAIN_HUMAN_TAKEOVER => "human_takeover",
         _ => "step_failed",
     }
+}
+
+fn step_error_report(
+    index: usize,
+    op: &str,
+    target: &str,
+    code: &str,
+    detail: &str,
+) -> (StepReport, &'static str) {
+    let (status, error_code) = match code {
+        "uncertain" => ("uncertain", "unavailable"),
+        UNCERTAIN_HUMAN_TAKEOVER => ("uncertain", "human_takeover"),
+        _ => ("error", code),
+    };
+    (
+        StepReport {
+            index,
+            op: op.to_string(),
+            status: status.to_string(),
+            target: target.to_string(),
+            detail: detail.to_string(),
+            error_code: error_code.to_string(),
+        },
+        stop_reason_for_code(code),
+    )
 }
 
 /// Check after blocking target queries. Cleanup/key-up must never use this gate.
@@ -328,6 +363,16 @@ fn before_input(cancel: &AtomicBool) -> Result<(), HelperError> {
         ));
     }
     Ok(())
+}
+
+/// Convert any post-side-effect failure into ``uncertain`` so callers never treat dispatched input as rejected.
+/// Preserves ``human_takeover`` so the batch stop reason and host takeover latch remain intact.
+pub(super) fn mark_uncertain(err: HelperError) -> HelperError {
+    match err.code.as_str() {
+        "uncertain" | UNCERTAIN_HUMAN_TAKEOVER => err,
+        "human_takeover" => HelperError::new(UNCERTAIN_HUMAN_TAKEOVER, err.message),
+        _ => HelperError::new("uncertain", err.message),
+    }
 }
 
 // Run only the irreversible part here. All blocking reads must precede it.
@@ -343,9 +388,11 @@ fn clear_field(
     cancel: &AtomicBool,
     mut send: impl FnMut(&str) -> Result<(), HelperError>,
 ) -> Result<(), HelperError> {
-    for key in ["ctrl+a", "backspace"] {
-        before_input(cancel)?;
-        send(key)?;
+    for (idx, key) in ["ctrl+a", "backspace"].into_iter().enumerate() {
+        let step_res = before_input(cancel).and_then(|()| send(key));
+        if let Err(err) = step_res {
+            return Err(if idx > 0 { mark_uncertain(err) } else { err });
+        }
     }
     Ok(())
 }
@@ -376,6 +423,29 @@ fn focus_element_strict(
 // A frame can support pointer input even when the window has no keyboard focus.
 struct CapturedFrame {
     keyboard: Option<KeyboardTarget>,
+    window: WindowInfo,
+}
+
+/// Immutable input baseline for one `act` batch so in-batch target updates (e.g. `wait_text`)
+/// cannot rewrite the screenshot geometry or keyboard focus verified before the batch began.
+struct InputBaseline {
+    window: Option<WindowInfo>,
+    keyboard: Option<KeyboardTarget>,
+}
+
+impl InputBaseline {
+    fn capture(frame: Option<CapturedFrame>, last_target: Option<&WindowInfo>) -> Self {
+        match frame {
+            Some(f) => Self {
+                window: Some(f.window),
+                keyboard: f.keyboard,
+            },
+            None => Self {
+                window: last_target.cloned(),
+                keyboard: None,
+            },
+        }
+    }
 }
 
 pub struct PlatformBackend {
@@ -396,9 +466,15 @@ pub struct PlatformBackend {
 fn adopt_wait_target(last: &mut Option<WindowInfo>, matched: &WindowInfo) -> bool {
     let switched = last
         .as_ref()
-        .is_none_or(|previous| previous.window_id != matched.window_id);
+        .is_none_or(|previous| !previous.window_id.eq_ignore_ascii_case(&matched.window_id));
     *last = Some(matched.clone());
     switched
+}
+
+fn refresh_wait_target(hwnd: HWND, fallback: WindowInfo) -> WindowInfo {
+    window_info_for_hwnd(hwnd, foreground_hwnd().unwrap_or_default(), false)
+        .filter(|live| live.window_id.eq_ignore_ascii_case(&fallback.window_id))
+        .unwrap_or(fallback)
 }
 
 fn wait_for_launch(
@@ -453,6 +529,23 @@ impl PlatformBackend {
             policy: PolicyGuard::with_host_ancestors(detect_host_ancestor_pids()),
             uia,
         })
+    }
+
+    fn invalidate_observation(&mut self) {
+        self.view.invalidate();
+        self.watch = None;
+        self.frame_pending = None;
+    }
+
+    fn resolve_wait_text_target(&self, app_id: &str, window_id: &str) -> (String, String) {
+        if !app_id.is_empty() || !window_id.is_empty() {
+            (app_id.to_owned(), window_id.to_owned())
+        } else {
+            self.last_target_window
+                .as_ref()
+                .map(|w| (w.app_id.clone(), w.window_id.clone()))
+                .unwrap_or_default()
+        }
     }
 
     fn visible_windows(&self) -> Vec<WindowInfo> {
@@ -593,7 +686,11 @@ impl PlatformBackend {
                 state.elements = self.view.publish(sample, &state.target_window_id);
             }
             Err(err) => {
-                self.view.invalidate();
+                self.invalidate_observation();
+                if cancel.load(Ordering::SeqCst) {
+                    self.last_target_window = None;
+                    return Err(err);
+                }
                 state
                     .observation_notes
                     .push(format!("UIA tree unavailable: {}", err.message));
@@ -633,7 +730,7 @@ impl PlatformBackend {
         let existing = self
             .watch
             .as_ref()
-            .filter(|w| w.window_id == target.window_id);
+            .filter(|w| w.window_id.eq_ignore_ascii_case(&target.window_id));
         let temporary = if self.watch.is_none() {
             events::Watch::start(pid, &target.window_id)
         } else {
@@ -648,7 +745,7 @@ impl PlatformBackend {
             }
             let sample = self.uia.sample_window(hwnd, &target, limits, cancel)?;
             if condition.ready(&sample)? {
-                return Ok((target, sample, wakes));
+                return Ok((refresh_wait_target(hwnd, target), sample, wakes));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -676,7 +773,7 @@ impl PlatformBackend {
         &mut self,
         idx: usize,
         remaining: &[StepInput],
-        captured: Option<KeyboardTarget>,
+        baseline: &InputBaseline,
         block_system_input: bool,
         allow_elevated: bool,
         cancel: &Arc<AtomicBool>,
@@ -697,25 +794,12 @@ impl PlatformBackend {
         };
 
         let make_err = |code: &str, detail: &str| {
-            let status = if code == "uncertain" {
-                "uncertain"
-            } else {
-                "error"
-            };
-            Box::new((
-                StepReport {
-                    index: idx,
-                    op: step.op.clone(),
-                    status: status.to_string(),
-                    target: target_label.clone(),
-                    detail: detail.to_string(),
-                    error_code: if code == "uncertain" {
-                        "unavailable".to_string()
-                    } else {
-                        code.to_string()
-                    },
-                },
-                stop_reason_for_code(code),
+            Box::new(step_error_report(
+                idx,
+                &step.op,
+                &target_label,
+                code,
+                detail,
             ))
         };
         let map_err = |e: HelperError| make_err(&e.code, &e.message);
@@ -745,7 +829,7 @@ impl PlatformBackend {
                     "Input target does not match the requested application.",
                 ));
             }
-            target::verify(self.last_target_window.as_ref(), &step.window_id, live).map_err(map_err)
+            target::verify(baseline.window.as_ref(), &step.window_id, live).map_err(map_err)
         };
         if target::uses_system_input(step) {
             let Some(fg) = foreground_window_info() else {
@@ -836,14 +920,7 @@ impl PlatformBackend {
             }
             "wait_text" => {
                 let (target_app, target_win) =
-                    if !step.app_id.is_empty() || !step.window_id.is_empty() {
-                        (step.app_id.clone(), step.window_id.clone())
-                    } else {
-                        self.last_target_window
-                            .as_ref()
-                            .map(|w| (w.app_id.clone(), w.window_id.clone()))
-                            .unwrap_or_default()
-                    };
+                    self.resolve_wait_text_target(&step.app_id, &step.window_id);
                 let timeout_ms = step.timeout_ms.clamp(50, 15000);
                 let (target, sample, wakes) = self
                     .wait_for_text(
@@ -909,6 +986,11 @@ impl PlatformBackend {
                         .map_err(map_err)?;
                     focus_hwnd_strict(hwnd, info.pid, info.process_create_time, cancel)
                         .map_err(map_err)?;
+                    if !self.view.window_id().is_empty()
+                        && !self.view.window_id().eq_ignore_ascii_case(&info.window_id)
+                    {
+                        self.invalidate_observation();
+                    }
                     self.last_target_window = Some(info);
                     focused_target_hwnd = Some(hwnd);
                 }
@@ -961,6 +1043,7 @@ impl PlatformBackend {
                     let cy = bounds.y + bounds.height / 2;
                     focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time, cancel)
                         .map_err(map_err)?;
+                    focused_target_hwnd = Some(stored.hwnd);
                     thread::sleep(Duration::from_millis(25));
                     if is_point_occluded(stored.hwnd, cx, cy) {
                         return Err(make_err(
@@ -1001,7 +1084,37 @@ impl PlatformBackend {
                 let (x, y) = if !step.ref_id.is_empty() {
                     let stored = resolve_ref()?;
                     let b = query_live_bounds(stored).map_err(map_err)?;
-                    (b.x + b.width / 2, b.y + b.height / 2)
+                    let cx = b.x + b.width / 2;
+                    let cy = b.y + b.height / 2;
+                    focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time, cancel)
+                        .map_err(map_err)?;
+                    focused_target_hwnd = Some(stored.hwnd);
+                    thread::sleep(Duration::from_millis(25));
+                    if is_point_occluded(stored.hwnd, cx, cy) {
+                        return Err(make_err(
+                            "occluded",
+                            &format!(
+                                "Point ({cx},{cy}) for {} is occluded by another window.",
+                                step.ref_id
+                            ),
+                        ));
+                    }
+                    let Some(hit_info) = window_info_at_point(cx, cy) else {
+                        return Err(make_err(
+                            "blocked",
+                            &format!("Cannot identify target window at ({cx},{cy}) (fail-closed)."),
+                        ));
+                    };
+                    self.policy
+                        .enforce_window(&hit_info, allow_elevated)
+                        .map_err(map_err)?;
+                    if !step.app_id.is_empty() && !matches_process(&hit_info, &step.app_id) {
+                        return Err(make_err(
+                            "blocked",
+                            "Input target does not match the requested application.",
+                        ));
+                    }
+                    (cx, cy)
                 } else {
                     let (x, y) = (
                         step.x.unwrap_or(0.0).round() as i32,
@@ -1050,6 +1163,10 @@ impl PlatformBackend {
                     .map_err(map_err)?;
             }
             "type" => {
+                if step.text.contains('\0') {
+                    return Err(make_err("bad_request", "Type text cannot contain NUL."));
+                }
+                let mut dispatched = false;
                 let keyboard = if !step.ref_id.is_empty() {
                     let stored = resolve_ref()?;
                     if try_uia_set_value(stored, &step.text, step.clear, cancel).map_err(map_err)? {
@@ -1068,6 +1185,7 @@ impl PlatformBackend {
                     let cy = b.y + b.height / 2;
                     focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time, cancel)
                         .map_err(map_err)?;
+                    focused_target_hwnd = Some(stored.hwnd);
                     thread::sleep(Duration::from_millis(20));
                     if is_point_occluded(stored.hwnd, cx, cy) {
                         return Err(make_err(
@@ -1081,11 +1199,13 @@ impl PlatformBackend {
                     self.input
                         .click(stored.hwnd, cx, cy, false, false, cancel)
                         .map_err(map_err)?;
-                    focus_element_strict(stored, &step.ref_id, cancel).map_err(map_err)?;
-                    KeyboardTarget::current(stored.hwnd).map_err(map_err)?
+                    dispatched = true;
+                    focus_element_strict(stored, &step.ref_id, cancel)
+                        .map_err(|e| map_err(mark_uncertain(e)))?;
+                    KeyboardTarget::current(stored.hwnd).map_err(|e| map_err(mark_uncertain(e)))?
                 } else {
-                    let keyboard =
-                        KeyboardTarget::from_frame(raw_hwnd()?, captured).map_err(map_err)?;
+                    let keyboard = KeyboardTarget::from_frame(raw_hwnd()?, baseline.keyboard)
+                        .map_err(map_err)?;
                     if block_system_input {
                         return Err(make_err(
                             "blocked",
@@ -1098,11 +1218,12 @@ impl PlatformBackend {
                     clear_field(cancel, |key| {
                         self.input.send_key_combo(keyboard, key, cancel)
                     })
-                    .map_err(map_err)?;
+                    .map_err(|e| map_err(if dispatched { mark_uncertain(e) } else { e }))?;
+                    dispatched = true;
                 }
                 self.input
                     .type_unicode(keyboard, &step.text, cancel)
-                    .map_err(map_err)?;
+                    .map_err(|e| map_err(if dispatched { mark_uncertain(e) } else { e }))?;
             }
             "key" | "press" | "hotkey" => {
                 if block_system_input {
@@ -1113,7 +1234,7 @@ impl PlatformBackend {
                 }
                 self.policy.check_hotkey(&step.key).map_err(map_err)?;
                 let keyboard =
-                    KeyboardTarget::from_frame(raw_hwnd()?, captured).map_err(map_err)?;
+                    KeyboardTarget::from_frame(raw_hwnd()?, baseline.keyboard).map_err(map_err)?;
                 self.input
                     .send_key_combo(keyboard, &step.key, cancel)
                     .map_err(map_err)?;
@@ -1170,6 +1291,7 @@ impl DesktopPlatform for PlatformBackend {
                 "Region capture requires a window_id and image mode.",
             ));
         }
+        before_input(cancel)?;
         let (mut state, target_hwnd) = if need_tree {
             self.observe_state(
                 &params.app_id,
@@ -1211,47 +1333,64 @@ impl DesktopPlatform for PlatformBackend {
         };
 
         if !need_tree {
-            self.view.invalidate();
+            self.invalidate_observation();
             if !explicit {
                 self.last_target_window = None;
             }
         }
         let screenshot = if need_shot {
             let capture_hwnd = if explicit { target_hwnd } else { None };
-            let mask_rects = if capture_hwnd.is_none() {
-                self.disallowed_window_rects()?
-            } else {
-                Vec::new()
-            };
-            // Retain the input baseline through the model's image inspection, not just within a batch.
-            self.input.begin_batch();
-            let keyboard = capture_hwnd.and_then(KeyboardTarget::capture);
-            let (shot, masked_count) = capture_png(
-                capture_hwnd,
-                &state.display,
-                &mask_rects,
-                params.region.as_ref(),
-            )?;
-            if let Some(hwnd) = capture_hwnd {
-                let live = window_info_for_hwnd(hwnd, foreground_hwnd().unwrap_or_default(), false)
-                    .ok_or_else(|| {
-                        HelperError::new("stale_ref", "Window closed during capture.")
-                    })?;
-                target::verify(
-                    self.last_target_window.as_ref(),
-                    &state.target_window_id,
-                    &live,
+            let shot_result = (|| -> Result<_, HelperError> {
+                before_input(cancel)?;
+                let mask_rects = if capture_hwnd.is_none() {
+                    self.disallowed_window_rects()?
+                } else {
+                    Vec::new()
+                };
+                before_input(cancel)?;
+                // Retain the input baseline through the model's image inspection, not just within a batch.
+                self.input.begin_batch();
+                let keyboard = capture_hwnd.and_then(KeyboardTarget::capture);
+                let (shot, masked_count) = capture_png(
+                    capture_hwnd,
+                    &state.display,
+                    &mask_rects,
+                    params.region.as_ref(),
                 )?;
-                self.frame_pending = Some(CapturedFrame {
-                    keyboard: keyboard.filter(|k| Some(*k) == KeyboardTarget::capture(hwnd)),
-                });
+                before_input(cancel)?;
+                if let Some(hwnd) = capture_hwnd {
+                    let live =
+                        window_info_for_hwnd(hwnd, foreground_hwnd().unwrap_or_default(), false)
+                            .ok_or_else(|| {
+                                HelperError::new("stale_ref", "Window closed during capture.")
+                            })?;
+                    target::verify(
+                        self.last_target_window.as_ref(),
+                        &state.target_window_id,
+                        &live,
+                    )?;
+                    self.frame_pending = Some(CapturedFrame {
+                        keyboard: keyboard.filter(|k| Some(*k) == KeyboardTarget::capture(hwnd)),
+                        window: live,
+                    });
+                }
+                Ok((shot, masked_count))
+            })();
+            match shot_result {
+                Ok((shot, masked_count)) => {
+                    if masked_count > 0 {
+                        state.observation_notes.push(format!(
+                            "Masked {masked_count} disallowed/unidentified window(s) in desktop screenshot"
+                        ));
+                    }
+                    Some(shot)
+                }
+                Err(err) => {
+                    self.invalidate_observation();
+                    self.last_target_window = None;
+                    return Err(err);
+                }
             }
-            if masked_count > 0 {
-                state.observation_notes.push(format!(
-                    "Masked {masked_count} disallowed/unidentified window(s) in desktop screenshot"
-                ));
-            }
-            Some(shot)
         } else {
             None
         };
@@ -1285,6 +1424,7 @@ impl DesktopPlatform for PlatformBackend {
         let frame = self.frame_pending.take();
         target::validate_keyboard_steps(&params.steps)?;
         let from_frame = frame.is_some() && params.steps.iter().any(target::uses_system_input);
+        let input_baseline = InputBaseline::capture(frame, self.last_target_window.as_ref());
         if !from_frame {
             self.input.begin_batch();
         }
@@ -1381,7 +1521,7 @@ impl DesktopPlatform for PlatformBackend {
             let focused_hwnd = match self.execute_one_step(
                 idx,
                 &params.steps[i..],
-                frame.as_ref().and_then(|f| f.keyboard),
+                &input_baseline,
                 params.block_system_input || restricted,
                 allow_elevated,
                 cancel,
@@ -1426,7 +1566,8 @@ impl DesktopPlatform for PlatformBackend {
                     }
                     if next.op == "wait_text" {
                         return next.app_id.is_empty()
-                            && (next.window_id.is_empty() || next.window_id == w.window_id);
+                            && (next.window_id.is_empty()
+                                || next.window_id.eq_ignore_ascii_case(&w.window_id));
                     }
                     !next.ref_id.is_empty()
                         && matches!(next.op.as_str(), "click" | "set_checked" | "type")
@@ -1516,6 +1657,7 @@ impl DesktopPlatform for PlatformBackend {
         };
         // Skip expensive post-act UIA walk when cancelled so shutdown settles promptly!
         let mut state = if cancel.load(Ordering::SeqCst) {
+            self.invalidate_observation();
             self.base_state(Vec::new())
         } else if let Some((sample, reads, hits)) = local {
             let mut state = self.base_state(self.visible_windows());
@@ -1564,6 +1706,7 @@ impl DesktopPlatform for PlatformBackend {
         params: &AppParams,
         cancel: &AtomicBool,
     ) -> Result<AppActionResult, HelperError> {
+        self.frame_pending = None;
         let allow_elevated = params.allow_elevated || self.policy.allow_elevated;
         if params.action == "open" {
             let target = if params.app_id.is_empty() {
@@ -1579,7 +1722,6 @@ impl DesktopPlatform for PlatformBackend {
             let mut child = launch_app(&resolved_exe, cancel)?;
             self.view.invalidate();
             self.last_target_window = None;
-            self.frame_pending = None;
             self.watch = None;
             let deadline = Instant::now() + Duration::from_secs(2);
             // A process handle keeps the launched PID reserved. Never infer a
@@ -1603,15 +1745,21 @@ impl DesktopPlatform for PlatformBackend {
                 },
             );
             before_input(cancel)?;
-            if let Some(target) = candidate
-                && let Ok((state, _)) =
-                    self.observe_state("", &target.window_id, None, true, cancel)
-                && state.target_window_id == target.window_id
-            {
-                return Ok(AppActionResult {
-                    state,
-                    warning: String::new(),
-                });
+            if let Some(target) = candidate {
+                match self.observe_state("", &target.window_id, None, true, cancel) {
+                    Ok((state, _))
+                        if state
+                            .target_window_id
+                            .eq_ignore_ascii_case(&target.window_id) =>
+                    {
+                        return Ok(AppActionResult {
+                            state,
+                            warning: String::new(),
+                        });
+                    }
+                    Err(err) if cancel.load(Ordering::SeqCst) => return Err(err),
+                    _ => {}
+                }
             }
             return Ok(AppActionResult {
                 state: self.base_state(self.visible_windows()),
@@ -1639,15 +1787,18 @@ impl DesktopPlatform for PlatformBackend {
             sleep_cancellable(80, cancel);
         }
         before_input(cancel)?;
-        let (state, _) = self
-            .observe_state(&info.app_id, &info.window_id, None, false, cancel)
-            .unwrap_or_else(|_| (self.base_state(self.visible_windows()), None));
+        let (state, _) =
+            match self.observe_state(&info.app_id, &info.window_id, None, false, cancel) {
+                Ok(res) => res,
+                Err(err) if cancel.load(Ordering::SeqCst) => return Err(err),
+                Err(_) => (self.base_state(self.visible_windows()), None),
+            };
         if params.action == "focus"
-            && (state.target_window_id != info.window_id
+            && (!state.target_window_id.eq_ignore_ascii_case(&info.window_id)
                 || state
                     .active_window
                     .as_ref()
-                    .is_none_or(|w| w.window_id != info.window_id)
+                    .is_none_or(|w| !w.window_id.eq_ignore_ascii_case(&info.window_id))
                 || foreground_hwnd() != Some(hwnd))
         {
             return Err(HelperError::new("occluded", windows_util::FOCUS_REQUIRED));
@@ -1687,6 +1838,7 @@ impl DesktopPlatform for PlatformBackend {
         params: &WaitParams,
         cancel: &Arc<AtomicBool>,
     ) -> Result<AppActionResult, HelperError> {
+        self.frame_pending = None;
         let timeout_ms = params.timeout_ms.clamp(100, 15000);
         let timeout = Duration::from_millis(timeout_ms);
         let start = Instant::now();
@@ -1718,9 +1870,11 @@ impl DesktopPlatform for PlatformBackend {
                 }
             }
             "text" => {
+                let (target_app, target_win) =
+                    self.resolve_wait_text_target(&params.app_id, &params.window_id);
                 match self.wait_for_text(
-                    &params.app_id,
-                    &params.window_id,
+                    &target_app,
+                    &target_win,
                     conditions::Condition {
                         text: &params.text,
                         role: &params.match_role,
@@ -1765,9 +1919,17 @@ impl DesktopPlatform for PlatformBackend {
                 params.until
             )
         };
-        let (state, _) = self
-            .observe_state(&params.app_id, &params.window_id, None, false, cancel)
-            .unwrap_or_else(|_| (self.base_state(self.visible_windows()), None));
+        before_input(cancel)?;
+        let (obs_app, obs_win) = if params.until == "text" {
+            self.resolve_wait_text_target(&params.app_id, &params.window_id)
+        } else {
+            (params.app_id.clone(), params.window_id.clone())
+        };
+        let (state, _) = match self.observe_state(&obs_app, &obs_win, None, false, cancel) {
+            Ok(res) => res,
+            Err(err) if cancel.load(Ordering::SeqCst) => return Err(err),
+            Err(_) => (self.base_state(self.visible_windows()), None),
+        };
         Ok(AppActionResult { state, warning })
     }
 
@@ -1790,6 +1952,71 @@ mod tests {
         assert!(adopt_wait_target(&mut last, &window("B")));
         assert_eq!(last.as_ref().unwrap().window_id, "B");
         assert!(!adopt_wait_target(&mut last, &window("B")));
+    }
+
+    #[test]
+    fn input_baseline_keeps_captured_frame_geometry_across_wait_target_updates() {
+        let make_win = |id: &str, x: i32| WindowInfo {
+            window_id: id.into(),
+            app_id: "demo".into(),
+            pid: 42,
+            dpi: 96,
+            bounds: Some(Bounds {
+                x,
+                y: 200,
+                width: 800,
+                height: 600,
+            }),
+            ..Default::default()
+        };
+
+        // 1. Same window moved after screenshot (x=100 -> x=150):
+        // wait_text refreshes last_target_window to x=150, but coordinate verification
+        // uses the immutable CapturedFrame geometry (x=100) and rejects with stale_ref.
+        let win_a_100 = make_win("w:100:2a:17", 100);
+        let win_a_150 = make_win("w:100:2a:17", 150);
+        let mut last = Some(win_a_100.clone());
+        let baseline = InputBaseline::capture(
+            Some(CapturedFrame {
+                keyboard: None,
+                window: win_a_100.clone(),
+            }),
+            last.as_ref(),
+        );
+        assert!(!adopt_wait_target(&mut last, &win_a_150));
+        assert_eq!(last.as_ref().unwrap().bounds, win_a_150.bounds);
+        let err = target::verify(baseline.window.as_ref(), "w:100:2a:17", &win_a_150)
+            .expect_err("moved window must reject stale screenshot coordinates");
+        assert_eq!(err.code, "stale_ref");
+
+        // 2. Same window unmoved (x=100 -> x=100): wait_text + coordinate verification passes.
+        let mut last_same = Some(win_a_100.clone());
+        let baseline_same = InputBaseline::capture(
+            Some(CapturedFrame {
+                keyboard: None,
+                window: win_a_100.clone(),
+            }),
+            last_same.as_ref(),
+        );
+        assert!(!adopt_wait_target(&mut last_same, &win_a_100));
+        assert!(target::verify(baseline_same.window.as_ref(), "w:100:2a:17", &win_a_100).is_ok());
+
+        // 3. Cross-window wait_text (A -> B): last_target_window switches to B for post-batch
+        // refresh & follow-up screenshot, while old input baseline stays bound to A and refuses B.
+        let win_b = make_win("w:200:2a:17", 300);
+        let mut last_cross = Some(win_a_100.clone());
+        let baseline_cross = InputBaseline::capture(
+            Some(CapturedFrame {
+                keyboard: None,
+                window: win_a_100,
+            }),
+            last_cross.as_ref(),
+        );
+        assert!(adopt_wait_target(&mut last_cross, &win_b));
+        assert_eq!(last_cross.as_ref().unwrap().window_id, "w:200:2a:17");
+        let cross_err = target::verify(baseline_cross.window.as_ref(), "w:200:2a:17", &win_b)
+            .expect_err("cross-window wait must not rebind old screenshot coordinates");
+        assert_eq!(cross_err.code, "occluded");
     }
 
     #[test]
@@ -1909,6 +2136,41 @@ mod tests {
         }
         assert!(guard.check_hotkey("ctrl+c").is_ok());
         assert!(guard.check_hotkey("ctrl+shift+s").is_ok());
+
+        // Hotkey alias canonicalization parity across all 8 input.rs::parse_vk alias pairs.
+        let mut alias_guard = PolicyGuard::default();
+        alias_guard.update(&HelloParams {
+            local_refresh: false,
+            allow_elevated: false,
+            allow_agent_host: false,
+            blocked_apps: vec![],
+            allowed_apps: vec![],
+            blocked_hotkeys: vec![
+                "ctrl+enter".into(),
+                "ctrl+backspace".into(),
+                "ctrl+pageup".into(),
+                "ctrl+pagedown".into(),
+                "alt+left".into(),
+                "alt+right".into(),
+                "alt+up".into(),
+                "alt+down".into(),
+            ],
+        });
+        for alias_combo in [
+            "ctrl+return",
+            "ctrl+bs",
+            "ctrl+pgup",
+            "ctrl+pgdn",
+            "alt+arrowleft",
+            "alt+arrowright",
+            "alt+arrowup",
+            "alt+arrowdown",
+        ] {
+            assert!(
+                alias_guard.check_hotkey(alias_combo).is_err(),
+                "alias combo {alias_combo:?} must match canonical blocked hotkey"
+            );
+        }
     }
 
     #[test]
@@ -1951,8 +2213,58 @@ mod tests {
             cancel.store(true, Ordering::SeqCst);
             Ok(())
         });
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().code, "uncertain");
         assert_eq!(sent, ["ctrl+a"]);
+
+        // Pre-dispatch cancellation before ctrl+a stays unavailable (not uncertain).
+        let pre_cancel = AtomicBool::new(true);
+        let pre = clear_field(&pre_cancel, |_| panic!("must not dispatch after cancel"));
+        assert_eq!(pre.unwrap_err().code, "unavailable");
+    }
+
+    #[test]
+    fn mark_uncertain_converts_post_side_effect_errors_and_preserves_takeover() {
+        for code in ["stale_ref", "occluded", "unavailable"] {
+            let converted = mark_uncertain(HelperError::new(code, "detail"));
+            assert_eq!(converted.code, "uncertain");
+            assert_eq!(converted.message, "detail");
+            let (rep, stop) =
+                step_error_report(1, "type", "e1", &converted.code, &converted.message);
+            assert_eq!(rep.status, "uncertain");
+            assert_eq!(rep.error_code, "unavailable");
+            assert_eq!(stop, "step_failed");
+        }
+        // Post-side-effect human_takeover MUST emit status="uncertain" AND stop_reason="human_takeover".
+        let takeover = mark_uncertain(HelperError::new("human_takeover", "user moved mouse"));
+        let (rep, stop) =
+            step_error_report(1, "drag", "(10,20)", &takeover.code, &takeover.message);
+        assert_eq!(rep.status, "uncertain");
+        assert_eq!(rep.error_code, "human_takeover");
+        assert_eq!(stop, "human_takeover");
+    }
+
+    static TEST_BACKEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn cancelled_observe_returns_err_instead_of_swallowing() {
+        let _guard = TEST_BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut backend = PlatformBackend::new().expect("init backend");
+        let cancel = Arc::new(AtomicBool::new(true));
+        let err = backend
+            .observe(
+                &ObserveParams {
+                    region: None,
+                    mode: "both".into(),
+                    app_id: String::new(),
+                    window_id: String::new(),
+                    max_depth: 4,
+                    max_elements: 20,
+                },
+                &cancel,
+            )
+            .err()
+            .expect("cancelled observe must return Err");
+        assert_eq!(err.code, "unavailable");
     }
 
     #[test]
@@ -2015,5 +2327,121 @@ mod tests {
         });
         assert!(!guard.is_window_disallowed(&host_ide));
         assert!(guard.enforce_window(&host_ide, false).is_ok());
+    }
+
+    #[test]
+    fn early_error_in_app_and_wait_clears_frame_pending() {
+        let _guard = TEST_BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut backend = PlatformBackend::new().expect("init backend");
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        backend.frame_pending = Some(CapturedFrame {
+            keyboard: None,
+            window: WindowInfo::default(),
+        });
+        let app_err = backend
+            .app(
+                &AppParams {
+                    action: "open".into(),
+                    app_id: String::new(),
+                    window_id: String::new(),
+                    app_name: String::new(),
+                    allow_elevated: false,
+                },
+                &cancel,
+            )
+            .err()
+            .expect("empty open target must return Err");
+        assert_eq!(app_err.code, "blocked");
+        assert!(
+            backend.frame_pending.is_none(),
+            "app early error must clear frame_pending"
+        );
+
+        backend.frame_pending = Some(CapturedFrame {
+            keyboard: None,
+            window: WindowInfo::default(),
+        });
+        let wait_err = backend
+            .wait(
+                &WaitParams {
+                    until: "invalid_mode".into(),
+                    app_id: String::new(),
+                    window_id: String::new(),
+                    text: String::new(),
+                    timeout_ms: 100,
+                    match_role: String::new(),
+                },
+                &cancel,
+            )
+            .err()
+            .expect("invalid wait mode must return Err");
+        assert_eq!(wait_err.code, "bad_request");
+        assert!(
+            backend.frame_pending.is_none(),
+            "wait early error must clear frame_pending"
+        );
+    }
+
+    #[test]
+    fn refresh_wait_target_updates_moved_window_bounds_and_falls_back_when_closed() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        };
+        use windows::core::w;
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                -30000,
+                -30000,
+                100,
+                50,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create offscreen test window");
+            let initial = window_info_for_hwnd(hwnd, HWND::default(), false)
+                .expect("query initial window info");
+            assert_eq!(
+                initial.bounds,
+                Some(Bounds {
+                    x: -30000,
+                    y: -30000,
+                    width: 100,
+                    height: 50,
+                })
+            );
+            SetWindowPos(
+                hwnd,
+                None,
+                -29900,
+                -29850,
+                140,
+                70,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+            .expect("move test window");
+            let refreshed = refresh_wait_target(hwnd, initial.clone());
+            assert_eq!(refreshed.window_id, initial.window_id);
+            assert_eq!(
+                refreshed.bounds,
+                Some(Bounds {
+                    x: -29900,
+                    y: -29850,
+                    width: 140,
+                    height: 70,
+                })
+            );
+            let _ = DestroyWindow(hwnd);
+            let fallback = refresh_wait_target(hwnd, initial.clone());
+            assert_eq!(fallback.bounds, initial.bounds);
+        }
     }
 }

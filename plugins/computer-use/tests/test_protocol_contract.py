@@ -109,6 +109,23 @@ def test_validate_steps_rejects_malformed_inputs() -> None:
     )
     assert all(step.x is None and step.y is None for step in normalized)
 
+    # Embedded NUL in type text MUST fail with bad_request, while falsy text=0 preserves "0".
+    with pytest.raises(ComputerError) as nul_exc:
+        validate_steps([{"op": "type", "ref": "e1", "text": "a\0b"}])
+    assert nul_exc.value.code == "bad_request"
+    zero_step = validate_steps([{"op": "type", "ref": "e1", "text": 0}])  # type: ignore[list-item]
+    assert zero_step[0].text == "0"
+
+    # Uppercase hex w:... window_id normalizes to lowercase while non-w: synthetic IDs stay untouched.
+    obs_win = validate_observe_request("ui_tree", "", "W:1A2B:3C:4D", 4, 20, 500)
+    assert obs_win.window_id == "w:1a2b:3c:4d"
+    wait_win = validate_wait_request("window", "", "W:1A2B:3C:4D", "", 1000)
+    assert wait_win.window_id == "w:1a2b:3c:4d"
+    step_win = validate_steps([{"op": "focus", "window_id": "W:1A2B:3C:4D"}])
+    assert step_win[0].window_id == "w:1a2b:3c:4d"
+    synthetic_win = validate_observe_request("ui_tree", "", "B", 4, 20, 500)
+    assert synthetic_win.window_id == "B"
+
 
 def test_validate_observe_and_wait_requests() -> None:
     obs = validate_observe_request("both", "notepad", "", 99, 500, 99999)

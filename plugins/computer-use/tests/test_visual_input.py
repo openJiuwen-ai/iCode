@@ -56,6 +56,14 @@ def test_no_controls_and_unknown_foreground_have_specific_recovery() -> None:
 def test_focus_requires_confirmation_even_on_legacy_replies() -> None:
     state = _state()
     assert parse_app({}, state, "focus", "w1").batch_complete
+    assert parse_app(
+        {},
+        replace(
+            state, target_window_id="w:1a:2b:3c", active_window=replace(state.active_window, window_id="w:1a:2b:3c")
+        ),  # type: ignore[arg-type]
+        "focus",
+        "W:1A:2B:3C",
+    ).batch_complete
     assert parse_app({"warning": "slow"}, state, "restore", "w1").warning == "slow"
     for reply, observed, target in [
         ({"warning": "Focus unavailable"}, state, "w1"),

@@ -81,6 +81,24 @@ impl Sample {
         value.map_err(|_| self.truncated += 1).ok()
     }
 
+    fn optional_bool(
+        &mut self,
+        value: windows::core::Result<windows::Win32::Foundation::BOOL>,
+    ) -> Option<bool> {
+        self.required(value)
+            .map(windows::Win32::Foundation::BOOL::as_bool)
+    }
+
+    fn cached_bool_prop(&mut self, value: windows::core::Result<windows::core::VARIANT>) -> bool {
+        match value {
+            Ok(v) => bool::try_from(&v).unwrap_or(false),
+            Err(_) => {
+                self.truncated += 1;
+                false
+            }
+        }
+    }
+
     fn edge(
         &mut self,
         result: windows::core::Result<IUIAutomationElement>,
@@ -113,6 +131,10 @@ impl PublishedView {
         self.previous.clear();
         self.window_id.clear();
         self.incomplete = true;
+    }
+
+    pub fn window_id(&self) -> &str {
+        &self.window_id
     }
 
     pub fn limits_for(&self, window_id: &str) -> SampleLimits {
@@ -217,7 +239,12 @@ impl UiaContext {
                 access::UIA_IsTogglePatternAvailablePropertyId,
                 access::UIA_IsSelectionItemPatternAvailablePropertyId,
             ] {
-                let _ = cache_req.AddProperty(prop);
+                cache_req.AddProperty(prop).map_err(|e| {
+                    HelperError::new(
+                        "unavailable",
+                        format!("UIA cache_req failed to register property {}: {e}", prop.0),
+                    )
+                })?;
             }
             Ok(Self {
                 automation,
@@ -234,8 +261,10 @@ impl UiaContext {
     ) -> Option<(UiElement, StoredRef)> {
         unsafe {
             let fresh = stored.element.BuildUpdatedCache(&self.cache_req).ok()?;
-            // A missing entry invalidates local refresh and forces a full walk.
-            self.extract_cached_element(&fresh, stored.hwnd, target, &mut Sample::default())
+            // A missing entry or COM property error invalidates local refresh and forces a full walk.
+            let mut sample = Sample::default();
+            let entry = self.extract_cached_element(&fresh, stored.hwnd, target, &mut sample)?;
+            (sample.truncated == 0).then_some(entry)
         }
     }
 
@@ -343,7 +372,7 @@ impl UiaContext {
                 let is_wrapper = if raw_depth == 0 {
                     false
                 } else {
-                    Self::is_structural_wrapper_element(&el, has_children)
+                    Self::is_structural_wrapper_element(&el, has_children, &mut sample)
                 };
 
                 if raw_depth > 0
@@ -398,38 +427,45 @@ impl UiaContext {
         }
     }
 
-    unsafe fn is_structural_wrapper_element(el: &IUIAutomationElement, has_children: bool) -> bool {
+    unsafe fn is_structural_wrapper_element(
+        el: &IUIAutomationElement,
+        has_children: bool,
+        sample: &mut Sample,
+    ) -> bool {
         if !has_children {
             return false;
         }
         unsafe {
-            let Ok(ctrl_type) = el.CachedControlType() else {
+            let Some(ctrl_type) = sample.required(el.CachedControlType()) else {
                 return false;
             };
-            let has_value = Self::cached_bool(el, access::UIA_IsValuePatternAvailablePropertyId);
+            let has_value =
+                Self::cached_bool(el, access::UIA_IsValuePatternAvailablePropertyId, sample);
             let has_any_pattern = has_value
-                || Self::cached_bool(el, access::UIA_IsInvokePatternAvailablePropertyId)
-                || Self::cached_bool(el, access::UIA_IsTogglePatternAvailablePropertyId)
-                || Self::cached_bool(el, access::UIA_IsSelectionItemPatternAvailablePropertyId);
-            let is_password = matches!(el.CachedIsPassword(), Ok(b) if b.as_bool());
+                || Self::cached_bool(el, access::UIA_IsInvokePatternAvailablePropertyId, sample)
+                || Self::cached_bool(el, access::UIA_IsTogglePatternAvailablePropertyId, sample)
+                || Self::cached_bool(
+                    el,
+                    access::UIA_IsSelectionItemPatternAvailablePropertyId,
+                    sample,
+                );
+            let is_password = sample.optional_bool(el.CachedIsPassword()).unwrap_or(true);
             is_structural_wrapper(ctrl_type.0, has_any_pattern, is_password, has_children)
         }
     }
 
-    unsafe fn cached_bool(el: &IUIAutomationElement, prop: access::UIA_PROPERTY_ID) -> bool {
-        unsafe {
-            el.GetCachedPropertyValue(prop)
-                .ok()
-                .and_then(|v| bool::try_from(&v).ok())
-                .unwrap_or(false)
-        }
+    unsafe fn cached_bool(
+        el: &IUIAutomationElement,
+        prop: access::UIA_PROPERTY_ID,
+        sample: &mut Sample,
+    ) -> bool {
+        unsafe { sample.cached_bool_prop(el.GetCachedPropertyValue(prop)) }
     }
 
-    unsafe fn cached_value(el: &IUIAutomationElement) -> Option<String> {
+    unsafe fn cached_value(el: &IUIAutomationElement, sample: &mut Sample) -> Option<String> {
         unsafe {
-            let value = el
-                .GetCachedPropertyValue(access::UIA_ValueValuePropertyId)
-                .ok()?;
+            let value =
+                sample.required(el.GetCachedPropertyValue(access::UIA_ValueValuePropertyId))?;
             // Variant conversion can coerce missing data to an empty string.
             if value.as_raw().Anonymous.Anonymous.vt != windows::Win32::System::Variant::VT_BSTR.0 {
                 return None;
@@ -446,11 +482,7 @@ impl UiaContext {
         sample: &mut Sample,
     ) -> Option<(UiElement, StoredRef)> {
         unsafe {
-            if el
-                .CachedIsOffscreen()
-                .ok()
-                .is_some_and(windows::Win32::Foundation::BOOL::as_bool)
-            {
+            if sample.required(el.CachedIsOffscreen())?.as_bool() {
                 return None;
             }
             let ctrl_type = sample.required(el.CachedControlType())?;
@@ -458,21 +490,26 @@ impl UiaContext {
             let name = control_name(sample.required(el.CachedName())?);
 
             // Fail-closed password protection: expose ValuePattern ONLY when IsPassword is explicitly false.
-            let explicitly_not_password = matches!(el.CachedIsPassword(), Ok(b) if !b.as_bool())
-                && matches!(
-                    el.GetCachedPropertyValue(access::UIA_IsPasswordPropertyId)
-                        .ok()
-                        .and_then(|v| bool::try_from(&v).ok()),
-                    Some(false)
-                );
-            let has_value = Self::cached_bool(el, access::UIA_IsValuePatternAvailablePropertyId);
-            let is_password = matches!(el.CachedIsPassword(), Ok(b) if b.as_bool())
-                || (has_value && !explicitly_not_password);
+            let is_password_flag = sample.optional_bool(el.CachedIsPassword());
+            let is_password_prop = match el.GetCachedPropertyValue(access::UIA_IsPasswordPropertyId)
+            {
+                Ok(v) => bool::try_from(&v).ok(),
+                Err(_) => {
+                    sample.truncated += 1;
+                    None
+                }
+            };
+            let explicitly_not_password =
+                is_password_flag == Some(false) && is_password_prop == Some(false);
+            let has_value =
+                Self::cached_bool(el, access::UIA_IsValuePatternAvailablePropertyId, sample);
+            let is_password =
+                is_password_flag == Some(true) || (has_value && !explicitly_not_password);
             let mut states = Vec::new();
             let value = if !has_value {
                 String::new()
             } else if explicitly_not_password {
-                let read = Self::cached_value(el);
+                let read = Self::cached_value(el, sample);
                 if read.as_deref() == Some("") {
                     states.push("value_empty".into());
                 }
@@ -481,58 +518,53 @@ impl UiaContext {
                 "[PASSWORD]".to_string()
             };
 
-            let is_interactive = is_interactive_control(ctrl_type.0);
-            if !is_interactive && name.is_empty() && value.is_empty() {
+            let has_toggle =
+                Self::cached_bool(el, access::UIA_IsTogglePatternAvailablePropertyId, sample);
+            let has_control_pattern = has_value || has_toggle;
+            if !is_interactive_control(ctrl_type.0)
+                && !has_control_pattern
+                && name.is_empty()
+                && value.is_empty()
+            {
                 return None;
             }
 
-            let bounds = el.CachedBoundingRectangle().ok().and_then(|r| {
-                let w = r.right - r.left;
-                let h = r.bottom - r.top;
-                if w > 0 && h > 0 {
-                    Some(Bounds {
-                        x: r.left,
-                        y: r.top,
-                        width: w,
-                        height: h,
-                    })
-                } else {
-                    None
-                }
-            });
-            if bounds.is_none() && !is_interactive {
+            let rect = sample.required(el.CachedBoundingRectangle())?;
+            let bounds = parse_element_bounds(rect);
+            if !should_keep_element(
+                ctrl_type.0,
+                &name,
+                &value,
+                bounds.as_ref(),
+                has_control_pattern,
+            ) {
                 return None;
             }
 
             if is_password {
                 states.push("password".to_string());
             }
-            if let Ok(enabled) = el.CachedIsEnabled()
-                && !enabled.as_bool()
-            {
+            if sample.optional_bool(el.CachedIsEnabled()) == Some(false) {
                 states.push("disabled".to_string());
             }
-            if let Ok(focused) = el.CachedHasKeyboardFocus()
-                && focused.as_bool()
-            {
+            if sample.optional_bool(el.CachedHasKeyboardFocus()) == Some(true) {
                 states.push("focused".to_string());
             }
 
             let mut patterns = Vec::new();
-            if Self::cached_bool(el, access::UIA_IsInvokePatternAvailablePropertyId) {
+            if Self::cached_bool(el, access::UIA_IsInvokePatternAvailablePropertyId, sample) {
                 patterns.push("invoke".to_string());
             }
             if has_value {
                 patterns.push("value".to_string());
-                if Self::cached_bool(el, access::UIA_ValueIsReadOnlyPropertyId) {
+                if Self::cached_bool(el, access::UIA_ValueIsReadOnlyPropertyId, sample) {
                     states.push("readonly".into());
                 }
             }
-            if Self::cached_bool(el, access::UIA_IsTogglePatternAvailablePropertyId) {
+            if has_toggle {
                 patterns.push("toggle".to_string());
-                let toggle = el
-                    .GetCachedPropertyValue(access::UIA_ToggleToggleStatePropertyId)
-                    .ok()
+                let toggle = sample
+                    .required(el.GetCachedPropertyValue(access::UIA_ToggleToggleStatePropertyId))
                     .and_then(|v| i32::try_from(&v).ok());
                 states.push(
                     match toggle {
@@ -544,11 +576,16 @@ impl UiaContext {
                     .into(),
                 );
             }
-            if Self::cached_bool(el, access::UIA_IsSelectionItemPatternAvailablePropertyId) {
+            if Self::cached_bool(
+                el,
+                access::UIA_IsSelectionItemPatternAvailablePropertyId,
+                sample,
+            ) {
                 patterns.push("select".to_string());
-                if let Some(selected) = el
-                    .GetCachedPropertyValue(access::UIA_SelectionItemIsSelectedPropertyId)
-                    .ok()
+                if let Some(selected) = sample
+                    .required(
+                        el.GetCachedPropertyValue(access::UIA_SelectionItemIsSelectedPropertyId),
+                    )
                     .and_then(|v| bool::try_from(&v).ok())
                 {
                     states.push(format!("selected={selected}"));
@@ -767,14 +804,18 @@ pub fn set_checked(
 
 fn commit_value(
     cancel: &AtomicBool,
-    read_only: bool,
+    read_only: Option<bool>,
     set: impl FnOnce() -> windows::core::Result<()>,
 ) -> Result<(), HelperError> {
     super::before_input(cancel)?;
-    if read_only {
-        return Err(HelperError::new("blocked", "The target is read-only."));
+    match read_only {
+        Some(false) => set().map_err(|_| uncertain_action()),
+        Some(true) => Err(HelperError::new("blocked", "The target is read-only.")),
+        None => Err(HelperError::new(
+            "blocked",
+            "Cannot verify whether target is read-only (fail-closed).",
+        )),
     }
-    set().map_err(|_| uncertain_action())
 }
 
 #[test]
@@ -782,7 +823,7 @@ fn cancellation_during_property_read_prevents_write() {
     let cancel = AtomicBool::new(false);
     let read_property = || {
         cancel.store(true, Ordering::SeqCst);
-        false
+        Some(false)
     };
     assert!(commit_value(&cancel, read_property(), || panic!("unexpected write")).is_err());
 }
@@ -816,7 +857,7 @@ pub fn try_uia_set_value(
         let bstr = BSTR::from(target_text.as_str());
         commit_value(
             cancel,
-            vp.CurrentIsReadOnly().is_ok_and(|v| v.as_bool()),
+            vp.CurrentIsReadOnly().ok().map(|v| v.as_bool()),
             || vp.SetValue(&bstr),
         )?;
         Ok(true)
@@ -825,6 +866,33 @@ pub fn try_uia_set_value(
 
 pub fn try_uia_focus(stored: &StoredRef) -> bool {
     unsafe { stored.element.SetFocus().is_ok() }
+}
+
+fn parse_element_bounds(rect: windows::Win32::Foundation::RECT) -> Option<Bounds> {
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    (w > 0 && h > 0).then_some(Bounds {
+        x: rect.left,
+        y: rect.top,
+        width: w,
+        height: h,
+    })
+}
+
+/// Keep interactive controls, custom value/toggle controls, and readable non-offscreen `text`
+/// labels even with 0x0 bounds so pre-existing controls/labels cannot disappear with `truncated == 0`.
+fn should_keep_element(
+    ctrl_type: i32,
+    name: &str,
+    value: &str,
+    bounds: Option<&Bounds>,
+    has_control_pattern: bool,
+) -> bool {
+    let is_control = is_interactive_control(ctrl_type) || has_control_pattern;
+    if !is_control && name.is_empty() && value.is_empty() {
+        return false;
+    }
+    bounds.is_some() || is_control || ctrl_type == access::UIA_TextControlTypeId.0
 }
 
 fn is_interactive_control(id: i32) -> bool {
@@ -1019,6 +1087,139 @@ mod tests {
     use windows::Win32::UI::Accessibility::{
         UIA_CustomControlTypeId, UIA_GroupControlTypeId, UIA_PaneControlTypeId,
     };
+
+    #[test]
+    fn cached_property_com_errors_increment_truncated_while_empty_values_do_not() {
+        use windows::Win32::Foundation::{BOOL, RECT};
+        use windows::core::VARIANT;
+
+        let mut sample = Sample::default();
+        assert_eq!(sample.optional_bool(Ok(BOOL(0))), Some(false));
+        assert_eq!(sample.optional_bool(Ok(BOOL(1))), Some(true));
+        assert!(!sample.cached_bool_prop(Ok(VARIANT::default())));
+        assert!(!sample.cached_bool_prop(Ok(VARIANT::from(false))));
+        assert!(sample.cached_bool_prop(Ok(VARIANT::from(true))));
+        assert_eq!(sample.required(Ok(RECT::default())), Some(RECT::default()));
+        assert_eq!(sample.truncated, 0);
+
+        assert_eq!(
+            sample.optional_bool(Err(windows::core::Error::empty())),
+            None
+        );
+        assert_eq!(sample.truncated, 1);
+        assert!(!sample.cached_bool_prop(Err(windows::core::Error::empty())));
+        assert_eq!(sample.truncated, 2);
+        assert!(
+            sample
+                .required::<RECT>(Err(windows::core::Error::empty()))
+                .is_none()
+        );
+        assert_eq!(sample.truncated, 3);
+    }
+
+    #[test]
+    fn zero_size_text_labels_are_retained_and_bounds_com_errors_mark_sample_incomplete() {
+        use windows::Win32::Foundation::RECT;
+
+        let empty_rect = RECT {
+            left: 10,
+            top: 20,
+            right: 10,
+            bottom: 20,
+        };
+        assert_eq!(parse_element_bounds(empty_rect), None);
+        let sized_rect = RECT {
+            left: 10,
+            top: 20,
+            right: 130,
+            bottom: 44,
+        };
+        let sized = parse_element_bounds(sized_rect).expect("positive rect yields bounds");
+
+        // 1. Bounds COM read failure increments sample.truncated so callers fail closed.
+        let mut failed_sample = Sample::default();
+        assert!(
+            failed_sample
+                .required::<RECT>(Err(windows::core::Error::empty()))
+                .is_none()
+        );
+        assert_eq!(failed_sample.truncated, 1);
+
+        // 2. Zero-size readable static text label is retained with bounds=None (sample stays complete).
+        assert!(should_keep_element(
+            access::UIA_TextControlTypeId.0,
+            "Submitted 42",
+            "",
+            None,
+            false,
+        ));
+        // Empty text label is still dropped.
+        assert!(!should_keep_element(
+            access::UIA_TextControlTypeId.0,
+            "",
+            "",
+            None,
+            false,
+        ));
+        // Zero-size non-interactive generic control without patterns is still dropped, while sized one is kept.
+        assert!(!should_keep_element(
+            UIA_PaneControlTypeId.0,
+            "Hidden Container",
+            "",
+            None,
+            false,
+        ));
+        assert!(should_keep_element(
+            UIA_PaneControlTypeId.0,
+            "Visible Container",
+            "",
+            Some(&sized),
+            false,
+        ));
+        // Zero-size custom controls with ValuePattern or TogglePattern remain retained (named or unnamed).
+        assert!(should_keep_element(
+            UIA_CustomControlTypeId.0,
+            "Custom Switch",
+            "",
+            None,
+            true,
+        ));
+        assert!(should_keep_element(
+            UIA_CustomControlTypeId.0,
+            "",
+            "",
+            None,
+            true,
+        ));
+        // Zero-size interactive controls remain retained.
+        assert!(should_keep_element(
+            access::UIA_ButtonControlTypeId.0,
+            "Submit",
+            "",
+            None,
+            false,
+        ));
+    }
+
+    #[test]
+    fn commit_value_fails_closed_when_readonly_unreadable() {
+        let cancel = AtomicBool::new(false);
+        let err = commit_value(&cancel, None, || {
+            panic!("must not write on unreadable readonly")
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "blocked");
+        let ro_err =
+            commit_value(&cancel, Some(true), || panic!("must not write readonly")).unwrap_err();
+        assert_eq!(ro_err.code, "blocked");
+        let mut wrote = false;
+        commit_value(&cancel, Some(false), || {
+            wrote = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(wrote);
+    }
 
     #[test]
     fn structural_wrapper_elides_layout_containers_but_preserves_semantic_and_leaf_nodes() {

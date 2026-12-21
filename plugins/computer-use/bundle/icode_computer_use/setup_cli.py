@@ -129,14 +129,18 @@ def _run_handshake(binary: Path, *, timeout: float = 5.0) -> tuple[int, str, str
             proc.stdin.flush()
             first = proc.stdout.readline(1024 * 1024)
             if first:
+                if not first.endswith(b"\n"):
+                    raise OSError("Helper hello reply was truncated or missing newline terminator.")
                 lines.append(first.decode("utf-8", errors="replace"))
-            proc.stdin.write(b'{"id": 2, "method": "shutdown", "params": {}}\n')
-            proc.stdin.flush()
-            second = proc.stdout.readline(1024 * 1024)
-            if second:
-                lines.append(second.decode("utf-8", errors="replace"))
+                proc.stdin.write(b'{"id": 2, "method": "shutdown", "params": {}}\n')
+                proc.stdin.flush()
+                second = proc.stdout.readline(1024 * 1024)
+                if second:
+                    if not second.endswith(b"\n"):
+                        raise OSError("Helper shutdown reply was truncated or missing newline terminator.")
+                    lines.append(second.decode("utf-8", errors="replace"))
             proc.stdin.close()
-            stderr_text = proc.stderr.read().decode("utf-8", errors="replace")
+            stderr_text = proc.stderr.read(64 * 1024).decode("utf-8", errors="replace")
             rc = proc.wait(timeout=max(0.5, timeout))
             result_box.append((rc, "".join(lines), stderr_text))
         except BaseException as exc:  # noqa: BLE001
@@ -148,11 +152,16 @@ def _run_handshake(binary: Path, *, timeout: float = 5.0) -> tuple[int, str, str
     if worker.is_alive():
         _kill_probe_tree(proc)
         worker.join(timeout=0.5)
-        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        pipes = (proc.stdin,) if worker.is_alive() else (proc.stdin, proc.stdout, proc.stderr)
+        for pipe in pipes:
             if pipe is not None:
                 with contextlib.suppress(OSError, ValueError):
                     pipe.close()
         raise subprocess.TimeoutExpired([str(binary)], timeout)
+    if err_box and proc.poll() is None:
+        _kill_probe_tree(proc)
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            proc.wait(timeout=1.0)
     for pipe in (proc.stdin, proc.stdout, proc.stderr):
         if pipe is not None:
             with contextlib.suppress(OSError, ValueError):

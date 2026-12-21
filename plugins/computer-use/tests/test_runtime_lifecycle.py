@@ -173,3 +173,54 @@ async def test_idle_reclaim_closes_helper_automatically(tmp_path: Path) -> None:
             break
         await asyncio.sleep(0.02)
     assert not drv.is_open
+
+
+async def test_lease_rejects_directory_junction_and_release_failure_adds_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Junction rejection on lease directory.
+    junction_dir = tmp_path / "junc"
+    orig_is_junction = Path.is_junction
+    monkeypatch.setattr(Path, "is_junction", lambda self: self == junction_dir or orig_is_junction(self))
+    with pytest.raises(ComputerError) as junc_exc:
+        DesktopLease(junction_dir).acquire("owner")
+    assert junc_exc.value.code == "permission_denied"
+
+    # _release_after_act failure surfaces a warning while poisoning/closing the helper.
+    class _FailReleaseDriver(FakeDriver):
+        async def release_held_inputs(self) -> None:
+            raise ComputerError("unavailable", "simulated release error")
+
+    drv = _FailReleaseDriver()
+    cfg = ComputerConfig(lease_dir=str(tmp_path / "lease-rel"), session_idle_seconds=0.0)
+    reg = ComputerRegistry(factory=lambda _o, _c: drv, config=cfg)
+    inv_owner = Owner(("s1", "sub_agent", "sub-99"), "invocation", 0.0)
+    outcome = await reg.run(
+        inv_owner,
+        lambda d: d.act([NormalizedStep("wait", timeout_ms=50)]),
+        release_inputs_after=True,
+    )
+    assert "Failed to confirm held-input release" in outcome.warning
+    for _ in range(50):
+        if not drv.is_open:
+            break
+        await asyncio.sleep(0.02)
+    assert not drv.is_open
+
+    # Model-callable close() MUST NOT clear takeover for sub_agent/workflow_node (prevents bypass).
+    sess_owner = Owner(("s1", "session", ""), "session", 0.0)
+    reg.yield_input(inv_owner.key, "sub-99")
+    reg.yield_input(sess_owner.key, "turn-1")
+    await reg.close(inv_owner.key)
+    await reg.close(sess_owner.key)
+    assert inv_owner.key in reg._takeovers
+    assert sess_owner.key in reg._takeovers
+    with pytest.raises(ComputerError) as inv_blocked:
+        await reg.run(inv_owner, lambda d: d.list_apps(), requires_control=True, invocation_id="sub-99")
+    assert inv_blocked.value.code == "human_takeover"
+
+    # Runtime teardown (drop_takeover=True) prunes invocation-scoped takeovers while keeping session-scoped ones.
+    await reg.close(inv_owner.key, drop_takeover=True)
+    await reg.close(sess_owner.key, drop_takeover=True)
+    assert inv_owner.key not in reg._takeovers
+    assert sess_owner.key in reg._takeovers

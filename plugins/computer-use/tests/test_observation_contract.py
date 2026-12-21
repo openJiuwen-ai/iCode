@@ -16,7 +16,7 @@ from icode_computer_use.stages import prepare_actions
 from icode_computer_use.verification import bind_guards, validate_expectations, verify_outcome
 from trajectory_eval import ORDERS, compare, receipt, verified_stages, verify
 
-LABEL = p.UiElement("e1", "text", "Submitted OLD", window_id="w")
+LABEL = p.UiElement("e1", "text", "Submitted OLD", bounds=p.Bounds(10, 20, 120, 24), window_id="w")
 BOX = p.UiElement("e2", "checkbox", "Confirm", states=("checked=false",), patterns=("toggle",), window_id="w")
 EDIT = p.UiElement("e3", "edit", "", value="hello", patterns=("value",), window_id="w")
 BASE = p.DesktopState(target_window_id="w", view_id="V", capabilities=("delta_view",), elements=(LABEL, BOX, EDIT))
@@ -373,6 +373,63 @@ def test_empty_requires_positive_value_evidence_and_receipts_need_complete_histo
         el = replace(EDIT, value="", states=states)
         checks = verify_outcome([{"role": "edit", "value": ""}], BASE, outcome(replace(BASE, elements=(el,))))
         assert checks.checks == (expected,)
+
+
+def test_zero_size_text_label_and_truncated_bounds_never_pass_new_text():
+    # Bounds COM read failure marks sample truncated -> new_text returns unavailable, never verified.
+    incomplete_before = replace(BASE, elements=(BOX, EDIT), truncated_elements=1)
+    after_sized = replace(
+        BASE,
+        elements=(
+            p.UiElement("e9", "text", "Submitted 42", bounds=p.Bounds(10, 20, 120, 24), window_id="w"),
+            BOX,
+            EDIT,
+        ),
+    )
+    assert verify_outcome(
+        [{"role": "text", "new_text": "Submitted "}], incomplete_before, outcome(after_sized)
+    ).checks == ("unavailable",)
+
+    # Zero-size (0x0) pre-existing text label retained with bounds=None on sample 1, sized on sample 2
+    # -> new_text returns unchanged, never verified.
+    zero_bounds_before = replace(
+        BASE,
+        elements=(p.UiElement("e1", "text", "Submitted 42", bounds=None, window_id="w"), BOX, EDIT),
+    )
+    assert verify_outcome(
+        [{"role": "text", "new_text": "Submitted "}], zero_bounds_before, outcome(after_sized)
+    ).checks == ("unchanged",)
+
+    # Absent in before, newly-appearing 0x0 (bounds=None or 0x0 Bounds) label in after
+    # -> new_text returns missing, NEVER verified.
+    absent_before = replace(BASE, elements=(BOX, EDIT))
+    for invisible_bounds in (None, p.Bounds(10, 20, 0, 0)):
+        after_invisible = replace(
+            BASE,
+            elements=(
+                p.UiElement("e9", "text", "Submitted 42", bounds=invisible_bounds, window_id="w"),
+                BOX,
+                EDIT,
+            ),
+        )
+        assert verify_outcome(
+            [{"role": "text", "new_text": "Submitted "}], absent_before, outcome(after_invisible)
+        ).checks == ("missing",)
+
+    # Case-normalized w: window_id tokens match as the same target window in verify_outcome.
+    before_case = replace(BASE, target_window_id="w:1a:2b:3c", elements=(BOX, EDIT))
+    after_case = replace(
+        BASE,
+        target_window_id="W:1A:2B:3C",
+        elements=(
+            p.UiElement("e9", "text", "Submitted 42", bounds=p.Bounds(10, 20, 120, 24), window_id="W:1A:2B:3C"),
+            BOX,
+            EDIT,
+        ),
+    )
+    assert verify_outcome([{"role": "text", "new_text": "Submitted "}], before_case, outcome(after_case)).checks == (
+        "verified",
+    )
 
 
 def test_uniform_references_and_hotkeys():

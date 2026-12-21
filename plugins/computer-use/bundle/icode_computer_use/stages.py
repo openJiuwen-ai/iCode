@@ -8,7 +8,18 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 from .policy import ComputerConfig
-from .protocol import MAX_BATCH_STEPS, ComputerError, DesktopState, Expectation, Frame, NormalizedStep, normalize_ref
+from .protocol import (
+    MAX_BATCH_STEPS,
+    ComputerError,
+    DesktopState,
+    Expectation,
+    Frame,
+    NormalizedStep,
+    UiElement,
+    WindowInfo,
+    normalize_ref,
+    normalize_window_id,
+)
 from .verification import bind_guards, complete_target, label_present, select_controls
 
 
@@ -57,9 +68,11 @@ def _bind_input(step: NormalizedStep, state: DesktopState | None, frame_id: str)
         return step
     if not state or not state.target_window_id:
         raise ComputerError("blocked", "Focus the intended window and observe it by window_id before system input.")
-    if step.window_id and step.window_id != state.target_window_id:
+    if step.window_id and normalize_window_id(step.window_id) != normalize_window_id(state.target_window_id):
         raise ComputerError("stale_ref", "Different window. Observe the intended window again.")
-    if not state.active_window or state.active_window.window_id != state.target_window_id:
+    if not state.active_window or normalize_window_id(state.active_window.window_id) != normalize_window_id(
+        state.target_window_id
+    ):
         raise ComputerError("blocked", "Target not in foreground. Use computer_app focus then observe it again.")
     step = replace(step, window_id=state.target_window_id)
     if frame_id:
@@ -87,6 +100,56 @@ def _canonical_checks(checks: Sequence[Expectation]) -> list[Expectation]:
     return normalized
 
 
+def _matches_window_app(app_id: str, window: WindowInfo) -> bool:
+    if "/" in app_id or "\\" in app_id:
+        return False
+    token = app_id.strip().lower()
+    if not token:
+        return False
+    return token in {raw.strip().lower() for raw in (window.app_id, window.process_name) if raw.strip()}
+
+
+def _targets_other_window(step: NormalizedStep, state: DesktopState) -> bool:
+    target_id = normalize_window_id(state.target_window_id)
+    if step.window_id and normalize_window_id(step.window_id) != target_id:
+        return True
+    if step.app_id:
+        target_win = next(
+            (w for w in state.windows if normalize_window_id(w.window_id) == target_id),
+            state.active_window
+            if state.active_window and normalize_window_id(state.active_window.window_id) == target_id
+            else None,
+        )
+        if target_win is None or not _matches_window_app(step.app_id, target_win):
+            return True
+        if (
+            step.op in {"wait_text", "focus"}
+            and not step.ref
+            and not step.window_id
+            and any(
+                normalize_window_id(w.window_id) != target_id and _matches_window_app(step.app_id, w)
+                for w in state.windows
+            )
+        ):
+            return True
+    return False
+
+
+def _ensure_field_readable(check: Expectation, el: UiElement) -> None:
+    if "password" in el.states:
+        raise ComputerError("blocked", "Password fields cannot be verified by postcondition checks.")
+    if ("value" in check and "value" not in el.patterns) or ("checked" in check and "toggle" not in el.patterns):
+        raise ComputerError("blocked", "Expected a value or toggle control.")
+
+
+def _ensure_check_verifiable(check: Expectation, state: DesktopState) -> None:
+    if "new_text" in check or "ref" in check:
+        return
+    matches = select_controls(check, state)
+    if len(matches) == 1:
+        _ensure_field_readable(check, matches[0])
+
+
 def prepare_actions(
     steps: tuple[NormalizedStep, ...],
     state: DesktopState | None,
@@ -95,11 +158,23 @@ def prepare_actions(
     expect: Sequence[Expectation],
     checkpoint: str,
     frame_id: str = "",
+    *,
+    view_id: str = "",
 ) -> ActionPlan:
     """Never upgrade a stale ref by guessing a corresponding name or ordinal."""
     require, expect = _canonical_checks(require), _canonical_checks(expect)
     if expect and (state is None or not complete_target(state)):
         raise ComputerError("blocked", "Postconditions require a complete initial view. Observe the target again.")
+    if (
+        (expect or checkpoint)
+        and state is not None
+        and complete_target(state)
+        and any(_targets_other_window(s, state) for s in steps)
+    ):
+        raise ComputerError(
+            "blocked",
+            "Postconditions require a baseline for the target window. Observe that window first, or remove expect for a cross-window wait.",
+        )
     if frame_id and (not any(s.global_input for s in steps) or any(s.ref or s.op == "focus" for s in steps)):
         raise ComputerError("bad_request", "Use frame_id with system input only. Focus and ref actions are separate.")
     if any(s.needs_keyboard_frame for s in steps):
@@ -119,11 +194,16 @@ def prepare_actions(
     if any(step.new_role for step in steps) and not checkpoint:
         raise ComputerError("blocked", "New fields are only available after a checkpoint.")
     if not checkpoint and not any("ref" in c for c in expect):
+        if state is not None:
+            for check in expect:
+                _ensure_check_verifiable(check, state)
         return ActionPlan(bind_guards(steps, require, state, config.guarded_actions, config.required_checks), expect)
+    effective_view_id = view_id or next((s.view_id for s in steps if s.view_id), "")
     if (
         not state
         or not state.view_id
         or not complete_target(state)
+        or effective_view_id != state.view_id
         or any(s.ref and s.view_id != state.view_id for s in steps)
     ):
         raise ComputerError("blocked", "A complete current view and view_id are required.")
@@ -167,6 +247,7 @@ def _bind_fields(
     checks: list[Expectation] = []
     for c in expect:
         if "ref" not in c and (not staged or "new_text" in c):
+            _ensure_check_verifiable(c, state)
             checks.append(c)
             continue
         matches = select_controls(c, state)
@@ -183,9 +264,12 @@ def _bind_fields(
             pinned.append(step.ref)
             checks.append({**c, "ref": step.ref})
             continue
-        if len(matches) != 1 or matches[0].window_id != state.target_window_id or "password" in matches[0].states:
+        if len(matches) != 1 or normalize_window_id(matches[0].window_id) != normalize_window_id(
+            state.target_window_id
+        ):
             raise ComputerError("blocked", "Expected one available field. Use role and the original ref.")
         el = matches[0]
+        _ensure_field_readable(c, el)
         step = fields.get(el.ref)
         if el.ref in pinned:
             raise ComputerError("blocked", "Duplicate field check.")
@@ -193,8 +277,6 @@ def _bind_fields(
             raise ComputerError(
                 "blocked", "Each checkpoint check must match a distinct write. Use clear=true for typing."
             )
-        if ("value" if "value" in c else "toggle") not in el.patterns:
-            raise ComputerError("blocked", "Expected a value or toggle control.")
         pinned.append(el.ref)
         tracked.append(el.ref)
         checks.append({**c, "ref": el.ref})

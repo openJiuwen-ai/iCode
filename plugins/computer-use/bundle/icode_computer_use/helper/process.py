@@ -486,6 +486,13 @@ class ChildProcess:
                 self._mark_exited()
 
 
+def _close_popen_pipes(popen: subprocess.Popen[bytes]) -> None:
+    for pipe in (popen.stdin, popen.stdout):
+        if pipe is not None:
+            with contextlib.suppress(OSError, ValueError):
+                pipe.close()
+
+
 def _spawn_windows(argv: list[str], log_file: BinaryIO) -> ChildProcess:
     hidden = windows_hidden_kwargs()
     creationflags = _CREATE_SUSPENDED | _CREATE_NEW_PROCESS_GROUP | int(hidden.get("creationflags", 0))
@@ -517,6 +524,7 @@ def _spawn_windows(argv: list[str], log_file: BinaryIO) -> ChildProcess:
         with contextlib.suppress(OSError):
             popen.kill()
         _wait_popen_bounded(popen, 2.0)
+        _close_popen_pipes(popen)
         if job is not None:
             with contextlib.suppress(Exception):
                 _win_close_handle(job)
@@ -550,14 +558,8 @@ def _spawn_posix(argv: list[str], log_file: BinaryIO) -> ChildProcess:
         if watchdog is None:
             _posix_kill_group(popen.pid)
             _wait_popen_bounded(popen, 2.0)
-            for pipe in (popen.stdin, popen.stdout):
-                if pipe is not None:
-                    with contextlib.suppress(OSError, ValueError):
-                        pipe.close()
-            raise ComputerError(
-                "unavailable",
-                f"Failed to start macOS orphan-cleanup watchdog for CUA helper (pid={popen.pid}).",
-            )
+            _close_popen_pipes(popen)
+            raise ComputerError("unavailable", f"Failed to start macOS watchdog for CUA helper (pid={popen.pid}).")
     return ChildProcess(
         pid=popen.pid,
         start_time=time.time(),
@@ -573,11 +575,8 @@ def spawn_helper(argv: list[str], *, log_path: Path) -> ChildProcess:
     try:
         if logger.isEnabledFor(logging.DEBUG):
             with contextlib.suppress(OSError), Path(argv[0]).open("rb") as binary:
-                logger.debug(
-                    "CUA helper=%s sha256=%s",
-                    Path(argv[0]).resolve(),
-                    hashlib.file_digest(binary, "sha256").hexdigest(),
-                )
+                digest = hashlib.file_digest(binary, "sha256").hexdigest()
+                logger.debug("CUA helper=%s sha256=%s", Path(argv[0]).resolve(), digest)
         with open(log_path, "ab", buffering=0) as log_file:
             if sys.platform == "win32":
                 return _spawn_windows(argv, log_file)
