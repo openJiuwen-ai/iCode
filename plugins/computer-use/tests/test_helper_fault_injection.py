@@ -416,7 +416,14 @@ async def test_p1_3_closing_background_reaper_releases_lease_on_later_exit_and_l
     """Reproduces P1-3: if kill fails initially or slow spawn outlives close_timeout, background reaper releases lease."""
     # Case A: kill fails initially, then process exits later on its own without retry close().
     fake_proc = _ControllableChildProcess(pid=73001, refuse_kill=True)
-    monkeypatch.setattr(driver_mod, "spawn_helper", lambda argv, log_path: fake_proc)
+    logs: list[Path] = []
+
+    def spawn(argv: list[str], log_path: Path) -> _ControllableChildProcess:
+        log_path.write_text("fixture", encoding="utf-8")
+        logs.append(log_path)
+        return fake_proc
+
+    monkeypatch.setattr(driver_mod, "spawn_helper", spawn)
     (tmp_path / "fake.exe").write_bytes(b"")
     lease_dir = tmp_path / "lease-reaper-a"
     cfg = ComputerConfig(
@@ -449,6 +456,10 @@ async def test_p1_3_closing_background_reaper_releases_lease_on_later_exit_and_l
             await asyncio.sleep(0.02)
     assert contender.held
     contender.release()
+
+    assert fake_proc.stdout_closed
+    assert not logs[0].exists() and not logs[0].parent.exists()
+    assert not await reg.close(owner.key)
 
     # Case B: slow spawn outlives close_timeout + terminate_sync wait, then returns & reaps later.
     spawn_entered = threading.Event()

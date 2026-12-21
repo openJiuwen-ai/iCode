@@ -133,6 +133,7 @@ Prefer direct operations on `uia=invoke`, `uia=value` and `uia=toggle` controls.
 - Use `match_role` with the role shown in the tree to avoid matching text inside an edit field. A match can predate the action. Check the actual receipt or expected state change.
 - `[RESULT]` reports batch completion separately from the application outcome. `unreported` counts steps with no receipt. For `uncertain` or a lost reply, inspect the target before deciding what remains. Never resend the entire batch.
 - After `human_takeover`, end the turn. The plugin blocks further actions, window management, clipboard writes and waits for that invocation, even after closing the helper. Inspection and closing remain available. Resume on a new user request. If the host supplies no invocation ID, start a new session. Never switch to shell input.
+- User activity during focus or keyboard validation takes precedence over a simultaneous target error. A positioning click may already have been sent when typing stops. After the final verified mouse or keyboard action, a change to the Windows input timestamp alone cannot distinguish software-generated events from typing in the same focused control. Leave the desktop idle until the tool returns.
 - A double-click rechecks the live target before each press. If verification consumes the Windows double-click interval, the second press is withheld. Verify the effect of the first press. On `human_takeover`, end the turn. A saved image can outlive its frame ID after a disconnect. Observe again before using coordinates.
 - The optional continuation policy requires a verified, enabled foreground target and the same root before and after the step. A new window must also be a non-active, non-elevated, non-activating tool window of the same process instance with disjoint bounds. Remaining steps cannot fall back to HID. Keep the option off to retain conservative stops and inspect the warning.
 
@@ -168,7 +169,7 @@ Inspect the saved 320 × 144 image. Substitute the latest `frame_id` in this exa
 
 聊天标题已匹配时跳过搜索。没有控件引用的输入、按键和快捷键（包括粘贴）每次都要单独调用，传入最新窗口截图的 `frame_id`，需要支持 `keyboard_focus` 的 helper。先确认标题和输入区，输入草稿时指定 `screenshot=true`。核对新图里的草稿和收件人后，用新 `frame_id` 单独按回车或组合回车。多行文本用可写控件引用。键盘焦点变化会中止输入，自绘界面可能共用同一个窗口句柄，仍需看图核对。
 
-聚焦失败时请用户将窗口切到前台，再重新观察。遇到 `human_takeover` 立即结束本轮，不要切换到命令行模拟输入。同一轮内仍可查看状态或关闭助手，等待、桌面操作和剪贴板写入会被拒绝，关闭助手也不会解除限制。收到新的用户请求后再继续。
+若在定位或键盘校验时发现用户接管，优先报告接管。打字停止时，定位点击可能已经发出。最后一次鼠标或键盘操作完成校验后，若焦点和指针保持不变，Windows 输入时间戳无法区分软件注入和在原控件中继续打字。请等工具返回后再操作桌面。聚焦失败时请用户将窗口切到前台，再重新观察。遇到 `human_takeover` 立即结束本轮，不要切换到命令行模拟输入。同一轮内仍可查看状态或关闭助手，等待、桌面操作和剪贴板写入会被拒绝，关闭助手也不会解除限制。收到新的用户请求后再继续。
 
 `ok` 表示步骤已执行，`checks_verified` 只确认指定条件。提交前核对对象和内容，提交后检查新回执。截图失败或超时应先观察当前状态，避免重复提交。用 iCode 所在环境的 `icode-cua-setup --check` 核对实际加载路径、哈希和缺失能力。
 

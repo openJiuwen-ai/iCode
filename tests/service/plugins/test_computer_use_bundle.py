@@ -101,6 +101,8 @@ async def test_computer_bundle_round_trip(tmp_path: Path, explicit_close: bool) 
             self.is_open = False
             self.close_calls += 1
 
+        def finalize_exit(self) -> None: ...
+
         def terminate_sync(self) -> None:
             self.is_open = False
 

@@ -353,6 +353,8 @@ class ComputerDriver(Protocol):
     async def wait(self, request: WaitRequest) -> ActionOutcome: ...
     async def release_held_inputs(self) -> None: ...  # Idempotently release held modifiers/buttons.
     async def close(self) -> None: ...  # Release held inputs and gracefully shut down the helper.
+    def finalize_exit(self) -> None: ...
+
     def terminate_sync(self) -> None: ...  # Force-kill helper process tree synchronously.
 
 

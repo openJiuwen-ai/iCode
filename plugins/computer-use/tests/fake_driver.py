@@ -266,6 +266,8 @@ class FakeDriver:
             raise RuntimeError("Simulated graceful close failure")
         self._open = False
 
+    def finalize_exit(self) -> None: ...
+
     def terminate_sync(self) -> None:
         self.terminate_calls += 1
         for task in list(self._inflight):

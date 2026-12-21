@@ -476,12 +476,24 @@ async def test_explicit_none_helper_and_expect_ref_view_id_validation(tmp_path: 
     await computer_close(ctx)
 
 
-async def test_uncertain_human_takeover_latches_yield_input_and_emits_takeover_hint(tmp_path: Path) -> None:
+@pytest.mark.parametrize("status", ["error", "uncertain", "ok"])
+async def test_human_takeover_latches_even_when_input_already_completed(tmp_path: Path, status: p.StepStatus) -> None:
+    calls = []
+
     class _UncertainTakeoverDriver(FakeDriver):
         async def act(self, steps: object, **kwargs: object) -> p.ActionOutcome:
+            calls.append(steps)
             return p.ActionOutcome(
                 state=self._state,
-                steps=(p.StepReport(1, "type", "uncertain", detail="User moved mouse", error_code="human_takeover"),),
+                steps=(
+                    p.StepReport(
+                        1,
+                        "type",
+                        status,
+                        detail="User moved mouse",
+                        error_code="" if status == "ok" else "human_takeover",
+                    ),
+                ),
                 stop_reason="human_takeover",
                 total_steps=1,
             )
@@ -492,10 +504,11 @@ async def test_uncertain_human_takeover_latches_yield_input_and_emits_takeover_h
         tmp_path, data_dir=tmp_path / "data", session_id="s-ut", invocation_type="turn", invocation_id="turn-ut"
     )
     out = await computer_act(ctx, [{"op": "type", "ref": "e1", "text": "hello"}])
-    assert "uncertain" in out and "human_takeover" in out and "End this turn now" in out
+    assert status in out and "human_takeover" in out and "End this turn now" in out
     with pytest.raises(ToolError) as blocked:
         await computer_act(ctx, [{"op": "click", "ref": "e2"}])
     assert blocked.value.code == "human_takeover"
+    assert len(calls) == 1
     await computer_close(ctx)
 
 

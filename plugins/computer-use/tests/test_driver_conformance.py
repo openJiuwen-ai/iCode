@@ -575,3 +575,57 @@ async def test_real_helper_adapter_registry_long_lived_session_no_deadlock(tmp_p
     finally:
         await computer_close(ctx)
         reset_runtime_for_testing()
+
+
+async def test_real_helper_reaps_resources_when_natural_exit_follows_failed_termination(tmp_path: Path) -> None:
+    """Only the kill attempt is suppressed. The helper, reader, EOF and lease are real."""
+    from icode_computer_use.lease import DesktopLease
+    from icode_computer_use.runtime import ComputerRegistry
+
+    loop_thread = threading.get_ident()
+    finalizers: list[int] = []
+
+    class DeferredExit(HelperDriver):
+        async def close(self) -> None:
+            self._closing = True
+
+        def terminate_sync(self) -> None:
+            pass
+
+        def finalize_exit(self) -> None:
+            finalizers.append(threading.get_ident())
+            super().finalize_exit()
+
+    cfg = ComputerConfig(helper_path=str(_require_real_helper()), lease_dir=str(tmp_path), session_idle_seconds=0)
+    owner = Owner(("reaper", "session", ""), "session", 0)
+    driver = DeferredExit(owner, cfg)
+    registry = ComputerRegistry(lambda *_: driver, config=cfg)
+    contender = DesktopLease(tmp_path)
+    try:
+        await registry.run(owner, lambda d: d.list_apps())
+        pid, proc, logs = driver.pid, driver._proc, driver._log_dir
+        assert pid and proc and logs and (logs / "helper.stderr.log").is_file()
+        stdout = proc.stdout
+        with pytest.raises(ComputerError, match="lease remains reserved"):
+            await registry.close(owner.key)
+        assert driver.is_open and pid_alive(pid)
+        with pytest.raises(ComputerError) as busy:
+            contender.acquire("before")
+        assert busy.value.code == "lease_busy"
+
+        # Closing only the parent writer lets the child finish on EOF.
+        proc.stdin.close()
+        async with asyncio.timeout(5):
+            while not contender.held:
+                await asyncio.sleep(0.02)
+                try:
+                    contender.acquire("after")
+                except ComputerError as exc:
+                    assert exc.code == "lease_busy"
+        assert not pid_alive(pid) and stdout.closed and not logs.exists()
+        assert finalizers and loop_thread not in finalizers
+        assert not await registry.close(owner.key)
+        await asyncio.to_thread(driver.finalize_exit)
+    finally:
+        contender.release()
+        await asyncio.to_thread(HelperDriver.terminate_sync, driver)

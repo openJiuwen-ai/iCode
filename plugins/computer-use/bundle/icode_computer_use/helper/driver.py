@@ -65,6 +65,7 @@ class HelperDriver:
         self._write_lock = threading.Lock()
         self._reader_thread: threading.Thread | None = None
         self._log_dir: Path | None = None
+        self._finalize_lock = threading.Lock()
 
     @property
     def pid(self) -> int | None:
@@ -126,12 +127,7 @@ class HelperDriver:
         if closing_already:
             # Late-arriving spawn after cancel/close: reap synchronously right here.
             proc.terminate_tree_sync(timeout=3.0)
-            if not proc.alive:
-                proc.close_stdout()
-                with self._proc_lock:
-                    if self._proc is proc:
-                        self._proc = None
-                self._cleanup_log_dir()
+            self.finalize_exit()
             raise ComputerError("unavailable", "Native CUA helper closed during startup.")
         return proc
 
@@ -155,7 +151,7 @@ class HelperDriver:
             with self._proc_lock:
                 self._spawn_inflight = False
                 self._spawn_done.set()
-            await asyncio.to_thread(self._cleanup_log_dir)
+            await asyncio.to_thread(self.finalize_exit)
             raise
 
         spawn_task: asyncio.Task[ChildProcess] = asyncio.ensure_future(
@@ -265,10 +261,8 @@ class HelperDriver:
                     self._reader_thread = None
             self._fail_all_pending(fail_reason)
             if closing and not proc.alive:
-                proc.close_stdout()
-                with self._proc_lock:
-                    if self._proc is proc:
-                        self._proc = None
+                # The event loop can already be gone after synchronous shutdown.
+                self.finalize_exit()
             self._notify_disconnect()
 
     def _write_line(self, proc: ChildProcess, req_id: int, is_control: bool, payload: bytes) -> None:
@@ -482,7 +476,7 @@ class HelperDriver:
         if not res.get("released", False):
             raise ComputerError("unavailable", "Native CUA helper failed to release all held inputs.")
 
-    def _join_reader_and_close_stdout(self, proc: ChildProcess) -> None:
+    def _join_reader(self) -> None:
         with self._proc_lock:
             thread = self._reader_thread
         if thread is not None and thread is not threading.current_thread():
@@ -491,10 +485,6 @@ class HelperDriver:
                 with self._proc_lock:
                     if self._reader_thread is thread:
                         self._reader_thread = None
-        with self._proc_lock:
-            done = self._reader_thread is None
-        if done:
-            proc.close_stdout()
 
     async def close(self) -> None:
         with self._proc_lock:
@@ -516,7 +506,7 @@ class HelperDriver:
             can_rpc = not self._disconnected and self._reader_thread is not None
         if proc is None:
             if not self.is_open:
-                await asyncio.to_thread(self._cleanup_log_dir)
+                await asyncio.to_thread(self.finalize_exit)
             return
 
         shutdown_cleanup_err: ComputerError | None = None
@@ -546,11 +536,7 @@ class HelperDriver:
 
         self._fail_all_pending("Native CUA helper closed.")
         if not proc.alive:
-            await asyncio.to_thread(self._join_reader_and_close_stdout, proc)
-            with self._proc_lock:
-                if self._proc is proc and self._reader_thread is None:
-                    self._proc = None
-            await asyncio.to_thread(self._cleanup_log_dir)
+            await asyncio.to_thread(self.finalize_exit)
             if shutdown_cleanup_err is not None:
                 raise shutdown_cleanup_err
 
@@ -562,20 +548,28 @@ class HelperDriver:
             self._spawn_done.wait(timeout=2.0)
         with self._proc_lock:
             proc = self._proc
-        if proc is not None:
+        if proc is not None and proc.alive:
             proc.terminate_tree_sync(timeout=3.0)
-            if not proc.alive:
-                self._join_reader_and_close_stdout(proc)
-                with self._proc_lock:
-                    if self._proc is proc and self._reader_thread is None:
-                        self._proc = None
         self._fail_all_pending("Native CUA helper terminated.")
-        if not self.is_open:
+        self.finalize_exit()
+
+    def finalize_exit(self) -> None:
+        """Worker-only, idempotent cleanup shared by immediate and deferred reaping."""
+        if self.is_open:
+            return
+        # The reader can itself be finalizing. Never hold its cleanup lock across join.
+        self._join_reader()
+        with self._finalize_lock:
+            with self._proc_lock:
+                proc = self._proc if self._reader_thread is None else None
+                if proc is not None:
+                    self._proc = None
+            if proc is not None:
+                proc.close_stdout()
             self._cleanup_log_dir()
 
     def _cleanup_log_dir(self) -> None:
         log_dir = self._log_dir
-        self._log_dir = None
         if log_dir is None:
             return
         deadline = time.monotonic() + 0.5
@@ -584,6 +578,10 @@ class HelperDriver:
                 for entry in log_dir.iterdir():
                     entry.unlink(missing_ok=True)
                 log_dir.rmdir()
+                self._log_dir = None
+                return
+            except FileNotFoundError:
+                self._log_dir = None
                 return
             except OSError:
                 if time.monotonic() >= deadline:

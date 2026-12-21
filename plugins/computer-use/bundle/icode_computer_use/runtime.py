@@ -6,10 +6,8 @@ Invariants (pinned by contract tests):
 - Desktop is a physical singleton: at most one active helper holds the desktop at a time. Another
   in-process owner may reclaim an idle helper (``admitted == 0``), while an active or closing helper
   fails fast with ``lease_busy``.
-- Cross-process exclusion via ``DesktopLease`` atomic lockfile with PID liveness stale recovery so
-  two independent iCode processes never fight over the same mouse/keyboard.
-- Single liveness source: registry state is the truth; drivers push deaths only via ``on_disconnect``
-  on the event-loop thread; ``is_open`` is read only in ``_usable``.
+- DesktopLease excludes other processes until confirmed exit and worker-side cleanup.
+- The reader publishes disconnects. A disconnected process can still own the desktop.
 - Every non-terminal state is bounded independently of driver cooperation with ``CancelledError``:
   ``start_timeout``, ``op_timeout``, ``close_timeout`` → ``terminate_sync()``. Quota & lease are
   released ONLY once exit is confirmed.
@@ -282,6 +280,7 @@ class ComputerRegistry:
             else:
                 inst.state = "CLOSING"
                 survivors.add(inst)
+                self._arm_exit_watcher(inst)
         self._quota = survivors
         self._slots = {}
         self._loop = None
@@ -495,7 +494,7 @@ class ComputerRegistry:
             logger.warning("Graceful close of CUA helper %s interrupted (%r); killing it", inst.owner.key, exc)
             try:
                 if await asyncio.to_thread(self._terminate, inst):
-                    self._finish(inst)
+                    await self._finish(inst)
             finally:
                 if inst.state != "CLOSED":
                     inst.close_task = None
@@ -503,14 +502,14 @@ class ComputerRegistry:
             raise
 
         if reason is None:
-            self._finish(inst)
+            await self._finish(inst)
             if cleanup_error is not None:
                 raise cleanup_error
             return
 
         logger.warning("Graceful close of CUA helper %s failed (%s); killing it", inst.owner.key, reason)
         if await asyncio.to_thread(self._terminate, inst):
-            self._finish(inst)
+            await self._finish(inst)
             return
 
         inst.close_task = None
@@ -524,9 +523,6 @@ class ComputerRegistry:
         """Background reaper so a CLOSING instance that later exits (or finishes late-spawn reap) releases the lease."""
         if inst.state == "CLOSED" or (inst.reap_task is not None and not inst.reap_task.done()):
             return
-        if not inst.driver.is_open:
-            self._finish(inst)
-            return
         loop = _running_loop()
         if loop is None or loop.is_closed():
             return
@@ -535,7 +531,7 @@ class ComputerRegistry:
             try:
                 while inst.state == "CLOSING":
                     if not inst.driver.is_open:
-                        self._finish(inst)
+                        await self._finish(inst)
                         return
                     await asyncio.sleep(0.05)
             except asyncio.CancelledError:
@@ -547,7 +543,15 @@ class ComputerRegistry:
         inst.reap_task = loop.create_task(_watch())
         inst.reap_task.add_done_callback(_consume_task_exception)
 
-    def _finish(self, inst: _Instance) -> None:
+    async def _finish(self, inst: _Instance) -> None:
+        # Exit may race close()/terminate_sync() after their last alive check.
+        try:
+            await asyncio.to_thread(inst.driver.finalize_exit)
+        except asyncio.CancelledError:
+            self._arm_exit_watcher(inst)
+            raise
+        except Exception:
+            logger.exception("Could not finalize an exited desktop helper")
         inst.state = "CLOSED"
         inst.close_task = None
         reap, inst.reap_task = inst.reap_task, None

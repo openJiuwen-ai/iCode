@@ -534,6 +534,125 @@ impl Drop for PlatformBackend {
 }
 
 impl PlatformBackend {
+    fn app_command(
+        &mut self,
+        params: &AppParams,
+        cancel: &AtomicBool,
+    ) -> Result<AppActionResult, HelperError> {
+        let allow_elevated = params.allow_elevated || self.policy.allow_elevated;
+        if params.action == "open" {
+            let target = if params.app_id.is_empty() {
+                &params.app_name
+            } else {
+                &params.app_id
+            };
+            self.policy.check_app_token(target)?;
+            let resolved_exe = resolve_trusted_windows_exe(target)?;
+            self.policy
+                .check_app_token(&resolved_exe.to_string_lossy())?;
+            let before = enumerate_windows_checked(true);
+            self.input.ensure_not_taken_over()?;
+            let mut child = launch_app(&resolved_exe, cancel)?;
+            self.view.invalidate();
+            self.last_target_window = None;
+            self.watch = None;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            // A process handle keeps the launched PID reserved. Never infer a
+            // hand-off by name, foreground order, or a newly visible title.
+            let candidate = wait_for_launch(
+                &before,
+                child.id(),
+                || {
+                    if cancel.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    let current = enumerate_windows_checked(true);
+                    matches!(child.try_wait(), Ok(None)).then_some(current)
+                },
+                || {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    !sleep_cancellable(left.as_millis().clamp(1, 50) as u64, cancel)
+                },
+            );
+            before_input(cancel)?;
+            if let Some(target) = candidate {
+                match self.observe_state("", &target.window_id, None, true, cancel) {
+                    Ok((state, _))
+                        if state
+                            .target_window_id
+                            .eq_ignore_ascii_case(&target.window_id) =>
+                    {
+                        return Ok(AppActionResult {
+                            state,
+                            warning: String::new(),
+                        });
+                    }
+                    Err(err) if cancel.load(Ordering::SeqCst) => return Err(err),
+                    _ => {}
+                }
+            }
+            return Ok(AppActionResult {
+                state: self.base_state(self.visible_windows()),
+                warning: "Application launch requested but target window unconfirmed. List windows and observe an explicit window_id before acting. Do not repeat the launch.".to_string(),
+            });
+        }
+
+        let windows = enumerate_windows();
+        let Some((hwnd, info)) = self.resolve_target_window(
+            &params.app_id,
+            &params.window_id,
+            &params.app_name,
+            &windows,
+        ) else {
+            return Err(HelperError::new(
+                "not_found",
+                "Target application window was not found.",
+            ));
+        };
+        self.policy.enforce_window(&info, allow_elevated)?;
+        if params.action == "focus" {
+            self.input.guarded(cancel, || {
+                focus_hwnd_strict(hwnd, info.pid, info.process_create_time, cancel)
+            })?;
+        } else {
+            self.input.ensure_not_taken_over()?;
+            manage_hwnd(
+                hwnd,
+                info.pid,
+                info.process_create_time,
+                &params.action,
+                cancel,
+            )?;
+            if params.action == "close" {
+                sleep_cancellable(80, cancel);
+            }
+        }
+        before_input(cancel)?;
+        let (state, _) =
+            match self.observe_state(&info.app_id, &info.window_id, None, false, cancel) {
+                Ok(res) => res,
+                Err(err) if cancel.load(Ordering::SeqCst) => return Err(err),
+                Err(_) => (self.base_state(self.visible_windows()), None),
+            };
+        if params.action == "focus"
+            && (!state.target_window_id.eq_ignore_ascii_case(&info.window_id)
+                || state
+                    .active_window
+                    .as_ref()
+                    .is_none_or(|w| !w.window_id.eq_ignore_ascii_case(&info.window_id))
+                || foreground_hwnd() != Some(hwnd))
+        {
+            return Err(HelperError::new("occluded", windows_util::FOCUS_REQUIRED));
+        }
+        Ok(AppActionResult {
+            state,
+            warning: String::new(),
+        })
+    }
+
     pub fn new() -> Result<Self, HelperError> {
         enable_dpi_awareness();
         let uia = UiaContext::new()?;
@@ -914,7 +1033,12 @@ impl PlatformBackend {
                     "UI ref not in the current view. Observe the target again.",
                 )
             })?;
-            check_ref_target(stored)?;
+            let foreground = foreground_root_matches(stored.hwnd);
+            let checked = check_ref_target(stored);
+            if foreground || self.input.is_hid_engaged() {
+                self.input.ensure_not_taken_over().map_err(map_err)?;
+            }
+            checked?;
             Ok::<_, Box<(StepReport, &'static str)>>(stored)
         };
         let success = |route: &str| {
@@ -991,7 +1115,11 @@ impl PlatformBackend {
             "focus" => {
                 if !step.ref_id.is_empty() {
                     let stored = resolve_ref()?;
-                    focus_element_strict(stored, &step.ref_id, cancel).map_err(map_err)?;
+                    self.input
+                        .guarded(cancel, || {
+                            focus_element_strict(stored, &step.ref_id, cancel)
+                        })
+                        .map_err(map_err)?;
                     focused_target_hwnd = Some(stored.hwnd);
                 } else {
                     let windows = enumerate_windows();
@@ -1003,7 +1131,10 @@ impl PlatformBackend {
                     self.policy
                         .enforce_window(&info, allow_elevated)
                         .map_err(map_err)?;
-                    focus_hwnd_strict(hwnd, info.pid, info.process_create_time, cancel)
+                    self.input
+                        .guarded(cancel, || {
+                            focus_hwnd_strict(hwnd, info.pid, info.process_create_time, cancel)
+                        })
                         .map_err(map_err)?;
                     if !self.view.window_id().is_empty()
                         && !self.view.window_id().eq_ignore_ascii_case(&info.window_id)
@@ -1068,7 +1199,10 @@ impl PlatformBackend {
                         step_app_id: &step.app_id,
                         allow_elevated,
                     };
-                    let point = hid_target.resolve_after_focus(cancel).map_err(map_err)?;
+                    let point = self
+                        .input
+                        .guarded(cancel, || hid_target.resolve_after_focus(cancel))
+                        .map_err(map_err)?;
                     focused_target_hwnd = Some(hwnd);
                     self.input
                         .click_verified(hwnd, point, right, double, cancel, || {
@@ -1110,7 +1244,10 @@ impl PlatformBackend {
                         step_app_id: &step.app_id,
                         allow_elevated,
                     };
-                    let pt = hid_target.resolve_after_focus(cancel).map_err(map_err)?;
+                    let pt = self
+                        .input
+                        .guarded(cancel, || hid_target.resolve_after_focus(cancel))
+                        .map_err(map_err)?;
                     focused_target_hwnd = Some(stored.hwnd);
                     pt
                 } else {
@@ -1189,7 +1326,10 @@ impl PlatformBackend {
                         step_app_id: &step.app_id,
                         allow_elevated,
                     };
-                    let point = hid_target.resolve_after_focus(cancel).map_err(map_err)?;
+                    let point = self
+                        .input
+                        .guarded(cancel, || hid_target.resolve_after_focus(cancel))
+                        .map_err(map_err)?;
                     focused_target_hwnd = Some(hwnd);
                     self.input
                         .click_verified(hwnd, point, false, false, cancel, || {
@@ -1197,9 +1337,14 @@ impl PlatformBackend {
                         })
                         .map_err(map_err)?;
                     dispatched = true;
-                    focus_element_strict(stored, &step.ref_id, cancel)
+                    self.input
+                        .guarded(cancel, || {
+                            focus_element_strict(stored, &step.ref_id, cancel)
+                        })
                         .map_err(|e| map_err(mark_uncertain(e)))?;
-                    KeyboardTarget::current(stored.hwnd).map_err(|e| map_err(mark_uncertain(e)))?
+                    self.input
+                        .guarded(cancel, || KeyboardTarget::current(stored.hwnd))
+                        .map_err(|e| map_err(mark_uncertain(e)))?
                 } else {
                     let keyboard = KeyboardTarget::from_frame(raw_hwnd()?, baseline.keyboard)
                         .map_err(map_err)?;
@@ -1421,10 +1566,12 @@ impl DesktopPlatform for PlatformBackend {
         let frame = self.frame_pending.take();
         target::validate_keyboard_steps(&params.steps)?;
         let from_frame = frame.is_some() && params.steps.iter().any(target::uses_system_input);
-        let input_baseline = InputBaseline::capture(frame, self.last_target_window.as_ref());
         if !from_frame {
             self.input.begin_batch();
         }
+        let input_baseline = InputBaseline::capture(frame, self.last_target_window.as_ref());
+        let mut monitor_desktop = from_frame;
+        let mut acknowledged_hid = None;
         // Monitor human input across the entire checked continuation, including
         // a background preparation control that can activate its own root.
         let checked_batch = params.steps.iter().any(|s| s.checkpoint);
@@ -1488,6 +1635,11 @@ impl DesktopPlatform for PlatformBackend {
             } else {
                 !matches!(step.op.as_str(), "wait" | "wait_text")
             };
+            // Include slow preflight and native UIA calls even when no HID send was necessary.
+            // Passive, unrelated background UIA work does not claim the physical desktop.
+            let interactive = !matches!(step.op.as_str(), "wait" | "wait_text")
+                && (from_frame || takeover_active || step_targets_foreground || step.op == "focus");
+            monitor_desktop |= interactive;
             let pre_win_ids: HashSet<String> = if has_more {
                 let pre_enum = enumerate_windows_checked(false);
                 if pre_enum.incomplete {
@@ -1515,14 +1667,51 @@ impl DesktopPlatform for PlatformBackend {
                 HashSet::new()
             };
 
-            let focused_hwnd = match self.execute_one_step(
+            if interactive && self.input.check_user_input_activity() {
+                let (rep, stop) = step_error_report(
+                    idx,
+                    &step.op,
+                    &step.ref_id,
+                    "human_takeover",
+                    "User input before dispatch.",
+                );
+                reports.push(rep);
+                stop_reason = stop.to_string();
+                break;
+            }
+            let prior_sends = self.input.send_count();
+            let result = self.execute_one_step(
                 idx,
                 &params.steps[i..],
                 &input_baseline,
                 params.block_system_input || restricted,
                 allow_elevated,
                 cancel,
-            ) {
+            );
+            if (interactive || self.input.is_hid_engaged())
+                && self.input.check_user_input_activity()
+            {
+                let sent = match &result {
+                    Ok(_) => true,
+                    Err(outcome) => outcome.0.status == "uncertain",
+                };
+                let code = if sent {
+                    UNCERTAIN_HUMAN_TAKEOVER
+                } else {
+                    "human_takeover"
+                };
+                let (rep, stop) = step_error_report(
+                    idx,
+                    &step.op,
+                    &step.ref_id,
+                    code,
+                    "User input during desktop operation.",
+                );
+                reports.push(rep);
+                stop_reason = stop.to_string();
+                break;
+            }
+            let focused_hwnd = match result {
                 Ok((rep, focused)) => {
                     reports.push(rep);
                     if step_targets_foreground && !matches!(step.op.as_str(), "wait" | "wait_text")
@@ -1539,6 +1728,11 @@ impl DesktopPlatform for PlatformBackend {
                 }
             };
 
+            // Only the final, successfully verified HID step closes the dispatch
+            // interval. Failures, follow-up steps and UIA retain strict monitoring.
+            if !has_more && self.input.send_count() > prior_sends && !self.input.has_held_inputs() {
+                acknowledged_hid = foreground_hwnd().and_then(KeyboardTarget::capture);
+            }
             if sleep_cancellable(20, cancel) {
                 stop_reason = "step_failed".to_string();
                 warning = "Batch cancelled after step completed.".to_string();
@@ -1624,6 +1818,12 @@ impl DesktopPlatform for PlatformBackend {
             }
         }
 
+        // Retain the physical-input baseline through window transitions and the
+        // final UIA refresh. Emergency key/button releases change LastInputInfo
+        // themselves, so sample before cleanup when anything is still held.
+        monitor_desktop |= self.input.is_hid_engaged();
+        let emergency_release = self.input.has_held_inputs();
+        let took_over = monitor_desktop && self.input.conflict_during_refresh(acknowledged_hid);
         if let Err(rel_err) = self.input.release_held_inputs() {
             if !warning.is_empty() {
                 warning.push(' ');
@@ -1681,6 +1881,15 @@ impl DesktopPlatform for PlatformBackend {
         if state.refresh.is_empty() {
             state.refresh = format!("full:{}", state.elements.len());
         }
+        // Completed effects remain completed. A later takeover only stops the
+        // continuation, including a second tool call in this invocation.
+        if took_over
+            || (monitor_desktop
+                && !emergency_release
+                && self.input.conflict_during_refresh(acknowledged_hid))
+        {
+            stop_reason = "human_takeover".to_string();
+        }
         if stop_reason.is_empty()
             && warning.is_empty()
             && state.truncated_elements == 0
@@ -1707,114 +1916,15 @@ impl DesktopPlatform for PlatformBackend {
         cancel: &AtomicBool,
     ) -> Result<AppActionResult, HelperError> {
         self.frame_pending = None;
-        let allow_elevated = params.allow_elevated || self.policy.allow_elevated;
-        if params.action == "open" {
-            let target = if params.app_id.is_empty() {
-                &params.app_name
-            } else {
-                &params.app_id
-            };
-            self.policy.check_app_token(target)?;
-            let resolved_exe = resolve_trusted_windows_exe(target)?;
-            self.policy
-                .check_app_token(&resolved_exe.to_string_lossy())?;
-            let before = enumerate_windows_checked(true);
-            let mut child = launch_app(&resolved_exe, cancel)?;
-            self.view.invalidate();
-            self.last_target_window = None;
-            self.watch = None;
-            let deadline = Instant::now() + Duration::from_secs(2);
-            // A process handle keeps the launched PID reserved. Never infer a
-            // hand-off by name, foreground order, or a newly visible title.
-            let candidate = wait_for_launch(
-                &before,
-                child.id(),
-                || {
-                    if cancel.load(Ordering::SeqCst) {
-                        return None;
-                    }
-                    let current = enumerate_windows_checked(true);
-                    matches!(child.try_wait(), Ok(None)).then_some(current)
-                },
-                || {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return false;
-                    }
-                    !sleep_cancellable(left.as_millis().clamp(1, 50) as u64, cancel)
-                },
-            );
-            before_input(cancel)?;
-            if let Some(target) = candidate {
-                match self.observe_state("", &target.window_id, None, true, cancel) {
-                    Ok((state, _))
-                        if state
-                            .target_window_id
-                            .eq_ignore_ascii_case(&target.window_id) =>
-                    {
-                        return Ok(AppActionResult {
-                            state,
-                            warning: String::new(),
-                        });
-                    }
-                    Err(err) if cancel.load(Ordering::SeqCst) => return Err(err),
-                    _ => {}
-                }
-            }
-            return Ok(AppActionResult {
-                state: self.base_state(self.visible_windows()),
-                warning: "Application launch requested but target window unconfirmed. List windows and observe an explicit window_id before acting. Do not repeat the launch.".to_string(),
-            });
-        }
-
-        let windows = enumerate_windows();
-        let Some((hwnd, info)) = self.resolve_target_window(
-            &params.app_id,
-            &params.window_id,
-            &params.app_name,
-            &windows,
-        ) else {
+        self.input.begin_batch();
+        let result = self.app_command(params, cancel);
+        if self.input.check_user_input_activity() {
             return Err(HelperError::new(
-                "not_found",
-                "Target application window was not found.",
+                "human_takeover",
+                "User input during application control. The action may have taken effect. Do not repeat it.",
             ));
-        };
-        self.policy.enforce_window(&info, allow_elevated)?;
-        if params.action == "focus" {
-            focus_hwnd_strict(hwnd, info.pid, info.process_create_time, cancel)?;
-        } else {
-            manage_hwnd(
-                hwnd,
-                info.pid,
-                info.process_create_time,
-                &params.action,
-                cancel,
-            )?;
-            if params.action == "close" {
-                sleep_cancellable(80, cancel);
-            }
         }
-        before_input(cancel)?;
-        let (state, _) =
-            match self.observe_state(&info.app_id, &info.window_id, None, false, cancel) {
-                Ok(res) => res,
-                Err(err) if cancel.load(Ordering::SeqCst) => return Err(err),
-                Err(_) => (self.base_state(self.visible_windows()), None),
-            };
-        if params.action == "focus"
-            && (!state.target_window_id.eq_ignore_ascii_case(&info.window_id)
-                || state
-                    .active_window
-                    .as_ref()
-                    .is_none_or(|w| !w.window_id.eq_ignore_ascii_case(&info.window_id))
-                || foreground_hwnd() != Some(hwnd))
-        {
-            return Err(HelperError::new("occluded", windows_util::FOCUS_REQUIRED));
-        }
-        Ok(AppActionResult {
-            state,
-            warning: String::new(),
-        })
+        result
     }
 
     fn clipboard(
@@ -1828,7 +1938,11 @@ impl DesktopPlatform for PlatformBackend {
                 Ok(ClipboardResult { text, truncated })
             }
             "write" => {
-                write_clipboard_text(&params.text, cancel)?;
+                if self.frame_pending.is_none() {
+                    self.input.begin_batch();
+                }
+                self.input
+                    .guarded(cancel, || write_clipboard_text(&params.text, cancel))?;
                 Ok(ClipboardResult {
                     text: params.text.clone(),
                     truncated: false,

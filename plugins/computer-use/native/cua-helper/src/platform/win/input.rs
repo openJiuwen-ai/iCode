@@ -44,9 +44,22 @@ pub struct InputController {
     held_unicode: Vec<u16>,
     held_left_mouse: bool,
     held_right_mouse: bool,
-    hid_engaged: bool,
+    sends: usize,
     last_known_cursor: Option<(i32, i32)>,
     last_input_tick: u32,
+}
+
+fn guarded_check<T>(
+    activity: impl Fn() -> Result<(), HelperError>,
+    cancel: &AtomicBool,
+    check: impl FnOnce() -> Result<T, HelperError>,
+) -> Result<T, HelperError> {
+    activity()?;
+    before_input(cancel)?;
+    let result = check();
+    activity()?;
+    before_input(cancel)?;
+    result
 }
 
 impl InputController {
@@ -56,34 +69,37 @@ impl InputController {
             held_unicode: Vec::new(),
             held_left_mouse: false,
             held_right_mouse: false,
-            hid_engaged: false,
+            sends: 0,
             last_known_cursor: None,
             last_input_tick: 0,
         }
     }
 
     pub fn begin_batch(&mut self) {
-        self.hid_engaged = false;
+        self.sends = 0;
         self.last_known_cursor = get_cursor_pos();
         self.last_input_tick = get_last_input_tick();
     }
 
     pub fn is_hid_engaged(&self) -> bool {
-        self.hid_engaged
+        self.sends > 0
     }
 
-    /// Detect physical user mouse movement OR keyboard/wheel HID activity once HID is engaged.
-    /// No artificial 30ms / 60s blind spots: any tick advance or >12px cursor jump triggers takeover.
-    pub fn check_human_takeover(&self) -> bool {
-        if !self.hid_engaged {
-            return false;
-        }
-        self.check_user_input_activity()
+    pub(super) fn send_count(&self) -> usize {
+        self.sends
     }
 
     /// Detect physical user cursor movement or keyboard/mouse input since batch start / last synthetic event,
-    /// regardless of ``hid_engaged`` (used for foreground UIA batches as well as HID batches).
+    /// regardless of prior sends (used for foreground UIA batches as well as HID batches).
     pub fn check_user_input_activity(&self) -> bool {
+        self.conflict_during_refresh(None)
+    }
+
+    /// While any input or validation remains, every change interrupts. After a
+    /// confirmed final HID send an edit control can receive injected keyboard
+    /// messages during readback. LastInputInfo has no source, so a tick alone
+    /// at that point cannot establish takeover when the same child retains focus.
+    pub(super) fn conflict_during_refresh(&self, acknowledged: Option<KeyboardTarget>) -> bool {
         if let (Some((ex, ey)), Some((cx, cy))) = (self.last_known_cursor, get_cursor_pos())
             && ((cx - ex).abs() > TAKEOVER_CURSOR_PX || (cy - ey).abs() > TAKEOVER_CURSOR_PX)
         {
@@ -92,14 +108,14 @@ impl InputController {
         if self.last_input_tick != 0 {
             let now_tick = get_last_input_tick();
             if now_tick != 0 && now_tick != self.last_input_tick {
-                return true;
+                return acknowledged.is_none_or(|target| target.verify().is_err());
             }
         }
         false
     }
 
     pub fn ensure_not_taken_over(&self) -> Result<(), HelperError> {
-        if self.check_human_takeover() {
+        if self.check_user_input_activity() {
             return Err(HelperError::new(
                 "human_takeover",
                 "User physical pointer/keyboard input detected; yielding desktop control.",
@@ -109,45 +125,28 @@ impl InputController {
     }
 
     fn record_synthetic_state(&mut self) {
-        self.hid_engaged = true;
+        self.sends += 1;
         self.last_known_cursor = get_cursor_pos();
         self.last_input_tick = get_last_input_tick();
     }
 
-    /// Engage HID takeover tracking right before the first HID event in a batch, checking against
-    /// any physical input already observed since ``begin_batch()`` or the previous HID call.
-    fn pre_hid_check(&mut self) -> Result<(), HelperError> {
-        if self.hid_engaged {
-            self.ensure_not_taken_over()?;
-        } else {
-            // Check if user already moved cursor/typed since begin_batch() before we touch HID.
-            let prev_engaged = self.hid_engaged;
-            self.hid_engaged = true;
-            let taken = self.check_human_takeover();
-            self.hid_engaged = prev_engaged;
-            if taken {
-                return Err(HelperError::new(
-                    "human_takeover",
-                    "User physical pointer/keyboard input detected before HID step; yielding desktop control.",
-                ));
-            }
-        }
-        Ok(())
+    /// The same gate applies before the first HID event and after a synthetic baseline.
+    /// A failed target check cannot conceal concurrent user activity.
+    pub(super) fn guarded<T>(
+        &self,
+        cancel: &AtomicBool,
+        check: impl FnOnce() -> Result<T, HelperError>,
+    ) -> Result<T, HelperError> {
+        guarded_check(|| self.ensure_not_taken_over(), cancel, check)
     }
 
-    fn check_interrupted(&self, cancel: &Arc<AtomicBool>) -> Result<(), HelperError> {
-        before_input(cancel)?;
-        if self.check_human_takeover() {
-            return Err(HelperError::new(
-                "human_takeover",
-                "User physical pointer/keyboard input detected mid-step; yielding desktop control.",
-            ));
-        }
-        Ok(())
+    fn check_interrupted(&self, cancel: &AtomicBool) -> Result<(), HelperError> {
+        self.ensure_not_taken_over()?;
+        before_input(cancel)
     }
 
     pub fn move_cursor(&mut self, x: i32, y: i32, cancel: &AtomicBool) -> Result<(), HelperError> {
-        self.pre_hid_check()?;
+        self.ensure_not_taken_over()?;
         before_input(cancel)?;
         unsafe {
             SetCursorPos(x, y).map_err(|e| {
@@ -248,7 +247,7 @@ impl InputController {
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), HelperError> {
         self.move_cursor(x, y, cancel)?;
-        check_destination(hwnd, (x, y))?;
+        self.guarded(cancel, || check_destination(hwnd, (x, y)))?;
         before_input(cancel)?;
         send_mouse(MOUSEEVENTF_LEFTDOWN, 0)?;
         self.held_left_mouse = true;
@@ -260,9 +259,10 @@ impl InputController {
                 let ix = x + ((to_x - x) * i) / steps;
                 let iy = y + ((to_y - y) * i) / steps;
                 self.move_cursor(ix, iy, cancel)?;
-                check_destination(hwnd, (ix, iy))?;
+                self.guarded(cancel, || check_destination(hwnd, (ix, iy)))?;
                 thread::sleep(Duration::from_millis(12));
             }
+            self.check_interrupted(cancel)?;
             send_mouse(MOUSEEVENTF_LEFTUP, 0)?;
             self.held_left_mouse = false;
             self.record_synthetic_state();
@@ -286,12 +286,12 @@ impl InputController {
         if let Some((x, y)) = at {
             self.move_cursor(x, y, cancel)?;
         } else {
-            self.pre_hid_check()?;
+            self.ensure_not_taken_over()?;
         }
         let point = at
             .or_else(get_cursor_pos)
             .ok_or_else(|| HelperError::new("occluded", "Scroll target unavailable."))?;
-        check_destination(hwnd, point)?;
+        self.guarded(cancel, || check_destination(hwnd, point))?;
         before_input(cancel)?;
         let ticks = amount.clamp(1, 50) * WHEEL_DELTA;
         match direction {
@@ -330,18 +330,18 @@ impl InputController {
                 }
             };
             if chunk_idx == 0 {
-                self.pre_hid_check()?;
+                self.ensure_not_taken_over()?;
                 before_input(cancel)?;
             } else {
                 self.check_interrupted(cancel).map_err(map_err)?;
             }
-            target.verify().map_err(map_err)?;
+            self.guarded(cancel, || target.verify()).map_err(map_err)?;
             let mut batch: Vec<INPUT> = Vec::with_capacity(chunk.len() * 2);
             for &unit in chunk {
                 batch.push(unicode_key_input(unit, false));
                 batch.push(unicode_key_input(unit, true));
             }
-            before_input(cancel).map_err(map_err)?;
+            self.check_interrupted(cancel).map_err(map_err)?;
             if let Err((sent, err)) = send_inputs_counted(&batch) {
                 if let Some(unpaired) = unpaired_unicode_unit(chunk, sent)
                     && send_inputs(&[unicode_key_input(unpaired, true)]).is_err()
@@ -361,7 +361,7 @@ impl InputController {
         combo: &str,
         cancel: &AtomicBool,
     ) -> Result<(), HelperError> {
-        self.pre_hid_check()?;
+        self.ensure_not_taken_over()?;
         let vks = parse_combo(combo)?;
         for (idx, &vk) in vks.iter().enumerate() {
             let map_err = |err: HelperError| if idx > 0 { mark_uncertain(err) } else { err };
@@ -371,7 +371,7 @@ impl InputController {
                 let _ = self.release_held_inputs();
                 return Err(map_err(err));
             }
-            if let Err(err) = target.verify().and_then(|_| before_input(cancel)) {
+            if let Err(err) = self.guarded(cancel, || target.verify()) {
                 let _ = self.release_held_inputs();
                 return Err(map_err(err));
             }
@@ -393,6 +393,13 @@ impl InputController {
             self.record_synthetic_state();
         }
         Ok(())
+    }
+
+    pub(super) fn has_held_inputs(&self) -> bool {
+        self.held_left_mouse
+            || self.held_right_mouse
+            || !self.held_vks.is_empty()
+            || !self.held_unicode.is_empty()
     }
 
     /// Release all held mouse buttons and modifier keys.
@@ -477,7 +484,9 @@ fn run_verified_click(
         let target = verify_target();
         ops.ensure_not_taken_over().map_err(map_err)?;
         target.map_err(map_err)?;
-        ops.check_destination().map_err(map_err)?;
+        let destination = ops.check_destination();
+        ops.ensure_not_taken_over().map_err(map_err)?;
+        destination.map_err(map_err)?;
         before_input(cancel).map_err(map_err)?;
         if let Some(interval) = interval {
             let now = ops.now();
@@ -735,6 +744,45 @@ mod tests {
                 assert_eq!(event.r#type, INPUT_KEYBOARD);
                 let k = unsafe { event.Anonymous.ki };
                 assert_eq!((k.wVk.0, k.wScan, k.dwFlags), (vk, scan, flags));
+            }
+        }
+    }
+
+    #[test]
+    fn activity_preempts_success_and_failure_before_and_after_dispatch() {
+        use std::cell::Cell;
+        let cancel = AtomicBool::new(false);
+        for sent in [false, true] {
+            for failure in [false, true] {
+                let moved = Cell::new(false);
+                let result = guarded_check(
+                    || {
+                        if moved.get() {
+                            Err(HelperError::new("human_takeover", "input"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    &cancel,
+                    || {
+                        moved.set(true);
+                        if failure {
+                            Err(HelperError::new("stale_ref", "lost focus"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                );
+                let error = result.unwrap_err();
+                let error = if sent { mark_uncertain(error) } else { error };
+                assert_eq!(
+                    error.code,
+                    if sent {
+                        "uncertain_human_takeover"
+                    } else {
+                        "human_takeover"
+                    }
+                );
             }
         }
     }
