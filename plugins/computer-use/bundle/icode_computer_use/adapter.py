@@ -251,13 +251,13 @@ async def _action_tool(
     ctx: ToolContext, name: str, op: Callable[[p.ComputerDriver], Awaitable[p.ActionOutcome]], screenshot: bool
 ) -> str | ToolOutput:
     """Capture inside the same owner lock, without replaying input if the follow-up fails."""
-    image = ""
+    captured: tuple[p.ObserveOutcome, Path, str] | None = None
     attachment = None
     dispatched: p.ActionOutcome | None = None
     unavailable = "Follow-up screenshot unavailable. Inspect the target. Do not replay."
 
     async def _run(driver: p.ComputerDriver) -> p.ActionOutcome:
-        nonlocal image, dispatched, attachment
+        nonlocal captured, dispatched, attachment
         result = await op(driver)
         if not screenshot or not result.batch_complete or result.warning:
             return result
@@ -273,7 +273,7 @@ async def _action_tool(
             if saved is None or observation.state.target_window_id != window_id:
                 raise p.ComputerError("unavailable", "No matching window screenshot.")
             attachment = _inline(ctx, observation.screenshot)
-            image = render_screenshot(observation, saved, rel)
+            captured = (observation, saved, rel)
             return replace(result, state=observation.state)
         except p.ComputerError as exc:
             if exc.code == "human_takeover":
@@ -282,12 +282,21 @@ async def _action_tool(
         except OSError:
             return dispatched
 
+    def _render(result: p.ActionOutcome, budget: int) -> str:
+        image = ""
+        if captured is not None:
+            observation, saved, rel = captured
+            if result.cleanup_warning:
+                observation = replace(observation, state=replace(observation.state, frame=None))
+            image = render_screenshot(observation, saved, rel)
+        return render_action_outcome(result, budget, screenshot=image)
+
     try:
         text = await _gate(
             ctx,
             name,
             _run,
-            lambda result, budget: render_action_outcome(result, budget, screenshot=image),
+            _render,
             release_inputs_after=name == "computer_act",
             sends_input=True,
         )

@@ -431,6 +431,28 @@ def test_zero_size_text_label_and_truncated_bounds_never_pass_new_text():
         "verified",
     )
 
+    # A "Ready" label transitioning from 0x0 -> positive bounds is still recognized by label_present(before, ...)
+    # so new_text returns unchanged instead of falsely treating the pre-existing placeholder as new text.
+    ready_zero_before = replace(
+        BASE,
+        elements=(
+            p.UiElement("e1", "text", "Ready", bounds=p.Bounds(10, 20, 0, 0), window_id="w"),
+            BOX,
+            EDIT,
+        ),
+    )
+    ready_visible_after = replace(
+        BASE,
+        elements=(
+            p.UiElement("e1", "text", "Ready", bounds=p.Bounds(10, 20, 80, 20), window_id="w"),
+            BOX,
+            EDIT,
+        ),
+    )
+    assert verify_outcome(
+        [{"role": "text", "new_text": "Ready"}], ready_zero_before, outcome(ready_visible_after)
+    ).checks == ("unchanged",)
+
 
 def test_uniform_references_and_hotkeys():
     assert p.normalize_hotkey("Ctrl + Enter") == "ctrl+enter"

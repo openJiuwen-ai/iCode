@@ -39,6 +39,7 @@ from .policy import scrub_child_env
 from .protocol import ComputerError
 
 _MAX_BINARY_BYTES = 64 * 1024 * 1024  # 64 MiB ceiling for helper binaries
+_MAX_STDERR_BYTES = 64 * 1024  # 64 KiB diagnostic retention cap while draining stderr to EOF
 
 
 def _exe_name() -> str:
@@ -119,6 +120,27 @@ def _run_handshake(binary: Path, *, timeout: float = 5.0) -> tuple[int, str, str
     )
     result_box: list[tuple[int, str, str]] = []
     err_box: list[BaseException] = []
+    stderr_chunks: list[bytes] = []
+    stderr_kept = 0
+    stderr_truncated = False
+
+    def _stderr_worker() -> None:
+        nonlocal stderr_kept, stderr_truncated
+        if proc.stderr is None:
+            return
+        with contextlib.suppress(OSError, ValueError):
+            while chunk := proc.stderr.read(8192):
+                if stderr_kept < _MAX_STDERR_BYTES:
+                    take = chunk[: _MAX_STDERR_BYTES - stderr_kept]
+                    stderr_chunks.append(take)
+                    stderr_kept += len(take)
+                    if len(take) < len(chunk):
+                        stderr_truncated = True
+                else:
+                    stderr_truncated = True
+
+    stderr_thread = threading.Thread(target=_stderr_worker, name="cua-probe-stderr", daemon=True)
+    stderr_thread.start()
 
     def _io_worker() -> None:
         lines: list[str] = []
@@ -140,8 +162,11 @@ def _run_handshake(binary: Path, *, timeout: float = 5.0) -> tuple[int, str, str
                         raise OSError("Helper shutdown reply was truncated or missing newline terminator.")
                     lines.append(second.decode("utf-8", errors="replace"))
             proc.stdin.close()
-            stderr_text = proc.stderr.read(64 * 1024).decode("utf-8", errors="replace")
             rc = proc.wait(timeout=max(0.5, timeout))
+            stderr_thread.join(timeout=0.5)
+            stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+            if stderr_truncated:
+                stderr_text += "\n[stderr truncated]"
             result_box.append((rc, "".join(lines), stderr_text))
         except BaseException as exc:  # noqa: BLE001
             err_box.append(exc)
@@ -152,7 +177,12 @@ def _run_handshake(binary: Path, *, timeout: float = 5.0) -> tuple[int, str, str
     if worker.is_alive():
         _kill_probe_tree(proc)
         worker.join(timeout=0.5)
-        pipes = (proc.stdin,) if worker.is_alive() else (proc.stdin, proc.stdout, proc.stderr)
+        stderr_thread.join(timeout=0.5)
+        pipes: list[Any] = [proc.stdin]
+        if not worker.is_alive():
+            pipes.append(proc.stdout)
+        if not stderr_thread.is_alive():
+            pipes.append(proc.stderr)
         for pipe in pipes:
             if pipe is not None:
                 with contextlib.suppress(OSError, ValueError):
@@ -162,7 +192,11 @@ def _run_handshake(binary: Path, *, timeout: float = 5.0) -> tuple[int, str, str
         _kill_probe_tree(proc)
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             proc.wait(timeout=1.0)
-    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+    stderr_thread.join(timeout=0.5)
+    close_pipes: list[Any] = [proc.stdin, proc.stdout]
+    if not stderr_thread.is_alive():
+        close_pipes.append(proc.stderr)
+    for pipe in close_pipes:
         if pipe is not None:
             with contextlib.suppress(OSError, ValueError):
                 pipe.close()

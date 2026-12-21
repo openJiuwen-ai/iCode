@@ -469,3 +469,37 @@ def test_setup_cli_run_handshake_preserves_crash_stderr_and_kills_on_truncated_l
     with pytest.raises(OSError, match="newline"):
         setup_cli._run_handshake(tmp_path / "fake.exe", timeout=2.0)
     assert killed == [12345] and hung.waited is True
+
+
+def test_setup_cli_run_handshake_drains_large_stderr_without_deadlock(tmp_path: Path) -> None:
+    """A noisy helper emitting 1 MiB to stderr during handshake must NOT deadlock or timeout."""
+    import stat
+    import sys
+
+    script = tmp_path / "noisy_helper.py"
+    script.write_text(
+        "import json, sys\n"
+        "sys.stderr.write('E' * (1024 * 1024))\n"
+        "sys.stderr.flush()\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if req['method'] == 'hello':\n"
+        "        print(json.dumps({'id': req['id'], 'ok': True, 'result': {'version': '0.1.0', 'state': {'platform': 'test', 'permission_ok': True}}}), flush=True)\n"
+        "    elif req['method'] == 'shutdown':\n"
+        "        print(json.dumps({'id': req['id'], 'ok': True, 'result': {}}), flush=True)\n"
+        "        break\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        wrapper = tmp_path / "noisy_helper.cmd"
+        wrapper.write_text(f'@echo off\r\n"{sys.executable}" "{script}"\r\n', encoding="utf-8")
+    else:
+        wrapper = tmp_path / "noisy_helper.sh"
+        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}"\n', encoding="utf-8")
+        wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+
+    rc, stdout_text, stderr_text = setup_cli._run_handshake(wrapper, timeout=4.0)
+    assert rc == 0
+    assert '"id": 1' in stdout_text and '"id": 2' in stdout_text
+    assert "[stderr truncated]" in stderr_text
+    assert len(stderr_text.encode("utf-8")) <= setup_cli._MAX_STDERR_BYTES + 64

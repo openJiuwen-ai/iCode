@@ -489,7 +489,7 @@ class HelperDriver:
         with self._proc_lock:
             proc = self._proc
         if proc is None or not proc.alive:
-            return
+            raise ComputerError("unavailable", "Native CUA helper is not running.")
         res = await self._rpc("release_held_inputs", {})
         if not res.get("released", False):
             raise ComputerError("unavailable", "Native CUA helper failed to release all held inputs.")

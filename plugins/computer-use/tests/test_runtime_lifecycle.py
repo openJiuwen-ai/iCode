@@ -200,12 +200,38 @@ async def test_lease_rejects_directory_junction_and_release_failure_adds_warning
         lambda d: d.act([NormalizedStep("wait", timeout_ms=50)]),
         release_inputs_after=True,
     )
-    assert "Failed to confirm held-input release" in outcome.warning
+    assert "Failed to confirm held-input release" in outcome.cleanup_warning
+    assert outcome.warning == ""
+    assert outcome.state.view_id == "" and outcome.state.elements == ()
     for _ in range(50):
         if not drv.is_open:
             break
         await asyncio.sleep(0.02)
     assert not drv.is_open
+
+    # Helper disconnecting AFTER act() returns and BEFORE _release_after_act runs MUST also warn and strip dead refs.
+    class _DisconnectAfterActDriver(FakeDriver):
+        async def act(self, steps, *, block_system_input=False, track_refs=()):  # type: ignore[override]
+            res = await super().act(steps, block_system_input=block_system_input, track_refs=track_refs)
+            self._open = False
+            if self._on_disconnect is not None:
+                self._on_disconnect()
+            return res
+
+    disc_drv = _DisconnectAfterActDriver()
+    reg_disc = ComputerRegistry(
+        factory=lambda _o, _c: disc_drv,
+        config=ComputerConfig(lease_dir=str(tmp_path / "lease-disc"), session_idle_seconds=0.0),
+    )
+    disc_outcome = await reg_disc.run(
+        inv_owner,
+        lambda d: d.act([NormalizedStep("wait", timeout_ms=50)]),
+        release_inputs_after=True,
+    )
+    assert "disconnected before held-input release" in disc_outcome.cleanup_warning
+    assert disc_outcome.warning == ""
+    assert disc_outcome.state.view_id == "" and disc_outcome.state.elements == ()
+    assert not disc_drv.is_open
 
     # Model-callable close() MUST NOT clear takeover for sub_agent/workflow_node (prevents bypass).
     sess_owner = Owner(("s1", "session", ""), "session", 0.0)

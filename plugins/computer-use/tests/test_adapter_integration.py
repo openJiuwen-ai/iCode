@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -788,4 +789,135 @@ async def test_multi_window_same_app_pinned_steps_and_non_ref_expect_verifiabili
         expect=[{"role": "edit", "name": "FutureField", "value": "created"}],
     )
     assert "checks=verified" in created_ok and len(driver.act_calls) == 3
+    await computer_close(ctx)
+
+
+@pytest.mark.parametrize("mode", ["release_fails", "pre_cleanup_disconnect"])
+async def test_post_action_cleanup_failure_preserves_verified_checks_and_strips_dead_refs(
+    tmp_path: Path, mode: str
+) -> None:
+    """Cleanup failure or pre-cleanup disconnect after checks=verified must NOT flip effect to unknown or leak dead refs."""
+
+    class _CleanupFaultDriver(FakeDriver):
+        async def act(
+            self, steps: object, *, block_system_input: bool = False, track_refs: tuple[str, ...] = ()
+        ) -> p.ActionOutcome:
+            res = await super().act(steps, block_system_input=block_system_input, track_refs=track_refs)  # type: ignore[arg-type]
+            submitted = p.UiElement(
+                "e99",
+                "text",
+                "Submitted 99",
+                bounds=p.Bounds(10, 10, 120, 20),
+                window_id=res.state.target_window_id,
+            )
+            post_state = replace(res.state, view_id="post", elements=(*res.state.elements, submitted))
+            if mode == "pre_cleanup_disconnect":
+                self._open = False
+                if self._on_disconnect is not None:
+                    self._on_disconnect()
+            return replace(res, state=post_state)
+
+        async def release_held_inputs(self) -> None:
+            if mode == "release_fails":
+                raise p.ComputerError("unavailable", "simulated release timeout")
+            await super().release_held_inputs()
+
+    drv = _CleanupFaultDriver()
+    drv._state = replace(drv._state, target_window_id="w:1001", view_id="v1")
+    cfg = ComputerConfig(lease_dir=str(tmp_path / f"lease-{mode}"), session_idle_seconds=0.0)
+    configure_driver_factory(lambda *_: drv, cfg)
+    ctx = ToolContext.for_testing(tmp_path, data_dir=tmp_path / "data", session_id=f"s-{mode}", invocation_type="turn")
+    await computer_observe(ctx, mode="ui_tree")
+
+    out = await computer_act(
+        ctx,
+        [{"op": "click", "ref": "e2"}],
+        expect=[{"role": "text", "new_text": "Submitted"}],
+    )
+    assert isinstance(out, str)
+    assert "checks=verified" in out
+    assert "effect=checks_verified" in out
+    assert "effect=unknown" not in out
+    assert "Postconditions unconfirmed" not in out
+    assert "view_id=none" in out
+    assert "view_id=post" not in out
+    assert "[e99]" not in out
+    assert "[WARNING]" in out and "re-observe without replaying" in out.lower()
+    await computer_close(ctx)
+
+
+@pytest.mark.parametrize("mode", ["release_fails", "disconnect_after_screenshot"])
+async def test_post_action_cleanup_failure_with_screenshot_omits_dead_frame_id(tmp_path: Path, mode: str) -> None:
+    """When post-action cleanup fails/disconnects with screenshot=True, keep saved PNG path but never leak dead frame_id."""
+
+    class _ScreenshotCleanupFaultDriver(FakeDriver):
+        async def act(
+            self,
+            steps: Sequence[p.NormalizedStep],
+            *,
+            block_system_input: bool = False,
+            track_refs: tuple[str, ...] = (),
+        ) -> p.ActionOutcome:
+            res = await super().act(steps, block_system_input=block_system_input, track_refs=track_refs)
+            submitted = p.UiElement(
+                "e99",
+                "text",
+                "Submitted 99",
+                bounds=p.Bounds(10, 10, 120, 20),
+                window_id=res.state.target_window_id,
+            )
+            post_state = replace(res.state, view_id="post", elements=(*res.state.elements, submitted))
+            return replace(res, state=post_state)
+
+        async def observe(self, request: p.ObserveRequest) -> p.ObserveOutcome:
+            if request.mode == "screenshot":
+                self._state = replace(
+                    self._state,
+                    target_window_id=request.window_id or "w:1001",
+                    elements=(),
+                    input_mode="uia+hid",
+                    capabilities=("targeted_hid",),
+                    frame=p.Frame("frame-dead", p.Bounds(120, 200, 1, 1), 1),
+                )
+            outcome = await super().observe(request)
+            if request.mode == "screenshot" and mode == "disconnect_after_screenshot":
+                self._open = False
+                if self._on_disconnect is not None:
+                    self._on_disconnect()
+            return outcome
+
+        async def release_held_inputs(self) -> None:
+            if mode == "release_fails":
+                raise p.ComputerError("unavailable", "simulated release timeout")
+            await super().release_held_inputs()
+
+    drv = _ScreenshotCleanupFaultDriver()
+    drv._state = replace(drv._state, target_window_id="w:1001", view_id="v1")
+    cfg = ComputerConfig(lease_dir=str(tmp_path / f"lease-shot-{mode}"), session_idle_seconds=0.0)
+    configure_driver_factory(lambda *_: drv, cfg)
+    ctx = ToolContext.for_testing(
+        tmp_path,
+        data_dir=tmp_path / "data",
+        session_data_dir=tmp_path / "session",
+        session_id=f"s-shot-{mode}",
+        invocation_type="turn",
+    )
+    await computer_observe(ctx, mode="ui_tree")
+
+    out = await computer_act(
+        ctx,
+        [{"op": "click", "ref": "e2"}],
+        expect=[{"role": "text", "new_text": "Submitted"}],
+        screenshot=True,
+    )
+    assert isinstance(out, str)
+    assert "[SCREENSHOT] saved=" in out
+    assert "frame_id=" not in out
+    assert "frame-dead" not in out
+    assert "checks=verified" in out
+    assert "effect=checks_verified" in out
+    assert "effect=unknown" not in out
+    assert "view_id=none" in out
+    assert "[e99]" not in out
+    assert "[WARNING]" in out and "re-observe without replaying" in out.lower()
     await computer_close(ctx)

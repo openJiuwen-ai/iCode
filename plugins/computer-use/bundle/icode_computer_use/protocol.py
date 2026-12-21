@@ -271,10 +271,10 @@ class ActionOutcome:
     warning: str = ""
     total_steps: int = 0
     wait_status: Literal["", "matched", "timeout", "elapsed"] = ""
-
     checks: tuple[str, ...] = ()
     capture_warning: str = ""
     capture_takeover: bool = False
+    cleanup_warning: str = ""
 
     @property
     def preflight_failure(self) -> StepReport | None:

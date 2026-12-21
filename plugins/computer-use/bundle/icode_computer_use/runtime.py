@@ -61,12 +61,14 @@ def _limit(seconds: float) -> float | None:
     return seconds if seconds > 0 else None
 
 
-def _append_release_warning(result: Any) -> Any:
-    note = "Failed to confirm held-input release; helper is being restarted."
+def _attach_cleanup_failure(result: Any, note: str) -> Any:
+    def _strip(outcome: ActionOutcome) -> ActionOutcome:
+        return replace(outcome, state=DesktopState(), cleanup_warning=f"{outcome.cleanup_warning} {note}".strip())
+
     if isinstance(result, ActionOutcome):
-        return replace(result, warning=f"{result.warning} {note}".strip())
+        return _strip(result)
     if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], ActionOutcome):
-        return (replace(result[0], warning=f"{result[0].warning} {note}".strip()), result[1])
+        return (_strip(result[0]), result[1])
     return result
 
 
@@ -187,11 +189,7 @@ class ComputerRegistry:
                             await self._release_after_act(inst, slot)
                         raise
                     except _DeadlineExceeded as exc:
-                        logger.warning(
-                            "Desktop operation for %s exceeded %gs; closing poisoned helper",
-                            key,
-                            self.config.op_timeout,
-                        )
+                        logger.warning("Desktop op for %s exceeded %gs; closing helper", key, self.config.op_timeout)
                         inst.poisoned = True
                         close_task = self._begin_close(slot, inst)
                         settled_closed = False
@@ -209,8 +207,8 @@ class ComputerRegistry:
                             "timeout",
                             f"Desktop operation exceeded {self.config.op_timeout:g}s; {status_note}",
                         ) from exc
-                    if release_inputs_after and not await self._release_after_act(inst, slot):
-                        result = _append_release_warning(result)
+                    if release_inputs_after and (cleanup_note := await self._release_after_act(inst, slot)):
+                        result = _attach_cleanup_failure(result, cleanup_note)
                     return result
                 except asyncio.CancelledError:
                     # Cancelled in-flight RPC may still run on wire; poison and close so it is never reused.
@@ -224,17 +222,18 @@ class ComputerRegistry:
             slot.admitted -= 1
             self._maybe_drop_slot(key, slot)
 
-    async def _release_after_act(self, inst: _Instance, slot: _Slot) -> bool:
+    async def _release_after_act(self, inst: _Instance, slot: _Slot) -> str:
+        disconnected = "Helper disconnected before held-input release could be confirmed; re-observe without replaying."
         if not self._usable(inst):
-            return True
+            return disconnected
         try:
             await asyncio.wait_for(inst.driver.release_held_inputs(), timeout=_RELEASE_INPUTS_TIMEOUT_SECONDS)
-            return True
         except Exception:
             logger.warning("release_held_inputs failed for %s", inst.owner.key, exc_info=True)
             inst.poisoned = True
             self._begin_close(slot, inst)
-            return False
+            return "Failed to confirm held-input release; helper is being restarted. Re-observe without replaying."
+        return "" if self._usable(inst) else disconnected
 
     async def close(self, key: OwnerKey, *, drop_takeover: bool = False) -> bool:
         """Close every helper instance *key* holds; raises ``ComputerError('unavailable')`` if kill fails."""

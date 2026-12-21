@@ -370,6 +370,8 @@ def render_action_outcome(
         sections.append("[WARNING] human_takeover during capture.")
     if outcome.capture_warning:
         sections.append(f"[WARNING] {_one(outcome.capture_warning, 200)}")
+    if outcome.cleanup_warning:
+        sections.append(f"[WARNING] {_one(outcome.cleanup_warning, 200)}")
     if outcome.warning:
         sections.append(f"[WARNING] {_one(outcome.warning, 200)}")
     prefix = "\n".join(sections)

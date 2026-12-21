@@ -41,7 +41,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, PostMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    IsWindowVisible, IsZoomed, PostMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     SetForegroundWindow, ShowWindowAsync, WM_CLOSE, WindowFromPoint,
 };
@@ -581,39 +581,109 @@ pub fn focus_hwnd_strict(
     )
 }
 
-pub fn manage_hwnd(hwnd: HWND, action: &str, cancel: &AtomicBool) -> Result<(), HelperError> {
-    unsafe {
-        if !IsWindow(hwnd).as_bool() {
+fn show_window_and_confirm(
+    action: &str,
+    request: impl FnOnce() -> bool,
+    mut check_ready: impl FnMut() -> Result<bool, HelperError>,
+    mut sleep_step: impl FnMut(Duration) -> bool,
+    mut now: impl FnMut() -> Instant,
+    timeout: Duration,
+) -> Result<(), HelperError> {
+    if !request() {
+        return Err(HelperError::new(
+            "unavailable",
+            format!("Failed to initiate window {action} request."),
+        ));
+    }
+    let deadline = now() + timeout;
+    loop {
+        if check_ready()? {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
             return Err(HelperError::new(
-                "not_found",
-                "Target window no longer exists.",
+                "unavailable",
+                format!("Window {action} did not take effect within timeout."),
             ));
         }
-        super::before_input(cancel)?;
-        match action {
-            "minimize" => {
-                let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
-                Ok(())
-            }
-            "maximize" => {
-                let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
-                Ok(())
-            }
-            "restore" => {
-                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-                Ok(())
-            }
-            "close" => {
-                PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|e| {
-                    HelperError::new("unavailable", format!("WM_CLOSE failed: {e}"))
-                })?;
-                Ok(())
-            }
-            other => Err(HelperError::new(
-                "bad_request",
-                format!("Unsupported window action {other:?}."),
-            )),
+        if sleep_step(remaining.min(Duration::from_millis(15))) {
+            return Err(HelperError::new(
+                "unavailable",
+                "Window action cancelled in flight.",
+            ));
         }
+    }
+}
+
+fn window_action_settled(action: &str, was_iconic: bool, iconic: bool, zoomed: bool) -> bool {
+    match action {
+        "minimize" => iconic,
+        "maximize" => zoomed,
+        "restore" => {
+            if was_iconic {
+                !iconic
+            } else {
+                !iconic && !zoomed
+            }
+        }
+        _ => false,
+    }
+}
+
+pub fn manage_hwnd(
+    hwnd: HWND,
+    pid: u32,
+    created: u64,
+    action: &str,
+    cancel: &AtomicBool,
+) -> Result<(), HelperError> {
+    if !verify_window_identity(hwnd, pid, created) {
+        return Err(HelperError::new(
+            "not_found",
+            "Target window no longer exists.",
+        ));
+    }
+    super::before_input(cancel)?;
+    match action {
+        "minimize" | "maximize" | "restore" => {
+            let was_iconic = unsafe { IsIconic(hwnd).as_bool() };
+            let cmd = match action {
+                "minimize" => SW_MINIMIZE,
+                "maximize" => SW_MAXIMIZE,
+                _ => SW_RESTORE,
+            };
+            show_window_and_confirm(
+                action,
+                || unsafe { ShowWindowAsync(hwnd, cmd).as_bool() },
+                || {
+                    super::before_input(cancel)?;
+                    if !verify_window_identity(hwnd, pid, created) {
+                        return Err(HelperError::new(
+                            "not_found",
+                            "Target window no longer exists.",
+                        ));
+                    }
+                    let iconic = unsafe { IsIconic(hwnd).as_bool() };
+                    let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
+                    Ok(window_action_settled(action, was_iconic, iconic, zoomed))
+                },
+                |step| {
+                    super::polling::sleep_cancellable(step.as_millis().clamp(1, 15) as u64, cancel)
+                },
+                Instant::now,
+                Duration::from_millis(500),
+            )
+        }
+        "close" => unsafe {
+            PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0))
+                .map_err(|e| HelperError::new("unavailable", format!("WM_CLOSE failed: {e}")))?;
+            Ok(())
+        },
+        other => Err(HelperError::new(
+            "bad_request",
+            format!("Unsupported window action {other:?}."),
+        )),
     }
 }
 
@@ -1181,8 +1251,12 @@ mod tests {
         use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
         let cancel = AtomicBool::new(true);
         let owner = ClipboardOwner::new().unwrap();
+        let pid = unsafe { GetCurrentProcessId() };
+        let (_, created, _) = query_process_meta(pid);
         assert_eq!(
-            manage_hwnd(owner.0, "close", &cancel).unwrap_err().code,
+            manage_hwnd(owner.0, pid, created, "close", &cancel)
+                .unwrap_err()
+                .code,
             "unavailable"
         );
         assert!(
@@ -1713,5 +1787,129 @@ mod tests {
                 "sensitive/internal var {removed} must be scrubbed from launched app env"
             );
         }
+    }
+
+    #[test]
+    fn show_window_and_confirm_rejects_false_api_return_immediately() {
+        let mut polls = 0usize;
+        let err = show_window_and_confirm(
+            "minimize",
+            || false,
+            || {
+                polls += 1;
+                Ok(true)
+            },
+            |_| false,
+            Instant::now,
+            Duration::from_millis(500),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "unavailable");
+        assert!(err.message.contains("Failed to initiate window minimize"));
+        assert_eq!(polls, 0);
+    }
+
+    #[test]
+    fn show_window_and_confirm_polls_until_state_takes_effect_or_times_out() {
+        use std::cell::Cell;
+
+        let origin = Instant::now();
+        let clock = Cell::new(origin);
+        let mut polls = 0usize;
+        show_window_and_confirm(
+            "maximize",
+            || true,
+            || {
+                polls += 1;
+                Ok(polls >= 3)
+            },
+            |step| {
+                clock.set(clock.get() + step);
+                false
+            },
+            || clock.get(),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        assert_eq!(polls, 3);
+
+        let clock2 = Cell::new(origin);
+        let mut timeout_polls = 0usize;
+        let err = show_window_and_confirm(
+            "restore",
+            || true,
+            || {
+                timeout_polls += 1;
+                Ok(false)
+            },
+            |step| {
+                clock2.set(clock2.get() + step);
+                false
+            },
+            || clock2.get(),
+            Duration::from_millis(40),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "unavailable");
+        assert!(err.message.contains("did not take effect within timeout"));
+        assert_eq!(timeout_polls, 4); // 0ms, 15ms, 30ms, 40ms
+    }
+
+    #[test]
+    fn restore_confirmation_accepts_minimized_to_maximized_and_unmaximized_to_normal() {
+        use std::cell::Cell;
+
+        let origin = Instant::now();
+
+        // Minimized previously-maximized window (WPF_RESTORETOMAXIMIZED):
+        // was_iconic=true -> un-minimizes to (iconic=false, zoomed=true) -> Ok.
+        let clock = Cell::new(origin);
+        let mut states = [(true, false), (false, true)].into_iter();
+        let mut iconic_polls = 0usize;
+        show_window_and_confirm(
+            "restore",
+            || true,
+            || {
+                iconic_polls += 1;
+                let (iconic, zoomed) = states.next().unwrap_or((false, true));
+                Ok(window_action_settled("restore", true, iconic, zoomed))
+            },
+            |step| {
+                clock.set(clock.get() + step);
+                false
+            },
+            || clock.get(),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        assert_eq!(iconic_polls, 2);
+
+        // Maximized (non-minimized) window restored to normal:
+        // was_iconic=false -> waits while zoomed=true, succeeds once (iconic=false, zoomed=false) -> Ok.
+        let clock2 = Cell::new(origin);
+        let mut states2 = [(false, true), (false, false)].into_iter();
+        let mut zoomed_polls = 0usize;
+        show_window_and_confirm(
+            "restore",
+            || true,
+            || {
+                zoomed_polls += 1;
+                let (iconic, zoomed) = states2.next().unwrap_or((false, false));
+                Ok(window_action_settled("restore", false, iconic, zoomed))
+            },
+            |step| {
+                clock2.set(clock2.get() + step);
+                false
+            },
+            || clock2.get(),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        assert_eq!(zoomed_polls, 2);
+
+        assert!(!window_action_settled("restore", false, false, true));
+        assert!(window_action_settled("restore", true, false, true));
+        assert!(window_action_settled("restore", true, false, false));
+        assert!(!window_action_settled("restore", true, true, false));
     }
 }

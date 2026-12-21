@@ -810,3 +810,103 @@ async def test_shutdown_broken_pipe_winerror_109_treated_as_already_closed(
     monkeypatch.setattr(drv, "_write_line", fail_shutdown_pipe)
     await drv.close()
     assert not drv.is_open
+
+
+async def test_release_held_inputs_proc_death_race_surfaces_cleanup_warning_and_strips_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If proc.alive flips to False right after _usable(inst) passes or right as release returns, surface warning & strip state."""
+
+    class _ActAndReleaseProc(_ControllableChildProcess):
+        def __init__(self, *, pid: int, die_on_release_reply: bool = False) -> None:
+            super().__init__(pid=pid, refuse_kill=False)
+            self._die_on_release_reply = die_on_release_reply
+
+        def _on_write(self, line: bytes, *, reply_hello: bool) -> None:
+            req = json.loads(line.decode("utf-8"))
+            req_id = req.get("id", 0)
+            method = str(req.get("method", ""))
+            if method == "act":
+                self.wire_methods.append(method)
+                self.push_line(
+                    json.dumps(
+                        {
+                            "id": req_id,
+                            "ok": True,
+                            "result": {
+                                "state": {
+                                    "platform": "test",
+                                    "target_window_id": "w:1:2:3",
+                                    "elements": [{"ref": "e1", "role": "button", "name": "Ok"}],
+                                },
+                                "steps": [{"index": 1, "op": "wait", "status": "ok"}],
+                                "stop_reason": "",
+                                "warning": "",
+                                "total_steps": 1,
+                            },
+                        }
+                    ).encode()
+                    + b"\n"
+                )
+                return
+            if method == "release_held_inputs":
+                self.wire_methods.append(method)
+                self.push_line(json.dumps({"id": req_id, "ok": True, "result": {"released": True}}).encode() + b"\n")
+                if self._die_on_release_reply:
+                    self._alive = False
+                return
+            super()._on_write(line, reply_hello=reply_hello)
+
+    (tmp_path / "fake.exe").write_bytes(b"")
+
+    # Case 1: proc.alive flips to False AFTER _usable(inst) passes and BEFORE HelperDriver.release_held_inputs() checks it.
+    proc1 = _ActAndReleaseProc(pid=75011)
+    monkeypatch.setattr(driver_mod, "spawn_helper", lambda argv, log_path: proc1)
+
+    class _DieOnReleaseEntryDriver(HelperDriver):
+        async def release_held_inputs(self) -> None:
+            proc1._alive = False
+            await super().release_held_inputs()
+
+    cfg1 = ComputerConfig(
+        helper_path=str(tmp_path / "fake.exe"),
+        lease_dir=str(tmp_path / "lease-rel-race-1"),
+        session_idle_seconds=0.0,
+    )
+    reg1 = ComputerRegistry(factory=lambda o, c: _DieOnReleaseEntryDriver(o, c), config=cfg1)
+    owner1 = Owner(("s-rel-race-1", "session", ""), "session", 0.0)
+    outcome1 = await reg1.run(
+        owner1,
+        lambda d: d.act([NormalizedStep("wait", timeout_ms=50)]),
+        release_inputs_after=True,
+    )
+    assert "Failed to confirm held-input release" in outcome1.cleanup_warning
+    assert outcome1.state.view_id == "" and outcome1.state.elements == ()
+    proc1.push_eof()
+    await reg1.close(owner1.key)
+
+    # Case 2: proc.alive flips to False right as release_held_inputs() returns (before reader EOF/disconnect fires).
+    proc2 = _ActAndReleaseProc(pid=75012, die_on_release_reply=True)
+    monkeypatch.setattr(driver_mod, "spawn_helper", lambda argv, log_path: proc2)
+    cfg2 = ComputerConfig(
+        helper_path=str(tmp_path / "fake.exe"),
+        lease_dir=str(tmp_path / "lease-rel-race-2"),
+        session_idle_seconds=0.0,
+    )
+    reg2 = ComputerRegistry(factory=lambda o, c: HelperDriver(o, c), config=cfg2)
+    owner2 = Owner(("s-rel-race-2", "session", ""), "session", 0.0)
+    outcome2 = await reg2.run(
+        owner2,
+        lambda d: d.act([NormalizedStep("wait", timeout_ms=50)]),
+        release_inputs_after=True,
+    )
+    assert "disconnected before held-input release" in outcome2.cleanup_warning
+    assert outcome2.state.view_id == "" and outcome2.state.elements == ()
+    proc2.push_eof()
+    await reg2.close(owner2.key)
+
+    # Direct check: HelperDriver.release_held_inputs() on a non-running helper raises unavailable instead of silent return.
+    drv_closed = HelperDriver(Owner(("s-rel-closed", "session", ""), "session", 0.0), cfg2)
+    with pytest.raises(ComputerError) as closed_err:
+        await drv_closed.release_held_inputs()
+    assert closed_err.value.code == "unavailable"

@@ -22,19 +22,33 @@ fn blocked() -> HelperError {
     )
 }
 
+fn has_visible_bounds(el: &UiElement) -> bool {
+    el.bounds
+        .as_ref()
+        .is_some_and(|b| b.width > 0 && b.height > 0)
+}
+
+fn plain_text_ready<'a>(
+    mut elements: impl Iterator<Item = &'a UiElement>,
+    text: &str,
+    role: &str,
+) -> bool {
+    let needle = text.trim().to_lowercase();
+    elements.any(|e| {
+        if e.role == "text" && !has_visible_bounds(e) {
+            return false;
+        }
+        (role.is_empty() || role.eq_ignore_ascii_case(&e.role))
+            && (e.name.to_lowercase().contains(&needle) || e.value.to_lowercase().contains(&needle))
+    })
+}
+
 fn unique_label<'a>(
     elements: impl Iterator<Item = &'a UiElement>,
     text: &str,
 ) -> Result<bool, HelperError> {
     match elements
-        .filter(|el| {
-            el.role == "text"
-                && el.name == text
-                && el
-                    .bounds
-                    .as_ref()
-                    .is_some_and(|b| b.width > 0 && b.height > 0)
-        })
+        .filter(|el| el.role == "text" && el.name == text && has_visible_bounds(el))
         .take(2)
         .count()
     {
@@ -47,12 +61,11 @@ fn unique_label<'a>(
 impl Condition<'_> {
     pub fn ready(&self, sample: &Sample) -> Result<bool, HelperError> {
         let Some(steps) = self.continuation else {
-            let needle = self.text.trim().to_lowercase();
-            return Ok(sample.entries.iter().any(|(e, _)| {
-                (self.role.is_empty() || self.role.eq_ignore_ascii_case(&e.role))
-                    && (e.name.to_lowercase().contains(&needle)
-                        || e.value.to_lowercase().contains(&needle))
-            }));
+            return Ok(plain_text_ready(
+                sample.entries.iter().map(|(e, _)| e),
+                self.text,
+                self.role,
+            ));
         };
         if sample.truncated != 0 {
             return Err(HelperError::new(
@@ -176,5 +189,50 @@ mod tests {
         assert!(!unique_label([&hidden_none].into_iter(), "Ready").unwrap());
         assert!(!unique_label([&hidden_zero].into_iter(), "Ready").unwrap());
         assert!(unique_label([&hidden_none, &visible].into_iter(), "Ready").unwrap());
+    }
+
+    #[test]
+    fn plain_wait_text_ignores_zero_size_text_labels_until_visible() {
+        let hidden_zero = UiElement {
+            role: "text".into(),
+            name: "Ready".into(),
+            bounds: Some(Bounds {
+                x: 10,
+                y: 20,
+                width: 0,
+                height: 0,
+            }),
+            ..Default::default()
+        };
+        let hidden_none = UiElement {
+            role: "text".into(),
+            name: "Ready".into(),
+            bounds: None,
+            ..Default::default()
+        };
+        let visible = UiElement {
+            role: "text".into(),
+            name: "Ready".into(),
+            bounds: Some(Bounds {
+                x: 10,
+                y: 20,
+                width: 80,
+                height: 20,
+            }),
+            ..Default::default()
+        };
+        assert!(!plain_text_ready([&hidden_zero].into_iter(), "Ready", ""));
+        assert!(!plain_text_ready(
+            [&hidden_zero].into_iter(),
+            "Ready",
+            "text"
+        ));
+        assert!(!plain_text_ready(
+            [&hidden_none].into_iter(),
+            "Ready",
+            "text"
+        ));
+        assert!(plain_text_ready([&visible].into_iter(), "Ready", "text"));
+        assert!(plain_text_ready([&visible].into_iter(), "ready", ""));
     }
 }

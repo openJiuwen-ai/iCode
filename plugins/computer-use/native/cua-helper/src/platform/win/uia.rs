@@ -307,6 +307,53 @@ impl UiaContext {
             .is_ok_and(|v| v.as_bool())
     }
 
+    /// Confirm via live UIA hit-testing that `(x, y)` still resolves to `stored.element`
+    /// or one of its descendants (e.g. a text label nested inside a button).
+    /// Fail-closed: any COM error, unresolvable point, or mismatch returns `stale_ref`.
+    pub fn verify_point_hits_control(
+        &self,
+        stored: &StoredRef,
+        x: i32,
+        y: i32,
+    ) -> Result<(), HelperError> {
+        const MAX_ANCESTOR_HOPS: usize = 24;
+        unsafe {
+            let hit = self
+                .automation
+                .ElementFromPoint(windows::Win32::Foundation::POINT { x, y })
+                .map_err(|_| {
+                    HelperError::new(
+                        "stale_ref",
+                        format!("Cannot confirm UI element at ({x},{y}) (fail-closed)."),
+                    )
+                })?;
+            let walker = self.automation.RawViewWalker().map_err(|_| {
+                HelperError::new(
+                    "stale_ref",
+                    "Cannot initialize UIA tree walker for hit-test verification.",
+                )
+            })?;
+            let mut current = Some(hit);
+            for _ in 0..=MAX_ANCESTOR_HOPS {
+                let Some(candidate) = current else {
+                    break;
+                };
+                if self
+                    .automation
+                    .CompareElements(&stored.element, &candidate)
+                    .is_ok_and(|v| v.as_bool())
+                {
+                    return Ok(());
+                }
+                current = walker.GetParentElement(&candidate).ok();
+            }
+            Err(HelperError::new(
+                "stale_ref",
+                format!("Control moved or another control now occupies ({x},{y}). Observe again."),
+            ))
+        }
+    }
+
     pub fn contains(&self, sample: &Sample, stored: &StoredRef, target: &WindowInfo) -> bool {
         stored.pid == target.pid
             && stored.process_create_time == target.process_create_time

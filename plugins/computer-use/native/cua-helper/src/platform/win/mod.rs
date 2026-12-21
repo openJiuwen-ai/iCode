@@ -699,6 +699,77 @@ impl PlatformBackend {
         Ok((state, Some(hwnd)))
     }
 
+    fn resolve_live_hid_point(
+        &self,
+        stored: &StoredRef,
+        ref_id: &str,
+        expected_name: &str,
+        step_app_id: &str,
+        allow_elevated: bool,
+        cancel: &AtomicBool,
+    ) -> Result<(i32, i32), HelperError> {
+        relocate_and_verify_hid_point(
+            ref_id,
+            expected_name,
+            || {
+                focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time, cancel)?;
+                if sleep_cancellable(25, cancel) {
+                    return Err(HelperError::new(
+                        "unavailable",
+                        "Input cancelled in flight.",
+                    ));
+                }
+                Ok(())
+            },
+            || {
+                if !verify_window_identity(stored.hwnd, stored.pid, stored.process_create_time) {
+                    return Err(HelperError::new(
+                        "stale_ref",
+                        "Target window exited or its HWND/PID was reused.",
+                    ));
+                }
+                if !unsafe {
+                    windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(stored.hwnd)
+                }
+                .as_bool()
+                {
+                    return Err(HelperError::new(
+                        "blocked",
+                        "Target window is disabled. Check for a modal dialog.",
+                    ));
+                }
+                query_live_bounds(stored)
+            },
+            || {
+                unsafe { stored.element.CurrentName() }
+                    .map(uia::control_name)
+                    .map_err(|_| {
+                        HelperError::new(
+                            "stale_ref",
+                            "Cannot verify UI element name after focus (fail-closed).",
+                        )
+                    })
+            },
+            |cx, cy| is_point_occluded(stored.hwnd, cx, cy),
+            |cx, cy| {
+                let Some(hit_info) = window_info_at_point(cx, cy) else {
+                    return Err(HelperError::new(
+                        "blocked",
+                        format!("Cannot identify target window at ({cx},{cy}) (fail-closed)."),
+                    ));
+                };
+                self.policy.enforce_window(&hit_info, allow_elevated)?;
+                if !step_app_id.is_empty() && !matches_process(&hit_info, step_app_id) {
+                    return Err(HelperError::new(
+                        "blocked",
+                        "Input target does not match the requested application.",
+                    ));
+                }
+                self.uia.verify_point_hits_control(stored, cx, cy)
+            },
+        )
+    }
+
     /// Poll without publishing. Resolve the target once so a different window cannot
     /// satisfy the condition while the caller waits.
     fn wait_for_text(
@@ -1037,25 +1108,21 @@ impl PlatformBackend {
                             "Element does not expose UIA InvokePattern and system HID input is disabled.",
                         ));
                     }
-                    // Live re-query bounds + strict focus + occlusion hit-test before HID fallback.
-                    let bounds = query_live_bounds(stored).map_err(map_err)?;
-                    let cx = bounds.x + bounds.width / 2;
-                    let cy = bounds.y + bounds.height / 2;
-                    focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time, cancel)
+                    // Focus first, then relocate live bounds + confirm UIA hit-test before HID fallback.
+                    let hwnd = stored.hwnd;
+                    let (cx, cy) = self
+                        .resolve_live_hid_point(
+                            stored,
+                            &step.ref_id,
+                            &step.expected_name,
+                            &step.app_id,
+                            allow_elevated,
+                            cancel,
+                        )
                         .map_err(map_err)?;
-                    focused_target_hwnd = Some(stored.hwnd);
-                    thread::sleep(Duration::from_millis(25));
-                    if is_point_occluded(stored.hwnd, cx, cy) {
-                        return Err(make_err(
-                            "occluded",
-                            &format!(
-                                "Point ({cx},{cy}) for {} is occluded by another window.",
-                                step.ref_id
-                            ),
-                        ));
-                    }
+                    focused_target_hwnd = Some(hwnd);
                     self.input
-                        .click(stored.hwnd, cx, cy, right, double, cancel)
+                        .click(hwnd, cx, cy, right, double, cancel)
                         .map_err(map_err)?;
                 } else {
                     if block_system_input {
@@ -1083,38 +1150,18 @@ impl PlatformBackend {
                 }
                 let (x, y) = if !step.ref_id.is_empty() {
                     let stored = resolve_ref()?;
-                    let b = query_live_bounds(stored).map_err(map_err)?;
-                    let cx = b.x + b.width / 2;
-                    let cy = b.y + b.height / 2;
-                    focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time, cancel)
+                    let pt = self
+                        .resolve_live_hid_point(
+                            stored,
+                            &step.ref_id,
+                            &step.expected_name,
+                            &step.app_id,
+                            allow_elevated,
+                            cancel,
+                        )
                         .map_err(map_err)?;
                     focused_target_hwnd = Some(stored.hwnd);
-                    thread::sleep(Duration::from_millis(25));
-                    if is_point_occluded(stored.hwnd, cx, cy) {
-                        return Err(make_err(
-                            "occluded",
-                            &format!(
-                                "Point ({cx},{cy}) for {} is occluded by another window.",
-                                step.ref_id
-                            ),
-                        ));
-                    }
-                    let Some(hit_info) = window_info_at_point(cx, cy) else {
-                        return Err(make_err(
-                            "blocked",
-                            &format!("Cannot identify target window at ({cx},{cy}) (fail-closed)."),
-                        ));
-                    };
-                    self.policy
-                        .enforce_window(&hit_info, allow_elevated)
-                        .map_err(map_err)?;
-                    if !step.app_id.is_empty() && !matches_process(&hit_info, &step.app_id) {
-                        return Err(make_err(
-                            "blocked",
-                            "Input target does not match the requested application.",
-                        ));
-                    }
-                    (cx, cy)
+                    pt
                 } else {
                     let (x, y) = (
                         step.x.unwrap_or(0.0).round() as i32,
@@ -1179,25 +1226,21 @@ impl PlatformBackend {
                         ));
                     }
                     target::validate_hid_text(&step.text).map_err(map_err)?;
-                    // Live re-verification before HID typing/clearing (prevents wiping wrong control).
-                    let b = query_live_bounds(stored).map_err(map_err)?;
-                    let cx = b.x + b.width / 2;
-                    let cy = b.y + b.height / 2;
-                    focus_hwnd_strict(stored.hwnd, stored.pid, stored.process_create_time, cancel)
+                    // Focus first, then relocate live bounds + confirm UIA hit-test before HID typing.
+                    let hwnd = stored.hwnd;
+                    let (cx, cy) = self
+                        .resolve_live_hid_point(
+                            stored,
+                            &step.ref_id,
+                            &step.expected_name,
+                            &step.app_id,
+                            allow_elevated,
+                            cancel,
+                        )
                         .map_err(map_err)?;
-                    focused_target_hwnd = Some(stored.hwnd);
-                    thread::sleep(Duration::from_millis(20));
-                    if is_point_occluded(stored.hwnd, cx, cy) {
-                        return Err(make_err(
-                            "occluded",
-                            &format!(
-                                "Control {} at ({cx},{cy}) is occluded; refusing HID typing.",
-                                step.ref_id
-                            ),
-                        ));
-                    }
+                    focused_target_hwnd = Some(hwnd);
                     self.input
-                        .click(stored.hwnd, cx, cy, false, false, cancel)
+                        .click(hwnd, cx, cy, false, false, cancel)
                         .map_err(map_err)?;
                     dispatched = true;
                     focus_element_strict(stored, &step.ref_id, cancel)
@@ -1783,8 +1826,16 @@ impl DesktopPlatform for PlatformBackend {
         if params.action == "focus" {
             focus_hwnd_strict(hwnd, info.pid, info.process_create_time, cancel)?;
         } else {
-            manage_hwnd(hwnd, &params.action, cancel)?;
-            sleep_cancellable(80, cancel);
+            manage_hwnd(
+                hwnd,
+                info.pid,
+                info.process_create_time,
+                &params.action,
+                cancel,
+            )?;
+            if params.action == "close" {
+                sleep_cancellable(80, cancel);
+            }
         }
         before_input(cancel)?;
         let (state, _) =
@@ -1841,7 +1892,6 @@ impl DesktopPlatform for PlatformBackend {
         self.frame_pending = None;
         let timeout_ms = params.timeout_ms.clamp(100, 15000);
         let timeout = Duration::from_millis(timeout_ms);
-        let start = Instant::now();
         let mut matched = true;
         let mut timeout_detail = None;
         match params.until.as_str() {
@@ -1851,23 +1901,19 @@ impl DesktopPlatform for PlatformBackend {
                 }
             }
             "window" => {
-                matched = false;
-                while start.elapsed() < timeout {
-                    if cancel.load(Ordering::SeqCst) {
-                        return Err(HelperError::new("unavailable", "Wait cancelled in flight."));
-                    }
-                    let windows = self.visible_windows();
-                    if self
-                        .resolve_target_window(&params.app_id, &params.window_id, "", &windows)
-                        .is_some()
-                    {
-                        matched = true;
-                        break;
-                    }
-                    if sleep_cancellable(80, cancel) {
-                        return Err(HelperError::new("unavailable", "Wait cancelled in flight."));
-                    }
-                }
+                matched = polling::poll_until_deadline(
+                    timeout,
+                    Duration::from_millis(80),
+                    Instant::now,
+                    || cancel.load(Ordering::SeqCst),
+                    || {
+                        let windows = self.visible_windows();
+                        self.resolve_target_window(&params.app_id, &params.window_id, "", &windows)
+                            .map(|_| ())
+                    },
+                    |step| sleep_cancellable(step.as_millis().clamp(1, 80) as u64, cancel),
+                )?
+                .is_some();
             }
             "text" => {
                 let (target_app, target_win) =
@@ -1936,6 +1982,41 @@ impl DesktopPlatform for PlatformBackend {
     fn release_held_inputs(&mut self) -> Result<(), HelperError> {
         self.input.release_held_inputs()
     }
+}
+
+fn relocate_and_verify_hid_point(
+    ref_id: &str,
+    expected_name: &str,
+    focus: impl FnOnce() -> Result<(), HelperError>,
+    query_bounds: impl FnOnce() -> Result<Bounds, HelperError>,
+    query_name: impl FnOnce() -> Result<String, HelperError>,
+    is_occluded: impl FnOnce(i32, i32) -> bool,
+    verify_point: impl FnOnce(i32, i32) -> Result<(), HelperError>,
+) -> Result<(i32, i32), HelperError> {
+    focus()?;
+    let bounds = query_bounds()?;
+    if bounds.width <= 0 || bounds.height <= 0 {
+        return Err(HelperError::new(
+            "stale_ref",
+            "UI element currently has empty bounds.",
+        ));
+    }
+    let cx = bounds.x + bounds.width / 2;
+    let cy = bounds.y + bounds.height / 2;
+    if is_occluded(cx, cy) {
+        return Err(HelperError::new(
+            "occluded",
+            format!("Point ({cx},{cy}) for {ref_id} is occluded by another window."),
+        ));
+    }
+    verify_point(cx, cy)?;
+    if !expected_name.is_empty() && query_name()? != expected_name {
+        return Err(HelperError::new(
+            "stale_ref",
+            format!("Control {ref_id} label changed after focus. Observe again."),
+        ));
+    }
+    Ok((cx, cy))
 }
 
 #[cfg(test)]
@@ -2443,5 +2524,149 @@ mod tests {
             let fallback = refresh_wait_target(hwnd, initial.clone());
             assert_eq!(fallback.bounds, initial.bounds);
         }
+    }
+
+    #[test]
+    fn hid_relocate_recomputes_bounds_after_focus_and_rejects_swapped_neighbor() {
+        use std::cell::Cell;
+
+        // Before window activation: target is at x=200, neighbor is at x=250.
+        // Activation swaps their positions: target moves to x=250, neighbor moves to x=200.
+        let activated = Cell::new(false);
+        let control_at = |x: i32| {
+            if activated.get() {
+                if (240..=260).contains(&x) {
+                    "target"
+                } else {
+                    "neighbor"
+                }
+            } else if (190..=210).contains(&x) {
+                "target"
+            } else {
+                "neighbor"
+            }
+        };
+
+        // Case 1: Focus happens BEFORE bounds query, so target relocates to x=250 and hit-test confirms "target".
+        let pt = relocate_and_verify_hid_point(
+            "e1",
+            "",
+            || {
+                activated.set(true);
+                Ok(())
+            },
+            || {
+                assert!(
+                    activated.get(),
+                    "bounds must be queried AFTER focus settles"
+                );
+                Ok(Bounds {
+                    x: 240,
+                    y: 100,
+                    width: 20,
+                    height: 20,
+                })
+            },
+            || panic!("query_name must not run when expected_name is empty"),
+            |_, _| false,
+            |x, _| {
+                if control_at(x) == "target" {
+                    Ok(())
+                } else {
+                    Err(HelperError::new("stale_ref", "neighbor at point"))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(pt, (250, 110));
+
+        // Case 2: Target swaps with neighbor after bounds read -> hit-test sees neighbor and returns stale_ref!
+        let mut dispatched = false;
+        let res = relocate_and_verify_hid_point(
+            "e1",
+            "",
+            || {
+                activated.set(true);
+                Ok(())
+            },
+            || {
+                Ok(Bounds {
+                    x: 190,
+                    y: 100,
+                    width: 20,
+                    height: 20,
+                })
+            },
+            || panic!("query_name must not run when expected_name is empty"),
+            |_, _| false,
+            |x, _| {
+                if control_at(x) == "target" {
+                    Ok(())
+                } else {
+                    Err(HelperError::new("stale_ref", "neighbor at point"))
+                }
+            },
+        );
+        if res.is_ok() {
+            dispatched = true;
+        }
+        assert!(!dispatched, "neighbor control must never be clicked");
+        assert_eq!(res.unwrap_err().code, "stale_ref");
+    }
+
+    #[test]
+    fn hid_relocate_rejects_in_place_label_change_during_focus() {
+        use std::cell::RefCell;
+
+        let live_label = RefCell::new("Submit".to_string());
+        let mut clicks = 0usize;
+        let res = relocate_and_verify_hid_point(
+            "e1",
+            "Submit",
+            || {
+                // Focus triggers an in-place label mutation on the exact same control/bounds.
+                *live_label.borrow_mut() = "Delete".to_string();
+                Ok(())
+            },
+            || {
+                Ok(Bounds {
+                    x: 240,
+                    y: 100,
+                    width: 20,
+                    height: 20,
+                })
+            },
+            || Ok(live_label.borrow().clone()),
+            |_, _| false,
+            |_, _| Ok(()),
+        );
+        if res.is_ok() {
+            clicks += 1;
+        }
+        assert_eq!(
+            clicks, 0,
+            "control with changed label must never be clicked"
+        );
+        assert_eq!(res.unwrap_err().code, "stale_ref");
+
+        // Unchanged label after focus succeeds cleanly.
+        let ok_pt = relocate_and_verify_hid_point(
+            "e1",
+            "Submit",
+            || Ok(()),
+            || {
+                Ok(Bounds {
+                    x: 240,
+                    y: 100,
+                    width: 20,
+                    height: 20,
+                })
+            },
+            || Ok("Submit".to_string()),
+            |_, _| false,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(ok_pt, (250, 110));
     }
 }
