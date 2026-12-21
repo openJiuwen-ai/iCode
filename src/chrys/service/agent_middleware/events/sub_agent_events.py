@@ -27,7 +27,6 @@ from chrys.foundation.tool_execution_stamp import write_execution_stamp
 from chrys.foundation.tool_kinds import KIND_SHELL, KIND_SUB_AGENT, get_tool_kind
 from chrys.foundation.tool_result_metadata import (
     HOOK_RESULT_PENDING_KEY,
-    SHELL_BACKGROUND_TASK_METADATA_KEY,
     TOOL_ERROR_KIND_METADATA_KEY,
     TOOL_ERRORED_METADATA_KEY,
     TOOL_INTERRUPTED_METADATA_KEY,
@@ -93,9 +92,9 @@ from chrys.service.agent_middleware.events.result_persistence import (
     RESULT_SUB_AGENT_LOG_FILE_METADATA_KEY,
 )
 from chrys.service.agent_middleware.events.tool_error_text import tool_card_error_text
+from chrys.service.agent_middleware.events.tool_settlement import settle_tool_mutations
 from chrys.service.mutations.pipeline import (
     abort_mutation_tracking,
-    finalize_mutation_tracking,
     observe_file_writes,
     prepare_mutation_tracking,
     settle_cancelled_tool,
@@ -790,52 +789,15 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                         )
                     self._count_tool_call()
 
-                    # Post-execution mutation tracking (skip for rejected tools)
-                    metadata: dict[str, Any] = {}
-                    metadata.update(generic_metadata)
-                    if shell_metadata:
-                        metadata.update(shell_metadata)
-                    if not skipped and mut_ctx is not None:
-                        # Authorship gate for coordination claims: structured
-                        # "Error: ..." results (tool_error / record_tool_failure)
-                        # mean the write may not have happened — the observed
-                        # delta could be a peer racing our window.  ``errored``
-                        # only covers raised exceptions; the metadata failure
-                        # state covers the no-raise failure paths.
-                        tool_failed = errored or tool_result_metadata_failure_state(metadata) is True
-                        try:
-                            mut_result = await finalize_mutation_tracking(
-                                self._mutation_tracker,
-                                mut_ctx,
-                                call_id,
-                                coordinator=self._mutation_coordinator,
-                                tool_errored=tool_failed,
-                                allow_literal_proof=not tool_failed
-                                and SHELL_BACKGROUND_TASK_METADATA_KEY not in metadata,
-                            )
-                        except BaseException:
-                            # Finalization can fail or re-raise cancellation after
-                            # completed Shell records have drained. Release remaining
-                            # resources; abort marks only unfinished detection truncated.
-                            abort_mutation_tracking(mut_ctx, self._mutation_coordinator, tracker=self._mutation_tracker)
-                            raise
-                        if mut_result.file_snapshot is not None:
-                            metadata["file_snapshot"] = mut_result.file_snapshot
-                        if mut_result.file_before_missing or mut_result.file_after_missing:
-                            metadata["file_snapshot_missing"] = (
-                                mut_result.file_before_missing,
-                                mut_result.file_after_missing,
-                            )
-                        if mut_result.file_operation is not None:
-                            metadata["file_mutation_op"] = mut_result.file_operation
-                        if mut_result.file_bytes_changed is not None:
-                            metadata["file_bytes_changed"] = mut_result.file_bytes_changed
-                        if mut_result.file_hashes is not None:
-                            metadata["file_mutation_hashes"] = mut_result.file_hashes
-                        if mut_result.file_changed_at is not None:
-                            metadata["file_changed_at"] = mut_result.file_changed_at
-                        if mut_result.shell_snapshots:
-                            metadata["shell_file_snapshots"] = mut_result.shell_snapshots
+                    metadata = await settle_tool_mutations(
+                        generic_metadata=generic_metadata,
+                        shell_metadata=shell_metadata,
+                        tracker=self._mutation_tracker,
+                        coordinator=self._mutation_coordinator,
+                        mut_ctx=None if skipped else mut_ctx,
+                        call_id=call_id,
+                        errored=errored,
+                    )
                     if rejected:
                         metadata.update(rejection_result_metadata(_meta))
                     if isinstance(_meta, dict) and _meta.get(_SLEEP_SKIPPED_KEY, False):

@@ -654,16 +654,20 @@ class TestAbortReleasesTrace:
         # that write vanishes from the next workspace notice entirely.
         assert tracker.get_turn_mutations(1).detection_truncated is True
 
-    async def test_cancel_during_finalize_releases_trace_and_window(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("child", [False, True], ids=["main", "sub_agent"])
+    async def test_cancel_during_finalize_releases_trace_and_window(self, tmp_path, monkeypatch, child: bool):
         """An interrupt landing DURING finalize (its executor hops) bypasses
         the ``cancelled`` flag (which only covers call_next) — the middleware
         must still abort synchronously on the way out."""
         import asyncio
         from types import SimpleNamespace
+        from unittest.mock import create_autospec
 
         from chrys.foundation.events.bus import EventBus
         from chrys.foundation.tool_kinds import KIND_SHELL
         from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
+        from chrys.service.agent_middleware.events import tool_settlement
+        from chrys.service.agent_middleware.events.sub_agent_events import SubAgentEventMiddleware
         from chrys.service.agent_middleware.events.tool_events import ToolEventMiddleware
 
         trace_file = _arm_fake_allocation(monkeypatch, tmp_path)
@@ -671,22 +675,32 @@ class TestAbortReleasesTrace:
         tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
         tracker.start_turn(1)
         coord = _make_coordinator(tmp_path, session_id="s1")
-        mw = ToolEventMiddleware(
-            EventBus(),
-            session_id="s1",
-            mutation_tracker=tracker,
-            workspace_cwd=str(root),
-            mutation_coordinator=coord,
-            origin=InvocationOrigin("turn", "s1", "turn-test", None),
-        )
+        turn = InvocationOrigin("turn", "s1", "turn-test", None)
+        if child:
+            mw = SubAgentEventMiddleware(
+                EventBus(),
+                agent_name="Child",
+                invocation_id="child",
+                session_id="s1",
+                mutation_tracker=tracker,
+                workspace_cwd=str(root),
+                mutation_coordinator=coord,
+                origin=InvocationOrigin("sub_agent", "s1", "child", turn),
+            )
+        else:
+            mw = ToolEventMiddleware(
+                EventBus(),
+                session_id="s1",
+                mutation_tracker=tracker,
+                workspace_cwd=str(root),
+                mutation_coordinator=coord,
+                origin=turn,
+            )
 
-        async def cancelled_finalize(*_args, **_kwargs):
-            raise asyncio.CancelledError
-
-        monkeypatch.setattr(
-            "chrys.service.agent_middleware.events.tool_events.finalize_mutation_tracking",
-            cancelled_finalize,
+        cancelled_finalize = create_autospec(
+            tool_settlement.finalize_mutation_tracking, side_effect=asyncio.CancelledError
         )
+        monkeypatch.setattr(tool_settlement, "finalize_mutation_tracking", cancelled_finalize)
         ctx = SimpleNamespace(
             function=SimpleNamespace(name="shell", chrys_kind=KIND_SHELL),
             arguments={"command": "true"},
@@ -703,6 +717,7 @@ class TestAbortReleasesTrace:
         with pytest.raises(asyncio.CancelledError):
             await mw.process(ctx, ok_next)
 
+        cancelled_finalize.assert_awaited_once()
         assert shell_trace_argv.get() is None
         assert not trace_file.exists()
         own = _read_own_registry(tmp_path, root, session_id="s1")

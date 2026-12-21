@@ -12,9 +12,10 @@ from unittest.mock import create_autospec
 import pytest
 
 from chrys.foundation.events.bus import EventBus
-from chrys.foundation.events.types import InvocationToolCallStart, ShellToBackground
+from chrys.foundation.events.types import InvocationToolCallResult, InvocationToolCallStart, ShellToBackground
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE, KIND_SHELL
+from chrys.foundation.tool_result_metadata import SHELL_BACKGROUND_TASK_METADATA_KEY, SHELL_EXIT_CODE_METADATA_KEY
 from chrys.service.agent_middleware import SubAgentEventMiddleware, ToolEventMiddleware
 from chrys.service.agent_middleware._metadata_keys import _APPROVAL_REJECTED_KEY
 from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
@@ -22,7 +23,10 @@ from chrys.service.agent_middleware.events.hosted_tools import HostedPresentatio
 from chrys.service.mutations.coordination import MutationCoordinator
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
+from chrys.service.tools.builtins.shell import shell_result_metadata
+from chrys.service.tools.result_metadata import tool_error
 from tests.service.agent_middleware._event_fakes import _ctx
+from tests.support.event_capture import capture_events
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 
 
@@ -107,6 +111,61 @@ def _file_middleware(bus: EventBus, tracker: MutationTracker, *, child: bool):
     )
     middleware._hosted_bridge = create_autospec(HostedPresentationBridge, instance=True)
     return middleware
+
+
+@pytest.mark.parametrize("child", [False, True], ids=["main", "child"])
+async def test_failed_edit_does_not_claim_a_concurrent_change(tmp_path: Path, child: bool) -> None:
+    target = tmp_path / "file.txt"
+    await asyncio.to_thread(target.write_text, "original", encoding="utf-8")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    bus = EventBus()
+    results = await capture_events(bus, InvocationToolCallResult)
+    middleware = _file_middleware(bus, tracker, child=child)
+    context = _ctx("edit_file", KIND_FILESYSTEM_WRITE, args={"path": str(target)})
+
+    async def edit() -> None:
+        # Another writer changes the file before the tool reports its failure.
+        await asyncio.to_thread(target.write_text, "peer", encoding="utf-8")
+        context.result = tool_error("validation", "edit rejected")
+
+    await middleware.process(context, lambda: HookCommitMiddleware().process(context, edit))
+
+    (event,) = results
+    assert event.metadata["file_bytes_changed"] is False
+    assert event.metadata["file_snapshot"] == ("original", "original")
+    assert tracker.get_rollback_plan(1).paths == set()
+
+
+@pytest.mark.parametrize("child", [False, True], ids=["main", "child"])
+@pytest.mark.parametrize("outcome", ["foreground", "background", "failed"])
+async def test_only_successful_foreground_shell_certifies_output(tmp_path: Path, child: bool, outcome: str) -> None:
+    root = tmp_path / "project"
+    await asyncio.to_thread(root.mkdir)
+    await asyncio.to_thread((root / "source").write_bytes, b"original")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    bus = EventBus()
+    results = await capture_events(bus, InvocationToolCallResult)
+    middleware = _file_middleware(bus, tracker, child=child)
+    context = _ctx("shell", KIND_SHELL, args={"command": "cp source copy", "workdir": str(root)})
+
+    async def copy() -> None:
+        await asyncio.to_thread((root / "copy").write_bytes, b"original")
+        metadata = shell_result_metadata.get()
+        assert metadata is not None
+        if outcome == "background":
+            metadata[SHELL_BACKGROUND_TASK_METADATA_KEY] = {"id": "task"}
+        else:
+            metadata[SHELL_EXIT_CODE_METADATA_KEY] = 1 if outcome == "failed" else 0
+        context.result = "done"
+
+    await middleware.process(context, lambda: HookCommitMiddleware().process(context, copy))
+
+    (event,) = results
+    assert str(root / "copy") in event.metadata["shell_file_snapshots"]
+    row = next(row for row in tracker.get_turn_mutations(1).mutations if row.path == str(root / "copy"))
+    assert bool(row.output_revision) is (outcome == "foreground")
 
 
 @pytest.mark.parametrize("child", [False, True], ids=["main", "child"])
