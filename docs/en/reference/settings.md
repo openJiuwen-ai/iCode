@@ -98,7 +98,7 @@ Changing `storage.session_root_dir` does not move existing sessions; if the path
 | `tools.result.ceiling_tokens` | `CHRYS_TOOL_RESULT_CEILING_TOKENS` | `64000` | Integer; maximum tokens for a single tool result passed to the model (`0` disables limit; positive minimum `2000`; negative invalid) |
 | `workspace.change_notice.enabled` | `CHRYS_WORKSPACE_CHANGE_NOTICE` | `true` | Boolean; give the agent a summary of working-directory file changes (agent and external) since the previous prompt |
 | `workspace.change_notice.max_entries` | `CHRYS_WORKSPACE_CHANGE_NOTICE_MAX_ENTRIES` | `50` | Integer, `1`–`100`; maximum entries in the change summary |
-| `mutations.parallel_implicit_tools` | `CHRYS_PARALLEL_IMPLICIT_TOOLS` | `true` | Boolean; allow tools that may modify files (shell commands, skill scripts) to run in parallel within a session; set `false` to attribute changes more easily |
+| `mutations.parallel_implicit_tools` | `CHRYS_PARALLEL_IMPLICIT_TOOLS` | `true` | Boolean. Allows shell commands and skill scripts to run in parallel within a session, including in workflow agent nodes. Set to `false` to run these tools one at a time for easier attribution. |
 | `mutations.coordination.enabled` | `CHRYS_MUTATION_COORDINATION` | `true` | Boolean; help distinguish file changes made by separate iCode sessions sharing a working directory |
 
 Individual tools may enforce their own output caps (such as MCP results, skill resources, and the 32 MiB per-stream cap for shell commands and skill scripts); setting `tools.result.ceiling_tokens` to `0` does not override those limits.

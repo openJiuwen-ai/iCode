@@ -36,7 +36,7 @@ from chrys.foundation.util.once_close import finish_close
 from chrys.service.mutations.coordination import canonical_key, fold_case, landing_key
 from chrys.service.mutations.git_state import entry_display_path
 from chrys.service.mutations.path_identity import directory_states, same_directory_entry
-from chrys.service.mutations.tool_names import _FILE_TOOLS, _IMPLICIT_WRITE_TOOLS
+from chrys.service.mutations.tool_names import _FILE_TOOLS, is_implicit_write_tool
 from chrys.service.mutations.trace import (
     allocate_trace_file,
     discard_trace_file,
@@ -2217,6 +2217,8 @@ async def prepare_mutation_tracking(
     tool_operation_id: str | None = None,
     session_id: str | None = None,
     defer_shell_scan: bool = False,
+    *,
+    tool_kind: str = "",
 ) -> MutationContext:
     """Capture pre-execution mutation state.
 
@@ -2228,7 +2230,7 @@ async def prepare_mutation_tracking(
     if tracker is None:
         return ctx
 
-    ctx.opaque_writer = tool_name in _IMPLICIT_WRITE_TOOLS
+    ctx.opaque_writer = is_implicit_write_tool(tool_name, tool_kind)
     ctx.implicit_detection = is_shell or ctx.opaque_writer
     if ctx.implicit_detection:
         ctx.shell_capture = tracker.begin_shell_capture()

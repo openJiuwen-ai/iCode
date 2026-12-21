@@ -99,7 +99,7 @@ from chrys.service.mutations.pipeline import (
     prepare_mutation_tracking,
     settle_cancelled_tool,
 )
-from chrys.service.mutations.tool_names import _FILE_TOOLS, _IMPLICIT_WRITE_TOOLS
+from chrys.service.mutations.tool_names import _FILE_TOOLS, uses_implicit_window
 from chrys.service.tools.result_metadata import process_effects_completed, tool_result_metadata
 from chrys.service.tools.spill import close_deferred_spills, open_deferred_spills
 from chrys.service.trajectory.preparation import (
@@ -547,7 +547,7 @@ class SubAgentEventMiddleware(FunctionMiddleware):
         # Serialize concurrent mutations to the same file (same rationale
         # as ToolEventMiddleware — framework uses asyncio.gather()).
         file_lock_path = _file_lock_path(tool_name, args, self._workspace_cwd)
-        implicit_window = _uses_implicit_window(tool_name, tool_kind)
+        implicit_window = uses_implicit_window(tool_name, tool_kind)
         if blocked:
             await self._process_tool_call(
                 context, _blocked_call_next, call_id, provider_call_id, tool_name, args, trajectory, preamble, origin
@@ -600,6 +600,7 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                 session_id=self._session_id,
                 tool_operation_id=tool_operation_id(_meta),
                 defer_shell_scan=True,
+                tool_kind=tool_kind,
             )
             if mut_ctx.shell_capture is not None:
                 _meta[_SHELL_CAPTURE_KEY] = mut_ctx.shell_capture
@@ -902,11 +903,6 @@ def _file_lock_path(tool_name: str, args: dict[str, Any], workspace_cwd: str = "
     if not isinstance(path, str) or not path:
         return ""
     return resolve_workspace_path(path, base_cwd=workspace_cwd or None)
-
-
-def _uses_implicit_window(tool_name: str, tool_kind: str) -> bool:
-    """Return whether a tool needs serialized implicit mutation observation."""
-    return tool_kind == KIND_SHELL or tool_name in _IMPLICIT_WRITE_TOOLS
 
 
 def _observe_task_exception(task: asyncio.Task[None]) -> None:

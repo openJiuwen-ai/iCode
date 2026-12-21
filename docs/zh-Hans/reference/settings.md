@@ -98,7 +98,7 @@ llm:
 | `tools.result.ceiling_tokens` | `CHRYS_TOOL_RESULT_CEILING_TOKENS` | `64000` | 整数；单条工具结果传给模型前的最大 token 数。`0` 关闭限制，正数最小 `2000`，负数无效 |
 | `workspace.change_notice.enabled` | `CHRYS_WORKSPACE_CHANGE_NOTICE` | `true` | 布尔值；提交新提示词时，向智能体提供自上次提交以来的工作目录文件变更摘要（含外部改动） |
 | `workspace.change_notice.max_entries` | `CHRYS_WORKSPACE_CHANGE_NOTICE_MAX_ENTRIES` | `50` | 整数；变更摘要的最大条目数，范围 `1`–`100` |
-| `mutations.parallel_implicit_tools` | `CHRYS_PARALLEL_IMPLICIT_TOOLS` | `true` | 布尔值；允许 Shell、Skill 脚本等可能改写文件的工具并行执行；设为 `false` 便于追踪改动来源 |
+| `mutations.parallel_implicit_tools` | `CHRYS_PARALLEL_IMPLICIT_TOOLS` | `true` | 布尔值。允许同一会话中的 Shell 命令和 Skill 脚本并行执行，也适用于工作流中的智能体节点。设为 `false` 可让这些工具逐个执行，便于追踪文件改动来源。 |
 | `mutations.coordination.enabled` | `CHRYS_MUTATION_COORDINATION` | `true` | 布尔值；协助区分共享工作目录的多个 iCode 会话各自造成的文件改动 |
 
 各工具可能还有自身输出上限（如 MCP 结果、Skill 资源，以及 Shell/Skill 脚本单路输出 32 MiB 上限）；将 `tools.result.ceiling_tokens` 设为 `0` 不会解除工具自身限制。

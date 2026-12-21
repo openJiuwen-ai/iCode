@@ -16,10 +16,10 @@ import pytest
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import InvocationToolCallResult, InvocationToolCallStart, ShellToBackground
 from chrys.foundation.models.invocations import InvocationOrigin
-from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE, KIND_SHELL
+from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE, KIND_SHELL, KIND_SKILL, KIND_SUB_AGENT
 from chrys.foundation.tool_result_metadata import SHELL_BACKGROUND_TASK_METADATA_KEY, SHELL_EXIT_CODE_METADATA_KEY
 from chrys.service.agent_middleware import SubAgentEventMiddleware, ToolEventMiddleware
-from chrys.service.agent_middleware._metadata_keys import _APPROVAL_REJECTED_KEY
+from chrys.service.agent_middleware._metadata_keys import _APPROVAL_REJECTED_KEY, _SHELL_CAPTURE_KEY
 from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
 from chrys.service.agent_middleware.events.hosted_tools import HostedPresentationBridge
 from chrys.service.mutations.coordination import MutationCoordinator
@@ -107,13 +107,19 @@ async def test_file_exit_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 
 def _file_middleware(
-    bus: EventBus, tracker: MutationTracker, *, child: bool, coordinator: MutationCoordinator | None = None
+    bus: EventBus,
+    tracker: MutationTracker,
+    *,
+    child: bool,
+    coordinator: MutationCoordinator | None = None,
+    serialize: bool = False,
 ):
     if not child:
         return ToolEventMiddleware(
             bus,
             mutation_tracker=tracker,
             mutation_coordinator=coordinator,
+            serialize_implicit_windows=serialize,
             origin=InvocationOrigin("turn", "session", "turn", None),
         )
     middleware = SubAgentEventMiddleware(
@@ -122,10 +128,33 @@ def _file_middleware(
         "child",
         mutation_tracker=tracker,
         mutation_coordinator=coordinator,
+        serialize_implicit_windows=serialize,
         origin=InvocationOrigin("sub_agent", "session", "child", None),
     )
     middleware._hosted_bridge = create_autospec(HostedPresentationBridge, instance=True)
     return middleware
+
+
+@pytest.mark.parametrize("child", [False, True], ids=["main", "child"])
+@pytest.mark.parametrize("kind", [KIND_SKILL, KIND_SUB_AGENT])
+async def test_skill_script_alias_does_not_lock_out_the_delegated_agent(tmp_path: Path, child: bool, kind: str) -> None:
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    middleware = _file_middleware(EventBus(), tracker, child=child, serialize=True)
+    context = _ctx("run_skill_script", kind, args={})
+    observations = []
+
+    async def call() -> None:
+        context.result = "done"
+
+    async def commit() -> None:
+        # A delegated agent can itself run a shell using the same non-reentrant lock.
+        observations.append((tracker.get_implicit_window_lock().locked(), _SHELL_CAPTURE_KEY in context.metadata))
+        await HookCommitMiddleware().process(context, call)
+
+    await middleware.process(context, commit)
+    assert observations == [(kind == KIND_SKILL, kind == KIND_SKILL)]
+    assert not tracker.get_implicit_window_lock().locked()
 
 
 @pytest.mark.parametrize("child", [False, True], ids=["main", "child"])

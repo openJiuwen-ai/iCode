@@ -80,7 +80,7 @@ from chrys.service.mutations.pipeline import (
     prepare_mutation_tracking,
     settle_cancelled_tool,
 )
-from chrys.service.mutations.tool_names import _FILE_TOOLS, _IMPLICIT_WRITE_TOOLS
+from chrys.service.mutations.tool_names import _FILE_TOOLS, uses_implicit_window
 from chrys.service.tools.builtins.web.progress import web_progress_callback
 from chrys.service.tools.result_metadata import process_effects_completed, tool_result_metadata
 from chrys.service.tools.spill import close_deferred_spills, open_deferred_spills
@@ -310,7 +310,7 @@ class ToolEventMiddleware(FunctionMiddleware):
         # lock, record() for a later edit runs before record_after() for an
         # earlier one, breaking the _last_known_hash chain.
         file_lock_path = _file_lock_path(tool_name, args, self._workspace_cwd)
-        implicit_window = _uses_implicit_window(tool_name, tool_kind)
+        implicit_window = uses_implicit_window(tool_name, tool_kind)
         if blocked:
             await self._process_tool_call(
                 context, _blocked_call_next, call_id, provider_call_id, tool_name, args, trajectory, preamble, origin
@@ -343,8 +343,9 @@ class ToolEventMiddleware(FunctionMiddleware):
         origin: InvocationOrigin,
     ) -> None:
         """Core tool-call processing: mutation tracking, execution, event publishing."""
-        is_shell = get_tool_kind(context.function) == KIND_SHELL
-        is_sub_agent = get_tool_kind(context.function) == KIND_SUB_AGENT
+        tool_kind = get_tool_kind(context.function) or ""
+        is_shell = tool_kind == KIND_SHELL
+        is_sub_agent = tool_kind == KIND_SUB_AGENT
         modified_args = (
             context.metadata.get(_APPROVAL_MODIFIED_ARGS_KEY) if isinstance(context.metadata, dict) else None
         )
@@ -367,11 +368,11 @@ class ToolEventMiddleware(FunctionMiddleware):
                 session_id=self._session_id,
                 tool_operation_id=tool_operation_id(_meta),
                 defer_shell_scan=True,
+                tool_kind=tool_kind,
             )
             if mut_ctx.shell_capture is not None:
                 _meta[_SHELL_CAPTURE_KEY] = mut_ctx.shell_capture
 
-        tool_kind = get_tool_kind(context.function) or ""
         background_token = None
         move_to_background: Callable[[ShellToBackground], Awaitable[None]] | None = None
         # Finish the fallible startup awaits before binding per-call ContextVars.
@@ -435,7 +436,7 @@ class ToolEventMiddleware(FunctionMiddleware):
             sub_agent_metadata_token = sub_agent_parent_result_metadata.set(sub_agent_metadata)
 
         web_progress_token = None
-        if get_tool_kind(context.function) in {KIND_WEB_SEARCH, KIND_WEB_FETCH}:
+        if tool_kind in {KIND_WEB_SEARCH, KIND_WEB_FETCH}:
 
             async def _emit_web_progress(lines: list[str]) -> None:
                 await self._bus.publish(
@@ -776,8 +777,3 @@ def _file_lock_path(tool_name: str, args: dict[str, Any], workspace_cwd: str = "
     if not isinstance(path, str) or not path:
         return ""
     return resolve_workspace_path(path, base_cwd=workspace_cwd or None)
-
-
-def _uses_implicit_window(tool_name: str, tool_kind: str) -> bool:
-    """Return whether a tool needs serialized implicit mutation observation."""
-    return tool_kind == KIND_SHELL or tool_name in _IMPLICIT_WRITE_TOOLS
