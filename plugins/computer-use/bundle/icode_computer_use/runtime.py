@@ -29,20 +29,13 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from . import protocol as p
 from .lease import DesktopLease, default_private_lease_dir
 from .policy import ComputerConfig, Owner, OwnerKey
-from .protocol import (
-    ActionOutcome,
-    AppListOutcome,
-    ComputerDriver,
-    ComputerError,
-    DesktopState,
-    ObserveOutcome,
-)
 
 logger = logging.getLogger(__name__)
 
-DriverFactory = Callable[[Owner, ComputerConfig], ComputerDriver]
+DriverFactory = Callable[[Owner, ComputerConfig], p.ComputerDriver]
 _State = Literal["STARTING", "READY", "CLOSING", "CLOSED"]
 _DEADLINE_CANCEL_GRACE_SECONDS = 0.05
 _CALLER_CANCEL_GRACE_SECONDS = 1.0
@@ -58,7 +51,7 @@ class _DeadlineExceeded(Exception):
     """Internal signal that a driver coroutine did not settle within its registry deadline."""
 
 
-def _default_driver_factory(owner: Owner, config: ComputerConfig) -> ComputerDriver:
+def _default_driver_factory(owner: Owner, config: ComputerConfig) -> p.ComputerDriver:
     from .helper import create_helper_driver
 
     return create_helper_driver(owner, config)
@@ -69,8 +62,10 @@ def _limit(seconds: float) -> float | None:
 
 
 def _attach_cleanup_failure(result: Any, note: str) -> Any:
-    if isinstance(result, (ActionOutcome, ObserveOutcome, AppListOutcome)):
-        return replace(result, state=DesktopState(), cleanup_warning=f"{result.cleanup_warning} {note}".strip())
+    if isinstance(result, (p.ActionOutcome, p.ObserveOutcome, p.AppListOutcome)):
+        return replace(result, state=p.DesktopState(), cleanup_warning=f"{result.cleanup_warning} {note}".strip())
+    if isinstance(result, p.ClipboardOutcome):
+        return replace(result, cleanup_warning=f"{result.cleanup_warning} {note}".strip())
     if isinstance(result, tuple) and result:
         return (_attach_cleanup_failure(result[0], note), *result[1:])
     return result
@@ -86,7 +81,7 @@ def _running_loop() -> asyncio.AbstractEventLoop | None:
 @dataclass(eq=False)
 class _Instance:
     owner: Owner
-    driver: ComputerDriver
+    driver: p.ComputerDriver
     state: _State = "STARTING"
     ever_ready: bool = False
     poisoned: bool = False
@@ -130,7 +125,7 @@ class ComputerRegistry:
         if key not in self._takeovers:
             return
         if not invocation_id or invocation_id == self._takeovers[key]:
-            raise ComputerError("human_takeover", "User took control. Stop sending input for this invocation.")
+            raise p.ComputerError("human_takeover", "User took control. Stop sending input for this invocation.")
         del self._takeovers[key]
 
     def yield_input(self, key: OwnerKey, invocation_id: str | None) -> None:
@@ -150,7 +145,7 @@ class ComputerRegistry:
             slot.first_call = started
         return slot.first_call
 
-    def peek_state(self, key: OwnerKey) -> DesktopState | None:
+    def peek_state(self, key: OwnerKey) -> p.DesktopState | None:
         slot = self._slots.get(key)
         inst = slot.current if slot is not None else None
         return inst.driver.peek_state() if inst is not None and self._usable(inst) else None
@@ -158,7 +153,7 @@ class ComputerRegistry:
     async def run[T](
         self,
         owner: Owner,
-        fn: Callable[[ComputerDriver], Awaitable[T]],
+        fn: Callable[[p.ComputerDriver], Awaitable[T]],
         *,
         lazy_start: bool = True,
         release_inputs_after: bool = False,
@@ -171,7 +166,7 @@ class ComputerRegistry:
         slot = self._slots.setdefault(key, _Slot()) if lazy_start else self._slots.get(key)
         bound = None if lazy_start or slot is None else slot.current
         if slot is None or (not lazy_start and (bound is None or bound.state not in {"STARTING", "READY"})):
-            raise ComputerError("not_found", "No desktop automation helper is running.")
+            raise p.ComputerError("not_found", "No desktop automation helper is running.")
         seen_epoch = slot.close_epoch
         slot.admitted += 1
         try:
@@ -180,18 +175,18 @@ class ComputerRegistry:
                 if requires_control:
                     self._require_control(key, invocation_id)
                 if lazy_start and slot.close_epoch != seen_epoch:
-                    raise ComputerError("not_found", "Desktop helper was closed while waiting; retry the call.")
+                    raise p.ComputerError("not_found", "Desktop helper was closed while waiting; retry the call.")
                 inst = await self._acquire(slot, owner, bound, seen_epoch)
                 self._cancel_idle(slot)
                 try:
                     try:
                         result = await self._await_bounded(fn(inst.driver), self.config.op_timeout, inst, slot)
-                    except ComputerError as exc:
+                    except p.ComputerError as exc:
                         if exc.code == "human_takeover":
                             self.yield_input(key, invocation_id)
                         if cleanup_note := await self._post_run_check(inst, slot, release_inputs_after):
                             msg = f"{exc.message} {cleanup_note}".strip()
-                            raise ComputerError(exc.code, msg, cleanup_warning=cleanup_note) from exc
+                            raise p.ComputerError(exc.code, msg, cleanup_warning=cleanup_note) from exc
                         raise
                     except _DeadlineExceeded as exc:
                         logger.warning("Desktop op for %s exceeded %gs; closing helper", key, self.config.op_timeout)
@@ -207,7 +202,7 @@ class ComputerRegistry:
                             if settled_closed
                             else "helper shutdown is still settling; desktop remains reserved until exit is confirmed."
                         )
-                        raise ComputerError(
+                        raise p.ComputerError(
                             "timeout", f"Desktop operation exceeded {self.config.op_timeout:g}s; {status_note}"
                         ) from exc
                     if cleanup_note := await self._post_run_check(inst, slot, release_inputs_after):
@@ -218,8 +213,11 @@ class ComputerRegistry:
                     logger.warning("Desktop operation for %s cancelled in flight; poisoning and closing helper", key)
                     self._begin_close(slot, inst, poison=True)
                     raise
-                finally:
-                    self._settle(slot, inst)
+                except p.ComputerError:
+                    raise
+                except Exception:
+                    self._begin_close(slot, inst, poison=True)
+                    raise
         finally:
             slot.admitted -= 1
             self._maybe_drop_slot(key, slot)
@@ -230,21 +228,17 @@ class ComputerRegistry:
             if release_inputs_after
             else "Native CUA helper disconnected; re-observe before acting."
         )
-        if not self._usable(inst):
-            self._begin_close(slot, inst, poison=True)
-            return disconnected
-        if not release_inputs_after:
-            return ""
-        try:
-            await asyncio.wait_for(inst.driver.release_held_inputs(), timeout=_RELEASE_INPUTS_TIMEOUT_SECONDS)
-        except Exception:
-            logger.warning("release_held_inputs failed for %s", inst.owner.key, exc_info=True)
-            self._begin_close(slot, inst, poison=True)
-            return "Failed to confirm held-input release; helper is being restarted. Re-observe without replaying."
-        if not self._usable(inst):
-            self._begin_close(slot, inst, poison=True)
-            return disconnected
-        return ""
+        if release_inputs_after and self._usable(inst):
+            try:
+                await asyncio.wait_for(inst.driver.release_held_inputs(), timeout=_RELEASE_INPUTS_TIMEOUT_SECONDS)
+                disconnected = "Helper disconnected after held-input release; re-observe without replaying."
+            except Exception:
+                logger.warning("release_held_inputs failed for %s", inst.owner.key, exc_info=True)
+                self._begin_close(slot, inst, poison=True)
+                return "Failed to confirm held-input release; helper is being restarted. Re-observe without replaying."
+        # Drain already queued transport notifications before committing the returned view.
+        await asyncio.sleep(0)
+        return "" if self._settle(slot, inst) else disconnected
 
     async def close(self, key: OwnerKey, *, drop_takeover: bool = False) -> bool:
         """Close every helper instance *key* holds; raises ``ComputerError('unavailable')`` if kill fails."""
@@ -333,7 +327,7 @@ class ComputerRegistry:
             done, _ = await asyncio.wait({task}, timeout=limit)
             if task in done:
                 if task.cancelled():
-                    raise ComputerError("unavailable", "Desktop helper closed while the call was in flight.")
+                    raise p.ComputerError("unavailable", "Desktop helper closed while the call was in flight.")
                 return task.result()
             task.cancel()
             await asyncio.wait({task}, timeout=_DEADLINE_CANCEL_GRACE_SECONDS)
@@ -341,7 +335,7 @@ class ComputerRegistry:
         except asyncio.CancelledError:
             current = asyncio.current_task()
             if current is not None and current.cancelling() == 0 and task.cancelled():
-                raise ComputerError("unavailable", "Desktop helper closed while the call was in flight.") from None
+                raise p.ComputerError("unavailable", "Desktop helper closed while the call was in flight.") from None
             task.cancel()
             if not task.done():
                 with contextlib.suppress(BaseException):
@@ -369,13 +363,13 @@ class ComputerRegistry:
             inst = None
         if bound is not None:
             if inst is not bound:
-                raise ComputerError("not_found", "Desktop helper was closed or restarted.")
+                raise p.ComputerError("not_found", "Desktop helper was closed or restarted.")
             return inst
         if inst is not None:
             return inst
         await self._drain_owner_closing(owner.key)
         if slot.close_epoch != seen_epoch:
-            raise ComputerError("not_found", "Desktop helper was closed while waiting.")
+            raise p.ComputerError("not_found", "Desktop helper was closed while waiting.")
         return await self._start(slot, owner, seen_epoch)
 
     async def _ensure_singleton_desktop(self, owner: Owner) -> None:
@@ -393,17 +387,17 @@ class ComputerRegistry:
                 and not other_slot.lock.locked()
             )
             if not is_idle:
-                raise ComputerError(
+                raise p.ComputerError(
                     "lease_busy",
                     "The physical desktop is currently in use by another active invocation; wait for it to finish.",
                 )
             logger.info("Reclaiming idle desktop helper from %s for %s", other.owner.key, owner.key)
             task = self._begin_close(other_slot, other)
             if task is not None:
-                with contextlib.suppress(ComputerError):
+                with contextlib.suppress(p.ComputerError):
                     await asyncio.shield(task)
             if other in self._quota:
-                raise ComputerError(
+                raise p.ComputerError(
                     "lease_busy",
                     "Previous desktop helper could not be terminated; desktop remains reserved.",
                 )
@@ -411,7 +405,7 @@ class ComputerRegistry:
     async def _start(self, slot: _Slot, owner: Owner, seen_epoch: int) -> _Instance:
         await self._ensure_singleton_desktop(owner)
         if slot.close_epoch != seen_epoch:
-            raise ComputerError("not_found", "Desktop helper was closed while waiting.")
+            raise p.ComputerError("not_found", "Desktop helper was closed while waiting.")
         lease = self._lease_obj()
         lease.acquire(str(owner.key))
         try:
@@ -433,27 +427,29 @@ class ComputerRegistry:
         except _DeadlineExceeded as exc:
             logger.warning("Desktop helper for %s did not start within %gs", owner.key, self.config.start_timeout)
             self._begin_close(slot, inst)
-            raise ComputerError(
+            raise p.ComputerError(
                 "timeout", f"Desktop helper did not start within {self.config.start_timeout:g}s."
             ) from exc
         except BaseException:
             self._begin_close(slot, inst)
             raise
-        if inst.state != "STARTING" or slot.current is not inst:
+        if inst.state != "STARTING" or slot.current is not inst or not inst.driver.is_connected:
             self._begin_close(slot, inst)
-            raise ComputerError("not_found", "Desktop helper closed during startup.")
+            raise p.ComputerError("not_found", "Desktop helper closed during startup.")
         inst.state = "READY"
         inst.ever_ready = True
         return inst
 
-    def _settle(self, slot: _Slot, inst: _Instance) -> None:
+    def _settle(self, slot: _Slot, inst: _Instance) -> bool:
+        """Commit helper reuse and publication of its interaction IDs together."""
         inst.last_used = time.monotonic()
         if slot.current is not inst or inst.state != "READY":
-            return
-        if self._usable(inst):
-            self._arm_idle(slot, inst)
-        else:
-            self._begin_close(slot, inst)
+            return False
+        if not self._usable(inst):
+            self._begin_close(slot, inst, poison=True)
+            return False
+        self._arm_idle(slot, inst)
+        return True
 
     def _on_disconnect(self, inst: _Instance) -> None:
         if inst.state == "CLOSED":
@@ -481,12 +477,12 @@ class ComputerRegistry:
 
     async def _run_close(self, inst: _Instance) -> None:
         reason: str | None = None
-        cleanup_error: ComputerError | None = None
+        cleanup_error: p.ComputerError | None = None
         try:
             await self._await_bounded(inst.driver.close(), self.config.close_timeout, inst)
             if inst.driver.is_open:
                 reason = "close() returned with driver still open"
-        except ComputerError as exc:
+        except p.ComputerError as exc:
             if not inst.driver.is_open:
                 cleanup_error = exc  # Process is dead: release lease while propagating cleanup failure.
             else:
@@ -519,7 +515,7 @@ class ComputerRegistry:
 
         inst.close_task = None
         self._arm_exit_watcher(inst)
-        raise ComputerError(
+        raise p.ComputerError(
             "unavailable",
             f"Desktop helper for {inst.owner.key} could not be terminated; lease remains reserved until exit is confirmed.",
         )

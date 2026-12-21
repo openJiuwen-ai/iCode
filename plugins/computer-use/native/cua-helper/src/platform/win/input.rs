@@ -4,7 +4,7 @@ use super::{before_input, mark_uncertain};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, HWND, POINT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -448,6 +448,12 @@ trait ClickOps {
     fn check_destination(&self) -> Result<(), HelperError>;
     fn dispatch_click(&mut self, sent_prior: bool) -> Result<(), HelperError>;
     fn sleep_between(&mut self) -> bool;
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn double_click_interval(&self) -> Duration {
+        Duration::from_millis(u64::from(unsafe { keys::GetDoubleClickTime() }))
+    }
 }
 
 fn run_verified_click(
@@ -457,6 +463,8 @@ fn run_verified_click(
     mut verify_target: impl FnMut() -> Result<(), HelperError>,
 ) -> Result<(), HelperError> {
     ops.move_cursor()?;
+    let interval = double.then(|| ops.double_click_interval());
+    let mut deadline = None;
     let count = if double { 2 } else { 1 };
     for i in 0..count {
         let sent_prior = i > 0;
@@ -464,10 +472,23 @@ fn run_verified_click(
         if sent_prior {
             ops.ensure_not_taken_over().map_err(map_err)?;
         }
-        verify_target().map_err(map_err)?;
+        // UIA can block while physical input also moves the target. The host must
+        // latch the takeover even when the very same validation returns stale_ref.
+        let target = verify_target();
         ops.ensure_not_taken_over().map_err(map_err)?;
+        target.map_err(map_err)?;
         ops.check_destination().map_err(map_err)?;
         before_input(cancel).map_err(map_err)?;
+        if let Some(interval) = interval {
+            let now = ops.now();
+            if deadline.is_some_and(|end| now >= end) {
+                return Err(mark_uncertain(HelperError::new(
+                    "unavailable",
+                    "Double-click interval expired after the first press. Inspect the target before continuing.",
+                )));
+            }
+            deadline = Some(now + interval);
+        }
         ops.dispatch_click(sent_prior)?;
         if i + 1 < count && ops.sleep_between() {
             return Err(mark_uncertain(HelperError::new(
@@ -958,7 +979,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let err1 = run_verified_click(&mut ops1, false, &cancel, || {
             taken.set(true);
-            Ok(())
+            Err(HelperError::new("stale_ref", "target moved"))
         })
         .unwrap_err();
         assert_eq!(ops1.press_count, 0);
@@ -999,5 +1020,77 @@ mod tests {
         .unwrap_err();
         assert_eq!(ops3.press_count, 1);
         assert_eq!(err3.code, "uncertain");
+
+        let ops3_taken = Rc::clone(&ops3.taken_over);
+        ops3.press_count = 0;
+        lost3.set(false);
+        calls.set(0);
+        let err = run_verified_click(&mut ops3, true, &cancel, || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                ops3_taken.set(true);
+                return Err(HelperError::new("stale_ref", "target moved"));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(ops3.press_count, 1);
+        assert_eq!(err.code, "uncertain_human_takeover");
+    }
+
+    #[test]
+    fn double_click_deadline_includes_validation_and_first_release() {
+        use std::cell::Cell;
+        struct Timed<'a> {
+            clock: &'a Cell<Instant>,
+            presses: usize,
+        }
+        impl ClickOps for Timed<'_> {
+            fn move_cursor(&mut self) -> Result<(), HelperError> {
+                Ok(())
+            }
+            fn ensure_not_taken_over(&self) -> Result<(), HelperError> {
+                Ok(())
+            }
+            fn check_destination(&self) -> Result<(), HelperError> {
+                Ok(())
+            }
+            fn dispatch_click(&mut self, _: bool) -> Result<(), HelperError> {
+                self.presses += 1;
+                self.clock.set(self.clock.get() + Duration::from_millis(5));
+                Ok(())
+            }
+            fn sleep_between(&mut self) -> bool {
+                self.clock.set(self.clock.get() + Duration::from_millis(45));
+                false
+            }
+            fn now(&self) -> Instant {
+                self.clock.get()
+            }
+            fn double_click_interval(&self) -> Duration {
+                Duration::from_millis(500)
+            }
+        }
+        for delay in [0, 449, 450, 550] {
+            let clock = Cell::new(Instant::now());
+            let mut ops = Timed {
+                clock: &clock,
+                presses: 0,
+            };
+            let mut calls = 0;
+            let res = run_verified_click(&mut ops, true, &AtomicBool::new(false), || {
+                calls += 1;
+                clock.set(clock.get() + Duration::from_millis(delay));
+                Ok(())
+            });
+            assert_eq!(calls, 2);
+            if delay < 450 {
+                assert!(res.is_ok());
+                assert_eq!(ops.presses, 2);
+            } else {
+                assert_eq!(res.unwrap_err().code, "uncertain");
+                assert_eq!(ops.presses, 1);
+            }
+        }
     }
 }

@@ -75,10 +75,30 @@ def sanitize_text(text: str, *, single_line: bool = False, redact_secrets: bool 
     return _SPOOF_SECTION_RE.sub(r"\1［\2］", cleaned)
 
 
-def sanitize_error(message: str, *, max_chars: int = 400) -> str:
-    """Sanitize and bound any error text before surfacing it to the model as ``ToolError``."""
+def sanitize_error(message: str, *, warning: str = "", max_chars: int = 400) -> str:
+    """Sanitize and bound any error text before surfacing it to the model as ``ToolError``.
+
+    When *warning* is provided, reserve its full sanitized length inside *max_chars* and clip only
+    *message* so post-run cleanup/disconnect warnings are never truncated off long error messages.
+    """
+    if max_chars <= 0:
+        return ""
     clean = sanitize_text(message, single_line=True, redact_secrets=True)
-    return _clip(clean, max_chars)
+    clean_warn = sanitize_text(warning, single_line=True, redact_secrets=True) if warning else ""
+    if not clean_warn:
+        return _clip(clean, max_chars)
+    if clean == clean_warn:
+        clean = ""
+    elif clean.endswith(" " + clean_warn):
+        clean = clean[: -(len(clean_warn) + 1)].rstrip()
+    elif clean.endswith(clean_warn):
+        clean = clean[: -len(clean_warn)].rstrip()
+    if not clean or len(clean_warn) >= max_chars:
+        return _clip(clean_warn, max_chars)
+    budget = max_chars - len(clean_warn) - 1
+    if budget <= 0:
+        return clean_warn
+    return f"{_clip(clean, budget)} {clean_warn}"
 
 
 def _one(text: str, limit: int, *, quote: bool = False) -> str:
@@ -390,21 +410,23 @@ def render_action_outcome(
 
 
 def render_clipboard_outcome(outcome: p.ClipboardOutcome, max_tokens: int) -> str:
+    warn = f"\n[WARNING] {_one(outcome.cleanup_warning, 200)}" if outcome.cleanup_warning else ""
     if outcome.action == "write":
-        return f"[CLIPBOARD] action=write chars={len(outcome.text)}"
+        return f"[CLIPBOARD] action=write chars={len(outcome.text)}{warn}"
     clean = sanitize_text(outcome.text, redact_secrets=True)
     suffix = " [truncated]" if outcome.truncated else ""
     hdr = f"[CLIPBOARD] action=read chars={len(clean)}{suffix}"
     if not clean:
-        return f"{hdr}\n(empty)"
+        return f"{hdr}{warn}\n(empty)"
+    prefix = f"{hdr}{warn}"
 
     def _render_clip(chars: int) -> str:
-        budget = chars - len(hdr) - 1
+        budget = chars - len(prefix) - 1
         if budget <= 0:
-            return _clip(hdr, chars)
-        return f"{hdr}\n{_clip(clean, budget)}"
+            return prefix if warn else _clip(hdr, chars)
+        return f"{prefix}\n{_clip(clean, budget)}"
 
-    return _fit(_render_clip, 4000, max_tokens, floor=64)
+    return _fit(_render_clip, 4000, max_tokens, floor=len(prefix) if warn else 64)
 
 
 def render_timing(text: str, operation_ms: int, elapsed_ms: int, wall_time: str) -> str:

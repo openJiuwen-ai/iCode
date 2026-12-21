@@ -800,9 +800,19 @@ async def test_post_action_cleanup_failure_preserves_verified_checks_and_strips_
 
     class _CleanupFaultDriver(FakeDriver):
         async def act(
-            self, steps: object, *, block_system_input: bool = False, track_refs: tuple[str, ...] = ()
+            self,
+            steps: object,
+            *,
+            block_system_input: bool = False,
+            track_refs: tuple[str, ...] = (),
+            require_full_refresh: bool = False,
         ) -> p.ActionOutcome:
-            res = await super().act(steps, block_system_input=block_system_input, track_refs=track_refs)  # type: ignore[arg-type]
+            res = await super().act(
+                steps,  # type: ignore[arg-type]
+                block_system_input=block_system_input,
+                track_refs=track_refs,
+                require_full_refresh=require_full_refresh,
+            )
             submitted = p.UiElement(
                 "e99",
                 "text",
@@ -857,8 +867,14 @@ async def test_post_action_cleanup_failure_with_screenshot_omits_dead_frame_id(t
             *,
             block_system_input: bool = False,
             track_refs: tuple[str, ...] = (),
+            require_full_refresh: bool = False,
         ) -> p.ActionOutcome:
-            res = await super().act(steps, block_system_input=block_system_input, track_refs=track_refs)
+            res = await super().act(
+                steps,
+                block_system_input=block_system_input,
+                track_refs=track_refs,
+                require_full_refresh=require_full_refresh,
+            )
             submitted = p.UiElement(
                 "e99",
                 "text",
@@ -938,6 +954,7 @@ async def test_release_failure_surfaces_cleanup_warning_across_error_preflight_a
             *,
             block_system_input: bool = False,
             track_refs: tuple[str, ...] = (),
+            require_full_refresh: bool = False,
         ) -> p.ActionOutcome:
             if path_kind == "op_raises_error":
                 raise p.ComputerError("blocked", "Action blocked by native policy.")
@@ -952,7 +969,12 @@ async def test_release_failure_surfaces_cleanup_warning_across_error_preflight_a
                     stop_reason="step_failed",
                     total_steps=1,
                 )
-            res = await super().act(steps, block_system_input=block_system_input, track_refs=track_refs)
+            res = await super().act(
+                steps,
+                block_system_input=block_system_input,
+                track_refs=track_refs,
+                require_full_refresh=require_full_refresh,
+            )
             return replace(res, state=replace(res.state, view_id="post-ok"))
 
         async def release_held_inputs(self) -> None:
@@ -1006,3 +1028,328 @@ async def test_release_failure_surfaces_cleanup_warning_across_error_preflight_a
         await asyncio.sleep(0.02)
     assert not drv.is_open
     await computer_close(ctx)
+
+
+@pytest.mark.parametrize(
+    "case", ["long_blocked", "long_unavailable_rewrap", "long_timeout_rewrap", "long_preflight_rewrap"]
+)
+async def test_long_errors_and_rewraps_preserve_cleanup_warning_within_budget(tmp_path: Path, case: str) -> None:
+    """Long (>500 chars) ComputerError and adapter re-wraps must preserve the full cleanup_warning within 400 chars."""
+    long_detail = "X" * 520
+    expected_warn = "Failed to confirm held-input release; helper is being restarted. Re-observe without replaying."
+
+    class _LongErrorReleaseFailsDriver(FakeDriver):
+        async def act(
+            self,
+            steps: Sequence[p.NormalizedStep],
+            *,
+            block_system_input: bool = False,
+            track_refs: tuple[str, ...] = (),
+            require_full_refresh: bool = False,
+        ) -> p.ActionOutcome:
+            if case == "long_blocked":
+                raise p.ComputerError("blocked", f"Policy detail: {long_detail}")
+            if case == "long_unavailable_rewrap":
+                raise p.ComputerError("unavailable", f"Driver failure: {long_detail}")
+            if case == "long_timeout_rewrap":
+                raise p.ComputerError("timeout", f"Step timed out: {long_detail}")
+            return p.ActionOutcome(
+                state=replace(self._state, view_id="post-stale"),
+                steps=(p.StepReport(1, "click", "error", target="e2", detail=long_detail, error_code="stale_ref"),),
+                stop_reason="step_failed",
+                total_steps=1,
+            )
+
+        async def release_held_inputs(self) -> None:
+            raise p.ComputerError("unavailable", "simulated release failure")
+
+    drv = _LongErrorReleaseFailsDriver()
+    drv._state = replace(drv._state, target_window_id="w:1001", view_id="v1")
+    configure_driver_factory(
+        lambda *_: drv, ComputerConfig(lease_dir=str(tmp_path / f"lease-{case}"), session_idle_seconds=0.0)
+    )
+    ctx = ToolContext.for_testing(tmp_path, data_dir=tmp_path / "data", session_id=f"s-{case}", invocation_type="turn")
+    await computer_observe(ctx, mode="ui_tree")
+
+    with pytest.raises(ToolError) as err:
+        await computer_act(ctx, [{"op": "click", "ref": "e2"}])
+    msg = str(err.value)
+    assert len(msg) <= 400, f"ToolError exceeded 400 chars ({len(msg)}): {msg!r}"
+    assert expected_warn in msg
+    assert msg.count(expected_warn) == 1
+    if case == "long_blocked":
+        assert err.value.code == "blocked"
+    elif case == "long_unavailable_rewrap":
+        assert err.value.code == "unavailable" and msg.startswith("Effects may be unknown.")
+    elif case == "long_timeout_rewrap":
+        assert err.value.code == "timeout" and msg.startswith("Effects may be unknown.")
+    else:
+        assert err.value.code == "stale_ref" and msg.startswith("click rejected.")
+    await computer_close(ctx)
+
+
+@pytest.mark.parametrize("action", ["read", "write"])
+async def test_clipboard_post_op_disconnect_warns_and_preserves_result(
+    tmp_path: Path, action: p.ClipboardAction
+) -> None:
+    """ClipboardOutcome read/write post-op disconnect must emit [WARNING] while preserving clipboard output."""
+
+    class _DisconnectAfterClipboardDriver(FakeDriver):
+        async def clipboard(self, *, action: p.ClipboardAction, text: str = "") -> p.ClipboardOutcome:
+            outcome = await super().clipboard(action=action, text=text)
+            self._open = False
+            if self._on_disconnect is not None:
+                self._on_disconnect()
+            return outcome
+
+    drv = _DisconnectAfterClipboardDriver()
+    drv.clipboard_text = "preserved clipboard body"
+    configure_driver_factory(
+        lambda *_: drv, ComputerConfig(lease_dir=str(tmp_path / f"lease-clip-{action}"), session_idle_seconds=0.0)
+    )
+    ctx = ToolContext.for_testing(
+        tmp_path, data_dir=tmp_path / "data", session_id=f"s-clip-{action}", invocation_type="turn"
+    )
+
+    out = await computer_clipboard(ctx, action=action, text="hello clip" if action == "write" else "")
+    assert "[WARNING]" in out and "disconnected" in out.lower()
+    if action == "read":
+        assert "[CLIPBOARD] action=read" in out and "preserved clipboard body" in out
+    else:
+        assert "[CLIPBOARD] action=write chars=10" in out
+    assert not drv.is_open
+    await computer_close(ctx)
+
+
+async def test_local_refresh_rejected_for_expect_and_full_refresh_requested(tmp_path: Path) -> None:
+    """local_refresh baseline blocks expect pre-dispatch (0 calls); expect/checkpoint sets require_full_refresh=True."""
+
+    class _RefreshDriver(FakeDriver):
+        return_local_after = False
+
+        async def act(
+            self,
+            steps: Sequence[p.NormalizedStep],
+            *,
+            block_system_input: bool = False,
+            track_refs: tuple[str, ...] = (),
+            require_full_refresh: bool = False,
+        ) -> p.ActionOutcome:
+            res = await super().act(
+                steps,
+                block_system_input=block_system_input,
+                track_refs=track_refs,
+                require_full_refresh=require_full_refresh,
+            )
+            receipt = p.UiElement("e99", "text", "Submitted 77", bounds=p.Bounds(10, 20, 120, 24), window_id="w:1001")
+            state = replace(
+                res.state,
+                target_window_id="w:1001",
+                elements=(*res.state.elements, receipt),
+                refresh="local:1/3 events=1" if self.return_local_after else "full:3",
+                local_refresh=self.return_local_after,
+            )
+            return replace(res, state=state)
+
+    drv = _RefreshDriver()
+    drv._state = replace(drv._state, target_window_id="w:1001", view_id="v1")
+    configure_driver_factory(
+        lambda *_: drv, ComputerConfig(lease_dir=str(tmp_path / "lease-lr"), session_idle_seconds=0.0)
+    )
+    ctx = ToolContext.for_testing(tmp_path, data_dir=tmp_path / "data", session_id="s-lr", invocation_type="turn")
+    await computer_list_apps(ctx)
+
+    # 1. Baseline marked local_refresh=True rejects expect pre-dispatch with 0 driver calls.
+    drv._state = replace(drv._state, local_refresh=True, refresh="local:1/2 events=1")
+    with pytest.raises(ToolError) as blocked:
+        await computer_act(ctx, [{"op": "click", "ref": "e2"}], expect=[{"role": "text", "new_text": "Submitted"}])
+    assert blocked.value.code == "blocked"
+    assert len(drv.act_calls) == 0
+
+    # 2. Full baseline: act without expect/checkpoint sends require_full_refresh=False;
+    #    act with expect or checkpoint sends require_full_refresh=True.
+    drv._state = replace(drv._state, local_refresh=False, refresh="full:2", view_id="v1")
+    await computer_act(ctx, [{"op": "click", "ref": "e2"}])
+    assert drv.act_require_full_refresh[-1] is False
+
+    verified_out = await computer_act(
+        ctx, [{"op": "click", "ref": "e2"}], expect=[{"role": "text", "new_text": "Submitted"}]
+    )
+    assert drv.act_require_full_refresh[-1] is True
+    assert "checks=verified" in verified_out and "effect=checks_verified" in verified_out
+
+    await computer_act(ctx, [{"op": "click", "ref": "e2"}], checkpoint="Ready", view_id="v1")
+    assert drv.act_require_full_refresh[-1] is True
+
+    # 3. If a driver still returns local_refresh=True after act, verify_outcome refuses to verify.
+    drv.return_local_after = True
+    unverified_out = await computer_act(
+        ctx, [{"op": "click", "ref": "e2"}], expect=[{"role": "text", "new_text": "Submitted"}]
+    )
+    assert "checks=unavailable" in unverified_out and "effect=unknown" in unverified_out
+    assert "checks_verified" not in unverified_out
+    await computer_close(ctx)
+
+
+@pytest.mark.parametrize("refuse_close", [False, True])
+async def test_action_followup_screenshot_timeout_preserves_result_and_cleanup_lease_status(
+    tmp_path: Path, refuse_close: bool
+) -> None:
+    """When computer_act(..., screenshot=True) follow-up screenshot hits op_timeout, preserve completed [RESULT],
+    emit follow-up screenshot unavailable [WARNING], AND emit [WARNING] with timeout + held-input release unconfirmed
+    + accurate shutdown/lease status (both clean close and unsettled close).
+    """
+    from icode_computer_use.lease import DesktopLease
+
+    class _FollowupTimeoutDriver(FakeDriver):
+        def __init__(self) -> None:
+            super().__init__(fail_close=refuse_close, refuse_terminate=refuse_close)
+            self.explicit_release_calls = 0
+
+        async def observe(self, request: p.ObserveRequest) -> p.ObserveOutcome:
+            if request.mode == "screenshot":
+                await asyncio.Event().wait()
+            self._state = replace(self._state, target_window_id="w:1001", view_id="v1")
+            return await super().observe(request)
+
+        async def act(
+            self,
+            steps: Sequence[p.NormalizedStep],
+            *,
+            block_system_input: bool = False,
+            track_refs: tuple[str, ...] = (),
+            require_full_refresh: bool = False,
+        ) -> p.ActionOutcome:
+            res = await super().act(
+                steps,
+                block_system_input=block_system_input,
+                track_refs=track_refs,
+                require_full_refresh=require_full_refresh,
+            )
+            return replace(res, state=replace(res.state, target_window_id="w:1001", view_id="v2"))
+
+        async def app(
+            self, *, action: p.AppAction, app_id: str = "", window_id: str = "", app_name: str = ""
+        ) -> p.ActionOutcome:
+            self._require_open()
+            return p.ActionOutcome(state=replace(self._state, target_window_id="w:1001", view_id="v2"))
+
+        async def release_held_inputs(self) -> None:
+            self.explicit_release_calls += 1
+            await super().release_held_inputs()
+
+    drv = _FollowupTimeoutDriver()
+    lease_dir = tmp_path / f"lease-shot-to-{refuse_close}"
+    cfg = ComputerConfig(
+        lease_dir=str(lease_dir),
+        session_idle_seconds=0.0,
+        op_timeout=0.12,
+        close_timeout=0.12,
+    )
+    configure_driver_factory(lambda *_: drv, cfg)
+    ctx = ToolContext.for_testing(
+        tmp_path,
+        data_dir=tmp_path / "data",
+        session_data_dir=tmp_path / "session",
+        session_id=f"s-shot-to-{refuse_close}",
+        invocation_type="turn",
+    )
+
+    try:
+        await computer_observe(ctx, mode="ui_tree")
+        out = await computer_act(ctx, [{"op": "click", "ref": "e2"}], screenshot=True)
+        assert isinstance(out, str)
+        assert "[RESULT] batch_complete=true ok=1/1" in out
+        assert "1/1 ok click e2" in out
+        assert "[SCREENSHOT]" not in out
+        assert "view_id=none" in out
+        assert "[e2]" not in out
+        assert "[WARNING] Follow-up screenshot unavailable." in out
+        assert drv.explicit_release_calls == 0
+
+        warn_lines = [line for line in out.splitlines() if line.startswith("[WARNING]")]
+        assert len(warn_lines) == 2, f"Expected 2 [WARNING] lines, got {warn_lines!r}"
+        timeout_warn = warn_lines[1]
+        assert "timed out" in timeout_warn.lower()
+        assert "held-input release unconfirmed" in timeout_warn.lower()
+        assert "Effects may be unknown" not in timeout_warn
+
+        contender = DesktopLease(lease_dir)
+        if refuse_close:
+            assert (
+                "helper shutdown is still settling; desktop remains reserved until exit is confirmed." in timeout_warn
+            )
+            assert drv.is_open is True
+            with pytest.raises(p.ComputerError) as busy:
+                contender.acquire("contender-while-unsettled")
+            assert busy.value.code == "lease_busy"
+            drv._refuse_terminate = False
+            await computer_close(ctx)
+            assert drv.is_open is False
+        else:
+            assert "helper was closed and desktop lease released." in timeout_warn
+            assert drv.is_open is False
+
+        contender.acquire("contender-after-close")
+        assert contender.held
+        contender.release()
+
+        # computer_app(..., screenshot=True) follow-up timeout also preserves timeout + lease status (without held-input note).
+        if not refuse_close:
+            app_drv = _FollowupTimeoutDriver()
+            configure_driver_factory(lambda *_: app_drv, cfg)
+            app_out = await computer_app(ctx, action="focus", window_id="w:1001", screenshot=True)
+            assert isinstance(app_out, str)
+            app_warns = [line for line in app_out.splitlines() if line.startswith("[WARNING]")]
+            assert len(app_warns) == 2, f"Expected 2 [WARNING] lines for computer_app, got {app_warns!r}"
+            assert "Follow-up screenshot unavailable" in app_warns[0]
+            assert "timed out" in app_warns[1].lower()
+            assert "held-input release unconfirmed" not in app_warns[1].lower()
+            assert "helper was closed and desktop lease released." in app_warns[1]
+            assert not app_drv.is_open
+    finally:
+        drv._refuse_terminate = False
+        await computer_close(ctx)
+
+
+@pytest.mark.parametrize("operation", ["observe", "app"])
+async def test_final_disconnect_keeps_image_but_retires_interaction_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    from icode_computer_use import adapter
+    from icode_computer_use.runtime import ComputerRegistry
+
+    class Driver(FakeDriver):
+        async def app(self, *, action, app_id="", window_id="", app_name=""):
+            return p.ActionOutcome(state=self._state)
+
+    drv = Driver()
+    drv._state = replace(
+        drv._state,
+        target_window_id="w:1001",
+        elements=(),
+        input_mode="uia+hid",
+        capabilities=("targeted_hid",),
+        frame=p.Frame("obsolete", p.Bounds(120, 200, 1, 1), 1),
+    )
+    configure_driver_factory(
+        lambda *_: drv, ComputerConfig(lease_dir=str(tmp_path / "lease"), session_idle_seconds=0.0)
+    )
+    ctx = ToolContext.for_testing(tmp_path, data_dir=tmp_path / "data", session_id=operation, invocation_type="turn")
+    settle = ComputerRegistry._settle
+
+    def disconnect(registry, slot, instance):
+        drv._open = False
+        return settle(registry, slot, instance)
+
+    monkeypatch.setattr(ComputerRegistry, "_settle", disconnect)
+    try:
+        if operation == "observe":
+            out = await computer_observe(ctx, mode="screenshot", window_id="w:1001")
+        else:
+            out = await computer_app(ctx, action="focus", window_id="w:1001", screenshot=True)
+        assert "[SCREENSHOT] saved=" in out and "[WARNING]" in out
+        assert "frame_id=" not in out and "obsolete" not in out
+        assert adapter.registry.peek_state(adapter._owner(ctx).key) is None
+    finally:
+        await computer_close(ctx)

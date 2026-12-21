@@ -900,7 +900,8 @@ async def test_release_held_inputs_proc_death_race_surfaces_cleanup_warning_and_
         lambda d: d.act([NormalizedStep("wait", timeout_ms=50)]),
         release_inputs_after=True,
     )
-    assert "disconnected before held-input release" in outcome2.cleanup_warning
+    assert proc2.wire_methods.count("release_held_inputs") == 1
+    assert "disconnected after held-input release" in outcome2.cleanup_warning
     assert outcome2.state.view_id == "" and outcome2.state.elements == ()
     proc2.push_eof()
     await reg2.close(owner2.key)
@@ -912,7 +913,10 @@ async def test_release_held_inputs_proc_death_race_surfaces_cleanup_warning_and_
     assert closed_err.value.code == "unavailable"
 
 
-@pytest.mark.parametrize("tool_mode", ["observe_screenshot", "app_focus_screenshot", "observe_ui_tree", "list_apps"])
+@pytest.mark.parametrize(
+    "tool_mode",
+    ["observe_screenshot", "app_focus_screenshot", "observe_ui_tree", "list_apps", "clipboard_read", "clipboard_write"],
+)
 @pytest.mark.parametrize("close_behavior", ["exit_after_eof", "stay_alive_after_eof"])
 async def test_post_screenshot_eof_strips_dead_frame_id_and_warns_across_non_act_tools(
     tmp_path: Path, tool_mode: str, close_behavior: str
@@ -928,6 +932,7 @@ async def test_post_screenshot_eof_strips_dead_frame_id_and_warns_across_non_act
     from fake_driver import MINI_PNG
     from icode_computer_use.adapter import (
         computer_app,
+        computer_clipboard,
         computer_close,
         computer_list_apps,
         computer_observe,
@@ -1028,6 +1033,10 @@ for line in sys.stdin:
                 "zoom": 1,
             }}
         send_and_eof({{"id": rid, "ok": True, "result": result}})
+    elif method == "clipboard":
+        action = req.get("params", {{}}).get("action", "read")
+        text = req.get("params", {{}}).get("text", "") if action == "write" else "copied payload"
+        send_and_eof({{"id": rid, "ok": True, "result": {{"text": text, "truncated": False}}}})
 """,
         encoding="utf-8",
     )
@@ -1063,21 +1072,32 @@ for line in sys.stdin:
             out = await computer_app(ctx, action="focus", window_id="w:1001:42:99", screenshot=True)
         elif tool_mode == "observe_ui_tree":
             out = await computer_observe(ctx, mode="ui_tree", window_id="w:1001:42:99")
+        elif tool_mode == "clipboard_read":
+            out = await computer_clipboard(ctx, action="read")
+        elif tool_mode == "clipboard_write":
+            out = await computer_clipboard(ctx, action="write", text="hello clip")
         else:
             out = await computer_list_apps(ctx)
         assert isinstance(out, str)
         assert "frame_id=" not in out
         assert "Pass frame_id" not in out
-        assert "view_id=none" in out
         assert "[e1]" not in out
         assert "[WARNING]" in out and "re-observe" in out.lower()
 
         if tool_mode in {"observe_screenshot", "app_focus_screenshot"}:
+            assert "view_id=none" in out
             assert "[SCREENSHOT] saved=" in out
             shots = list((tmp_path / "session" / "screenshots").glob("*.png"))
             assert len(shots) == 1 and shots[0].read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        elif tool_mode == "observe_ui_tree":
+            assert "view_id=none" in out
         elif tool_mode == "list_apps":
+            assert "view_id=none" in out
             assert "w:1001:42:99" in out
+        elif tool_mode == "clipboard_read":
+            assert "[CLIPBOARD] action=read" in out and "copied payload" in out
+        elif tool_mode == "clipboard_write":
+            assert "[CLIPBOARD] action=write chars=10" in out
 
         # Dead/EOF helper must be poisoned and terminated fast (never hanging on shutdown RPC).
         close_started = time.monotonic()
@@ -1095,6 +1115,399 @@ for line in sys.stdin:
         assert contender.held
         assert elapsed_close < 1.5, f"Dead-reader close hung ({elapsed_close:.2f}s >= 1.5s)"
         contender.release()
+    finally:
+        await computer_close(ctx)
+        reset_runtime_for_testing()
+
+
+async def test_healthy_long_lived_subprocess_helper_full_entry_no_deadlock(tmp_path: Path) -> None:
+    """Positive control for Windows PeekNamedPipe deadlock fix: full adapter -> ComputerRegistry -> HelperDriver
+    flow against a healthy long-lived subprocess must complete sequential calls promptly without deadlock.
+    """
+    import sys
+
+    from chrys.extensions import ToolContext
+    from icode_computer_use.adapter import (
+        computer_clipboard,
+        computer_close,
+        computer_list_apps,
+        computer_observe,
+        configure_driver_factory,
+        reset_runtime_for_testing,
+    )
+
+    helper_script = tmp_path / "healthy_helper.py"
+    helper_script.write_text(
+        """\
+import json, sys
+
+WIN = {
+    "window_id": "w:1001:42:99",
+    "app_id": "demo_app",
+    "pid": 42,
+    "title": "Demo Window",
+    "process_name": "demo_app.exe",
+    "process_create_time": 99,
+    "is_active": True,
+}
+ELEMENTS = [
+    {
+        "ref": "e1",
+        "role": "button",
+        "name": "Submit",
+        "bounds": {"x": 100, "y": 200, "width": 80, "height": 30},
+        "window_id": "w:1001:42:99",
+        "patterns": ["invoke"],
+    }
+]
+clip_value = "initial"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req["id"]
+    method = req["method"]
+    if method == "hello":
+        send({
+            "id": rid,
+            "ok": True,
+            "result": {
+                "protocol_version": 2,
+                "capabilities": ["targeted_hid"],
+                "state": {"platform": "windows", "target_window_id": "w:1001:42:99", "active_window": WIN},
+            },
+        })
+    elif method == "list_apps":
+        send({
+            "id": rid,
+            "ok": True,
+            "result": {
+                "state": {"platform": "windows", "target_window_id": "w:1001:42:99", "active_window": WIN, "windows": [WIN]},
+                "windows": [WIN],
+            },
+        })
+    elif method == "observe":
+        send({
+            "id": rid,
+            "ok": True,
+            "result": {
+                "state": {
+                    "platform": "windows",
+                    "target_window_id": "w:1001:42:99",
+                    "active_window": WIN,
+                    "elements": ELEMENTS,
+                },
+            },
+        })
+    elif method == "clipboard":
+        params = req.get("params", {})
+        if params.get("action") == "write":
+            clip_value = str(params.get("text", ""))
+        send({"id": rid, "ok": True, "result": {"text": clip_value, "truncated": False}})
+    elif method == "shutdown":
+        send({"id": rid, "ok": True, "result": {"shutdown": True}})
+        break
+""",
+        encoding="utf-8",
+    )
+
+    lease_dir = tmp_path / "lease-healthy"
+    cfg = ComputerConfig(lease_dir=str(lease_dir), close_timeout=2.0, session_idle_seconds=0.0)
+    created: list[HelperDriver] = []
+    real_python = getattr(sys, "_base_executable", sys.executable)
+
+    def factory(owner: Owner, config: ComputerConfig) -> HelperDriver:
+        drv = HelperDriver(owner, config, helper_argv=[real_python, "-u", str(helper_script)])
+        created.append(drv)
+        return drv
+
+    configure_driver_factory(factory, cfg)
+    ctx = ToolContext.for_testing(
+        tmp_path,
+        data_dir=tmp_path / "data",
+        session_data_dir=tmp_path / "session",
+        session_id="s-healthy-long-lived",
+        invocation_type="turn",
+    )
+    try:
+        async with asyncio.timeout(5.0):
+            apps1 = await computer_list_apps(ctx)
+            assert "[APPS]" in apps1 and "w:1001:42:99" in apps1 and "[WARNING]" not in apps1
+            assert len(created) == 1 and created[0].is_connected
+            first_pid = created[0].pid
+
+            obs = await computer_observe(ctx, mode="ui_tree", window_id="w:1001:42:99")
+            assert isinstance(obs, str) and "[e1]" in obs and "[WARNING]" not in obs
+            assert len(created) == 1 and created[0].pid == first_pid and created[0].is_connected
+
+            clip_w = await computer_clipboard(ctx, action="write", text="roundtrip")
+            assert "[CLIPBOARD] action=write chars=9" in clip_w and "[WARNING]" not in clip_w
+            clip_r = await computer_clipboard(ctx, action="read")
+            assert "[CLIPBOARD] action=read" in clip_r and "roundtrip" in clip_r and "[WARNING]" not in clip_r
+
+            apps2 = await computer_list_apps(ctx)
+            assert "[APPS]" in apps2 and "[WARNING]" not in apps2
+            assert len(created) == 1 and created[0].pid == first_pid and created[0].is_connected
+
+            closed = await computer_close(ctx)
+            assert closed == "Desktop helper closed."
+            assert not created[0].is_open
+            assert not created[0].is_connected
+    finally:
+        await computer_close(ctx)
+        reset_runtime_for_testing()
+
+
+async def test_stay_alive_after_eof_after_hello_rejects_rpc_without_writing_stdin(tmp_path: Path) -> None:
+    """Standalone HelperDriver on stay_alive_after_eof after hello must fail list_apps fast with unavailable,
+    never write list_apps to stdin, never hang, and report peek_state() == None.
+    """
+    import sys
+
+    stdin_log = tmp_path / "hello_eof_stdin.log"
+    helper_script = tmp_path / "hello_eof_stay_alive.py"
+    helper_script.write_text(
+        f"""\
+import json, os, sys, threading
+
+threading.Timer(6.0, lambda: os._exit(0)).start()
+LOG = {str(stdin_log)!r}
+
+def log_method(method):
+    with open(LOG, "a", encoding="utf-8") as fh:
+        fh.write(method + "\\n")
+
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req["id"]
+    method = req["method"]
+    log_method(method)
+    if method == "hello":
+        reply = {{
+            "id": rid,
+            "ok": True,
+            "result": {{
+                "protocol_version": 2,
+                "capabilities": ["targeted_hid"],
+                "state": {{"platform": "windows", "target_window_id": "w:1001:42:99"}},
+            }},
+        }}
+        os.write(1, (json.dumps(reply) + "\\n").encode("utf-8"))
+        os.close(1)
+""",
+        encoding="utf-8",
+    )
+
+    real_python = getattr(sys, "_base_executable", sys.executable)
+    cfg = ComputerConfig(lease_dir=str(tmp_path / "lease-hello-eof"), close_timeout=4.0, session_idle_seconds=0.0)
+    drv = HelperDriver(
+        Owner(("s-hello-eof", "session", ""), "session", 0.0),
+        cfg,
+        helper_argv=[real_python, "-u", str(helper_script)],
+    )
+    try:
+        await drv.start()
+        for _ in range(50):
+            if not drv.is_connected:
+                break
+            await asyncio.sleep(0.01)
+        assert drv.is_open is True
+        assert drv.is_connected is False
+        assert drv.peek_state() is None
+
+        async with asyncio.timeout(1.0):
+            with pytest.raises(ComputerError) as exc:
+                await drv.list_apps()
+        assert exc.value.code == "unavailable"
+    finally:
+        async with asyncio.timeout(2.0):
+            await drv.close()
+
+    assert not drv.is_open
+    recorded = [m for m in stdin_log.read_text(encoding="utf-8").splitlines() if m]
+    assert recorded == ["hello"], f"Expected only ['hello'] on stdin after EOF, got {recorded}"
+
+    # Registry startup must also reject a helper whose stdout hit EOF immediately after hello.
+    stdin_log.unlink(missing_ok=True)
+    reg_drivers: list[HelperDriver] = []
+
+    def reg_factory(owner: Owner, config: ComputerConfig) -> HelperDriver:
+        d = HelperDriver(owner, config, helper_argv=[real_python, "-u", str(helper_script)])
+        reg_drivers.append(d)
+        return d
+
+    reg = ComputerRegistry(factory=reg_factory, config=cfg)
+    owner = Owner(("s-hello-eof-reg", "session", ""), "session", 0.0)
+    try:
+        async with asyncio.timeout(2.0):
+            with pytest.raises(ComputerError) as reg_exc:
+                await reg.run(owner, lambda d: d.list_apps())
+        assert reg_exc.value.code in {"not_found", "unavailable"}
+        for _ in range(100):
+            if reg_drivers and not reg_drivers[0].is_open:
+                break
+            await asyncio.sleep(0.02)
+        assert reg_drivers and not reg_drivers[0].is_open
+    finally:
+        await reg.close(owner.key)
+
+
+async def test_act_screenshot_stay_alive_after_eof_skips_observe_and_preserves_steps(tmp_path: Path) -> None:
+    """computer_act(..., screenshot=True) on stay_alive_after_eof right after act reply must NOT write a spurious
+    observe RPC to stdin, must NOT hang, and must preserve completed act steps with disconnect warning & zero stale refs.
+    """
+    import sys
+    import time
+
+    from chrys.extensions import ToolContext
+    from icode_computer_use.adapter import (
+        computer_act,
+        computer_close,
+        computer_observe,
+        configure_driver_factory,
+        reset_runtime_for_testing,
+    )
+
+    stdin_log = tmp_path / "act_eof_stdin.log"
+    helper_script = tmp_path / "act_eof_stay_alive.py"
+    helper_script.write_text(
+        f"""\
+import json, os, sys, threading
+
+threading.Timer(6.0, lambda: os._exit(0)).start()
+LOG = {str(stdin_log)!r}
+WIN = {{
+    "window_id": "w:1001:42:99",
+    "app_id": "demo_app",
+    "pid": 42,
+    "title": "Demo Window",
+    "process_name": "demo_app.exe",
+    "process_create_time": 99,
+    "is_active": True,
+}}
+ELEMENTS = [
+    {{
+        "ref": "e1",
+        "role": "button",
+        "name": "Submit",
+        "bounds": {{"x": 100, "y": 200, "width": 80, "height": 30}},
+        "window_id": "w:1001:42:99",
+        "patterns": ["invoke"],
+    }}
+]
+
+def log_method(method):
+    with open(LOG, "a", encoding="utf-8") as fh:
+        fh.write(method + "\\n")
+
+def send(obj):
+    os.write(1, (json.dumps(obj) + "\\n").encode("utf-8"))
+
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req["id"]
+    method = req["method"]
+    log_method(method)
+    if method == "hello":
+        send({{
+            "id": rid,
+            "ok": True,
+            "result": {{
+                "protocol_version": 2,
+                "capabilities": ["targeted_hid"],
+                "state": {{"platform": "windows", "target_window_id": "w:1001:42:99", "active_window": WIN}},
+            }},
+        }})
+    elif method == "observe":
+        send({{
+            "id": rid,
+            "ok": True,
+            "result": {{
+                "state": {{
+                    "platform": "windows",
+                    "target_window_id": "w:1001:42:99",
+                    "active_window": WIN,
+                    "elements": ELEMENTS,
+                }},
+            }},
+        }})
+    elif method == "act":
+        send({{
+            "id": rid,
+            "ok": True,
+            "result": {{
+                "state": {{
+                    "platform": "windows",
+                    "target_window_id": "w:1001:42:99",
+                    "active_window": WIN,
+                    "elements": ELEMENTS,
+                }},
+                "steps": [{{"index": 1, "op": "click", "status": "ok", "target": "e1"}}],
+                "stop_reason": "",
+                "warning": "",
+                "total_steps": 1,
+            }},
+        }})
+        os.close(1)
+""",
+        encoding="utf-8",
+    )
+
+    lease_dir = tmp_path / "lease-act-eof"
+    cfg = ComputerConfig(lease_dir=str(lease_dir), close_timeout=4.0, session_idle_seconds=0.0)
+    created: list[HelperDriver] = []
+    real_python = getattr(sys, "_base_executable", sys.executable)
+
+    def factory(owner: Owner, config: ComputerConfig) -> HelperDriver:
+        drv = HelperDriver(owner, config, helper_argv=[real_python, "-u", str(helper_script)])
+        created.append(drv)
+        return drv
+
+    configure_driver_factory(factory, cfg)
+    ctx = ToolContext.for_testing(
+        tmp_path,
+        data_dir=tmp_path / "data",
+        session_data_dir=tmp_path / "session",
+        session_id="s-act-eof-stay-alive",
+        invocation_type="turn",
+    )
+    try:
+        obs = await computer_observe(ctx, mode="ui_tree", window_id="w:1001:42:99")
+        assert isinstance(obs, str) and "[e1]" in obs and "[WARNING]" not in obs
+
+        async with asyncio.timeout(2.0):
+            out = await computer_act(ctx, [{"op": "click", "ref": "e1"}], screenshot=True)
+        assert isinstance(out, str)
+        assert "[RESULT] batch_complete=true ok=1/1" in out
+        assert "1/1 ok click e1" in out
+        assert "[SCREENSHOT]" not in out
+        assert "frame_id=" not in out
+        assert "view_id=none" in out
+        assert "[e1]" not in out
+        assert "[WARNING] Follow-up screenshot unavailable." in out
+        assert "[WARNING]" in out and "disconnected" in out.lower() and "held-input release" in out.lower()
+
+        close_started = time.monotonic()
+        contender = DesktopLease(lease_dir)
+        for _ in range(100):
+            if created and not created[0].is_open:
+                try:
+                    contender.acquire("after-act-eof-cleanup")
+                    break
+                except ComputerError:
+                    pass
+            await asyncio.sleep(0.02)
+        elapsed_close = time.monotonic() - close_started
+        assert created and not created[0].is_open
+        assert contender.held
+        assert elapsed_close < 1.5, f"Dead-reader close hung ({elapsed_close:.2f}s >= 1.5s)"
+        contender.release()
+
+        recorded = [m for m in stdin_log.read_text(encoding="utf-8").splitlines() if m]
+        assert recorded == ["hello", "observe", "act"], f"Spurious RPC written to stdin after act EOF: {recorded}"
     finally:
         await computer_close(ctx)
         reset_runtime_for_testing()

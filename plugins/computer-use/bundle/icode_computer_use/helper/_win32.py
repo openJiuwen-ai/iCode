@@ -281,7 +281,13 @@ def terminate_windows(pid: int, job: int | None) -> None:
 
 
 def pipe_is_closed(stream: IO[bytes] | None) -> bool:
-    """Non-blocking probe for whether the write end of a child's stdout pipe has hit EOF."""
+    """Non-blocking probe for whether the write end of a child's stdout pipe has hit EOF.
+
+    WARNING (Windows): MUST ONLY be called by the sole reader thread owning *stream* when no
+    synchronous ``ReadFile`` / ``os.read`` is active on the handle. Calling ``PeekNamedPipe``
+    from another thread while a reader thread is blocked in ``ReadFile`` on the same synchronous
+    anonymous pipe handle deadlocks permanently on Windows.
+    """
     if stream is None or stream.closed:
         return True
     try:

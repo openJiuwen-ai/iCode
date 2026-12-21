@@ -46,6 +46,7 @@ from .stages import prepare_actions
 from .verification import validate_expectations, verify_outcome
 
 extension = Extension()
+_UNKNOWN_EFFECTS_PREFIX = "Effects may be unknown. Inspect before continuing. Never replay. "
 
 
 class _DesktopRuntime:
@@ -81,8 +82,13 @@ def _tool_errors() -> Generator[None]:
     try:
         yield
     except p.ComputerError as exc:
-        message = f"{TAKEOVER_HINT} {exc.cleanup_warning}".strip() if exc.code == "human_takeover" else exc.message
-        raise ToolError(sanitize_error(message), code=exc.code) from exc
+        if exc.code == "human_takeover":
+            message = TAKEOVER_HINT
+        else:
+            message = exc.message
+            if exc.cleanup_warning and message.endswith(exc.cleanup_warning):
+                message = message[: -len(exc.cleanup_warning)].rstrip()
+        raise ToolError(sanitize_error(message, warning=exc.cleanup_warning), code=exc.code) from exc
 
 
 def _owner(ctx: ToolContext) -> Owner:
@@ -154,14 +160,16 @@ async def _gate[T](
         except p.ComputerError as exc:
             if sends_input and exc.code in {"timeout", "unavailable"}:
                 raise p.ComputerError(
-                    exc.code, "Effects may be unknown. Inspect before continuing. Never replay. " + exc.message
+                    exc.code,
+                    _UNKNOWN_EFFECTS_PREFIX + exc.message,
+                    cleanup_warning=exc.cleanup_warning,
                 ) from exc
             raise
         if isinstance(result, p.ActionOutcome) and (failed := result.preflight_failure) and failed.error_code:
             detail = f"{failed.op} rejected. {failed.detail} Observe before retrying."
             if result.cleanup_warning:
                 detail = f"{detail} {result.cleanup_warning}"
-            raise p.ComputerError(failed.error_code, detail)
+            raise p.ComputerError(failed.error_code, detail, cleanup_warning=result.cleanup_warning)
         if name == "computer_clipboard":
             return render(result, spec.max_tokens)
         text = render(result, spec.max_tokens - 40)
@@ -307,7 +315,14 @@ async def _action_tool(
     except ToolError as exc:
         if exc.code != "timeout" or dispatched is None:
             raise
-        return render_action_outcome(dispatched, TOOL_SPECS[name].max_tokens)
+        detail = str(exc).removeprefix(_UNKNOWN_EFFECTS_PREFIX).strip()
+        lead = (
+            "Follow-up screenshot timed out; held-input release unconfirmed."
+            if name == "computer_act"
+            else "Follow-up screenshot timed out."
+        )
+        cleanup = f"{lead} {detail}".strip() if detail else lead
+        return render_action_outcome(replace(dispatched, cleanup_warning=cleanup), TOOL_SPECS[name].max_tokens)
 
 
 _NO_CHECKS: list[p.Expectation] = []
@@ -367,11 +382,13 @@ async def computer_act(
         plan = prepare_actions(
             validated, before, registry.config, require, expect, checkpoint, frame_id, view_id=view_id
         )
-        result = await driver.act(
-            plan.steps,
-            track_refs=plan.track_refs,
-            block_system_input=registry.config.block_system_input or bool(checkpoint),
-        )
+        block_hid = registry.config.block_system_input or bool(checkpoint)
+        if plan.checks or checkpoint:
+            result = await driver.act(
+                plan.steps, track_refs=plan.track_refs, block_system_input=block_hid, require_full_refresh=True
+            )
+        else:
+            result = await driver.act(plan.steps, track_refs=plan.track_refs, block_system_input=block_hid)
         return verify_outcome(plan.checks, before, result)
 
     return await _action_tool(ctx, "computer_act", _act, screenshot)

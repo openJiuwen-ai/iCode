@@ -21,40 +21,11 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from .. import protocol as p
 from ..policy import ComputerConfig, Owner
-from ..protocol import (
-    ActionOutcome,
-    AppAction,
-    AppListOutcome,
-    Bounds,
-    ClipboardAction,
-    ClipboardOutcome,
-    ComputerError,
-    DesktopState,
-    Frame,
-    NormalizedStep,
-    ObserveOutcome,
-    ObserveRequest,
-    ScreenshotOutcome,
-    WaitRequest,
-    normalize_window_id,
-)
-from ._win32 import pipe_is_closed
-from ._wire import (
-    MAX_SCREENSHOT_BYTES,
-    decode_screenshot_sync,
-    delta_base,
-    is_disconnect_error,
-    observe_params,
-    parse_app,
-    parse_batch,
-    parse_capabilities,
-    parse_reply,
-    parse_state,
-    parse_window,
-    prepare_batch,
-    require_role_support,
-)
+from ..protocol import ComputerError
+from . import _wire as w
+from ._wire import MAX_SCREENSHOT_BYTES
 from .process import ChildProcess, discover_helper, spawn_helper
 
 logger = logging.getLogger(__name__)
@@ -83,7 +54,7 @@ class HelperDriver:
         self._disconnect_notified = False
         self._disconnected = False
         self._closing = False
-        self._state: DesktopState | None = None
+        self._state: p.DesktopState | None = None
         self._capabilities: tuple[str, ...] = ()
         self._view_id = ""
         self._next_id = 0
@@ -111,23 +82,18 @@ class HelperDriver:
 
     @property
     def is_connected(self) -> bool:
-        """True while the helper is open and its JSONL stdout pipe has not reached EOF."""
+        """O(1) non-blocking check: True while open and stdout has not hit EOF (never probes ``proc.stdout``)."""
         with self._proc_lock:
             if self._closing or self._disconnected:
                 return False
             if self._spawn_inflight:
                 return True
             proc = self._proc
-        if proc is None or not proc.alive:
-            return False
-        if pipe_is_closed(proc.stdout):
-            with self._proc_lock:
-                self._disconnected = True
-            return False
-        return True
+        return proc is not None and proc.alive
 
-    def peek_state(self) -> DesktopState | None:
-        return self._state if not self._closing else None
+    def peek_state(self) -> p.DesktopState | None:
+        with self._proc_lock:
+            return None if self._closing or self._disconnected else self._state
 
     def _resolve_argv(self) -> list[str]:
         if self._helper_argv is not None:
@@ -219,7 +185,7 @@ class HelperDriver:
                 "blocked_hotkeys": sorted(self._config.blocked_hotkeys),
             }
             hello = await self._rpc("hello", hello_params)
-            self._capabilities = parse_capabilities(hello)
+            self._capabilities = w.parse_capabilities(hello)
             logger.debug("CUA protocol=%s capabilities=%s", hello.get("protocol_version", "legacy"), self._capabilities)
             self._publish(hello)
         except BaseException:
@@ -254,21 +220,13 @@ class HelperDriver:
                 )
 
     def _reader_main(self, proc: ChildProcess) -> None:
+        fail_reason = "Native CUA helper process disconnected unexpectedly."
         try:
-            stdout = proc.stdout
-            while True:
-                line = stdout.readline(MAX_RPC_LINE_BYTES + 1)
-                if not line:
-                    break
-                if len(line) > MAX_RPC_LINE_BYTES or (not line.endswith(b"\n") and len(line) >= MAX_RPC_LINE_BYTES):
-                    logger.error(
-                        "CUA helper (pid=%d) exceeded max RPC line size (%d bytes); terminating",
-                        proc.pid,
-                        MAX_RPC_LINE_BYTES,
-                    )
-                    proc.terminate_tree_sync(timeout=2.0)
-                    self._fail_all_pending("Native CUA helper reply exceeded maximum frame size.")
-                    break
+            for line, eof_after in w.iter_jsonl_frames(proc.stdout, max_line_bytes=MAX_RPC_LINE_BYTES):
+                if eof_after:
+                    # Mark disconnected BEFORE publishing the reply future (strict happens-before).
+                    with self._proc_lock:
+                        self._disconnected = True
                 try:
                     msg = json.loads(line.decode("utf-8"))
                 except UnicodeDecodeError, json.JSONDecodeError:
@@ -286,15 +244,26 @@ class HelperDriver:
                 if fut is not None and loop is not None and not loop.is_closed():
                     with contextlib.suppress(RuntimeError):
                         loop.call_soon_threadsafe(lambda f=fut, m=msg: None if f.done() else f.set_result(m))
+        except w.FrameTooLargeError:
+            logger.error(
+                "CUA helper (pid=%d) exceeded max RPC line size (%d bytes); terminating",
+                proc.pid,
+                MAX_RPC_LINE_BYTES,
+            )
+            with self._proc_lock:
+                self._disconnected = True
+            fail_reason = "Native CUA helper reply exceeded maximum frame size."
+            proc.terminate_tree_sync(timeout=2.0)
         except OSError, ValueError:
             pass
         finally:
-            self._fail_all_pending("Native CUA helper process disconnected unexpectedly.")
+            # Mark disconnected under _proc_lock BEFORE draining _pending so _rpc() can never orphan a future.
             with self._proc_lock:
                 self._disconnected = True
                 closing = self._closing
                 if self._reader_thread is threading.current_thread():
                     self._reader_thread = None
+            self._fail_all_pending(fail_reason)
             if closing and not proc.alive:
                 proc.close_stdout()
                 with self._proc_lock:
@@ -307,8 +276,11 @@ class HelperDriver:
             with self._proc_lock:
                 cur_proc = self._proc
                 closing = self._closing
+                disconnected = self._disconnected
             if cur_proc is not proc or not proc.alive:
                 raise ComputerError("unavailable", "Native CUA helper is not running.")
+            if disconnected:
+                raise ComputerError("unavailable", "Native CUA helper disconnected.")
             if not is_control:
                 with self._pending_lock:
                     cancelled = req_id in self._cancelled_rpc_ids
@@ -327,15 +299,16 @@ class HelperDriver:
                 raise ComputerError("unavailable", f"Failed writing to CUA helper: {exc}") from exc
 
     async def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        is_control = method in _IO_CONTROL_METHODS
         with self._proc_lock:
-            closing = self._closing
-            proc = self._proc
-        if closing and method not in _IO_CONTROL_METHODS:
+            closing, disconnected, proc = self._closing, self._disconnected, self._proc
+        if closing and not is_control:
             raise ComputerError("unavailable", "Native CUA helper is closing.")
+        if disconnected:
+            raise ComputerError("unavailable", "Native CUA helper disconnected.")
         loop = self._loop
         if proc is None or loop is None or not proc.alive:
             raise ComputerError("unavailable", "Native CUA helper is not running.")
-        is_control = method in _IO_CONTROL_METHODS
         with self._pending_lock:
             self._next_id += 1
             req_id = self._next_id
@@ -346,35 +319,41 @@ class HelperDriver:
             )
         except (TypeError, ValueError, UnicodeEncodeError) as exc:
             raise ComputerError("bad_request", f"Invalid RPC payload for {method!r}: {exc}") from exc
+        # Canonical lock order (_proc_lock -> _pending_lock) eliminates disconnect TOCTOU orphans.
+        with self._proc_lock:
+            if self._disconnected or (self._closing and not is_control) or self._proc is not proc or not proc.alive:
+                raise ComputerError("unavailable", "Native CUA helper disconnected.")
+            with self._pending_lock:
+                fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+                self._pending[req_id] = fut
+                if not is_control:
+                    self._unsettled_rpcs.add(req_id)
         # Even a failed RPC can have replaced the helper's live observation.
         if method in {"observe", "act", "app", "wait"}:
             self._state = None
             self._view_id = ""
-        with self._pending_lock:
-            fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-            self._pending[req_id] = fut
-            if not is_control:
-                self._unsettled_rpcs.add(req_id)
         try:
             await asyncio.to_thread(self._write_line, proc, req_id, is_control, wire)
             reply = await fut
         except BaseException:
+            if not fut.cancel() and not fut.cancelled():
+                fut.exception()
             with self._pending_lock:
                 self._pending.pop(req_id, None)
                 if not is_control and req_id in self._unsettled_rpcs:
                     self._cancelled_rpc_ids.add(req_id)
             raise
-        return parse_reply(reply, method)
+        return w.parse_reply(reply, method)
 
     def _publish(
         self,
         reply: Mapping[str, Any],
         *,
         listing: bool = False,
-        baseline: DesktopState | None = None,
-        frame: Frame | None = None,
-    ) -> DesktopState:
-        state = parse_state(reply.get("state"), baseline=baseline)
+        baseline: p.DesktopState | None = None,
+        frame: p.Frame | None = None,
+    ) -> p.DesktopState:
+        state = w.parse_state(reply.get("state"), baseline=baseline)
         if not listing:
             self._view_id = secrets.token_hex(6) if state.elements else ""
         published = replace(
@@ -390,59 +369,67 @@ class HelperDriver:
             self._state = published
         return published
 
-    async def list_apps(self) -> AppListOutcome:
+    async def list_apps(self) -> p.AppListOutcome:
         res = await self._rpc("list_apps", {})
         state = self._publish(res, listing=True)
-        windows = tuple(parse_window(w) for w in res.get("windows", ()) if isinstance(w, Mapping)) or state.windows
-        return AppListOutcome(state=state, windows=windows)
+        windows = (
+            tuple(w.parse_window(row) for row in res.get("windows", ()) if isinstance(row, Mapping)) or state.windows
+        )
+        return p.AppListOutcome(state=state, windows=windows)
 
-    async def observe(self, request: ObserveRequest) -> ObserveOutcome:
+    async def observe(self, request: p.ObserveRequest) -> p.ObserveOutcome:
         started = time.monotonic()
-        res = await self._rpc("observe", observe_params(request, self._capabilities))
+        res = await self._rpc("observe", w.observe_params(request, self._capabilities))
         received = time.monotonic()
         frame = None
-        shot: ScreenshotOutcome | None = None
+        shot: p.ScreenshotOutcome | None = None
         shot_raw = res.get("screenshot")
         if isinstance(shot_raw, Mapping) and shot_raw.get("data_base64"):
-            shot = await asyncio.to_thread(decode_screenshot_sync, shot_raw, request.region)
+            shot = await asyncio.to_thread(w.decode_screenshot_sync, shot_raw, request.region)
             rpc_ms, dec_ms = (received - started) * 1000, (time.monotonic() - received) * 1000
             logger.debug("CUA observe rpc_ms=%.1f decode_ms=%.1f bytes=%d", rpc_ms, dec_ms, len(shot.data))
             if (request.window_id or request.app_id) and "targeted_hid" in self._capabilities:
-                bounds = Bounds(shot.origin_x, shot.origin_y, shot.width, shot.height)
-                frame = Frame(secrets.token_hex(6), bounds, shot.zoom)
+                bounds = p.Bounds(shot.origin_x, shot.origin_y, shot.width, shot.height)
+                frame = p.Frame(secrets.token_hex(6), bounds, shot.zoom)
         state = self._publish(res, frame=frame)
-        req_win = normalize_window_id(request.window_id)
+        req_win = p.normalize_window_id(request.window_id)
         if frame and (
-            not state.target_window_id or (req_win and req_win != normalize_window_id(state.target_window_id))
+            not state.target_window_id or (req_win and req_win != p.normalize_window_id(state.target_window_id))
         ):
             self._state = None
             self._view_id = ""
             raise ComputerError("stale_ref", "Screenshot window changed. Observe the target again.")
-        return ObserveOutcome(state=state, mode=request.mode, screenshot=shot, max_chars=request.max_chars)
+        return p.ObserveOutcome(state=state, mode=request.mode, screenshot=shot, max_chars=request.max_chars)
 
     async def act(
-        self, steps: Sequence[NormalizedStep], *, block_system_input: bool = False, track_refs: tuple[str, ...] = ()
-    ) -> ActionOutcome:
+        self,
+        steps: Sequence[p.NormalizedStep],
+        *,
+        block_system_input: bool = False,
+        track_refs: tuple[str, ...] = (),
+        require_full_refresh: bool = False,
+    ) -> p.ActionOutcome:
         baseline = self._state if self._config.incremental else None
         res = await self._rpc(
             "act",
             {
-                "delta_base": delta_base(baseline),
-                "steps": prepare_batch(steps, self._view_id, self._capabilities, track_refs=track_refs),
+                "delta_base": w.delta_base(baseline),
+                "steps": w.prepare_batch(steps, self._view_id, self._capabilities, track_refs=track_refs),
                 "track_refs": track_refs,
                 "block_system_input": block_system_input
                 or self._config.block_system_input
                 or bool(self._config.guarded_actions),
                 "semantic_continuation": self._config.semantic_continuation,
                 "allow_elevated": self._config.allow_elevated,
+                "require_full_refresh": require_full_refresh,
             },
         )
-        outcome = parse_batch(res, DesktopState(), steps)
+        outcome = w.parse_batch(res, p.DesktopState(), steps)
         return replace(outcome, state=self._publish(res, baseline=baseline))
 
     async def app(
-        self, *, action: AppAction, app_id: str = "", window_id: str = "", app_name: str = ""
-    ) -> ActionOutcome:
+        self, *, action: p.AppAction, app_id: str = "", window_id: str = "", app_name: str = ""
+    ) -> p.ActionOutcome:
         params = {
             "action": action,
             "app_id": app_id,
@@ -451,18 +438,18 @@ class HelperDriver:
             "allow_elevated": self._config.allow_elevated,
         }
         res = await self._rpc("app", params)
-        return parse_app(res, self._publish(res), action, window_id)
+        return w.parse_app(res, self._publish(res), action, window_id)
 
-    async def clipboard(self, *, action: ClipboardAction, text: str = "") -> ClipboardOutcome:
+    async def clipboard(self, *, action: p.ClipboardAction, text: str = "") -> p.ClipboardOutcome:
         res = await self._rpc("clipboard", {"action": action, "text": text})
-        return ClipboardOutcome(
+        return p.ClipboardOutcome(
             action=action,
             text=str(res.get("text", text if action == "write" else "")),
             truncated=bool(res.get("truncated", False)),
         )
 
-    async def wait(self, request: WaitRequest) -> ActionOutcome:
-        require_role_support(request.match_role, self._capabilities)
+    async def wait(self, request: p.WaitRequest) -> p.ActionOutcome:
+        w.require_role_support(request.match_role, self._capabilities)
         params = {
             "until": request.until,
             "match_role": request.match_role,
@@ -475,33 +462,38 @@ class HelperDriver:
         state = self._publish(res)
         warning = str(res.get("warning", ""))
         status = "timeout" if warning else "elapsed" if request.until == "delay" else "matched"
-        return ActionOutcome(state=state, warning=warning, wait_status=status)
+        return p.ActionOutcome(state=state, warning=warning, wait_status=status)
 
     async def cancel_inflight(self) -> None:
         """Send cooperative ``cancel`` signal to the helper's IO control thread."""
         with self._proc_lock:
-            proc = self._proc
-        if proc is None or not proc.alive:
+            proc, disconnected = self._proc, self._disconnected
+        if proc is None or disconnected or not proc.alive:
             return
         with contextlib.suppress(Exception):
             await asyncio.wait_for(self._rpc("cancel", {}), timeout=1.0)
 
     async def release_held_inputs(self) -> None:
         with self._proc_lock:
-            proc = self._proc
-        if proc is None or not proc.alive:
+            proc, disconnected = self._proc, self._disconnected
+        if proc is None or disconnected or not proc.alive:
             raise ComputerError("unavailable", "Native CUA helper is not running.")
         res = await self._rpc("release_held_inputs", {})
         if not res.get("released", False):
             raise ComputerError("unavailable", "Native CUA helper failed to release all held inputs.")
 
     def _join_reader_and_close_stdout(self, proc: ChildProcess) -> None:
-        thread = self._reader_thread
+        with self._proc_lock:
+            thread = self._reader_thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=1.0)
             if not thread.is_alive():
-                self._reader_thread = None
-        if self._reader_thread is None:
+                with self._proc_lock:
+                    if self._reader_thread is thread:
+                        self._reader_thread = None
+        with self._proc_lock:
+            done = self._reader_thread is None
+        if done:
             proc.close_stdout()
 
     async def close(self) -> None:
@@ -541,7 +533,7 @@ class HelperDriver:
                             "Desktop helper exited without confirming clean shutdown/input release.",
                         )
                 except ComputerError as exc:
-                    if not is_disconnect_error(exc.message):
+                    if not w.is_disconnect_error(exc.message):
                         shutdown_cleanup_err = ComputerError(
                             exc.code, f"Desktop helper exited, but shutdown cleanup failed: {exc.message}"
                         )

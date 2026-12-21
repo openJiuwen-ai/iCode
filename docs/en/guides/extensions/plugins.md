@@ -250,6 +250,8 @@ icode plugin show icode/computer-use --scope workdir
 
 Reload iCode in this directory. The attachment applies only to Code chat. Ask Code to list windows with `computer_list_apps`, then inspect a specific window with `computer_observe` in `ui_tree` mode. Review requests to send input, change apps or use the clipboard. Run `computer_close` to release the desktop.
 
+When a double-click stops with `uncertain`, the first press may already have changed the application. Check the result before continuing. On `human_takeover`, end the turn. If the helper disconnects, the saved screenshot remains available. Use `computer_observe` again to obtain fresh references and a frame ID.
+
 Screenshots are saved locally. To also send them directly to a vision model, run `icode plugin configure icode/computer-use --scope workdir --set inline_screenshots=true` and reload. Screenshots can contain sensitive information. Close the tool before running `icode plugin disable icode/computer-use --scope workdir`.
 
 For keyboard shortcuts, separate nonempty keys with + (for example Ctrl + Enter). Empty segments such as Ctrl++ are rejected. In computer_observe, max_chars limits the UI tree. The state header, screenshot path and frame ID are separate.

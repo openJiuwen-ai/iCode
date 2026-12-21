@@ -512,3 +512,66 @@ async def test_real_helper_window_crop_preserves_pixel_mapping_and_expires_the_p
             assert driver.peek_state() is None
     finally:
         await driver.close()
+
+
+async def test_real_helper_adapter_registry_long_lived_session_no_deadlock(tmp_path: Path) -> None:
+    """Full-entry real compiled helper through adapter -> ComputerRegistry -> HelperDriver under strict timeout."""
+    from chrys.extensions import ToolContext
+    from icode_computer_use.adapter import (
+        computer_close,
+        computer_list_apps,
+        configure_driver_factory,
+        reset_runtime_for_testing,
+    )
+
+    helper_bin = _require_real_helper()
+    cfg = ComputerConfig(
+        helper_path=str(helper_bin),
+        lease_dir=str(tmp_path / "lease-real-adapter"),
+        session_idle_seconds=0.0,
+    )
+    created: list[HelperDriver] = []
+
+    def factory(owner: Owner, config: ComputerConfig) -> HelperDriver:
+        drv = HelperDriver(owner, config)
+        created.append(drv)
+        return drv
+
+    configure_driver_factory(factory, cfg)
+    ctx = ToolContext.for_testing(
+        tmp_path,
+        data_dir=tmp_path / "data",
+        session_data_dir=tmp_path / "session",
+        session_id="real-helper-long-lived",
+        invocation_type="turn",
+    )
+    try:
+        async with asyncio.timeout(10.0):
+            first = await computer_list_apps(ctx)
+            assert "[APPS]" in first and "[WARNING]" not in first
+            assert len(created) == 1 and created[0].is_connected
+            pid = created[0].pid
+            assert pid is not None and pid_alive(pid)
+
+            # The reader is now waiting for a new reply on the same synchronous Windows pipe.
+            loop = asyncio.get_running_loop()
+            tick = loop.create_future()
+            started = loop.time()
+            timer = loop.call_later(0.03, lambda: tick.set_result(loop.time() - started))
+            try:
+                await asyncio.sleep(0.01)
+                assert created[0].is_connected
+                assert await tick < 0.25
+            finally:
+                timer.cancel()
+
+            second = await computer_list_apps(ctx)
+            assert "[APPS]" in second and "[WARNING]" not in second
+            assert len(created) == 1 and created[0].pid == pid and created[0].is_connected
+
+            closed = await computer_close(ctx)
+            assert closed == "Desktop helper closed."
+            assert not created[0].is_open and not pid_alive(pid)
+    finally:
+        await computer_close(ctx)
+        reset_runtime_for_testing()

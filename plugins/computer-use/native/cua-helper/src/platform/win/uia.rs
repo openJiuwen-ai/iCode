@@ -367,6 +367,12 @@ impl UiaContext {
                     return Some(HitStep::Unreadable);
                 };
                 current = walker.GetParentElement(&candidate).ok();
+                if target_ctrl_type == access::UIA_ComboBoxControlTypeId.0
+                    && meta.control_type == access::UIA_EditControlTypeId.0
+                    && is_native_combo_editor(&stored.element, &candidate)
+                {
+                    return Some(HitStep::ComboEditor);
+                }
                 Some(HitStep::Descendant(meta))
             })
         }
@@ -971,19 +977,36 @@ struct HitNodeMeta {
 enum HitStep {
     Target,
     Descendant(HitNodeMeta),
+    ComboEditor,
     Unreadable,
 }
 
-/// Whether a strict descendant (`cur != stored`) is an independent actionable control
-/// that must never be clicked when targeting an ancestor container.
-fn is_independent_actionable_child(target_control_type: Option<i32>, child: HitNodeMeta) -> bool {
-    // Win32 ComboBox hosts an intrinsic child Edit for its text entry area.
-    if target_control_type == Some(access::UIA_ComboBoxControlTypeId.0)
-        && child.control_type == access::UIA_EditControlTypeId.0
-    {
-        return false;
+/// Only Win32 can attest that this is the component's own editable field.
+fn is_native_combo_editor(combo: &IUIAutomationElement, edit: &IUIAutomationElement) -> bool {
+    use windows::Win32::UI::Controls::{COMBOBOXINFO, GetComboBoxInfo};
+    unsafe {
+        let (Ok(parent), Ok(child)) = (
+            combo.CurrentNativeWindowHandle(),
+            edit.CurrentNativeWindowHandle(),
+        ) else {
+            return false;
+        };
+        let mut info = COMBOBOXINFO {
+            cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+            ..Default::default()
+        };
+        !parent.0.is_null()
+            && !child.0.is_null()
+            && GetComboBoxInfo(parent, &mut info).is_ok()
+            && info.hwndCombo == parent
+            && info.hwndItem == child
+            && matches!(action_pattern(edit, false), Some(false))
     }
+}
+
+fn is_independent_actionable_child(child: HitNodeMeta) -> bool {
     is_interactive_control(child.control_type)
+        || child.control_type == access::UIA_ScrollBarControlTypeId.0
         || child.has_action_pattern
         || child.keyboard_focusable
 }
@@ -1001,6 +1024,15 @@ fn verify_hit_path(
         };
         match step {
             HitStep::Target => return Ok(()),
+            HitStep::ComboEditor => {
+                if target_control_type == Some(access::UIA_ComboBoxControlTypeId.0)
+                    && hop < max_hops
+                    && matches!(next_step(hop + 1), Some(HitStep::Target))
+                {
+                    return Ok(());
+                }
+                break;
+            }
             HitStep::Unreadable => {
                 return Err(HelperError::new(
                     "stale_ref",
@@ -1010,7 +1042,7 @@ fn verify_hit_path(
                 ));
             }
             HitStep::Descendant(meta) => {
-                if is_independent_actionable_child(target_control_type, meta) {
+                if is_independent_actionable_child(meta) {
                     return Err(HelperError::new(
                         "stale_ref",
                         format!(
@@ -1031,26 +1063,33 @@ unsafe fn read_hit_node_meta(el: &IUIAutomationElement) -> Option<HitNodeMeta> {
     unsafe {
         let control_type = el.CurrentControlType().ok()?.0;
         let keyboard_focusable = el.CurrentIsKeyboardFocusable().ok()?.as_bool();
-        let mut has_action_pattern = false;
-        for prop in [
-            access::UIA_IsInvokePatternAvailablePropertyId,
-            access::UIA_IsTogglePatternAvailablePropertyId,
-            access::UIA_IsSelectionItemPatternAvailablePropertyId,
-            access::UIA_IsValuePatternAvailablePropertyId,
-            access::UIA_IsExpandCollapsePatternAvailablePropertyId,
-        ] {
-            let val = el.GetCurrentPropertyValue(prop).ok()?;
-            if bool::try_from(&val).ok()? {
-                has_action_pattern = true;
-                break;
-            }
-        }
+        let has_action_pattern = action_pattern(el, true)?;
         Some(HitNodeMeta {
             control_type,
             has_action_pattern,
             keyboard_focusable,
         })
     }
+}
+
+fn action_pattern(el: &IUIAutomationElement, include_value: bool) -> Option<bool> {
+    for property in [
+        access::UIA_IsInvokePatternAvailablePropertyId,
+        access::UIA_IsTogglePatternAvailablePropertyId,
+        access::UIA_IsSelectionItemPatternAvailablePropertyId,
+        access::UIA_IsRangeValuePatternAvailablePropertyId,
+        access::UIA_IsExpandCollapsePatternAvailablePropertyId,
+        access::UIA_IsValuePatternAvailablePropertyId,
+    ] {
+        if !include_value && property == access::UIA_IsValuePatternAvailablePropertyId {
+            continue;
+        }
+        let value = unsafe { el.GetCurrentPropertyValue(property) }.ok()?;
+        if bool::try_from(&value).ok()? {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 fn is_interactive_control(id: i32) -> bool {
@@ -1532,6 +1571,13 @@ mod tests {
         for path in [
             vec![HitStep::Descendant(child_button), HitStep::Target],
             vec![
+                HitStep::Descendant(HitNodeMeta {
+                    control_type: access::UIA_ScrollBarControlTypeId.0,
+                    ..decorative_group
+                }),
+                HitStep::Target,
+            ],
+            vec![
                 HitStep::Descendant(decorative_text),
                 HitStep::Descendant(child_button),
                 HitStep::Target,
@@ -1549,11 +1595,23 @@ mod tests {
             assert_eq!(res.unwrap_err().code, "stale_ref");
         }
 
+        for edit in [HitStep::Descendant(combo_edit), HitStep::ComboEditor] {
+            let path = [edit, HitStep::Descendant(decorative_group), HitStep::Target];
+            assert!(run_path(Some(access::UIA_ComboBoxControlTypeId.0), &path).is_err());
+        }
+        assert!(
+            run_path(
+                Some(access::UIA_ComboBoxControlTypeId.0),
+                &[HitStep::Descendant(combo_edit), HitStep::Target]
+            )
+            .is_err()
+        );
+
         // 4. Win32 ComboBox intrinsic child Edit -> Ok when reaching ComboBox, Err when Edit is unrelated.
         assert!(
             run_path(
                 Some(access::UIA_ComboBoxControlTypeId.0),
-                &[HitStep::Descendant(combo_edit), HitStep::Target],
+                &[HitStep::ComboEditor, HitStep::Target],
             )
             .is_ok()
         );

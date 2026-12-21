@@ -50,13 +50,15 @@ def select_controls(check: Expectation, state: DesktopState, *, after: bool = Fa
 
 
 def complete_target(state: DesktopState) -> bool:
-    """A partial sample cannot establish uniqueness or absence."""
+    """A partial or locally cached sample cannot establish uniqueness or absence."""
     return bool(
         state.target_window_id
         and state.permission_ok
         and state.elements
         and not state.truncated_elements
         and not state.observation_notes
+        and not state.local_refresh
+        and not state.refresh.startswith("local:")
     )
 
 

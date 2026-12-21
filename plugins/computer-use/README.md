@@ -133,6 +133,7 @@ Prefer direct operations on `uia=invoke`, `uia=value` and `uia=toggle` controls.
 - Use `match_role` with the role shown in the tree to avoid matching text inside an edit field. A match can predate the action. Check the actual receipt or expected state change.
 - `[RESULT]` reports batch completion separately from the application outcome. `unreported` counts steps with no receipt. For `uncertain` or a lost reply, inspect the target before deciding what remains. Never resend the entire batch.
 - After `human_takeover`, end the turn. The plugin blocks further actions, window management, clipboard writes and waits for that invocation, even after closing the helper. Inspection and closing remain available. Resume on a new user request. If the host supplies no invocation ID, start a new session. Never switch to shell input.
+- A double-click rechecks the live target before each press. If verification consumes the Windows double-click interval, the second press is withheld. Verify the effect of the first press. On `human_takeover`, end the turn. A saved image can outlive its frame ID after a disconnect. Observe again before using coordinates.
 - The optional continuation policy requires a verified, enabled foreground target and the same root before and after the step. A new window must also be a non-active, non-elevated, non-activating tool window of the same process instance with disjoint bounds. Remaining steps cannot fall back to HID. Keep the option off to retain conservative stops and inspect the warning.
 
 ## Working with a window image

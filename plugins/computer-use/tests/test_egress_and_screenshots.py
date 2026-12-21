@@ -255,3 +255,65 @@ async def test_save_screenshot_atomic_commit_prunes_and_rolls_back_on_cancel(
         await asyncio.sleep(0.02)
     assert not any(p.suffix == ".part" for p in tmp_path.iterdir())
     assert set(tmp_path.glob("*.png")) == before_pngs
+
+
+def test_sanitize_error_preserves_warning_on_long_messages_and_deduplicates() -> None:
+    from icode_computer_use.egress import sanitize_error
+
+    warn = "Failed to confirm held-input release; helper is being restarted. Re-observe without replaying."
+    long_msg = "D" * 520
+
+    # Long message + separate warning: clips message, preserves warning intact within 400 chars.
+    out = sanitize_error(long_msg, warning=warn)
+    assert len(out) <= 400
+    assert out.endswith(warn)
+    assert out.count(warn) == 1
+
+    # Long message that already ends with warning: does NOT duplicate warning.
+    out_dup = sanitize_error(f"{long_msg} {warn}", warning=warn)
+    assert len(out_dup) <= 400
+    assert out_dup.endswith(warn)
+    assert out_dup.count(warn) == 1
+
+    # Short message already ending with warning: stays exact without duplication.
+    short_dup = sanitize_error(f"Short failure. {warn}", warning=warn)
+    assert short_dup == f"Short failure. {warn}"
+
+    # Tight budgets never overflow max_chars and secrets inside warning are redacted.
+    for cap in (0, 1, 20, len(warn), len(warn) + 1, len(warn) + 5):
+        bounded = sanitize_error(long_msg, warning=warn, max_chars=cap)
+        assert len(bounded) <= cap
+    assert sanitize_error(long_msg, warning=warn, max_chars=len(warn)) == warn
+    secret_warn = sanitize_error("Error", warning="Disconnect sk-1234567890abcdef1234567890")
+    assert "sk-1234567890abcdef1234567890" not in secret_warn and "[REDACTED]" in secret_warn
+
+
+def test_render_clipboard_outcome_preserves_warning_for_read_write_and_tight_budget() -> None:
+    warn = "Native CUA helper disconnected; re-observe before acting."
+    write_out = render_clipboard_outcome(
+        ClipboardOutcome(action="write", text="secret-free", cleanup_warning=warn),
+        max_tokens=500,
+    )
+    assert "[CLIPBOARD] action=write chars=11" in write_out
+    assert f"[WARNING] {warn}" in write_out
+
+    empty_read = render_clipboard_outcome(
+        ClipboardOutcome(action="read", text="", cleanup_warning=warn),
+        max_tokens=500,
+    )
+    assert "[CLIPBOARD] action=read chars=0" in empty_read
+    assert f"[WARNING] {warn}" in empty_read
+    assert empty_read.endswith("\n(empty)")
+
+    # Tight budget must NEVER clip the [WARNING] line even on huge clipboard payloads.
+    tight_read = render_clipboard_outcome(
+        ClipboardOutcome(action="read", text="X" * 5000, cleanup_warning=warn),
+        max_tokens=30,
+    )
+    assert f"[WARNING] {warn}" in tight_read
+
+    normal_read = render_clipboard_outcome(
+        ClipboardOutcome(action="read", text="hello clipboard", cleanup_warning=warn),
+        max_tokens=500,
+    )
+    assert f"[WARNING] {warn}" in normal_read and "hello clipboard" in normal_read

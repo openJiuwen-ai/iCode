@@ -483,3 +483,48 @@ def test_delta_budget_and_screenshot_path(tmp_path):
     fields = tuple(replace(EDIT, ref=f"e{i}", changed=i == 15) for i in range(30))
     text = render_view_section(replace(BASE, delta_from="old", elements=(*fields, LABEL)), max_chars=400)
     assert "e15" in text and len(text) <= 400
+
+
+def test_local_refresh_separated_from_wire_delta_for_verification():
+    from icode_computer_use.verification import complete_target
+
+    # 1. Wire delta compression on a full:N sample keeps local_refresh=False and verifies cleanly.
+    rows = [{"ref": f"e{i + 4}", "from": e.ref} for i, e in enumerate(BASE.elements)]
+    full_delta = parse_state({"target_window_id": "w", "refresh": "full:3", "elements": rows}, baseline=BASE)
+    assert full_delta.reused == 3
+    assert full_delta.local_refresh is False
+    assert complete_target(full_delta) is True
+    assert verify_outcome(CHECKS, BASE, outcome(full_delta)).checks == ("verified", "verified", "unchanged")
+
+    # 2. Both explicit local_refresh=True and legacy refresh="local:..." mark local_refresh=True.
+    local_flag = parse_state(
+        {"target_window_id": "w", "refresh": "local:1/3 events=1", "local_refresh": True, "elements": rows},
+        baseline=BASE,
+    )
+    local_legacy = parse_state(
+        {"target_window_id": "w", "refresh": "local:1/3 events=1", "elements": rows},
+        baseline=BASE,
+    )
+    for local_state in (
+        local_flag,
+        local_legacy,
+        replace(BASE, local_refresh=True),
+        replace(BASE, refresh="local:1/3"),
+    ):
+        assert complete_target(local_state) is False
+        # Pre-dispatch prepare_actions rejects expect on a locally refreshed baseline.
+        with pytest.raises(p.ComputerError) as blocked:
+            prepare_actions(
+                p.validate_steps([{"op": "click", "ref": "e2"}]),
+                local_state,
+                ComputerConfig(),
+                [],
+                [{"role": "text", "new_text": "Submitted"}],
+                "",
+            )
+        assert blocked.value.code == "blocked"
+        # verify_outcome returns unavailable if EITHER before OR after used local_refresh.
+        fresh_after = replace(BASE, refresh="full:3", elements=(replace(LABEL, name="Submitted NEXT"), BOX, EDIT))
+        assert verify_outcome(CHECKS, local_state, outcome(fresh_after)).checks == ("unavailable",) * 3
+        local_after = replace(fresh_after, local_refresh=local_state.local_refresh, refresh=local_state.refresh)
+        assert verify_outcome(CHECKS, BASE, outcome(local_after)).checks == ("unavailable",) * 3

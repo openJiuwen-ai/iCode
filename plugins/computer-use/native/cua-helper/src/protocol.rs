@@ -159,6 +159,7 @@ impl UiElement {
 #[derive(Debug, Clone, Default)]
 pub struct DesktopState {
     pub refresh: String,
+    pub local_refresh: bool,
     pub platform: String,
     pub display: DisplayInfo,
     pub active_window: Option<WindowInfo>,
@@ -173,7 +174,7 @@ pub struct DesktopState {
 
 impl DesktopState {
     pub fn to_wire_json(&self) -> Value {
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "platform": self.platform,
             "refresh":self.refresh,
             "display": self.display,
@@ -185,7 +186,11 @@ impl DesktopState {
             "observation_notes": self.observation_notes,
             "permission_ok": self.permission_ok,
             "permission_hint": self.permission_hint,
-        })
+        });
+        if self.local_refresh {
+            obj["local_refresh"] = Value::Bool(true);
+        }
+        obj
     }
 }
 
@@ -325,6 +330,8 @@ pub struct ActParams {
     pub semantic_continuation: bool,
     #[serde(default)]
     pub allow_elevated: bool,
+    #[serde(default)]
+    pub require_full_refresh: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -413,5 +420,38 @@ mod delta_tests {
             next.to_wire_json(),
             serde_json::json!({"ref":"e2","from":"e1"})
         );
+    }
+
+    #[test]
+    fn desktop_state_serializes_local_refresh_only_when_true_and_act_params_defaults_full_refresh()
+    {
+        let full = DesktopState {
+            refresh: "full:2".into(),
+            ..Default::default()
+        };
+        let full_wire = full.to_wire_json();
+        assert!(
+            full_wire.get("local_refresh").is_none(),
+            "full refresh must omit local_refresh flag"
+        );
+
+        let local = DesktopState {
+            refresh: "local:1/2 events=1".into(),
+            local_refresh: true,
+            ..Default::default()
+        };
+        let local_wire = local.to_wire_json();
+        assert_eq!(local_wire.get("local_refresh"), Some(&Value::Bool(true)));
+
+        let default_act: ActParams =
+            serde_json::from_value(serde_json::json!({"steps": []})).expect("parse default act");
+        assert!(!default_act.require_full_refresh);
+
+        let strict_act: ActParams = serde_json::from_value(serde_json::json!({
+            "steps": [],
+            "require_full_refresh": true
+        }))
+        .expect("parse strict act");
+        assert!(strict_act.require_full_refresh);
     }
 }

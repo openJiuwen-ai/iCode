@@ -471,6 +471,24 @@ fn adopt_wait_target(last: &mut Option<WindowInfo>, matched: &WindowInfo) -> boo
     switched
 }
 
+// Local refresh skips UIA reads for unchanged static labels, so it must be disabled
+// whenever verification (expect/checkpoint/track_refs) requires a fresh complete sample.
+fn can_attempt_local_refresh(
+    params: &ActParams,
+    stop_reason: &str,
+    warning: &str,
+    baseline_empty: bool,
+    hid_engaged: bool,
+) -> bool {
+    !params.require_full_refresh
+        && params.track_refs.is_empty()
+        && !params.steps.iter().any(|s| s.checkpoint)
+        && stop_reason.is_empty()
+        && warning.is_empty()
+        && !baseline_empty
+        && !hid_engaged
+}
+
 fn refresh_wait_target(hwnd: HWND, fallback: WindowInfo) -> WindowInfo {
     window_info_for_hwnd(hwnd, foreground_hwnd().unwrap_or_default(), false)
         .filter(|live| live.window_id.eq_ignore_ascii_case(&fallback.window_id))
@@ -583,6 +601,7 @@ impl PlatformBackend {
             display: get_display_info(),
             active_window,
             refresh: String::new(),
+            local_refresh: false,
             target_window_id: String::new(),
             windows,
             elements: Vec::new(),
@@ -1617,11 +1636,13 @@ impl DesktopPlatform for PlatformBackend {
                 tracked.push((step.ref_id.clone(), field.clone()));
             }
         }
-        let local = if stop_reason.is_empty()
-            && warning.is_empty()
-            && !baseline.is_empty()
-            && !self.input.is_hid_engaged()
-            && let Some(watch) = self.watch.as_mut()
+        let local = if can_attempt_local_refresh(
+            params,
+            &stop_reason,
+            &warning,
+            baseline.is_empty(),
+            self.input.is_hid_engaged(),
+        ) && let Some(watch) = self.watch.as_mut()
             && let Some(target) = self.last_target_window.as_ref()
             && let Some((hwnd, pid, created)) = parse_window_token(&target.window_id)
             && verify_window_identity(hwnd, pid, created)
@@ -1642,6 +1663,7 @@ impl DesktopPlatform for PlatformBackend {
             state.target_window_id = baseline[0].window_id.clone();
             state.elements = self.view.publish(sample, &state.target_window_id);
             state.refresh = format!("local:{reads}/{} events={hits}", baseline.len());
+            state.local_refresh = true;
             state
         } else {
             let (target_app, target_win) = self
@@ -2805,5 +2827,54 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(renamed.code, "stale_ref");
+    }
+
+    #[test]
+    fn local_refresh_is_skipped_when_require_full_refresh_or_checkpoint_is_set() {
+        let make_params = |require_full_refresh: bool, checkpoint: bool| -> ActParams {
+            serde_json::from_value(serde_json::json!({
+                "steps": [{"op": "click", "ref": "e1", "checkpoint": checkpoint}],
+                "require_full_refresh": require_full_refresh
+            }))
+            .expect("parse ActParams")
+        };
+
+        let plain = make_params(false, false);
+        assert!(can_attempt_local_refresh(&plain, "", "", false, false));
+        assert!(!can_attempt_local_refresh(
+            &plain,
+            "step_failed",
+            "",
+            false,
+            false
+        ));
+        assert!(!can_attempt_local_refresh(&plain, "", "warn", false, false));
+        assert!(!can_attempt_local_refresh(&plain, "", "", true, false));
+        assert!(!can_attempt_local_refresh(&plain, "", "", false, true));
+
+        let full_required = make_params(true, false);
+        assert!(!can_attempt_local_refresh(
+            &full_required,
+            "",
+            "",
+            false,
+            false
+        ));
+
+        let checkpointed = make_params(false, true);
+        assert!(!can_attempt_local_refresh(
+            &checkpointed,
+            "",
+            "",
+            false,
+            false
+        ));
+
+        let tracked: ActParams = serde_json::from_value(serde_json::json!({
+            "steps": [{"op": "click", "ref": "e1"}],
+            "track_refs": ["e1"]
+        }))
+        .expect("parse ActParams");
+        assert!(!can_attempt_local_refresh(&tracked, "", "", false, false));
     }
 }

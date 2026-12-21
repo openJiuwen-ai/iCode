@@ -211,8 +211,13 @@ async def test_lease_rejects_directory_junction_and_release_failure_adds_warning
 
     # Helper disconnecting AFTER act() returns and BEFORE _release_after_act runs MUST also warn and strip dead refs.
     class _DisconnectAfterActDriver(FakeDriver):
-        async def act(self, steps, *, block_system_input=False, track_refs=()):  # type: ignore[override]
-            res = await super().act(steps, block_system_input=block_system_input, track_refs=track_refs)
+        async def act(self, steps, *, block_system_input=False, track_refs=(), require_full_refresh=False):  # type: ignore[override]
+            res = await super().act(
+                steps,
+                block_system_input=block_system_input,
+                track_refs=track_refs,
+                require_full_refresh=require_full_refresh,
+            )
             self._open = False
             if self._on_disconnect is not None:
                 self._on_disconnect()
@@ -250,3 +255,23 @@ async def test_lease_rejects_directory_junction_and_release_failure_adds_warning
     await reg.close(sess_owner.key, drop_takeover=True)
     assert inv_owner.key not in reg._takeovers
     assert sess_owner.key in reg._takeovers
+
+
+async def test_disconnect_after_release_preserves_the_acknowledged_cleanup(tmp_path: Path) -> None:
+    class Driver(FakeDriver):
+        async def release_held_inputs(self) -> None:
+            await super().release_held_inputs()
+            asyncio.get_running_loop().call_soon(self.trigger_disconnect)
+
+    drv = Driver()
+    owner = Owner(("late-eof", "session", ""), "session", 0.0)
+    registry = ComputerRegistry(factory=lambda *_: drv, config=ComputerConfig(lease_dir=str(tmp_path / "lease")))
+    try:
+        outcome = await registry.run(
+            owner, lambda d: d.act([NormalizedStep("wait", timeout_ms=50)]), release_inputs_after=True
+        )
+        assert outcome.steps[0].status == "ok"
+        assert "disconnected after held-input release" in outcome.cleanup_warning
+        assert not outcome.state.elements and registry.peek_state(owner.key) is None
+    finally:
+        await registry.close(owner.key)

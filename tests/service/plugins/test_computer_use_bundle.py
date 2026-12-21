@@ -83,6 +83,10 @@ async def test_computer_bundle_round_trip(tmp_path: Path, explicit_close: bool) 
         close_calls = 0
         starts = 0
 
+        @property
+        def is_connected(self) -> bool:
+            return self.is_open
+
         async def start(self, *, on_disconnect: Any) -> None:
             self.starts += 1
             self.is_open = True

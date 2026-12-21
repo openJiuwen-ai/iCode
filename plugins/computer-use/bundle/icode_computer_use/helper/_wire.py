@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import base64
 import binascii
-from collections.abc import Mapping, Sequence
+import os
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, replace
-from typing import Any, cast, get_args
+from typing import IO, Any, cast, get_args
 
 from ..protocol import (
     ActionOutcome,
@@ -29,6 +30,7 @@ from ..protocol import (
     WindowInfo,
     normalize_window_id,
 )
+from ._win32 import pipe_is_closed
 
 MAX_SCREENSHOT_BYTES = 24 * 1024 * 1024  # 24 MiB decoded PNG ceiling
 
@@ -65,6 +67,68 @@ _DISCONNECT_TOKENS = (
     "winerror 232",
     "failed writing to cua helper: [errno 22]",
 )
+
+
+class FrameTooLargeError(Exception):
+    """Raised when a single JSONL frame exceeds the configured byte ceiling."""
+
+
+def _stream_fileno(stream: IO[bytes]) -> int | None:
+    try:
+        fd = stream.fileno()
+    except OSError, ValueError:
+        return None
+    return fd if isinstance(fd, int) and fd >= 0 else None
+
+
+def iter_jsonl_frames(stream: IO[bytes], *, max_line_bytes: int) -> Iterator[tuple[bytes, bool]]:
+    """Yield ``(line_bytes, eof_after_line)`` frames from *stream*, bounding each line to *max_line_bytes*.
+
+    For real OS pipe fds, reads directly via ``os.read(fd, 65536)`` into an explicit ``bytearray``
+    so no hidden reader buffer can mask unread bytes, and calls ``pipe_is_closed(stream)`` ONLY on
+    this sole reader thread after extracting a complete frame when the buffer is empty (never while
+    a synchronous ``ReadFile`` is active on the handle). Falls back to ``stream.readline()`` for
+    in-memory mock streams that lack an OS file descriptor.
+    """
+    if stream.closed:
+        return
+    fd = _stream_fileno(stream)
+    if fd is None:
+        while True:
+            line = stream.readline(max_line_bytes + 1)
+            if not line:
+                return
+            if len(line) > max_line_bytes or (not line.endswith(b"\n") and len(line) >= max_line_bytes):
+                raise FrameTooLargeError
+            yield line, False
+
+    buf = bytearray()
+    scan_from = 0
+    while True:
+        nl = buf.find(b"\n", scan_from)
+        if nl != -1:
+            line_len = nl + 1
+            if line_len > max_line_bytes:
+                raise FrameTooLargeError
+            line = bytes(buf[:line_len])
+            del buf[:line_len]
+            scan_from = 0
+            eof_now = not buf and pipe_is_closed(stream)
+            yield line, eof_now
+            if eof_now:
+                return
+            continue
+        if len(buf) >= max_line_bytes:
+            raise FrameTooLargeError
+        scan_from = len(buf)
+        chunk = os.read(fd, min(65536, max_line_bytes - len(buf) + 1))
+        if not chunk:
+            if buf:
+                line = bytes(buf)
+                buf.clear()
+                yield line, True
+            return
+        buf.extend(chunk)
 
 
 def is_disconnect_error(message: str) -> bool:
@@ -299,6 +363,8 @@ def parse_state(raw: Any, *, baseline: DesktopState | None = None) -> DesktopSta
     elements = tuple(items)
     notes = tuple(str(n) for n in raw.get("observation_notes", ()) if n)
     targets = {e.window_id for e in elements}
+    refresh = str(raw.get("refresh", ""))
+    local_refresh = bool(raw.get("local_refresh", False)) or refresh.startswith("local:")
     return DesktopState(
         target_window_id=str(raw.get("target_window_id") or (targets.pop() if len(targets) == 1 else "")),
         platform=str(raw.get("platform", "")),
@@ -306,7 +372,8 @@ def parse_state(raw: Any, *, baseline: DesktopState | None = None) -> DesktopSta
         active_window=active,
         windows=windows,
         elements=elements,
-        refresh=str(raw.get("refresh", "")),
+        refresh=refresh,
+        local_refresh=local_refresh,
         delta_from=baseline.view_id if baseline and reused else "",
         reused=reused,
         truncated_elements=int(raw.get("truncated_elements", 0)),
