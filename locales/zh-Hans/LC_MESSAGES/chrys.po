@@ -148,6 +148,42 @@ msgstr "自动加载的记忆内容已在词元上限处截断。已加载 {load
 msgid "builder.protected_chat_options_stripped"
 msgstr "已移除受保护的 Chat 选项键：{keys}。这些键不能再在配置文件 YAML 中设置，因为它们会绕过上下文准入。该处不支持可复用提示词和配置文件固定的续接 ID；store: true 仅启用自动管理的 Responses 续接。"
 
+#. English: Skill '{target}' has conflicting disable-model-invocation keys;
+#. skipping skill.
+#. chrys-meta={"fingerprint":"8c3e21a393f012d3a81559e5df047ae95a031a3105c2e74e7588ab6b187660f3","multiline":false,"placeholders":["target"]}
+#: src/chrys/service/skills/adapter.py
+msgid "builder.skill_invalid_switch_conflict"
+msgstr "Skill '{target}' 存在冲突的 disable-model-invocation 字段，已跳过该 Skill。"
+
+#. English: Skill '{target}' ({source}) has an invalid disable-model-invocation
+#. value; treating as true (hidden from automatic matching, still invocable by
+#. name).
+#. chrys-meta={"fingerprint":"4cf7e256715ab5fd9e1bbda8369b614913c84aaceb2db599f6aeed8696971b20","multiline":false,"placeholders":["source","target"]}
+#: src/chrys/service/skills/adapter.py
+msgid "builder.skill_invalid_switch_file"
+msgstr "Skill '{target}'（{source}）的 disable-model-invocation 值无效，已按 true 处理（从自动匹配目录隐藏，仍可点名调用）。"
+
+#. English: Skill '{target}' failed to load — conflicting
+#. disable-model-invocation keys ({source}).
+#. chrys-meta={"fingerprint":"e10e153e2bd3f2ece18a39cac7919b0ea2cc372d81645c99b3b97d4adf07eecc","multiline":false,"placeholders":["source","target"]}
+#: src/chrys/service/skills/loader.py
+msgid "builder.skill_invalid_switch_file_conflict"
+msgstr "Skill '{target}'（{source}）加载失败：存在冲突的 disable-model-invocation 字段。"
+
+#. English: Skill '{target}' failed to load — malformed
+#. disable-model-invocation value ({source}).
+#. chrys-meta={"fingerprint":"d0c7e55e90afd0b2ee40632a4cc7ee01a7df295c5acdf0404037e358d81a7c46","multiline":false,"placeholders":["source","target"]}
+#: src/chrys/service/skills/loader.py
+msgid "builder.skill_invalid_switch_file_malformed"
+msgstr "Skill '{target}'（{source}）加载失败：disable-model-invocation 值格式错误，无法解析。"
+
+#. English: Skill '{target}' has an invalid disable-model-invocation value;
+#. treating as true (hidden from automatic matching, still invocable by name).
+#. chrys-meta={"fingerprint":"50aa06ddaee23b99a839062565946e7e4ad682a3fe5860ff39263ce78f609c51","multiline":false,"placeholders":["target"]}
+#: src/chrys/service/skills/adapter.py
+msgid "builder.skill_invalid_switch_managed"
+msgstr "Skill '{target}' 的 disable-model-invocation 值无效，已按 true 处理（从自动匹配目录隐藏，仍可点名调用）。"
+
 #. English: Agent {agent} starts without its web tools: {reason}
 #. chrys-meta={"fingerprint":"f46183a2ff19ece59e3ce3ca28c4b38e7d36a9ca513bff3f1ca3fbf018df26f8","multiline":false,"placeholders":["agent","reason"]}
 #: src/chrys/service/tools/builtins/web/build.py

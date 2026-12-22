@@ -380,6 +380,15 @@ def test_opencode_and_claude_code_style_files_load_unchanged(config_dir: Path, t
     assert commands["fix-issue"].template == "Fix issue #$1 with priority $2."
 
 
+def test_tolerant_shortcut_preserves_multiline_targets(config_dir: Path) -> None:
+    _write(
+        config_dir / "shortcuts" / "pair.md",
+        "---\nagent:\n  Beta\nmodel:\n  mock-fast\nargument-hint: [a] [b]\n---\nReview it\n",
+    )
+    command = _by_name(load_prompt_shortcuts(config_dir=config_dir, workspace=None))["pair"]
+    assert (command.agent, command.model) == ("Beta", "mock-fast")
+
+
 def _sources_view(sources: list[tuple[Path, list[PromptShortcut]]]) -> list[tuple[Path, list[str]]]:
     return [(folder.resolve(), [command.name for command in found]) for folder, found in sources]
 

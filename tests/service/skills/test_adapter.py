@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 from dataclasses import replace
 from html import escape as xml_escape
@@ -20,9 +22,11 @@ from unittest.mock import create_autospec
 
 import pytest
 
+from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
+from chrys.foundation.tool_approval import declares_requires_approval
 from chrys.service.profiles.agents.loader import load_profile_from_yaml
 from chrys.service.profiles.agents.schema import SkillConfig, SkillResourceConfig, SkillsConfig, SkillScriptConfig
 from chrys.service.skills import provider
@@ -31,7 +35,7 @@ from chrys.service.skills.adapter import (
     _build_inline_skill,
     create_skills_provider,
 )
-from chrys.service.skills.constants import RUN_SKILL_SCRIPT_TOOL_NAME
+from chrys.service.skills.constants import EMPTY_SKILL_CATALOG, RUN_SKILL_SCRIPT_TOOL_NAME
 from chrys.service.skills.model import Skill, SkillResource
 from chrys.service.skills.provider import (
     ChrysSkillsProvider,
@@ -243,6 +247,427 @@ Use the skill.
     assert details[skill_name].description == expected_description
 
 
+def _write_review_skill(folder: Path, value: str) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "SKILL.md").write_text(
+        f"---\nname: review\ndescription: Check code\ndisable-model-invocation: {value}\n---\nFile instructions.",
+        encoding="utf-8",
+    )
+
+
+def _write_skill_file(folder: Path, description: str) -> None:
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(
+        f"---\nname: {folder.name}\ndescription: {description}\n---\nFile instructions.",
+        encoding="utf-8",
+    )
+
+
+def _write_skill_fields(folder: Path, fields: str) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "SKILL.md").write_text(
+        f"---\nname: {folder.name}\ndescription: Check code\n{fields}\n---\nFile instructions.",
+        encoding="utf-8",
+    )
+
+
+async def test_manual_skill_refresh_keeps_runtime_details_and_file_priority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_auto_skill_dirs(tmp_path, monkeypatch)
+    folder = tmp_path / "review"
+    await asyncio.to_thread(_write_review_skill, folder, "true")
+    config = SkillsConfig(
+        paths=[str(tmp_path)],
+        inline=[
+            SkillConfig(name="review", description="Shadowed", instructions="Inline instructions."),
+            SkillConfig(name="lint", description="Find errors", instructions="Lint."),
+        ],
+    )
+    provider, warnings = await create_skills_provider(config)
+    assert provider is not None
+    assert warnings == []
+    assert provider.skill_names() == ["review", "lint"]
+    assert provider.skill_sources()[str(folder)] == ["review"]
+    assert provider.skill_details()[0].description == "Check code"
+    catalog = provider.render_catalog_reminder()
+    assert "<name>lint</name>" in catalog
+    assert "review" not in catalog
+    assert "Check code" not in catalog
+    assert "Shadowed" not in catalog
+
+    await asyncio.to_thread(_write_review_skill, folder, "false")
+    assert await provider.refresh_context() == []
+    assert "<name>review</name>" in provider.render_catalog_reminder()
+
+    await asyncio.to_thread(_write_review_skill, folder, "true")
+    staged = await provider.stage_context_refresh()
+    assert staged.render_catalog_reminder() == catalog
+    assert staged.skill_details() == provider.skill_details()
+    assert "<name>review</name>" in provider.render_catalog_reminder()
+    assert provider.commit_context_refresh(staged) == []
+    assert provider.render_catalog_reminder() == catalog
+
+
+def _isolated_skills_config(*roots: Path) -> SkillsConfig:
+    return SkillsConfig(
+        paths=[str(root) for root in roots],
+        auto_load_user_agents_skills=False,
+        auto_load_cwd_agents_skills=False,
+    )
+
+
+async def test_invalid_disable_model_invocation_degrades_to_hidden_with_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _isolate_auto_skill_dirs(tmp_path, monkeypatch)
+    folder = tmp_path / "review"
+    await asyncio.to_thread(_write_review_skill, folder, "typo")
+    await asyncio.to_thread((folder / "guide.md").write_text, "Manual resource.\n", encoding="utf-8")
+    await asyncio.to_thread((folder / "scripts").mkdir)
+    await asyncio.to_thread((folder / "scripts" / "run.py").write_text, "print('manual-ok')\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="chrys.service.skills.adapter"):
+        provider, warnings = await create_skills_provider(_isolated_skills_config(tmp_path))
+    assert provider is not None
+    message = (
+        f"Skill 'review' ({folder / 'SKILL.md'}) has an invalid disable-model-invocation value; "
+        "treating as true (hidden from automatic matching, still invocable by name)."
+    )
+    assert [(warning.code, warning.message) for warning in warnings] == [("invalid_skill_switch", message)]
+    assert [record.getMessage() for record in caplog.records if record.name == "chrys.service.skills.adapter"] == [
+        message
+    ]
+    display_message = warnings[0].display_message
+    assert display_message is not None
+    assert format_message(display_message) == message
+    assert provider.skill_names() == ["review"]
+    assert provider.skill_details()[0].name == "review"
+    assert provider.render_catalog_reminder() == EMPTY_SKILL_CATALOG
+    assert "File instructions." in await provider._load_skill(provider._skills, "review")
+    assert "Manual resource." in await provider._read_skill_resource(provider._skills, "review", "guide.md")
+    assert "manual-ok" in await provider._run_skill_script_chrys(provider._skills, "review", "scripts/run.py")
+    declared = {tool.name: declares_requires_approval(tool) for tool in provider._chrys_tools}
+    assert declared == {"load_skill": False, "read_skill_resource": False, "run_skill_script": True}
+
+
+async def test_invalid_switch_warning_is_not_repeated_on_refresh_and_follows_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _isolate_auto_skill_dirs(tmp_path, monkeypatch)
+    folder = tmp_path / "review"
+    await asyncio.to_thread(_write_review_skill, folder, "typo")
+    provider, warnings = await create_skills_provider(_isolated_skills_config(tmp_path))
+    assert provider is not None and len(warnings) == 1
+    assert "review" not in provider.render_catalog_reminder()
+    caplog.clear()
+
+    with caplog.at_level(logging.WARNING, logger="chrys.service.skills.adapter"):
+        assert await provider.refresh_context() == []
+        assert await asyncio.to_thread(_write_review_skill, folder, "false") is None
+        assert await provider.refresh_context() == []
+    assert "<name>review</name>" in provider.render_catalog_reminder()
+    await asyncio.to_thread(_write_review_skill, folder, "true")
+    assert await provider.refresh_context() == []
+    assert "review" not in provider.render_catalog_reminder()
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize(
+    ("description", "fields", "reason"),
+    [
+        (
+            "Check code",
+            "disable-model-invocation: true\nDisable-Model-Invocation: false",
+            "conflicting disable-model-invocation keys",
+        ),
+        (
+            "Check code: find issues",
+            "disable-model-invocation: true\ndisable-model-invocation: false",
+            "conflicting disable-model-invocation keys",
+        ),
+        ("Check code", "disable-model-invocation: [broken", "malformed disable-model-invocation value"),
+    ],
+    ids=["yaml-conflict", "fallback-conflict", "malformed"],
+)
+async def test_invocation_switch_failures_skip_skill_with_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    description: str,
+    fields: str,
+    reason: str,
+) -> None:
+    _isolate_auto_skill_dirs(tmp_path, monkeypatch)
+    folder = tmp_path / "review"
+    folder.mkdir()
+    await asyncio.to_thread(
+        (folder / "SKILL.md").write_text,
+        f"---\nname: review\ndescription: {description}\n{fields}\n---\nFile instructions.",
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.WARNING, logger="chrys.service.skills.adapter"):
+        provider, warnings = await create_skills_provider(_isolated_skills_config(tmp_path))
+    assert provider is not None
+    message = f"Skill 'review' failed to load — {reason} ({folder / 'SKILL.md'})."
+    assert [(warning.code, warning.message) for warning in warnings] == [("skill_load_error", message)]
+    display_message = warnings[0].display_message
+    assert display_message is not None
+    assert format_message(display_message) == message
+    logged = [record.getMessage() for record in caplog.records if record.name == "chrys.service.skills.adapter"]
+    assert logged == [message]
+    assert provider.skill_names() == []
+
+
+async def test_refresh_reports_localized_invocation_switch_failure_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _isolate_auto_skill_dirs(tmp_path, monkeypatch)
+    root = tmp_path / "skills"
+    root.mkdir()
+    provider, warnings = await create_skills_provider(_isolated_skills_config(root))
+    assert provider is not None
+    assert warnings == []
+    folder = root / "late"
+    folder.mkdir()
+    await asyncio.to_thread(
+        (folder / "SKILL.md").write_text,
+        "---\nname: late\ndescription: Late\ndisable-model-invocation: [broken\n---\nBody.",
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.WARNING, logger="chrys.service.skills.adapter"):
+        refresh_warnings = await provider.refresh_context()
+    message = f"Skill 'late' failed to load — malformed disable-model-invocation value ({folder / 'SKILL.md'})."
+    assert [(warning.code, warning.message) for warning in refresh_warnings] == [("skill_load_error", message)]
+    display_message = refresh_warnings[0].display_message
+    assert display_message is not None
+    assert format_message(display_message) == message
+
+    def adapter_logs() -> list[str]:
+        return [record.getMessage() for record in caplog.records if record.name == "chrys.service.skills.adapter"]
+
+    assert adapter_logs() == [message]
+    assert await provider.refresh_context() == []
+    assert adapter_logs() == [message]
+
+
+@pytest.mark.parametrize(
+    ("first_fields", "first_reason", "second_fields", "second_reason"),
+    [
+        (
+            "disable-model-invocation: true\nDisable-Model-Invocation: false",
+            "conflicting disable-model-invocation keys",
+            "disable-model-invocation: [broken",
+            "malformed disable-model-invocation value",
+        ),
+        (
+            "disable-model-invocation: [broken",
+            "malformed disable-model-invocation value",
+            "disable-model-invocation: true\nDisable-Model-Invocation: false",
+            "conflicting disable-model-invocation keys",
+        ),
+    ],
+    ids=["conflict-to-malformed", "malformed-to-conflict"],
+)
+async def test_committed_switch_failure_changes_category_warns_again(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    first_fields: str,
+    first_reason: str,
+    second_fields: str,
+    second_reason: str,
+) -> None:
+    _isolate_auto_skill_dirs(tmp_path, monkeypatch)
+    root = tmp_path / "skills"
+    root.mkdir()
+    provider, warnings = await create_skills_provider(_isolated_skills_config(root))
+    assert provider is not None and warnings == []
+    folder = root / "review"
+
+    def message(reason: str) -> str:
+        return f"Skill 'review' failed to load — {reason} ({folder / 'SKILL.md'})."
+
+    def adapter_logs() -> list[str]:
+        return [record.getMessage() for record in caplog.records if record.name == "chrys.service.skills.adapter"]
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="chrys.service.skills.adapter"):
+        await asyncio.to_thread(_write_skill_fields, folder, first_fields)
+        first = await provider.refresh_context()
+        first_message = message(first_reason)
+        assert [(warning.code, warning.message) for warning in first] == [("skill_load_error", first_message)]
+        assert first[0].display_message is not None
+        assert format_message(first[0].display_message) == first_message
+        assert adapter_logs() == [first_message]
+
+        await asyncio.to_thread(_write_skill_fields, folder, second_fields)
+        second = await provider.refresh_context()
+        second_message = message(second_reason)
+        assert [(warning.code, warning.message) for warning in second] == [("skill_load_error", second_message)]
+        assert second[0].display_message is not None
+        assert format_message(second[0].display_message) == second_message
+        assert adapter_logs() == [first_message, second_message]
+
+        assert await provider.refresh_context() == []
+        assert adapter_logs() == [first_message, second_message]
+
+        await asyncio.to_thread(_write_skill_fields, folder, "disable-model-invocation: false")
+        assert await provider.refresh_context() == []
+        assert provider.skill_names() == ["review"]
+        await asyncio.to_thread(_write_skill_fields, folder, first_fields)
+        assert await provider.refresh_context() == []
+        assert provider.skill_names() == []
+        assert adapter_logs() == [first_message, second_message]
+
+
+async def test_general_load_failure_category_stays_unified_and_independent_of_invalid_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _isolate_auto_skill_dirs(tmp_path, monkeypatch)
+    root = tmp_path / "skills"
+    root.mkdir()
+    provider, warnings = await create_skills_provider(_isolated_skills_config(root))
+    assert provider is not None and warnings == []
+    folder = root / "review"
+
+    def write_skill(content: str) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "SKILL.md").write_text(content, encoding="utf-8")
+
+    def adapter_logs() -> list[str]:
+        return [record.getMessage() for record in caplog.records if record.name == "chrys.service.skills.adapter"]
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="chrys.service.skills.adapter"):
+        await asyncio.to_thread(write_skill, "---\nname: review\n---\nBody.")
+        first = await provider.refresh_context()
+        assert [warning.code for warning in first] == ["skill_load_error"]
+        assert first[0].display_message is None
+        assert adapter_logs() == [first[0].message]
+
+        await asyncio.to_thread(write_skill, "---\nname: other\ndescription: Check code\n---\nBody.")
+        assert await provider.refresh_context() == []
+        assert adapter_logs() == [first[0].message]
+
+        await asyncio.to_thread(
+            write_skill, "---\nname: review\ndescription: Check code\ndisable-model-invocation: typo\n---\nBody."
+        )
+        degraded = await provider.refresh_context()
+        assert [warning.code for warning in degraded] == ["invalid_skill_switch"]
+        assert degraded[0].display_message is not None
+        assert format_message(degraded[0].display_message) == degraded[0].message
+        assert adapter_logs() == [first[0].message, degraded[0].message]
+        assert provider.skill_names() == ["review"]
+
+
+async def test_invalid_switch_warning_does_not_suppress_later_load_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_auto_skill_dirs(tmp_path, monkeypatch)
+    folder = tmp_path / "review"
+    await asyncio.to_thread(_write_review_skill, folder, "typo")
+    provider, warnings = await create_skills_provider(_isolated_skills_config(tmp_path))
+    assert provider is not None
+    assert [warning.code for warning in warnings] == ["invalid_skill_switch"]
+    await asyncio.to_thread(
+        (folder / "SKILL.md").write_text,
+        "---\nname: other\ndescription: Check code\n---\nFile instructions.",
+        encoding="utf-8",
+    )
+    refresh_warnings = await provider.refresh_context()
+    assert [(warning.code, "does not match" in warning.message) for warning in refresh_warnings] == [
+        ("skill_load_error", True)
+    ]
+    assert refresh_warnings[0].display_message is None
+    assert provider.skill_names() == []
+
+
+async def test_invalid_switch_on_higher_priority_file_skill_shadows_visible_duplicate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_auto_skill_dirs(tmp_path, monkeypatch)
+    first, second = tmp_path / "first", tmp_path / "second"
+    await asyncio.to_thread(_write_review_skill, first / "review", "typo")
+    await asyncio.to_thread(_write_skill_file, second / "review", "Second description")
+    provider, warnings = await create_skills_provider(_isolated_skills_config(first, second))
+    assert provider is not None
+    assert len(warnings) == 1 and str(first / "review" / "SKILL.md") in warnings[0].message
+    assert provider.skill_names() == ["review"]
+    assert provider.skill_details()[0].description == "Check code"
+    assert "review" not in provider.render_catalog_reminder()
+
+
+async def test_discarded_staged_invalid_switch_neither_warns_nor_claims_dedupe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _isolate_auto_skill_dirs(tmp_path, monkeypatch)
+    root = tmp_path / "skills"
+    root.mkdir()
+    provider, warnings = await create_skills_provider(_isolated_skills_config(root))
+    assert provider is not None and warnings == []
+    folder = root / "review"
+    await asyncio.to_thread(_write_review_skill, folder, "typo")
+    caplog.clear()
+
+    with caplog.at_level(logging.WARNING, logger="chrys.service.skills.adapter"):
+        staged = await provider.stage_context_refresh()
+        assert staged.warnings == []
+        assert staged.skill_names() == ["review"]
+        assert provider.skill_names() == []
+        await asyncio.to_thread(_write_review_skill, folder, "false")
+        assert await provider.refresh_context() == []
+        assert "<name>review</name>" in provider.render_catalog_reminder()
+        assert caplog.records == []
+        await asyncio.to_thread(_write_review_skill, folder, "typo")
+        warned = await provider.refresh_context()
+        assert [warning.code for warning in warned] == ["invalid_skill_switch"]
+        assert "treating as true" in warned[0].message
+        assert [record.getMessage() for record in caplog.records if record.name == "chrys.service.skills.adapter"] == [
+            warned[0].message
+        ]
+
+
+async def test_reverse_committed_staged_refreshes_report_only_their_own_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _isolate_auto_skill_dirs(tmp_path, monkeypatch)
+    root = tmp_path / "skills"
+    root.mkdir()
+    provider, warnings = await create_skills_provider(_isolated_skills_config(root))
+    assert provider is not None and warnings == []
+    one, two = root / "one", root / "two"
+    await asyncio.to_thread(_write_skill_fields, one, "disable-model-invocation: true\nDisable-Model-Invocation: false")
+    await asyncio.to_thread(_write_skill_fields, two, "disable-model-invocation: false")
+    caplog.clear()
+
+    with caplog.at_level(logging.WARNING, logger="chrys.service.skills.adapter"):
+        staged_one = await provider.stage_context_refresh()
+        await asyncio.to_thread(_write_skill_fields, one, "disable-model-invocation: false")
+        await asyncio.to_thread(_write_skill_fields, two, "disable-model-invocation: [broken")
+        staged_two = await provider.stage_context_refresh()
+        adapter_logs = [
+            record.getMessage() for record in caplog.records if record.name == "chrys.service.skills.adapter"
+        ]
+        assert adapter_logs == []
+        assert provider.skill_names() == []
+
+        one_message = f"Skill 'one' failed to load — conflicting disable-model-invocation keys ({one / 'SKILL.md'})."
+        two_message = f"Skill 'two' failed to load — malformed disable-model-invocation value ({two / 'SKILL.md'})."
+        assert [(w.code, w.message) for w in provider.commit_context_refresh(staged_two)] == [
+            ("skill_load_error", two_message)
+        ]
+        assert provider.skill_names() == ["one"]
+        assert provider.commit_context_refresh(staged_two) == []
+        assert [(w.code, w.message) for w in provider.commit_context_refresh(staged_one)] == [
+            ("skill_load_error", one_message)
+        ]
+        assert provider.skill_names() == ["two"]
+        assert [record.getMessage() for record in caplog.records if record.name == "chrys.service.skills.adapter"] == [
+            two_message,
+            one_message,
+        ]
+
+
 async def test_create_provider_returns_empty_provider_when_empty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -257,7 +682,7 @@ async def test_create_provider_returns_empty_provider_when_empty(
     assert provider.skill_names() == []
     catalog = provider.render_catalog_reminder()
     assert catalog.startswith("<available_skills>")
-    assert "No runtime skills are available for the current agent and workspace." in catalog
+    assert "No skills are available for automatic matching." in catalog
     assert [tool.name for tool in provider._chrys_tools] == [
         "load_skill",
         "read_skill_resource",
@@ -1347,7 +1772,7 @@ async def test_refresh_context_discovers_skill_added_after_provider_creation(
     assert provider is not None
     assert warnings == []
     assert provider.skill_names() == []
-    assert "No runtime skills are available for the current agent and workspace." in provider.render_catalog_reminder()
+    assert "No skills are available for automatic matching." in provider.render_catalog_reminder()
     instructions_before = provider._static_instructions
 
     skill_dir = root / "demo"

@@ -42,6 +42,7 @@ from chrys.kernel import ContextProvider, FunctionTool
 from chrys.service.skills.constants import (
     DEFAULT_RESOURCE_MAX_TOKENS,
     DEFAULT_SCRIPT_RESULT_MAX_TOKENS,
+    EMPTY_SKILL_CATALOG,
     RUN_SKILL_SCRIPT_TOOL_NAME,
 )
 from chrys.service.skills.loader import checked_skill_resource_path
@@ -52,7 +53,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from chrys.foundation.models.plugins import ManagedComponentPin
-    from chrys.service.skills.model import SkillProviderWarning, SkillScriptRunner
+    from chrys.service.skills.model import SkillLoadFailure, SkillProviderWarning, SkillScriptRunner
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +96,7 @@ class StagedSkillRefresh:
 
     skills: list[Skill]
     warnings: list[SkillProviderWarning] = field(default_factory=list)
+    failures: list[SkillLoadFailure] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         # Fix each staged skill's revision at staging time — before any tool
@@ -222,14 +224,13 @@ def _warm_skill_revisions(skills: Sequence[Skill]) -> None:
 
 
 def _render_catalog_block(skills: Sequence[Skill]) -> str:
-    """Render the volatile runtime skill catalog for system reminders."""
-    lines: list[str] = []
-    lines.append("<available_skills>")
-    if not skills:
-        lines.append("  <none>No runtime skills are available for the current agent and workspace.</none>")
-        lines.append("</available_skills>")
-        return "\n".join(lines)
-    for skill in sorted(skills, key=lambda s: s.model_name):
+    """Render skills eligible for automatic matching without changing name lookup."""
+    visible = sorted((s for s in skills if not s.disable_model_invocation), key=lambda s: s.model_name)
+    if not visible:
+        return EMPTY_SKILL_CATALOG
+
+    lines = ["<available_skills>"]
+    for skill in visible:
         skill_dir = _catalog_skill_dir(skill)
         lines.append("  <skill>")
         lines.append(f"    <name>{xml_escape(skill.model_name)}</name>")
@@ -355,21 +356,22 @@ class ChrysSkillsProvider(ContextProvider):
 
     def __init__(
         self,
-        load_skills: Callable[[], Awaitable[Sequence[Skill]]],
+        load_skills: Callable[[], Awaitable[Sequence[Skill] | StagedSkillRefresh]],
         *,
         instruction_template: str | None = None,
         disable_caching: bool = False,
         source_id: str | None = None,
         script_runner: SkillScriptRunner | None = None,
-        warning_drain: Callable[[], list[SkillProviderWarning]] | None = None,
-        include_managed: bool = False,
+        warning_recorder: Callable[[StagedSkillRefresh], list[SkillProviderWarning]] | None = None,
+        managed_pins: tuple[ManagedComponentPin, ...] | None = None,
     ) -> None:
         """Initialize the chrys provider.
 
         Args:
-            load_skills: Async callable performing skill discovery; invoked
-                once eagerly via :meth:`initialize` and again on every
-                :meth:`refresh_context`.
+            load_skills: Async callable performing skill discovery, returning
+                either the skills or a staged refresh carrying discovery
+                failures; invoked once eagerly via :meth:`initialize` and
+                again on every :meth:`refresh_context`.
             instruction_template: Custom static system-prompt template. When
                 runner instructions should be embedded, it must contain
                 ``{runner_instructions}``.
@@ -380,17 +382,18 @@ class ChrysSkillsProvider(ContextProvider):
             script_runner: chrys :class:`SubprocessScriptRunner` instance,
                 called with chrys's full ``args``/``arguments``/``cwd``
                 signature for file-based scripts.
-            warning_drain: Optional callback that returns newly accumulated
-                non-fatal discovery warnings after a refresh.
-            include_managed: Track the managed selection even when discovery returned no skills.
+            warning_recorder: Optional callback invoked when a discovered
+                snapshot is installed; returns non-fatal discovery warnings
+                for that snapshot only.
+            managed_pins: Complete authorized selection captured at build time.
         """
         super().__init__(source_id or self.DEFAULT_SOURCE_ID)
         self._load_skills = load_skills
         self._instruction_template = instruction_template
         self._disable_caching = disable_caching
         self._chrys_runner = script_runner
-        self._warning_drain = warning_drain
-        self._include_managed = include_managed
+        self._warning_recorder = warning_recorder
+        self._managed_pins = managed_pins
         self._skills: list[Skill] = []
         self._loaded = False
         self._static_instructions = _create_static_instructions(prompt_template=instruction_template)
@@ -405,30 +408,21 @@ class ChrysSkillsProvider(ContextProvider):
     # Discovery and cached-skill accessors                                #
     # ------------------------------------------------------------------ #
 
-    async def _reload(self) -> None:
-        """Re-run discovery; on failure the previous skill list is retained."""
-        skills = list(await self._load_skills())
-        _warm_skill_revisions(skills)
-        self._skills = skills
-        self._loaded = True
-
-    async def initialize(self, *, initial_skills: Sequence[Skill] | None = None) -> None:
+    async def initialize(self, *, initial: StagedSkillRefresh | None = None) -> list[SkillProviderWarning]:
         """Run first discovery so synchronous accessors are populated.
 
         ``create_skills_provider`` always calls this before returning, so
         chrys callers reading :meth:`skill_names` / :meth:`skill_sources` /
         :meth:`skill_details` synchronously see the full list at startup.
-        A build may provide its private copy of an initial file snapshot;
-        later refreshes always use the independent ``load_skills`` callback.
+        A build may provide its private staged snapshot for the initial file
+        discovery; later refreshes always use the independent ``load_skills``
+        callback. Only the snapshot installed by this call records warnings.
         """
-        if not self._loaded:
-            if initial_skills is None:
-                await self._reload()
-            else:
-                skills = list(initial_skills)
-                _warm_skill_revisions(skills)
-                self._skills = skills
-                self._loaded = True
+        if self._loaded:
+            return []
+        if initial is None:
+            return await self.refresh_context()
+        return self.commit_context_refresh(initial)
 
     def skill_names(self) -> list[str]:
         """Return loaded skill names in source order."""
@@ -436,9 +430,7 @@ class ChrysSkillsProvider(ContextProvider):
 
     def managed_pins(self) -> tuple[ManagedComponentPin, ...] | None:
         """Return this build's selection, or None when managed discovery is disabled."""
-        if not self._include_managed:
-            return None
-        return tuple(skill.plugin_pin for skill in self._skills if skill.plugin_pin is not None)
+        return self._managed_pins
 
     def skill_sources(self) -> dict[str, list[str]]:
         """Return loaded skill names grouped by their source directory."""
@@ -468,15 +460,17 @@ class ChrysSkillsProvider(ContextProvider):
 
     async def stage_context_refresh(self) -> StagedSkillRefresh:
         """Discover skills without mutating the live provider cache."""
-        skills = list(await self._load_skills())
-        return StagedSkillRefresh(skills=skills)
+        loaded = await self._load_skills()
+        if isinstance(loaded, StagedSkillRefresh):
+            return loaded
+        return StagedSkillRefresh(skills=list(loaded))
 
     def commit_context_refresh(self, staged: StagedSkillRefresh) -> list[SkillProviderWarning]:
         """Commit a staged runtime skill refresh to the provider cache."""
         self._skills = list(staged.skills)
         self._loaded = True
-        warnings = [] if self._warning_drain is None else self._warning_drain()
-        return [*staged.warnings, *warnings]
+        recorded = [] if self._warning_recorder is None else self._warning_recorder(staged)
+        return [*staged.warnings, *recorded]
 
     def render_catalog_reminder(self) -> str:
         """Return the current runtime skill catalog for a system reminder."""
@@ -500,7 +494,7 @@ class ChrysSkillsProvider(ContextProvider):
     ) -> None:
         """Inject stable skill instructions/tools even when no skills exist."""
         if self._disable_caching or not self._loaded:
-            await self._reload()
+            await self.refresh_context()
 
         if self._static_instructions:
             context.extend_instructions(self.source_id, self._static_instructions)

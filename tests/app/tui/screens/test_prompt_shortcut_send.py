@@ -1425,16 +1425,35 @@ async def test_a_shortcuts_draft_that_names_a_command_runs_it_as_typed_text_woul
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    "frontmatter",
+    [f"agent: {BETA}\nmodel: {FAST_MODEL}", f"agent:\n  {BETA}\nmodel:\n  {FAST_MODEL}\nargument-hint: [a] [b]"],
+    ids=["single-line", "multiline"],
+)
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_the_switch_goes_live_before_the_message_and_its_marker_sits_above_it(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    agent_engine: AgentEngineFactory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    frontmatter: str,
 ) -> None:
-    write_shortcut("zzfast", f"---\nagent: {BETA}\nmodel: {FAST_MODEL}\n---\nReview this")
+    await asyncio.to_thread(write_shortcut, "zzfast", f"---\n{frontmatter}\n---\nReview this")
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         main, pilot, seen = session.main, session.pilot, session.seen
         await send_plain(session, "hello")
         await turn_finished(session)
         await expand_shortcut(session, "zzfast")
+        await wait_for(
+            lambda: (
+                (state := card_state(main)) is not None
+                and state.agent is not None
+                and state.agent.value == BETA
+                and state.model is not None
+                and state.model.value == FAST_MODEL
+            ),
+            pilot=pilot,
+            description="the shortcut's switch card shown",
+        )
         loads_before = len(seen.of(ev.AgentLoadStarted))
 
         await pilot.press("enter")
@@ -1463,6 +1482,13 @@ async def test_the_switch_goes_live_before_the_message_and_its_marker_sits_above
         ]
         assert len(loads) == 1
         assert session.builds.profiles[-1] == FAST_MODEL
+        profile = session.engine.session.agent_profile
+        assert profile is not None
+        assert profile.name == BETA
+        active = session.engine.current.manifest.active_profile
+        assert active is not None
+        assert active.id == FAST_MODEL
+        assert session.engine.settings_handle.session_model == FAST_MODEL
         await wait_for(
             lambda: profile_tag(main) == BETA and model_tag(main) == MODEL_NAMES[FAST_MODEL],
             pilot=pilot,

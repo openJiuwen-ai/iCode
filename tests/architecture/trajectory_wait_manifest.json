@@ -2963,7 +2963,7 @@
     },
     "chrys.orchestration.skill_warnings": {
       "publish_skill_warnings": [
-        ["awaitable", "await bus.publish(Warning(code=warning.code, message=warning.message, session_id=session_id))", "unresolved"]
+        ["awaitable", "await bus.publish(Warning(request_id=request_id, code=warning.code, message=warning.message, display_message=warning.display_message, session_id=session_id))", "unresolved"]
       ]
     },
     "chrys.orchestration.sub_agents.acp_policy": {
@@ -3442,6 +3442,7 @@
         ["thread_pool", "await asyncio.to_thread(ConfirmationLedger, ledger_path(config_dir))", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(plugin_source_is_current, source, config_dir, workdir)", "unresolved"],
         ["awaitable", "await admitted.prepare_plugins(str(workdir), settings)", "unresolved"],
+        ["wrapper", "await publish_skill_warnings(self._bus, managed_skill_warnings(admitted.catalog.skills), session_id=None, request_id=event.request_id)", "unresolved", "chrys.orchestration.skill_warnings.publish_skill_warnings"],
         ["awaitable", "await owner.prepare(catalog=admitted.catalog, run_id=execution.run_id, identity=identity, title=admitted.graph.title, settings=settings, model_registry=self._model_registry, hooks=self._build_hooks, request_id=event.request_id, has_agents=bool(preview.resolved_nodes))", "unresolved"],
         ["wrapper", "await finish_close(asyncio.create_task(owner.save()))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
         ["wrapper", "await finish_close(asyncio.create_task(discard()))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
@@ -6227,7 +6228,7 @@
         ["wrapper", "await run_abandonable('icode-managed-skills', _load_managed_text_skills, managed_config_dir, runtime.cwd if runtime else None)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["awaitable", "await provider.initialize()", "unresolved"],
         ["awaitable", "await discovery_scope.discover(paths, script_extensions=script_ext, workspace_roots=workspace_roots)", "unresolved"],
-        ["awaitable", "await provider.initialize(initial_skills=_merge_skills(file_skills, failures))", "unresolved"]
+        ["awaitable", "await provider.initialize(initial=initial)", "unresolved"]
       ],
       "create_skills_provider._load_all_skills": [
         ["wrapper", "await run_abandonable('icode-skills', _scan_skills)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"]
@@ -6268,17 +6269,14 @@
         ["thread_pool", "await asyncio.to_thread(checked_skill_resource_path, resource.full_path, skill.path)", "unresolved"],
         ["awaitable", "await resource.read()", "unresolved"]
       ],
-      "ChrysSkillsProvider._reload": [
-        ["awaitable", "await self._load_skills()", "unresolved"]
-      ],
       "ChrysSkillsProvider._run_skill_script_chrys": [
         ["awaitable", "await result", "unresolved"]
       ],
       "ChrysSkillsProvider.before_run": [
-        ["wrapper", "await self._reload()", "unresolved", "chrys.service.skills.provider.ChrysSkillsProvider._reload"]
+        ["wrapper", "await self.refresh_context()", "unresolved", "chrys.service.skills.provider.ChrysSkillsProvider.refresh_context"]
       ],
       "ChrysSkillsProvider.initialize": [
-        ["wrapper", "await self._reload()", "unresolved", "chrys.service.skills.provider.ChrysSkillsProvider._reload"]
+        ["wrapper", "await self.refresh_context()", "unresolved", "chrys.service.skills.provider.ChrysSkillsProvider.refresh_context"]
       ],
       "ChrysSkillsProvider.refresh_context": [
         ["wrapper", "await self.stage_context_refresh()", "unresolved", "chrys.service.skills.provider.ChrysSkillsProvider.stage_context_refresh"]
