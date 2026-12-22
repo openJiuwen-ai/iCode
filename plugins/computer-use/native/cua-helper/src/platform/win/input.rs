@@ -39,6 +39,12 @@ const WHEEL_DELTA: i32 = 120;
 const TAKEOVER_CURSOR_PX: i32 = 12;
 const TYPE_CHUNK_UNITS: usize = 8;
 
+pub(super) enum Readback {
+    Strict,
+    BeforeRefresh,
+    AfterRefresh,
+}
+
 pub struct InputController {
     held_vks: Vec<u16>,
     held_unicode: Vec<u16>,
@@ -51,6 +57,8 @@ pub struct InputController {
     // foreground again nor observing a later passive step ends this interval.
     monitoring: std::cell::Cell<bool>,
     takeover_latched: std::cell::Cell<bool>,
+    #[cfg(test)]
+    simulated_input: std::cell::Cell<Option<(i32, i32, u32)>>,
 }
 
 fn guarded_check<T>(
@@ -78,15 +86,31 @@ impl InputController {
             last_input_tick: 0.into(),
             monitoring: false.into(),
             takeover_latched: false.into(),
+            #[cfg(test)]
+            simulated_input: None.into(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn simulate_input(&self, x: i32, y: i32, tick: u32) {
+        self.simulated_input.set(Some((x, y, tick)));
+    }
+
+    fn sample_input(&self) -> (Option<(i32, i32)>, u32) {
+        #[cfg(test)]
+        if let Some((x, y, tick)) = self.simulated_input.get() {
+            return (Some((x, y)), tick);
+        }
+        (get_cursor_pos(), get_last_input_tick())
     }
 
     pub fn begin_batch(&mut self) {
         self.sends = 0;
         self.takeover_latched.set(false);
         self.monitoring.set(false);
-        self.last_known_cursor = get_cursor_pos();
-        self.last_input_tick.set(get_last_input_tick());
+        let (cursor, tick) = self.sample_input();
+        self.last_known_cursor = cursor;
+        self.last_input_tick.set(tick);
     }
 
     pub(super) fn watch(&self, exposed: bool) -> bool {
@@ -103,6 +127,24 @@ impl InputController {
         Ok(())
     }
 
+    /// Only a successful, entirely passive capture starts a new input interval.
+    /// Sample before the last foreground check so a promotion retains the old baseline.
+    pub(super) fn finish_follow_up(
+        &mut self,
+        exposed: impl FnOnce() -> bool,
+        published: bool,
+    ) -> Result<(), HelperError> {
+        let passive_sample = (published && !self.watch(false)).then(|| self.sample_input());
+        if self.watch(exposed()) {
+            return self.ensure_not_taken_over();
+        }
+        if let Some((cursor, tick)) = passive_sample {
+            self.last_known_cursor = cursor;
+            self.last_input_tick.set(tick);
+        }
+        Ok(())
+    }
+
     pub fn is_hid_engaged(&self) -> bool {
         self.sends > 0
     }
@@ -114,37 +156,50 @@ impl InputController {
     /// Detect physical user cursor movement or keyboard/mouse input since batch start / last synthetic event,
     /// regardless of prior sends (used for foreground UIA batches as well as HID batches).
     pub fn check_user_input_activity(&self) -> bool {
-        self.conflict_during_refresh(None)
+        self.conflict_during_refresh(None, Readback::Strict)
     }
 
     /// While any input or validation remains, every change interrupts. After a
     /// confirmed final HID send an edit control can receive injected keyboard
     /// messages during readback. LastInputInfo has no source, so a tick alone
     /// at that point cannot establish takeover when the same child retains focus.
-    pub(super) fn conflict_during_refresh(&self, acknowledged: Option<KeyboardTarget>) -> bool {
+    pub(super) fn conflict_during_refresh(
+        &self,
+        acknowledged: Option<KeyboardTarget>,
+        phase: Readback,
+    ) -> bool {
         if self.takeover_latched.get() {
             return true;
         }
-        if let (Some((ex, ey)), Some((cx, cy))) = (self.last_known_cursor, get_cursor_pos())
+        let (cursor, tick) = self.sample_input();
+        if let (Some((ex, ey)), Some((cx, cy))) = (self.last_known_cursor, cursor)
             && ((cx - ex).abs() > TAKEOVER_CURSOR_PX || (cy - ey).abs() > TAKEOVER_CURSOR_PX)
         {
             self.takeover_latched.set(true);
             return true;
         }
-        self.check_tick(get_last_input_tick(), || {
+        self.check_tick(tick, phase, || {
             acknowledged.is_some_and(|target| target.verify().is_ok())
         })
     }
 
-    fn check_tick(&self, sampled: u32, acknowledge: impl FnOnce() -> bool) -> bool {
+    fn check_tick(
+        &self,
+        sampled: u32,
+        phase: Readback,
+        acknowledge: impl FnOnce() -> bool,
+    ) -> bool {
         let baseline = self.last_input_tick.get();
         if baseline == 0 || sampled == 0 || baseline == sampled {
             return false;
         }
-        if acknowledge() {
-            // Only commit the verified sample. Input during focus verification
-            // must still be visible to the next strict check.
-            self.last_input_tick.set(sampled);
+        if !matches!(phase, Readback::Strict) && acknowledge() {
+            // Leave the original tick in force through refresh: the child can
+            // lose focus after the first check without another physical event.
+            // Never absorb input that arrived while verifying the final sample.
+            if matches!(phase, Readback::AfterRefresh) {
+                self.last_input_tick.set(sampled);
+            }
             false
         } else {
             self.takeover_latched.set(true);
@@ -791,7 +846,7 @@ mod tests {
             assert_eq!(calls, usize::from(!exposed));
             assert_eq!(result.is_err(), exposed);
             assert_eq!(
-                ctrl.watch(false) && ctrl.conflict_during_refresh(None),
+                ctrl.watch(false) && ctrl.check_user_input_activity(),
                 exposed
             );
             ctrl.begin_batch();
@@ -818,16 +873,84 @@ mod tests {
     }
 
     #[test]
+    fn delayed_focus_change_during_refresh_vetoes_a_provisional_tick() {
+        let ctrl = InputController::new();
+        ctrl.last_input_tick.set(110);
+        assert!(!ctrl.check_tick(111, Readback::BeforeRefresh, || true));
+        assert!(ctrl.check_tick(111, Readback::AfterRefresh, || false));
+        assert_eq!(ctrl.last_input_tick.get(), 110);
+        assert!(ctrl.check_user_input_activity());
+    }
+
+    #[test]
+    fn passive_follow_up_starts_frame_protection_at_publication() {
+        for (during_action, during_capture, at_publication) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let mut ctrl = InputController::new();
+            ctrl.simulate_input(200, 100, 100);
+            ctrl.begin_batch();
+            ctrl.watch(during_action);
+            ctrl.watch(during_capture);
+            ctrl.simulate_input(300, 100, 150);
+            let result = ctrl.finish_follow_up(|| at_publication, true);
+            if during_action || during_capture || at_publication {
+                assert_eq!(result.unwrap_err().code, "human_takeover");
+                continue;
+            }
+            result.unwrap();
+            let cancel = AtomicBool::new(false);
+            let mut writes = 0;
+            ctrl.guarded(&cancel, || {
+                writes += 1;
+                Ok(())
+            })
+            .unwrap();
+            // A new displacement relative to the published frame blocks the next write.
+            ctrl.simulate_input(400, 100, 150);
+            let err = ctrl
+                .guarded(&cancel, || {
+                    writes += 1;
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(err.code, "human_takeover");
+            assert_eq!(writes, 1);
+        }
+    }
+
+    #[test]
+    fn failed_capture_cannot_rebase_and_new_keyboard_activity_after_publication_is_strict() {
+        for published in [false, true] {
+            let mut ctrl = InputController::new();
+            ctrl.simulate_input(200, 100, 100);
+            ctrl.begin_batch();
+            ctrl.simulate_input(200, 100, 150);
+            ctrl.finish_follow_up(|| false, published).unwrap();
+            assert_eq!(
+                ctrl.last_input_tick.get(),
+                if published { 150 } else { 100 }
+            );
+            ctrl.simulate_input(200, 100, 151);
+            assert!(ctrl.check_user_input_activity());
+        }
+    }
+
+    #[test]
     fn follow_up_only_accepts_the_exact_acknowledged_tick() {
         let ctrl = InputController::new();
         ctrl.last_input_tick.set(110);
         let clock = std::cell::Cell::new(111);
-        assert!(!ctrl.check_tick(clock.get(), || {
+        assert!(!ctrl.check_tick(111, Readback::BeforeRefresh, || true));
+        assert!(!ctrl.check_tick(clock.get(), Readback::AfterRefresh, || {
             clock.set(112);
             true
         }));
-        assert!(!ctrl.check_tick(111, || panic!("already acknowledged")));
-        assert!(ctrl.check_tick(clock.get(), || false));
+        assert!(!ctrl.check_tick(111, Readback::Strict, || panic!("already acknowledged")));
+        assert!(ctrl.check_tick(clock.get(), Readback::Strict, || false));
         assert!(ctrl.check_user_input_activity());
         assert_eq!(ctrl.last_input_tick.get(), 111);
     }

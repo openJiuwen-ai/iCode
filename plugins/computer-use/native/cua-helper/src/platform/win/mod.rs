@@ -394,6 +394,16 @@ impl<'a> Dispatch<'a> {
         Ok(value)
     }
 
+    fn name_matches(
+        self,
+        expected: &str,
+        read: impl FnOnce() -> windows::core::Result<windows::core::BSTR>,
+    ) -> Result<bool, HelperError> {
+        Ok(self
+            .read(read())?
+            .is_ok_and(|name| uia::control_name(name) == expected))
+    }
+
     fn commit<T>(self, send: impl FnOnce() -> Result<T, HelperError>) -> Result<T, HelperError> {
         self.check()?;
         send()
@@ -1367,8 +1377,11 @@ impl PlatformBackend {
                 if !step.ref_id.is_empty() {
                     let stored = resolve_ref()?;
                     if !step.expected_name.is_empty()
-                        && !unsafe { stored.element.CurrentName() }
-                            .is_ok_and(|n| uia::control_name(n) == step.expected_name.as_str())
+                        && !gate
+                            .name_matches(&step.expected_name, || unsafe {
+                                stored.element.CurrentName()
+                            })
+                            .map_err(map_err)?
                     {
                         return Err(make_err("blocked", "Action name changed before dispatch."));
                     }
@@ -1649,7 +1662,9 @@ impl DesktopPlatform for PlatformBackend {
         }
         let result = self.observe_inner(params, cancel);
         if params.follow_up
-            && let Err(conflict) = self.input.check_exposure(exposed())
+            && let Err(conflict) = self
+                .input
+                .finish_follow_up(exposed, self.frame_pending.is_some())
         {
             self.invalidate_observation();
             self.last_target_window = None;
@@ -1950,7 +1965,9 @@ impl DesktopPlatform for PlatformBackend {
             })
         };
         let took_over = self.input.watch(touched_foreground(self))
-            && self.input.conflict_during_refresh(acknowledged_hid);
+            && self
+                .input
+                .conflict_during_refresh(acknowledged_hid, input::Readback::BeforeRefresh);
         if let Err(rel_err) = self.input.release_held_inputs() {
             if !warning.is_empty() {
                 warning.push(' ');
@@ -2017,7 +2034,9 @@ impl DesktopPlatform for PlatformBackend {
             .is_some_and(|(hwnd, _, _)| foreground_root_matches(hwnd));
         if took_over
             || (self.input.watch(now_foreground)
-                && self.input.conflict_during_refresh(acknowledged_hid))
+                && self
+                    .input
+                    .conflict_during_refresh(acknowledged_hid, input::Readback::AfterRefresh))
         {
             stop_reason = "human_takeover".to_string();
         }
@@ -2382,6 +2401,48 @@ mod tests {
         assert!(adopt_wait_target(&mut last, &window("B")));
         assert_eq!(last.as_ref().unwrap().window_id, "B");
         assert!(!adopt_wait_target(&mut last, &window("B")));
+    }
+
+    #[test]
+    fn initial_button_name_read_cannot_hide_a_temporary_foreground_window() {
+        use std::cell::Cell;
+        use windows::core::BSTR;
+        for exposed in [true, false] {
+            for actual in ["Submit", "Changed"] {
+                let foreground = Cell::new(false);
+                let mut input = InputController::new();
+                input.simulate_input(200, 100, 100);
+                input.begin_batch();
+                let cancel = AtomicBool::new(false);
+                let gate = Dispatch {
+                    cancel: &cancel,
+                    activity: &|| input.check_exposure(foreground.get()),
+                };
+                let mut calls = 0;
+                let result = (|| {
+                    gate.check()?;
+                    let matches = gate.name_matches("Submit", || {
+                        foreground.set(exposed);
+                        input.simulate_input(300, 100, 150);
+                        Ok(BSTR::from(actual))
+                    })?;
+                    foreground.set(false);
+                    input.simulate_input(300, 100, 200);
+                    guards::commit_guarded(gate, matches, || {
+                        calls += 1;
+                        Ok(())
+                    })
+                })();
+                assert_eq!(calls, usize::from(!exposed && actual == "Submit"));
+                if exposed {
+                    assert_eq!(result.unwrap_err().code, "human_takeover");
+                } else if actual != "Submit" {
+                    assert_eq!(result.unwrap_err().code, "blocked");
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
     }
 
     #[test]

@@ -525,6 +525,14 @@ async def test_human_takeover_latches_even_when_input_already_completed(tmp_path
     with pytest.raises(ToolError) as blocked:
         await computer_act(ctx, [{"op": "click", "ref": "e2"}])
     assert blocked.value.code == "human_takeover"
+    # A late takeover keeps the successful receipt but closes every control path in this turn.
+    with pytest.raises(ToolError) as focus:
+        await computer_app(ctx, action="focus", window_id="w:1001")
+    with pytest.raises(ToolError) as write:
+        await computer_clipboard(ctx, action="write", text="must not reach the driver")
+    with pytest.raises(ToolError) as wait:
+        await computer_wait(ctx, until="delay", timeout_ms=100)
+    assert focus.value.code == write.value.code == wait.value.code == "human_takeover"
     assert len(calls) == 1
     await computer_close(ctx)
 

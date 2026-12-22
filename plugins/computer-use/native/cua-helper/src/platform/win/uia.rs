@@ -1265,10 +1265,7 @@ pub(super) fn activate_button(
             || {
                 let name_matches = match push_name {
                     Some(name) => {
-                        !name.is_empty()
-                            && gate
-                                .read(el.CurrentName())?
-                                .is_ok_and(|n| control_name(n) == name)
+                        !name.is_empty() && gate.name_matches(name, || el.CurrentName())?
                     }
                     None => true,
                 };

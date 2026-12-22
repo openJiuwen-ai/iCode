@@ -52,9 +52,7 @@ pub(super) fn invoke(
             verify_for_dispatch(control, gate)?;
             let el = &control.element;
             if let Some(name) = &guard.name
-                && !gate
-                    .read(el.CurrentName())?
-                    .is_ok_and(|n| super::uia::control_name(n) == name.as_str())
+                && !gate.name_matches(name, || el.CurrentName())?
             {
                 return Err(blocked());
             }
@@ -81,10 +79,8 @@ pub(super) fn invoke(
             }
         }
         verify_for_dispatch(button, gate)?;
-        let name_matches = button
-            .element
-            .CurrentName()
-            .is_ok_and(|n| super::uia::control_name(n) == step.expected_name.as_str());
+        let name_matches =
+            gate.name_matches(&step.expected_name, || button.element.CurrentName())?;
         commit_guarded(gate, name_matches, || invoke.Invoke())
     }
 }
