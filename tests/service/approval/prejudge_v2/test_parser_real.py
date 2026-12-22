@@ -61,6 +61,54 @@ def test_shadow_exact_match_distinguishes_descriptors_from_arguments(command, ex
     assert result.matches == expected
 
 
+@pytest.mark.parametrize("operator", ["&&", "||"])
+@pytest.mark.parametrize("left", ["echo first", "echo first 2>err"])
+def test_list_redirect_belongs_to_final_command(operator, left):
+    prefix = f"{left} {operator} ! "
+    command = f"{prefix}cat 0</dev/null 2>&1"
+    analysis = analyze(command)
+    first, last = analysis.executable_nodes
+    assert first.argv == ("echo", "first")
+    assert last.argv == ("cat",)
+    assert last.source_span == (len(prefix), len(prefix) + 3)
+    assert analysis.command_suffixes[-1] == (last.source_span[1], len(command))
+    assert all(end <= len(left) for _, end in analysis.command_suffixes[:-1])
+
+
+@pytest.mark.parametrize(
+    ("redirects", "expected_argv"),
+    [
+        ('>"$log"', ("cat",)),
+        ('>"$log" 2>&1', ("cat",)),
+        ('2>&1 >"$log"', ("cat",)),
+        (">log extra", ("cat", "extra")),
+        (">log 'two words'", ("cat", "two words")),
+        (">log extra 2>&1", None),
+        ('>"$log" extra', None),
+        ("2>&- extra", ("cat", "extra")),
+    ],
+)
+def test_redirect_target_is_not_argv(monkeypatch, redirects, expected_argv):
+    monkeypatch.setenv("log", "out")
+    command = f"cat {redirects}"
+    analysis = analyze(command)
+    (node,) = analysis.executable_nodes
+    assert node.argv == expected_argv
+    assert not analysis.command_suffixes
+    rules = (
+        Rule("plain", Matcher("argv_exact", ("cat",))),
+        Rule("extra", Matcher("argv_exact", ("cat", "extra"))),
+    )
+    result = route(command, "bash", Policy("shadow", "fixture", rules))
+    assert result.route is result.policy_candidate is Route.DEFER
+    if expected_argv == ("cat",):
+        assert result.matches == (CommandMatch((0, 3), ("plain",)),)
+    elif expected_argv == ("cat", "extra"):
+        assert result.matches == (CommandMatch((0, len(command)), ("extra",)),)
+    else:
+        assert not result.matches
+
+
 @pytest.mark.parametrize(
     ("header", "expected_argv"),
     [

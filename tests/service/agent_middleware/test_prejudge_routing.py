@@ -943,6 +943,12 @@ async def test_conditional_file_redirect_preserves_auto_approval(monkeypatch, ca
 @pytest.mark.parametrize(
     "redirects",
     [
+        "2>& 1>log",
+        "2>& 0<&-",
+        "2<& 1>log",
+        "2>& 1 >log",
+        "2>&1 >log",
+        "2>& 1 0</dev/null",
         "2>&- 0</dev/null",
         "2>/dev/null 0</dev/null",
         ">log 0<&- 0>&-",
@@ -957,6 +963,39 @@ async def test_conditional_redirect_chain_preserves_auto_approval(monkeypatch, c
     assert shell_command_review_reason(command, shell_name="bash") is None
     await _assert_carrier_sensitivity(
         monkeypatch, caplog, mode, False, command, argv.split()[0], "clear", clear_reason="if_statement"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("argv", ["command -v git", "bash ./build.sh", "env LC_ALL=C grep -q ready build.sh"])
+@pytest.mark.parametrize("redirect", [">log", "2>&-"])
+async def test_standalone_argument_after_redirect_preserves_auto_approval(monkeypatch, caplog, mode, argv, redirect):
+    command = f"{argv} {redirect} extra"
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, argv.split()[0], "clear", clear_reason="redirected_statement"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("argv", ["command -v git", "bash ./build.sh", "env LC_ALL=C grep -q ready build.sh"])
+@pytest.mark.parametrize(
+    ("template", "reason"),
+    [
+        ("if test -d . && ! {} >/dev/null 2>&1; then echo missing; fi", "if_statement"),
+        ("if test -d . && {} >/dev/null 2>&1; then echo missing; fi", "if_statement"),
+        ("if test -d . && ! {}; then echo missing; fi", "if_statement"),
+        ("false || ! {} >/dev/null", "redirected_statement"),
+        ("false || {} >/dev/null", "redirected_statement"),
+        ("false || ! {}", "negated_command"),
+        ("true && false || ! {} 0</dev/null 2>&-", "redirected_statement"),
+    ],
+)
+async def test_final_list_command_preserves_auto_approval(monkeypatch, caplog, mode, argv, template, reason):
+    command = template.format(argv)
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, argv.split()[0], "clear", clear_reason=reason
     )
 
 
@@ -1014,6 +1053,18 @@ async def test_partial_ast_defers_compounds_to_ordinary_review(
         pytest.param("if bash -s >build.log; then echo done; fi", "bash", None, id="redirect-stdin-shell"),
         pytest.param("if bash 0<&-; then echo ok; fi", "bash", None, id="close-stdin-shell"),
         pytest.param("if bash 0</dev/null; then echo ok; fi", "bash", None, id="redirect-stdin-no-script"),
+        pytest.param("false || ! bash 0</dev/null", "bash", None, id="negated-list-stdin"),
+        pytest.param("bash 2>&- extra", "bash", None, id="shell-after-close"),
+        pytest.param("bash -e 2>&- extra", "bash", None, id="shell-option-after-close"),
+        pytest.param("true && ! command -v git >log extra", "command", None, id="negated-list-extra-word"),
+        pytest.param("if command -v git 2> 0</dev/null; then echo ok; fi", "command", None, id="missing-file-target"),
+        pytest.param("if command -v git 2>& 1>log extra; then echo ok; fi", "command", None, id="extra-after-dup"),
+        pytest.param(
+            'false || ! command -v git >"$log" 2>&1',
+            "command",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="negated-list-dynamic",
+        ),
         pytest.param("if command -v git >log 0 </dev/null; then echo ok; fi", "command", None, id="separate-zero"),
         pytest.param(
             "if command -v git >log extra 0</dev/null; then echo ok; fi", "command", None, id="extra-before-fd"
