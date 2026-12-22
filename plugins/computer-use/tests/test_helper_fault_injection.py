@@ -20,7 +20,7 @@ import pytest
 from icode_computer_use.helper import driver as driver_mod
 from icode_computer_use.helper.driver import HelperDriver
 from icode_computer_use.policy import ComputerConfig, Owner
-from icode_computer_use.protocol import ComputerError, NormalizedStep
+from icode_computer_use.protocol import ComputerError, NormalizedStep, ObserveRequest
 from icode_computer_use.runtime import ComputerRegistry, DesktopLease
 
 
@@ -35,6 +35,7 @@ class _ControllableChildProcess:
         self.terminate_calls = 0
         self.stdout_closed = False
         self.wire_methods: list[str] = []
+        self.sent_lines: list[bytes] = []
         self._reply_lines: list[bytes] = []
         self._cond = threading.Condition()
         self.stdin = _CallbackWriter(self._on_write, reply_hello=reply_hello)
@@ -47,6 +48,7 @@ class _ControllableChildProcess:
             return
         req_id = req.get("id", 0)
         method = str(req.get("method", ""))
+        self.sent_lines.append(line)
         self.wire_methods.append(method)
         if method == "hello" and reply_hello:
             self.push_line(
@@ -263,6 +265,53 @@ async def test_oversized_jsonl_frame_terminates_helper_safely(tmp_path: Path, mo
         await req_task
     assert exc.value.code == "unavailable"
     assert fake_proc.terminate_calls >= 1
+    await drv.close()
+
+
+async def test_recoverable_oversize_observe_error_keeps_helper_alive_for_list_apps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When native helper caps an oversize observe reply into a small same-ID error, list_apps still succeeds."""
+    fake_proc = _ControllableChildProcess(refuse_kill=False)
+    monkeypatch.setattr(driver_mod, "spawn_helper", lambda argv, log_path: fake_proc)
+    (tmp_path / "fake.exe").write_bytes(b"")
+
+    owner = Owner(("s-oversize-ok", "session", ""), "session", 0.0)
+    cfg = ComputerConfig(helper_path=str(tmp_path / "fake.exe"), session_idle_seconds=0.0)
+    drv = HelperDriver(owner, cfg)
+    await drv.start()
+
+    obs_task = asyncio.create_task(drv.observe(ObserveRequest(mode="screenshot")))
+    await asyncio.sleep(0.02)
+    req_id = json.loads(fake_proc.sent_lines[-1])["id"]
+    fake_proc.push_line(
+        json.dumps(
+            {
+                "id": req_id,
+                "ok": False,
+                "error": {
+                    "code": "unavailable",
+                    "message": "Response exceeded maximum 32 MiB frame size; resize the window or capture a smaller region.",
+                },
+            }
+        ).encode()
+        + b"\n"
+    )
+    with pytest.raises(ComputerError) as exc:
+        await obs_task
+    assert exc.value.code == "unavailable"
+    assert "region" in exc.value.message
+    assert drv.is_open and fake_proc.terminate_calls == 0
+
+    list_task = asyncio.create_task(drv.list_apps())
+    await asyncio.sleep(0.02)
+    list_id = json.loads(fake_proc.sent_lines[-1])["id"]
+    fake_proc.push_line(
+        json.dumps({"id": list_id, "ok": True, "result": {"state": {"platform": "windows"}, "windows": []}}).encode()
+        + b"\n"
+    )
+    listed = await list_task
+    assert listed.state.platform == "windows"
     await drv.close()
 
 

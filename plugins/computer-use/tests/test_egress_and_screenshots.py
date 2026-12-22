@@ -317,3 +317,37 @@ def test_render_clipboard_outcome_preserves_warning_for_read_write_and_tight_bud
         max_tokens=500,
     )
     assert f"[WARNING] {warn}" in normal_read and "hello clipboard" in normal_read
+
+
+@pytest.mark.parametrize("keep", [1, 50])
+async def test_screenshot_clock_rollback_never_deletes_newly_published_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keep: int
+) -> None:
+    import gc
+
+    from icode_computer_use import screenshots as shot_mod
+
+    shot = ScreenshotOutcome(data=b"\x89PNG\r\n\x1a\nfake", mime_type="image/png", width=1, height=1)
+    shot_dir = tmp_path / f"shots-{keep}"
+    base_ns = 2_000_000_000_000_000_000
+    clock = [base_ns]
+    monkeypatch.setattr(shot_mod.time, "time_ns", lambda: clock[0])
+
+    created: list[Path] = []
+    for i in range(keep):
+        clock[0] = base_ns + i * 1_000_000_000
+        created.append(await shot_mod.save_screenshot(shot_dir, shot, keep=keep))
+
+    # Simulate weakref entry eviction between sequential calls + 1s wall-clock rollback.
+    gc.collect()
+    shot_mod._DIR_ENTRIES.clear()
+    clock[0] = base_ns - 1_000_000_000
+    newest = await shot_mod.save_screenshot(shot_dir, shot, keep=keep)
+
+    assert newest.is_file(), "newly published screenshot must never be pruned after clock rollback"
+    remaining = sorted(p.name for p in shot_dir.glob("cua-shot-*"))
+    assert len(remaining) == keep
+    assert newest.name in remaining
+    if keep > 1:
+        assert created[0].name not in remaining
+        assert created[-1].name in remaining

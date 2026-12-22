@@ -55,16 +55,24 @@ def _fill(staged: Path, data: bytes) -> None:
         fh.write(data)
 
 
-def _prune_locked(directory: Path, keep: int) -> None:
+def _prune_locked(directory: Path, keep: int, *, protect: Path | None = None) -> None:
     now = time.time()
     shots: list[Path] = []
+    protected_name = protect.name if protect is not None else None
+    protected_present = False
     with contextlib.suppress(OSError):
         for entry in directory.iterdir():
             if entry.name.startswith("cua-shot-"):
-                shots.append(entry)
+                if entry.name == protected_name:
+                    protected_present = True
+                else:
+                    shots.append(entry)
             elif entry.suffix == ".part" and now - entry.stat().st_mtime > _STALE_PART_SECONDS:
                 entry.unlink(missing_ok=True)
-    for old in sorted(shots, key=lambda path: path.name)[:-keep]:
+    limit = max(keep - (1 if protected_present else 0), 0)
+    stale = sorted(shots, key=lambda path: path.name)
+    to_remove = stale if limit == 0 else stale[:-limit]
+    for old in to_remove:
         with contextlib.suppress(OSError):
             old.unlink(missing_ok=True)
 
@@ -92,7 +100,7 @@ def _write_and_publish(
             os.replace(staged, final)
             published[0] = final
             if keep > 0:
-                _prune_locked(directory, keep)
+                _prune_locked(directory, keep, protect=final)
             return final.resolve()
     finally:
         with contextlib.suppress(OSError):

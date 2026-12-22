@@ -388,18 +388,6 @@ impl InputController {
         self.ensure_not_taken_over()
     }
 
-    pub fn click(
-        &mut self,
-        hwnd: HWND,
-        x: i32,
-        y: i32,
-        right: bool,
-        double: bool,
-        cancel: &AtomicBool,
-    ) -> Result<(), HelperError> {
-        self.click_verified(hwnd, (x, y), right, double, cancel, || Ok(()))
-    }
-
     pub fn click_verified(
         &mut self,
         hwnd: HWND,
@@ -461,14 +449,18 @@ impl InputController {
     pub fn drag(
         &mut self,
         hwnd: HWND,
-        x: i32,
-        y: i32,
-        to_x: i32,
-        to_y: i32,
+        from: (i32, i32),
+        to: (i32, i32),
         cancel: &Arc<AtomicBool>,
+        mut verify_target: impl FnMut() -> Result<(), HelperError>,
     ) -> Result<(), HelperError> {
+        let (x, y) = from;
+        let (to_x, to_y) = to;
         self.move_cursor(x, y, cancel)?;
-        self.guarded(cancel, || check_destination(hwnd, (x, y)))?;
+        self.guarded(cancel, || {
+            verify_target()?;
+            check_destination(hwnd, (x, y))
+        })?;
         before_input(cancel)?;
         send_mouse(MOUSEEVENTF_LEFTDOWN, 0)?;
         self.held_left_mouse = true;
@@ -502,6 +494,7 @@ impl InputController {
         amount: i32,
         at: Option<(i32, i32)>,
         cancel: &AtomicBool,
+        mut verify_target: impl FnMut() -> Result<(), HelperError>,
     ) -> Result<(), HelperError> {
         if let Some((x, y)) = at {
             self.move_cursor(x, y, cancel)?;
@@ -511,7 +504,10 @@ impl InputController {
         let point = at
             .or_else(get_cursor_pos)
             .ok_or_else(|| HelperError::new("occluded", "Scroll target unavailable."))?;
-        self.guarded(cancel, || check_destination(hwnd, point))?;
+        self.guarded(cancel, || {
+            verify_target()?;
+            check_destination(hwnd, point)
+        })?;
         before_input(cancel)?;
         let ticks = amount.clamp(1, 50) * WHEEL_DELTA;
         match direction {
@@ -1874,4 +1870,132 @@ fn unverified_input_before_key_release_releases_all_keys_and_stops_clear_and_typ
         assert!(!typed_x, "must not proceed to type X");
         assert_eq!(res.unwrap_err().code, expected_code);
     }
+}
+
+#[test]
+fn coordinate_double_click_verifies_frame_geometry_before_every_press() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use crate::protocol::{Bounds, WindowInfo};
+
+    let make_window = |x: i32, dpi: u32| WindowInfo {
+        window_id: "w:100:2a:17".into(),
+        app_id: "demo".into(),
+        pid: 42,
+        dpi,
+        bounds: Some(Bounds {
+            x,
+            y: 100,
+            width: 300,
+            height: 200,
+        }),
+        ..Default::default()
+    };
+    let frame_window = make_window(100, 96);
+
+    struct CoordClickOps {
+        live: Rc<RefCell<WindowInfo>>,
+        shift_on_hover: Option<WindowInfo>,
+        shift_after_first: Option<WindowInfo>,
+        presses: usize,
+        moves: usize,
+    }
+
+    impl ClickOps for CoordClickOps {
+        fn move_cursor(&mut self) -> Result<(), HelperError> {
+            self.moves += 1;
+            if let Some(next) = self.shift_on_hover.clone() {
+                *self.live.borrow_mut() = next;
+            }
+            Ok(())
+        }
+        fn ensure_not_taken_over(&self) -> Result<(), HelperError> {
+            Ok(())
+        }
+        fn check_destination(&self) -> Result<(), HelperError> {
+            Ok(())
+        }
+        fn dispatch_click(&mut self, _: bool) -> Result<(), HelperError> {
+            self.presses += 1;
+            if self.presses == 1
+                && let Some(next) = self.shift_after_first.clone()
+            {
+                *self.live.borrow_mut() = next;
+            }
+            Ok(())
+        }
+        fn sleep_between(&mut self) -> bool {
+            false
+        }
+    }
+
+    let cancel = AtomicBool::new(false);
+
+    // 1. Window shifts right by 70 px on hover (2x crop point at screen x=200 shifts inside window): 0 presses, stale_ref.
+    let live_hover = Rc::new(RefCell::new(frame_window.clone()));
+    let mut ops_hover = CoordClickOps {
+        live: Rc::clone(&live_hover),
+        shift_on_hover: Some(make_window(170, 96)),
+        shift_after_first: None,
+        presses: 0,
+        moves: 0,
+    };
+    let err = run_verified_click(&mut ops_hover, true, &cancel, || {
+        super::target::verify(Some(&frame_window), "w:100:2a:17", &live_hover.borrow())
+    })
+    .unwrap_err();
+    assert_eq!(ops_hover.moves, 1);
+    assert_eq!(ops_hover.presses, 0);
+    assert_eq!(err.code, "stale_ref");
+
+    // 2. Window shifts right by 70 px after press 1: only 1 press sent, returns uncertain.
+    let live_shift = Rc::new(RefCell::new(frame_window.clone()));
+    let mut ops_shift = CoordClickOps {
+        live: Rc::clone(&live_shift),
+        shift_on_hover: None,
+        shift_after_first: Some(make_window(170, 96)),
+        presses: 0,
+        moves: 0,
+    };
+    let verify_calls = Cell::new(0usize);
+    let err = run_verified_click(&mut ops_shift, true, &cancel, || {
+        verify_calls.set(verify_calls.get() + 1);
+        super::target::verify(Some(&frame_window), "w:100:2a:17", &live_shift.borrow())
+    })
+    .unwrap_err();
+    assert_eq!(verify_calls.get(), 2);
+    assert_eq!(ops_shift.presses, 1);
+    assert_eq!(err.code, "uncertain");
+
+    // 3. DPI change after press 1 also stops press 2 with uncertain.
+    let live_dpi = Rc::new(RefCell::new(frame_window.clone()));
+    let mut ops_dpi = CoordClickOps {
+        live: Rc::clone(&live_dpi),
+        shift_on_hover: None,
+        shift_after_first: Some(make_window(100, 144)),
+        presses: 0,
+        moves: 0,
+    };
+    let err = run_verified_click(&mut ops_dpi, true, &cancel, || {
+        super::target::verify(Some(&frame_window), "w:100:2a:17", &live_dpi.borrow())
+    })
+    .unwrap_err();
+    assert_eq!(ops_dpi.presses, 1);
+    assert_eq!(err.code, "uncertain");
+
+    // 4. Stable bounds & DPI: both presses are delivered cleanly.
+    let live_stable = Rc::new(RefCell::new(frame_window.clone()));
+    let mut ops_stable = CoordClickOps {
+        live: Rc::clone(&live_stable),
+        shift_on_hover: None,
+        shift_after_first: None,
+        presses: 0,
+        moves: 0,
+    };
+    run_verified_click(&mut ops_stable, true, &cancel, || {
+        super::target::verify(Some(&frame_window), "w:100:2a:17", &live_stable.borrow())
+    })
+    .unwrap();
+    assert_eq!(ops_stable.presses, 2);
 }

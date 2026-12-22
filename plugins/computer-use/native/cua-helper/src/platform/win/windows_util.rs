@@ -504,6 +504,24 @@ fn focus_sample(confirmed: bool, expired: bool) -> Result<bool, HelperError> {
     Ok(confirmed)
 }
 
+fn classify_focus_verify(valid: bool, check: Result<(), HelperError>) -> Result<(), HelperError> {
+    match (valid, check) {
+        (_, Err(err)) if err.code == "human_takeover" => Err(err),
+        (false, Err(err)) => Err(HelperError::new(
+            "stale_ref",
+            format!(
+                "Focus target changed. Observe the window again. {}",
+                err.message
+            ),
+        )),
+        (false, Ok(())) => Err(HelperError::new(
+            "stale_ref",
+            "Focus target changed. Observe the window again.",
+        )),
+        (true, check) => check,
+    }
+}
+
 pub fn focus_hwnd_strict(
     hwnd: HWND,
     pid: u32,
@@ -524,13 +542,7 @@ pub fn focus_hwnd_strict(
         let valid = verify_window_identity(hwnd, pid, created)
             && unsafe { IsWindowVisible(hwnd) }.as_bool();
         let active = foreground_hwnd();
-        gate.check()?;
-        if !valid {
-            return Err(HelperError::new(
-                "stale_ref",
-                "Focus target changed. Observe the window again.",
-            ));
-        }
+        classify_focus_verify(valid, gate.check())?;
         if !unsafe { IsWindowEnabled(hwnd) }.as_bool()
             || (active.is_some() && active != initial_foreground && active != Some(hwnd))
         {
@@ -1440,6 +1452,32 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.code, code);
         }
+    }
+
+    #[test]
+    fn focus_verify_keeps_stale_ref_with_sampling_note_while_takeover_still_wins() {
+        let sample_err = HelperError::new(
+            "unavailable",
+            "Cannot verify desktop user input baseline or live input state (fail-closed).",
+        );
+        let stale_with_sample = classify_focus_verify(false, Err(sample_err.clone())).unwrap_err();
+        assert_eq!(stale_with_sample.code, "stale_ref");
+        assert!(stale_with_sample.message.contains("Focus target changed."));
+        assert!(stale_with_sample.message.contains(&sample_err.message));
+
+        let takeover = classify_focus_verify(
+            false,
+            Err(HelperError::new("human_takeover", "User input detected.")),
+        )
+        .unwrap_err();
+        assert_eq!(takeover.code, "human_takeover");
+
+        let valid_unavail = classify_focus_verify(true, Err(sample_err)).unwrap_err();
+        assert_eq!(valid_unavail.code, "unavailable");
+
+        let plain_stale = classify_focus_verify(false, Ok(())).unwrap_err();
+        assert_eq!(plain_stale.code, "stale_ref");
+        assert!(classify_focus_verify(true, Ok(())).is_ok());
     }
 
     #[test]

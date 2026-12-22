@@ -199,6 +199,13 @@ pub struct UiaContext {
     _com: ComGuard,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ControlIdentity {
+    Same,
+    Different,
+    Unknown,
+}
+
 impl UiaContext {
     pub fn new() -> Result<Self, HelperError> {
         let com = ComGuard::init_mta()?;
@@ -285,26 +292,45 @@ impl UiaContext {
             let Some(current) = view.refs.get(&el.ref_id) else {
                 continue;
             };
-            let mut matches = tracked
-                .iter()
-                .filter(|(_, old)| self.same_control(old, current));
-            if let Some((id, _)) = matches.next()
-                && matches.next().is_none()
-            {
+            let mut matched_id: Option<&String> = None;
+            let mut ambiguous_or_unknown = false;
+            for (id, old) in tracked {
+                match self.compare_controls(old, current) {
+                    ControlIdentity::Same => {
+                        if matched_id.is_some() {
+                            ambiguous_or_unknown = true;
+                            break;
+                        }
+                        matched_id = Some(id);
+                    }
+                    ControlIdentity::Unknown => {
+                        ambiguous_or_unknown = true;
+                        break;
+                    }
+                    ControlIdentity::Different => {}
+                }
+            }
+            if !ambiguous_or_unknown && let Some(id) = matched_id {
                 el.source_ref.clone_from(id);
             }
         }
     }
 
-    pub fn same_control(&self, old: &StoredRef, current: &StoredRef) -> bool {
-        old.hwnd == current.hwnd
-            && old.pid == current.pid
-            && old.process_create_time == current.process_create_time
-            && unsafe {
-                self.automation
-                    .CompareElements(&old.element, &current.element)
-            }
-            .is_ok_and(|v| v.as_bool())
+    pub(super) fn compare_controls(&self, old: &StoredRef, current: &StoredRef) -> ControlIdentity {
+        if old.hwnd != current.hwnd
+            || old.pid != current.pid
+            || old.process_create_time != current.process_create_time
+        {
+            return ControlIdentity::Different;
+        }
+        match unsafe {
+            self.automation
+                .CompareElements(&old.element, &current.element)
+        } {
+            Ok(v) if v.as_bool() => ControlIdentity::Same,
+            Ok(_) => ControlIdentity::Different,
+            Err(_) => ControlIdentity::Unknown,
+        }
     }
 
     /// Confirm via live UIA hit-testing that `(x, y)` resolves to `stored.element`
@@ -384,7 +410,9 @@ impl UiaContext {
             && sample
                 .entries
                 .iter()
-                .filter(|(_, current)| self.same_control(stored, current))
+                .filter(|(_, current)| {
+                    self.compare_controls(stored, current) == ControlIdentity::Same
+                })
                 .take(2)
                 .count()
                 == 1

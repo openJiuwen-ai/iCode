@@ -2,16 +2,9 @@
 
 """Single-desktop helper registry: 4-state lifecycle, deadlines, idle reclaim, and cross-process desktop lease.
 
-Invariants (pinned by contract tests):
-- Desktop is a physical singleton: at most one active helper holds the desktop at a time. Another
-  in-process owner may reclaim an idle helper (``admitted == 0``), while an active or closing helper
-  fails fast with ``lease_busy``.
-- DesktopLease excludes other processes until confirmed exit and worker-side cleanup.
-- The reader publishes disconnects. A disconnected process can still own the desktop.
-- Every non-terminal state is bounded independently of driver cooperation with ``CancelledError``:
-  ``start_timeout``, ``op_timeout``, ``close_timeout`` → ``terminate_sync()``. Quota & lease are
-  released ONLY once exit is confirmed.
-- One event loop per registry; ``atexit`` kills any surviving helper and releases our lease.
+Physical desktop is a singleton: idle helpers can be reclaimed while active/closing helpers fail fast
+with ``lease_busy``. Non-terminal states are deadline-bounded independently of ``CancelledError``;
+quota and ``DesktopLease`` release only after confirmed exit and worker cleanup.
 """
 
 from __future__ import annotations
@@ -76,6 +69,13 @@ def _running_loop() -> asyncio.AbstractEventLoop | None:
         return None
 
 
+@dataclass(frozen=True)
+class _CloseOutcome:
+    exited: bool
+    lease_released: bool
+    cleanup_error: p.ComputerError | None = None
+
+
 @dataclass(eq=False)
 class _Instance:
     owner: Owner
@@ -84,7 +84,7 @@ class _Instance:
     ever_ready: bool = False
     poisoned: bool = False
     last_used: float = field(default_factory=time.monotonic)
-    close_task: asyncio.Task[None] | None = None
+    close_task: asyncio.Task[_CloseOutcome] | None = None
     reap_task: asyncio.Task[None] | None = None
     pending_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
 
@@ -188,21 +188,19 @@ class ComputerRegistry:
                         raise
                     except _DeadlineExceeded as exc:
                         logger.warning("Desktop op for %s exceeded %gs; closing helper", key, self.config.op_timeout)
-                        close_task = self._begin_close(slot, inst, poison=True)
-                        settled_closed = False
-                        if close_task is not None:
-                            settle_limit = min(_limit(self.config.close_timeout) or 3.0, 3.0)
+                        out = _CloseOutcome(exited=False, lease_released=False)
+                        if (close_task := self._begin_close(slot, inst, poison=True)) is not None:
+                            limit = min(_limit(self.config.close_timeout) or 3.0, 3.0)
                             with contextlib.suppress(Exception):  # Never swallow caller CancelledError.
-                                await asyncio.wait_for(asyncio.shield(close_task), timeout=settle_limit)
-                            settled_closed = inst.state == "CLOSED" and not inst.driver.is_open
-                        status_note = (
+                                out = await asyncio.wait_for(asyncio.shield(close_task), timeout=limit)
+                        note = (
                             "helper was closed and desktop lease released."
-                            if settled_closed
+                            if out.lease_released
                             else "helper shutdown is still settling; desktop remains reserved until exit is confirmed."
                         )
-                        raise p.ComputerError(
-                            "timeout", f"Desktop operation exceeded {self.config.op_timeout:g}s; {status_note}"
-                        ) from exc
+                        warn = out.cleanup_error.message if out.exited and out.cleanup_error is not None else ""
+                        msg = f"Desktop operation exceeded {self.config.op_timeout:g}s; {note}"
+                        raise p.ComputerError("timeout", f"{msg} {warn}".rstrip(), cleanup_warning=warn) from exc
                     if cleanup_note := await self._post_run_check(inst, slot, release_inputs_after):
                         result = _attach_cleanup_failure(result, cleanup_note)
                     return result
@@ -256,10 +254,9 @@ class ComputerRegistry:
             if (task := self._begin_close(slot, inst, poison=bool(inst.pending_tasks))) is not None
         }
         if tasks:
-            results = await asyncio.gather(*(asyncio.shield(task) for task in tasks), return_exceptions=True)
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
+            for out in await asyncio.gather(*(asyncio.shield(task) for task in tasks)):
+                if out.cleanup_error is not None:
+                    raise out.cleanup_error
         return bool(tasks)
 
     def terminate_all_sync(self) -> None:
@@ -349,11 +346,11 @@ class ComputerRegistry:
             raise
 
     async def _drain_owner_closing(self, key: OwnerKey) -> None:
-        closing = [inst for inst in self._quota if inst.owner.key == key and inst.state == "CLOSING"]
-        for inst in closing:
-            task = self._begin_close(None, inst)
-            if task is not None:
-                await asyncio.shield(task)
+        for inst in [inst for inst in self._quota if inst.owner.key == key and inst.state == "CLOSING"]:
+            if (task := self._begin_close(None, inst)) is not None:
+                out = await asyncio.shield(task)
+                if out.cleanup_error is not None:
+                    raise out.cleanup_error
 
     async def _acquire(self, slot: _Slot, owner: Owner, bound: _Instance | None, seen_epoch: int) -> _Instance:
         inst = slot.current
@@ -391,10 +388,8 @@ class ComputerRegistry:
                     "The physical desktop is currently in use by another active invocation; wait for it to finish.",
                 )
             logger.info("Reclaiming idle desktop helper from %s for %s", other.owner.key, owner.key)
-            task = self._begin_close(other_slot, other)
-            if task is not None:
-                with contextlib.suppress(p.ComputerError):
-                    await asyncio.shield(task)
+            if (task := self._begin_close(other_slot, other)) is not None:
+                await asyncio.shield(task)
             if other in self._quota:
                 raise p.ComputerError(
                     "lease_busy",
@@ -458,7 +453,9 @@ class ComputerRegistry:
             raise RuntimeError("on_disconnect must be called on the computer registry's event loop thread.")
         self._begin_close(self._slots.get(inst.owner.key), inst)
 
-    def _begin_close(self, slot: _Slot | None, inst: _Instance, *, poison: bool = False) -> asyncio.Task[None] | None:
+    def _begin_close(
+        self, slot: _Slot | None, inst: _Instance, *, poison: bool = False
+    ) -> asyncio.Task[_CloseOutcome] | None:
         if inst.state == "CLOSED":
             return None
         loop = asyncio.get_running_loop()
@@ -474,7 +471,7 @@ class ComputerRegistry:
             inst.close_task.add_done_callback(_consume_task_exception)
         return inst.close_task
 
-    async def _run_close(self, inst: _Instance) -> None:
+    async def _run_close(self, inst: _Instance) -> _CloseOutcome:
         reason: str | None = None
         cleanup_error: p.ComputerError | None = None
         try:
@@ -503,21 +500,20 @@ class ComputerRegistry:
 
         if reason is None:
             await self._finish(inst)
-            if cleanup_error is not None:
-                raise cleanup_error
-            return
+            return _CloseOutcome(exited=True, lease_released=True, cleanup_error=cleanup_error)
 
         logger.warning("Graceful close of CUA helper %s failed (%s); killing it", inst.owner.key, reason)
         if await asyncio.to_thread(self._terminate, inst):
             await self._finish(inst)
-            return
+            return _CloseOutcome(exited=True, lease_released=True)
 
         inst.close_task = None
         self._arm_exit_watcher(inst)
-        raise p.ComputerError(
+        err = p.ComputerError(
             "unavailable",
             f"Desktop helper for {inst.owner.key} could not be terminated; lease remains reserved until exit is confirmed.",
         )
+        return _CloseOutcome(exited=False, lease_released=False, cleanup_error=err)
 
     def _arm_exit_watcher(self, inst: _Instance) -> None:
         """Background reaper so a CLOSING instance that later exits (or finishes late-spawn reap) releases the lease."""

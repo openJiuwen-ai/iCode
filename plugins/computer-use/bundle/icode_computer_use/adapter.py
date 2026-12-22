@@ -165,11 +165,11 @@ async def _gate[T](
             raise
         if isinstance(result, p.ActionOutcome) and (failed := result.preflight_failure) and failed.error_code:
             detail = f"{failed.op} rejected. {failed.detail} Observe before retrying."
-            if result.warning and result.warning not in detail and result.warning != result.cleanup_warning:
-                detail = f"{detail} {result.warning}"
-            if result.cleanup_warning:
-                detail = f"{detail} {result.cleanup_warning}"
-            raise p.ComputerError(failed.error_code, detail, cleanup_warning=result.cleanup_warning)
+            warnings = [w for w in dict.fromkeys((result.warning, result.cleanup_warning)) if w and w not in detail]
+            reserved = " ".join(warnings)
+            if reserved:
+                detail = f"{detail} {reserved}"
+            raise p.ComputerError(failed.error_code, detail, cleanup_warning=reserved)
         if name == "computer_clipboard":
             return render(result, spec.max_tokens)
         text = render(result, spec.max_tokens - 40)

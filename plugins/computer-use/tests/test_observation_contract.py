@@ -325,9 +325,30 @@ def test_deferred_field_cannot_rebind_a_present_control():
         {"op": "click", "new_role": "edit"},
         {"op": "type", "new_role": "edit", "ref": "e3", "text": "x"},
         {"op": "type", "new_name": "a", "text": "x"},
+        {"op": "type", "new_role": "edit", "new_name": "", "clear": True, "text": "A12"},
+        {"op": "type", "new_role": "edit", "new_name": "   ", "clear": True, "text": "A12"},
     ):
         with pytest.raises(p.ComputerError):
             p.validate_steps([bad])
+
+    # An omitted new_name matches any name, so it must NEVER bind to an explicit empty-name expectation
+    # when an existing edit ("Draft") is present (would otherwise bypass precheck and write to a new "Reference" field).
+    draft = p.UiElement("e1", "edit", "Draft", patterns=("value",), window_id="w")
+    state_with_draft = replace(BASE, elements=(LABEL, draft, head))
+    unnamed_steps = p.validate_steps(
+        [{"op": "click", "ref": "e4"}, {"op": "type", "new_role": "edit", "clear": True, "text": "A12"}],
+        view_id="V",
+    )
+    with pytest.raises(p.ComputerError) as blocked:
+        prepare_actions(
+            unnamed_steps,
+            state_with_draft,
+            cfg,
+            [],
+            [{"role": "edit", "name": "", "value": "A12"}],
+            "Ready",
+        )
+    assert blocked.value.code == "blocked"
 
 
 def test_adoption_distinguishes_request_from_verified_delivery():

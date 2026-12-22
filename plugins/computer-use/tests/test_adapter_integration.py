@@ -1539,3 +1539,109 @@ async def test_preflight_rejection_preserves_reason_sampling_warning_and_cleanup
     assert sampling_warning in msg
     assert "Failed to confirm held-input release" in msg
     await computer_close(ctx)
+
+
+@pytest.mark.parametrize("with_cleanup_failure", [False, True])
+async def test_preflight_long_window_title_preserves_sampling_and_cleanup_warnings(
+    tmp_path: Path, with_cleanup_failure: bool
+) -> None:
+    title_len = 240 if with_cleanup_failure else 340
+    rejection = f"Window {'T' * title_len!r} is elevated (Windows UIPI blocks automation)."
+    sampling_warning = "Cannot verify desktop user input baseline or live input state (fail-closed)."
+
+    class _LongTitlePreflightDriver(FakeDriver):
+        async def act(self, steps: object, **kwargs: object) -> p.ActionOutcome:
+            return p.ActionOutcome(
+                state=self._state,
+                steps=(p.StepReport(1, "click", "error", target="e2", detail=rejection, error_code="elevated_target"),),
+                stop_reason="elevated_target",
+                warning=sampling_warning,
+                total_steps=1,
+            )
+
+        async def release_held_inputs(self) -> None:
+            if with_cleanup_failure:
+                raise p.ComputerError("unavailable", "simulated release timeout")
+
+    drv = _LongTitlePreflightDriver()
+    configure_driver_factory(
+        lambda *_: drv,
+        ComputerConfig(lease_dir=str(tmp_path / f"lease-long-title-{with_cleanup_failure}")),
+    )
+    ctx = ToolContext.for_testing(
+        tmp_path,
+        data_dir=tmp_path / "data",
+        session_id=f"s-lt-{with_cleanup_failure}",
+        invocation_type="turn",
+        invocation_id=f"turn-lt-{with_cleanup_failure}",
+    )
+    with pytest.raises(ToolError) as err:
+        await computer_act(ctx, [{"op": "click", "ref": "e2"}])
+    msg = str(err.value)
+    assert err.value.code == "elevated_target"
+    assert len(msg) <= 400
+    assert sampling_warning in msg
+    assert msg.count(sampling_warning) == 1
+    if with_cleanup_failure:
+        assert "Failed to confirm held-input release" in msg
+    await computer_close(ctx)
+
+
+@pytest.mark.parametrize("explicit_empty_new_name", [True, False])
+async def test_empty_new_field_name_never_dispatches_write_to_new_reference_field(
+    tmp_path: Path, explicit_empty_new_name: bool
+) -> None:
+    """Neither explicit new_name='' nor omitted new_name with expect name='' may write to a new Reference edit."""
+
+    class _DraftWindowDriver(FakeDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            win = p.WindowInfo(
+                window_id="w:1001",
+                pid=42,
+                title="Form",
+                app_id="demo",
+                process_name="demo.exe",
+                is_active=True,
+                bounds=p.Bounds(0, 0, 800, 600),
+            )
+            self._state = p.DesktopState(
+                platform="windows",
+                permission_ok=True,
+                active_window=win,
+                target_window_id="w:1001",
+                view_id="v1",
+                windows=(win,),
+                elements=(
+                    p.UiElement("e1", "button", "Prepare", patterns=("invoke",), window_id="w:1001"),
+                    p.UiElement("e2", "edit", "Draft", patterns=("value",), window_id="w:1001"),
+                ),
+                capabilities=("checkpoint", "isolated_probe", "match_role", "live_guard", "new_field", "ref_check"),
+            )
+
+    drv = _DraftWindowDriver()
+    configure_driver_factory(
+        lambda *_: drv,
+        ComputerConfig(lease_dir=str(tmp_path / f"lease-empty-name-{explicit_empty_new_name}")),
+    )
+    ctx = ToolContext.for_testing(
+        tmp_path,
+        data_dir=tmp_path / "data",
+        session_id=f"s-en-{explicit_empty_new_name}",
+        invocation_type="turn",
+        invocation_id=f"turn-en-{explicit_empty_new_name}",
+    )
+    await computer_observe(ctx, window_id="w:1001", mode="ui_tree")
+    write_step: p.ActionStep = {"op": "type", "new_role": "edit", "clear": True, "text": "A12"}
+    if explicit_empty_new_name:
+        write_step["new_name"] = ""
+    with pytest.raises(ToolError) as err:
+        await computer_act(
+            ctx,
+            steps=[{"op": "click", "ref": "e1"}, write_step],
+            checkpoint="Ready",
+            expect=[{"role": "edit", "name": "", "value": "A12"}],
+        )
+    assert err.value.code == ("bad_request" if explicit_empty_new_name else "blocked")
+    assert drv.act_calls == []
+    await computer_close(ctx)

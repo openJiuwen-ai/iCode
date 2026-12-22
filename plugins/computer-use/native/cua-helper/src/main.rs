@@ -19,6 +19,7 @@ use protocol::{
 use serde_json::{Value, json};
 
 const MAX_REQ_LINE_BYTES: usize = 1024 * 1024; // 1 MiB ceiling per inbound JSONL request
+const MAX_RESP_LINE_BYTES: usize = 32 * 1024 * 1024; // 32 MiB ceiling matching Python MAX_RPC_LINE_BYTES
 const MAX_QUEUED_REQUESTS: usize = 16;
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -89,19 +90,86 @@ fn mark_io_broken(queue_pair: &Arc<(Mutex<WorkQueue>, Condvar)>) {
     }
 }
 
+struct BoundedVec {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl Write for BoundedVec {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "frame limit exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn value_min_json_len(val: &Value) -> usize {
+    match val {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 1,
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(items) => items
+            .iter()
+            .fold(2usize, |acc, v| acc.saturating_add(value_min_json_len(v))),
+        Value::Object(map) => map.iter().fold(2usize, |acc, (k, v)| {
+            acc.saturating_add(k.len())
+                .saturating_add(3)
+                .saturating_add(value_min_json_len(v))
+        }),
+    }
+}
+
+fn encode_response_line(resp: &RpcResponse, max_bytes: usize) -> Option<Vec<u8>> {
+    let oversize_fast = resp
+        .result
+        .as_ref()
+        .is_some_and(|val| value_min_json_len(val) >= max_bytes);
+    if !oversize_fast {
+        let mut writer = BoundedVec {
+            buf: Vec::new(),
+            limit: max_bytes.saturating_sub(1),
+            exceeded: false,
+        };
+        if serde_json::to_writer(&mut writer, resp).is_ok() {
+            writer.buf.push(b'\n');
+            return Some(writer.buf);
+        }
+        if !writer.exceeded {
+            return None;
+        }
+    }
+    let fallback = RpcResponse::err(
+        resp.id,
+        "unavailable",
+        format!(
+            "Response exceeded maximum {} MiB frame size; resize the window or capture a smaller region.",
+            MAX_RESP_LINE_BYTES / (1024 * 1024)
+        ),
+    );
+    let mut err_line = serde_json::to_vec(&fallback).ok()?;
+    err_line.push(b'\n');
+    (err_line.len() <= max_bytes).then_some(err_line)
+}
+
 fn write_response<W: Write>(
     out: &Arc<Mutex<BufWriter<W>>>,
     queue_pair: &Arc<(Mutex<WorkQueue>, Condvar)>,
     resp: &RpcResponse,
 ) -> bool {
-    let ok = match out.lock() {
-        Ok(mut guard) => {
-            serde_json::to_writer(&mut *guard, resp).is_ok()
-                && guard.write_all(b"\n").is_ok()
-                && guard.flush().is_ok()
-        }
+    let ok = encode_response_line(resp, MAX_RESP_LINE_BYTES).is_some_and(|line| match out.lock() {
+        Ok(mut guard) => guard.write_all(&line).is_ok() && guard.flush().is_ok(),
         Err(_) => false,
-    };
+    });
     if !ok {
         mark_io_broken(queue_pair);
     }
@@ -891,6 +959,7 @@ mod tests {
         fail_release: bool,
         release_gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
         release_calls: Arc<Mutex<usize>>,
+        observe_screenshot_bytes: usize,
     }
 
     #[test]
@@ -922,6 +991,7 @@ mod tests {
                 fail_release: false,
                 release_gate: None,
                 release_calls: Arc::new(Mutex::new(0)),
+                observe_screenshot_bytes: 0,
             }
         }
     }
@@ -953,9 +1023,22 @@ mod tests {
             _params: &ObserveParams,
             _cancel: &Arc<AtomicBool>,
         ) -> Result<ObserveResult, HelperError> {
+            let screenshot =
+                (self.observe_screenshot_bytes > 0).then(|| crate::protocol::ScreenshotPayload {
+                    capture_ms: 1,
+                    encode_ms: 1,
+                    zoom: 1,
+                    data_base64: "A".repeat(self.observe_screenshot_bytes),
+                    mime_type: "image/png".to_string(),
+                    width: 3840,
+                    height: 2160,
+                    scale_factor: 1.0,
+                    origin_x: 0,
+                    origin_y: 0,
+                });
             Ok(ObserveResult {
                 state: DesktopState::default(),
-                screenshot: None,
+                screenshot,
             })
         }
 
@@ -1354,5 +1437,75 @@ mod tests {
         let r2 = wait_for_reply_id(&out_buf, 2);
         assert_eq!(r2["ok"], false);
         drop(tx);
+    }
+
+    #[test]
+    fn oversize_response_returns_recoverable_same_id_error_within_limit() {
+        let small = RpcResponse::ok(7, json!({"state": "ok"}));
+        let small_line = encode_response_line(&small, 1024).unwrap();
+        assert!(small_line.ends_with(b"\n"));
+        let parsed: Value = serde_json::from_slice(&small_line).unwrap();
+        assert_eq!(parsed["id"], 7);
+        assert_eq!(parsed["ok"], true);
+
+        let large = RpcResponse::ok(
+            42,
+            json!({"state": {}, "screenshot": {"data_base64": "A".repeat(4096)}}),
+        );
+        let fallback_line = encode_response_line(&large, 512).unwrap();
+        assert!(fallback_line.len() <= 512);
+        let parsed: Value = serde_json::from_slice(&fallback_line).unwrap();
+        assert_eq!(parsed["id"], 42);
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["error"]["code"], "unavailable");
+        assert!(
+            parsed["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("region")
+        );
+    }
+
+    #[test]
+    fn oversize_observe_response_keeps_server_alive_for_subsequent_list_apps() {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let out_writer = SharedBuffer(Arc::clone(&out_buf));
+        let srv = thread::spawn(move || {
+            run_server_with_timeouts(
+                BufReader::new(ChannelReader::new(rx)),
+                out_writer,
+                || {
+                    Ok(MockBackend {
+                        // Matches a high-noise 3840x2160 PNG (~44 MiB base64) exceeding the 32 MiB JSONL cap.
+                        observe_screenshot_bytes: 44_243_144,
+                        ..Default::default()
+                    })
+                },
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+        });
+
+        tx.send(
+            b"{\"id\":1,\"method\":\"observe\",\"params\":{\"mode\":\"screenshot\"}}\n".to_vec(),
+        )
+        .unwrap();
+        let r1 = wait_for_reply_id(&out_buf, 1);
+        assert_eq!(r1["ok"], false);
+        assert_eq!(r1["error"]["code"], "unavailable");
+        assert!(r1["error"]["message"].as_str().unwrap().contains("region"));
+
+        tx.send(b"{\"id\":2,\"method\":\"list_apps\",\"params\":{}}\n".to_vec())
+            .unwrap();
+        let r2 = wait_for_reply_id(&out_buf, 2);
+        assert_eq!(r2["ok"], true);
+
+        tx.send(b"{\"id\":3,\"method\":\"shutdown\",\"params\":{}}\n".to_vec())
+            .unwrap();
+        let r3 = wait_for_reply_id(&out_buf, 3);
+        assert_eq!(r3["ok"], true);
+        drop(tx);
+        assert_eq!(srv.join().unwrap(), 0);
     }
 }

@@ -252,7 +252,11 @@ def _bind_fields(
             continue
         matches = select_controls(c, state)
         deferred = [
-            s for s in pending if s.new_role == c["role"] and s.new_name == c.get("name", "") and "ref" not in c
+            s
+            for s in pending
+            if s.new_role == c["role"]
+            and ((s.new_name == c.get("name")) if s.new_name else ("name" not in c))
+            and "ref" not in c
         ]
         if deferred:
             step = deferred[0]

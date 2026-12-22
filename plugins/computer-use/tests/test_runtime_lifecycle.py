@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from fake_driver import FakeDriver
 from icode_computer_use.policy import ComputerConfig, Owner
-from icode_computer_use.protocol import ComputerError, NormalizedStep
+from icode_computer_use.protocol import ActionOutcome, ComputerError, NormalizedStep
 from icode_computer_use.runtime import ComputerRegistry, DesktopLease
 
 
@@ -275,3 +275,64 @@ async def test_disconnect_after_release_preserves_the_acknowledged_cleanup(tmp_p
         assert not outcome.state.elements and registry.peek_state(owner.key) is None
     finally:
         await registry.close(owner.key)
+
+
+@pytest.mark.parametrize("close_mode", ["clean", "release_failed", "still_open"])
+async def test_timeout_preserves_known_release_failure_and_lease_settlement(tmp_path: Path, close_mode: str) -> None:
+    from icode_computer_use.lease import DesktopLease
+
+    lease_dir = tmp_path / f"lease-{close_mode}"
+
+    class TimeoutDriver(FakeDriver):
+        async def act(self, steps: object, **kwargs: object) -> ActionOutcome:
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        async def close(self) -> None:
+            if close_mode == "still_open":
+                await asyncio.Event().wait()
+            self._open = False
+            if close_mode == "release_failed":
+                raise ComputerError(
+                    "unavailable",
+                    "Desktop helper exited, but shutdown cleanup failed: Failed to release held inputs: left_mouse",
+                )
+
+        def terminate_sync(self) -> None:
+            if close_mode != "still_open":
+                self._open = False
+
+    drv = TimeoutDriver()
+    cfg = ComputerConfig(
+        lease_dir=str(lease_dir),
+        op_timeout=0.05,
+        close_timeout=0.08,
+        session_idle_seconds=0.0,
+    )
+    registry = ComputerRegistry(factory=lambda *_: drv, config=cfg)
+    owner = Owner((f"to-{close_mode}", "session", ""), "session", 0.0)
+    try:
+        with pytest.raises(ComputerError) as exc:
+            await registry.run(owner, lambda d: d.act([NormalizedStep("drag", x=10, y=10, to_x=50, to_y=50)]))
+        assert exc.value.code == "timeout"
+        contender = DesktopLease(lease_dir)
+        if close_mode == "clean":
+            assert exc.value.cleanup_warning == ""
+            assert "helper was closed and desktop lease released." in exc.value.message
+            contender.acquire("after-clean")
+            contender.release()
+        elif close_mode == "release_failed":
+            assert "Failed to release held inputs: left_mouse" in exc.value.cleanup_warning
+            assert "Failed to release held inputs: left_mouse" in exc.value.message
+            assert "helper was closed and desktop lease released." in exc.value.message
+            contender.acquire("after-release-failed")
+            contender.release()
+        else:
+            assert exc.value.cleanup_warning == ""
+            assert "still settling" in exc.value.message
+            with pytest.raises(ComputerError) as busy:
+                contender.acquire("while-settling")
+            assert busy.value.code == "lease_busy"
+    finally:
+        drv._open = False
+        registry.terminate_all_sync()

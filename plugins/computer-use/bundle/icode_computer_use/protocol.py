@@ -487,10 +487,11 @@ def validate_steps(
             case _:
                 raise ComputerError("bad_request", f"step[{idx}] has invalid direction {raw.get('direction')!r}.")
         ref = normalize_ref(str(raw.get("ref") or ""))
-        role = raw.get("new_role", "")
-        name = raw.get("new_name", "")
-        if not isinstance(role, str) or not isinstance(name, str) or (name and not role):
-            raise ComputerError("bad_request", "new_name requires new_role.")
+        role, name = raw.get("new_role", ""), raw.get("new_name", "")
+        if not isinstance(role, str) or not isinstance(name, str):
+            raise ComputerError("bad_request", "new_name must be a non-empty string and requires new_role.")
+        if "new_name" in raw and (not role or not name.strip()):
+            raise ComputerError("bad_request", "new_name must be a non-empty string and requires new_role.")
         if role:
             if (
                 ref
@@ -504,10 +505,8 @@ def validate_steps(
                     "blocked", "Use new_role only for new edit or checkbox fields without a ref or coordinates."
                 )
             ref = f"$new{idx}"
-        x = _finite_coord(raw.get("x"), "x", idx)
-        y = _finite_coord(raw.get("y"), "y", idx)
-        to_x = _finite_coord(raw.get("to_x"), "to_x", idx)
-        to_y = _finite_coord(raw.get("to_y"), "to_y", idx)
+        x, y = _finite_coord(raw.get("x"), "x", idx), _finite_coord(raw.get("y"), "y", idx)
+        to_x, to_y = _finite_coord(raw.get("to_x"), "to_x", idx), _finite_coord(raw.get("to_y"), "to_y", idx)
         raw_text = raw.get("text")
         text = "" if raw_text is None else str(raw_text)
         key_raw = str(raw.get("key") or "").strip()

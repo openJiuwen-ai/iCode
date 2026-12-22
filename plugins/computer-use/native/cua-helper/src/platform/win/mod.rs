@@ -274,11 +274,21 @@ impl PolicyGuard {
                 "elevated_target",
                 format!(
                     "Window {:?} is elevated (Windows UIPI blocks automation).",
-                    info.title
+                    clip_error_label(&info.title, 80)
                 ),
             ));
         }
         Ok(())
+    }
+}
+
+fn clip_error_label(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
     }
 }
 
@@ -1003,6 +1013,17 @@ impl PlatformBackend {
         app_name: &str,
         windows: &[WindowInfo],
     ) -> Option<(HWND, WindowInfo)> {
+        self.resolve_target_window_with_fg(app_id, window_id, app_name, windows, foreground_hwnd())
+    }
+
+    fn resolve_target_window_with_fg(
+        &self,
+        app_id: &str,
+        window_id: &str,
+        app_name: &str,
+        windows: &[WindowInfo],
+        fg: Option<HWND>,
+    ) -> Option<(HWND, WindowInfo)> {
         let name = if app_id.is_empty() { app_name } else { app_id };
         if !window_id.is_empty() {
             let (hwnd, expected_pid, expected_ctime) = parse_window_token(window_id)?;
@@ -1013,7 +1034,7 @@ impl PlatformBackend {
                 .iter()
                 .find(|w| w.window_id.eq_ignore_ascii_case(window_id))
                 .cloned()
-                .or_else(|| window_info_for_hwnd(hwnd, foreground_hwnd().unwrap_or(hwnd), false))?;
+                .or_else(|| window_info_for_hwnd(hwnd, fg.unwrap_or_default(), false))?;
             return (name.is_empty() || matches_process(&info, name)).then_some((hwnd, info));
         }
         if let Some(info) = windows.iter().find(|w| matches_process(w, name))
@@ -1225,17 +1246,15 @@ impl PlatformBackend {
             ));
         }
 
-        let verify_input_target = |live: &WindowInfo| {
-            self.policy
-                .enforce_window(live, allow_elevated)
-                .map_err(map_err)?;
+        let verify_input_target = |live: &WindowInfo| -> Result<(), HelperError> {
+            self.policy.enforce_window(live, allow_elevated)?;
             if !step.app_id.is_empty() && !matches_process(live, &step.app_id) {
-                return Err(make_err(
+                return Err(HelperError::new(
                     "blocked",
                     "Input target does not match the requested application.",
                 ));
             }
-            target::verify(baseline.window.as_ref(), &step.window_id, live).map_err(map_err)
+            target::verify(baseline.window.as_ref(), &step.window_id, live)
         };
         if target::uses_system_input(step) {
             let Some(fg) = foreground_window_info() else {
@@ -1244,7 +1263,7 @@ impl PlatformBackend {
                     "Cannot identify active foreground window for global HID input (fail-closed).",
                 ));
             };
-            verify_input_target(&fg)?;
+            verify_input_target(&fg).map_err(map_err)?;
         }
 
         let raw_hwnd = || {
@@ -1252,15 +1271,16 @@ impl PlatformBackend {
                 .map(|(hwnd, _, _)| hwnd)
                 .ok_or_else(|| make_err("blocked", "No valid input window."))
         };
-        let check_point_policy = |x: i32, y: i32| -> Result<(), Box<(StepReport, &'static str)>> {
+        let verify_point_target = |x: i32, y: i32| -> Result<(), HelperError> {
             let Some(info) = window_info_at_point(x, y) else {
-                return Err(make_err(
+                return Err(HelperError::new(
                     "blocked",
-                    &format!("Cannot identify target window at ({x},{y}) (fail-closed)."),
+                    format!("Cannot identify target window at ({x},{y}) (fail-closed)."),
                 ));
             };
             verify_input_target(&info)
         };
+        let check_point_policy = |x: i32, y: i32| verify_point_target(x, y).map_err(map_err);
 
         // Background-only UIA does not own the physical desktop. If the window
         // becomes foreground during a query, require the same batch baseline.
@@ -1282,7 +1302,9 @@ impl PlatformBackend {
                     "Target window exited or its HWND/PID was reused.",
                 ));
             }
-            let Some(info) = window_info_for_hwnd(stored.hwnd, stored.hwnd, false) else {
+            let Some(info) =
+                window_info_for_hwnd(stored.hwnd, foreground_hwnd().unwrap_or_default(), false)
+            else {
                 return Err(make_err("stale_ref", "Target window is no longer visible."));
             };
             if (!step.window_id.is_empty() && !step.window_id.eq_ignore_ascii_case(&info.window_id))
@@ -1519,7 +1541,9 @@ impl PlatformBackend {
                     );
                     check_point_policy(x, y)?;
                     self.input
-                        .click(raw_hwnd()?, x, y, right, double, cancel)
+                        .click_verified(raw_hwnd()?, (x, y), right, double, cancel, || {
+                            verify_point_target(x, y)
+                        })
                         .map_err(map_err)?;
                 }
             }
@@ -1572,7 +1596,10 @@ impl PlatformBackend {
                 check_point_policy(x, y)?;
                 check_point_policy(tx, ty)?;
                 self.input
-                    .drag(raw_hwnd()?, x, y, tx, ty, cancel)
+                    .drag(raw_hwnd()?, (x, y), (tx, ty), cancel, || {
+                        verify_point_target(x, y)?;
+                        verify_point_target(tx, ty)
+                    })
                     .map_err(map_err)?;
             }
             "scroll" => {
@@ -1591,7 +1618,14 @@ impl PlatformBackend {
                     .ok_or_else(|| make_err("blocked", "Cannot verify the scroll point."))?;
                 check_point_policy(x, y)?;
                 self.input
-                    .scroll(raw_hwnd()?, &step.direction, step.amount, at, cancel)
+                    .scroll(
+                        raw_hwnd()?,
+                        &step.direction,
+                        step.amount,
+                        at,
+                        cancel,
+                        || verify_point_target(x, y),
+                    )
                     .map_err(map_err)?;
             }
             "type" => {
@@ -2060,7 +2094,8 @@ impl DesktopPlatform for PlatformBackend {
             && let Some(target) = self.last_target_window.as_ref()
             && let Some((hwnd, pid, created)) = parse_window_token(&target.window_id)
             && verify_window_identity(hwnd, pid, created)
-            && let Some(current) = window_info_for_hwnd(hwnd, hwnd, false)
+            && let Some(current) =
+                window_info_for_hwnd(hwnd, foreground_hwnd().unwrap_or_default(), false)
             && current.bounds == target.bounds
             && self.policy.check_window_allowed(&current).is_ok()
         {
@@ -3177,6 +3212,66 @@ mod tests {
     }
 
     #[test]
+    fn untitled_window_fallback_uses_null_foreground_and_only_monitors_real_foreground() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            WS_VISIBLE,
+        };
+        use windows::core::w;
+
+        let _guard = TEST_BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut backend = PlatformBackend::new().expect("init backend");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                -30000,
+                -30000,
+                100,
+                50,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create offscreen untitled test window")
+        };
+        let initial = window_info_for_hwnd(hwnd, HWND::default(), false)
+            .expect("query offscreen untitled window");
+
+        // 1. Untitled window absent from enumerated list while system has no foreground window (None):
+        // fallback must report is_active=false so passive follow-up keeps its screenshot despite unrelated input.
+        let (_, passive_info) = backend
+            .resolve_target_window_with_fg("", &initial.window_id, "", &[], None)
+            .expect("resolve untitled window with no foreground");
+        assert!(!passive_info.is_active);
+        backend.input.simulate_input(0, 0, 100);
+        backend.input.begin_batch();
+        backend.input.watch(passive_info.is_active);
+        backend.input.simulate_input(220, 0, 300);
+        backend.input.finish_follow_up(|| false, true).unwrap();
+
+        // 2. When the window truly IS the foreground window (Some(hwnd)):
+        // is_active=true activates foreground monitoring and intercepts unrelated activity as human_takeover.
+        let (_, active_info) = backend
+            .resolve_target_window_with_fg("", &initial.window_id, "", &[], Some(hwnd))
+            .expect("resolve untitled window as foreground");
+        assert!(active_info.is_active);
+        backend.input.simulate_input(0, 0, 100);
+        backend.input.begin_batch();
+        backend.input.watch(active_info.is_active);
+        backend.input.simulate_input(220, 0, 300);
+        let err = backend.input.finish_follow_up(|| false, true).unwrap_err();
+        assert_eq!(err.code, "human_takeover");
+
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
     fn refresh_wait_target_updates_moved_window_bounds_and_falls_back_when_closed() {
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
@@ -3493,5 +3588,27 @@ mod tests {
         }))
         .expect("parse ActParams");
         assert!(!can_attempt_local_refresh(&tracked, "", "", false, false));
+    }
+
+    #[test]
+    fn elevated_window_error_clips_long_title_so_reason_stays_intact() {
+        let policy = PolicyGuard::default();
+        let info = WindowInfo {
+            window_id: "w:100:2a:17".into(),
+            pid: 42,
+            process_create_time: 17,
+            title: "T".repeat(340),
+            app_id: "demo".into(),
+            process_name: "demo.exe".into(),
+            is_elevated: true,
+            ..Default::default()
+        };
+        let err = policy.enforce_window(&info, false).unwrap_err();
+        assert_eq!(err.code, "elevated_target");
+        assert!(
+            err.message
+                .contains("is elevated (Windows UIPI blocks automation).")
+        );
+        assert!(err.message.len() < 160);
     }
 }
