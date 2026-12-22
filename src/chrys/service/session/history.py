@@ -20,7 +20,7 @@ import logging
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from itertools import chain, islice
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from chrys.foundation.i18n.formatting import format_message
@@ -66,7 +66,7 @@ from chrys.kernel.images import is_image_content
 from chrys.service import extension_state
 from chrys.service.agent_middleware.events.tool_events import ToolBatchRecord
 from chrys.service.agent_middleware.injection import ConsumedInjection
-from chrys.service.agent_middleware.reminders.hook_notices import has_pending_hook_notices, recorded_hook_notices
+from chrys.service.agent_middleware.reminders.hook_notices import plan_hook_cleanup
 from chrys.service.session.message_metadata import (
     TOOL_RESULT_METADATA_KEY,
     normalize_created_at,
@@ -593,29 +593,26 @@ class SessionHistoryManager:
         """Check if history ends with error/interrupted markers."""
         return self.trailing_status_marker() is not None
 
-    def _trim_turn_tail(self, start: int, *, keep_turn_markers: bool = False) -> FreshTurnCleanup:
+    def _trim_turn_tail(
+        self, start: int, *, abandon_pending: bool, keep_turn_markers: bool = False
+    ) -> FreshTurnCleanup:
         """Apply a fresh-turn or retry edit and keep its extension snapshot in sync."""
         state = self.state
         messages = self.messages
         tail = messages[start:]
         turns = [m for m in tail if m.additional_properties.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.TURN]
         retained = turns if keep_turn_markers else []
-        if len(tail) == len(retained):
+        hooks = plan_hook_cleanup(state, tail, abandon_pending=abandon_pending)
+        if len(tail) == len(retained) and not hooks.pending:
             return FreshTurnCleanup()
 
         removed = _user_item_ids(tail)
-        notices = recorded_hook_notices(tail, include_pending=True)
-        if notices:
-            # The same Hook can ride both the opener and a service delta.
-            # Only deleting its last carrier withdraws it.
-            folded = (message for block in state.get("compressed_msgs", ()) for message in block.messages)
-            kept = set(recorded_hook_notices(chain(islice(messages, start), folded), include_pending=True))
-            notices = tuple(key for key in dict.fromkeys(notices) if key not in kept)
-        extension_state.prepare_tail_edit(state, start, retained, removed_inputs=removed, removed_notices=notices)
+        extension_state.prepare_tail_edit(state, start, retained, removed_inputs=removed, hooks=hooks)
+        hooks.apply()
         messages[start:] = retained
         if turns and not keep_turn_markers:
             state["turn_counter"] = max(0, state.get("turn_counter", 0) - len(turns))
-        return FreshTurnCleanup(removed_item_ids=removed, removed_notices=notices)
+        return FreshTurnCleanup(removed_item_ids=removed, removed_notices=hooks.removed)
 
     def remove_trailing_markers(self) -> None:
         """Remove interrupted/error/awaiting markers and turn markers from end of history.
@@ -641,7 +638,7 @@ class SessionHistoryManager:
         messages = state.get("messages")
         if not isinstance(messages, list):
             return
-        self._trim_turn_tail(_trailing_marker_start(messages))
+        self._trim_turn_tail(_trailing_marker_start(messages), abandon_pending=False)
 
     # ------------------------------------------------------------------
     # Sub-agent pause marker
@@ -728,15 +725,7 @@ class SessionHistoryManager:
         messages = state.get("messages")
         if not isinstance(messages, list) or not messages:
             return FreshTurnCleanup()
-        cleanup = self._trim_failed_turn(messages, other_records_present)
-        # The old queue ends even when a partial answer kept the opener.
-        # Trim first so only surviving, recorded carriers protect a notice.
-        if has_pending_hook_notices(state):
-            _, abandoned = extension_state.reconcile_pending_notices(state)
-            cleanup = replace(cleanup, removed_notices=cleanup.removed_notices + abandoned)
-        return cleanup
 
-    def _trim_failed_turn(self, messages: list[Message], other_records_present: bool) -> FreshTurnCleanup:
         end = _trailing_marker_start(messages)
         start = current_turn_start(messages[:end])
         region = messages[start:end]
@@ -750,7 +739,7 @@ class SessionHistoryManager:
             for message in region
         )
         if not has_work and not other_records_present and any(opens_turn(message) for message in region):
-            return replace(self._trim_turn_tail(start), retired_previous_turn=True)
+            return replace(self._trim_turn_tail(start, abandon_pending=True), retired_previous_turn=True)
 
         # A retry's unanswered guidance belongs to this turn, but is not work
         # for the next prompt to inherit. Keep the opener even when malformed
@@ -770,7 +759,7 @@ class SessionHistoryManager:
             else:
                 break
         return replace(
-            self._trim_turn_tail(end, keep_turn_markers=True),
+            self._trim_turn_tail(end, abandon_pending=True, keep_turn_markers=True),
             retained_other_records=not has_work and other_records_present,
         )
 

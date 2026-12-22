@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
     from chrys.kernel import Message
+    from chrys.service.agent_middleware.reminders.hook_notices import HookCleanup
     from chrys.service.extension_events import ExtensionEvents
     from chrys.service.extension_runtime import BoundRuntime, ExtensionScope
 
@@ -139,12 +140,15 @@ class EventHistory:
         return ids
 
 
-def _hash_messages(update: Callable[[bytes], object], messages: Iterable[Any]) -> None:
+def _message_bytes(message: Message | dict[str, Any]) -> bytes:
     from chrys.service.state.serializers import serialized_message_payload
 
+    return (serialized_message_payload(message) + "\n").encode("utf-8", "surrogatepass")
+
+
+def _hash_messages(update: Callable[[bytes], object], messages: Iterable[Any]) -> None:
     for message in messages:
-        update(serialized_message_payload(message).encode("utf-8", "surrogatepass"))
-        update(b"\n")
+        update(_message_bytes(message))
 
 
 def _digest(state: dict[str, Any]) -> str:
@@ -203,31 +207,25 @@ def restore(state: dict[str, Any]) -> dict[str, Any]:
 
 def restore_for_activation(state: dict[str, Any], *, edit: HistoryEdit | None = None) -> dict[str, Any]:
     """Reconcile a fresh runtime with the checkpoint before opening observers."""
-    return reconcile_pending_notices(state, edit=edit)[0]
-
-
-def reconcile_pending_notices(
-    state: dict[str, Any], *, edit: HistoryEdit | None = None
-) -> tuple[dict[str, Any], tuple[str, ...]]:
-    """Apply the same withdrawals to the saved checkpoint and any live observers."""
-    from chrys.service.agent_middleware.reminders.hook_notices import discard_pending_hook_notices
+    from chrys.service.agent_middleware.reminders.hook_notices import plan_hook_cleanup
 
     record = restore(state)
-    removed = discard_pending_hook_notices(state)
-    if removed is None:
-        return record, ()
+    hooks = plan_hook_cleanup(state, abandon_pending=True)
+    if not hooks.pending:
+        return record
+    hooks.apply()
     if not record:
         state.pop(STATE_KEY, None)
-        return {}, removed
+        return {}
     # Bind both the edit and the notification to the saved snapshot. A failed
     # activation can then retry the restore without losing the withdrawal.
-    updated = _rebase(record, _digest(state), removed_notices=removed)
+    updated = _rebase(record, _digest(state), removed_notices=hooks.removed)
     state[STATE_KEY] = updated
     # Admission can still fail. Only its own edit may follow this verified
     # replacement. Saved snapshots can share the old record and must keep it.
     if edit is not None and edit._state is state and edit._record is record:
         edit._record = updated
-    return updated, removed
+    return updated
 
 
 def _rebase(
@@ -254,26 +252,35 @@ def prepare_tail_edit(
     retained: Sequence[Message],
     *,
     removed_inputs: tuple[str, ...],
-    removed_notices: tuple[str, ...] = (),
+    hooks: HookCleanup,
 ) -> None:
     """Rebind a verified checkpoint immediately before a synchronous tail replacement."""
     record = _record(state)
     if not record:
         state.pop(STATE_KEY, None)
         return
-    # Both digests use the same live prefix. Never reuse a hash across an await or a later edit.
+    # Split at the first changed carrier. After that, feed both digests
+    # the same bytes for every unchanged message, even after an early edit.
     messages = iter(state["messages"])
-    prefix = hashlib.sha256()
-    _hash_messages(prefix.update, islice(messages, start))
-    original = prefix.copy()
+    original = hashlib.sha256()
+    edited = None
+    for message in islice(messages, start):
+        payload = _message_bytes(message)
+        if hooks.pending and (cleaned := hooks.preview(message)) is not None:
+            if edited is None:
+                edited = original.copy()
+            edited.update(_message_bytes(cleaned))
+        elif edited is not None:
+            edited.update(payload)
+        original.update(payload)
+    if edited is None:
+        edited = original.copy()
     _hash_messages(original.update, messages)
     if record.get("history") != original.hexdigest():
         state.pop(STATE_KEY, None)
         return
-    _hash_messages(prefix.update, retained)
-    state[STATE_KEY] = _rebase(
-        record, prefix.hexdigest(), removed_inputs=removed_inputs, removed_notices=removed_notices
-    )
+    _hash_messages(edited.update, retained)
+    state[STATE_KEY] = _rebase(record, edited.hexdigest(), removed_inputs=removed_inputs, removed_notices=hooks.removed)
 
 
 class HistoryEdit:

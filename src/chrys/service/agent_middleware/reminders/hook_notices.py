@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+from copy import copy
+from dataclasses import dataclass
+from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind, read_pending_hook_notices
@@ -14,7 +17,7 @@ from .records import ReminderItem, find_user_message, history_newest_first, reco
 from .skills import SkillReferenceReminder
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 
     from chrys.kernel import Message
 
@@ -59,25 +62,52 @@ def observe_hook_notices(messages: Sequence[Message]) -> None:
         props[HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY] = [*pending, *new]
 
 
-def has_pending_hook_notices(state: Mapping[str, Any]) -> bool:
-    return any(
-        HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY in m.additional_properties for m in history_newest_first(state)
-    )
+@dataclass(slots=True)
+class HookCleanup:
+    """Pending properties to clear and the notices that lose their last carrier."""
+
+    pending: dict[int, MutableMapping[str, Any]]
+    removed: tuple[str, ...]
+
+    def preview(self, message: Message) -> Message | None:
+        """Show a changed carrier for checkpoint hashing without touching live history."""
+        if id(message.additional_properties) not in self.pending:
+            return None
+        cleaned = copy(message)
+        cleaned.additional_properties = dict(message.additional_properties)
+        del cleaned.additional_properties[HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY]
+        return cleaned
+
+    def apply(self) -> None:
+        for props in self.pending.values():
+            del props[HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY]
 
 
-def discard_pending_hook_notices(state: Mapping[str, Any]) -> tuple[str, ...] | None:
-    """Retire observations whose in-memory queue was abandoned or did not survive restore.
+def plan_hook_cleanup(state: Mapping[str, Any], tail: Sequence[Message] = (), *, abandon_pending: bool) -> HookCleanup:
+    """Withdraw tail-only IDs first, then abandoned observations newest first.
 
-    Return None for unmodified history. A durable record on any carrier,
-    including an excluded or folded one, still owns the same notice.
+    A retry keeps its queue, so surviving pending IDs still protect a notice.
+    On a fresh turn or restore, only a recorded body can protect it.
     """
-    pending: list[str] = []
-    for message in history_newest_first(state):
-        props = message.additional_properties
-        if message.role == "user" and (ids := read_pending_hook_notices(props)):
-            pending.extend(ids)
-            props.pop(HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY)
-    if not pending:
-        return None
-    recorded = set(recorded_hook_notices(history_newest_first(state)))
-    return tuple(key for key in dict.fromkeys(pending) if key not in recorded)
+
+    def survivors() -> Iterable[Message]:
+        # Skip the original tail. Structural turn markers carry no reminders.
+        return islice(history_newest_first(state), len(tail), None)
+
+    dropped = recorded_hook_notices(tail, include_pending=True)
+    pending = {}
+    abandoned: dict[str, None] = {}
+    if abandon_pending:
+        for message in survivors():
+            props = message.additional_properties
+            if message.role == "user" and (ids := read_pending_hook_notices(props)):
+                # Multiple views of the same input can share its properties.
+                pending[id(props)] = props
+                abandoned.update(dict.fromkeys(ids))
+    if not dropped and not pending:
+        return HookCleanup({}, ())
+
+    recorded = set(recorded_hook_notices(survivors(), include_pending=not abandon_pending))
+    tail_only = (key for key in dict.fromkeys(dropped) if key not in abandoned)
+    removed = tuple(key for key in (*tail_only, *abandoned) if key not in recorded)
+    return HookCleanup(pending, removed)

@@ -217,6 +217,93 @@ def test_live_and_saved_history_apply_the_same_withdrawals_once() -> None:
     assert not saved.drain_notices()
 
 
+@pytest.mark.parametrize(
+    ("trim", "location"),
+    [
+        (True, "none"),
+        (True, "tail"),
+        (True, "opener"),
+        (True, "folded"),
+        (True, "earlier"),
+        (False, "none"),
+        (False, "opener"),
+        (False, "folded"),
+        (False, "earlier"),
+    ],
+)
+def test_fresh_turn_serializes_each_unchanged_message_once(location, trim, monkeypatch) -> None:
+    from chrys.service.context.providers.history import CompressedBlock
+    from chrys.service.state import serializers
+
+    opener, guidance = _opener("go"), _guidance()
+    manager = _history([opener, Message("assistant", ["partial"]), guidance])
+    if not trim:
+        manager.prepare_fresh_turn()
+    # An older pending observation can split the unchanged history in two.
+    unchanged = [Message("assistant", [str(i)]) for i in range(10)]
+    earlier = _opener("earlier", "old")
+    manager.messages[1:1] = [*unchanged[:5], earlier, *unchanged[5:]]
+    folded = _opener("folded")
+    manager.state["compressed_msgs"] = [CompressedBlock("old", messages=[folded])]
+    notice = new_analytics_id()
+    carriers = {"tail": guidance, "opener": opener, "folded": folded, "earlier": earlier}
+    if location != "none":
+        carriers[location].additional_properties[HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY] = [notice]
+    extension_state.checkpoint(manager.state, {}, ExtensionEvents({}))
+    original = serializers.serialized_message_payload
+    visits = []
+
+    def count(message):
+        if message in unchanged:
+            visits.append(message)
+        return original(message)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(serializers, "serialized_message_payload", count)
+        cleanup = manager.prepare_fresh_turn()
+    assert visits == (unchanged if trim or location != "none" else [])
+    assert cleanup.removed_notices == (() if location == "none" else (notice,))
+    assert extension_state.restore(manager.state)["removed_notices"] == list(cleanup.removed_notices)
+
+
+def test_fresh_turn_clears_pending_even_when_a_record_protects_every_notice() -> None:
+    notice = new_analytics_id()
+    opener = _opener("go")
+    pending = HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY
+    opener.additional_properties[pending] = [notice]
+    manager = _history([opener, Message("assistant", ["partial"]), _guidance()])
+    manager.messages[0].additional_properties[HistoryMarkerKind.SYSTEM_REMINDERS_KEY] = [
+        {"kind": "event", "text": "delivered", "notice_id": notice}
+    ]
+    extension_state.checkpoint(manager.state, {}, ExtensionEvents({}))
+    original = manager.state[extension_state.STATE_KEY]
+
+    assert not manager.prepare_fresh_turn().removed_notices
+    assert pending not in opener.additional_properties
+    saved = extension_state.restore(manager.state)
+    assert saved["removed_notices"] == []
+    assert original["history"] != saved["history"]
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_fresh_turn_with_no_valid_checkpoint_still_withdraws_in_order(stale) -> None:
+    shared, tail_only = new_analytics_id(), new_analytics_id()
+    opener, guidance = _opener("go"), _guidance()
+    pending = HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY
+    opener.additional_properties[pending] = [shared]
+    guidance.additional_properties[pending] = [shared, tail_only]
+    manager = _history([opener, Message("assistant", ["partial"]), guidance])
+    if stale:
+        extension_state.checkpoint(manager.state, {}, ExtensionEvents({}))
+        # The mismatch is about to disappear with the unanswered input.
+        guidance.additional_properties["changed"] = True
+
+    assert manager.prepare_fresh_turn().removed_notices == (tail_only, shared)
+    assert pending not in opener.additional_properties
+    assert extension_state.STATE_KEY not in manager.state
+    assert not manager.prepare_fresh_turn().removed_notices
+
+
 def test_tail_edit_hashes_the_live_prefix_once_and_rejects_in_place_changes(monkeypatch) -> None:
     from chrys.service.state import serializers
 
