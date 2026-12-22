@@ -149,7 +149,7 @@ async def test_blank_lines_do_not_hide_mcp_payload_or_omission_notice(tmp_path: 
     assert _tokenizer.count_tokens(item.text) <= 8000
     (spill,) = (tmp_path / TOOL_RESULTS_DIR_NAME).glob("mcp_*.txt")
     assert str(spill) in item.text
-    assert spill.read_text() == f"{body}\n\nlater"
+    assert spill.read_text(encoding="utf-8") == f"{body}\n\nlater"
 
 
 async def test_final_mcp_block_fits_after_crlf_normalization() -> None:
