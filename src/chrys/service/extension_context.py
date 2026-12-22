@@ -173,6 +173,9 @@ class _RequestSnapshot:
                     and tuple(items) == previous.messages
                     and len(before) <= len(previous.marks)
                     and prefix[: len(previous.marks)] == previous.marks
+                    # Image-only inputs also lack an SDK message. A new Hook
+                    # on such an input changes the prefix just like one on text.
+                    and all(mark.kind in ("history_fold", "tool_group") for mark in prefix[len(previous.marks) :])
                 )
             elif previous and index < len(previous.messages) and item == previous.messages[index]:
                 item = previous.messages[index]

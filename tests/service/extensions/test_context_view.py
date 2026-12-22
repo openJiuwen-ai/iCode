@@ -15,7 +15,7 @@ from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.invocations import InvocationOrigin, current_invocation_origin
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY
-from chrys.kernel import EXCLUDED_KEY, AgentSession, Message
+from chrys.kernel import EXCLUDED_KEY, AgentSession, Content, Message
 from chrys.kernel.context_delivery import ContextDelivery, ContextPrefix
 from chrys.kernel.context_marks import input_marks
 from chrys.service.agent_middleware.reminders.skills import SkillReferenceReminder
@@ -87,12 +87,15 @@ async def test_appending_a_message_with_new_marks_extends_the_pending_request():
     assert _view(input_marks(expanded)).hook_notices == _view(appended.marks).hook_notices[1:]
 
 
-async def test_new_marks_on_the_old_opener_invalidate_pending_updates_even_when_appending():
+@pytest.mark.parametrize("image_only", [False, True])
+async def test_new_marks_on_the_old_opener_invalidate_pending_updates_even_when_appending(image_only):
     mw, _ = reminder_pair(runtime=None)
     mw.prepare_turn()
-    opener = Message("user", ["one"])
+    opener = Message("user", [Content.from_data(b"image", "image/png")] if image_only else ["one"])
     stamp_message_source(opener.additional_properties, "human_user")
     initial = _RequestSnapshot.capture(await enrich_call(mw, [opener]), None)
+    assert bool(initial.messages) == (not image_only)
+    assert _RequestSnapshot.capture([opener, Message("user", ["two"])], initial).extends_previous
     mw.queue_hook_reminders(["late event"])
     await enrich_call(mw, [opener])
     expanded = await enrich_call(mw, [opener, Message("assistant", ["done"]), Message("user", ["two"])])
