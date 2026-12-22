@@ -58,6 +58,10 @@ def _join_sections(*sections: str) -> str:
     return "\n".join(section for section in sections if section)
 
 
+def _is_blank(text: str) -> bool:
+    return not text or text.isspace()
+
+
 def _line_marker(omitted: int, total_tokens: int) -> str:
     return f"[...truncated {omitted} lines (estimated {total_tokens} tokens total)...]"
 
@@ -95,7 +99,7 @@ def _char_truncate(
         tail_count = kept - head_count
         head = text[:head_count]
         tail = text[len(text) - tail_count :] if tail_count else ""
-        if fallback is not None and not (head.strip() or tail.strip()):
+        if fallback is not None and _is_blank(head) and _is_blank(tail):
             return fallback
         marker = _char_marker(len(text) - kept, total_tokens)
         return _join_sections(head, marker, suffix, tail)
@@ -237,9 +241,6 @@ def _line_truncate(
 ) -> str | None:
     """Keep whole lines when possible, otherwise fall back to character truncation."""
     head_lines, tail_lines, line_count = _line_windows(text, max_tokens)
-    if line_count <= 1:
-        return None
-
     suffix_units = _tokenizer.count_token_units(truncation_suffix) + _NEWLINE_UNITS if truncation_suffix else 0
     # CRLF normalization can save one character per line plus the final newline.
     # Check the full payload before reserving marker space, without joining huge logs.
@@ -248,6 +249,9 @@ def _line_truncate(
         normalized = "\n".join(head_lines)
         if tokens_from_units(_tokenizer.count_token_units(normalized) + suffix_units) <= max_tokens:
             return _join_sections(normalized, truncation_suffix)
+
+    if line_count <= 1:
+        return None
 
     initial_marker = _line_marker(line_count, total_tokens)
     footer_cost = tokens_from_units(_tokenizer.count_token_units(initial_marker) + suffix_units)
@@ -288,8 +292,8 @@ def _line_truncate(
             head = "\n".join(head_lines[:head_end])
             tail = "\n".join(tail_lines[-tail_count:]) if tail_count else ""
             result = _join_sections(head, marker, truncation_suffix, tail)
-            if units == suffix_units + (head_end + tail_count) * _NEWLINE_UNITS:
-                # Only empty lines survived. Try to recover visible text at either end.
+            if _is_blank(head) and _is_blank(tail):
+                # Only whitespace survived. Try to recover visible text at either end.
                 return _char_truncate(
                     text,
                     max_tokens,
@@ -376,7 +380,7 @@ def truncate_content_texts(
                 total_tokens=text_tokens,
                 head_ratio=_DEFAULT_HEAD_RATIO,
                 truncation_suffix=footer_suffix,
-                force_truncation=True,
+                force_truncation=dropped_count > 0,
             )
             # Verify the final block together with the unrounded prefix, including its separator.
             total = tokens_from_units(prefix_units + _tokenizer.count_token_units(truncated))

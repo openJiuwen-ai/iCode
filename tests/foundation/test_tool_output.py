@@ -198,10 +198,16 @@ def test_crlf_normalization_checks_the_full_budget_before_reserving_a_marker() -
     normalized = "\n".join(lines)
     assert _tokenizer.count_tokens(normalized) == 1999
     assert truncate_output(text, 2000) == normalized
+    assert truncate_content_texts([text], 2000) == [normalized]
     assert truncate_output(text, 2002, truncation_suffix="[saved]") == normalized + "\n[saved]"
     bounded = truncate_output(text, 2000, truncation_suffix="[saved]")
     assert "[saved]" in bounded and "truncated" in bounded
     assert _tokenizer.count_tokens(bounded) <= 2000
+
+
+def test_single_line_fits_after_crlf_normalization() -> None:
+    body = "x" * 8002
+    assert truncate_output(body + "\r\n", 2000) == body
 
 
 def test_non_additive_join_is_recounted() -> None:
