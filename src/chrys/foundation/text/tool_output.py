@@ -240,8 +240,16 @@ def _line_truncate(
     if line_count <= 1:
         return None
 
-    initial_marker = _line_marker(line_count, total_tokens)
     suffix_units = _tokenizer.count_token_units(truncation_suffix) + _NEWLINE_UNITS if truncation_suffix else 0
+    # CRLF normalization can save one character per line plus the final newline.
+    # Check the full payload before reserving marker space, without joining huge logs.
+    min_units = (len(text) - line_count - 1) * MIN_UNITS_PER_CHAR + suffix_units
+    if not force_truncation and tokens_from_units(min_units) <= max_tokens and "\r\n" in text:
+        normalized = "\n".join(head_lines)
+        if tokens_from_units(_tokenizer.count_token_units(normalized) + suffix_units) <= max_tokens:
+            return _join_sections(normalized, truncation_suffix)
+
+    initial_marker = _line_marker(line_count, total_tokens)
     footer_cost = tokens_from_units(_tokenizer.count_token_units(initial_marker) + suffix_units)
     if footer_cost > max_tokens:
         return None
@@ -257,8 +265,7 @@ def _line_truncate(
     if head_end + tail_count == line_count:
         if force_truncation:
             return None  # Multi-item truncation must actually omit payload.
-        # CRLF normalization can make every line fit. With no marker there
-        # is one fewer separator. Keep any notice about the original output.
+        # Dropping the final separator alone can also bring the result within budget.
         if tokens_from_units(units - _NEWLINE_UNITS) <= max_tokens:
             return _join_sections("\n".join(head_lines), truncation_suffix)
 
@@ -281,7 +288,7 @@ def _line_truncate(
             head = "\n".join(head_lines[:head_end])
             tail = "\n".join(tail_lines[-tail_count:]) if tail_count else ""
             result = _join_sections(head, marker, truncation_suffix, tail)
-            if not force_truncation and units == suffix_units + (head_end + tail_count) * _NEWLINE_UNITS:
+            if units == suffix_units + (head_end + tail_count) * _NEWLINE_UNITS:
                 # Only empty lines survived. Try to recover visible text at either end.
                 return _char_truncate(
                     text,

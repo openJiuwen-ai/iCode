@@ -192,6 +192,18 @@ def test_normalized_lines_need_no_room_for_an_unused_marker() -> None:
     assert "truncated" in truncate_output(text, 214, force_truncation=True)
 
 
+def test_crlf_normalization_checks_the_full_budget_before_reserving_a_marker() -> None:
+    lines = ["aaaaaaa"] * 1000
+    text = "\r\n".join(lines)
+    normalized = "\n".join(lines)
+    assert _tokenizer.count_tokens(normalized) == 1999
+    assert truncate_output(text, 2000) == normalized
+    assert truncate_output(text, 2002, truncation_suffix="[saved]") == normalized + "\n[saved]"
+    bounded = truncate_output(text, 2000, truncation_suffix="[saved]")
+    assert "[saved]" in bounded and "truncated" in bounded
+    assert _tokenizer.count_tokens(bounded) <= 2000
+
+
 def test_non_additive_join_is_recounted() -> None:
     text = "\n".join(["中" * 10 for _ in range(100)])
     result = truncate_output(text, 50, truncation_suffix="中" * 10)
