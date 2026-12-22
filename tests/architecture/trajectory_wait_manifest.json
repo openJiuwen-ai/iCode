@@ -430,7 +430,7 @@
         ["wrapper", "await apply_compaction(working_messages, strategy=compaction_strategy, tokenizer=tokenizer, context=context)", "unresolved", "chrys.kernel.compaction.apply_compaction"]
       ],
       "BaseChatClient._prepare_wire_call": [
-        ["awaitable", "await delivery.owner.source.collect(plan, messages)", "unresolved"],
+        ["awaitable", "await delivery.owner.source.collect(plan, history)", "unresolved"],
         ["wrapper", "await self._prepare_messages_for_model_call([] if call_context.continuation_poll else messages, context=call_context, **compaction_overrides)", "unresolved", "chrys.kernel.client.BaseChatClient._prepare_messages_for_model_call"]
       ],
       "BaseChatClient._validate_options": [

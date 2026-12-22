@@ -1201,7 +1201,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         delivery: ContextAttempt | None = None,
     ) -> tuple[list[Message], dict[str, Any]]:
         """Apply compaction and context admission for one wire attempt."""
-        from .compaction import CompactionAdmissionState, ContextProjectionSink
+        from .compaction import CompactionAdmissionState, CompactionHistory, ContextProjectionSink
 
         strategy = compaction_overrides.get("compaction_strategy")
         tokenizer = compaction_overrides.get("tokenizer")
@@ -1212,11 +1212,16 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         overhead = call_context.request_overhead_tokens
         plan = delivery.prepare(options_snapshot, count) if delivery is not None else None
         if plan is not None:
+            # Tool-loop copies share exclusions, but can lack the summaries
+            # that replaced them. Only replay existing history before budgeting.
+            history = messages
+            if not call_context.continuation_poll and isinstance(strategy, CompactionHistory):
+                history = strategy.project_cached_history(messages)
             if delivery is not None and delivery.owner.source is not None:
-                plan = await delivery.owner.source.collect(plan, messages)
+                plan = await delivery.owner.source.collect(plan, history)
             if isinstance(strategy, CompactionAdmissionState):
                 overhead = max(overhead, strategy.system_overhead_tokens)
-            reserve = plan.reserve(messages)
+            reserve = plan.reserve(history)
             call_context = replace(
                 call_context,
                 request_overhead_tokens=overhead + reserve,

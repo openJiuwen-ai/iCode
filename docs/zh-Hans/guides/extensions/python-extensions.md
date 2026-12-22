@@ -229,7 +229,7 @@ async def track_tests(request: ModelRequest):
 
 ### 查看本次请求中的目录、提醒和摘要
 
-在 `before_model` 中读 `request.visible_context`，无需解析提示词。视图反映本次压缩前的候选输入。即使 `request.messages` 只有增量，视图也包含已确认的远端前缀。后续压缩可能改变最终发送的内容。
+在 `before_model` 中读 `request.visible_context`，无需解析提示词。视图反映本次压缩前的候选输入，包含同一轮工具调用之间已经生效的摘要。即使 `request.messages` 只有增量，视图也包含已确认的远端前缀。后续压缩可能改变最终发送的内容。
 
 ```python
 from chrys.extensions import Extension, ModelRequest, ContextUpdate, withdraw

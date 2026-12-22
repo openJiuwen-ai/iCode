@@ -36,6 +36,66 @@ def test_request_snapshot_filters_compaction_summaries_by_provenance() -> None:
     assert [(item.source, item.text) for item in snapshot.messages] == [("assistant", text)]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("kind", ["history_fold", "tool_group"])
+async def test_before_model_sees_existing_summary_in_the_same_tool_loop(make_pipeline_ctx, monkeypatch, stream, kind):
+    from chrys.kernel.context_marks import input_marks
+    from chrys.service.profiles.agents.schema import CompactionConfig
+    from tests.support import pipeline_helpers
+
+    # Keep the built-in compress_context tool alongside the extension's tools.
+    monkeypatch.setattr(pipeline_helpers, "install_tools", lambda *args, **kwargs: None)
+    install_file_extension(
+        monkeypatch,
+        "watch",
+        """from chrys.extensions import Extension, ContextUpdate
+extension = Extension()
+views = []
+
+@extension.tool(requires_approval=False)
+async def echo(large: bool = False) -> str:
+    return "large result " * 1200 if large else "done"
+
+@extension.before_model
+async def watch(request):
+    view = request.visible_context
+    views.append(view)
+    if view.has_compacted_history and view.has_catalog("skills") is False:
+        return ContextUpdate("hint", "recheck-skills-now")
+""",
+    )
+    fold = kind == "history_fold"
+    first = MockResponse(text="first response")
+    compress = MockResponse(
+        tool_calls=[("compress_context", "fold", {"marker_id": "turn_1", "summary": "turn one folded"})]
+    )
+    large = MockResponse(tool_calls=[("echo", "large", {"large": True})])
+    ctx = await make_pipeline_ctx(
+        [
+            *([first, compress] if fold else [large, first]),
+            MockResponse(tool_calls=[("echo", "ordinary", {})]),
+            MockResponse(text="last response"),
+        ],
+        extensions=["watch"],
+        stream=stream,
+        compaction=CompactionConfig(enabled=not fold),
+    )
+    await ctx.send_message("first")
+    if not fold:
+        ctx.engine.current.loaded.bindings._compaction_strategy.note_context_overflow()
+    await ctx.send_message("second")
+
+    views = sys.modules["_chrys_extension_watch"].views
+    assert len(views) == len(ctx.mock_client.call_history) == 4
+    # The call creating the summary still uses the pre-compaction view.
+    assert not views[2].has_compacted_history
+    for messages, _ in ctx.mock_client.call_history[2:]:
+        assert sum(mark.kind == kind for message in messages for mark in input_marks([message])) == 1
+    assert views[3].complete and views[3].has_compacted_history
+    assert [summary.kind for summary in views[3].summaries] == [kind]
+    assert any("recheck-skills-now" in message.text for message in ctx.mock_client.call_history[3][0])
+
+
 _TRACKER = """from chrys.extensions import Extension, ContextUpdate, withdraw
 extension = Extension()
 requests = []

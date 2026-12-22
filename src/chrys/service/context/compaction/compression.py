@@ -737,32 +737,20 @@ class CompressionEngine:
                 return True
         return False
 
-    def _prune_stale_compressed_context_cache(self) -> None:
-        """Drop cached summaries that no longer match provider state."""
-        stale_block_ids = [
-            block_id
-            for block_id in self._compressed_context_cache
-            if self._find_state_summary(block_id) is None or not self._state_has_compressed_block(block_id)
-        ]
-        for block_id in stale_block_ids:
-            self._compressed_context_cache.pop(block_id, None)
-
-    def reinject_summaries(self, messages: list[Message]) -> None:
-        """Re-inject emergency compressed summaries into per-call copies."""
-        self._reinject_cached_summaries(messages)
+    def reinject_summaries(self, messages: list[Message], *, preview: bool = False) -> None:
+        """Rebuild a copied request. Only actual compaction may prune stale entries or mark history."""
+        self._reinject_cached_summaries(messages, preview=preview)
         if self._state is not None:
             # After the summaries: the archive index goes in front of them.
-            project_archive(self._state, messages)
+            project_archive(self._state, messages, preview=preview)
 
-    def _reinject_cached_summaries(self, messages: list[Message]) -> None:
-        if not self._compressed_context_cache:
-            return
-        self._prune_stale_compressed_context_cache()
-        if not self._compressed_context_cache:
-            return
-
+    def _reinject_cached_summaries(self, messages: list[Message], *, preview: bool) -> None:
         needed: dict[str, int] = {}
-        for block_id, cached in self._compressed_context_cache.items():
+        for block_id, cached in tuple(self._compressed_context_cache.items()):
+            if self._find_state_summary(block_id) is None or not self._state_has_compressed_block(block_id):
+                if not preview:
+                    del self._compressed_context_cache[block_id]
+                continue
             if _message_present(messages, cached.summary_message):
                 continue
 

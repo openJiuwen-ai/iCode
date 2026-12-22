@@ -229,7 +229,7 @@ The optional `display` accepts up to 160 printable characters. Chat shows one li
 
 ### Inspect catalogs, reminders and summaries
 
-Read `request.visible_context` in `before_model` to inspect the candidate input before compaction. It includes the confirmed remote prefix even when `request.messages` contains only a delta. Compaction may still change the final request.
+Read `request.visible_context` in `before_model` to inspect the candidate input before compaction. It includes summaries already in effect, even between tool calls in the same turn. It includes the confirmed remote prefix even when `request.messages` contains only a delta. Compaction may still change the final request.
 
 ```python
 from chrys.extensions import ContextUpdate, Extension, ModelRequest, withdraw

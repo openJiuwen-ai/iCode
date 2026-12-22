@@ -308,6 +308,13 @@ class CompactionAdmissionState(Protocol):
 
 
 @runtime_checkable
+class CompactionHistory(Protocol):
+    """Replay established replacements on a request view without running a new compaction."""
+
+    def project_cached_history(self, messages: Sequence[Message]) -> Sequence[Message]: ...
+
+
+@runtime_checkable
 class ContextProjectionSink(Protocol):
     """Account for actual request-only context separately from fixed overhead."""
 

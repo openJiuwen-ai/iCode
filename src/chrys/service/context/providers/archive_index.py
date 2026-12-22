@@ -31,6 +31,7 @@ where a fold has just rewritten everything after the summaries anyway.
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
@@ -372,7 +373,7 @@ def _replace_index(
     return ArchiveMerge(index=index, previous_index=previous_index, merged_summaries=())
 
 
-def project_archive(state: dict[str, Any], messages: list[Message]) -> bool:
+def project_archive(state: dict[str, Any], messages: list[Message], *, preview: bool = False) -> bool:
     """Make the request list *messages* show the head ``state["messages"]`` holds; return whether it changed.
 
     A request list built before a merge still carries the summaries the
@@ -409,6 +410,10 @@ def project_archive(state: dict[str, Any], messages: list[Message]) -> bool:
                 continue
         elif message.additional_properties.get(_BLOCK_ID_KEY) not in archived_block_ids:
             continue
+        if preview:
+            # The extension may stop the request before compaction commits.
+            message = messages[position] = copy(message)
+            message.additional_properties = message.additional_properties.copy()
         changed |= set_excluded(message, excluded=True, reason=REASON_ARCHIVED)
     if not present and head_start is not None:
         messages.insert(head_start, index)
