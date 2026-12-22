@@ -607,7 +607,9 @@ class SessionHistoryManager:
             return FreshTurnCleanup()
 
         removed = _user_item_ids(tail)
-        extension_state.prepare_tail_edit(state, start, retained, removed_inputs=removed, hooks=hooks)
+        extension_state.prepare_history_edit(
+            state, hooks=hooks, tail_start=start, retained=retained, removed_inputs=removed
+        )
         hooks.apply()
         messages[start:] = retained
         if turns and not keep_turn_markers:

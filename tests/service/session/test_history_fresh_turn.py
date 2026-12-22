@@ -218,26 +218,30 @@ def test_live_and_saved_history_apply_the_same_withdrawals_once() -> None:
 
 
 @pytest.mark.parametrize(
-    ("trim", "location"),
+    ("operation", "location"),
     [
-        (True, "none"),
-        (True, "tail"),
-        (True, "opener"),
-        (True, "folded"),
-        (True, "earlier"),
-        (False, "none"),
-        (False, "opener"),
-        (False, "folded"),
-        (False, "earlier"),
+        ("trim", "none"),
+        ("trim", "tail"),
+        ("trim", "opener"),
+        ("trim", "folded"),
+        ("trim", "earlier"),
+        ("no_trim", "none"),
+        ("no_trim", "opener"),
+        ("no_trim", "folded"),
+        ("no_trim", "earlier"),
+        ("activate", "none"),
+        ("activate", "opener"),
+        ("activate", "folded"),
+        ("activate", "earlier"),
     ],
 )
-def test_fresh_turn_serializes_each_unchanged_message_once(location, trim, monkeypatch) -> None:
+def test_history_cleanup_serializes_each_unchanged_message_once(operation, location, monkeypatch) -> None:
     from chrys.service.context.providers.history import CompressedBlock
     from chrys.service.state import serializers
 
     opener, guidance = _opener("go"), _guidance()
     manager = _history([opener, Message("assistant", ["partial"]), guidance])
-    if not trim:
+    if operation == "no_trim":
         manager.prepare_fresh_turn()
     # An older pending observation can split the unchanged history in two.
     unchanged = [Message("assistant", [str(i)]) for i in range(10)]
@@ -260,10 +264,36 @@ def test_fresh_turn_serializes_each_unchanged_message_once(location, trim, monke
 
     with monkeypatch.context() as patch:
         patch.setattr(serializers, "serialized_message_payload", count)
-        cleanup = manager.prepare_fresh_turn()
-    assert visits == (unchanged if trim or location != "none" else [])
-    assert cleanup.removed_notices == (() if location == "none" else (notice,))
-    assert extension_state.restore(manager.state)["removed_notices"] == list(cleanup.removed_notices)
+        if operation == "activate":
+            saved = extension_state.restore_for_activation(manager.state)
+            removed = tuple(saved["removed_notices"])
+        else:
+            removed = manager.prepare_fresh_turn().removed_notices
+    no_edit = operation == "no_trim" and location == "none"
+    assert visits == ([] if no_edit else unchanged)
+    assert removed == (() if location == "none" else (notice,))
+    assert extension_state.restore(manager.state)["removed_notices"] == list(removed)
+
+
+def test_fresh_turn_withdraws_tail_then_surviving_pending_notices_newest_first() -> None:
+    from chrys.service.context.providers.history import CompressedBlock
+
+    opener, guidance, folded = _opener("go"), _guidance(), _opener("folded", "old")
+    manager = _history([opener, Message("assistant", ["partial"]), guidance])
+    manager.state["compressed_msgs"] = [CompressedBlock("old", messages=[folded])]
+    pending = HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY
+    earlier = manager.messages[0]
+    tail_id, opener_id, earlier_id, folded_id = (new_analytics_id() for _ in range(4))
+    guidance.additional_properties[pending] = [earlier_id, tail_id]
+    opener.additional_properties[pending] = [opener_id]
+    earlier.additional_properties[pending] = [earlier_id]
+    folded.additional_properties[pending] = [folded_id, opener_id]
+    extension_state.checkpoint(manager.state, {}, ExtensionEvents({}))
+
+    removed = manager.prepare_fresh_turn().removed_notices
+    assert removed == (tail_id, opener_id, earlier_id, folded_id)
+    assert all(pending not in message.additional_properties for message in (opener, earlier, folded))
+    assert extension_state.restore(manager.state)["removed_notices"] == list(removed)
 
 
 def test_fresh_turn_clears_pending_even_when_a_record_protects_every_notice() -> None:

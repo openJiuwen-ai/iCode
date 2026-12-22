@@ -86,6 +86,7 @@ class HookCleanup:
 def plan_hook_cleanup(state: Mapping[str, Any], tail: Sequence[Message] = (), *, abandon_pending: bool) -> HookCleanup:
     """Withdraw tail-only IDs first, then abandoned observations newest first.
 
+    The tail is the entire original suffix, including structural markers.
     A retry keeps its queue, so surviving pending IDs still protect a notice.
     On a fresh turn or restore, only a recorded body can protect it.
     """
@@ -100,6 +101,8 @@ def plan_hook_cleanup(state: Mapping[str, Any], tail: Sequence[Message] = (), *,
     if abandon_pending:
         for message in survivors():
             props = message.additional_properties
+            if HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY not in props:
+                continue
             if message.role == "user" and (ids := read_pending_hook_notices(props)):
                 # Multiple views of the same input can share its properties.
                 pending[id(props)] = props

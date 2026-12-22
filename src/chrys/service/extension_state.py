@@ -140,20 +140,20 @@ class EventHistory:
         return ids
 
 
-def _message_bytes(message: Message | dict[str, Any]) -> bytes:
-    from chrys.service.state.serializers import serialized_message_payload
-
-    return (serialized_message_payload(message) + "\n").encode("utf-8", "surrogatepass")
-
-
-def _hash_messages(update: Callable[[bytes], object], messages: Iterable[Any]) -> None:
-    for message in messages:
-        update(_message_bytes(message))
+def _hash_payload(payload: str, *updates: Callable[[bytes], object]) -> None:
+    """Share encoded bytes between digests without retaining them across messages."""
+    data = payload.encode("utf-8", "surrogatepass")
+    for update in updates:
+        update(data)
+        update(b"\n")
 
 
 def _digest(state: dict[str, Any]) -> str:
+    from chrys.service.state.serializers import serialized_message_payload
+
     digest = hashlib.sha256()
-    _hash_messages(digest.update, state.get("messages", ()))
+    for message in state.get("messages", ()):
+        _hash_payload(serialized_message_payload(message), digest.update)
     return digest.hexdigest()
 
 
@@ -209,21 +209,16 @@ def restore_for_activation(state: dict[str, Any], *, edit: HistoryEdit | None = 
     """Reconcile a fresh runtime with the checkpoint before opening observers."""
     from chrys.service.agent_middleware.reminders.hook_notices import plan_hook_cleanup
 
-    record = restore(state)
     hooks = plan_hook_cleanup(state, abandon_pending=True)
     if not hooks.pending:
-        return record
+        return restore(state)
+
+    record = state.get(STATE_KEY)
+    updated = prepare_history_edit(state, hooks=hooks)
     hooks.apply()
-    if not record:
-        state.pop(STATE_KEY, None)
-        return {}
-    # Bind both the edit and the notification to the saved snapshot. A failed
-    # activation can then retry the restore without losing the withdrawal.
-    updated = _rebase(record, _digest(state), removed_notices=hooks.removed)
-    state[STATE_KEY] = updated
     # Admission can still fail. Only its own edit may follow this verified
     # replacement. Saved snapshots can share the old record and must keep it.
-    if edit is not None and edit._state is state and edit._record is record:
+    if updated and edit is not None and edit._state is state and edit._record is record:
         edit._record = updated
     return updated
 
@@ -246,41 +241,48 @@ def _rebase(
     return updated
 
 
-def prepare_tail_edit(
+def prepare_history_edit(
     state: dict[str, Any],
-    start: int,
-    retained: Sequence[Message],
     *,
-    removed_inputs: tuple[str, ...],
     hooks: HookCleanup,
-) -> None:
-    """Rebind a verified checkpoint immediately before a synchronous tail replacement."""
+    tail_start: int | None = None,
+    retained: Sequence[Message] = (),
+    removed_inputs: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Rebind the checkpoint just before clearing pending Hooks and optionally replacing the tail."""
+    from chrys.service.state.serializers import serialized_message_payload
+
     record = _record(state)
     if not record:
         state.pop(STATE_KEY, None)
-        return
+        return {}
     # Split at the first changed carrier. After that, feed both digests
     # the same bytes for every unchanged message, even after an early edit.
-    messages = iter(state["messages"])
+    messages = iter(state.get("messages", ()))
     original = hashlib.sha256()
     edited = None
-    for message in islice(messages, start):
-        payload = _message_bytes(message)
+    for message in islice(messages, tail_start):
         if hooks.pending and (cleaned := hooks.preview(message)) is not None:
             if edited is None:
                 edited = original.copy()
-            edited.update(_message_bytes(cleaned))
+            _hash_payload(serialized_message_payload(cleaned), edited.update)
         elif edited is not None:
-            edited.update(payload)
-        original.update(payload)
+            _hash_payload(serialized_message_payload(message), original.update, edited.update)
+            continue
+        _hash_payload(serialized_message_payload(message), original.update)
+
     if edited is None:
         edited = original.copy()
-    _hash_messages(original.update, messages)
+    for message in messages:
+        _hash_payload(serialized_message_payload(message), original.update)
     if record.get("history") != original.hexdigest():
         state.pop(STATE_KEY, None)
-        return
-    _hash_messages(edited.update, retained)
-    state[STATE_KEY] = _rebase(record, edited.hexdigest(), removed_inputs=removed_inputs, removed_notices=hooks.removed)
+        return {}
+    for message in retained:
+        _hash_payload(serialized_message_payload(message), edited.update)
+    updated = _rebase(record, edited.hexdigest(), removed_inputs=removed_inputs, removed_notices=hooks.removed)
+    state[STATE_KEY] = updated
+    return updated
 
 
 class HistoryEdit:
