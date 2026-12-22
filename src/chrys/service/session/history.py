@@ -66,7 +66,7 @@ from chrys.kernel.images import is_image_content
 from chrys.service import extension_state
 from chrys.service.agent_middleware.events.tool_events import ToolBatchRecord
 from chrys.service.agent_middleware.injection import ConsumedInjection
-from chrys.service.agent_middleware.system_reminder import has_pending_hook_notices, recorded_hook_notices
+from chrys.service.agent_middleware.reminders.hook_notices import has_pending_hook_notices, recorded_hook_notices
 from chrys.service.session.message_metadata import (
     TOOL_RESULT_METADATA_KEY,
     normalize_created_at,

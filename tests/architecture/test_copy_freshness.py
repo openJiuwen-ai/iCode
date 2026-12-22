@@ -56,7 +56,8 @@ from chrys.orchestration.engine.run.bindings import TurnBindings
 from chrys.orchestration.engine.session_lifecycle import _reset_restore_history_state
 from chrys.orchestration.invoker.attempts import HistoryRollback
 from chrys.service.agent_middleware.injection import ConsumedInjection, InjectionAnchor
-from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware, _ReminderItem
+from chrys.service.agent_middleware.reminders.records import ReminderItem
+from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
 from chrys.service.context.compaction.last_words_state import LastWordsState
 from chrys.service.context.compaction.scoped import clone_for_slice
 from chrys.service.context.compaction.strategy import UnifiedContextStrategy
@@ -901,7 +902,7 @@ class TestSystemReminderRebuilds:
         message = Message("user", [text, image], message_id="msg_1")
         message.additional_properties["marker"] = True
 
-        enriched = SystemReminderMiddleware._create_enriched(message, [_ReminderItem("turn", "turn reminder")], [])
+        enriched = SystemReminderMiddleware._create_enriched(message, [ReminderItem("turn", "turn reminder")], [])
 
         assert enriched is not message
         assert type(enriched.contents) is ContentList

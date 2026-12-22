@@ -210,7 +210,7 @@ def reconcile_pending_notices(
     state: dict[str, Any], *, edit: HistoryEdit | None = None
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
     """Apply the same withdrawals to the saved checkpoint and any live observers."""
-    from chrys.service.agent_middleware.system_reminder import discard_pending_hook_notices
+    from chrys.service.agent_middleware.reminders.hook_notices import discard_pending_hook_notices
 
     record = restore(state)
     removed = discard_pending_hook_notices(state)

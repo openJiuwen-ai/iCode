@@ -1,10 +1,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""The content sources ``SystemReminderMiddleware`` composes, one module per reminder.
+"""The records, Hook notices and content sources ``SystemReminderMiddleware`` composes.
 
 A source owns what one reminder says and the state behind it.  The middleware
-(``system_reminder``) owns when each one is sent, how it is recorded and the
-send order; sources never build reminder items or records.
+(``system_reminder``) owns delivery timing and order. The sources
+never build reminder items or records.
 """
 
 from __future__ import annotations

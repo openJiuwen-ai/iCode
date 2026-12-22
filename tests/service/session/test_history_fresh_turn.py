@@ -54,7 +54,7 @@ def test_retry_carries_pending_input_withdrawals_across_marker_cleanup() -> None
 @pytest.mark.parametrize("opener_encoded", [False, True])
 @pytest.mark.parametrize("delta_encoded", [False, True])
 async def test_fresh_turn_only_keeps_notices_recorded_on_the_retained_opener(opener_encoded, delta_encoded) -> None:
-    from chrys.service.agent_middleware.system_reminder import observe_hook_notices, recorded_hook_notices
+    from chrys.service.agent_middleware.reminders.hook_notices import observe_hook_notices, recorded_hook_notices
     from tests.support.reminder_calls import enrich_call
     from tests.support.reminder_stack import reminder_pair
 
@@ -155,7 +155,7 @@ def test_restored_notices_cannot_revive_a_stale_checkpoint() -> None:
 
 async def test_retry_promotes_only_the_hooks_that_reach_encoding() -> None:
     from chrys.foundation.models.history_markers import copy_reminder_record
-    from chrys.service.agent_middleware.system_reminder import observe_hook_notices, recorded_hook_notices
+    from chrys.service.agent_middleware.reminders.hook_notices import observe_hook_notices, recorded_hook_notices
     from tests.support.reminder_calls import enrich_call, expected_hook_record
     from tests.support.reminder_stack import reminder_pair
 

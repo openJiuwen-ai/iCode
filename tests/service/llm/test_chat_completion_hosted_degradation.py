@@ -24,7 +24,8 @@ from chrys.foundation.models.approval_evidence import (
 from chrys.foundation.models.history_markers import ANSWER_SEGMENT_KEY, HistoryMarkerKind
 from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY, read_analytics_item_id
 from chrys.kernel import Content, Message
-from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware, _ReminderItem
+from chrys.service.agent_middleware.reminders.records import ReminderItem
+from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
 from chrys.service.llm.chat_completions.client import DEEPSEEK, GLM, OPENAI, ChatCompletionsVariant
 from chrys.service.llm.chat_completions.history import encode_content, encode_messages
 
@@ -252,7 +253,7 @@ def test_enriched_multimodal_user_message_omits_non_wire_provenance_and_item_id(
     original_before = original.to_dict()
 
     enriched = SystemReminderMiddleware._create_enriched(
-        original, [_ReminderItem("event", "turn notice", notice_id=_VALID_ANALYTICS_ITEM_ID)], ["progress note"]
+        original, [ReminderItem("event", "turn notice", notice_id=_VALID_ANALYTICS_ITEM_ID)], ["progress note"]
     )
     enriched_before = enriched.to_dict()
 

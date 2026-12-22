@@ -44,7 +44,8 @@ from chrys.kernel import (
 )
 from chrys.kernel.evidence import extract_service_handle
 from chrys.orchestration.invoker.attempts import HistoryRollback
-from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware, _ReminderItem
+from chrys.service.agent_middleware.reminders.records import ReminderItem
+from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
 from chrys.service.approval.evidence import enrich_request_snapshot
 from chrys.service.context.compaction.summaries import _make_summary_message
 from chrys.service.context.providers.history import _compress_state
@@ -513,7 +514,7 @@ def test_reminder_escaping_last_words_and_prompt_shortcut_provenance_without_mut
 
     enriched = SystemReminderMiddleware._create_enriched(
         raw_user,
-        turn_reminders=[_ReminderItem("turn", "[ENV] cwd=/repo")],
+        turn_reminders=[ReminderItem("turn", "[ENV] cwd=/repo")],
         last_words_reminders=["[LAST_WORDS] Dropped 3 calls"],
     )
     # Shared Message.additional_properties MUST NOT be polluted by per-call provenance!
@@ -558,7 +559,7 @@ def test_reminder_escaping_last_words_and_prompt_shortcut_provenance_without_mut
         typed_text="/deploy",
     )
     enriched_sc = SystemReminderMiddleware._create_enriched(
-        fresh_req.messages[0], turn_reminders=[_ReminderItem("turn", "[TODO] empty")], last_words_reminders=[]
+        fresh_req.messages[0], turn_reminders=[ReminderItem("turn", "[TODO] empty")], last_words_reminders=[]
     )
     sc_snap = project_prepared_request([enriched_sc])
     sc_parts = sc_snap.messages[0].parts
@@ -575,7 +576,7 @@ def test_reminder_escaping_last_words_and_prompt_shortcut_provenance_without_mut
     restored_sc.additional_properties[HistoryMarkerKind.TYPED_TEXT_KEY] = "/review"
     stamp_message_source(restored_sc.additional_properties, "human_user")
     enriched_restored = SystemReminderMiddleware._create_enriched(
-        restored_sc, turn_reminders=[_ReminderItem("turn", "[TODO] empty")], last_words_reminders=[]
+        restored_sc, turn_reminders=[ReminderItem("turn", "[TODO] empty")], last_words_reminders=[]
     )
     restored_snap = project_prepared_request([enriched_restored])
     assert [(p.source, p.text) for p in restored_snap.messages[0].parts[:2]] == [
