@@ -35,7 +35,12 @@ from chrys.service.plugins.state import (
     state_lock,
 )
 from chrys.service.plugins.store import PluginStore
-from chrys.service.skills.loader import DEFAULT_RESOURCE_EXTENSIONS, DEFAULT_SEARCH_DEPTH, SKILL_FILE_NAME
+from chrys.service.skills.loader import (
+    DEFAULT_RESOURCE_EXTENSIONS,
+    DEFAULT_SEARCH_DEPTH,
+    SKILL_FILE_NAME,
+    DisableModelInvocation,
+)
 
 if TYPE_CHECKING:
     from chrys.foundation.events.types import RuntimeExtensionDetails
@@ -53,6 +58,7 @@ class ManagedSkillEntry:
     content: str
     pin: ManagedComponentPin
     alias: str = ""
+    disable_model_invocation: DisableModelInvocation = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -481,6 +487,7 @@ def resolve_scope_view(
                 skills.append(
                     ManagedSkillEntry(
                         skill_name=text.skill_name,
+                        disable_model_invocation=text.disable_model_invocation,
                         description=text.description,
                         resources=_skill_resources(files, prefix) if load_resources else (),
                         content=text.content,

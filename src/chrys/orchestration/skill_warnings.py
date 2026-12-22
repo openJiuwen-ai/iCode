@@ -16,10 +16,22 @@ if TYPE_CHECKING:
 
 
 async def publish_skill_warnings(
-    bus: EventBus | None, warnings: Iterable[SkillProviderWarning], *, session_id: str | None
+    bus: EventBus | None,
+    warnings: Iterable[SkillProviderWarning],
+    *,
+    session_id: str | None,
+    request_id: str = "",
 ) -> None:
     """Sub-agents share the chat or workflow session, even when their model requests use a separate route."""
     if bus is None:
         return
     for warning in warnings:
-        await bus.publish(Warning(code=warning.code, message=warning.message, session_id=session_id))
+        await bus.publish(
+            Warning(
+                request_id=request_id,
+                code=warning.code,
+                message=warning.message,
+                display_message=warning.display_message,
+                session_id=session_id,
+            )
+        )

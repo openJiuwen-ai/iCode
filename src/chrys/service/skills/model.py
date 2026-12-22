@@ -15,8 +15,9 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
+from chrys.foundation.i18n import MessageRef
 from chrys.foundation.text.encoding import decode_bytes
 
 if TYPE_CHECKING:
@@ -105,10 +106,18 @@ class Skill:
     metadata: dict[str, str] | None = None
     plugin_pin: ManagedComponentPin | None = None
 
+    disable_model_invocation: bool = False
+    """Omit this skill from automatic matching while keeping lookup by name available."""
+    invalid_disable_model_invocation: bool = False
+    """True when a single invalid switch value was degraded to ``disable_model_invocation``."""
+
     @property
     def model_name(self) -> str:
         """Keep model requests stable when a short alias is shadowed."""
         return self.plugin_pin.component_ref.qualified_route if self.plugin_pin else self.name
+
+
+SkillLoadFailureCategory = Literal["general", "invocation_conflict", "invocation_malformed"]
 
 
 @dataclass(frozen=True)
@@ -117,6 +126,8 @@ class SkillLoadFailure:
 
     skill_dir: str
     reason: str
+    display_message: MessageRef | None = None
+    category: SkillLoadFailureCategory = "general"
 
 
 @dataclass(frozen=True)
@@ -125,6 +136,7 @@ class SkillProviderWarning:
 
     code: str
     message: str
+    display_message: MessageRef | None = None
 
 
 @runtime_checkable

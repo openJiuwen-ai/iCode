@@ -27,7 +27,13 @@ from chrys.service.plugins.errors import ManifestError, SourceError
 from chrys.service.plugins.tree import MANIFEST_FILENAME, normalize_manifest_relpath
 from chrys.service.prompt_shortcuts.loader import MAX_COMMAND_FILE_BYTES
 from chrys.service.prompt_shortcuts.shell import shell_commands
-from chrys.service.skills.loader import FRONTMATTER_RE, validate_skill_metadata
+from chrys.service.skills.loader import (
+    FRONTMATTER_RE,
+    DisableModelInvocation,
+    load_skill_yaml,
+    parse_disable_model_invocation,
+    validate_skill_metadata,
+)
 
 SUPPORTED_HOST_FEATURES: Final[frozenset[str]] = frozenset(
     {
@@ -147,6 +153,7 @@ class TextEntry:
     description: str
     skill_name: str = ""
     changes_target: bool = False
+    disable_model_invocation: DisableModelInvocation = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,7 +360,7 @@ def component_support_problem(manifest: PluginManifest, component: ComponentSpec
     return None
 
 
-def load_yaml_strict(text: str, *, source_label: str = MANIFEST_FILENAME) -> Any:
+def load_yaml_strict(text: str, *, source_label: str = MANIFEST_FILENAME, skill_frontmatter: bool = False) -> Any:
     """Parse bounded YAML with literal maps and no alias expansion."""
     import yaml
     from yaml.resolver import BaseResolver
@@ -412,7 +419,7 @@ def load_yaml_strict(text: str, *, source_label: str = MANIFEST_FILENAME) -> Any
     loader = None
     try:
         loader = _UniqueKeySafeLoader(text)
-        return loader.get_single_data()
+        return load_skill_yaml(loader, managed=True) if skill_frontmatter else loader.get_single_data()
     except ManifestError:
         raise
     except (yaml.YAMLError, ValueError, OverflowError) as exc:
@@ -1296,7 +1303,7 @@ def _read_text_entry(comp: ComponentSpec, files: Mapping[str, bytes]) -> TextEnt
             f"Expected frontmatter delimited by '---' lines in {relpath!r}.",
             code="invalid_skill_frontmatter" if comp.kind == "skill" else "invalid_shortcut",
         )
-    fm = load_yaml_strict(match.group(1), source_label=relpath) if match else {}
+    fm = load_yaml_strict(match.group(1), source_label=relpath, skill_frontmatter=comp.kind == "skill") if match else {}
     if fm is None and comp.kind == "shortcut":
         fm = {}
     if not isinstance(fm, dict):
@@ -1330,7 +1337,12 @@ def _read_text_entry(comp: ComponentSpec, files: Mapping[str, bytes]) -> TextEnt
         problem = f"frontmatter name {name!r} does not match its directory {folder!r}"
     if problem is not None:
         raise ManifestError(f"Skill {relpath!r}: {problem}.", code="invalid_skill_frontmatter")
-    return TextEntry(content=content, description=description, skill_name=name)
+    return TextEntry(
+        content=content,
+        description=description,
+        skill_name=name,
+        disable_model_invocation=parse_disable_model_invocation(fm),
+    )
 
 
 __all__ = [

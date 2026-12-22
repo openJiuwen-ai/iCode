@@ -750,6 +750,16 @@ async def test_project_skills_reach_every_agent_only_when_the_user_turns_them_on
     skill_dir = project / ".agents" / "skills" / "review"
     skill_dir.mkdir(parents=True)
     (skill_dir / "SKILL.md").write_text("---\nname: review\ndescription: Reviews a change.\n---\n", encoding="utf-8")
+
+    def write_manual_skill() -> None:
+        folder = skill_dir.parent / "manual"
+        folder.mkdir()
+        (folder / "SKILL.md").write_text(
+            "---\nname: manual\ndescription: Private review\ndisable-model-invocation: true\n---\nRead the checklist.",
+            encoding="utf-8",
+        )
+
+    await asyncio.to_thread(write_manual_skill)
     profiles = [_delegating_profile(), _child_profile()]
     for profile in profiles:
         profile.skills = SkillsConfig(auto_load_user_agents_skills=False)
@@ -772,6 +782,50 @@ async def test_project_skills_reach_every_agent_only_when_the_user_turns_them_on
     for client in (main_client, child_client, node_client):
         (messages, _options) = client.call_history[0]
         assert ("<name>review</name>" in (messages[-1].text or "")) is enabled
+        assert "<name>manual</name>" not in messages[-1].text
+        assert "Private review" not in messages[-1].text
+
+
+async def test_invalid_managed_skill_warns_once_in_kernel_node_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from chrys.foundation.events.types import Warning, WorkflowRunAccepted
+    from chrys.service.plugins.plan import apply_plan, plan_install
+
+    def install() -> None:
+        package = tmp_path / "package"
+        (package / "bad").mkdir(parents=True)
+        (package / "icode.plugin.yaml").write_text(
+            "plugin_api: 1\nid: acme/flow\nversion: 1.0.0\ncomponents:\n  skill/bad: {path: bad}\n", encoding="utf-8"
+        )
+        (package / "bad" / "SKILL.md").write_text(
+            "---\nname: bad\ndescription: Bad\ndisable-model-invocation: 1\n---\nBad", encoding="utf-8"
+        )
+        config = get_platform().config_dir
+        plan, fetched = plan_install(config, str(package), scope="user")
+        apply_plan(config, plan, fetched_source=fetched, confirm_digest=plan.plan_digest)
+
+    await asyncio.to_thread(install)
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), MockChatClient(responses=[MockResponse(text="done")])])
+    project = make_workdir(tmp_path)
+    write_workflow(project, "skilled", _WORKFLOW)
+    host = make_host(tmp_path, project=project)
+    try:
+        await confirm(host, "skilled")
+        with caplog.at_level(logging.WARNING, logger="chrys.service.skills.adapter"):
+            result, events = await run(host, "skilled")
+    finally:
+        await host.shutdown()
+    assert result.outcome.value == "completed", result.error
+    (accepted,) = [event for event in events if isinstance(event, WorkflowRunAccepted)]
+    [warning] = [event for event in events if isinstance(event, Warning) and event.code == "invalid_skill_switch"]
+    assert warning.request_id and warning.request_id == accepted.request_id
+    assert "skill/bad" in warning.message and "disable-model-invocation" in warning.message
+    assert warning.display_message is not None
+    logged = [record.getMessage() for record in caplog.records if record.name == "chrys.service.skills.adapter"]
+    assert logged == [warning.message]
 
 
 async def test_a_failed_node_child_ends_without_a_pause(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -12,6 +12,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from chrys.service.skills.constants import EMPTY_SKILL_CATALOG
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
@@ -25,12 +27,8 @@ class SkillsSource:
 
     name = "skills"
     """The catalog's record name."""
-    withdrawn = (
-        "<available_skills>\n"
-        "  <none>No runtime skills are available for the current agent and workspace.</none>\n"
-        "</available_skills>"
-    )
-    """Replaces the catalog once no runtime skill is available."""
+    withdrawn = EMPTY_SKILL_CATALOG
+    """Replaces the previous catalog when the provider is gone."""
 
     on_delivery: Callable[[Sequence[Message]], None] | None = None
     """Per-agent callback when a request delivers the catalog."""

@@ -23,6 +23,7 @@ from chrys.orchestration.engine.loader import AgentLoader
 from chrys.orchestration.engine.run.runtime_skills import CommittedSkillRefresh, RuntimeSkillRefresher
 from chrys.service.profiles.agents.schema import AgentProfile
 from chrys.service.profiles.models.schema import ModelProfile
+from chrys.service.skills.model import SkillProviderWarning
 from tests.orchestration.engine.build.test_lifecycle_close import _fresh_approval, _make_build_result
 from tests.support.components import plan_workspace
 from tests.support.loaded_agents import install_loaded_agent, make_loaded_agent, make_manifest
@@ -121,7 +122,7 @@ async def test_warning_delayed_runtime_update_can_publish_after_shutdown() -> No
 
     await bus.subscribe(AgentRuntimeUpdated, record)
     committed = CommittedSkillRefresh(
-        warnings=[SimpleNamespace(code="notice", message="waiting")], manifest=engine.current.manifest
+        warnings=[SkillProviderWarning(code="notice", message="waiting")], manifest=engine.current.manifest
     )
     task = asyncio.create_task(
         RuntimeSkillRefresher(

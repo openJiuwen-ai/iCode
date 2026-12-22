@@ -50,6 +50,7 @@ from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.engine.execution import WorkflowExecution
+from chrys.orchestration.skill_warnings import publish_skill_warnings
 from chrys.orchestration.workflows.hooks import WorkflowSessionHooks
 from chrys.orchestration.workflows.preview import (
     REJECT_NOT_CONFIRMED,
@@ -72,6 +73,7 @@ from chrys.orchestration.workflows.settings import admission_settings, load_work
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.hooks.events import HookEvent
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
+from chrys.service.skills.adapter import managed_skill_warnings
 from chrys.service.trajectory.workflow import WorkflowTrace
 from chrys.service.workflows.admission import AdmissionError, admit_manifest
 from chrys.service.workflows.discovery import (
@@ -712,6 +714,13 @@ class WorkflowCoordinator:
                 if source.plugin and not await asyncio.to_thread(plugin_source_is_current, source, config_dir, workdir):
                     raise ValueError("The workflow plugin changed. Preview it again.")
                 await admitted.prepare_plugins(str(workdir), settings)
+                if admitted.catalog and any(b.agent.acp is None for b in admitted.bindings.values()):
+                    await publish_skill_warnings(
+                        self._bus,
+                        managed_skill_warnings(admitted.catalog.skills),
+                        session_id=None,
+                        request_id=event.request_id,
+                    )
                 await owner.prepare(
                     catalog=admitted.catalog,
                     run_id=execution.run_id,

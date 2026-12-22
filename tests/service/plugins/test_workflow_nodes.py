@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -369,6 +370,146 @@ async def test_workflow_rejects_extension_tool_conflicts_before_running_nodes(tm
     admitted = _admit_code(tmp_path, second_model="hosted" if tool == "web_search" else "")
     with pytest.raises(ValueError, match=f"already in use: {tool}"):
         await admitted.prepare_plugins(str(tmp_path), settings)
+
+
+def _managed_skill_package(fields: str) -> dict[str, bytes]:
+    return {
+        "icode.plugin.yaml": b"plugin_api: 1\nid: acme/flow\nversion: 1.0.0\ncomponents:\n  skill/on: {path: on}\n",
+        "on/SKILL.md": f"---\nname: on\ndescription: True\n{fields}\n---\nBody".encode(),
+    }
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("", False),
+        ("~", False),
+        ("Null", False),
+        ("True", True),
+        ("False", False),
+        ("yes", True),
+        ("off", False),
+        ('"true"', True),
+        ('"false"', False),
+        ('"True"', "invalid"),
+        ('""', "invalid"),
+        ('"~"', "invalid"),
+        ("bad", "invalid"),
+        ("[true]", "invalid"),
+    ],
+)
+def test_managed_skill_resolves_only_the_invocation_switch_as_yaml(value: str, expected: bool | str) -> None:
+    manifest = parse_package_manifest(_managed_skill_package(f'"Disable-Model-Invocation": {value}'))
+    entry = manifest.components["skill/on"].text
+    assert entry is not None
+    assert (entry.skill_name, entry.description) == ("on", "True")
+    if isinstance(expected, bool):
+        assert entry.disable_model_invocation is expected
+    else:
+        assert entry.disable_model_invocation == expected
+    assert not manifest.diagnostics
+
+
+def test_managed_skill_rejects_identical_duplicate_invocation_keys() -> None:
+    package = _managed_skill_package("disable-model-invocation: true\ndisable-model-invocation: false")
+    with pytest.raises(ManifestError) as error:
+        parse_package_manifest(package)
+    assert error.value.code == "duplicate_yaml_key"
+
+
+async def _managed_switch_setup(tmp_path: Path, bad: str):
+    from chrys.foundation.models.session_env import SessionEnvironment
+    from chrys.foundation.models.workspace import Workspace
+    from chrys.service.plugins.state import load_state
+    from chrys.service.profiles.agents.schema import SkillsConfig
+
+    directory = await asyncio.to_thread(
+        _install,
+        tmp_path,
+        "components:\n  skill/guide: {path: guide}\n  skill/auto: {path: auto}\n  skill/bad: {path: bad}\n",
+        **{
+            f"{name}/SKILL.md": f"---\nname: {name}\ndescription: Review\nDisable-Model-Invocation: {value}\n---\nBody"
+            for name, value in (("guide", "true"), ("auto", "null"), ("bad", bad))
+        },
+    )
+    state = await asyncio.to_thread(load_state, directory)
+    assert {g.component_ref.component_id for g in state.grants.values()} == {"skill/guide", "skill/auto", "skill/bad"}
+    config = SkillsConfig(auto_load_user_agents_skills=False, auto_load_cwd_agents_skills=False)
+    runtime = await asyncio.to_thread(SessionEnvironment.capture, workspace=Workspace.from_cwd(str(tmp_path)))
+    return directory, runtime, config
+
+
+async def test_managed_invalid_switch_value_degrades_to_hidden_with_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+    from unittest.mock import patch
+
+    from chrys.service.plugins.resolver import verify_managed_admission
+    from chrys.service.skills.adapter import create_skills_provider
+
+    directory, runtime, config = await _managed_switch_setup(tmp_path, "1")
+    with caplog.at_level(logging.WARNING, logger="chrys.service.skills.adapter"):
+        provider, warnings = await create_skills_provider(config, runtime, include_managed=True)
+    assert provider is not None
+    [warning] = warnings
+    assert warning.code == "invalid_skill_switch"
+    assert warning.message == (
+        "Skill 'acme/flow:skill/bad' has an invalid disable-model-invocation value; "
+        "treating as true (hidden from automatic matching, still invocable by name)."
+    )
+    assert warning.display_message is not None
+    logged = [record.getMessage() for record in caplog.records if record.name == "chrys.service.skills.adapter"]
+    assert logged == [warning.message]
+    assert set(provider.skill_names()) == {"auto", "guide", "bad"}
+    catalog = provider.render_catalog_reminder()
+    assert "acme/flow:skill/auto" in catalog
+    assert "acme/flow:skill/guide" not in catalog and "acme/flow:skill/bad" not in catalog
+    assert "Body" in await provider._load_skill(provider._skills, "acme/flow:skill/guide")
+    assert "Body" in await provider._load_skill(provider._skills, "acme/flow:skill/bad")
+    pins = provider.managed_pins()
+    assert pins is not None and len(pins) == 3
+    assert await asyncio.to_thread(verify_managed_admission, directory, runtime.cwd, skill_pins=pins, shortcut_pin=None)
+    admitted = await asyncio.to_thread(_admit_code, tmp_path)
+    assert tuple(s.pin for s in admitted.binding("check").managed_skills) == pins
+    # The previous loader ignored the switch. Existing checkpoints must still match.
+    with patch("chrys.service.plugins.manifest.parse_disable_model_invocation", autospec=True, return_value=False):
+        previous = await asyncio.to_thread(_admit_code, tmp_path)
+    assert len(previous.binding("check").managed_skills) == 3
+    assert admitted.binding_summary == previous.binding_summary
+    assert admitted.plugin_pins == previous.plugin_pins
+    await admitted.prepare_plugins(str(tmp_path), Settings())
+
+
+async def test_managed_conflicting_switch_keys_skip_skill_with_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from chrys.service.plugins.resolver import verify_managed_admission
+    from chrys.service.skills.adapter import create_skills_provider
+
+    directory, runtime, config = await _managed_switch_setup(tmp_path, "true\ndisable-model-invocation: false")
+    with caplog.at_level(logging.WARNING, logger="chrys.service.skills.adapter"):
+        provider, warnings = await create_skills_provider(config, runtime, include_managed=True)
+    assert provider is not None
+    [warning] = warnings
+    assert warning.code == "invalid_skill_switch"
+    assert (
+        warning.message == "Skill 'acme/flow:skill/bad' has conflicting disable-model-invocation keys; skipping skill."
+    )
+    assert warning.display_message is not None
+    logged = [record.getMessage() for record in caplog.records if record.name == "chrys.service.skills.adapter"]
+    assert logged == [warning.message]
+    assert set(provider.skill_names()) == {"auto", "guide"}
+    assert "not found" in await provider._load_skill(provider._skills, "acme/flow:skill/bad")
+    pins = provider.managed_pins()
+    assert pins is not None and len(pins) == 3
+    assert await asyncio.to_thread(verify_managed_admission, directory, runtime.cwd, skill_pins=pins, shortcut_pin=None)
+    admitted = await asyncio.to_thread(_admit_code, tmp_path)
+    assert tuple(s.pin for s in admitted.binding("check").managed_skills) == pins
+    assert "acme/flow:skill/bad" in admitted.binding_summary["skills"]
+    await admitted.prepare_plugins(str(tmp_path), Settings())
 
 
 async def test_hook_grants_cover_python_only_runs_and_skills_follow_agent_nodes(tmp_path: Path) -> None:

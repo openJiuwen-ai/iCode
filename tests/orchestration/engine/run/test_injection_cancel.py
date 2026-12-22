@@ -19,6 +19,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -31,6 +34,7 @@ from chrys.foundation.events.types import (
     UserInjectCancel,
     UserInjectResult,
     UserMessage,
+    Warning,
 )
 from chrys.orchestration.engine.run.active_injection import ActiveTurnInjector
 from chrys.orchestration.engine.state.machine import EngineState, Trigger
@@ -39,12 +43,17 @@ from chrys.service.agent_middleware.injection import InjectionMiddleware
 from chrys.service.agent_middleware.system_reminder import CurrentRunReminderScope, CurrentRunReminderTarget
 from chrys.service.hooks.events import HookEvent
 from chrys.service.hooks.schema import HookDecision
+from chrys.service.plugins import resolver
+from chrys.service.plugins.state import PluginState
+from chrys.service.profiles.agents.schema import SkillsConfig
 from chrys.service.session.history import FreshTurnCleanup
+from chrys.service.skills.adapter import create_skills_provider
 from chrys.service.trajectory.preparation import PreparationOutcome, PreparationTrace
 from tests.service.trajectory._fakes import FakeSink, make_context
 from tests.support.components import make_current, make_turn_state
 from tests.support.loaded_agents import SkillRefreshLoader, install_loaded_agent, make_manifest
 from tests.support.turn_services import make_turn_coordinator
+from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 
 
 class _PromptHookManager:
@@ -633,3 +642,117 @@ async def test_uncancelled_submit_with_injection_id_still_starts_fresh_turn(remi
 
     assert host.run_texts == ["still wanted"]
     assert host._fsm.transitions == [Trigger.USER_MESSAGE]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["fixed", "changed"])
+async def test_cancelled_injection_discards_staged_skill_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    target: str,
+) -> None:
+    """A cancelled injection abandons its staged load failure before a later injection commits."""
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    monkeypatch.setattr("chrys.foundation.platform.get_platform", lambda: SimpleNamespace(config_dir=cfg))
+    monkeypatch.setattr("chrys.service.skills.adapter.user_agents_dir", lambda: tmp_path / "agents")
+    folder = tmp_path / "skills" / "review"
+
+    def write_skill(switch: str) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "SKILL.md").write_text(
+            f"---\nname: review\ndescription: Check code\n{switch}\n---\nFile instructions.", encoding="utf-8"
+        )
+
+    def adapter_logs() -> list[str]:
+        return [record.getMessage() for record in caplog.records if record.name == "chrys.service.skills.adapter"]
+
+    await asyncio.to_thread(write_skill, "disable-model-invocation: false")
+    provider, warnings = await create_skills_provider(
+        SkillsConfig(
+            paths=[str(folder.parent)],
+            auto_load_user_agents_skills=False,
+            auto_load_cwd_agents_skills=False,
+        ),
+        include_managed=True,
+    )
+    assert provider is not None and warnings == [] and provider.managed_pins() == ()
+    host = _Host(executor_running=True)
+    install_loaded_agent(
+        host,
+        skills_provider=provider,
+        runtime=SimpleNamespace(platform=SimpleNamespace(config_dir=cfg), cwd=str(tmp_path)),
+    )
+    _install_active_run(host)
+    published: list[Warning] = []
+
+    async def on_warning(event: Warning) -> None:
+        published.append(event)
+
+    await host._bus.subscribe(Warning, on_warning)
+    await asyncio.to_thread(write_skill, "disable-model-invocation: true\nDisable-Model-Invocation: false")
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    original_load_state = resolver.load_state
+    verify_calls = 0
+
+    # managed_pins=() makes production verify_managed_pins await run_abandonable;
+    # hold its reader-thread dependency rather than replacing verify_managed_pins.
+    def hold_load_state(config_dir: Path) -> PluginState:
+        nonlocal verify_calls
+        assert threading.current_thread().name == "icode-plugin-authorization"
+        verify_calls += 1
+        if verify_calls == 1:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(ENGINE_TURN_TIMEOUT)
+        return original_load_state(config_dir)
+
+    monkeypatch.setattr(resolver, "load_state", hold_load_state)
+    caplog.clear()
+    task = asyncio.create_task(on_user_inject(host, UserInject(text="first", injection_id="inj-1")))
+    try:
+        with caplog.at_level(logging.WARNING, logger="chrys.service.skills.adapter"):
+            await wait_for(
+                lambda: entered.is_set() or task.done(),
+                timeout=ENGINE_TURN_TIMEOUT,
+                description="managed skill review",
+            )
+            if task.done():
+                await task
+            assert entered.is_set()
+            assert not task.done()
+            await on_user_inject_cancel(host, UserInjectCancel(injection_id="inj-1"))
+            assert not task.done()
+            release.set()
+            await asyncio.wait_for(task, timeout=ENGINE_TURN_TIMEOUT)
+            assert verify_calls == 1
+            assert published == []
+            assert adapter_logs() == []
+
+            await asyncio.to_thread(
+                write_skill,
+                "disable-model-invocation: false" if target == "fixed" else "disable-model-invocation: [broken",
+            )
+            await on_user_inject(host, UserInject(text="second", injection_id="inj-2"))
+            if target == "fixed":
+                assert published == []
+                assert adapter_logs() == []
+                assert provider.skill_names() == ["review"]
+            else:
+                message = (
+                    f"Skill 'review' failed to load — malformed disable-model-invocation value ({folder / 'SKILL.md'})."
+                )
+                assert [(warning.code, warning.message) for warning in published] == [("skill_load_error", message)]
+                assert adapter_logs() == [message]
+                assert provider.skill_names() == []
+                await on_user_inject(host, UserInject(text="third", injection_id="inj-3"))
+                assert [(warning.code, warning.message) for warning in published] == [("skill_load_error", message)]
+                assert adapter_logs() == [message]
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        await _cancel_active_run(host)

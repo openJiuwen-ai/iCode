@@ -69,6 +69,8 @@ You usually do not need to invoke skills manually. When a task matches a skill's
 Draft release notes based on the changes in the current repository since the previous release.
 ```
 
+When you set `disable-model-invocation: true` at the top of `SKILL.md`, iCode hides the skill from the catalog the agent uses for automatic matching and tells the agent to use it only when you request the skill by name. Autocomplete still includes the skill, and both methods below still work. This setting does not change tool permissions, so the agent can still invoke the skill if it already knows the name from conversation history.
+
 To invoke a loaded skill explicitly, start your message with `/skill-name` followed by whitespace and your request:
 
 ```text
@@ -124,6 +126,7 @@ Use UTF-8 encoding for `SKILL.md`. The file begins with valid YAML frontmatter d
 | frontmatter | Required; valid YAML mapping |
 | `name` | Required; must match the skill directory name; 1–64 characters; lowercase letters, digits, and hyphens (`-`) only; cannot start or end with a hyphen or contain consecutive hyphens |
 | `description` | Required; text up to 1,024 characters. Describe both what the skill does and when to use it so the agent knows when to load it |
+| `disable-model-invocation` | Optional. Accepts a YAML boolean or the string `"true"`/`"false"`. Defaults to `false` when omitted or `null`. When the field appears once and parses to an invalid value, iCode warns and treats it as `true` (hidden from automatic matching, still invocable by name). |
 | `compatibility` | Optional; text up to 500 characters describing runtime environment requirements |
 | `license` | Optional; text naming the license or a license file in the skill directory |
 | `allowed-tools` | Optional; text declaring pre-approved tools per the Agent Skills spec (currently retained only; does not auto-grant permissions) |
