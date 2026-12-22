@@ -357,6 +357,7 @@ class ContextPlan:
 
     handle: EffectiveConversationHandle
     remote: RemotePrefix
+    baseline_targets: tuple[Target, ...]
     result: Ledger
     count: Callable[[str], int]
     budget: int
@@ -400,15 +401,20 @@ class ContextPlan:
         # response), or restore an older version after it. Only the main
         # request can append a correction to a stale prefix.
         latest = {p.target.identity: p.rendered for p in self.result.placements}
-        # A single staged successor may still be pending. A version gap can
-        # hide a withdrawal followed by immediate reactivation of the key.
+        # A successor staged on this request can wait. One already committed
+        # supersedes the old value even if its placement was deferred for budget.
+        committed = {t.identity: t for t in self.baseline_targets}
         live = {t.identity: t.version for t in self.result.targets if t.text is not None}
         for key, placement in active.items():
             if placement.rendered != latest[key]:
                 raise ValueError("Stale context replay")
-            version = placement.target.version
-            if placement.action == "update" and live.get(key) not in (version, version + 1):
-                raise ValueError("Context withdrawal pending")
+            if placement.action == "update":
+                if committed.get(key) != placement.target:
+                    raise ValueError("Superseded context update")
+                # A version gap can hide a withdrawal followed by reactivation.
+                version = placement.target.version
+                if live.get(key) not in (version, version + 1):
+                    raise ValueError("Context withdrawal pending")
         cost = sum(p.cost(self.count) for p in local)
         return Projection(Ledger(placements=local), local, (), cost, 0, cost), ends
 

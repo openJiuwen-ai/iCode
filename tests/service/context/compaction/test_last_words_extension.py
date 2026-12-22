@@ -21,7 +21,6 @@ from chrys.kernel import (
 )
 from chrys.kernel.compaction import CompactionCallContext, estimate_message_tokens
 from chrys.kernel.context_delivery import ContextDelivery, ContextReplay, EncodedContext
-from chrys.kernel.context_plan import Ledger
 from chrys.service.context.compaction.last_words import _SLICE_SAFETY_MARGIN_TOKENS, LastWordsGenerator
 from chrys.service.context.compaction.scoped import ScopedGroup
 from chrys.service.context.providers.history import CompressibleHistoryProvider
@@ -236,13 +235,15 @@ async def test_an_extension_that_fits_exactly_is_sent_and_one_token_more_is_not(
 
     session = AgentSession()
     delivery = session.context_delivery = ContextDelivery()
-    delivery.stage(("main", "example", "status"), "stable")
-    plan = delivery.begin(session, False, None).prepare({}, tokenizer.count_tokens)
-    projection, _ = plan.project(fitting)
+    key = ("main", "example", "status")
+    delivery.stage(key, "stable")
+    attempt = delivery.begin(session, False, None)
+    projection, _ = attempt.prepare({}, tokenizer.count_tokens).project(fitting)
     (placement,) = projection.additions
-    (old,) = plan.result.targets
-    pending = replace(old, version=2, text="pending")
-    plan = replace(plan, result=Ledger((pending,), (placement,)))
+    attempt.bind("first", projection)
+    assert delivery.commit(session, "first") is not None
+    delivery.stage(key, "pending")
+    plan = delivery.begin(session, False, None).prepare({}, tokenizer.count_tokens)
     # Local replay uses space exactly once. At one token over, use the scoped slice.
     fitting[0].contents[0].text = "x" * (room - fixed - placement.cost(tokenizer.count_tokens))
     replay = ContextReplay.capture(plan, tuple(fitting))
@@ -254,8 +255,9 @@ async def test_an_extension_that_fits_exactly_is_sent_and_one_token_more_is_not(
     fitting[0].contents[0].text += "x"
     assert await _extension_calls(replay) == []
 
-    withdrawn = replace(plan, result=Ledger((replace(pending, text=None),), (placement,)))
-    interrupted = replace(plan, result=Ledger((old,), (replace(placement, confirmed=False),)))
+    delivery.stage(key, None)
+    withdrawn = delivery.begin(session, False, None).prepare({}, tokenizer.count_tokens)
+    interrupted = replace(plan, result=replace(plan.result, placements=(replace(placement, confirmed=False),)))
     assert ContextReplay.capture(withdrawn, tuple(fitting)) is None
     assert ContextReplay.capture(interrupted, tuple(fitting)) is None
 
@@ -265,18 +267,23 @@ def test_replay_preserves_multiple_versions_and_withdrawals_at_original_boundari
     delivery = session.context_delivery = ContextDelivery()
     delivery.stage(("main", "one", "status"), "first")
     delivery.stage(("main", "two", "status"), "other")
-    plan = delivery.begin(session, False, None).prepare({}, len)
     entry = [user("first turn")]
-    initial, _ = plan.project(entry)
-    first, other = plan.result.targets
-    updated = replace(first, text="second", version=2)
-    withdrawn = replace(other, text=None, version=2)
-    plan = replace(plan, result=Ledger((updated, withdrawn), initial.additions))
+
+    def send(request_id):
+        attempt = delivery.begin(session, False, None)
+        projection, _ = attempt.prepare({}, len).project(entry)
+        attempt.bind(request_id, projection)
+        assert delivery.commit(session, request_id) is not None
+        return projection
+
+    initial = send("first")
+    delivery.stage(("main", "one", "status"), "second")
+    delivery.stage(("main", "two", "status"), None)
     entry.extend([_assistant_text("done"), user("second turn")])
-    second, _ = plan.project(entry)
+    second = send("second")
     assert [p.action for p in second.additions] == ["update", "withdraw"]
     all_slots = initial.additions + second.additions
-    plan = replace(plan, result=Ledger((updated, withdrawn), all_slots))
+    plan = delivery.begin(session, False, None).prepare({}, len)
     replay = ContextReplay.capture(plan, tuple(entry))
     assert isinstance(replay, ContextReplay)
     assert replay.projection.replay == all_slots

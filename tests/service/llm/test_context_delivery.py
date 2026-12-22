@@ -918,6 +918,44 @@ async def test_reactivated_target_cannot_replay_a_retired_version_in_a_summary()
     assert "fresh" in str(main[-1])
 
 
+class _FoldToolBatch:
+    async def __call__(self, messages, context):
+        for msg in messages[1:3]:
+            compaction.set_excluded(msg, excluded=True, reason="fold")
+        return True
+
+
+async def test_summary_rejects_a_restored_update_superseded_by_a_deferred_target():
+    session, delivery = _session()
+    raw = [
+        _user("go"),
+        Message("assistant", [Content.from_function_call("a", "echo", arguments={"text": "A"})]),
+        Message("tool", [Content.from_function_result("a", result="OK")]),
+    ]
+    assert "fail-A" in str((await _send(session, raw))[-1])
+    raw.append(_user("follow-up"))
+    delivery.budget = 460
+    delivery.stage(KEY, "correction" * 340)
+    # While the replacement is only staged, the last committed prefix is valid.
+    plan = delivery.begin(session, False, None).prepare({}, len)
+    assert isinstance(ContextReplay.capture(plan, tuple(raw)), ContextReplay)
+
+    folded = await _send(session, raw, strategy=_FoldToolBatch())
+    assert "fail-A" not in str(folded)
+    ledger = Ledger.load(session.state["chrys_history"])
+    assert [t.version for t in ledger.targets] == [2]
+    assert [p.target.version for p in ledger.placements] == [1]
+
+    # The previous request committed v2 but could not afford to deliver it.
+    raw.append(_user("next"))
+    strategy = UnifiedContextStrategy(max_context_tokens=8192)
+    strategy._reset_stale_exclusions(raw)
+    plan = delivery.begin(session, False, None).prepare({}, len)
+    assert ContextReplay.capture(plan, tuple(raw)) is None
+    restored = await _send(session, raw, strategy=strategy)
+    assert 'action="invalidate"' in str(restored[-1])
+
+
 @pytest.mark.parametrize("replacement", [None, "correct-C"])
 async def test_reappearing_tool_batch_cannot_revive_stale_target(replacement):
     session, delivery = _session()
@@ -932,14 +970,8 @@ async def test_reappearing_tool_batch_cannot_revive_stale_target(replacement):
     delivery.stage(KEY, "fail-B")
     await _send(session, raw)
 
-    class Fold:
-        async def __call__(self, messages, context):
-            for msg in messages[1:]:
-                compaction.set_excluded(msg, excluded=True, reason="fold")
-            return True
-
     delivery.stage(KEY, replacement)
-    folded = await _send(session, raw, strategy=Fold())
+    folded = await _send(session, raw, strategy=_FoldToolBatch())
     expected = replacement or 'action="withdraw"'
     assert expected in str(folded[-1])
     raw.append(_user("next"))

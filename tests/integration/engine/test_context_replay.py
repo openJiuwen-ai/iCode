@@ -13,8 +13,11 @@ from chrys.foundation.events.types import (
     InvocationContextUpdate,
     SessionNew,
     SessionRestore,
+    TurnStarted,
     UserInject,
+    UserInterrupt,
     UserMessage,
+    UserRetry,
 )
 from chrys.foundation.tool_kinds import set_tool_kind
 from chrys.kernel import tool
@@ -28,11 +31,11 @@ from chrys.service.profiles.models.schema import ModelProfile
 from tests.service.context.compaction._last_words_helpers import long_structured_note
 from tests.support.event_capture import capture_events
 from tests.support.extensions import install_file_extension
-from tests.support.pipeline_helpers import install_tools, wait_for_idle
+from tests.support.pipeline_helpers import error_on_nth, install_tools, wait_for_idle
 from tests.support.waiting import ENGINE_TURN_TIMEOUT
 
 
-async def test_consumed_input_keeps_source_after_persistence_and_restore(make_pipeline_ctx, monkeypatch):
+def _install_identity_probe(monkeypatch):
     install_file_extension(
         monkeypatch,
         "identity_probe",
@@ -44,6 +47,34 @@ async def record(request):
     sources.extend(m.source for m in request.messages if m.text=="keep timezone")
 """,
     )
+
+
+@pytest.mark.parametrize("restore", [False, True])
+async def test_interrupted_retry_keeps_guidance_source(make_pipeline_ctx, monkeypatch, restore):
+    _install_identity_probe(monkeypatch)
+    ctx = await make_pipeline_ctx([MockResponse(text="ok"), MockResponse(text="done")], extensions=["identity_probe"])
+    await ctx.send_message("warm up")
+    error_on_nth(ctx, 1)
+    await ctx.send_message("original task")
+
+    async def interrupt_guidance(event):
+        if event.opening_item_id:
+            await ctx.bus.publish(UserInterrupt(), raise_handler_errors=True)
+
+    await ctx.bus.subscribe(TurnStarted, interrupt_guidance)
+    await ctx.bus.publish(UserRetry(text="keep timezone"), raise_handler_errors=True)
+    await wait_for_idle(ctx)
+    assert not sys.modules["_chrys_extension_identity_probe"].sources
+    if restore:
+        await ctx.bus.publish(SessionNew(), raise_handler_errors=True)
+        await ctx.engine.on_session_restore(SessionRestore(session_id=ctx.session_id, require_leave_confirmation=False))
+    await ctx.bus.publish(UserRetry(), raise_handler_errors=True)
+    await wait_for_idle(ctx)
+    assert sys.modules["_chrys_extension_identity_probe"].sources == ["human_user"]
+
+
+async def test_consumed_input_keeps_source_after_persistence_and_restore(make_pipeline_ctx, monkeypatch):
+    _install_identity_probe(monkeypatch)
     started, release = asyncio.Event(), asyncio.Event()
 
     @tool(name="pause_local", description="Pause local step")

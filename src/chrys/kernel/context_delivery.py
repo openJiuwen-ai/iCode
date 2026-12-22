@@ -237,7 +237,7 @@ class ContextAttempt:
                 targets[key] = Target(*key, old.version + 1 if old else 1, text)
         result = Ledger(tuple(targets.values()), self.baseline.placements)
         handle = self._handle(options)
-        return ContextPlan(handle, self._remote(handle, count), result, count, self.budget)
+        return ContextPlan(handle, self._remote(handle, count), self.baseline.targets, result, count, self.budget)
 
     def _handle(self, options: Mapping[str, Any]) -> EffectiveConversationHandle:
         from .client import resolve_effective_conversation_handle

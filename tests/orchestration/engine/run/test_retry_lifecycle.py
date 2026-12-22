@@ -24,6 +24,7 @@ import pytest
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import AgentRuntimeDetails, RuntimeModelDetails, UserRetry
+from chrys.foundation.models.approval_evidence import read_message_source
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.models.turns import UserMessageKind
@@ -455,7 +456,8 @@ class TestRetryLifecycleApprovalContext:
         def fail_after_sending() -> None:
             if sent:
                 # What retry_request binds once the note goes out; the reminders landed on it.
-                executor.input_properties = {HistoryMarkerKind.SYSTEM_REMINDERS_KEY: reminders}
+                assert executor.input_properties is not None
+                executor.input_properties[HistoryMarkerKind.SYSTEM_REMINDERS_KEY] = reminders
             executor.run_failed = True
 
         executor.on_resume = fail_after_sending
@@ -465,6 +467,7 @@ class TestRetryLifecycleApprovalContext:
         opener, note = [m for m in host._history.messages if m.role == "user"]
         assert HistoryMarkerKind.INJECTED_KEY not in opener.additional_properties
         assert (note.text, note.additional_properties[HistoryMarkerKind.INJECTED_KEY]) == ("original request", True)
+        assert read_message_source(note.additional_properties) == "human_user"
         assert read_analytics_item_id(note.additional_properties) == executor.opening_item_ids[-1] is not None
         # This historical turn lacks a registered opener. The note alone cannot authorize a baseline.
         assert executor.guidance_refs == (None, executor.opening_item_ids[-1])
