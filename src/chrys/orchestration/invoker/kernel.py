@@ -368,12 +368,12 @@ class KernelConversation:
     def checkpoint(self) -> HistorySnapshot:
         return self._attempts._rollback.snapshot()
 
-    def restore(self, snapshot: HistorySnapshot) -> None:
+    def restore(self, snapshot: HistorySnapshot, *, discard_published_folds: bool = False) -> None:
         self.invalidate_continuation()
         self.session.clear_response_continuation()
         # Unlike transparent wire retries, explicit restores retire in-flight receipts.
         self.cancel_context_delivery()
-        self._attempts._rollback.restore(snapshot)
+        self._attempts._rollback.restore(snapshot, discard_published_folds=discard_published_folds)
 
     def export_audit(self) -> Mapping[str, object]:
         """Return a recursive snapshot; live Message/Content identity is not retained."""

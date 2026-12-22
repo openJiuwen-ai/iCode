@@ -969,3 +969,88 @@ class TestContextManagerWiring:
         strategy = ContextManager(default_profile(), compaction_config=config).compaction_strategy
 
         assert strategy._phase4_side_call_token_budget == expected
+
+
+class TestRecallSideCallUsageAndScope:
+    @pytest.mark.asyncio
+    async def test_recall_forwards_request_scope_and_reports_side_call_usage(self) -> None:
+        from contextlib import asynccontextmanager
+
+        from chrys.foundation.util.chrys_headers import RequestScope
+        from chrys.kernel import ChatResponse
+
+        seen_scopes: list[object] = []
+        reported_usage: list[dict[str, Any]] = []
+
+        class _RecallClient:
+            async def get_response(self, *_args: Any, **_kwargs: Any) -> ChatResponse:
+                return ChatResponse(
+                    messages=[Message("assistant", ["remembered detail"])],
+                    usage_details={"input_token_count": 120, "output_token_count": 30, "total_token_count": 150},
+                )
+
+        @asynccontextmanager
+        async def _fake_scoped_client(*_args: Any, **kwargs: Any):
+            seen_scopes.append(kwargs.get("request_scope"))
+            yield _RecallClient()
+
+        profile = default_profile()
+        profile.stream = False
+        provider = ContextManagementProvider(
+            profile,
+            strategy=UnifiedContextStrategy(),
+            request_scope=RequestScope.WORKFLOW,
+            on_side_call_usage=lambda usage: reported_usage.append(dict(usage)),
+        )
+        state = _build_state(2)
+        _bind_session(provider, state)
+        ctx_id, _ = provider._strategy.queue_compression("turn_1", "Turn 1 summary")
+        await provider._strategy.flush_pending_compressions()
+
+        with patch("chrys.service.llm.clients.scoped_client", _fake_scoped_client):
+            answer = await provider._recall_context(question="What happened?", compressed_context_id=ctx_id)
+
+        assert answer == "remembered detail"
+        assert seen_scopes == [RequestScope.WORKFLOW]
+        assert reported_usage == [{"input_token_count": 120, "output_token_count": 30, "total_token_count": 150}]
+
+    @pytest.mark.asyncio
+    async def test_recall_workflow_scope_returns_tool_errors_for_missing_block_and_overflow(self) -> None:
+        """TC-CTX-03: missing block and context overflow return standard tool_error without crashing."""
+        from contextlib import asynccontextmanager
+
+        from chrys.foundation.util.chrys_headers import RequestScope
+
+        reported_usage: list[dict[str, Any]] = []
+
+        class _OverflowError(Exception):
+            status_code = 400
+
+        class _OverflowClient:
+            async def get_response(self, *_args: Any, **_kwargs: Any) -> Any:
+                raise _OverflowError("This model's maximum context length is 8192 tokens, requested 9000 tokens")
+
+        @asynccontextmanager
+        async def _fake_scoped_client(*_args: Any, **_kwargs: Any):
+            yield _OverflowClient()
+
+        profile = default_profile()
+        profile.stream = False
+        provider = ContextManagementProvider(
+            profile,
+            strategy=UnifiedContextStrategy(),
+            request_scope=RequestScope.WORKFLOW,
+            on_side_call_usage=lambda usage: reported_usage.append(dict(usage)),
+        )
+        state = _build_state(2)
+        _bind_session(provider, state)
+        ctx_id, _ = provider._strategy.queue_compression("turn_1", "Turn 1 summary")
+        await provider._strategy.flush_pending_compressions()
+
+        missing = await provider._recall_context(question="What?", compressed_context_id="ctx_missing")
+        assert missing.startswith("Error:") and "not found" in missing
+        assert reported_usage == []
+
+        with patch("chrys.service.llm.clients.scoped_client", _fake_scoped_client):
+            overflow = await provider._recall_context(question="What?", compressed_context_id=ctx_id)
+        assert overflow.startswith("Error:") and "context" in overflow.lower()

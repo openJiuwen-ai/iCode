@@ -330,10 +330,12 @@ class HistoryRollback:
         snapshot_caller: Callable[[], object],
         restore_caller: Callable[[object], None],
         history_state: Callable[[], dict[str, Any]],
+        restore_caller_discarding_folds: Callable[[object], None] | None = None,
     ) -> None:
         self._session = session
         self._snapshot_caller = snapshot_caller
         self._restore_caller = restore_caller
+        self._restore_caller_discarding_folds = restore_caller_discarding_folds
         self._history_state = history_state
 
     def snapshot(self) -> HistorySnapshot:
@@ -360,7 +362,7 @@ class HistoryRollback:
             context_delivery=Ledger.load(history_state) if STATE_KEY in history_state else None,
         )
 
-    def restore(self, snapshot: HistorySnapshot) -> None:
+    def restore(self, snapshot: HistorySnapshot, *, discard_published_folds: bool = False) -> None:
         """Restore history from a snapshot, including compressed block rollback.
 
         Undoes ``_compress_state`` list replacements, removes orphaned
@@ -369,7 +371,10 @@ class HistoryRollback:
         — clearing the rolled-back attempt's compaction marks while keeping
         marks that legitimately predate the attempt.
 
-        Used for retry rollback.
+        Used for retry rollback. Pass ``discard_published_folds=True`` when
+        discarding an entire committed workflow activation (such as an outgoing
+        edge failure retry) so folds performed inside the failed attempt are
+        not replayed onto the restored baseline.
         """
         history_state = self._history_state()
         restored_messages = list(snapshot.messages)
@@ -392,7 +397,10 @@ class HistoryRollback:
         else:
             history_state[PRE_OUTPUT_HISTORY_LEN_STATE_KEY] = snapshot.pre_output_history_len
         restore_message_properties(restored_messages, snapshot.message_properties)
-        self._restore_caller(snapshot.caller_state)
+        if discard_published_folds and self._restore_caller_discarding_folds is not None:
+            self._restore_caller_discarding_folds(snapshot.caller_state)
+        else:
+            self._restore_caller(snapshot.caller_state)
         if observer := observer_for(self._session):
             observer.rollback()
 

@@ -82,7 +82,18 @@ async def test_middleware_usage_fields_reach_session_events_and_extra_args_do_no
         # Pin the producer's complete call shape. A new field must update the adapter, not disappear in *_rest.
         expected = (42, 31, 11, 91, 1.25, 7, 5, True, True)
         callback.assert_called_once_with(*expected)
+        # P2-3: When use_local_context_estimate=True, last_turn_usage reflects the local context window estimate.
+        assert shell.last_turn_usage == {
+            "input_token_count": 91,
+            "output_token_count": 11,
+            "total_token_count": 102,
+        }
         shell._on_usage(*expected[:-1], False, "future positional field")
+        assert shell.last_turn_usage == {
+            "input_token_count": 31,
+            "output_token_count": 11,
+            "total_token_count": 42,
+        }
         await publisher.drain()
         assert len(events) == 2
         for event, (total, input_tokens) in zip(events, [(102, 91), (42, 31)], strict=True):

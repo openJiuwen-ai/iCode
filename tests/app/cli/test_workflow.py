@@ -1229,3 +1229,72 @@ def test_cleanup_only_after_workflow_admission(fake_host, monkeypatch, rejected)
     if calls:
         assert calls[0][0][1] == Path("sessions")
         assert calls[0][1] == {"opened_identity": (1, 2)}
+
+
+def test_run_rejects_trusted_loop_context_workflow_after_profile_drifts_to_acp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """TC-VAL-04: after trust, changing a profile to ACP fails admission without creating any run directory."""
+    from chrys.service.profiles.agents.schema import AcpAgentConfig, AgentProfile, ToolsConfig
+    from tests.orchestration.workflows._hosting import PROFILE, confirm, make_host, make_profile
+
+    project = make_workdir(tmp_path)
+    write_workflow(
+        project,
+        "loop_drift",
+        (
+            "from chrys.workflows import WorkflowBuilder\n"
+            "wf = WorkflowBuilder('loop drift')\n"
+            "def body(scope):\n"
+            f"    coder = scope.agent('coder', profile={PROFILE!r}, context_mode='loop')\n"
+            "    return coder, coder\n"
+            "loop = wf.loop('L', body=body, until=lambda _v: True, max_iterations=2)\n"
+            "wf.start(loop)\nwf.output(loop)\nworkflow = wf.build()\n"
+        ).encode(),
+    )
+    monkeypatch.chdir(project)
+    patch_runtime(monkeypatch, [MockChatClient(responses=[])])
+
+    # Step 1: Confirm the workflow while the profile is a regular Kernel profile.
+    kernel_profile = make_profile(builtins=[])
+    acp_profile = AgentProfile(
+        id=kernel_profile.id,
+        name=kernel_profile.name,
+        display_name=kernel_profile.display_name,
+        tools=ToolsConfig(builtins=[]),
+        acp=AcpAgentConfig(command="fake-acp-agent"),
+    )
+
+    import asyncio
+
+    async def _confirm_kernel() -> None:
+        host = make_host(tmp_path, project=project, profiles=[kernel_profile])
+        try:
+            await confirm(host, "loop_drift")
+        finally:
+            await host.shutdown()
+
+    asyncio.run(_confirm_kernel())
+
+    # Step 2: Run through CLI with the drifted ACP profile — admission must reject without creating any run dir.
+    _real_hosts(tmp_path, project, monkeypatch, profiles=[acp_profile])
+    code = workflow_cli.main(["run", "loop_drift", "--json"])
+    assert code == 1
+    captured = capsys.readouterr()
+    err_payload = json.loads(captured.err)
+    assert err_payload["code"] == "acp_context_continuation_unsupported"
+    assert "context_mode='loop'" in err_payload["error"]
+    # No run directory was created under sessions/<session_id>/workflows/<run_id> for the rejected run.
+    from chrys.service.workflows.layout import workflows_root
+
+    sessions_dir = tmp_path / "sessions"
+    run_dirs: list[Path] = []
+    if sessions_dir.exists():
+        for session_dir in sessions_dir.iterdir():
+            wf_root = workflows_root(session_dir)
+            if wf_root.is_dir():
+                run_dirs.extend(p for p in wf_root.iterdir() if p.is_dir())
+    assert run_dirs == []
+    assert list(sessions_dir.glob("*/workflows/*/run.json")) == [] if sessions_dir.exists() else True

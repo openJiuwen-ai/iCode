@@ -15,6 +15,7 @@ from chrys.service.profiles.agents.schema import AcpAgentConfig, AgentProfile, M
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.workflows.admission import (
+    REJECT_ACP_CONTEXT_CONTINUATION_UNSUPPORTED,
     REJECT_AGENT_PROFILE_MISSING,
     REJECT_MANIFEST_INVALID,
     REJECT_MODEL_UNRESOLVABLE,
@@ -22,7 +23,7 @@ from chrys.service.workflows.admission import (
     admit_manifest,
     spec_digest,
 )
-from chrys.service.workflows.sdk import WorkflowBuilder
+from chrys.service.workflows.sdk import BuilderScope, NodeHandle, WorkflowBuilder
 
 
 def _manifest(*, model: str | None = None, suffix: str | None = None, second_agent: bool = False) -> dict[str, Any]:
@@ -98,6 +99,7 @@ def test_admission_binds_agent_nodes_in_node_order_with_a_data_only_snapshot() -
         "agent_id": review.agent.id,
         "agent_display_name": "PR Reviewer",
         "acp": False,
+        "context_mode": "isolated",
         "model_profile_id": "default-model",
         "model_profile_name": "default",
         "provider": "mock",
@@ -358,3 +360,68 @@ def test_explicit_model_override_on_acp_resolves_the_same_selector_as_kernel_nod
     admitted = admit_manifest(_manifest(model="fast"), agent_registry=agents, model_registry=models, settings=settings)
     assert admitted.binding("review").model is not None
     assert admitted.binding("review").model.model_id == "m-fast"
+
+
+def _loop_manifest(*, profile: str = "Reviewer", context_mode: str = "loop") -> dict[str, Any]:
+    wf = WorkflowBuilder("loop-admit")
+
+    def body(scope: BuilderScope) -> tuple[NodeHandle, NodeHandle]:
+        node = scope.agent("coder", profile=profile, context_mode=context_mode)
+        return node, node
+
+    loop = wf.loop("L", body=body, until=lambda _v: True, max_iterations=3)
+    wf.start(loop)
+    wf.output(loop)
+    return wf.build().manifest()
+
+
+@pytest.mark.parametrize("selector", ["Reviewer", "PR Reviewer", "reviewer-id"])
+def test_acp_agent_with_loop_context_mode_is_rejected_at_admission(selector: str) -> None:
+    agents = AgentProfileRegistry()
+    agents.register(
+        AgentProfile(
+            id="reviewer-id",
+            name="Reviewer",
+            display_name="PR Reviewer",
+            instructions="Review.",
+            tools=ToolsConfig(builtins=[]),
+            sub_agent_only=True,
+            acp=AcpAgentConfig(command="acp-agent", model_id="remote-model"),
+        )
+    )
+    models = ModelProfileRegistry()
+    models.register(ModelProfile(id="default-model", name="default", provider="mock", model_id="m-default"))
+    settings = Settings(model_profile="default-model")
+    with pytest.raises(AdmissionError) as info:
+        admit_manifest(
+            _loop_manifest(profile=selector, context_mode="loop"),
+            agent_registry=agents,
+            model_registry=models,
+            settings=settings,
+        )
+    assert info.value.code == REJECT_ACP_CONTEXT_CONTINUATION_UNSUPPORTED
+    assert info.value.node_id == "coder"
+    assert "'coder'" in info.value.message
+    assert "'Reviewer'" in info.value.message
+
+
+def test_acp_agent_with_isolated_context_mode_in_loop_and_kernel_with_loop_both_admit() -> None:
+    acp_agents, models, settings = _registries(acp=AcpAgentConfig(command="acp-agent"))
+    admitted_acp = admit_manifest(
+        _loop_manifest(context_mode="isolated"),
+        agent_registry=acp_agents,
+        model_registry=models,
+        settings=settings,
+    )
+    assert admitted_acp.binding("coder").context_mode == "isolated"
+    assert admitted_acp.binding("coder").snapshot()["context_mode"] == "isolated"
+
+    kernel_agents, models, settings = _registries()
+    admitted_kernel = admit_manifest(
+        _loop_manifest(context_mode="loop"),
+        agent_registry=kernel_agents,
+        model_registry=models,
+        settings=settings,
+    )
+    assert admitted_kernel.binding("coder").context_mode == "loop"
+    assert admitted_kernel.binding("coder").snapshot()["context_mode"] == "loop"

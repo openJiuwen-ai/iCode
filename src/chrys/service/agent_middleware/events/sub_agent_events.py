@@ -189,6 +189,22 @@ class SubAgentEventMiddleware(FunctionMiddleware):
         """Bind the next pass; each tool call and hosted bridge keeps the origin it started under."""
         self._origin = origin
 
+    def rebind_activation(
+        self,
+        *,
+        origin: InvocationOrigin,
+        invocation_id: str,
+        stats: SubAgentLogStats,
+    ) -> None:
+        """Rebind this middleware to a fresh workflow activation sharing a persistent loop session."""
+        self._origin = origin
+        self._invocation_id = invocation_id
+        self._stats = stats
+        self._tool_call_count = stats.tool_call_count
+        self._tool_invocation_order = 0
+        self._total_tokens = stats.total_tokens
+        self._total_usage_tokens = stats.total_usage_tokens
+
     def bind_text_segments(self, end_segment: Callable[[ContentStatus], Awaitable[None]]) -> None:
         """Bind how the next pass ends its open text segment, which a hosted call's start ends first."""
         self._end_text_segment = end_segment

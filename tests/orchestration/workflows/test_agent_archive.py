@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 from collections.abc import Mapping
 from pathlib import Path
 from threading import Event
@@ -23,12 +24,13 @@ from chrys.service.session.sub_agent_logs import SubAgentLogStats
 from chrys.service.workflows import transcript as transcript_module
 from chrys.service.workflows.store import (
     NODE_RECORD_SESSION,
+    NODE_RECORD_USAGE,
     RunSpec,
     WorkflowRunStore,
     WorkflowStorageFailed,
     node_value_path,
 )
-from chrys.service.workflows.transcript import read_node_transcript
+from chrys.service.workflows.transcript import NodeUsage, read_node_transcript, read_node_usage
 from tests.service.workflows.test_store import header
 from tests.support.waiting import wait_for
 
@@ -227,3 +229,125 @@ async def test_checkpoint_coalesces_updates_and_terminal_close_drains_writer() -
     snapshots.append(value)
     checkpoint.changed()
     assert snapshots == [99, 100]
+
+
+async def test_add_usage_tokens_updates_usage_summary_without_reading_oversized_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2: add_usage_tokens() updates NODE_RECORD_USAGE only and stays independent of session size."""
+    store = WorkflowRunStore.open(
+        spec=RunSpec(manifest={}, environment={}, resolved_nodes=()),
+        input_text="go",
+        run_dir=tmp_path / "run",
+        header=header(),
+        source=b"",
+    )
+    archive = AgentNodeArchive(store, activation_id="a@iter#1", invocation_id="inv", profile_name="QA")
+    stats = SubAgentLogStats(tool_call_count=2, total_tokens=120, total_usage_tokens=120, usage_unreported_attempts=0)
+    try:
+        await archive.write(
+            attempt=1,
+            status="completed",
+            error="",
+            state={"messages": [Message("user", ["input" * 50]), Message("assistant", ["reply" * 50])]},
+            acp_state=None,
+            stats=stats,
+        )
+        session_path = node_value_path(store.run_dir, "a@iter#1", 1, NODE_RECORD_SESSION)
+        original_session_bytes = session_path.read_bytes()
+        assert len(original_session_bytes) > 64
+
+        monkeypatch.setattr(transcript_module, "MAX_SUB_AGENT_AUDIT_BYTES", 32)
+        with pytest.raises(ValueError):
+            read_node_transcript(store.run_dir, "a@iter#1", 1)
+
+        updated = await archive.add_usage_tokens(1, 18)
+    finally:
+        await store.close()
+
+    assert updated == NodeUsage(tool_calls=2, usage_tokens=138, unreported_attempts=0)
+    assert session_path.read_bytes() == original_session_bytes
+    assert read_node_usage(store.run_dir, "a@iter#1", 1) == NodeUsage(
+        tool_calls=2, usage_tokens=138, unreported_attempts=0
+    )
+
+    monkeypatch.undo()
+    loaded = read_node_transcript(store.run_dir, "a@iter#1", 1)
+    assert loaded is not None
+    assert loaded.usage == NodeUsage(tool_calls=2, usage_tokens=138, unreported_attempts=0)
+    assert loaded.context_tokens == 120
+
+
+async def test_read_node_transcript_falls_back_to_session_meta_when_usage_summary_missing(tmp_path: Path) -> None:
+    """Legacy archives without NODE_RECORD_USAGE fall back to NODE_RECORD_SESSION metadata."""
+    store = WorkflowRunStore.open(
+        spec=RunSpec(manifest={}, environment={}, resolved_nodes=()),
+        input_text="go",
+        run_dir=tmp_path / "run",
+        header=header(),
+        source=b"",
+    )
+    archive = AgentNodeArchive(store, activation_id="a@iter#1", invocation_id="inv", profile_name="QA")
+    stats = SubAgentLogStats(tool_call_count=3, total_tokens=90, total_usage_tokens=150, usage_unreported_attempts=1)
+    try:
+        await archive.write(
+            attempt=1, status="completed", error="", state={"messages": []}, acp_state=None, stats=stats
+        )
+    finally:
+        await store.close()
+
+    usage_path = node_value_path(store.run_dir, "a@iter#1", 1, NODE_RECORD_USAGE)
+    usage_path.unlink()
+    assert read_node_usage(store.run_dir, "a@iter#1", 1) is None
+
+    loaded = read_node_transcript(store.run_dir, "a@iter#1", 1)
+    assert loaded is not None
+    assert loaded.usage == NodeUsage(tool_calls=3, usage_tokens=150, unreported_attempts=1)
+    assert loaded.context_tokens == 90
+
+
+@pytest.mark.parametrize("corrupt_kind", ["corrupt", "oversized"])
+async def test_read_node_transcript_falls_back_to_session_meta_when_usage_summary_unreadable(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, corrupt_kind: str
+) -> None:
+    """Corrupted or oversized NODE_RECORD_USAGE degrades replay to session.meta while keeping strict APIs fail-closed."""
+    store = WorkflowRunStore.open(
+        spec=RunSpec(manifest={}, environment={}, resolved_nodes=()),
+        input_text="go",
+        run_dir=tmp_path / "run",
+        header=header(),
+        source=b"",
+    )
+    archive = AgentNodeArchive(store, activation_id="a@iter#1", invocation_id="inv", profile_name="QA")
+    stats = SubAgentLogStats(tool_call_count=3, total_tokens=90, total_usage_tokens=150, usage_unreported_attempts=1)
+    try:
+        await archive.write(
+            attempt=1,
+            status="completed",
+            error="",
+            state={"messages": [Message("user", ["hello"]), Message("assistant", ["world"])]},
+            acp_state=None,
+            stats=stats,
+        )
+        usage_path = node_value_path(store.run_dir, "a@iter#1", 1, NODE_RECORD_USAGE)
+        if corrupt_kind == "corrupt":
+            usage_path.write_bytes(b"{")
+        else:
+            usage_path.write_text('{"schema_version":1,"pad":"' + "x" * 5000 + '"}', encoding="utf-8")
+
+        with caplog.at_level(logging.WARNING, logger="chrys.service.workflows.transcript"):
+            loaded = read_node_transcript(store.run_dir, "a@iter#1", 1)
+
+        assert loaded is not None
+        assert [m["contents"][0]["text"] for m in loaded.replay.messages] == ["hello", "world"]
+        assert loaded.usage == NodeUsage(tool_calls=3, usage_tokens=150, unreported_attempts=1)
+        assert loaded.context_tokens == 90
+        assert any("a@iter#1" in record.message and "falling back" in record.message for record in caplog.records)
+
+        # Direct usage reads and billing writes must remain strictly fail-closed.
+        with pytest.raises(ValueError):
+            read_node_usage(store.run_dir, "a@iter#1", 1)
+        with pytest.raises(WorkflowStorageFailed):
+            await archive.add_usage_tokens(1, 10)
+    finally:
+        await store.close()

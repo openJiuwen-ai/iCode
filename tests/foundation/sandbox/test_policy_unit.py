@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from chrys.foundation.sandbox.process import bootstrap, policy, spawn
+from chrys.foundation.sandbox.process import client as sandbox_client
 from chrys.foundation.sandbox.process import reads as sandbox_reads
 from chrys.foundation.sandbox.process.client import _running_binary
 from chrys.foundation.sandbox.process.grants import GrantKind, GrantStore
@@ -227,6 +228,137 @@ def test_grant_lifetimes(tmp_path: Path) -> None:
     for grant in reloaded.list_persisted():
         assert reloaded.revoke_persisted(grant.id) is not None
     assert GrantStore(tmp_path).list_persisted() == []
+
+
+def test_grant_store_end_turn_scopes_by_owner_when_given(tmp_path: Path) -> None:
+    store = GrantStore(tmp_path)
+    a_call = store.add("s1", "call", str(tmp_path / "a_call"), owner="owner-a")
+    a_turn = store.add("s1", "turn", str(tmp_path / "a_turn"), owner="owner-a")
+    a_once = store.add("s1", "once", str(tmp_path / "a_once"), owner="owner-a")
+    b_call = store.add("s1", "call", str(tmp_path / "b_call"), owner="owner-b")
+    b_turn = store.add("s1", "turn", str(tmp_path / "b_turn"), owner="owner-b")
+    unowned = store.add("s1", "turn", str(tmp_path / "unowned"))
+    session = store.add("s1", "session", str(tmp_path / "session"), owner="owner-a")
+
+    ended_a = store.end_turn("s1", owner="owner-a")
+    assert {g.id for g in ended_a} == {a_call.id, a_turn.id, a_once.id}
+    remaining = {g.id for g in store.entries("s1")}
+    assert remaining == {b_call.id, b_turn.id, unowned.id, session.id}
+
+    # Unscoped end_turn (e.g. final release_scope) still clears all remaining temporary grants.
+    ended_rest = store.end_turn("s1")
+    assert {g.id for g in ended_rest} == {b_call.id, b_turn.id, unowned.id}
+    assert {g.id for g in store.entries("s1")} == {session.id}
+
+
+def test_grant_store_claim_turn_grants_shares_lifecycle_across_same_and_nested_dirs(tmp_path: Path) -> None:
+    store = GrantStore(tmp_path)
+    shared = tmp_path / "shared"
+    nested = shared / "sub"
+    nested.mkdir(parents=True)
+
+    read_grant = store.add("s1", "turn", str(shared), owner="owner-a", access="read")
+    write_grant = store.add("s1", "turn", str(shared), owner="owner-a", access="write")
+    call_grant = store.add("s1", "call", str(shared / "single.txt"), owner="owner-a", access="read")
+
+    # Same-dir read claims both read and write turn grants (write covers read), never the call grant.
+    store.claim_turn_grants("s1", str(shared / "b.txt"), owner="owner-b", access="read")
+    # Nested child write claims only the write turn grant, not the read-only turn grant.
+    store.claim_turn_grants("s1", str(nested / "c.txt"), owner="owner-c", access="write")
+    # Claiming a path matching a call grant must never extend that call grant.
+    store.claim_turn_grants("s1", str(shared / "single.txt"), owner="owner-b", access="read")
+
+    # Ending owner-a revokes only owner-a's unshared call grant; shared turn grants remain alive.
+    ended_a = store.end_turn("s1", owner="owner-a")
+    assert {g.id for g in ended_a} == {call_grant.id}
+    assert {g.id for g in store.entries("s1")} == {read_grant.id, write_grant.id}
+
+    # Ending owner-b revokes the read grant (only owner-a and owner-b held it), keeping the write grant for owner-c.
+    ended_b = store.end_turn("s1", owner="owner-b")
+    assert {g.id for g in ended_b} == {read_grant.id}
+    assert {g.id for g in store.entries("s1")} == {write_grant.id}
+
+    # Ending owner-c releases the last live owner of the write grant.
+    ended_c = store.end_turn("s1", owner="owner-c")
+    assert {g.id for g in ended_c} == {write_grant.id}
+    assert store.entries("s1") == []
+
+
+def test_grant_store_ignores_claim_from_retired_registered_owner(tmp_path: Path) -> None:
+    store = GrantStore(tmp_path)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    store.register_owner("s1", "owner-a")
+    store.register_owner("s1", "owner-b")
+
+    turn_grant = store.add("s1", "turn", str(shared), owner="owner-a", access="read")
+    # owner-b retires before an abandoned worker thread attempts to claim owner-a's grant.
+    assert store.end_turn("s1", owner="owner-b") == []
+    store.claim_turn_grants("s1", str(shared / "file.txt"), owner="owner-b", access="read")
+
+    # Ending owner-a must immediately revoke the grant instead of leaving retired owner-b pinning it.
+    ended_a = store.end_turn("s1", owner="owner-a")
+    assert {g.id for g in ended_a} == {turn_grant.id}
+    assert store.entries("s1") == []
+
+
+def test_runtime_claim_turn_grants_skips_workspace_paths_under_ancestor_grant(tmp_path: Path) -> None:
+    parent = tmp_path / "parent"
+    workspace = parent / "repo"
+    workspace.mkdir(parents=True)
+    ws_file = workspace / "README.md"
+    ws_file.write_text("hi", encoding="utf-8")
+
+    rt = object.__new__(sandbox_client.Runtime)
+    rt.grants = GrantStore(tmp_path / "grants")
+    rt.register_owner("s1", "owner-a")
+    rt.register_owner("s1", "owner-b")
+    ancestor_grant = rt.grants.add("s1", "turn", str(parent), owner="owner-a", access="read")
+
+    scope = policy.Scope(key="s1", roots=(str(workspace),), workdir_root=str(workspace))
+    with sandbox_client.scoped(scope, owner="owner-b"):
+        rt.claim_turn_grants(scope.key, str(ws_file), access="read", workspace_roots=scope.roots)
+
+    # Workspace access must not claim owner-a's out-of-workspace ancestor turn grant.
+    ended_a = rt.grants.end_turn("s1", owner="owner-a")
+    assert {g.id for g in ended_a} == {ancestor_grant.id}
+    assert rt.grants.entries("s1") == []
+
+
+def test_runtime_change_scoped_claims_rename_dest_and_symlink_parent(tmp_path: Path) -> None:
+    workspace = tmp_path / "repo"
+    granted_dir = tmp_path / "granted"
+    workspace.mkdir()
+    granted_dir.mkdir()
+    target_in_ws = workspace / "target.txt"
+    target_in_ws.write_text("ws", encoding="utf-8")
+    link_in_granted = granted_dir / "link.txt"
+
+    rt = object.__new__(sandbox_client.Runtime)
+    rt.grants = GrantStore(tmp_path / "grants")
+    rt._with_retry = lambda _pick, _msg: 0  # type: ignore[method-assign]
+    rt.register_owner("s1", "owner-a")
+    rt.register_owner("s1", "owner-b")
+    rt.register_owner("s1", "owner-c")
+    grant = rt.grants.add("s1", "turn", str(granted_dir), owner="owner-a", access="write")
+    scope = policy.Scope(key="s1", roots=(str(workspace),), workdir_root=str(workspace))
+
+    # 1) Rename from workspace into granted_dir must claim the write grant via dest.
+    with sandbox_client.scoped(scope, owner="owner-b"):
+        rt.change_scoped(scope, {"op": "rename", "path": str(target_in_ws), "dest": str(granted_dir / "moved.txt")})
+
+    # 2) Symlink in granted_dir pointing back into workspace must claim granted_dir, not workspace target.
+    if hasattr(os, "symlink"):
+        with contextlib.suppress(OSError):
+            os.symlink(str(target_in_ws), str(link_in_granted))
+    with sandbox_client.scoped(scope, owner="owner-c"):
+        rt.change_scoped(scope, {"op": "symlink", "path": str(link_in_granted), "target": str(target_in_ws)})
+
+    assert rt.grants.end_turn("s1", owner="owner-a") == []
+    assert rt.grants.end_turn("s1", owner="owner-b") == []
+    ended_c = rt.grants.end_turn("s1", owner="owner-c")
+    assert {g.id for g in ended_c} == {grant.id}
+    assert rt.grants.entries("s1") == []
 
 
 @pytest.mark.parametrize("kind", ["session", "workdir"])

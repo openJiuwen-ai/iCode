@@ -217,6 +217,12 @@ class CompressionEngine:
         """Return the monotonic fold-journal boundary for a retry snapshot."""
         return len(self._published_folds)
 
+    def discard_published_folds_after(self, start_index: int) -> None:
+        """Drop pending and published folds created after *start_index* for a full activation rollback."""
+        self._pending_compressions.clear()
+        del self._published_folds[start_index:]
+        self._compressed_context_cache.clear()
+
     def replay_published_folds(self, start_index: int) -> None:
         """Silently reapply published folds created after *start_index*.
 

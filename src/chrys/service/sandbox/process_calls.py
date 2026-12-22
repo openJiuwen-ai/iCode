@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import uuid
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.events.types import SandboxAccessDenied
@@ -41,7 +42,12 @@ class SandboxToolCalls:
         self._rt = rt
         self._host: ToolCallHost | None = host
         self._key = host.session_id or "default"
+        # Tag temporary grants with this owner so concurrent siblings sharing a
+        # session scope (such as parallel workflow nodes) only expire their own.
+        self._owner_id = uuid.uuid4().hex
         rt.hold_scope(self._key)
+        if host.can_request:
+            rt.register_owner(self._key, self._owner_id)
         self._closed = False
 
     async def run(self, context: Any, proceed: Callable[[], Awaitable[None]]) -> None:
@@ -51,7 +57,13 @@ class SandboxToolCalls:
         roots = host.workspace_roots or ([host.workspace_cwd] if host.workspace_cwd else [])
         scope = sandbox_reads.scope_for(host.session_id, roots, host.workspace_cwd)
         call_id = host.tool_call_id(context)
-        with sandbox_client.scoped(scope), sandbox_client.collect_tool_denials(scope.key, call_id) as denials:
+        # Sub-agents (can_request=False) share their parent's grants and do not
+        # revoke them on end_turn(), so never attach them as independent owners.
+        owner_id = self._owner_id if host.can_request else ""
+        with (
+            sandbox_client.scoped(scope, owner=owner_id),
+            sandbox_client.collect_tool_denials(scope.key, call_id) as denials,
+        ):
             tool_name = context.function.name
             tool_kind = host.tool_kind(context)
             paths = await asyncio.to_thread(
@@ -108,12 +120,16 @@ class SandboxToolCalls:
 
     def end_turn(self) -> None:
         if self._host is not None and self._host.can_request:
-            self._rt.end_turn(self._key)
+            owner_id, self._owner_id = self._owner_id, uuid.uuid4().hex
+            self._rt.register_owner(self._key, self._owner_id)
+            self._rt.end_turn(self._key, owner=owner_id)
 
     def close(self) -> None:
         if not self._closed:
             self._closed = True
-            self._host = None
+            host, self._host = self._host, None
+            if host is not None and host.can_request:
+                self._rt.deregister_owner(self._key, self._owner_id)
             self._rt.release_scope(self._key)
 
     def _require_host(self) -> ToolCallHost:

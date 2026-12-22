@@ -35,9 +35,13 @@ class CompactionRollback:
     def snapshot(self) -> object:
         return self.strategy.snapshot_retry_state() if self.strategy is not None else None
 
-    def restore(self, state: object) -> None:
+    def restore(self, state: object, *, discard_published_folds: bool = False) -> None:
         if self.strategy is not None and state is not None:
-            self.strategy.restore_retry_state(cast("CompactionRetrySnapshot", state))
+            snapshot = cast("CompactionRetrySnapshot", state)
+            if discard_published_folds:
+                self.strategy.restore_retry_state(snapshot, discard_published_folds=True)
+            else:
+                self.strategy.restore_retry_state(snapshot)
 
 
 @dataclass(frozen=True, slots=True)

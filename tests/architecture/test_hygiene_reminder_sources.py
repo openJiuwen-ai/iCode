@@ -38,6 +38,8 @@ _REMINDER_SOURCE_MEMBER_ALLOWLIST = {
     ("skills", "on_delivery"): "the builder marks managed history when the model receives the skill catalog",
     ("archive_pointer", "record_count_state"): "save and rebuild persist the turn-start count the turn captured",
     ("archive_pointer", "restore_record_count"): "session restore stashes the persisted count for the next turn",
+    ("context_warning", "armed"): "loop activation checkpoints capture armed state before a rollbackable turn",
+    ("context_warning", "restore_armed"): "loop activation rollback restores armed state after discarding a turn",
     ("profile_switch", "set_profile_switch"): "a profile switch records the notice the next turn announces",
     ("profile_switch", "snapshot_pending_switch"): "a rebuild carries a switch no request announced yet",
     ("profile_switch", "consumed_switch_to"): "the runner reads which switch the finished turn announced",

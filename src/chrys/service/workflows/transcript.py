@@ -5,13 +5,22 @@
 from __future__ import annotations
 
 import errno
+import logging
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from chrys.service.session.sub_agent_logs import MAX_SUB_AGENT_AUDIT_BYTES
 from chrys.service.session.sub_agent_transcript import PersistedSubAgentTranscript, project_agent_transcript
-from chrys.service.workflows.store import NODE_RECORD_SESSION, NODE_RECORD_USAGE, node_value_path, read_json_object
+from chrys.service.workflows.store import (
+    NODE_RECORD_SESSION,
+    NODE_RECORD_USAGE,
+    node_record_limit,
+    node_value_path,
+    read_json_object,
+)
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,7 +36,7 @@ def read_node_usage(run_dir: Path, activation_id: str, attempt: int) -> NodeUsag
     """Read the small graph summary without deserializing the agent history."""
     path = node_value_path(run_dir, activation_id, attempt, NODE_RECORD_USAGE)
     try:
-        payload = read_json_object(path, 4096)
+        payload = read_json_object(path, node_record_limit(NODE_RECORD_USAGE))
     except OSError as exc:
         if exc.errno in (errno.ENOENT, errno.ENOTDIR):
             return None
@@ -48,6 +57,9 @@ class NodeTranscript:
     error: str
     usage: NodeUsage
     context_tokens: int
+    context_mode: str = "isolated"
+    turn_index: int | None = None
+    inherited_from_activation: str = ""
 
 
 def read_node_transcript(run_dir: Path, activation_id: str, attempt: int) -> NodeTranscript | None:
@@ -87,16 +99,40 @@ def read_node_transcript(run_dir: Path, activation_id: str, attempt: int) -> Nod
                 replay,
                 messages=[{"role": "user", "contents": [{"type": "text", "text": prompt}]}, *replay.messages],
             )
+    raw_turn_index = meta.get("turn_index")
+    turn_index = raw_turn_index if type(raw_turn_index) is int and raw_turn_index >= 0 else None
+    raw_context_mode = meta.get("context_mode")
+    context_mode = raw_context_mode if isinstance(raw_context_mode, str) and raw_context_mode else "isolated"
+    raw_inherited = meta.get("inherited_from_activation")
+    inherited_from_activation = raw_inherited if isinstance(raw_inherited, str) else ""
+    try:
+        summary_usage = read_node_usage(run_dir, activation_id, attempt)
+    except OSError, ValueError:
+        logger.warning(
+            "Workflow node usage summary for %s attempt %s is unreadable; falling back to session metadata",
+            activation_id,
+            attempt,
+            exc_info=True,
+        )
+        summary_usage = None
+    usage = (
+        summary_usage
+        if summary_usage is not None
+        else NodeUsage(
+            _counter(meta, "tool_call_count"),
+            _counter(meta, "total_usage_tokens"),
+            _counter(meta, "usage_unreported_attempts"),
+        )
+    )
     return NodeTranscript(
         replay=replay,
         status=str(meta.get("status", "")),
         error=str(meta.get("last_error", "")),
-        usage=NodeUsage(
-            _counter(meta, "tool_call_count"),
-            _counter(meta, "total_usage_tokens"),
-            _counter(meta, "usage_unreported_attempts"),
-        ),
+        usage=usage,
         context_tokens=_counter(meta, "total_tokens"),
+        context_mode=context_mode,
+        turn_index=turn_index,
+        inherited_from_activation=inherited_from_activation,
     )
 
 

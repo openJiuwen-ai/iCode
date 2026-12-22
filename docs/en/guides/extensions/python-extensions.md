@@ -177,7 +177,7 @@ async def open_cache(ctx: ToolContext) -> Cache:
     return Cache()
 ```
 
-The main agent shares its instance across turns in the current session build. Each sub-agent invocation and workflow node activation gets a separate instance. Retries that resume retained work reuse the instance. When a workflow node starts over, it gets a new instance and observers receive a `restart` history event. Synchronize access if parallel tools can modify the same state.
+The main agent shares its instance across turns in the current session build. Each sub-agent invocation gets a separate instance. Workflow nodes follow their `context_mode`: the default `isolated` mode creates a separate instance for each node activation, reuses it on retries that resume retained work, and creates a new instance with a `restart` history event when starting over; `loop` mode reuses one extension instance across all iterations of the same node within a loop, and fresh retries or whole-iteration rollbacks roll back to the activation checkpoint without calling `restart` or recreating the instance, preserving state from earlier committed iterations. Synchronize access if parallel tools can modify the same state.
 
 The host calls `await instance.aclose()` on scope exit. Opening and closing each have their own timeout of 10 seconds by default. Clean up partial acquisitions in the factory if it fails or is cancelled before returning. A failed factory disables the whole extension for that scope with a warning. If the extension declares tool hooks, the invocation stops.
 
@@ -198,7 +198,7 @@ Each decorator accepts an async function of one read-only event. Use `event.cont
 
 When you stop a run, the host finishes notifying observers about accepted inputs, replies, tool results and history invalidations within the remaining callback budget. A reply precedes its provider-hosted results. Local calls stopped before dispatch report `interrupted` with no execution arguments.
 
-Retry keeps the original input. When a new turn removes unanswered input, `on_history_change` includes its event ID in `invalidated_ids`. Remove those IDs from derived state even when the notification arrives during restore.
+Retry keeps the original input. When a new turn removes unanswered input, or when a `context_mode="loop"` workflow node revokes an iteration's events during a fresh retry or whole-iteration rollback, `on_history_change` lists the revoked event IDs in `invalidated_ids` (with `reason` set to `"withdraw"` or `"retry"` and `reset=False`). Remove state derived from those `invalidated_ids` while keeping earlier committed iterations intact, even when the notification arrives during restore.
 
 If a required tool hook fails to initialize, the host preserves the last valid extension snapshots. On the next successful activation, `on_history_change` reports any inputs or replies withdrawn in the meantime. When a retry proceeds, `on_user_input` delivers any retained inputs the extension missed before the new retry note.
 

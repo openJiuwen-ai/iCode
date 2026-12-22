@@ -77,3 +77,65 @@ async def test_shutdown_stops_info_recomposition_before_mounting(
     # A queued refresh leaves existing content alone; an in-flight removal drains
     # without replacing its children with widgets that cannot start message loops.
     assert after == (before if stage == "queued" else ())
+
+
+def test_node_detail_shows_localized_loop_context_indicator_only_for_loop_mode() -> None:
+    from chrys.app.tui.i18n import LocaleController
+    from chrys.app.tui.widgets.workflow.graph import node_detail
+    from chrys.foundation.i18n.localizer import Localizer
+
+    isolated_node = {"id": "coder", "kind": "agent", "agent": {"profile": "Code", "model": "gpt-5"}}
+    loop_node = {
+        "id": "coder",
+        "kind": "agent",
+        "agent": {"profile": "Code", "model": "gpt-5", "context_mode": "loop"},
+    }
+
+    assert node_detail(isolated_node) == "Code · gpt-5"
+    assert node_detail(loop_node) == "Code · gpt-5 · loop context"
+
+    zh_locale = LocaleController(localizer=Localizer("zh-Hans"))
+    assert node_detail(isolated_node, locale=zh_locale) == "Code · gpt-5"
+    assert node_detail(loop_node, locale=zh_locale) == "Code · gpt-5 · 循环上下文"
+
+
+async def test_workflow_node_dialog_title_marks_loop_context_nodes(tmp_path: Path) -> None:
+    from chrys.app.tui.screens.dialogs.workflow_node import WorkflowNodeDialog
+
+    app = make_chrys_app(tmp_path)
+    loop_node = {
+        "id": "coder",
+        "kind": "agent",
+        "agent": {"profile": "Code", "model": "gpt-5", "context_mode": "loop"},
+    }
+    isolated_node = {
+        "id": "reviewer",
+        "kind": "agent",
+        "agent": {"profile": "Code", "model": "gpt-5"},
+    }
+
+    async with app.run_test() as pilot:
+        dialog_loop = WorkflowNodeDialog(
+            loop_node,
+            run=None,
+            directory=None,
+            history=list,
+            retry=lambda _attempt: False,
+            retry_pending=lambda _attempt: False,
+        )
+        await app.push_screen(dialog_loop)
+        await wait_for(lambda: dialog_loop.is_mounted, pilot=pilot)
+        assert str(dialog_loop.query_one("#workflow-node").border_title) == "coder · loop context"
+        await app.pop_screen()
+
+        dialog_isolated = WorkflowNodeDialog(
+            isolated_node,
+            run=None,
+            directory=None,
+            history=list,
+            retry=lambda _attempt: False,
+            retry_pending=lambda _attempt: False,
+        )
+        await app.push_screen(dialog_isolated)
+        await wait_for(lambda: dialog_isolated.is_mounted, pilot=pilot)
+        assert str(dialog_isolated.query_one("#workflow-node").border_title) == "reviewer"

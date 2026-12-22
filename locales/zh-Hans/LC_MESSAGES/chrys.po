@@ -18565,6 +18565,12 @@ msgstr "信任工作流"
 msgid "tui.workflow.confirm.warnings"
 msgstr "提醒"
 
+#. English: loop context
+#. chrys-meta={"fingerprint":"aeef2fb7f5540f6de23c68fba9fb6ed12c36ffc7be9e2d357371297a9ca7d280","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/text.py
+msgid "tui.workflow.context_mode.loop"
+msgstr "循环上下文"
+
 #. English: Copy raw run input
 #. chrys-meta={"fingerprint":"a9e650e3b6777b4f47a88e39cd2fadbc9486151237cd62aae2330a191083c1ba","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/text.py

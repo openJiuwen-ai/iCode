@@ -219,6 +219,7 @@ agent(
     instructions_suffix=None,
     timeout=None,
     retry=None,
+    context_mode="isolated",
 ) -> NodeHandle
 ```
 
@@ -230,6 +231,7 @@ agent(
 | `instructions_suffix` | 可选字符串，补充当前节点指令 |
 | `timeout` | 单次尝试超时秒数（默认不限制，正数或 `None`） |
 | `retry` | [`Retry`](#retry) 实例；省略时最多尝试 3 次且间隔为 0 |
+| `context_mode` | 循环迭代中的上下文模式：`"isolated"`（默认，每轮独立新上下文）或 `"loop"`（在所属 `loop()` 内跨轮续接对话上下文，仅支持普通 iCode 智能体） |
 
 ##### 智能体与模型解析
 
@@ -242,9 +244,16 @@ agent(
   2. 智能体配置中绑定的模型（不存在时回退至下一级）。
   3. 工作流默认模型（TUI 在“运行设置”中指定；CLI 使用 `--session` 时沿用会话保存的模型），未设置时回退到 [iCode 默认模型](settings.md#智能体模型与请求)。
 
-##### 输入与输出
+##### 输入、输出与循环上下文续接
 
-智能体节点以传入的 `WorkflowValue.text` 作为用户输入，不会自动附带 `WorkflowValue.data`。输出为 `WorkflowValue(text=回复文本, data=None)`；若最终回复无正文，则按顺序拼接本次执行中输出的过程文本。各智能体节点拥有独立上下文，连线不传递对话历史或工具调用记录。
+智能体节点以传入的 `WorkflowValue.text` 作为用户输入，不会自动附带 `WorkflowValue.data`。输出为 `WorkflowValue(text=回复文本, data=None)`；若最终回复无正文，则按顺序拼接本次执行中输出的过程文本。连线不会在不同节点之间传递对话历史或工具调用记录。
+
+默认情况下（`context_mode="isolated"`），节点的每次执行（包括 `loop()` 中的每一轮迭代）都会开启全新独立上下文。在 `loop()` 循环体内的普通 iCode 智能体节点上显式设置 `context_mode="loop"` 后，该节点会在同一次循环内跨轮续接自身对话上下文：
+
+- 仅允许在 `loop()` 循环体内使用（顶层 `wf.agent(..., context_mode="loop")` 会在构建阶段报错），且仅支持普通 iCode 智能体（外部 ACP 智能体配置设置 `context_mode="loop"` 会在 `icode workflow validate` 与运行准入阶段被拒绝）。
+- 同一循环内的不同节点彼此隔离，不共享历史；某一轮因分支跳过该节点时，其既有历史保持不变供后续轮次继续续接。
+- 启用 `context_mode="loop"` 的节点具备独立完整的跨轮上下文管理能力（`compress_context`、`recall_context`、`list_compressed_contexts`、自动压缩与隔离的归档目录索引）；与其它工作流节点一致，不支持 `todo_write`。
+- 每一轮仍按本轮增量切片保存独立的记录归档与用量统计；所属循环结束或运行取消时立即释放该节点的会话资源。
 
 ##### 智能体配置生效范围
 
@@ -275,6 +284,7 @@ ACP 节点的差异如下：
 - `instructions_suffix` 追加到发往外部智能体的用户提示末尾。
 - 节点输出由 [`acp.result_mode`](agent-profile.md#acp) 控制（最后一个消息片段或完整记录）。
 - 工具由外部智能体自行执行，仅当其通过 ACP 发起权限请求时进入 iCode 审批流程。
+- 不支持 `context_mode="loop"`；ACP 节点必须省略 `context_mode` 或保持 `"isolated"`。
 
 #### `BuilderScope.edge`
 

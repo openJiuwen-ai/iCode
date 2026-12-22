@@ -223,6 +223,8 @@ class CompactionRetrySnapshot:
     # the attempt, and the retry has to run it again.
     turn_boundary_pending: bool = False
     boundary_suspended: bool = False
+    removed_group_ids: frozenset[str] = frozenset()
+    prefix_rewrite_count: int = 0
 
 
 class UnifiedContextStrategy:
@@ -376,6 +378,7 @@ class UnifiedContextStrategy:
         self._detached_deliveries: set[asyncio.Future] = set()
         self._calibration = TokenCalibration(self)
         self._cache_telemetry = PromptCacheTelemetry()
+        self._prefix_rewrite_count = 0
         self._exclusions = ExclusionLedger()
         self._compression = CompressionEngine(self, self._exclusions)
         self._breaker = DropBreakerController(self)
@@ -713,21 +716,34 @@ class UnifiedContextStrategy:
             phase4=phase4,
             turn_boundary_pending=self._turn_boundary_pending,
             boundary_suspended=self._boundary_suspended,
+            removed_group_ids=self._exclusions.snapshot_removed_group_ids(),
+            prefix_rewrite_count=self._prefix_rewrite_count,
         )
 
-    def restore_retry_state(self, snapshot: CompactionRetrySnapshot) -> None:
+    def restore_retry_state(
+        self,
+        snapshot: CompactionRetrySnapshot,
+        *,
+        discard_published_folds: bool = False,
+    ) -> None:
         """Restore the anchors captured by :meth:`snapshot_retry_state`.
 
         Discards anchors created by the rolled-back attempt while keeping
         ones that predate it (anchors surviving an interrupted prior run
         still get their one after_run persist).  Phase-4 content is restored
         before published completed-turn folds are silently replayed onto the
-        executor-restored provider state.
+        executor-restored provider state, unless *discard_published_folds* is
+        true (whole-activation rollback of a workflow loop iteration).
         """
         self._exclusions.restore_retry_state(snapshot.anchors)
+        self._exclusions.restore_removed_group_ids(snapshot.removed_group_ids)
+        self._prefix_rewrite_count = snapshot.prefix_rewrite_count
         if self._last_words_state is not None and snapshot.phase4 is not None:
             self._last_words_state.restore_phase4_retry_state(snapshot.phase4)
-        self._compression.replay_published_folds(snapshot.published_fold_count)
+        if discard_published_folds:
+            self._compression.discard_published_folds_after(snapshot.published_fold_count)
+        else:
+            self._compression.replay_published_folds(snapshot.published_fold_count)
         if self._state is not None:
             self._exclusions.discard_unreferenced_summaries(self._state.get("messages", []))
         self._set_boundary_schedule(
@@ -869,6 +885,7 @@ class UnifiedContextStrategy:
         thrash.  *before_next_request* is a rewrite made outside a request's
         preparation (a fold after the run).
         """
+        self._prefix_rewrite_count += 1
         turns = self._cache_telemetry.note_rewrite(
             head=head,
             turn=self._running_turn_number(),
