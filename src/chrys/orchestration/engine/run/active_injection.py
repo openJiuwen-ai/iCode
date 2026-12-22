@@ -435,8 +435,6 @@ class ActiveTurnInjector:
             skill_details=staged.skill_details if staged is not None else None,
         )
         reminders = PromptSubmitGate.reminder_texts(decision)
-        if skill_reference is not None:
-            reminders.append(skill_reference)
 
         # The running pass may finish under its original grant. New input must still be authorized.
         authorized = await self._skills.verify_managed_pins(self._turn_state.active_shortcut_pin)
@@ -476,7 +474,7 @@ class ActiveTurnInjector:
                 text,
                 created_at=created_at,
                 injection_id=injection_id,
-                reminders=tuple(reminders),
+                reminders=(*reminders, skill_reference) if skill_reference else tuple(reminders),
                 preparation=ownership.trace,
                 target_turn_id=target.trajectory_turn_id,
             )

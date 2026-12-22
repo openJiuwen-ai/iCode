@@ -189,11 +189,16 @@ class ExtensionScope:
         extension_state.checkpoint(state, self.instances, self.events)
 
     async def withdraw(
-        self, origin: InvocationOrigin, segments: tuple[str, ...] = (), *, inputs: tuple[str, ...] = ()
+        self,
+        origin: InvocationOrigin,
+        segments: tuple[str, ...] = (),
+        *,
+        inputs: tuple[str, ...] = (),
+        notices: tuple[str, ...] = (),
     ) -> None:
         if self.events is not None:
             with current_invocation_origin.set(origin), current_extension_scope.set(self):
-                self.events.withdraw(segments, inputs=inputs)
+                self.events.withdraw(segments, inputs=inputs, notices=notices)
                 await self.events.flush_changes()
 
     async def restart(self) -> None:

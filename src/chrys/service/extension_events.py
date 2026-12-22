@@ -10,7 +10,16 @@ import logging
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
-from chrys.extensions import HistoryChange, ModelReply, ModelRequest, ObservedCall, ObservedResult, UserInput
+from chrys.extensions import (
+    ContextView,
+    HistoryChange,
+    HookNotice,
+    ModelReply,
+    ModelRequest,
+    ObservedCall,
+    ObservedResult,
+    UserInput,
+)
 from chrys.foundation.hosted_tools import normalize_hosted_tool_status
 from chrys.foundation.models.history_markers import ANSWER_SEGMENT_KEY, HistoryMarkerKind
 from chrys.foundation.models.invocations import current_invocation_origin
@@ -221,7 +230,9 @@ class ExtensionEvents:
                         )
                         failed |= result is _FAILED
                 if kind is HistoryChange and bound.authorization:
-                    if failed and (payload.get("reset") or payload.get("invalidated_ids")):
+                    if failed and (
+                        payload.get("reset") or payload.get("invalidated_ids") or payload.get("removed_hook_notices")
+                    ):
                         self.pending_resets.add(name)
                         self.invalid_context[name] = identity
                     elif resetting:
@@ -254,7 +265,11 @@ class ExtensionEvents:
         )
 
     async def request(
-        self, messages: tuple[RequestMessage, ...], incremental: bool, states: dict[str, tuple[ContextState, ...]]
+        self,
+        messages: tuple[RequestMessage, ...],
+        incremental: bool,
+        states: dict[str, tuple[ContextState, ...]],
+        visible_context: ContextView,
     ) -> list[tuple[str, Any]]:
         """Collect only the producers in states, including those with no prior targets."""
         origin = current_invocation_origin.get()
@@ -276,7 +291,13 @@ class ExtensionEvents:
                             runtime=instance,
                         )
                         event = ModelRequest(
-                            context, identity, self.version, messages, incremental, states[bound.extension_id]
+                            context,
+                            identity,
+                            self.version,
+                            messages,
+                            incremental,
+                            states[bound.extension_id],
+                            visible_context=visible_context,
                         )
                         value = await self._invoke(bound, callback, event)
                         if value is not _FAILED:
@@ -293,7 +314,7 @@ class ExtensionEvents:
             await self.change("rebuild", reset=True)
             return
         self.version = record["version"]
-        await self.change("restore", self.history.drain_withdrawals())
+        await self.change("restore", self.history.drain_withdrawals(), notices=self.history.drain_notices())
 
     def _start_step(self) -> None:
         # One budget from the first input through all parallel completions.
@@ -346,26 +367,37 @@ class ExtensionEvents:
         self._pending.clear()
         self._interrupted_reply = None
 
-    def withdraw(self, segments: tuple[str, ...] = (), *, inputs: tuple[str, ...] = ()) -> None:
-        self.history.withdraw(segments, inputs=inputs)
+    def withdraw(
+        self, segments: tuple[str, ...] = (), *, inputs: tuple[str, ...] = (), notices: tuple[str, ...] = ()
+    ) -> None:
+        self.history.withdraw(segments, inputs=inputs, notices=notices)
 
     async def flush_changes(self) -> None:
         withdrawn = self.history.drain_withdrawals()
-        if withdrawn or self._invalid:
-            await deliver_accepted(self._flush_changes(withdrawn))
+        notices = self.history.drain_notices()
+        if withdrawn or notices or self._invalid:
+            await deliver_accepted(self._flush_changes(withdrawn, notices))
 
-    async def _flush_changes(self, withdrawn: tuple[str, ...]) -> None:
-        if withdrawn:
-            await self.change("withdraw", withdrawn)
+    async def _flush_changes(self, withdrawn: tuple[str, ...], notices: tuple[str, ...]) -> None:
+        if withdrawn or notices:
+            await self.change("withdraw", withdrawn, notices=notices)
         if self._invalid:
             ids, self._invalid = tuple(self._invalid), []
             self.history.invalidate_answers(ids)
             await self.change("retry", ids)
 
-    async def change(self, reason: str, ids: tuple[str, ...] = (), *, reset: bool = False) -> None:
+    async def change(
+        self, reason: str, ids: tuple[str, ...] = (), *, reset: bool = False, notices: tuple[str, ...] = ()
+    ) -> None:
         if reset:
             self.history.reset()
-        await self._emit(HistoryChange, reason=reason, invalidated_ids=ids, reset=reset)
+        await self._emit(
+            HistoryChange,
+            reason=reason,
+            invalidated_ids=ids,
+            reset=reset,
+            removed_hook_notices=tuple(HookNotice(n) for n in notices),
+        )
 
     async def reply(
         self,

@@ -18,7 +18,7 @@ import copy
 import json
 import logging
 from collections.abc import Hashable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -66,6 +66,7 @@ from chrys.kernel.images import is_image_content
 from chrys.service import extension_state
 from chrys.service.agent_middleware.events.tool_events import ToolBatchRecord
 from chrys.service.agent_middleware.injection import ConsumedInjection
+from chrys.service.agent_middleware.system_reminder import recorded_hook_notices
 from chrys.service.session.message_metadata import (
     TOOL_RESULT_METADATA_KEY,
     normalize_created_at,
@@ -406,6 +407,7 @@ class FreshTurnCleanup:
     retired_previous_turn: bool = False
     removed_item_ids: tuple[str, ...] = ()
     retained_other_records: bool = False
+    removed_notices: tuple[str, ...] = ()
 
 
 def _trailing_marker_start(messages: Sequence[Message]) -> int:
@@ -591,7 +593,7 @@ class SessionHistoryManager:
         """Check if history ends with error/interrupted markers."""
         return self.trailing_status_marker() is not None
 
-    def _trim_turn_tail(self, start: int, *, keep_turn_markers: bool = False) -> tuple[str, ...]:
+    def _trim_turn_tail(self, start: int, *, keep_turn_markers: bool = False) -> FreshTurnCleanup:
         """Apply a fresh-turn or retry edit and keep its extension snapshot in sync."""
         state = self.state
         messages = self.messages
@@ -599,14 +601,15 @@ class SessionHistoryManager:
         turns = [m for m in tail if m.additional_properties.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.TURN]
         retained = turns if keep_turn_markers else []
         if len(tail) == len(retained):
-            return ()
+            return FreshTurnCleanup()
 
         removed = _user_item_ids(tail)
-        extension_state.prepare_tail_edit(state, start, retained, removed_inputs=removed)
+        notices = recorded_hook_notices(tail)
+        extension_state.prepare_tail_edit(state, start, retained, removed_inputs=removed, removed_notices=notices)
         messages[start:] = retained
         if turns and not keep_turn_markers:
             state["turn_counter"] = max(0, state.get("turn_counter", 0) - len(turns))
-        return removed
+        return FreshTurnCleanup(removed_item_ids=removed, removed_notices=notices)
 
     def remove_trailing_markers(self) -> None:
         """Remove interrupted/error/awaiting markers and turn markers from end of history.
@@ -732,7 +735,7 @@ class SessionHistoryManager:
             for message in region
         )
         if not has_work and not other_records_present and any(opens_turn(message) for message in region):
-            return FreshTurnCleanup(retired_previous_turn=True, removed_item_ids=self._trim_turn_tail(start))
+            return replace(self._trim_turn_tail(start), retired_previous_turn=True)
 
         # A retry's unanswered guidance belongs to this turn, but is not work
         # for the next prompt to inherit. Keep the opener even when malformed
@@ -751,8 +754,8 @@ class SessionHistoryManager:
                 tail -= 1
             else:
                 break
-        return FreshTurnCleanup(
-            removed_item_ids=self._trim_turn_tail(end, keep_turn_markers=True),
+        return replace(
+            self._trim_turn_tail(end, keep_turn_markers=True),
             retained_other_records=not has_work and other_records_present,
         )
 
@@ -1913,8 +1916,9 @@ class SessionHistoryManager:
                 )
             if existing is None:
                 missing.append(injection)
-            else:
+            elif injection.consumption_id:
                 _stamp_consumption(existing, injection)
+            # A legacy text match can prevent duplication but cannot prove identity.
         _insert_consumed_injection_messages(messages, missing)
 
 
@@ -1923,7 +1927,7 @@ def _stamp_consumption(message: Message, injection: ConsumedInjection) -> None:
     ensure_analytics_item_id(message.additional_properties, item_id=injection.analytics_item_id)
     if injection.created_at is not None:
         stamp_message_created_at(message, injection.created_at)
-    copy_reminder_record(injection.wire_properties, message.additional_properties)
+    copy_user_input_metadata(injection.wire_properties, message)
 
 
 def _insert_consumed_injection_messages(messages: list[Message], injections: list[ConsumedInjection]) -> None:

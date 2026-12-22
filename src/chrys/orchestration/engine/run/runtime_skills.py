@@ -15,6 +15,7 @@ from chrys.foundation.text.slash import parse_slash_draft
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.orchestration.engine.run.input_refs import format_skill_reference_reminder, parse_skill_reference
 from chrys.orchestration.skill_warnings import publish_skill_warnings
+from chrys.service.agent_middleware.reminders.skills import SkillReferenceReminder
 
 if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
@@ -87,7 +88,7 @@ class RuntimeSkillRefresher:
         text: str,
         *,
         skill_details: list[RuntimeSkillDetails] | None = None,
-    ) -> str | None:
+    ) -> SkillReferenceReminder | None:
         """Return the reminder for a message that starts with ``/skill-name``, if it names a loaded skill.
 
         *skill_details* is a staged refresh's list; the live manifest's otherwise.
@@ -97,7 +98,7 @@ class RuntimeSkillRefresher:
             skill_details if skill_details is not None else self._current.manifest.runtime_details.skill_details,
             reserved_names=self._session.reserved_slash_names,
         )
-        return format_skill_reference_reminder(reference) if reference is not None else None
+        return SkillReferenceReminder(format_skill_reference_reminder(reference)) if reference is not None else None
 
     def binding_pin(self) -> tuple[str, str]:
         loaded = self._current.loaded

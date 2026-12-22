@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from chrys.foundation.models.approval_evidence import CONTENT_PROVENANCE_KEY
-from chrys.foundation.models.history_markers import ANSWER_SEGMENT_KEY
+from chrys.foundation.models.history_markers import ANSWER_SEGMENT_KEY, HistoryMarkerKind
 from chrys.foundation.text.model_json import model_json
 from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY
 from chrys.kernel import TOOL_CALL_CONTENT_TYPES, Content, Message, is_image_content
@@ -53,7 +53,15 @@ _HOSTED_SUMMARY = "_chrys_hosted_context_summary"
 # Markers a text content carries for Chrys alone: request-local hosted-history
 # summaries, answer-segment display ids, non-wire content provenance, and
 # trajectory analytics item ids.
-_PRIVATE_TEXT_KEYS = frozenset({_HOSTED_SUMMARY, ANSWER_SEGMENT_KEY, CONTENT_PROVENANCE_KEY, ANALYTICS_ITEM_ID_KEY})
+_PRIVATE_TEXT_KEYS = frozenset(
+    {
+        _HOSTED_SUMMARY,
+        ANSWER_SEGMENT_KEY,
+        CONTENT_PROVENANCE_KEY,
+        HistoryMarkerKind.REMINDER_ORIGIN_KEY,
+        ANALYTICS_ITEM_ID_KEY,
+    }
+)
 
 # OpenAI checks ``name`` against ``^[^\s<|\\/>]+$`` with at most 64 characters.
 # CJK and hyphens pass, so only the characters the rule forbids are removed.

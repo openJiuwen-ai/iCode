@@ -9,13 +9,24 @@ import logging
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from chrys.extensions import ContextState, ContextUpdate, RequestMessage, RequestResult
+from chrys.extensions import (
+    Catalog,
+    ContextItem,
+    ContextState,
+    ContextUpdate,
+    ContextView,
+    HistorySummary,
+    HookNotice,
+    RequestMessage,
+    RequestResult,
+)
 from chrys.foundation.events.types import InvocationContextUpdate
 from chrys.foundation.models.approval_evidence import read_content_provenance
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.trajectory.metadata import read_analytics_item_id, read_operation_id
 from chrys.kernel.compaction import included_messages
+from chrys.kernel.context_marks import InputMark, input_marks
 from chrys.kernel.context_plan import ContextPlan, Key, Target
 from chrys.kernel.evidence import message_source
 from chrys.service.extension_events import HostedProjection, _proposal, _text, hosted_status, request_result_facts
@@ -107,13 +118,31 @@ def _snapshot(
     return RequestMessage(message.role, source, "".join(text), tuple(calls), tuple(results))
 
 
+def _view(marks: tuple[InputMark, ...]) -> ContextView:
+    items: dict[ContextItem, None] = {}
+    complete = True
+    for mark in marks:
+        if mark.kind == "unknown":
+            complete = False
+        elif mark.kind == "catalog":
+            items[Catalog(mark.value)] = None
+        elif mark.kind == "hook":
+            items[HookNotice(mark.value)] = None
+        else:
+            items[HistorySummary(mark.kind)] = None
+    return ContextView(tuple(items), complete)
+
+
 @dataclass(frozen=True, slots=True)
 class _RequestSnapshot:
     ids: tuple[str | None, ...]
     messages: tuple[RequestMessage, ...]
+    marks: tuple[InputMark, ...]
 
     @classmethod
-    def capture(cls, messages: Sequence[Message], previous: _RequestSnapshot | None) -> _RequestSnapshot:
+    def capture(
+        cls, messages: Sequence[Message], previous: _RequestSnapshot | None, prefix: tuple[InputMark, ...] = ()
+    ) -> _RequestSnapshot:
         # A retry can mutate messages in place. Compare the detached SDK values,
         # retaining only one copy of the unchanged prefix and its item IDs.
         ids: list[str | None] = []
@@ -130,11 +159,17 @@ class _RequestSnapshot:
                 item = previous.messages[index]
             ids.append(read_analytics_item_id(message.additional_properties))
             items.append(item)
-        return cls(tuple(ids), tuple(items))
+        return cls(tuple(ids), tuple(items), input_marks(visible, prefix))
 
     def extends(self, previous: _RequestSnapshot) -> bool:
         size = len(previous.messages)
-        return self.ids[:size] == previous.ids and self.messages[:size] == previous.messages
+        if len(self.messages) == size:
+            return self == previous
+        return (
+            self.ids[:size] == previous.ids
+            and self.messages[:size] == previous.messages
+            and self.marks[: len(previous.marks)] == previous.marks
+        )
 
 
 class DynamicContext:
@@ -196,7 +231,7 @@ class DynamicContext:
     ) -> None:
         incremental = plan.handle.is_continuation
         previous = self._previous if incremental == self._incremental else None
-        snapshot = _RequestSnapshot.capture(messages, previous)
+        snapshot = _RequestSnapshot.capture(messages, previous, plan.remote.marks)
         # A transparent retry can recover a producer skipped while its reset was pending.
         ready = self._scopes.keys() - events.pending_resets
         needed = ready
@@ -218,7 +253,9 @@ class DynamicContext:
                 placement and placement.confirmed and placement.target == target and placement.action != "invalidate"
             )
             states[target.extension].append(ContextState(target.key, target.version, target.text, shown, confirmed))
-        values = await events.request(snapshot.messages, incremental, {k: tuple(v) for k, v in states.items()})
+        values = await events.request(
+            snapshot.messages, incremental, {k: tuple(v) for k, v in states.items()}, _view(snapshot.marks)
+        )
         for extension, value in values:
             if value is None:
                 continue

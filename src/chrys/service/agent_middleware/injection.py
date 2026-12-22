@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from chrys.kernel.middleware import ChatContext
+    from chrys.service.agent_middleware.reminders.skills import SkillReferenceReminder
     from chrys.service.trajectory.preparation import PreparationTrace
 
 
@@ -88,7 +89,7 @@ class QueuedInjection:
     text: str
     created_at: datetime | str | None = None
     injection_id: str | None = None
-    reminders: tuple[str, ...] = ()
+    reminders: tuple[str | SkillReferenceReminder, ...] = ()
     """Hook/skill reminders for this injection. They join the turn's reminders
     only when a call drains it, so they ride the very call that sends the text;
     a cancelled or undelivered injection never queues them."""
@@ -293,9 +294,9 @@ class InjectionMiddleware(ChatMiddleware):
         self._consumed_injection_messages: list[Message] = []
         self._on_consumed: Callable[[ConsumedInjection], Awaitable[None]] | None = None
         self._on_consumed_batch: Callable[[tuple[ConsumedInjection, ...]], Awaitable[None]] | None = None
-        self._on_drained_reminders: Callable[[list[str]], None] | None = None
+        self._on_drained_reminders: Callable[[list[str | SkillReferenceReminder]], None] | None = None
 
-    def set_on_drained_reminders(self, callback: Callable[[list[str]], None]) -> None:
+    def set_on_drained_reminders(self, callback: Callable[[list[str | SkillReferenceReminder]], None]) -> None:
         """Set the synchronous sink for the reminders of freshly drained injections."""
         self._on_drained_reminders = callback
 
@@ -321,7 +322,7 @@ class InjectionMiddleware(ChatMiddleware):
         text: str,
         created_at: datetime | str | None = None,
         injection_id: str | None = None,
-        reminders: tuple[str, ...] = (),
+        reminders: tuple[str | SkillReferenceReminder, ...] = (),
         preparation: PreparationTrace | None = None,
         target_turn_id: str | None = None,
     ) -> QueuedInjection:

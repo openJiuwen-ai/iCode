@@ -10,6 +10,7 @@ those refresh points and their scope checks.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -18,6 +19,13 @@ if TYPE_CHECKING:
     from chrys.kernel import Message
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class SkillReferenceReminder:
+    """Carry a host skill reference alongside prompt-hook output until injection."""
+
+    text: str
 
 
 class SkillsSource:

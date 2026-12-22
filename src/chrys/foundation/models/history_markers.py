@@ -101,6 +101,8 @@ class HistoryMarkerKind:
     # re-renders them on every later call so the conversation prefix stays
     # byte-identical across turns; the message's own contents never hold them.
     SYSTEM_REMINDERS_KEY: Final[str] = "_chrys_system_reminders"
+    # Request-only origin of an enriched content part. Never replayed as prompt text.
+    REMINDER_ORIGIN_KEY: Final[str] = "_chrys_reminder_origin"
     # The progress note a user message carries for the work of its turn that
     # compaction dropped, as ``{"text": ..., "note": ...}``: ``text`` is the
     # whole LAST_WORDS block the message is sent with (note, todo list and

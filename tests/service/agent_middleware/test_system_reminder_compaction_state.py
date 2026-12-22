@@ -207,9 +207,11 @@ class TestRefreshLastWordsReminder:
     def test_replaces_stale_note_block_keeping_turn_reminders(self) -> None:
         mw, lw = reminder_pair()
         lw.set_last_words("[old note]")
+        from chrys.service.agent_middleware.system_reminder import _ReminderItem
+
         enriched = SystemReminderMiddleware._create_enriched(
             _user("please do X"),
-            ["[runtime]"],
+            [_ReminderItem("turn", "[runtime]")],
             lw.render(),
         )
         messages: list[Message] = [enriched]

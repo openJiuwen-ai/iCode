@@ -101,6 +101,7 @@ from chrys.foundation.models.approval_evidence import (
 )
 from chrys.foundation.models.history_markers import HistoryMarkerKind, LastWordsRecord, read_last_words_record
 from chrys.foundation.models.turns import is_continuation_message, opens_turn
+from chrys.foundation.trajectory.ids import is_valid_analytics_id, new_analytics_id
 from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY, read_analytics_item_id
 from chrys.kernel import (
     EXCLUDED_KEY,
@@ -112,6 +113,7 @@ from chrys.kernel import (
     is_local_history_conversation_id,
 )
 from chrys.kernel.client import continuation_token_response_id, resolve_effective_conversation_handle
+from chrys.kernel.context_marks import InputMark
 from chrys.kernel.middleware import ChatMiddleware
 from chrys.service.context.middleware.usage import stored_context_tokens
 from chrys.service.context.reminder_text import REMINDER_TAG_CLOSE, REMINDER_TAG_OPEN, escape_system_reminder_tags
@@ -119,7 +121,9 @@ from chrys.service.profiles.models.schema import DEFAULT_MAX_CONTEXT_TOKENS
 
 from .reminders import ReminderSources, build_sources
 from .reminders.extension_context import withdrawn_notice as extension_withdrawn_notice
+from .reminders.mcp import McpSource
 from .reminders.memory import MemorySource, retired_notice
+from .reminders.skills import SkillReferenceReminder, SkillsSource
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
@@ -177,14 +181,40 @@ class _ReminderItem:
     name: str | None = None
     """Which catalog a ``catalog`` item is a version of; None for other kinds."""
 
-    def replay_text(self) -> str:
-        return retired_notice(self.text) if self.kind == "retired_memory" else self.text
+    notice_id: str | None = None
+
+    def origin(self) -> InputMark | None:
+        if self.kind == "catalog":
+            for source in (SkillsSource, McpSource):
+                if self.name == source.name and self.text != source.withdrawn:
+                    return InputMark("catalog", source.name)
+        if self.notice_id == "unknown":
+            return InputMark("unknown")
+        return InputMark("hook", self.notice_id) if self.notice_id else None
+
+    def for_replay(self) -> _ReminderItem:
+        return replace(self, text=retired_notice(self.text)) if self.kind == "retired_memory" else self
 
     def to_record(self) -> dict[str, str]:
         record = {"kind": self.kind, "text": self.text}
         if self.name is not None:
             record["name"] = self.name
+        if self.notice_id:
+            record["notice_id"] = self.notice_id
+        elif self.kind == "event":
+            record["source"] = "host"
         return record
+
+
+def _queued_events(reminders: Sequence[str | SkillReferenceReminder]) -> list[_ReminderItem]:
+    # Coalesce identical output before retries can render the same queue again.
+    items = []
+    for reminder in dict.fromkeys(reminders):
+        if isinstance(reminder, SkillReferenceReminder):
+            items.append(_ReminderItem("event", reminder.text))
+        elif reminder:
+            items.append(_ReminderItem("event", reminder, notice_id=new_analytics_id()))
+    return items
 
 
 def _recorded_reminders(properties: Mapping[str, Any]) -> list[_ReminderItem]:
@@ -206,8 +236,24 @@ def _recorded_reminders(properties: Mapping[str, Any]) -> list[_ReminderItem]:
                 if kind in ("memory", "retired_memory")
                 else (name if isinstance(name, str) and name else None)
             )
-            items.append(_ReminderItem(cast("_ReminderKind", kind), text, resolved_name))
+            notice_id = None
+            if kind == "event" and entry.get("source") != "host":
+                raw_id = entry.get("notice_id")
+                # Old records mix host and hook events. They cannot establish absence.
+                notice_id = raw_id if isinstance(raw_id, str) and is_valid_analytics_id(raw_id) else "unknown"
+            items.append(_ReminderItem(cast("_ReminderKind", kind), text, resolved_name, notice_id))
     return items
+
+
+def recorded_hook_notices(messages: Sequence[Message]) -> tuple[str, ...]:
+    """Read the removed messages themselves, even when compaction has hidden them."""
+    return tuple(
+        item.notice_id
+        for message in messages
+        if message.role == "user"
+        for item in _recorded_reminders(message.additional_properties)
+        if item.notice_id and is_valid_analytics_id(item.notice_id)
+    )
 
 
 def _history_newest_first(state: Mapping[str, Any]) -> Iterable[Message]:
@@ -399,7 +445,7 @@ class TurnReminderState:
     """Turn-start snapshot sent once per turn: time and previous-turn usage."""
     context_warning: str | None = None
     """The context-usage warning, when this turn crosses the threshold."""
-    event_reminders: tuple[str, ...] = ()
+    event_reminders: tuple[_ReminderItem, ...] = ()
     """Hook and skill-reference reminders queued for this turn."""
     runtime_hint: str | None = None
     sub_agent_tip: str | None = None
@@ -683,10 +729,10 @@ class SystemReminderMiddleware(ChatMiddleware):
         self._pending_memory_change = False
         self._memory_cost: tuple[str, Callable[[str], int], int] | None = None
         self._request_catalogs: ContextVar[_RequestCatalogs | None] = ContextVar("chrys_request_catalogs", default=None)
-        self._pending_hook_reminders: list[str] = []
+        self._pending_hook_reminders: list[_ReminderItem] = []
         self._next_current_run_scope_id = 1
         self._current_run_scopes: set[CurrentRunReminderScope] = set()
-        self._pending_current_run_hook_reminders: dict[CurrentRunReminderScope, list[str]] = {}
+        self._pending_current_run_hook_reminders: dict[CurrentRunReminderScope, list[_ReminderItem]] = {}
         self._active_turn_scope: CurrentRunReminderScope | None = None
         self._current_run_reminder_generation = 0
         # One holder for both, so the note Phase 4 writes is in the container
@@ -832,7 +878,7 @@ class SystemReminderMiddleware(ChatMiddleware):
         """Queue hook reminders only if the captured current-run target is still valid."""
         if not self._is_current_run_target_valid(target):
             return False
-        clean = [reminder for reminder in reminders if reminder]
+        clean = _queued_events(reminders)
         if not clean:
             return True
         if target.phase == "prepared" and target.state is not None:
@@ -1020,7 +1066,9 @@ class SystemReminderMiddleware(ChatMiddleware):
             [
                 *kept,
                 *(
-                    self._stamped_text_content(wrap_system_reminder(item.text), source="system_generated")
+                    self._stamped_text_content(
+                        wrap_system_reminder(item.text), source="system_generated", origin=item.origin()
+                    )
                     for item in missing
                 ),
                 *last_words,
@@ -1045,9 +1093,11 @@ class SystemReminderMiddleware(ChatMiddleware):
             and content.text.startswith(f"{REMINDER_TAG_OPEN}\n{LAST_WORDS_PREFIX}")
         )
 
-    def queue_hook_reminders(self, reminders: list[str], *, for_next_turn: bool = False) -> None:
+    def queue_hook_reminders(
+        self, reminders: Sequence[str | SkillReferenceReminder], *, for_next_turn: bool = False
+    ) -> None:
         """Queue hook-provided reminders for the current or next user turn."""
-        clean = [r for r in reminders if r]
+        clean = _queued_events(reminders)
         if not clean:
             return
         state = None if for_next_turn else self._turns.current()
@@ -1056,14 +1106,14 @@ class SystemReminderMiddleware(ChatMiddleware):
             return
         self._pending_hook_reminders.extend(clean)
 
-    def queue_drained_injection_reminders(self, reminders: list[str]) -> None:
+    def queue_drained_injection_reminders(self, reminders: Sequence[str | SkillReferenceReminder]) -> None:
         """Queue a drained injection's hook/skill reminders for the call that sends it.
 
         The injection middleware runs before this one in the same call, so
         they land on the injected message; an injection that never reaches a
         call (cancelled, or returned to the input box) never queues them.
         """
-        clean = [reminder for reminder in reminders if reminder]
+        clean = _queued_events(reminders)
         if clean:
             state = self._turns.ensure()
             state.event_reminders = (*state.event_reminders, *clean)
@@ -1198,11 +1248,11 @@ class SystemReminderMiddleware(ChatMiddleware):
         note_properties = messages[note_idx].additional_properties if state_last_words else None
         for msg_idx, items in records.items():
             message = messages[msg_idx]
-            reminders = [text for item in items if (text := item.replay_text())]
+            reminders = [replay for item in items if (replay := item.for_replay()).text]
             last_words_record = read_last_words_record(message.additional_properties)
             last_words = [self._recorded_last_words(last_words_record)] if last_words_record is not None else []
             if msg_idx == target_idx:
-                reminders.extend(item.text for item in new_items)
+                reminders.extend(new_items)
             if msg_idx == note_idx and state_last_words:
                 last_words = [state_last_words]
             if reminders or last_words or self._has_system_reminder_tags(message):
@@ -1307,7 +1357,7 @@ class SystemReminderMiddleware(ChatMiddleware):
             items.append(_ReminderItem("event", state.context_warning))
         if state.switch is not None:
             items.append(_ReminderItem("switch", state.switch.notice))
-        items.extend(_ReminderItem("event", text) for text in state.event_reminders)
+        items.extend(state.event_reminders)
         if state.file_change is not None:
             items.append(_ReminderItem("event", state.file_change.text))
         items.extend(self._catalog_items(state, in_view))
@@ -1828,11 +1878,16 @@ class SystemReminderMiddleware(ChatMiddleware):
         original_text: str | None = None,
         transformed: bool = False,
         item_id: str | None = None,
+        origin: InputMark | None = None,
     ) -> Content:
         """Build a fresh per-call text Content carrying non-wire provenance metadata."""
         props: dict[str, Any] = {}
         if item_id:
             props[ANALYTICS_ITEM_ID_KEY] = item_id
+        if source == "summary":
+            origin = InputMark("progress_note")
+        if origin is not None:
+            props[HistoryMarkerKind.REMINDER_ORIGIN_KEY] = origin
         stamp_content_provenance(
             props,
             source=source,
@@ -1845,7 +1900,7 @@ class SystemReminderMiddleware(ChatMiddleware):
     def _create_enriched(
         cls,
         original: Message,
-        turn_reminders: list[str],
+        turn_reminders: list[_ReminderItem],
         last_words_reminders: list[str],
     ) -> Message:
         """Create a new ``Message`` with user contents first and reminders last.
@@ -1856,7 +1911,10 @@ class SystemReminderMiddleware(ChatMiddleware):
         shared ``additional_properties``.
         """
         reminder_contents = [
-            *(cls._stamped_text_content(wrap_system_reminder(r), source="system_generated") for r in turn_reminders),
+            *(
+                cls._stamped_text_content(wrap_system_reminder(r.text), source="system_generated", origin=r.origin())
+                for r in turn_reminders
+            ),
             *(cls._stamped_text_content(wrap_system_reminder(r), source="summary") for r in last_words_reminders),
         ]
         props = original.additional_properties
@@ -1870,6 +1928,9 @@ class SystemReminderMiddleware(ChatMiddleware):
             base_source = explicit_source
         elif is_continuation_message(original):
             base_source = "system_generated"
+        elif props.get(HistoryMarkerKind.INJECTED_KEY):
+            # Enriching an old injection cannot establish who sent it.
+            base_source = "unknown"
         else:
             base_source = "human_user"
         # Build fresh per-call text Content objects with structured provenance;

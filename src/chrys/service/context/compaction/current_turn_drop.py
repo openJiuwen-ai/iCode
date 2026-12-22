@@ -177,8 +177,8 @@ class CurrentTurnDropRound:
         generator: LastWordsGeneratorLike,
         last_words: LastWordsState,
     ) -> str:
-        # Side calls share the instructions and tools, but do not run the
-        # main request's context projection or inherit its reserve.
+        # Side calls share the instructions and tools. Only an extended
+        # request pays its actual replay cost, never the main call's reserve.
         request_overhead_tokens = 0
         if context is not None:
             fixed = context.uncalibrated_overhead_tokens

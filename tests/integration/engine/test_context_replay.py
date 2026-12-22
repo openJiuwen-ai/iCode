@@ -1,0 +1,186 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Provenance and prefix parity through the real observer, session and compaction paths."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+
+import pytest
+
+from chrys.foundation.events.types import (
+    InvocationContextUpdate,
+    SessionNew,
+    SessionRestore,
+    UserInject,
+    UserMessage,
+)
+from chrys.foundation.tool_kinds import set_tool_kind
+from chrys.kernel import tool
+from chrys.kernel.context_delivery import ContextMessages
+from chrys.service.context.compaction.last_words import LastWordsGenerator
+from chrys.service.llm.context_projection import finalize_context
+from chrys.service.llm.mock import MockResponse
+from chrys.service.llm.openai_responses.client import OPENAI_RESPONSES
+from chrys.service.profiles.agents.schema import CompactionConfig
+from chrys.service.profiles.models.schema import ModelProfile
+from tests.service.context.compaction._last_words_helpers import long_structured_note
+from tests.support.event_capture import capture_events
+from tests.support.extensions import install_file_extension
+from tests.support.pipeline_helpers import install_tools, wait_for_idle
+from tests.support.waiting import ENGINE_TURN_TIMEOUT
+
+
+async def test_consumed_input_keeps_source_after_persistence_and_restore(make_pipeline_ctx, monkeypatch):
+    install_file_extension(
+        monkeypatch,
+        "identity_probe",
+        """from chrys.extensions import Extension
+extension=Extension()
+sources=[]
+@extension.before_model
+async def record(request):
+    sources.extend(m.source for m in request.messages if m.text=="keep timezone")
+""",
+    )
+    started, release = asyncio.Event(), asyncio.Event()
+
+    @tool(name="pause_local", description="Pause local step")
+    async def pause_local() -> str:
+        started.set()
+        await release.wait()
+        return "local-ok"
+
+    ctx = await make_pipeline_ctx(
+        [
+            MockResponse(tool_calls=[("pause_local", "p1", {})]),
+            MockResponse(text="steered"),
+            MockResponse(text="second"),
+            MockResponse(text="restored"),
+        ],
+        tools=[pause_local],
+        extensions=["identity_probe"],
+    )
+    await ctx.bus.publish(UserMessage(text="check config"))
+    try:
+        await asyncio.wait_for(started.wait(), ENGINE_TURN_TIMEOUT)
+        await ctx.bus.publish(UserInject(text="keep timezone"))
+    finally:
+        release.set()
+    await wait_for_idle(ctx)
+    await ctx.send_message("example")
+    module = sys.modules["_chrys_extension_identity_probe"]
+    assert module.sources == ["human_user", "human_user"]
+    module.sources.clear()
+    await ctx.bus.publish(SessionNew(), raise_handler_errors=True)
+    await ctx.engine.on_session_restore(SessionRestore(session_id=ctx.session_id, require_leave_confirmation=False))
+    install_tools(monkeypatch, [pause_local])
+    await ctx.send_message("continue")
+    assert sys.modules["_chrys_extension_identity_probe"].sources == ["human_user"]
+
+
+def _encode(messages, options):
+    import copy
+
+    from chrys.service.llm.anthropic_messages.client import _context_item as ar
+    from chrys.service.llm.anthropic_messages.request import build_request as anthropic
+    from chrys.service.llm.chat_completions.client import OPENAI
+    from chrys.service.llm.chat_completions.client import _context_item as cr
+    from chrys.service.llm.chat_completions.request import build_request as chat
+    from chrys.service.llm.openai_responses.client import _context_item as rr
+    from chrys.service.llm.openai_responses.request import build_request as responses
+
+    if isinstance(messages, ContextMessages):
+        messages = copy.copy(messages)
+        messages.observer = lambda *args: None
+    r = responses(messages, options, variant=OPENAI_RESPONSES, model="model")
+    c = chat(messages, options, variant=OPENAI, model="model")
+    a = anthropic(
+        messages, options, {}, model="model", base_url="https://api.anthropic.com", default_headers={}
+    ).request
+    result = {}
+    for name, builder, body, field in [
+        ("responses", rr, r, "input"),
+        ("cc", cr, c, "messages"),
+        ("anthropic", ar, a, "messages"),
+    ]:
+        if isinstance(messages, ContextMessages):
+            finalize_context(body, messages, lambda r: None, builder, field=field)
+        result[name] = body[field]
+    return result
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_last_words_reuses_prior_context_slots_without_second_delivery(
+    make_pipeline_ctx, monkeypatch, tmp_path, stream
+):
+    install_file_extension(
+        monkeypatch,
+        "fixed_probe",
+        """from chrys.extensions import Extension, ContextUpdate
+extension=Extension()
+@extension.before_model
+async def basic(request):
+    if any(m.results for m in request.messages):
+        return ContextUpdate("constant","[Stable note] Test without tracking.")
+""",
+    )
+
+    @tool(name="lookup", description="reference material")
+    def lookup() -> str:
+        return "Guide to review a parser."
+
+    @tool(name="read_local", description="read source files")
+    def read_local(part: int) -> str:
+        return f"file={part}\n" + "code " * 2300
+
+    set_tool_kind(lookup, "skill")
+    set_tool_kind(read_local, "filesystem.read")
+    calls = [MockResponse(tool_calls=[("lookup", "start", {})])]
+    calls.extend(MockResponse(tool_calls=[("read_local", f"c{i}", {"part": i})]) for i in range(6))
+    calls.append(MockResponse(text="finished"))
+    ctx = await make_pipeline_ctx(
+        calls,
+        tools=[lookup, read_local],
+        extensions=["fixed_probe"],
+        stream=stream,
+        compaction=CompactionConfig(enabled=True),
+        max_context_tokens=48000,
+    )
+    strategy = ctx.engine.current.loaded.bindings._compaction_strategy
+
+    gen = LastWordsGenerator(
+        profile=ModelProfile(id="mock", name="mock", model_id="mock", max_context_tokens=48000, max_output_tokens=1200),
+        template="",
+        max_output_tokens=1200,
+        log_dir=tmp_path,
+    )
+    strategy.set_last_words_generator(gen)
+    cli = ctx.mock_client
+    original = cli._inner_get_response
+
+    requests = []
+    updates = await capture_events(ctx.bus, InvocationContextUpdate)
+
+    def capture(*, messages, stream, options, **kwargs):
+        side = bool(kwargs.get("_chrys_request_role"))
+        if side:
+            cli._responses.insert(cli._call_index, MockResponse(text=long_structured_note()))
+        requests.append((side, _encode(messages, options)))
+        return original(messages=messages, stream=stream, options=options, **kwargs)
+
+    cli._inner_get_response = capture
+    try:
+        await ctx.send_message("summarize the parser")
+    finally:
+        cli._inner_get_response = original
+        await gen.aclose()
+    index = next(i for i, (side, _) in enumerate(requests) if side)
+    assert index > 0
+    assert len(updates) == 1
+    for codec, main in requests[index - 1][1].items():
+        extended = requests[index][1][codec]
+        assert "[Stable note]" in str(main[:-2])
+        assert extended[: len(main)] == main
+        assert "<current_task_request>" in str(extended[-1])

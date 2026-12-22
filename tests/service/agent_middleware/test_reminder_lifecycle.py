@@ -182,7 +182,7 @@ async def test_repeated_request_observers_record_once_and_deliver_once() -> None
     await _call(stack, [u1], requests=2)
 
     assert u1.additional_properties[_RECORD] == [
-        {"kind": "event", "text": "src/a.py changed"},
+        {"kind": "event", "text": "src/a.py changed", "source": "host"},
         {"kind": "catalog", "text": TODO_A, "name": "todo"},
     ]
     assert stack.middleware.take_undelivered_file_change() is None

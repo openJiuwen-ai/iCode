@@ -7,6 +7,7 @@ from __future__ import annotations
 import pytest
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY
 from chrys.kernel import Content, Message
 from chrys.service import extension_state
@@ -51,7 +52,14 @@ def test_retry_carries_pending_input_withdrawals_across_marker_cleanup() -> None
 
 
 def test_live_and_saved_history_apply_the_same_withdrawals_once() -> None:
-    manager = _history([_opener("original"), Message("assistant", ["partial"]), _guidance(), _guidance("pending")])
+    guidance = _guidance()
+    notice = new_analytics_id()
+    guidance.additional_properties[HistoryMarkerKind.SYSTEM_REMINDERS_KEY] = [
+        {"kind": "event", "text": "hook", "notice_id": notice},
+        {"kind": "event", "text": "legacy"},
+        {"kind": "event", "text": "host", "source": "host"},
+    ]
+    manager = _history([_opener("original"), Message("assistant", ["partial"]), guidance, _guidance("pending")])
     events = ExtensionEvents({})
     live = events.history
     live.retain("pending")
@@ -62,7 +70,7 @@ def test_live_and_saved_history_apply_the_same_withdrawals_once() -> None:
     live.record_answer("c", "other")
     extension_state.checkpoint(manager.state, {}, events)
 
-    live.withdraw(("b",), inputs=("guidance", "pending"))
+    live.withdraw(("b",), inputs=("guidance", "pending"), notices=(notice,))
     live.withdraw(("a",))
     manager.prepare_fresh_turn()
     edit = extension_state.HistoryEdit(manager.state)
@@ -75,6 +83,8 @@ def test_live_and_saved_history_apply_the_same_withdrawals_once() -> None:
     assert not saved.take_pending()
     assert saved.drain_withdrawals() == live.drain_withdrawals() == ("guidance", "reply")
     assert not saved.drain_withdrawals()
+    assert saved.drain_notices() == live.drain_notices() == (notice,)
+    assert not saved.drain_notices()
 
 
 def test_tail_edit_hashes_the_live_prefix_once_and_rejects_in_place_changes(monkeypatch) -> None:

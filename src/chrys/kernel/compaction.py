@@ -29,7 +29,7 @@ from typing import Any, Final, Literal, Protocol, cast, runtime_checkable
 from chrys.foundation.errors import ProviderResponseError
 from chrys.foundation.hosted_tools import HOSTED_WIRE_REPLAY_PROPERTY_KEYS
 from chrys.foundation.models.approval_evidence import read_content_provenance
-from chrys.foundation.models.history_markers import ANTHROPIC_THINKING_STRIPPED_KEY
+from chrys.foundation.models.history_markers import ANTHROPIC_THINKING_STRIPPED_KEY, HistoryMarkerKind
 from chrys.foundation.reasoning_origin import (
     REASONING_ORIGIN_KEY,
     TOOL_CALL_EXTRA_CONTENT_KEY,
@@ -285,6 +285,8 @@ class CompactionCallContext:
     """Fixed request estimate before applying learned overhead and reserving the context projection."""
     continuation_poll: bool = False
     """This call retrieves an existing response and sends no new input."""
+    replay_context: Callable[[tuple[Message, ...]], Sequence[Message] | None] | None = None
+    """Bind confirmed slots to a detached entry snapshot, or reject an unsafe extension."""
 
 
 @runtime_checkable
@@ -883,6 +885,7 @@ def _serialize_content(content: Content) -> dict[str, Any]:
     additional_properties = payload.get("additional_properties")
     if isinstance(additional_properties, dict):
         additional_properties.pop(EXECUTION_STAMP_KEY, None)
+        additional_properties.pop(HistoryMarkerKind.REMINDER_ORIGIN_KEY, None)
         additional_properties.pop(REASONING_ORIGIN_KEY, None)
         additional_properties.pop(TOOL_CALL_EXTRA_CONTENT_KEY, None)
         additional_properties.pop(TOOL_CALL_EXTRA_CONTENT_PROVIDER_KEY, None)

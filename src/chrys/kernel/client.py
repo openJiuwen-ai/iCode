@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeGuard, TypeIs, cast, overload
 
 from chrys.foundation.errors import ProviderResponseError
@@ -33,7 +34,7 @@ from chrys.foundation.util.once_close import close_after_failure
 from ._content import normalize_stream_usage
 from ._serialization import SerializationMixin, make_json_safe
 from ._types import ChatResponse, ChatResponseUpdate, Message, ResponseStream, validate_chat_options
-from .context_delivery import ATTEMPT_KEY, ContextAttempt, ContextMessages
+from .context_delivery import ATTEMPT_KEY, ContextAttempt, ContextMessages, ContextReplay
 from .context_plan import ContextWindow
 
 if TYPE_CHECKING:
@@ -862,6 +863,8 @@ class _ClientLastWordsCompleter:
         side_options = sanitize_side_call_options(side_options)
 
         side_messages = _prepare_provider_request_messages([*base_messages, Message("user", [instruction])])
+        if isinstance(base_messages, ContextReplay):
+            side_messages = base_messages.rebind(side_messages, side_options)
         # The scope keeps response instrumentation layered onto
         # ``_inner_get_response`` (intermediate-text publication in
         # particular) silent: even if the model ignores the no-tools
@@ -1213,6 +1216,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
                 call_context,
                 request_overhead_tokens=overhead + reserve,
                 projected_prefix_tokens=plan.remote.tokens,
+                replay_context=partial(ContextReplay.capture, plan) if plan.result.placements else None,
                 uncalibrated_overhead_tokens=call_context.request_overhead_tokens,
             )
         # A retrieval has no message body. Preparing the creation list again
