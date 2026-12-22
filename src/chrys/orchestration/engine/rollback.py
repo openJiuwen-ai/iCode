@@ -713,9 +713,10 @@ class RollbackController:
                     # versions before either checkpoint publication or welcome reset.
                     # Keep permanent recovery exports separate from temporary swap
                     # guards so restored files never pollute the user's recovery folder.
-                    outputs, source_backups = plan.output_protection(only_paths)
+                    selection = plan.select(only_paths)
+                    outputs, source_backups = selection.output_protection()
                     recovery_group = [*plan.recovery_snapshots, *outputs]
-                    guarded = plan.guarded_backups(only_paths)
+                    guarded = selection.guarded_backups()
                     # Read-only sources also protect displaced bytes. Never authorize
                     # writes to them or require a restore result for those paths.
                     protected = {(s.path, s.content_hash): s for s in guarded}
@@ -739,7 +740,7 @@ class RollbackController:
                             continue
                         result.warnings.append(w.message)
                     paths = plan.paths
-                    selected = paths if only_paths is None else paths & {plan.path_for(path) for path in only_paths}
+                    selected = selection.targets
                     entries = (
                         await asyncio.to_thread(tracker.projected_restores, plan, only_paths, blob_contents)
                         if selected and plan.endpoints

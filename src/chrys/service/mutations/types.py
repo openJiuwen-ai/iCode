@@ -616,14 +616,11 @@ class RollbackPlan:
                     pending.extend(self.move_sources.get(node, ()))
             yield group
 
-    def exclude_blocked_moves(self, selected: set[str] | None = None) -> RollbackPlan:
+    def exclude_blocked_moves(self) -> RollbackPlan:
         """Apply source exclusions to the preview, including later peer claims."""
         if not self.move_sources:
             return self
-        blocked = (
-            blocked_landings(self.move_sources, self.paths) if selected is None else self.blocked_selection(selected)
-        )
-        return self.exclude_unavailable(dict.fromkeys(blocked, RollbackExclusionReason.MOVE_POISONED))
+        return self.select(None).exclude_blocked_moves()
 
     def exclude_unavailable(self, blocked: dict[str, RollbackExclusionReason]) -> RollbackPlan:
         """Keep the earlier bytes when the current destination cannot be replaced."""
@@ -668,68 +665,114 @@ class RollbackPlan:
             if claimed:
                 copies = tuple(s for p, s in before_peer_check.entries if p in claimed and s.content_hash)
                 plan = replace(plan, recovery_snapshots=plan.recovery_snapshots + copies)
-        if only_paths:
-            plan = plan.exclude_blocked_moves(only_paths).preserve_omitted_versions(only_paths)
-        return plan
+        if not only_paths:
+            return plan
+        selection = plan.select(only_paths)
+        narrowed = selection.exclude_blocked_moves()
+        if narrowed is not plan:
+            selection = narrowed.select(only_paths)
+        return selection.preserve_omitted_versions()
 
-    def selected_entries(self, only_paths: set[str] | None) -> list[tuple[str, FileSnapshot]]:
-        """A selection may use any recorded spelling for a planned entry."""
+    def select(self, only_paths: set[str] | None) -> RollbackSelection:
+        """Resolve one choice against this plan, without consulting the filesystem."""
         if only_paths is None:
-            return self.entries
-        selected = {self.path_for(path) for path in only_paths}
-        # The diff hides net-zero intermediates. Their state is verified
-        # read-only at apply time, even when absent at both ends.
-        if selected and self.move_sources:
+            paths = self.paths
+            return RollbackSelection(self, self.entries, paths, set(), blocked_landings(self.move_sources, paths))
+        requested = {self.path_for(path) for path in only_paths}
+        included = requested.copy()
+        # A hidden intermediate can satisfy a dependency, never grant write access.
+        if requested and self.move_sources:
             temporary = {
                 path
                 for path, snap in self.entries
                 if path in self.matched_sources or ((endpoint := self.endpoints.get(path)) and endpoint.matches(snap))
             }
-            pending = list(selected)
+            pending = list(requested)
             while pending:
                 for source in self.move_sources.get(pending.pop(), ()):
-                    if source in temporary and source not in selected:
-                        selected.add(source)
+                    if source in temporary and source not in included:
+                        included.add(source)
                         pending.append(source)
-        return [(path, snap) for path, snap in self.entries if path in selected]
+        entries = [row for row in self.entries if row[0] in included]
+        available = {path for path, _ in entries}
+        return RollbackSelection(
+            plan=self,
+            entries=entries,
+            requested=requested,
+            verify_only=available - requested,
+            blocked=blocked_landings(self.move_sources, available),
+        )
+
+    def selected_entries(self, only_paths: set[str] | None) -> list[tuple[str, FileSnapshot]]:
+        return self.select(only_paths).entries
 
     def blocked_selection(self, selected: set[str]) -> set[str]:
         """Report only selected destinations blocked by a missing source."""
-        available = {path for path, _ in self.selected_entries(selected)}
-        return blocked_landings(self.move_sources, available) & {self.path_for(p) for p in selected}
+        return self.select(selected).blocked_targets
 
-    def preserve_omitted_versions(self, only_paths: set[str] | None) -> RollbackPlan:
+    def displaced_outputs(self, only_paths: set[str] | None) -> list[FileSnapshot]:
+        outputs, _ = self.select(only_paths).output_protection()
+        return outputs
+
+    @property
+    def paths(self) -> set[str]:
+        """Paths the plan will act on."""
+        return {path for path, _snap in self.entries}
+
+
+@dataclass(frozen=True)
+class RollbackSelection:
+    """One plan's ordered checks and targets. Disk evidence is rechecked at restore time.
+
+    A write requires an explicit target outside the blocked set. A hidden
+    dependency can block its group even though it gets no restore result.
+    """
+
+    plan: RollbackPlan
+    entries: list[tuple[str, FileSnapshot]]
+    requested: set[str]
+    verify_only: set[str]
+    blocked: set[str]
+
+    @property
+    def blocked_targets(self) -> set[str]:
+        # A blocked hidden source stops its dependents but has no picker row.
+        return self.requested & self.blocked
+
+    @property
+    def targets(self) -> set[str]:
+        """Requested entries, including failures that need a restore result."""
+        return {path for path, _ in self.entries if path not in self.verify_only}
+
+    def exclude_blocked_moves(self) -> RollbackPlan:
+        return self.plan.exclude_unavailable(dict.fromkeys(self.blocked_targets, RollbackExclusionReason.MOVE_POISONED))
+
+    def preserve_omitted_versions(self) -> RollbackPlan:
         """Keep bytes about to disappear from both disk and discarded history.
 
         Equal content does not imply a move or authorize restoring a peer.
         It only tells us which omitted backup can preserve those bytes.
         """
-        if not only_paths or not self.endpoints:
-            return self
-        selected = dict(self.selected_entries(only_paths))
-        blocked = self.blocked_selection(only_paths)
+        if not self.plan.endpoints or not self.entries or len(self.entries) == len(self.plan.entries):
+            return self.plan
+        selected = dict(self.entries)
+        blocked = self.blocked_targets
         at_risk = {
             end.digest
             for path, snap in selected.items()
-            if path not in blocked and (end := self.endpoints.get(path)) and end.digest and not end.matches(snap)
+            if path not in blocked and (end := self.plan.endpoints.get(path)) and end.digest and not end.matches(snap)
         }
         extra = tuple(
             snap
-            for path, snap in self.entries
+            for path, snap in self.plan.entries
             if path not in selected
             and snap.content_hash in at_risk
-            and path in self.endpoints
-            and not self.endpoints[path].matches(snap)
+            and path in self.plan.endpoints
+            and not self.plan.endpoints[path].matches(snap)
         )
-        return replace(self, recovery_snapshots=self.recovery_snapshots + extra) if extra else self
+        return replace(self.plan, recovery_snapshots=self.plan.recovery_snapshots + extra) if extra else self.plan
 
-    def displaced_outputs(self, only_paths: set[str] | None) -> list[FileSnapshot]:
-        outputs, _ = self.output_protection(only_paths)
-        return outputs
-
-    def output_protection(
-        self, only_paths: set[str] | None
-    ) -> tuple[list[FileSnapshot], dict[str, list[FileSnapshot]]]:
+    def output_protection(self) -> tuple[list[FileSnapshot], dict[str, list[FileSnapshot]]]:
         """A prediction may select a file, but cannot discard its only recorded version.
 
         A move source is restored before its landing (or protected by the
@@ -737,20 +780,19 @@ class RollbackPlan:
         other nonempty output must survive cleanup of the mutation ledger.
         """
         witnesses: dict[str, list[FileSnapshot]] = {}
-        if not self.endpoints:
+        if not self.plan.endpoints:
             return [], witnesses
-        selected = dict(self.selected_entries(only_paths))
-        blocked = blocked_landings(self.move_sources, set(selected))
+        selected = dict(self.entries)
         empty = hashlib.sha256(b"").hexdigest()
         outputs = []
         for path, snap in selected.items():
-            end = self.endpoints.get(path)
-            if path in blocked or not end or not end.digest or end.digest == empty or end.matches(snap):
+            end = self.plan.endpoints.get(path)
+            if path in self.blocked or not end or not end.digest or end.digest == empty or end.matches(snap):
                 continue
-            for source in self.move_sources.get(path, ()):
+            for source in self.plan.move_sources.get(path, ()):
                 if source in selected and end.matches(selected[source]):
                     witnesses.setdefault(path, []).append(selected[source])
-            for source, digest in self.live_copies.get(path, {}).items():
+            for source, digest in self.plan.live_copies.get(path, {}).items():
                 if digest == end.digest:
                     witnesses.setdefault(path, []).append(
                         FileSnapshot(
@@ -775,21 +817,9 @@ class RollbackPlan:
             )
         return outputs, witnesses
 
-    def guarded_backups(self, only_paths: set[str] | None) -> list[FileSnapshot]:
-        """Old versions at risk when history is discarded before restoration."""
-        explicit = {self.path_for(p) for p in only_paths} if only_paths is not None else None
-        return [
-            snap
-            for path, snap in self.entries
-            # A failed file-tool restore also loses its last pre-image when
-            # the conversation is truncated. Unselected paths stay untouched.
-            if (explicit is None or path in explicit) and snap.content_hash
-        ]
-
-    @property
-    def paths(self) -> set[str]:
-        """Paths the plan will act on."""
-        return {path for path, _snap in self.entries}
+    def guarded_backups(self) -> list[FileSnapshot]:
+        """Even a failed restore can lose its pre-image when history is discarded."""
+        return [snap for path, snap in self.entries if path not in self.verify_only and snap.content_hash]
 
 
 def _recorded_parent(data: dict[str, Any], key: str) -> ParentChain | None:

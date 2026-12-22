@@ -2521,11 +2521,12 @@ class MutationTracker:
 
         # Chat clears this list after exporting before checkpoint publication.
         # Direct and workflow callers still own the history here.
+        selection = plan.select(only_paths)
         if discard and not plan.prepared_recovery:
-            plan = plan.preserve_omitted_versions(only_paths)
+            plan = selection.preserve_omitted_versions()
         exports = list(plan.recovery_snapshots)
         if not plan.prepared_recovery:
-            outputs, source_backups = plan.output_protection(only_paths)
+            outputs, source_backups = selection.output_protection()
             exports.extend(outputs)
         else:
             source_backups = {}
@@ -2533,12 +2534,10 @@ class MutationTracker:
             directory = self._store.preserve_swap(exports, blob_contents or {})
             if recovery_paths is not None:
                 recovery_paths.append(str(directory))
-        entries = dict(plan.selected_entries(only_paths))
+        entries = dict(selection.entries)
         results: dict[str, RestoreResult] = {}
         selected = set(entries)
-        # Hidden, net-zero dependencies are checks, never write permissions.
-        verify_only = selected - {plan.path_for(path) for path in only_paths} if only_paths is not None else set()
-        blocked = blocked_landings(plan.move_sources, selected)
+        verify_only = selection.verify_only
         # In-place writes affect every name of an inode. Require the full
         # captured sibling set, one target version and one final observation.
         # Otherwise replace just the selected entry, leaving its peers intact.
@@ -2831,7 +2830,7 @@ class MutationTracker:
         for group in plan.restore_groups(selected):
             dependencies.clear()
             members = set(group)
-            ready = blocked.isdisjoint(members) and all(
+            ready = selection.blocked.isdisjoint(members) and all(
                 (source in members or source_restored(source)) and not same_directory_entry(source, path)
                 for path in group
                 for source in plan.move_sources.get(path, ())
@@ -2883,7 +2882,7 @@ class MutationTracker:
         ):
             failed = [
                 s
-                for s in plan.guarded_backups(only_paths)
+                for s in selection.guarded_backups()
                 if (discard or s.path in changed_parents) and not results[s.path].ok and s.path not in exported
             ]
             if witnesses and not self._store.versions_present(list(witnesses.values())):
