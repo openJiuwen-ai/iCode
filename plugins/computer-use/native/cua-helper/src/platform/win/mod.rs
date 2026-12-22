@@ -272,24 +272,41 @@ impl PolicyGuard {
         if info.is_elevated && !(self.allow_elevated || allow_elevated_override) {
             return Err(HelperError::new(
                 "elevated_target",
-                format!(
-                    "Window {:?} is elevated (Windows UIPI blocks automation).",
-                    clip_error_label(&info.title, 80)
-                ),
+                format_elevated_window_error(&info.title),
             ));
         }
         Ok(())
     }
 }
 
-fn clip_error_label(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{prefix}…")
-    } else {
-        prefix
+fn format_elevated_window_error(title: &str) -> String {
+    const PREFIX: &str = "Target window is elevated (Windows UIPI blocks automation)";
+    if title.is_empty() {
+        return format!("{PREFIX}.");
     }
+    format!("{PREFIX}: {}.", format_bounded_debug_label(title, 64))
+}
+
+fn format_bounded_debug_label(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(max_chars.min(text.len()) + 4);
+    out.push('"');
+    let mut used = 0usize;
+    let mut truncated = false;
+    for ch in text.chars() {
+        let escaped: String = ch.escape_debug().collect();
+        let len = escaped.chars().count();
+        if used + len > max_chars {
+            truncated = true;
+            break;
+        }
+        out.push_str(&escaped);
+        used += len;
+    }
+    if truncated {
+        out.push('…');
+    }
+    out.push('"');
+    out
 }
 
 // A caption is application-controlled content, never process identity.
@@ -1596,9 +1613,8 @@ impl PlatformBackend {
                 check_point_policy(x, y)?;
                 check_point_policy(tx, ty)?;
                 self.input
-                    .drag(raw_hwnd()?, (x, y), (tx, ty), cancel, || {
-                        verify_point_target(x, y)?;
-                        verify_point_target(tx, ty)
+                    .drag(raw_hwnd()?, (x, y), (tx, ty), cancel, |pt| {
+                        verify_point_target(pt.0, pt.1)
                     })
                     .map_err(map_err)?;
             }
@@ -3593,22 +3609,42 @@ mod tests {
     #[test]
     fn elevated_window_error_clips_long_title_so_reason_stays_intact() {
         let policy = PolicyGuard::default();
-        let info = WindowInfo {
-            window_id: "w:100:2a:17".into(),
-            pid: 42,
-            process_create_time: 17,
-            title: "T".repeat(340),
-            app_id: "demo".into(),
-            process_name: "demo.exe".into(),
-            is_elevated: true,
-            ..Default::default()
-        };
-        let err = policy.enforce_window(&info, false).unwrap_err();
-        assert_eq!(err.code, "elevated_target");
-        assert!(
-            err.message
-                .contains("is elevated (Windows UIPI blocks automation).")
-        );
-        assert!(err.message.len() < 160);
+        let myanmar = "မြန်မာနိုင်ငံ စီးပွားရေးဖွံ့ဖြိုးတိုးတက်မှုနှင့် နိုင်ငံခြားရင်းနှီးမြှုပ်နှံမှု";
+        for title in [
+            "Task Manager".to_string(),
+            "T".repeat(340),
+            myanmar.to_string(),
+        ] {
+            let info = WindowInfo {
+                window_id: "w:100:2a:17".into(),
+                pid: 42,
+                process_create_time: 17,
+                title,
+                app_id: "demo".into(),
+                process_name: "demo.exe".into(),
+                is_elevated: true,
+                ..Default::default()
+            };
+            let err = policy.enforce_window(&info, false).unwrap_err();
+            assert_eq!(err.code, "elevated_target");
+            let reason = "is elevated (Windows UIPI blocks automation)";
+            let reason_idx = err
+                .message
+                .find(reason)
+                .expect("elevation reason must be present");
+            if let Some(quote_idx) = err.message.find('"') {
+                assert!(
+                    reason_idx < quote_idx,
+                    "elevation reason must precede title: {}",
+                    err.message
+                );
+            }
+            assert!(
+                err.message.chars().count() <= 140,
+                "formatted elevated error too long ({}): {}",
+                err.message.chars().count(),
+                err.message
+            );
+        }
     }
 }

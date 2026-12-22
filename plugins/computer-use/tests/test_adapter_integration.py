@@ -1542,11 +1542,23 @@ async def test_preflight_rejection_preserves_reason_sampling_warning_and_cleanup
 
 
 @pytest.mark.parametrize("with_cleanup_failure", [False, True])
+@pytest.mark.parametrize(
+    "title_kind",
+    ["normal", "long_ascii", "myanmar_combining"],
+)
 async def test_preflight_long_window_title_preserves_sampling_and_cleanup_warnings(
-    tmp_path: Path, with_cleanup_failure: bool
+    tmp_path: Path, with_cleanup_failure: bool, title_kind: str
 ) -> None:
-    title_len = 240 if with_cleanup_failure else 340
-    rejection = f"Window {'T' * title_len!r} is elevated (Windows UIPI blocks automation)."
+    if title_kind == "normal":
+        rejection = 'Target window is elevated (Windows UIPI blocks automation): "Task Manager".'
+    elif title_kind == "myanmar_combining":
+        # Even if a debug-escaped Myanmar combining-mark title expands to ~400 chars, putting the
+        # elevation reason first ensures egress truncation clips the title, never the reason or warnings.
+        myanmar = "မြန်မာနိုင်ငံ စီးပွားရေးဖွံ့ဖြိုးတိုးတက်မှုနှင့် နိုင်ငံခြားရင်းနှီးမြှုပ်နှံမှု"
+        rejection = f"Target window is elevated (Windows UIPI blocks automation): {myanmar!a}."
+    else:
+        title_len = 240 if with_cleanup_failure else 340
+        rejection = f"Target window is elevated (Windows UIPI blocks automation): {'T' * title_len!r}."
     sampling_warning = "Cannot verify desktop user input baseline or live input state (fail-closed)."
 
     class _LongTitlePreflightDriver(FakeDriver):
@@ -1566,20 +1578,21 @@ async def test_preflight_long_window_title_preserves_sampling_and_cleanup_warnin
     drv = _LongTitlePreflightDriver()
     configure_driver_factory(
         lambda *_: drv,
-        ComputerConfig(lease_dir=str(tmp_path / f"lease-long-title-{with_cleanup_failure}")),
+        ComputerConfig(lease_dir=str(tmp_path / f"lease-long-title-{title_kind}-{with_cleanup_failure}")),
     )
     ctx = ToolContext.for_testing(
         tmp_path,
         data_dir=tmp_path / "data",
-        session_id=f"s-lt-{with_cleanup_failure}",
+        session_id=f"s-lt-{title_kind}-{with_cleanup_failure}",
         invocation_type="turn",
-        invocation_id=f"turn-lt-{with_cleanup_failure}",
+        invocation_id=f"turn-lt-{title_kind}-{with_cleanup_failure}",
     )
     with pytest.raises(ToolError) as err:
         await computer_act(ctx, [{"op": "click", "ref": "e2"}])
     msg = str(err.value)
     assert err.value.code == "elevated_target"
     assert len(msg) <= 400
+    assert "is elevated (Windows UIPI blocks automation)" in msg
     assert sampling_warning in msg
     assert msg.count(sampling_warning) == 1
     if with_cleanup_failure:

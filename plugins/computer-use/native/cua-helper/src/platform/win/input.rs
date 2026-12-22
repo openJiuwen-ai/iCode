@@ -3,7 +3,6 @@
 use super::{before_input, mark_uncertain};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, HWND, POINT};
@@ -451,40 +450,59 @@ impl InputController {
         hwnd: HWND,
         from: (i32, i32),
         to: (i32, i32),
-        cancel: &Arc<AtomicBool>,
-        mut verify_target: impl FnMut() -> Result<(), HelperError>,
+        cancel: &AtomicBool,
+        verify_point: impl FnMut((i32, i32)) -> Result<(), HelperError>,
     ) -> Result<(), HelperError> {
-        let (x, y) = from;
-        let (to_x, to_y) = to;
-        self.move_cursor(x, y, cancel)?;
-        self.guarded(cancel, || {
-            verify_target()?;
-            check_destination(hwnd, (x, y))
-        })?;
-        before_input(cancel)?;
-        send_mouse(MOUSEEVENTF_LEFTDOWN, 0)?;
-        self.held_left_mouse = true;
-        self.record_synthetic_state();
-        let drag_res = (|| -> Result<(), HelperError> {
-            let steps = 8;
-            for i in 1..=steps {
-                self.check_interrupted(cancel)?;
-                let ix = x + ((to_x - x) * i) / steps;
-                let iy = y + ((to_y - y) * i) / steps;
-                self.move_cursor(ix, iy, cancel)?;
-                self.guarded(cancel, || check_destination(hwnd, (ix, iy)))?;
-                thread::sleep(Duration::from_millis(12));
-            }
-            self.check_interrupted(cancel)?;
-            self.release_held_inputs()?;
-            Self::activity_result(self.latched.get())?;
-            Ok(())
-        })();
-        if let Err(err) = drag_res {
-            let _ = self.release_held_inputs();
-            return Err(mark_uncertain(err));
+        struct LiveDragOps<'a> {
+            ctrl: &'a mut InputController,
+            hwnd: HWND,
+            cancel: &'a AtomicBool,
         }
-        Ok(())
+        impl DragOps for LiveDragOps<'_> {
+            fn move_cursor(&mut self, point: (i32, i32)) -> Result<(), HelperError> {
+                self.ctrl.move_cursor(point.0, point.1, self.cancel)
+            }
+
+            fn check_interrupted(&self) -> Result<(), HelperError> {
+                self.ctrl.check_interrupted(self.cancel)
+            }
+
+            fn guarded_check(
+                &self,
+                check: impl FnOnce() -> Result<(), HelperError>,
+            ) -> Result<(), HelperError> {
+                self.ctrl.guarded(self.cancel, check)
+            }
+
+            fn check_destination(&self, point: (i32, i32)) -> Result<(), HelperError> {
+                check_destination(self.hwnd, point)
+            }
+
+            fn press_left(&mut self) -> Result<(), HelperError> {
+                send_mouse(MOUSEEVENTF_LEFTDOWN, 0)?;
+                self.ctrl.held_left_mouse = true;
+                self.ctrl.record_synthetic_state();
+                Ok(())
+            }
+
+            fn release_held_inputs(&mut self) -> Result<(), HelperError> {
+                self.ctrl.release_held_inputs()
+            }
+
+            fn latched_activity(&self) -> Result<(), HelperError> {
+                InputController::activity_result(self.ctrl.latched.get())
+            }
+
+            fn sleep_step(&mut self) -> bool {
+                sleep_cancellable(12, self.cancel)
+            }
+        }
+        let mut ops = LiveDragOps {
+            ctrl: self,
+            hwnd,
+            cancel,
+        };
+        run_verified_drag(&mut ops, from, to, cancel, verify_point)
     }
 
     pub fn scroll(
@@ -770,6 +788,86 @@ fn run_verified_click(
         }
     }
     Ok(())
+}
+
+trait DragOps {
+    fn move_cursor(&mut self, point: (i32, i32)) -> Result<(), HelperError>;
+    fn check_interrupted(&self) -> Result<(), HelperError>;
+    fn guarded_check(
+        &self,
+        check: impl FnOnce() -> Result<(), HelperError>,
+    ) -> Result<(), HelperError>;
+    fn check_destination(&self, point: (i32, i32)) -> Result<(), HelperError>;
+    fn press_left(&mut self) -> Result<(), HelperError>;
+    fn release_held_inputs(&mut self) -> Result<(), HelperError>;
+    fn latched_activity(&self) -> Result<(), HelperError>;
+    fn sleep_step(&mut self) -> bool;
+}
+
+fn run_verified_drag(
+    ops: &mut impl DragOps,
+    from: (i32, i32),
+    to: (i32, i32),
+    cancel: &AtomicBool,
+    mut verify_point: impl FnMut((i32, i32)) -> Result<(), HelperError>,
+) -> Result<(), HelperError> {
+    let (x, y) = from;
+    let (to_x, to_y) = to;
+    ops.move_cursor(from)?;
+    ops.guarded_check(|| {
+        verify_point(from)?;
+        verify_point(to)?;
+        ops.check_destination(from)
+    })?;
+    before_input(cancel)?;
+    ops.press_left()?;
+    let move_res = (|| -> Result<(), HelperError> {
+        let steps = 8;
+        for i in 1..=steps {
+            ops.check_interrupted()?;
+            let pt = (x + ((to_x - x) * i) / steps, y + ((to_y - y) * i) / steps);
+            ops.guarded_check(|| verify_point(pt))?;
+            ops.move_cursor(pt)?;
+            ops.guarded_check(|| {
+                verify_point(pt)?;
+                ops.check_destination(pt)
+            })?;
+            if ops.sleep_step() {
+                return Err(HelperError::new(
+                    "unavailable",
+                    "Input cancelled in flight.",
+                ));
+            }
+        }
+        ops.check_interrupted()?;
+        ops.guarded_check(|| {
+            verify_point(to)?;
+            ops.check_destination(to)
+        })
+    })();
+    let release_res = ops.release_held_inputs();
+    let latched = ops.latched_activity();
+    match (move_res, release_res, latched) {
+        (Ok(()), Ok(()), Ok(())) => Ok(()),
+        (_, _, Err(takeover)) if takeover.code == "human_takeover" => Err(mark_uncertain(takeover)),
+        (Err(err), _, _) if err.code == "human_takeover" => Err(mark_uncertain(err)),
+        (Err(err), Ok(()), _) => Err(mark_uncertain(HelperError::new(
+            err.code,
+            format!(
+                "{} Mouse button was released; inspect the actual drop location before continuing.",
+                err.message
+            ),
+        ))),
+        (Err(err), Err(rel), _) => Err(mark_uncertain(HelperError::new(
+            err.code,
+            format!(
+                "{} {} Inspect the actual drop location before continuing.",
+                err.message, rel.message
+            ),
+        ))),
+        (Ok(()), Err(rel), _) => Err(mark_uncertain(rel)),
+        (Ok(()), Ok(()), Err(unverified)) => Err(mark_uncertain(unverified)),
+    }
 }
 
 impl Drop for InputController {
@@ -1998,4 +2096,150 @@ fn coordinate_double_click_verifies_frame_geometry_before_every_press() {
     })
     .unwrap();
     assert_eq!(ops_stable.presses, 2);
+}
+
+#[test]
+fn coordinate_drag_verifies_frame_geometry_across_moves_and_before_release() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::protocol::{Bounds, WindowInfo};
+
+    let make_window = |x: i32, dpi: u32| WindowInfo {
+        window_id: "w:100:2a:17".into(),
+        app_id: "demo".into(),
+        pid: 42,
+        dpi,
+        bounds: Some(Bounds {
+            x,
+            y: 100,
+            width: 300,
+            height: 200,
+        }),
+        ..Default::default()
+    };
+    let frame_window = make_window(100, 96);
+
+    #[derive(Clone)]
+    enum Mutation {
+        None,
+        OnHover(WindowInfo),
+        OnMoveToX(i32, WindowInfo),
+        OnFinalWait(WindowInfo),
+    }
+
+    struct SimDragOps {
+        live: Rc<RefCell<WindowInfo>>,
+        mutation: Mutation,
+        presses: usize,
+        releases: usize,
+        moved_after_press: Vec<(i32, i32)>,
+        sleeps: usize,
+    }
+
+    impl DragOps for SimDragOps {
+        fn move_cursor(&mut self, point: (i32, i32)) -> Result<(), HelperError> {
+            if self.presses == 0 {
+                if let Mutation::OnHover(next) = &self.mutation {
+                    *self.live.borrow_mut() = next.clone();
+                }
+            } else {
+                self.moved_after_press.push(point);
+                if let Mutation::OnMoveToX(trigger_x, next) = &self.mutation
+                    && point.0 == *trigger_x
+                {
+                    *self.live.borrow_mut() = next.clone();
+                }
+            }
+            Ok(())
+        }
+        fn check_interrupted(&self) -> Result<(), HelperError> {
+            Ok(())
+        }
+        fn guarded_check(
+            &self,
+            check: impl FnOnce() -> Result<(), HelperError>,
+        ) -> Result<(), HelperError> {
+            check()
+        }
+        fn check_destination(&self, _point: (i32, i32)) -> Result<(), HelperError> {
+            Ok(())
+        }
+        fn press_left(&mut self) -> Result<(), HelperError> {
+            self.presses += 1;
+            Ok(())
+        }
+        fn release_held_inputs(&mut self) -> Result<(), HelperError> {
+            self.releases += 1;
+            Ok(())
+        }
+        fn latched_activity(&self) -> Result<(), HelperError> {
+            Ok(())
+        }
+        fn sleep_step(&mut self) -> bool {
+            self.sleeps += 1;
+            if self.sleeps == 8
+                && let Mutation::OnFinalWait(next) = &self.mutation
+            {
+                *self.live.borrow_mut() = next.clone();
+            }
+            false
+        }
+    }
+
+    let cancel = AtomicBool::new(false);
+    let run_case = |mutation: Mutation| {
+        let live = Rc::new(RefCell::new(frame_window.clone()));
+        let mut ops = SimDragOps {
+            live: Rc::clone(&live),
+            mutation,
+            presses: 0,
+            releases: 0,
+            moved_after_press: Vec::new(),
+            sleeps: 0,
+        };
+        let res = run_verified_drag(&mut ops, (200, 150), (280, 150), &cancel, |_pt| {
+            super::target::verify(Some(&frame_window), "w:100:2a:17", &live.borrow())
+        });
+        (res, ops)
+    };
+
+    // 1. Window shifts before press: 0 presses, 0 releases, stale_ref.
+    let (res, ops) = run_case(Mutation::OnHover(make_window(150, 96)));
+    assert_eq!(res.unwrap_err().code, "stale_ref");
+    assert_eq!(ops.presses, 0);
+    assert_eq!(ops.releases, 0);
+
+    // 2. Window shifts right 50 px at step 2 (x=220): stops moving, releases button, returns uncertain.
+    let (res, ops) = run_case(Mutation::OnMoveToX(220, make_window(150, 96)));
+    let err = res.unwrap_err();
+    assert_eq!(err.code, "uncertain");
+    assert!(err.message.contains("drop location"));
+    assert_eq!(ops.presses, 1);
+    assert_eq!(ops.releases, 1);
+    assert_eq!(ops.moved_after_press, vec![(210, 150), (220, 150)]);
+
+    // 3. DPI changes mid-drag at step 2: stops moving, releases button, returns uncertain.
+    let (res, ops) = run_case(Mutation::OnMoveToX(220, make_window(100, 144)));
+    assert_eq!(res.unwrap_err().code, "uncertain");
+    assert_eq!(ops.presses, 1);
+    assert_eq!(ops.releases, 1);
+    assert_eq!(ops.moved_after_press, vec![(210, 150), (220, 150)]);
+
+    // 4. Window shifts during final 12 ms wait before release: still releases button and returns uncertain.
+    let (res, ops) = run_case(Mutation::OnFinalWait(make_window(150, 96)));
+    let err = res.unwrap_err();
+    assert_eq!(err.code, "uncertain");
+    assert!(err.message.contains("drop location"));
+    assert_eq!(ops.presses, 1);
+    assert_eq!(ops.releases, 1);
+    assert_eq!(ops.moved_after_press.len(), 8);
+
+    // 5. Stable window geometry and DPI: completes all 8 steps and releases cleanly.
+    let (res, ops) = run_case(Mutation::None);
+    res.unwrap();
+    assert_eq!(ops.presses, 1);
+    assert_eq!(ops.releases, 1);
+    assert_eq!(ops.moved_after_press.len(), 8);
+    assert_eq!(ops.moved_after_press.last(), Some(&(280, 150)));
 }
