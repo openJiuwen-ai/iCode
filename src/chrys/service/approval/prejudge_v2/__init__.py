@@ -410,8 +410,12 @@ def _parse_command(node: Any, data: bytes, command_end: int, redirect_arguments:
         else:
             trailing_literals.append(token)
     argv = tuple(prefix) if complete and redirect_arguments is not None else None
-    if argv and redirect_arguments and redirect_arguments[0].parent.type == "file_redirect":
-        # Match all arguments, but retain the command before the redirect for carrier checks.
+    if (
+        argv
+        and redirect_arguments
+        and (redirect_arguments[0].parent.type == "file_redirect" or node.parent.type != "redirected_statement")
+    ):
+        # A wrapped command must not rely on a later redirect argument to resolve a carrier.
         prefix = prefix[: len(argv_children)]
     return CommandNode((node.start_byte, end), argv, tuple(prefix), text, tuple(trailing_literals))
 
@@ -464,13 +468,26 @@ def _redirect_body(node: Any, data: bytes) -> Any:
             return node
         node = parent
         parent = node.parent
+    # Bash attaches trailing redirects to the last command, even when the
+    # grammar wraps the entire pipeline (possibly inside a boolean list).
+    if node.type == "command" and parent is not None and parent.type == "pipeline" and node.next_sibling is None:
+        parts = [child for child in parent.children if child.type != "comment"]
+        if (
+            len(parts) >= 3
+            and len(parts) % 2 == 1
+            and all(child.is_named for child in parts[::2])
+            and all(child.type in {"|", "|&"} for child in parts[1::2])
+            and covered(parent, data, _LAYOUT)
+        ):
+            node = parent
+            parent = node.parent
     # The grammar wraps "left && right >log" in a redirected list, even for "! right".
     # Only comments and layout may intervene between the operator and the final operand.
     if parent is not None and parent.type == "list" and parent.child_count >= 3:
         left, operator, *comments, right = parent.children
         if (
             right.id == node.id
-            and right.type in {"command", "negated_command"}
+            and right.type in {"command", "negated_command", "pipeline"}
             and left.is_named
             and operator.type in {"&&", "||"}
             and all(child.type == "comment" for child in comments)
@@ -488,12 +505,17 @@ def _command_suffix(node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc])
     if parent.children[0].id != node.id or not covered(parent, data, _HORIZONTAL):
         return None, None
     redirects = parent.children[1:]
-    if redirects and redirects[-1].id in heredocs:
+    if redirects and redirects[-1].type == "heredoc_redirect":
+        heredoc = redirects[-1]
+        literal_heredoc = heredocs.get(heredoc.id)
+        if literal_heredoc is None:
+            return None, None
+        arguments = _heredoc_arguments(heredoc, literal_heredoc, data)
+        if arguments is None or (arguments and node.type == "subshell"):
+            return None, None
         # The fallback blanks the verified opener and body, leaving the file redirects.
-        redirects = _heredoc_file_redirects(redirects[-1])
-        if redirects and all(_simple_file_redirect(redirect, data) for redirect in redirects):
-            return redirects[-1].end_byte, []
-        return None, []
+        files = _heredoc_file_redirects(heredoc)
+        return (files[-1].end_byte if files else None), arguments
     literal = bool(redirects)
     trailing: list[Any] = []
     for redirect in redirects:
@@ -506,9 +528,9 @@ def _command_suffix(node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc])
         trailing.extend(arguments)
         literal &= target_literal
     if trailing:
-        # Only the final simple command owns words interleaved with its redirects.
-        standalone = node.type == "command" and parent.parent.type == "program" and len(redirects) == 1
-        final_command = node.type == "list" and node.children[-1].type == "command"
+        # Verified file redirects preserve the order of interleaved command arguments.
+        standalone = node.type == "command" and parent.parent.type == "program"
+        final_command = node.type in {"list", "pipeline"} and node.children[-1].type in {"command", "pipeline"}
         return None, trailing if literal and (standalone or final_command) else None
     return (redirects[-1].end_byte if literal else None), []
 
@@ -609,7 +631,6 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
     literal_heredocs: dict[int, LiteralHeredoc] = {}
     command_suffixes: list[tuple[int, int]] = []
     arithmetic_shift_spans: list[tuple[int, int]] = []
-    heredoc_arguments: dict[int, list[Any] | None] = {}
     if (data[: root.start_byte] + data[root.end_byte :]).strip(_LAYOUT):
         unsupported.append("unaccounted_source")
     pending = [(root, 0)]
@@ -631,8 +652,6 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
             suffix_end, arguments = _command_suffix(body, data, literal_heredocs)
             if suffix_end is not None:
                 command_suffixes.append((command_end, suffix_end))
-            if arguments is not None:
-                arguments = heredoc_arguments.get(node.id, arguments)
             nodes.append(_parse_command(node, data, command_end, arguments))
             continue
         if node.type not in _CONTAINERS:
@@ -640,7 +659,6 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
         elif not covered(node, data, _LAYOUT):
             unsupported.append("unaccounted_source")
         if node.type == "redirected_statement":
-            body = node.child_by_field_name("body")
             for redirect in node.children_by_field_name("redirect"):
                 if (
                     redirect.type != "heredoc_redirect"
@@ -648,8 +666,6 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
                 ):
                     continue
                 literal_heredocs[redirect.id] = literal
-                if body is not None and body.type == "command":
-                    heredoc_arguments[body.id] = _heredoc_arguments(redirect, literal, data)
         elif node.type == "binary_expression":
             operator = node.child_by_field_name("operator")
             if operator is not None and operator.type in {"<<", "<<="}:
