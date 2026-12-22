@@ -29,7 +29,7 @@ from typing import Any, Final, Literal, Protocol, cast, runtime_checkable
 from chrys.foundation.errors import ProviderResponseError
 from chrys.foundation.hosted_tools import HOSTED_WIRE_REPLAY_PROPERTY_KEYS
 from chrys.foundation.models.approval_evidence import read_content_provenance
-from chrys.foundation.models.history_markers import ANTHROPIC_THINKING_STRIPPED_KEY
+from chrys.foundation.models.history_markers import ANTHROPIC_THINKING_STRIPPED_KEY, HistoryMarkerKind
 from chrys.foundation.reasoning_origin import (
     REASONING_ORIGIN_KEY,
     TOOL_CALL_EXTRA_CONTENT_KEY,
@@ -69,6 +69,8 @@ GROUP_TOKEN_ESTIMATOR_VERSION_KEY = "token_estimator_v"
 # ordinary prompt text. Version 5 counts Chat Completions ``reasoning_details``
 # once, as their replayed payload.
 TOKEN_ESTIMATOR_VERSION = 6
+# A side request can append an instruction without starting a new conversation turn.
+APPENDED_INSTRUCTION_KEY = "_chrys_appended_instruction"
 EXCLUDED_KEY = "_excluded"
 EXCLUDE_REASON_KEY = "_exclude_reason"
 SUMMARY_OF_MESSAGE_IDS_KEY = "_summary_of_message_ids"
@@ -285,6 +287,8 @@ class CompactionCallContext:
     """Fixed request estimate before applying learned overhead and reserving the context projection."""
     continuation_poll: bool = False
     """This call retrieves an existing response and sends no new input."""
+    replay_context: Callable[[tuple[Message, ...]], Sequence[Message] | None] | None = None
+    """Bind confirmed slots to a detached entry snapshot, or reject an unsafe extension."""
 
 
 @runtime_checkable
@@ -301,6 +305,13 @@ class CompactionAdmissionState(Protocol):
 
     @property
     def calibration_ratio(self) -> float: ...
+
+
+@runtime_checkable
+class CompactionHistory(Protocol):
+    """Replay established replacements on a request view without running a new compaction."""
+
+    def project_cached_history(self, messages: Sequence[Message]) -> Sequence[Message]: ...
 
 
 @runtime_checkable
@@ -883,6 +894,7 @@ def _serialize_content(content: Content) -> dict[str, Any]:
     additional_properties = payload.get("additional_properties")
     if isinstance(additional_properties, dict):
         additional_properties.pop(EXECUTION_STAMP_KEY, None)
+        additional_properties.pop(HistoryMarkerKind.REMINDER_ORIGIN_KEY, None)
         additional_properties.pop(REASONING_ORIGIN_KEY, None)
         additional_properties.pop(TOOL_CALL_EXTRA_CONTENT_KEY, None)
         additional_properties.pop(TOOL_CALL_EXTRA_CONTENT_PROVIDER_KEY, None)

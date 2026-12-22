@@ -16,6 +16,7 @@ from chrys.foundation.trajectory.metadata import read_operation_id, stamp_operat
 from ._content import Content
 from ._types import Message
 from .compaction import _IMAGE_FALLBACK_TOKENS, estimate_message_image_tokens
+from .context_marks import InputMark
 from .context_plan import STATE_KEY as STATE_KEY
 from .context_plan import ContextPlan, Key, Ledger, Placement, Projection, RemotePrefix, Target
 
@@ -34,6 +35,7 @@ class ContextPrefix(ServicePrefixState):
 
     image_tokens: int
     pending_calls: tuple[tuple[str, str | None], ...] = ()
+    marks: tuple[InputMark, ...] = (InputMark("unknown_prefix"),)
 
     @classmethod
     def confirmed(
@@ -42,7 +44,9 @@ class ContextPrefix(ServicePrefixState):
         # Evidence omits image bytes and dimensions. Keep only the measured cost.
         images = projection.image_tokens + sum(map(estimate_message_image_tokens, response))
         identities = tuple((c.call_id or "", read_operation_id(c.additional_properties)) for c in calls)
-        return cls(prefix.handle, prefix.scope_fingerprint, prefix.confirmed_snapshot, images, identities)
+        return cls(
+            prefix.handle, prefix.scope_fingerprint, prefix.confirmed_snapshot, images, identities, projection.marks
+        )
 
     def pairing_calls(self) -> tuple[Content, ...]:
         # Recreate only what the exchange grammar consumes, never tool arguments.
@@ -233,7 +237,7 @@ class ContextAttempt:
                 targets[key] = Target(*key, old.version + 1 if old else 1, text)
         result = Ledger(tuple(targets.values()), self.baseline.placements)
         handle = self._handle(options)
-        return ContextPlan(handle, self._remote(handle, count), result, count, self.budget)
+        return ContextPlan(handle, self._remote(handle, count), self.baseline.targets, result, count, self.budget)
 
     def _handle(self, options: Mapping[str, Any]) -> EffectiveConversationHandle:
         from .client import resolve_effective_conversation_handle
@@ -286,6 +290,7 @@ class ContextAttempt:
             image_tokens=image_tokens,
             calls=calls,
             placement_tokens=placement_tokens,
+            marks=prefix.marks if isinstance(prefix, ContextPrefix) else (InputMark("unknown_prefix"),),
         )
 
 
@@ -333,9 +338,36 @@ class ContextMessages(list[Message]):
         for placement in (*projection.replay, *projection.additions):
             self.slots.setdefault(id(ends[placement.anchor]), []).append(ContextSlot(placement))
 
-    def observe_encoding(self) -> EncodedContext:
+    def observe_encoding(self) -> ProjectedContext:
         if self.observer is None:
             raise ValueError("Context projection requires a request observer")
         encoded = EncodedContext(self)
         self.observer(encoded, self.options)
         return encoded
+
+
+class ContextReplay(ContextMessages):
+    """A detached side-call prefix. No delivery receipt or conversation observer."""
+
+    @classmethod
+    def capture(cls, plan: ContextPlan, messages: tuple[Message, ...]) -> Sequence[Message] | None:
+        try:
+            projection, ends = plan.replay_only(messages)
+        except ValueError:
+            # An unsafe prefix must use the scoped summary path.
+            return None
+        if not projection.replay:
+            return messages
+        return cls(messages, ends, projection, plan.handle, {}, None)
+
+    def rebind(self, views: Sequence[Message], options: Mapping[str, Any]) -> ContextReplay:
+        """Bind slots to the new wire wrappers before the appended instruction."""
+        ends = {
+            slot.placement.anchor: view
+            for original, view in zip(self, views, strict=True)
+            for slot in self.slots.get(id(original), ())
+        }
+        return ContextReplay(views, ends, self.projection, self.handle, options, None)
+
+    def observe_encoding(self) -> ProjectedContext:
+        return ProjectedContext(self)

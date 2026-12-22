@@ -11,6 +11,7 @@ import logging
 from itertools import islice
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation.trajectory.ids import is_valid_analytics_id
 from chrys.kernel.context_plan import Ledger
 
 if TYPE_CHECKING:
@@ -38,6 +39,7 @@ class EventHistory:
         self._inputs: dict[str, None] = {}
         self._pending_inputs: dict[str, None] = {}
         self._answers: dict[str, str] = {}
+        self._removed_notices: list[str] = []
         self._withdrawn_inputs: list[str] = []
         self._withdrawn_answers: list[str] = []
 
@@ -49,6 +51,7 @@ class EventHistory:
         answers = record.get("answers")
         if isinstance(answers, dict):
             history._answers = {k: v for k, v in answers.items() if isinstance(k, str) and isinstance(v, str)}
+        history._removed_notices = [key for key in _ids(record, "removed_notices") if is_valid_analytics_id(key)]
         history._withdrawn_inputs = _ids(record, "withdrawn_inputs")
         history._withdrawn_answers = _ids(record, "withdrawn_answers")
         if history._withdrawn_answers:
@@ -60,6 +63,7 @@ class EventHistory:
             "inputs": list(self._inputs),
             "pending_inputs": list(self._pending_inputs),
             "answers": self._answers.copy(),
+            "removed_notices": self._removed_notices.copy(),
             "withdrawn_inputs": self._withdrawn_inputs.copy(),
             "withdrawn_answers": self._withdrawn_answers.copy(),
         }
@@ -76,6 +80,7 @@ class EventHistory:
         # Keep undelivered inputs from a first failed admission with no event version.
         self._inputs.clear()
         self._answers.clear()
+        self._removed_notices.clear()
         self._withdrawn_inputs.clear()
         self._withdrawn_answers.clear()
 
@@ -88,12 +93,19 @@ class EventHistory:
             del self._inputs[next(iter(self._inputs))]
         return True
 
+    def drain_notices(self) -> tuple[str, ...]:
+        removed, self._removed_notices = self._removed_notices, []
+        return tuple(dict.fromkeys(removed))
+
     def record_answer(self, segment: str, event: str) -> None:
         self._answers[segment] = event
         if len(self._answers) > _RECENT_IDS:
             del self._answers[next(iter(self._answers))]
 
-    def withdraw(self, segments: tuple[str, ...] = (), *, inputs: tuple[str, ...] = ()) -> None:
+    def withdraw(
+        self, segments: tuple[str, ...] = (), *, inputs: tuple[str, ...] = (), notices: tuple[str, ...] = ()
+    ) -> None:
+        self._removed_notices.extend(notices)
         for key in inputs:
             self._pending_inputs.pop(key, None)
             if key in self._inputs:
@@ -189,25 +201,60 @@ def restore(state: dict[str, Any]) -> dict[str, Any]:
     return record if record and record.get("history") == _digest(state) else {}
 
 
+def restore_for_activation(state: dict[str, Any], *, edit: HistoryEdit | None = None) -> dict[str, Any]:
+    """Reconcile a fresh runtime with the checkpoint before opening observers."""
+    return reconcile_pending_notices(state, edit=edit)[0]
+
+
+def reconcile_pending_notices(
+    state: dict[str, Any], *, edit: HistoryEdit | None = None
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Apply the same withdrawals to the saved checkpoint and any live observers."""
+    from chrys.service.agent_middleware.system_reminder import discard_pending_hook_notices
+
+    record = restore(state)
+    removed = discard_pending_hook_notices(state)
+    if removed is None:
+        return record, ()
+    if not record:
+        state.pop(STATE_KEY, None)
+        return {}, removed
+    # Bind both the edit and the notification to the saved snapshot. A failed
+    # activation can then retry the restore without losing the withdrawal.
+    updated = _rebase(record, _digest(state), removed_notices=removed)
+    state[STATE_KEY] = updated
+    # Admission can still fail. Only its own edit may follow this verified
+    # replacement. Saved snapshots can share the old record and must keep it.
+    if edit is not None and edit._state is state and edit._record is record:
+        edit._record = updated
+    return updated, removed
+
+
 def _rebase(
     record: dict[str, Any],
     digest: str,
     *,
     opening_id: str | None = None,
     removed_inputs: tuple[str, ...] = (),
+    removed_notices: tuple[str, ...] = (),
     withdrawn_segments: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     updated = {**record, "history": digest}
-    if opening_id or removed_inputs or withdrawn_segments:
+    if opening_id or removed_inputs or removed_notices or withdrawn_segments:
         history = EventHistory.load(record)
         history.retain(opening_id)
-        history.withdraw(withdrawn_segments, inputs=removed_inputs)
+        history.withdraw(withdrawn_segments, inputs=removed_inputs, notices=removed_notices)
         updated.update(history.snapshot())
     return updated
 
 
 def prepare_tail_edit(
-    state: dict[str, Any], start: int, retained: Sequence[Message], *, removed_inputs: tuple[str, ...]
+    state: dict[str, Any],
+    start: int,
+    retained: Sequence[Message],
+    *,
+    removed_inputs: tuple[str, ...],
+    removed_notices: tuple[str, ...] = (),
 ) -> None:
     """Rebind a verified checkpoint immediately before a synchronous tail replacement."""
     record = _record(state)
@@ -224,7 +271,9 @@ def prepare_tail_edit(
         state.pop(STATE_KEY, None)
         return
     _hash_messages(prefix.update, retained)
-    state[STATE_KEY] = _rebase(record, prefix.hexdigest(), removed_inputs=removed_inputs)
+    state[STATE_KEY] = _rebase(
+        record, prefix.hexdigest(), removed_inputs=removed_inputs, removed_notices=removed_notices
+    )
 
 
 class HistoryEdit:

@@ -56,7 +56,7 @@ from chrys.service.llm.openai_responses.replay import encode_input
 from chrys.service.profiles.models.schema import DEFAULT_MAX_CONTEXT_TOKENS
 from chrys.service.state.serializers import deserialize_message, serialize_message
 from tests.service.context.compaction._compaction_helpers import _make_strategy
-from tests.support.reminder_calls import enrich_call, establish_request
+from tests.support.reminder_calls import enrich_call, establish_request, expected_hook_record
 from tests.support.reminder_stack import reminder_pair
 
 if TYPE_CHECKING:
@@ -190,7 +190,7 @@ async def test_repeated_observer_runs_record_once(monkeypatch: pytest.MonkeyPatc
 
     assert _record(opener) == [
         {"kind": "turn", "text": "turn one"},
-        {"kind": "event", "text": "hook note"},
+        expected_hook_record(opener, "hook note"),
     ]
 
 
@@ -208,7 +208,7 @@ async def test_record_write_assigns_a_new_list(monkeypatch: pytest.MonkeyPatch) 
 
     assert _record(opener) is not first_record
     assert first_record == first_snapshot
-    assert _record(opener)[-1] == {"kind": "event", "text": "late hook"}
+    assert _record(opener)[-1] == expected_hook_record(opener, "late hook")
 
 
 @pytest.mark.parametrize("requests", [1, 0], ids=["established", "never-sent"])
@@ -293,7 +293,7 @@ async def test_event_is_sent_once_per_turn_and_again_in_a_new_turn(monkeypatch: 
 
     assert _count(same_turn, "hook note") == 1
     assert _texts(same_turn[2]) == ["more", _wrap("inject hook")]
-    assert _record(injected) == [{"kind": "event", "text": "inject hook"}]
+    assert _record(injected) == [expected_hook_record(injected, "inject hook")]
 
     # A later call of the turn re-renders the injected message as sent.
     later = await enrich_call(middleware, [opener, _assistant("working"), injected, _assistant("still working")])
@@ -322,7 +322,7 @@ async def test_identical_events_queued_together_go_once(monkeypatch: pytest.Monk
     sent = await enrich_call(middleware, [opener])
 
     assert _texts(sent[0]) == ["first", _wrap("turn one"), _wrap("hook note")]
-    assert _record(opener) == [{"kind": "turn", "text": "turn one"}, {"kind": "event", "text": "hook note"}]
+    assert _record(opener) == [{"kind": "turn", "text": "turn one"}, expected_hook_record(opener, "hook note")]
 
 
 async def test_catalog_is_resent_only_when_it_changes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -714,7 +714,7 @@ async def test_context_warning_goes_once_per_threshold_crossing(monkeypatch: pyt
 
     crossed = await _next_turn(middleware, history, "first", usage=_usage(60))
     assert crossed == ["first", _wrap(_turn_line("turn 1", 60)), _wrap(CONTEXT_USAGE_WARNING)]
-    assert _record(history[0])[-1] == {"kind": "event", "text": CONTEXT_USAGE_WARNING}
+    assert _record(history[0])[-1] == {"kind": "event", "text": CONTEXT_USAGE_WARNING, "source": "host"}
     # Still above the threshold: the warning already went out.
     still_high = await _next_turn(middleware, history, "second", usage=_usage(70))
     assert still_high == ["second", _wrap(_turn_line("turn 2", 70))]
@@ -740,7 +740,7 @@ async def test_context_warning_whose_request_never_went_out_warns_on_the_next_tu
     sent = await enrich_call(middleware, [opener])
 
     assert _texts(sent[0])[-1] == _wrap(CONTEXT_USAGE_WARNING)
-    assert _record(opener)[-1] == {"kind": "event", "text": CONTEXT_USAGE_WARNING}
+    assert _record(opener)[-1] == {"kind": "event", "text": CONTEXT_USAGE_WARNING, "source": "host"}
 
 
 @pytest.mark.parametrize("preserve", [True, False], ids=["preserve", "fresh-snapshot"])
@@ -775,6 +775,7 @@ async def _folded_second_turn(
     next_opener = _user("second")
     middleware.prepare_turn()
     last_words.set_last_words("progress note")
+    middleware.queue_hook_reminders(["[LAST_WORDS] ordinary hook"])
     wire = await enrich_call(middleware, [opener, _assistant("a"), next_opener])
     return middleware, opener, next_opener, wire
 
@@ -786,13 +787,12 @@ async def test_restore_folded_reminders_resends_the_catalog_before_last_words(
     before = wire[2]
     before_texts = _texts(before)
     assert before_texts[-1].startswith(_LAST_WORDS_PREFIX)
+    assert _wrap("[LAST_WORDS] ordinary hook") in before_texts[:-1]
     record_before = _record(next_opener)
 
     # A fold below the middleware excludes the catalog's carrier in place.
     opener.additional_properties[EXCLUDED_KEY] = True
-    index = middleware.restore_folded_reminders(wire)
-
-    assert index == 2
+    assert middleware.restore_folded_reminders(wire) == 2
     rebuilt = wire[2]
     assert rebuilt is not before
     assert rebuilt.additional_properties is next_opener.additional_properties
@@ -936,7 +936,7 @@ async def test_injection_reminders_ride_the_call_that_drains_the_injection(monke
     assert _texts(third[2]) == ["A", _wrap("hook A")]
     assert _texts(third[-1]) == ["B", _wrap("hook B")]
     assert _count(third, "hook C") == 0
-    assert _record(message_a) == [{"kind": "event", "text": "hook A"}]
+    assert _record(message_a) == [expected_hook_record(message_a, "hook A")]
 
 
 # ---------------------------------------------------------------------------

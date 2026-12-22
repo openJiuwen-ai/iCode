@@ -87,6 +87,7 @@ from chrys.kernel import (
     raise_if_context_window_filled,
     report_wire_progress,
 )
+from chrys.kernel.context_delivery import ContextReplay
 from chrys.service.agent_middleware.system_reminder import escape_system_reminder_tags
 from chrys.service.llm.one_shot import get_final_response
 from chrys.service.llm.reasoning_display import readable_reasoning
@@ -1623,6 +1624,8 @@ class LastWordsGenerator:
             sum(estimate_message_tokens(message, tokenizer) for message in entry_messages)
             - entry_overhead_overlap_tokens,
         )
+        if isinstance(entry_messages, ContextReplay):
+            entry_tokens += entry_messages.projection.local_tokens
         estimated_input_tokens = entry_tokens + tokenizer.count_tokens(instruction) + fixed_request_overhead_tokens
         usable_raw = math.floor(
             (self._profile.max_context_tokens - wire_max_tokens - _SLICE_SAFETY_MARGIN_TOKENS) / calibration_ratio

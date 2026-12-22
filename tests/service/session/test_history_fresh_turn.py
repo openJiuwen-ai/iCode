@@ -7,6 +7,7 @@ from __future__ import annotations
 import pytest
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY
 from chrys.kernel import Content, Message
 from chrys.service import extension_state
@@ -50,8 +51,145 @@ def test_retry_carries_pending_input_withdrawals_across_marker_cleanup() -> None
     assert record["version"] == events.version
 
 
+@pytest.mark.parametrize("opener_encoded", [False, True])
+@pytest.mark.parametrize("delta_encoded", [False, True])
+async def test_fresh_turn_only_keeps_notices_recorded_on_the_retained_opener(opener_encoded, delta_encoded) -> None:
+    from chrys.service.agent_middleware.system_reminder import observe_hook_notices, recorded_hook_notices
+    from tests.support.reminder_calls import enrich_call
+    from tests.support.reminder_stack import reminder_pair
+
+    middleware, _ = reminder_pair(runtime=None)
+    middleware.prepare_turn()
+    middleware.queue_hook_reminders(["first"])
+    opener, injected = _opener("go"), _guidance()
+    observe_hook_notices(await enrich_call(middleware, [opener], requests=int(opener_encoded)))
+    middleware.queue_drained_injection_reminders(["second"])
+    # A service continuation renders the current turn's notices on the delta alone.
+    delta = await enrich_call(
+        middleware, [injected], options={"previous_response_id": "resp_1"}, requests=int(delta_encoded)
+    )
+    observe_hook_notices(delta)
+    [first] = recorded_hook_notices([opener], include_pending=True)
+    shared, removed = recorded_hook_notices([injected], include_pending=True)
+    assert first == shared != removed
+    manager = _history([opener, Message("assistant", ["partial"]), injected])
+    extension_state.checkpoint(manager.state, {}, ExtensionEvents({}))
+
+    edit = manager.prepare_fresh_turn()
+    expected = (removed,) if opener_encoded else (removed, first)
+    assert edit.removed_notices == expected
+    assert HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY not in opener.additional_properties
+    saved = extension_state.restore(manager.state)
+    assert saved and extension_state.restore_for_activation(manager.state) is saved
+    assert extension_state.EventHistory.load(saved).drain_notices() == expected
+
+
+@pytest.mark.parametrize("folded", [False, True])
+def test_retry_keeps_pending_hook_until_a_fresh_turn_abandons_it(folded) -> None:
+    from chrys.service.context.providers.history import CompressedBlock
+
+    notice = new_analytics_id()
+    carrier = _opener("old")
+    pending = HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY
+    carrier.additional_properties[pending] = [notice]
+    manager = _history([_opener("go") if folded else carrier, Message("assistant", ["partial"])])
+    if folded:
+        manager.state["compressed_msgs"] = [CompressedBlock("old", messages=[carrier])]
+    extension_state.checkpoint(manager.state, {}, ExtensionEvents({}))
+    manager.remove_trailing_markers()
+    assert carrier.additional_properties[pending] == [notice]
+    assert extension_state.restore(manager.state)["removed_notices"] == []
+
+    # No tail left to trim. The old reminder queue still ends with this turn.
+    assert manager.prepare_fresh_turn().removed_notices == (notice,)
+    assert pending not in carrier.additional_properties
+    assert not manager.prepare_fresh_turn().removed_notices
+    assert extension_state.restore_for_activation(manager.state)["removed_notices"] == [notice]
+
+
+@pytest.mark.parametrize("folded", [False, True])
+@pytest.mark.parametrize("trim_first", [False, True])
+def test_restored_notices_keep_recorded_carriers_and_withdraw_abandoned_ids_once(folded, trim_first) -> None:
+    from chrys.kernel import EXCLUDED_KEY
+    from chrys.service.context.providers.history import CompressedBlock
+
+    shared, abandoned = new_analytics_id(), new_analytics_id()
+    pending = HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY
+    carrier = _opener("previous")
+    carrier.additional_properties[HistoryMarkerKind.SYSTEM_REMINDERS_KEY] = [
+        {"kind": "event", "text": "replayable", "notice_id": shared}
+    ]
+    carrier.additional_properties[EXCLUDED_KEY] = True
+    guidance = _guidance()
+    guidance.additional_properties[pending] = [shared, abandoned, abandoned]
+    manager = _history([_opener("start"), Message("assistant", ["partial"]), guidance])
+    if folded:
+        manager.state["compressed_msgs"] = [CompressedBlock("earlier", messages=[carrier])]
+    else:
+        manager.messages.insert(0, carrier)
+    events = ExtensionEvents({})
+    extension_state.checkpoint(manager.state, {}, events)
+
+    if trim_first:
+        assert manager.prepare_fresh_turn().removed_notices == (abandoned,)
+    record = extension_state.restore_for_activation(manager.state)
+    assert record["version"] == events.version
+    assert extension_state.restore(manager.state) == record
+    # An activation cancelled before the callback can reopen the same checkpoint.
+    restored = extension_state.EventHistory.load(extension_state.restore_for_activation(manager.state))
+    assert restored.drain_notices() == (abandoned,)
+    assert not restored.drain_notices()
+    if not trim_first:
+        assert pending not in guidance.additional_properties
+        assert not manager.prepare_fresh_turn().removed_notices
+
+
+def test_restored_notices_cannot_revive_a_stale_checkpoint() -> None:
+    opener = _opener("original")
+    manager = _history([opener])
+    extension_state.checkpoint(manager.state, {}, ExtensionEvents({}))
+    opener.additional_properties[HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY] = [new_analytics_id()]
+    assert not extension_state.restore_for_activation(manager.state)
+    assert not extension_state.restore(manager.state)
+
+
+async def test_retry_promotes_only_the_hooks_that_reach_encoding() -> None:
+    from chrys.foundation.models.history_markers import copy_reminder_record
+    from chrys.service.agent_middleware.system_reminder import observe_hook_notices, recorded_hook_notices
+    from tests.support.reminder_calls import enrich_call, expected_hook_record
+    from tests.support.reminder_stack import reminder_pair
+
+    middleware, _ = reminder_pair(runtime=None)
+    middleware.prepare_turn()
+    middleware.queue_hook_reminders(["new hook"])
+    opener = _opener("go")
+    earlier = new_analytics_id()
+    key = HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY
+    opener.additional_properties[key] = [earlier, "invalid", {}]
+    prepared = await enrich_call(middleware, [opener], requests=0)
+    observe_hook_notices(prepared)
+    observe_hook_notices(prepared)
+    assert not recorded_hook_notices([opener])
+    old, new = recorded_hook_notices([opener], include_pending=True)
+    assert old == earlier
+    retry = _opener("go")
+    copy_reminder_record(opener.additional_properties, retry.additional_properties)
+    await enrich_call(middleware, [retry])
+    assert expected_hook_record(retry, "new hook")["notice_id"] == new
+    assert retry.additional_properties[key] == [earlier]
+    assert opener.additional_properties[key] == [earlier, new]
+    assert _history([retry]).prepare_fresh_turn().removed_notices == (new, earlier)
+
+
 def test_live_and_saved_history_apply_the_same_withdrawals_once() -> None:
-    manager = _history([_opener("original"), Message("assistant", ["partial"]), _guidance(), _guidance("pending")])
+    guidance = _guidance()
+    notice = new_analytics_id()
+    guidance.additional_properties[HistoryMarkerKind.SYSTEM_REMINDERS_KEY] = [
+        {"kind": "event", "text": "hook", "notice_id": notice},
+        {"kind": "event", "text": "legacy"},
+        {"kind": "event", "text": "host", "source": "host"},
+    ]
+    manager = _history([_opener("original"), Message("assistant", ["partial"]), guidance, _guidance("pending")])
     events = ExtensionEvents({})
     live = events.history
     live.retain("pending")
@@ -62,7 +200,7 @@ def test_live_and_saved_history_apply_the_same_withdrawals_once() -> None:
     live.record_answer("c", "other")
     extension_state.checkpoint(manager.state, {}, events)
 
-    live.withdraw(("b",), inputs=("guidance", "pending"))
+    live.withdraw(("b",), inputs=("guidance", "pending"), notices=(notice,))
     live.withdraw(("a",))
     manager.prepare_fresh_turn()
     edit = extension_state.HistoryEdit(manager.state)
@@ -75,6 +213,8 @@ def test_live_and_saved_history_apply_the_same_withdrawals_once() -> None:
     assert not saved.take_pending()
     assert saved.drain_withdrawals() == live.drain_withdrawals() == ("guidance", "reply")
     assert not saved.drain_withdrawals()
+    assert saved.drain_notices() == live.drain_notices() == (notice,)
+    assert not saved.drain_notices()
 
 
 def test_tail_edit_hashes_the_live_prefix_once_and_rejects_in_place_changes(monkeypatch) -> None:
@@ -102,6 +242,45 @@ def test_tail_edit_hashes_the_live_prefix_once_and_rejects_in_place_changes(monk
     prefix.additional_properties["changed"] = True
     manager.remove_trailing_markers()
     assert extension_state.STATE_KEY not in manager.state
+
+
+def test_activation_rebase_only_advances_the_edit_owning_the_verified_checkpoint() -> None:
+    from copy import deepcopy
+
+    notice = new_analytics_id()
+    opener = _opener("original")
+    opener.additional_properties[HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY] = [notice]
+    state = {"messages": [opener]}
+    extension_state.checkpoint(state, {}, ExtensionEvents({}))
+    original = state[extension_state.STATE_KEY]
+    saved = {"messages": deepcopy(state["messages"]), extension_state.STATE_KEY: original}
+    edit = extension_state.HistoryEdit(state, opening_id="retry")
+    stale = extension_state.HistoryEdit(state, opening_id="other")
+    replacement = extension_state.restore_for_activation(state, edit=edit)
+    assert replacement is not original
+    assert extension_state.restore(saved) is original
+    assert original["removed_notices"] == []
+    stale.commit(state)
+    assert state[extension_state.STATE_KEY] is replacement
+
+    state["messages"].append(Message("assistant", ["activation failed"]))
+    edit.commit(state)
+    record = extension_state.restore(state)
+    assert record["pending_inputs"] == ["retry"]
+    assert record["removed_notices"] == [notice]
+
+
+def test_activation_cannot_transfer_an_unrelated_checkpoint_to_an_older_edit() -> None:
+    opener = _opener("original")
+    opener.additional_properties[HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY] = [new_analytics_id()]
+    state = {"messages": [opener]}
+    extension_state.checkpoint(state, {}, ExtensionEvents({}))
+    edit = extension_state.HistoryEdit(state, opening_id="late")
+    extension_state.checkpoint(state, {}, ExtensionEvents({}))
+    replacement = extension_state.restore_for_activation(state, edit=edit)
+    edit.commit(state)
+    assert extension_state.restore(state) is replacement
+    assert not replacement["pending_inputs"]
 
 
 def test_pending_history_edit_cannot_replace_a_newer_checkpoint() -> None:

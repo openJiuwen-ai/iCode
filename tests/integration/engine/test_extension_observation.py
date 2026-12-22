@@ -624,19 +624,38 @@ async def test_retry_restores_state_without_replaying_observed_input(make_pipeli
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("attempt", ["fresh", "retry", "guided"])
-async def test_failed_activation_keeps_snapshot_and_observed_input_ids(make_pipeline_ctx, monkeypatch, stream, attempt):
+@pytest.mark.parametrize(
+    ("attempt", "pending_hook"),
+    [("fresh", False), ("retry", False), ("guided", False), ("retry", True), ("guided", True)],
+)
+async def test_failed_activation_keeps_snapshot_and_observed_input_ids(
+    make_pipeline_ctx, monkeypatch, stream, attempt, pending_hook
+):
     from chrys.service import extension_state
 
-    install_file_extension(monkeypatch, "observe", _SOURCE)
+    install_file_extension(
+        monkeypatch,
+        "observe",
+        _SOURCE
+        + """
+notices = []
+@extension.before_model
+async def observe(request):
+    notices.extend(request.visible_context.hook_notices)
+""",
+    )
     _install_guard(monkeypatch)
     ctx = await make_pipeline_ctx(
         [MockResponse(text="first"), MockResponse(text="retried")], extensions=["observe", "guard"], stream=stream
     )
     await ctx.send_message("keep")
+    if pending_hook:
+        ctx.engine.current.loaded.reminder_middleware.queue_hook_reminders(["pending"], for_next_turn=True)
     if attempt != "fresh":
         error_on_nth(ctx, 1)
         await ctx.send_message("original")
+    notices = tuple(_module().notices)
+    assert len(notices) == int(pending_hook)
     before = await ctx.store.load_session(ctx.session_id)
     await ctx.engine.loader.reload(ctx.engine.session.agent_profile)
     guard = sys.modules["_chrys_extension_guard"]
@@ -651,10 +670,14 @@ async def test_failed_activation_keeps_snapshot_and_observed_input_ids(make_pipe
     saved = extension_state.restore(failed)
     assert saved["instances"] == before["extension_checkpoint"]["instances"]
     assert saved["inputs"] == before["extension_checkpoint"]["inputs"]
+    assert saved["removed_notices"] == [notice.notice_id for notice in notices]
 
     guard.fail = False
     await ctx.engine.loader.reload(ctx.engine.session.agent_profile)
     await ctx.send_retry()
+    [change] = [e for e in _module().events if hasattr(e, "removed_hook_notices")]
+    assert change.reason == "restore" and not change.reset
+    assert change.removed_hook_notices == notices
     expected = ["keep"] if attempt == "fresh" else ["keep", "original"]
     assert _module().lifecycle[-1] == ("open", str(len(expected)).encode())
     if attempt != "retry":

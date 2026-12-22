@@ -227,6 +227,34 @@ Return one update, a list or a tuple. Returning `None` keeps existing targets. C
 
 The optional `display` accepts up to 160 printable characters. Chat shows one line on delivery and stays silent when it is omitted. The TUI prefixes a sub-agent’s update with its name. The headless `InvocationContextUpdate` event and ACP `chrys/context_update` notification include the source, key, version, action and display, with no model-only body. Replaying a delivered version emits no duplicate notice.
 
+### Inspect catalogs, reminders and summaries
+
+Read `request.visible_context` in `before_model` to inspect the candidate input before compaction. It includes summaries already in effect, even between tool calls in the same turn. It includes the confirmed remote prefix even when `request.messages` contains only a delta. Compaction may still change the final request.
+
+```python
+from chrys.extensions import ContextUpdate, Extension, ModelRequest, withdraw
+
+extension = Extension()
+
+@extension.before_model
+async def remind(request: ModelRequest):
+    view = request.visible_context
+    if view.has_catalog("skills") is True:
+        return withdraw("skill_hint")
+    if view.has_catalog("skills") is False and view.has_compacted_history is True:
+        return ContextUpdate("skill_hint", "Check available skills again when needed.")
+```
+
+`view.items` lists distinct read-only entries in order of first appearance. It omits internal text.
+
+- `Catalog(name)` indicates that a `skills` or `mcp` directory appears in the input. An older catalog still counts if its body remains visible after a withdrawal. Check tool availability separately.
+- Each `HookNotice(notice_id)` in `view.hook_notices` identifies one rendered hook reminder across retries and replay. Identical reminders coalesced in a turn share one ID. Injecting the same text in a later turn creates a new ID.
+- The `HistorySummary(kind)` entries in `view.summaries` distinguish `history_fold`, `tool_group` and `progress_note`. The first two set `has_compacted_history` to true.
+
+Both queries return `True` for known presence and `False` for known absence. When `view.complete` is false, check `view.incomplete_reason`. With `unknown_prefix`, missing items return `None`. With `legacy_reminders`, only the list of hook notices may be incomplete. Mid-turn inputs retain their known source after saving and restoring. A text match alone cannot establish who sent a legacy input.
+
+Folding can temporarily hide a reminder. When a history edit removes the last input carrying it, `on_history_change` lists it in `event.removed_hook_notices`. An interrupted request can expose a reminder in `before_model` before the host records its text. A live retry can reuse it. When a new prompt abandons that turn or the session is restored, the host reports its removal before the next `before_model` unless a retained input, including a folded one, has a recorded copy. Clear local tracking when `event.reset` is true.
+
 ### Call the active model
 
 Tools, turn contexts, tool hooks and observers can directly await `ctx.model.complete(...)`. Only the supplied `user` and `assistant` text is sent. Auxiliary requests omit session history, the main prompt and tools, and never trigger extension callbacks. Read `ctx.model.info` for the provider, model ID, context window and output limit. If no model is available, `ctx.model` is `None`. Keep the handle in the current callback and task.

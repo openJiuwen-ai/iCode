@@ -16,6 +16,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, cast
 
+from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.trajectory.ids import is_valid_analytics_id
 from chrys.kernel.client import _prepare_provider_request_messages
 from chrys.kernel.middleware import ChatContext
 
@@ -29,6 +31,14 @@ if TYPE_CHECKING:
 # The client's work between the deliveries: compaction over the call's list,
 # returning the messages it sends.
 type PrepareStep = Callable[[list[Message]], Awaitable[list[Message]]]
+
+
+def expected_hook_record(carrier: Message, text: str) -> dict[str, str]:
+    """Require a single, well-formed hook identity for this rendered text."""
+    records = carrier.additional_properties[HistoryMarkerKind.SYSTEM_REMINDERS_KEY]
+    (record,) = [item for item in records if item["text"] == text]
+    assert is_valid_analytics_id(record["notice_id"])
+    return {"kind": "event", "text": text, "notice_id": record["notice_id"]}
 
 
 async def establish_request(context: ChatContext, *, prepare: PrepareStep | None = None) -> list[Message]:

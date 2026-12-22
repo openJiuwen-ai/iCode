@@ -9,8 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.trajectory.usage import normalized_usage
 from chrys.kernel import ChatResponse, Content, Message
+from chrys.kernel.compaction import APPENDED_INSTRUCTION_KEY
 from chrys.kernel.exceptions import ChatClientInvalidRequestException
 from chrys.service.llm.openai_responses import DeepSeekResponsesApiClient
 from chrys.service.llm.openai_responses.client import DEEPSEEK_RESPONSES, OPENAI_RESPONSES
@@ -700,6 +702,68 @@ def test_deepseek_pads_after_dropping_foreign_chat_completions_reasoning_in_trai
 
     assert _item_types(replayed) == ["message", "reasoning", "function_call", "function_call_output"]
     assert replayed[1] == _PADDED_REASONING
+
+
+@pytest.mark.parametrize("marker", [HistoryMarkerKind.INJECTED_KEY, HistoryMarkerKind.CONTINUATION_KEY])
+def test_mid_turn_input_keeps_prior_padding_and_starts_a_new_assistant_step(marker: str) -> None:
+    history = [
+        Message("user", ["start"]),
+        Message("assistant", [_call_with_id("first")]),
+        Message("tool", [_result_with_id("first")]),
+        Message("assistant", [_reasoning(reasoning_text=True), Content.from_text("partial")]),
+    ]
+    prefix = encode_input(history, service_side=False, variant=DEEPSEEK_RESPONSES)
+    assert prefix[1] == _PADDED_REASONING
+    history.extend(
+        [
+            Message("user", ["more"], additional_properties={marker: True}),
+            Message("assistant", [_call_with_id("second")]),
+            Message("tool", [_result_with_id("second")]),
+        ]
+    )
+    resumed = encode_input(history, service_side=False, variant=DEEPSEEK_RESPONSES)
+    assert resumed[: len(prefix)] == prefix
+    assert resumed[len(prefix)]["role"] == "user"
+    assert resumed[len(prefix) + 1] == _PADDED_REASONING
+    assert resumed.count(_PADDED_REASONING) == 2
+    prompt = Message("user", ["summarize"], additional_properties={APPENDED_INSTRUCTION_KEY: True})
+    extended = encode_input([*history, prompt], service_side=False, variant=DEEPSEEK_RESPONSES)
+    assert extended[:-1] == resumed
+    next_turn = encode_input([*history, Message("user", ["new task"])], service_side=False, variant=DEEPSEEK_RESPONSES)
+    assert _PADDED_REASONING not in next_turn
+
+
+def test_mid_turn_input_keeps_tool_inference_local_when_no_tools_are_advertised() -> None:
+    history = [Message("user", ["start"]), Message("assistant", ["partial"])]
+    prefix = encode_input(history, service_side=False, variant=DEEPSEEK_RESPONSES)
+    assert _PADDED_REASONING not in prefix
+    history.extend(
+        [
+            Message("user", ["more"], additional_properties={HistoryMarkerKind.INJECTED_KEY: True}),
+            Message("assistant", [_call_with_id("call")]),
+            Message("tool", [_result_with_id("call")]),
+            Message("user", ["again"], additional_properties={HistoryMarkerKind.INJECTED_KEY: True}),
+            Message("assistant", ["partial again"]),
+        ]
+    )
+    replayed = encode_input(history, service_side=False, variant=DEEPSEEK_RESPONSES)
+    assert replayed[: len(prefix)] == prefix
+    assert replayed[len(prefix) + 1] == _PADDED_REASONING
+    assert replayed.count(_PADDED_REASONING) == 1
+
+
+def test_deepseek_uses_first_visible_injection_when_opener_was_folded() -> None:
+    history = [
+        Message("assistant", [_call_with_id("earlier")]),
+        Message("tool", [_result_with_id("earlier")]),
+        Message("user", ["more"], additional_properties={HistoryMarkerKind.INJECTED_KEY: True}),
+        Message("assistant", [_call_with_id("later")]),
+        Message("tool", [_result_with_id("later")]),
+        Message("user", ["again"], additional_properties={HistoryMarkerKind.INJECTED_KEY: True}),
+    ]
+    replayed = encode_input(history, service_side=False, variant=DEEPSEEK_RESPONSES)
+    assert replayed[3] == _PADDED_REASONING
+    assert replayed.count(_PADDED_REASONING) == 1
 
 
 def test_deepseek_does_not_pad_earlier_completed_turns() -> None:

@@ -18,6 +18,7 @@ from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY, read_ana
 from ._content import Content
 from ._types import Message
 from .compaction import estimate_message_image_tokens, included_messages
+from .context_marks import InputMark, input_marks
 from .exchanges import EmptyIdPolicy, LiveAccessor, NoneIdPolicy, PairingPolicy, iter_exchanges, pair_results
 
 if TYPE_CHECKING:
@@ -329,6 +330,7 @@ class RemotePrefix:
     native_tokens: int = 0
     image_tokens: int = 0
     calls: tuple[Content, ...] = ()
+    marks: tuple[InputMark, ...] = ()
 
     @property
     def tokens(self) -> int:
@@ -346,6 +348,7 @@ class Projection:
     tokens: int
     image_tokens: int
     local_tokens: int  # Only the replay and additions sent on this request.
+    marks: tuple[InputMark, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -354,6 +357,7 @@ class ContextPlan:
 
     handle: EffectiveConversationHandle
     remote: RemotePrefix
+    baseline_targets: tuple[Target, ...]
     result: Ledger
     count: Callable[[str], int]
     budget: int
@@ -379,7 +383,40 @@ class ContextPlan:
             window=window,
             images=sum(map(estimate_message_image_tokens, messages)),
         )
-        return projection, ends
+        # Only the final projection can describe the prefix confirmed by an answer.
+        return replace(projection, marks=input_marks(messages, self.remote.marks)), ends
+
+    def replay_only(self, messages: Sequence[Message]) -> tuple[Projection, dict[str, Message]]:
+        """Replay an established local prefix on a detached compaction snapshot.
+
+        Never select new targets, invent an anchor on live history, or grant a
+        side call permission to send a placement still awaiting confirmation.
+        """
+        ends = _boundaries(messages, ())
+        local = self._local(ends)
+        if self.handle.is_continuation or any(not p.confirmed for p in local):
+            raise ValueError("Unconfirmed context prefix")
+        active = {p.target.identity: p for p in local}
+        # A fold can hide a retained correction (even one from a partial
+        # response), or restore an older version after it. Only the main
+        # request can append a correction to a stale prefix.
+        latest = {p.target.identity: p.rendered for p in self.result.placements}
+        # A successor staged on this request can wait. One already committed
+        # supersedes the old value even if its placement was deferred for budget.
+        committed = {t.identity: t for t in self.baseline_targets}
+        live = {t.identity: t.version for t in self.result.targets if t.text is not None}
+        for key, placement in active.items():
+            if placement.rendered != latest[key]:
+                raise ValueError("Stale context replay")
+            if placement.action == "update":
+                if committed.get(key) != placement.target:
+                    raise ValueError("Superseded context update")
+                # A version gap can hide a withdrawal followed by reactivation.
+                version = placement.target.version
+                if live.get(key) not in (version, version + 1):
+                    raise ValueError("Context withdrawal pending")
+        cost = sum(p.cost(self.count) for p in local)
+        return Projection(Ledger(placements=local), local, (), cost, 0, cost), ends
 
     def _local(self, anchors: Iterable[str]) -> tuple[Placement, ...]:
         # A restored group may follow a newer placement. Use the actual prefix

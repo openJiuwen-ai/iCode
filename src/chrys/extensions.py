@@ -40,10 +40,15 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol, TypeVar, get_args, get_origin, overload
 
 __all__ = [
+    "Catalog",
+    "ContextItem",
     "ContextState",
     "ContextUpdate",
+    "ContextView",
     "Extension",
     "HistoryChange",
+    "HistorySummary",
+    "HookNotice",
     "ImageData",
     "InvocationType",
     "Model",
@@ -519,10 +524,74 @@ class ObservedResult(Observation):
 
 
 @dataclass(frozen=True, slots=True)
+class Catalog:
+    """A host-provided directory in view, such as skills or mcp."""
+
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class HookNotice:
+    """One injected reminder. Its opaque identity survives replay."""
+
+    notice_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class HistorySummary:
+    """A representation of earlier work, without its contents."""
+
+    kind: Literal["history_fold", "tool_group", "progress_note"]
+
+
+type ContextItem = Catalog | HookNotice | HistorySummary
+
+
+@dataclass(frozen=True, slots=True)
+class ContextView:
+    """Host-managed inputs visible before compaction, including a confirmed remote prefix.
+
+    Items are distinct references in appearance order. Legacy reminders lack
+    Hook provenance only. Disappearance alone does not imply withdrawal.
+    """
+
+    items: tuple[ContextItem, ...] = ()
+    incomplete_reason: Literal["unknown_prefix", "legacy_reminders"] | None = field(
+        default="unknown_prefix", kw_only=True
+    )
+
+    @property
+    def complete(self) -> bool:
+        return self.incomplete_reason is None
+
+    def has_catalog(self, name: str) -> bool | None:
+        """Whether this directory occurs in the input, independent of tool availability."""
+        if Catalog(name) in self.items:
+            return True
+        return None if self.incomplete_reason == "unknown_prefix" else False
+
+    @property
+    def hook_notices(self) -> tuple[HookNotice, ...]:
+        return tuple(item for item in self.items if isinstance(item, HookNotice))
+
+    @property
+    def summaries(self) -> tuple[HistorySummary, ...]:
+        return tuple(item for item in self.items if isinstance(item, HistorySummary))
+
+    @property
+    def has_compacted_history(self) -> bool | None:
+        """A progress note alone does not establish that a history summary is visible."""
+        if any(summary.kind in ("history_fold", "tool_group") for summary in self.summaries):
+            return True
+        return None if self.incomplete_reason == "unknown_prefix" else False
+
+
+@dataclass(frozen=True, slots=True)
 class HistoryChange(Observation):
     reason: str
     invalidated_ids: tuple[str, ...] = ()
     reset: bool = False
+    removed_hook_notices: tuple[HookNotice, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -562,6 +631,7 @@ class ModelRequest(Observation):
     messages: tuple[RequestMessage, ...]
     incremental: bool
     states: tuple[ContextState, ...]
+    visible_context: ContextView = field(default_factory=ContextView, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

@@ -189,11 +189,16 @@ class ExtensionScope:
         extension_state.checkpoint(state, self.instances, self.events)
 
     async def withdraw(
-        self, origin: InvocationOrigin, segments: tuple[str, ...] = (), *, inputs: tuple[str, ...] = ()
+        self,
+        origin: InvocationOrigin,
+        segments: tuple[str, ...] = (),
+        *,
+        inputs: tuple[str, ...] = (),
+        notices: tuple[str, ...] = (),
     ) -> None:
         if self.events is not None:
             with current_invocation_origin.set(origin), current_extension_scope.set(self):
-                self.events.withdraw(segments, inputs=inputs)
+                self.events.withdraw(segments, inputs=inputs, notices=notices)
                 await self.events.flush_changes()
 
     async def restart(self) -> None:
@@ -205,14 +210,20 @@ class ExtensionScope:
             self._restart = True
             await finish_close(asyncio.create_task(self._resources.aclose()))
 
-    async def activate(self, origin: InvocationOrigin, history: dict[str, Any] | None = None) -> tuple[Warning, ...]:
+    async def activate(
+        self,
+        origin: InvocationOrigin,
+        history: dict[str, Any] | None = None,
+        *,
+        history_edit: extension_state.HistoryEdit | None = None,
+    ) -> tuple[Warning, ...]:
         async with self._lock:
             await self.handoff.wait()
             if self._closed:
                 raise RuntimeError("Extension scope is closed")
             if self.active:
                 return ()
-            record = extension_state.restore(history) if history else {}
+            record = extension_state.restore_for_activation(history, edit=history_edit) if history else {}
             instances: dict[BoundRuntime, Any] = {}
             failed: dict[BoundRuntime, str] = {}
             missing_snapshots: set[str] = set()

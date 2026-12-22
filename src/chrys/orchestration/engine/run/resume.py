@@ -60,14 +60,20 @@ class TurnPassState:
     """The ended pass gave up what it produced for a steer: the turn runner settles it as steered."""
 
 
+def user_input_properties(item_id: str | None) -> dict[str, Any]:
+    """Identify new human input even if the pass stops before sending it."""
+    properties: dict[str, Any] = {}
+    ensure_analytics_item_id(properties, item_id=item_id)
+    stamp_message_source(properties, "human_user")
+    return properties
+
+
 def _make_user_message(
     contents: list[Any], created_at: datetime | str | None = None, *, item_id: str | None = None
 ) -> Message:
     """Create a user message with Chrys persisted metadata."""
-    user_message = Message("user", contents)
+    user_message = Message("user", contents, additional_properties=user_input_properties(item_id))
     stamp_message_created_at(user_message, created_at)
-    ensure_analytics_item_id(user_message.additional_properties, item_id=item_id)
-    stamp_message_source(user_message.additional_properties, "human_user")
     return user_message
 
 
@@ -217,7 +223,12 @@ class TurnResumePolicy:
         always clean (no ``<system-reminder>`` tags), so no stripping is
         needed on resume.
         """
-        self.input_properties = None
+        note = (
+            _make_injected_message([additional_text], created_at, item_id=self._opening_item_id)
+            if additional_text
+            else None
+        )
+        self.input_properties = note.additional_properties if note is not None else None
         self.backend.validate(self.continuation_request([]))
         state = self.backend.session.state.get("chrys_history", {})
         messages = state.get("messages", [])
@@ -227,7 +238,7 @@ class TurnResumePolicy:
         if (withdrawn := history.remove_trailing_answer()) and withdraw is not None:
             await withdraw(withdrawn)
 
-        if additional_text:
+        if note is not None:
             # Mid-turn user note: send as the continuation prompt and
             # preserve it in history.  No pop of the orphan user message
             # either — the original prompt stays, the note is appended
@@ -238,8 +249,7 @@ class TurnResumePolicy:
             # stored when the pass fails is kept by the runner.
             self.pending_continuation_token = None
             self.backend.clear_response_continuation()
-            note = _make_injected_message([additional_text], created_at, item_id=self._take_opening_item_id())
-            self.input_properties = note.additional_properties
+            self._take_opening_item_id()
             yield self.continuation_request([note])
             return
 

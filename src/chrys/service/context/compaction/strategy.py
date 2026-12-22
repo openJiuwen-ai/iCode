@@ -351,7 +351,7 @@ class UnifiedContextStrategy:
         self._active_plan: _PassPlan | None = None
         # The request as the pass in flight found it, for a note asked for as
         # an extension of it; None when that pass may not extend.
-        self._entry_request: tuple[Message, ...] | None = None
+        self._entry_request: Sequence[Message] | None = None
         self._on_context_pressure = on_context_pressure
         self._spill_quota = spill_quota
         self._spill_root = spill_root
@@ -1207,7 +1207,7 @@ class UnifiedContextStrategy:
         messages: list[Message],
         context: CompactionCallContext | None,
         usage: float,
-    ) -> tuple[Message, ...] | None:
+    ) -> Sequence[Message] | None:
         """The request as this pass found it, when its note may be asked for as an extension of it.
 
         That list is what the provider has cached: the previous request plus
@@ -1233,7 +1233,8 @@ class UnifiedContextStrategy:
             view.contents = list(message.contents)
             view.additional_properties = dict(message.additional_properties)
             views.append(view)
-        return tuple(views)
+        snapshot = tuple(views)
+        return context.replay_context(snapshot) if context.replay_context else snapshot
 
     def _trigger_tokens(self) -> int:
         """The trigger line in tokens, as the events report it."""
@@ -1295,6 +1296,13 @@ class UnifiedContextStrategy:
         if self._reminder_middleware is None:
             return None
         return self._reminder_middleware.restore_folded_reminders(messages)
+
+    def project_cached_history(self, messages: Sequence[Message]) -> Sequence[Message]:
+        """Reconstruct the pre-compaction input without consuming queued folds or changing the wire list."""
+        history = list(messages)
+        self._exclusions.reinject_cached_summaries(history)
+        self._compression.reinject_summaries(history, preview=True)
+        return history
 
     def _reset_stale_exclusions(self, messages: list[Message]) -> None:
         # ---- Step 1: Handle stale _excluded flags ----

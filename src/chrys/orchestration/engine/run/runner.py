@@ -23,6 +23,7 @@ from chrys.orchestration.engine.execution import BARE_RETRY, RetryInput
 from chrys.orchestration.engine.rollback import capture_snapshot_writer
 from chrys.orchestration.engine.run.finalizer import PostRunOutcome, TurnFinalizer, _expire_current_run_scope
 from chrys.orchestration.engine.run.prompt_content import PromptContentPreparer
+from chrys.orchestration.engine.run.resume import user_input_properties
 from chrys.orchestration.engine.run.retry import RetryCoordinator
 from chrys.orchestration.engine.run.runtime_skills import RuntimeSkillRefresher
 from chrys.orchestration.engine.run.turn_hooks import TurnHookDispatcher
@@ -374,10 +375,10 @@ class TurnRunner:
             if approval_context:
                 self._current.require_loaded().bindings.approval.set_user_messages(approval_context)
             if retry.guided:
-                # Retry guidance is user-authored MID-TURN input: a recovery
-                # checkpoint must re-create it flagged (kind-aware), or a crash
-                # during a guided retry restores unflagged guidance that opens a
-                # pseudo-turn on reload.
+                # Recovery and Stop can precede request creation. Give the new
+                # guidance its own identity before registering it as mid-turn input.
+                inputs = self._current.require_loaded().bindings.inputs
+                inputs.input_properties = user_input_properties(self._opening_item_id)
                 self._turn_state.set_current_input(additional_text, None, created_at, kind="injected")
             else:
                 # Empty-input continuation has no current input. The opener-replay
@@ -424,8 +425,7 @@ class TurnRunner:
             # The one place guidance that history has not stored is kept, so
             # the next retry sees it: stopped before it was sent, refused at
             # admission, or failed after. A note the request sent carries the
-            # reminder record it went out with (input_properties, which stays
-            # None until retry_request binds the note); one never sent has none.
+            # reminder record it went out with. Unsent guidance has only its identity.
             self._history.ensure_user_message(
                 additional_text,
                 created_at=created_at,
@@ -785,6 +785,7 @@ class TurnRunner:
                     prompt,
                     keep=keep,
                     history=loaded.bindings.backend.history_state,
+                    history_edit=self._turn_state.extension_edit,
                 )
         except ExtensionActivationError as exc:
             return exc

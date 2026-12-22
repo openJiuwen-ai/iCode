@@ -430,7 +430,7 @@
         ["wrapper", "await apply_compaction(working_messages, strategy=compaction_strategy, tokenizer=tokenizer, context=context)", "unresolved", "chrys.kernel.compaction.apply_compaction"]
       ],
       "BaseChatClient._prepare_wire_call": [
-        ["awaitable", "await delivery.owner.source.collect(plan, messages)", "unresolved"],
+        ["awaitable", "await delivery.owner.source.collect(plan, history)", "unresolved"],
         ["wrapper", "await self._prepare_messages_for_model_call([] if call_context.continuation_poll else messages, context=call_context, **compaction_overrides)", "unresolved", "chrys.kernel.client.BaseChatClient._prepare_messages_for_model_call"]
       ],
       "BaseChatClient._validate_options": [
@@ -1301,7 +1301,7 @@
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.REJECTED)", "unresolved"]
       ],
       "TurnCoordinator._settle_fresh_cleanup": [
-        ["awaitable", "await scope.withdraw(loaded.bindings.inputs.origin, inputs=cleanup.removed_item_ids)", "rollback-boundary-work"],
+        ["awaitable", "await scope.withdraw(loaded.bindings.inputs.origin, inputs=cleanup.removed_item_ids, notices=cleanup.removed_notices)", "rollback-boundary-work"],
         ["awaitable", "await self._writer.save_current_session(raise_on_error=True)", "rollback-boundary-work"],
         ["awaitable", "await self._trajectory_recorder.retire_turn(retired_turn=cleanup.retired_turn, target_turns=turn_records(self._history.state))", "rollback-boundary-work"],
         ["awaitable", "await self._bus.publish(UnansweredInputDropped(session_id=self._session.session_id, retired_previous_turn=cleanup.retired_previous_turn, removed_item_ids=cleanup.removed_item_ids, retired_turn_id=cleanup.retired_turn.turn_id if cleanup.retired_turn is not None else None))", "rollback-boundary-work"]
@@ -1573,7 +1573,7 @@
         ["awaitable", "await self._hooks.fire_before_turn(user_text, is_retry=is_retry, target_operation_id=target_operation_id)", "unresolved"]
       ],
       "TurnRunner._prepare_request_context": [
-        ["wrapper", "await prepare_extensions(loaded.conversation, loaded.bindings.inputs.origin, loaded.reminder_middleware, prompt, keep=keep, history=loaded.bindings.backend.history_state)", "unresolved", "chrys.orchestration.invoker.runtime.prepare_extensions"],
+        ["wrapper", "await prepare_extensions(loaded.conversation, loaded.bindings.inputs.origin, loaded.reminder_middleware, prompt, keep=keep, history=loaded.bindings.backend.history_state, history_edit=self._turn_state.extension_edit)", "unresolved", "chrys.orchestration.invoker.runtime.prepare_extensions"],
         ["awaitable", "await self._bus.publish(manifest.runtime_update(self._session.session_id))", "unresolved"],
         ["awaitable", "await self._bus.publish(warning)", "unresolved"],
         ["awaitable", "await self._skills.verify_managed_pins(pin)", "unresolved"],
@@ -2822,7 +2822,7 @@
       ],
       "prepare_extensions": [
         ["awaitable", "await reminder.refresh_extension_context(prompt, keep=keep)", "unresolved"],
-        ["awaitable", "await scope.activate(origin, history)", "unresolved"],
+        ["awaitable", "await scope.activate(origin, history, history_edit=history_edit)", "unresolved"],
         ["awaitable", "await reminder.refresh_extension_context(prompt, keep=keep)", "unresolved"]
       ]
     },
@@ -4897,7 +4897,7 @@
         ["awaitable", "await self.publish(InvocationContextUpdate(origin=self.origin, session_id=self.origin.session_id, agent_name=self.agent_name, extension_id=target.extension, key=target.key, version=target.version, action=placement.action, display=target.display if placement.action == 'update' else None))", "unresolved"]
       ],
       "DynamicContext._refresh": [
-        ["awaitable", "await events.request(snapshot.messages, incremental, {k: tuple(v) for k, v in states.items()})", "unresolved"]
+        ["awaitable", "await events.request(snapshot.messages, incremental, {k: tuple(v) for k, v in states.items()}, _view(snapshot.marks))", "unresolved"]
       ],
       "DynamicContext.accepted": [
         ["timeout", "async with asyncio.timeout(2)", "unresolved"],
@@ -4914,7 +4914,7 @@
         ["wrapper", "await self._invoke(bound, callback, kind(context=context, event_id=identity, history_version=self.version, **payload))", "unresolved", "chrys.service.extension_events.ExtensionEvents._invoke"]
       ],
       "ExtensionEvents._flush_changes": [
-        ["wrapper", "await self.change('withdraw', withdrawn)", "unresolved", "chrys.service.extension_events.ExtensionEvents.change"],
+        ["wrapper", "await self.change('withdraw', withdrawn, notices=notices)", "unresolved", "chrys.service.extension_events.ExtensionEvents.change"],
         ["wrapper", "await self.change('retry', ids)", "unresolved", "chrys.service.extension_events.ExtensionEvents.change"]
       ],
       "ExtensionEvents._invoke": [
@@ -4930,13 +4930,13 @@
         ["wrapper", "await self.input(key, message.text or '', source, injected=bool(props.get(HistoryMarkerKind.INJECTED_KEY)), typed=typed)", "unresolved", "chrys.service.extension_events.ExtensionEvents.input"]
       ],
       "ExtensionEvents.change": [
-        ["wrapper", "await self._emit(HistoryChange, reason=reason, invalidated_ids=ids, reset=reset)", "unresolved", "chrys.service.extension_events.ExtensionEvents._emit"]
+        ["wrapper", "await self._emit(HistoryChange, reason=reason, invalidated_ids=ids, reset=reset, removed_hook_notices=tuple((HookNotice(n) for n in notices)))", "unresolved", "chrys.service.extension_events.ExtensionEvents._emit"]
       ],
       "ExtensionEvents.completed": [
         ["wrapper", "await self._emit(ObservedResult, call=pending.proposal if pending else _proposal(call), executed_arguments=pending.executed_arguments if pending else None, text=_text(result), status=status, truncated=truncated, withheld=withheld, exit_code=code if code is not None else shell_exit_code_from_metadata(metadata), kind=kind, target_binding_id=target)", "unresolved", "chrys.service.extension_events.ExtensionEvents._emit"]
       ],
       "ExtensionEvents.flush_changes": [
-        ["wrapper", "await deliver_accepted(self._flush_changes(withdrawn))", "unresolved", "chrys.kernel.observation.deliver_accepted"]
+        ["wrapper", "await deliver_accepted(self._flush_changes(withdrawn, notices))", "unresolved", "chrys.kernel.observation.deliver_accepted"]
       ],
       "ExtensionEvents.input": [
         ["wrapper", "await self._emit(UserInput, event_id=key, text=text, source=source, injected=injected, typed_text=typed)", "unresolved", "chrys.service.extension_events.ExtensionEvents._emit"]
@@ -4956,7 +4956,7 @@
       ],
       "ExtensionEvents.restore": [
         ["wrapper", "await self.change('rebuild', reset=True)", "unresolved", "chrys.service.extension_events.ExtensionEvents.change"],
-        ["wrapper", "await self.change('restore', self.history.drain_withdrawals())", "unresolved", "chrys.service.extension_events.ExtensionEvents.change"]
+        ["wrapper", "await self.change('restore', self.history.drain_withdrawals(), notices=self.history.drain_notices())", "unresolved", "chrys.service.extension_events.ExtensionEvents.change"]
       ],
       "ExtensionEvents.settle_pending": [
         ["wrapper", "await deliver_accepted(self._settle_pending())", "unresolved", "chrys.kernel.observation.deliver_accepted"]

@@ -57,10 +57,10 @@ async def before(event):
 '''
 
 
-def _install(tmp_path: Path, *, module: str = _MODULE) -> Path:
+def _install(tmp_path: Path, *, module: str = _MODULE, manifest: str = _MANIFEST) -> Path:
     package = tmp_path / "package"
     (package / "checks").mkdir(parents=True)
-    (package / "icode.plugin.yaml").write_text(_MANIFEST, encoding="utf-8")
+    (package / "icode.plugin.yaml").write_text(manifest, encoding="utf-8")
     (package / "check.md").write_text("Use lint_check.", encoding="utf-8")
     (package / "checks/__init__.py").write_text(module, encoding="utf-8")
     (package / "checks/helper.py").write_text('label="checked"', encoding="utf-8")
@@ -164,6 +164,69 @@ async def test_managed_extension_and_shortcut(tmp_path: Path) -> None:
         await assemble_extensions(build, [], taken=["lint_check"], managed=entries)
     with pytest.raises(ValueError, match="Restart"):
         await prepare_extensions([replace(item, revision="another")], str(tmp_path))
+
+
+async def test_bundle_observes_catalog_and_hook_withdrawal_through_existing_callbacks(tmp_path: Path) -> None:
+    from chrys.foundation.models.invocations import current_invocation_origin
+    from chrys.kernel import AgentSession, Message
+    from chrys.kernel.context_delivery import ContextDelivery
+    from chrys.service.agent_middleware.system_reminder import recorded_hook_notices
+    from chrys.service.extension_context import DynamicContext
+    from tests.support.reminder_calls import enrich_call
+    from tests.support.reminder_stack import reminder_pair
+
+    module = (
+        _MODULE
+        + """
+from chrys.extensions import ContextUpdate, withdraw
+seen = set()
+
+@extension.on_history_change
+async def changed(event):
+    if event.reset:
+        seen.clear()
+    seen.difference_update(event.removed_hook_notices)
+
+@extension.before_model
+async def observe(request):
+    view = request.visible_context
+    seen.update(view.hook_notices)
+    if not seen:
+        return withdraw("pending")
+    if view.has_catalog("skills"):
+        return ContextUpdate("pending", "check pending")
+"""
+    )
+    manifest = _MANIFEST.replace("[on_user_input]", "[on_user_input, before_model, on_history_change]")
+    _install(tmp_path, module=module, manifest=manifest)
+    entries = read_catalog(tmp_path).extensions["chat:Code"]
+    await prepare_extensions(entries, str(tmp_path))
+    build = ToolBuild(ToolsConfig(), "Code", SessionEnvironment(str(tmp_path), get_platform()), Settings())
+    parts = await assemble_extensions(build, [], taken=[], managed=entries)
+    scope = parts.new_scope(list(parts.tools))
+    origin = InvocationOrigin("turn", "s", "turn", None)
+
+    async def publish(event):
+        pytest.fail("preparation cannot publish")
+
+    session = AgentSession()
+    delivery = session.context_delivery = ContextDelivery()
+    plan = delivery.begin(session, False, None).prepare({}, len)
+    mw, _ = reminder_pair(runtime=None, skill_catalog_provider=lambda: "private catalog")
+    mw.prepare_turn()
+    mw.queue_hook_reminders(["private hook"])
+    opener = Message("user", ["first"])
+    try:
+        with current_invocation_origin.set(origin):
+            await scope.activate(origin)
+            source = DynamicContext(scope.events, origin, publish)
+            initial = await source.collect(plan, await enrich_call(mw, [opener]))
+            assert initial.result.targets[0].text == "check pending"
+            await scope.withdraw(origin, notices=recorded_hook_notices([opener]))
+            changed = await source.collect(initial, [Message("user", ["next"])])
+            assert changed.result.targets[0].text is None
+    finally:
+        await scope.aclose()
 
 
 async def test_binding_identity_survives_settings_changes_but_grant_does_not(tmp_path: Path) -> None:

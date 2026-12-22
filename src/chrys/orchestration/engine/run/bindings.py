@@ -115,6 +115,7 @@ if TYPE_CHECKING:
     from chrys.kernel import AgentResponse, ChatResponse, LoopRecorder, Message
     from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolHooks
     from chrys.service.agent_middleware.injection import InjectionMiddleware, QueuedInjection
+    from chrys.service.agent_middleware.reminders.skills import SkillReferenceReminder
     from chrys.service.context.compaction import UnifiedContextStrategy
     from chrys.service.context.compaction.strategy import CompactionRetrySnapshot
     from chrys.service.hooks.manager import HookManager
@@ -1002,7 +1003,7 @@ class TurnBindings:
         text: str,
         created_at: datetime | str | None = None,
         injection_id: str | None = None,
-        reminders: tuple[str, ...] = (),
+        reminders: tuple[str | SkillReferenceReminder, ...] = (),
         preparation: PreparationTrace | None = None,
         target_turn_id: str | None = None,
     ) -> QueuedInjection:

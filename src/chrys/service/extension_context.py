@@ -6,18 +6,30 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from chrys.extensions import ContextState, ContextUpdate, RequestMessage, RequestResult
+from chrys.extensions import (
+    Catalog,
+    ContextItem,
+    ContextState,
+    ContextUpdate,
+    ContextView,
+    HistorySummary,
+    HookNotice,
+    RequestMessage,
+    RequestResult,
+)
 from chrys.foundation.events.types import InvocationContextUpdate
 from chrys.foundation.models.approval_evidence import read_content_provenance
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.trajectory.metadata import read_analytics_item_id, read_operation_id
 from chrys.kernel.compaction import included_messages
+from chrys.kernel.context_marks import InputMark, input_marks
 from chrys.kernel.context_plan import ContextPlan, Key, Target
 from chrys.kernel.evidence import message_source
+from chrys.service.agent_middleware.system_reminder import observe_hook_notices
 from chrys.service.extension_events import HostedProjection, _proposal, _text, hosted_status, request_result_facts
 
 if TYPE_CHECKING:
@@ -107,13 +119,33 @@ def _snapshot(
     return RequestMessage(message.role, source, "".join(text), tuple(calls), tuple(results))
 
 
+def _view(marks: tuple[InputMark, ...]) -> ContextView:
+    items: list[ContextItem] = []
+    reason = None
+    for mark in marks:
+        if mark.kind in ("unknown_prefix", "legacy_reminders"):
+            if reason != "unknown_prefix":
+                reason = mark.kind
+        elif mark.kind == "catalog":
+            items.append(Catalog(mark.value))
+        elif mark.kind == "hook":
+            items.append(HookNotice(mark.value))
+        else:
+            items.append(HistorySummary(mark.kind))
+    return ContextView(tuple(items), incomplete_reason=reason)
+
+
 @dataclass(frozen=True, slots=True)
 class _RequestSnapshot:
     ids: tuple[str | None, ...]
     messages: tuple[RequestMessage, ...]
+    marks: tuple[InputMark, ...]
+    extends_previous: bool = field(compare=False)
 
     @classmethod
-    def capture(cls, messages: Sequence[Message], previous: _RequestSnapshot | None) -> _RequestSnapshot:
+    def capture(
+        cls, messages: Sequence[Message], previous: _RequestSnapshot | None, prefix: tuple[InputMark, ...] = ()
+    ) -> _RequestSnapshot:
         # A retry can mutate messages in place. Compare the detached SDK values,
         # retaining only one copy of the unchanged prefix and its item IDs.
         ids: list[str | None] = []
@@ -121,20 +153,37 @@ class _RequestSnapshot:
         visible = included_messages(messages)
         hosted = HostedProjection(visible)
         seen_operations: set[str] = set()
+        extends_previous = False
+        mark_start = 0
+        last_item_end = 0
         for position, message in enumerate(visible):
             item = _snapshot(message, position, hosted, seen_operations)
             if item is None:
                 continue
             index = len(items)
-            if previous and index < len(previous.messages) and item == previous.messages[index]:
+            if previous and index == len(previous.messages):
+                # Hidden summaries can follow the last old SDK message. The
+                # old marks must be complete before the new SDK message, and
+                # no new mark may have appeared on the old messages themselves.
+                before = input_marks(visible[:last_item_end], prefix)
+                prefix = input_marks(visible[last_item_end:position], before) if last_item_end < position else before
+                mark_start = position
+                extends_previous = (
+                    tuple(ids) == previous.ids
+                    and tuple(items) == previous.messages
+                    and len(before) <= len(previous.marks)
+                    and prefix[: len(previous.marks)] == previous.marks
+                    # Image-only inputs also lack an SDK message. A new Hook
+                    # on such an input changes the prefix just like one on text.
+                    and all(mark.kind in ("history_fold", "tool_group") for mark in prefix[len(previous.marks) :])
+                )
+            elif previous and index < len(previous.messages) and item == previous.messages[index]:
                 item = previous.messages[index]
             ids.append(read_analytics_item_id(message.additional_properties))
             items.append(item)
-        return cls(tuple(ids), tuple(items))
-
-    def extends(self, previous: _RequestSnapshot) -> bool:
-        size = len(previous.messages)
-        return self.ids[:size] == previous.ids and self.messages[:size] == previous.messages
+            last_item_end = position + 1
+        tail = visible[mark_start:] if mark_start else visible
+        return cls(tuple(ids), tuple(items), input_marks(tail, prefix), extends_previous)
 
 
 class DynamicContext:
@@ -196,7 +245,7 @@ class DynamicContext:
     ) -> None:
         incremental = plan.handle.is_continuation
         previous = self._previous if incremental == self._incremental else None
-        snapshot = _RequestSnapshot.capture(messages, previous)
+        snapshot = _RequestSnapshot.capture(messages, previous, plan.remote.marks)
         # A transparent retry can recover a producer skipped while its reset was pending.
         ready = self._scopes.keys() - events.pending_resets
         needed = ready
@@ -204,7 +253,7 @@ class DynamicContext:
             needed = ready - self._collected
             if not needed:
                 return
-        elif previous is None or not snapshot.extends(previous):
+        elif not snapshot.extends_previous:
             self._staged.clear()
 
         visible = {p.target.identity: p for p in plan.visible(messages)}
@@ -218,7 +267,11 @@ class DynamicContext:
                 placement and placement.confirmed and placement.target == target and placement.action != "invalidate"
             )
             states[target.extension].append(ContextState(target.key, target.version, target.text, shown, confirmed))
-        values = await events.request(snapshot.messages, incremental, {k: tuple(v) for k, v in states.items()})
+        if needed and any(mark.kind == "hook" for mark in snapshot.marks):
+            observe_hook_notices(messages)
+        values = await events.request(
+            snapshot.messages, incremental, {k: tuple(v) for k, v in states.items()}, _view(snapshot.marks)
+        )
         for extension, value in values:
             if value is None:
                 continue

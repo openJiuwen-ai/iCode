@@ -14,7 +14,7 @@ from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
 
 from chrys.kernel import AgentSession, ChatMiddlewareLayer, Content, Message, compaction, tool
-from chrys.kernel.context_delivery import ContextDelivery, Ledger
+from chrys.kernel.context_delivery import ContextDelivery, ContextReplay, Ledger
 from chrys.kernel.exceptions import ChatClientException
 from chrys.orchestration.invoker.attempts import HistoryRollback
 from chrys.service.context.compaction.strategy import UnifiedContextStrategy
@@ -867,7 +867,97 @@ async def test_body_limit_excludes_message_overhead(size):
     assert (text in str(sent)) == (size <= 4000)
 
 
-async def test_reappearing_tool_batch_cannot_revive_withdrawn_target():
+@pytest.mark.parametrize("action", ["update", "invalidate"])
+async def test_summary_cannot_revive_an_update_when_a_retained_correction_is_folded(action):
+    session, delivery = _session()
+    raw = [_user("go")]
+    await _send(session, raw)
+    raw.extend(
+        [
+            Message("assistant", [Content.from_function_call("a", "echo", arguments={"text": "A"})]),
+            Message("tool", [Content.from_function_result("a", result="OK")]),
+        ]
+    )
+    delivery.budget = 460
+    delivery.stage(KEY, "correct-B" * (320 if action == "invalidate" else 1))
+    reply = Script().started().text(0, "msg_1", "part").breaks_off().reply()
+    async with responses_client(reply) as (client, _):
+        run = InvariantCheckedToolLoopLayer(ChatMiddlewareLayer(client)).get_response(
+            raw, stream=True, options={"store": False}, client_kwargs={"session": session}
+        )
+        with pytest.raises(ChatClientException, match="Connection"):
+            async for _ in run:
+                pass
+    assert delivery.finish_interrupted(session, retained=True)
+    first, correction = Ledger.load(session.state["chrys_history"]).placements
+    assert first.confirmed and not correction.confirmed and correction.action == action
+
+    for message in raw[1:]:
+        compaction.set_excluded(message, excluded=True, reason="budget_tool_removal")
+    raw.append(_user("next"))
+    UnifiedContextStrategy(max_context_tokens=8192)._reset_stale_exclusions(raw)
+    visible = tuple(compaction.project_included_messages(raw))
+    plan = delivery.begin(session, False, None).prepare({}, len)
+    assert ContextReplay.capture(plan, visible) is None
+    main, _ = plan.project(visible)
+    assert main.replay == (first,)
+    assert [p.action for p in main.additions] == [action]
+
+
+async def test_reactivated_target_cannot_replay_a_retired_version_in_a_summary():
+    session, delivery = _session()
+    raw = [_user("go")]
+    await _send(session, raw)
+    # Activation without a usable snapshot retires v1 before the producer
+    # publishes v3. The side call cannot send the missing correction itself.
+    Ledger.withdraw(session.state["chrys_history"], {KEY[1]})
+    delivery.stage(KEY, "fresh")
+    plan = delivery.begin(session, False, None).prepare({}, len)
+    assert ContextReplay.capture(plan, tuple(raw)) is None
+    main = await _send(session, raw)
+    assert "fresh" in str(main[-1])
+
+
+class _FoldToolBatch:
+    async def __call__(self, messages, context):
+        for msg in messages[1:3]:
+            compaction.set_excluded(msg, excluded=True, reason="fold")
+        return True
+
+
+async def test_summary_rejects_a_restored_update_superseded_by_a_deferred_target():
+    session, delivery = _session()
+    raw = [
+        _user("go"),
+        Message("assistant", [Content.from_function_call("a", "echo", arguments={"text": "A"})]),
+        Message("tool", [Content.from_function_result("a", result="OK")]),
+    ]
+    assert "fail-A" in str((await _send(session, raw))[-1])
+    raw.append(_user("follow-up"))
+    delivery.budget = 460
+    delivery.stage(KEY, "correction" * 340)
+    # While the replacement is only staged, the last committed prefix is valid.
+    plan = delivery.begin(session, False, None).prepare({}, len)
+    assert isinstance(ContextReplay.capture(plan, tuple(raw)), ContextReplay)
+
+    folded = await _send(session, raw, strategy=_FoldToolBatch())
+    assert "fail-A" not in str(folded)
+    ledger = Ledger.load(session.state["chrys_history"])
+    assert [t.version for t in ledger.targets] == [2]
+    assert [p.target.version for p in ledger.placements] == [1]
+
+    # The previous request committed v2 but could not afford to deliver it.
+    raw.append(_user("next"))
+    strategy = UnifiedContextStrategy(max_context_tokens=8192)
+    strategy._reset_stale_exclusions(raw)
+    plan = delivery.begin(session, False, None).prepare({}, len)
+    assert ContextReplay.capture(plan, tuple(raw)) is None
+    restored = await _send(session, raw, strategy=strategy)
+    assert 'action="invalidate"' in str(restored[-1])
+
+
+@pytest.mark.parametrize("replacement", [None, "correct-C"])
+async def test_reappearing_tool_batch_cannot_revive_stale_target(replacement):
     session, delivery = _session()
     raw = [_user("go")]
     await _send(session, raw)
@@ -880,19 +970,23 @@ async def test_reappearing_tool_batch_cannot_revive_withdrawn_target():
     delivery.stage(KEY, "fail-B")
     await _send(session, raw)
 
-    class Fold:
-        async def __call__(self, messages, context):
-            for msg in messages[1:]:
-                compaction.set_excluded(msg, excluded=True, reason="fold")
-            return True
-
-    delivery.stage(KEY, None)
-    folded = await _send(session, raw, strategy=Fold())
-    assert 'action="withdraw"' in str(folded[-1])
+    delivery.stage(KEY, replacement)
+    folded = await _send(session, raw, strategy=_FoldToolBatch())
+    expected = replacement or 'action="withdraw"'
+    assert expected in str(folded[-1])
     raw.append(_user("next"))
+
+    # A restored tool slot follows the newer user slot on the wire. Only the main
+    # request can append a correction. A read-only side call must use the slice.
+    from copy import deepcopy
+
+    snapshot = deepcopy(raw)
+    UnifiedContextStrategy(max_context_tokens=8192)._reset_stale_exclusions(snapshot)
+    plan = delivery.begin(session, False, None).prepare({}, len)
+    assert ContextReplay.capture(plan, tuple(snapshot)) is None
     restored = await _send(session, raw, strategy=UnifiedContextStrategy(max_context_tokens=8192))
     assert "fail-B" in str(restored)
-    assert 'action="withdraw"' in str(restored[-1])
+    assert expected in str(restored[-1])
     assert await _send(session, raw) == restored
 
 
