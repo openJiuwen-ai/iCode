@@ -46,6 +46,16 @@ class SkillsSource:
     def __init__(self, provider: Callable[[], str | None] | None) -> None:
         self._provider = provider
 
+    @classmethod
+    def has_directory(cls, text: str) -> bool:
+        """Older sessions replay the original empty catalog verbatim."""
+        legacy = (
+            "<available_skills>\n"
+            "  <none>No runtime skills are available for the current agent and workspace.</none>\n"
+            "</available_skills>"
+        )
+        return text != cls.withdrawn and text != legacy
+
     def snapshot(self) -> str | None:
         """The latest runtime skill catalog; None without a provider or when it failed."""
         if self._provider is None:

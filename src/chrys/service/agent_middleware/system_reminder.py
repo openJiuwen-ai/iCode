@@ -188,9 +188,10 @@ class _ReminderItem:
 
     def origin(self) -> InputMark | None:
         if self.kind == "catalog":
-            for source in (SkillsSource, McpSource):
-                if self.name == source.name and self.text != source.withdrawn:
-                    return InputMark("catalog", source.name)
+            if self.name == SkillsSource.name and SkillsSource.has_directory(self.text):
+                return InputMark("catalog", SkillsSource.name)
+            if self.name == McpSource.name and self.text != McpSource.withdrawn:
+                return InputMark("catalog", McpSource.name)
         if self.legacy_event:
             return InputMark("legacy_reminders")
         return InputMark("hook", self.notice_id) if self.notice_id else None

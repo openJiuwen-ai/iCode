@@ -18,7 +18,7 @@ from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY
 from chrys.kernel import EXCLUDED_KEY, AgentSession, Content, Message
 from chrys.kernel.context_delivery import ContextDelivery, ContextPrefix
 from chrys.kernel.context_marks import input_marks
-from chrys.service.agent_middleware.reminders.skills import SkillReferenceReminder
+from chrys.service.agent_middleware.reminders.skills import SkillReferenceReminder, SkillsSource
 from chrys.service.context.compaction.summaries import _make_summary_message
 from chrys.service.extension_context import DynamicContext, _RequestSnapshot, _view
 from chrys.service.session.history import SessionHistoryManager
@@ -127,9 +127,26 @@ async def test_catalog_withdrawal_only_has_a_directory_when_its_old_body_is_visi
     directory = None
     mw.prepare_turn()
     current = await enrich_call(mw, [opener, Message("assistant", ["done"]), Message("user", ["two"])])
-    assert "No runtime skills" in current[-1].text
+    assert SkillsSource.withdrawn in current[-1].text
     assert _view(input_marks(current)).has_catalog("skills")
     assert _view(input_marks(current[-1:])).has_catalog("skills") is False
+
+
+async def test_saved_empty_skill_catalog_replays_verbatim_without_claiming_a_directory():
+    legacy = (
+        "<available_skills>\n"
+        "  <none>No runtime skills are available for the current agent and workspace.</none>\n"
+        "</available_skills>"
+    )
+    opener = Message("user", ["one"])
+    opener.additional_properties[HistoryMarkerKind.SYSTEM_REMINDERS_KEY] = [
+        {"kind": "catalog", "name": "skills", "text": legacy}
+    ]
+    mw, _ = reminder_pair(runtime=None, skill_catalog_provider=lambda: SkillsSource.withdrawn)
+    mw.prepare_turn()
+    current = await enrich_call(mw, [opener, Message("assistant", ["done"]), Message("user", ["two"])])
+    assert legacy in current[0].text
+    assert _view(input_marks(current)).has_catalog("skills") is False
 
 
 async def test_unmarked_event_in_old_record_cannot_establish_absence():
