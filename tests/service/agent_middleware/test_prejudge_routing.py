@@ -978,6 +978,26 @@ async def test_standalone_argument_after_redirect_preserves_auto_approval(monkey
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("argv", ["bash ./build.sh", "env LC_ALL=C bash ./build.sh"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{} >log --release 2>&1",
+        "{} >log 2>&1 --release",
+        "{} --release >log 2>&1",
+        "{} >log --release",
+        "true && {} >log --release 2>&1",
+    ],
+)
+async def test_script_arguments_among_redirects_preserve_auto_approval(monkeypatch, caplog, mode, argv, template):
+    command = template.format(argv)
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, argv.split()[0], "clear", clear_reason="redirected_statement"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
 @pytest.mark.parametrize("argv", ["command -v git", "bash ./build.sh", "env LC_ALL=C grep -q ready build.sh"])
 @pytest.mark.parametrize("gap", [" ", "\n  ", " # check\n  "])
 @pytest.mark.parametrize(
@@ -1066,6 +1086,9 @@ async def test_partial_ast_defers_compounds_to_ordinary_review(
         pytest.param("true && bash 0</dev/null extra", "bash", None, id="list-stdin-trailing-word"),
         pytest.param("false || command -v git 2> 0</dev/null", "command", None, id="list-missing-file-target"),
         pytest.param("bash 2>&- extra", "bash", None, id="shell-after-close"),
+        pytest.param("bash >log extra 2>&1", "bash", None, id="shell-between-redirects"),
+        pytest.param("bash >log 2>&1 extra", "bash", None, id="shell-after-redirects"),
+        pytest.param("bash ./build.sh 2> 0</dev/null extra", "bash", None, id="missing-target-before-extra"),
         pytest.param("bash -e 2>&- extra", "bash", None, id="shell-option-after-close"),
         pytest.param("true && ! command -v git >log extra", "command", None, id="negated-list-extra-word"),
         pytest.param("if command -v git 2> 0</dev/null; then echo ok; fi", "command", None, id="missing-file-target"),

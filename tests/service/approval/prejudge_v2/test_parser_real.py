@@ -48,7 +48,7 @@ def test_rule_matches_are_grouped_by_command_node():
         ("cat 0 </dev/null", (CommandMatch((0, 5), ("zero",)),)),
         ("! cat 0</dev/null", (CommandMatch((2, 5), ("plain",)),)),
         ("cat 0</dev/null extra", ()),
-        ("cat >log 0 </dev/null", ()),
+        ("cat >log 0 </dev/null", (CommandMatch((0, len("cat >log 0")), ("zero",)),)),
     ],
 )
 def test_shadow_exact_match_distinguishes_descriptors_from_arguments(command, expected):
@@ -112,7 +112,9 @@ def test_shadow_exact_match_for_final_list_command(prefix, suffix, expected):
         ('2>&1 >"$log"', ("cat",)),
         (">log extra", ("cat", "extra")),
         (">log 'two words'", ("cat", "two words")),
-        (">log extra 2>&1", None),
+        (">log extra 2>&1", ("cat", "extra")),
+        (">log 2>&1 extra", ("cat", "extra")),
+        ('>"$log" extra 2>&1', None),
         ('>"$log" extra', None),
         ("2>&- extra", ("cat", "extra")),
     ],
@@ -133,7 +135,8 @@ def test_redirect_target_is_not_argv(monkeypatch, redirects, expected_argv):
     if expected_argv == ("cat",):
         assert result.matches == (CommandMatch((0, 3), ("plain",)),)
     elif expected_argv == ("cat", "extra"):
-        assert result.matches == (CommandMatch((0, len(command)), ("extra",)),)
+        end = command.index("extra") + len("extra")
+        assert result.matches == (CommandMatch((0, end), ("extra",)),)
     else:
         assert not result.matches
 

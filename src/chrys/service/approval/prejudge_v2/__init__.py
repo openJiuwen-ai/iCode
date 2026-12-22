@@ -506,8 +506,8 @@ def _command_suffix(node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc])
         trailing.extend(arguments)
         literal &= target_literal
     if trailing:
-        # Only the final simple command owns words interleaved with its redirects.
-        standalone = node.type == "command" and parent.parent.type == "program" and len(redirects) == 1
+        # Verified file redirects preserve the order of interleaved command arguments.
+        standalone = node.type == "command" and parent.parent.type == "program"
         final_command = node.type == "list" and node.children[-1].type == "command"
         return None, trailing if literal and (standalone or final_command) else None
     return (redirects[-1].end_byte if literal else None), []
