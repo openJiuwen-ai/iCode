@@ -81,9 +81,9 @@ async def test_appending_a_message_with_new_marks_extends_the_pending_request():
     expanded = await enrich_call(mw, [first, Message("user", ["two"])])
     appended = _RequestSnapshot.capture(expanded, initial)
     assert len(_view(appended.marks).hook_notices) == 2
-    assert appended.extends(initial, expanded)
+    assert appended.extends_previous
     expanded[0].additional_properties[EXCLUDED_KEY] = True
-    assert not _RequestSnapshot.capture(expanded, appended).extends(appended, expanded)
+    assert not _RequestSnapshot.capture(expanded, appended).extends_previous
     assert _view(input_marks(expanded)).hook_notices == _view(appended.marks).hook_notices[1:]
 
 
@@ -97,7 +97,7 @@ async def test_new_marks_on_the_old_opener_invalidate_pending_updates_even_when_
     await enrich_call(mw, [opener])
     expanded = await enrich_call(mw, [opener, Message("assistant", ["done"]), Message("user", ["two"])])
     assert _view(input_marks(expanded[:1])).hook_notices
-    assert not _RequestSnapshot.capture(expanded, initial).extends(initial, expanded)
+    assert not _RequestSnapshot.capture(expanded, initial).extends_previous
 
 
 async def test_catalog_withdrawal_only_has_a_directory_when_its_old_body_is_visible():
@@ -150,6 +150,55 @@ async def inspect_request(request):
 async def changed(event):
     changes.append(event)
 """
+
+
+async def test_retry_after_hiding_duplicate_summary_keeps_one_time_update(tmp_path, monkeypatch):
+    install_file_extension(
+        monkeypatch,
+        "retry_view",
+        """from chrys.extensions import ContextUpdate, Extension
+extension = Extension()
+requests = []
+@extension.before_model
+async def update(request):
+    requests.append(request)
+    if len(requests) == 1:
+        return ContextUpdate("status", "one-time update")
+""",
+    )
+    parts = await assemble_extensions(extension_build(tmp_path), ["retry_view"], taken=[])
+    scope = parts.new_scope([])
+    origin = InvocationOrigin("turn", "session", "turn", None)
+    await scope.activate(origin)
+    observer = sys.modules["_chrys_extension_retry_view"]
+
+    async def publish(event):
+        pytest.fail("unconfirmed updates must not publish")
+
+    source = DynamicContext(scope.events, origin, publish)
+    plan = ContextDelivery().begin(AgentSession(), False, None).prepare({}, len)
+    first = _make_summary_message("summary A", "s1", ["a"], "g1")
+    second = _make_summary_message("summary B", "s2", ["b"], "g2")
+    opener = Message("user", ["go"])
+    try:
+        with current_invocation_origin.set(origin):
+            original = await source.collect(plan, [first, second, opener])
+            assert original.result.targets[0].text == "one-time update"
+            first.additional_properties[EXCLUDED_KEY] = True
+            retry = await source.collect(plan, [first, second, opener])
+            assert len(observer.requests) == 1
+            assert retry.result.targets == original.result.targets
+
+            mw, _ = reminder_pair(runtime=None)
+            mw.prepare_turn()
+            mw.queue_hook_reminders(["new"])
+            extra = await enrich_call(mw, [Message("user", ["next"])])
+            appended = await source.collect(plan, [second, opener, *extra])
+            assert len(observer.requests) == 2
+            assert observer.requests[-1].visible_context.hook_notices
+            assert appended.result.targets == original.result.targets
+    finally:
+        await scope.aclose()
 
 
 async def test_hidden_input_change_refreshes_view_and_only_a_withdrawal_removes_the_notice(tmp_path, monkeypatch):

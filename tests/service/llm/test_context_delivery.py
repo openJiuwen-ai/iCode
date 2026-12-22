@@ -867,6 +867,43 @@ async def test_body_limit_excludes_message_overhead(size):
     assert (text in str(sent)) == (size <= 4000)
 
 
+@pytest.mark.parametrize("action", ["update", "invalidate"])
+async def test_summary_cannot_revive_an_update_when_a_retained_correction_is_folded(action):
+    session, delivery = _session()
+    raw = [_user("go")]
+    await _send(session, raw)
+    raw.extend(
+        [
+            Message("assistant", [Content.from_function_call("a", "echo", arguments={"text": "A"})]),
+            Message("tool", [Content.from_function_result("a", result="OK")]),
+        ]
+    )
+    delivery.budget = 460
+    delivery.stage(KEY, "correct-B" * (320 if action == "invalidate" else 1))
+    reply = Script().started().text(0, "msg_1", "part").breaks_off().reply()
+    async with responses_client(reply) as (client, _):
+        run = InvariantCheckedToolLoopLayer(ChatMiddlewareLayer(client)).get_response(
+            raw, stream=True, options={"store": False}, client_kwargs={"session": session}
+        )
+        with pytest.raises(ChatClientException, match="Connection"):
+            async for _ in run:
+                pass
+    assert delivery.finish_interrupted(session, retained=True)
+    first, correction = Ledger.load(session.state["chrys_history"]).placements
+    assert first.confirmed and not correction.confirmed and correction.action == action
+
+    for message in raw[1:]:
+        compaction.set_excluded(message, excluded=True, reason="budget_tool_removal")
+    raw.append(_user("next"))
+    UnifiedContextStrategy(max_context_tokens=8192)._reset_stale_exclusions(raw)
+    visible = tuple(compaction.project_included_messages(raw))
+    plan = delivery.begin(session, False, None).prepare({}, len)
+    assert ContextReplay.capture(plan, visible) is None
+    main, _ = plan.project(visible)
+    assert main.replay == (first,)
+    assert [p.action for p in main.additions] == [action]
+
+
 async def test_reactivated_target_cannot_replay_a_retired_version_in_a_summary():
     session, delivery = _session()
     raw = [_user("go")]

@@ -396,15 +396,16 @@ class ContextPlan:
         if self.handle.is_continuation or any(not p.confirmed for p in local):
             raise ValueError("Unconfirmed context prefix")
         active = {p.target.identity: p for p in local}
-        # A restored tool group can put an older version after its replacement.
-        # Only the main request can append a correction to that stale prefix.
-        latest = {p.target.identity: p.rendered for p in self.result.placements if p.confirmed}
-        if any(p.rendered != latest[key] for key, p in active.items()):
-            raise ValueError("Stale context replay")
+        # A fold can hide a retained correction (even one from a partial
+        # response), or restore an older version after it. Only the main
+        # request can append a correction to a stale prefix.
+        latest = {p.target.identity: p.rendered for p in self.result.placements}
         # A single staged successor may still be pending. A version gap can
         # hide a withdrawal followed by immediate reactivation of the key.
         live = {t.identity: t.version for t in self.result.targets if t.text is not None}
         for key, placement in active.items():
+            if placement.rendered != latest[key]:
+                raise ValueError("Stale context replay")
             version = placement.target.version
             if placement.action == "update" and live.get(key) not in (version, version + 1):
                 raise ValueError("Context withdrawal pending")

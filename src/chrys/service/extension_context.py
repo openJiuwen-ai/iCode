@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from chrys.extensions import (
@@ -139,7 +139,7 @@ class _RequestSnapshot:
     ids: tuple[str | None, ...]
     messages: tuple[RequestMessage, ...]
     marks: tuple[InputMark, ...]
-    input_size: int
+    extends_previous: bool = field(compare=False)
 
     @classmethod
     def capture(
@@ -152,31 +152,28 @@ class _RequestSnapshot:
         visible = included_messages(messages)
         hosted = HostedProjection(visible)
         seen_operations: set[str] = set()
+        extends_previous = False
+        mark_start = 0
         for position, message in enumerate(visible):
             item = _snapshot(message, position, hosted, seen_operations)
             if item is None:
                 continue
             index = len(items)
-            if previous and index < len(previous.messages) and item == previous.messages[index]:
+            if previous and index == len(previous.messages):
+                # Check marks up to the first new SDK message. Counting raw
+                # messages would make a hidden duplicate summary look like an
+                # edit, or mistake a late reminder on the opener for an append.
+                prefix = input_marks(visible[:position], prefix)
+                mark_start = position
+                extends_previous = (
+                    tuple(ids) == previous.ids and tuple(items) == previous.messages and prefix == previous.marks
+                )
+            elif previous and index < len(previous.messages) and item == previous.messages[index]:
                 item = previous.messages[index]
             ids.append(read_analytics_item_id(message.additional_properties))
             items.append(item)
-        return cls(tuple(ids), tuple(items), input_marks(visible, prefix), len(visible))
-
-    def extends(
-        self, previous: _RequestSnapshot, messages: Sequence[Message], prefix: tuple[InputMark, ...] = ()
-    ) -> bool:
-        size = len(previous.messages)
-        if len(self.messages) <= size:
-            return self == previous
-        # A late reminder on an old opener can look like a new mark on an
-        # appended message. Check the original input boundary, including
-        # host messages omitted from the SDK transcript.
-        return (
-            self.ids[:size] == previous.ids
-            and self.messages[:size] == previous.messages
-            and input_marks(included_messages(messages)[: previous.input_size], prefix) == previous.marks
-        )
+        tail = visible[mark_start:] if mark_start else visible
+        return cls(tuple(ids), tuple(items), input_marks(tail, prefix), extends_previous)
 
 
 class DynamicContext:
@@ -246,7 +243,7 @@ class DynamicContext:
             needed = ready - self._collected
             if not needed:
                 return
-        elif previous is None or not snapshot.extends(previous, messages, plan.remote.marks):
+        elif not snapshot.extends_previous:
             self._staged.clear()
 
         visible = {p.target.identity: p for p in plan.visible(messages)}
