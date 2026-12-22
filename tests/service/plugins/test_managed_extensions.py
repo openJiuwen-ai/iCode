@@ -170,7 +170,7 @@ async def test_bundle_observes_catalog_and_hook_withdrawal_through_existing_call
     from chrys.foundation.models.invocations import current_invocation_origin
     from chrys.kernel import AgentSession, Message
     from chrys.kernel.context_delivery import ContextDelivery
-    from chrys.service.agent_middleware.system_reminder import recorded_hook_notices
+    from chrys.service.agent_middleware.reminders.hook_notices import recorded_hook_notices
     from chrys.service.extension_context import DynamicContext
     from tests.support.reminder_calls import enrich_call
     from tests.support.reminder_stack import reminder_pair

@@ -22,7 +22,7 @@ from chrys.foundation.events.types import (
 from chrys.foundation.tool_kinds import set_tool_kind
 from chrys.kernel import tool
 from chrys.kernel.context_delivery import ContextMessages
-from chrys.service.agent_middleware.system_reminder import recorded_hook_notices
+from chrys.service.agent_middleware.reminders.hook_notices import recorded_hook_notices
 from chrys.service.context.compaction.last_words import LastWordsGenerator
 from chrys.service.llm.context_projection import finalize_context
 from chrys.service.llm.mock import MockResponse

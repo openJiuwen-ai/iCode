@@ -22,6 +22,7 @@ from chrys.service.agent_middleware.reminders.archive_pointer import (
     CATALOG_POINTER_RECORD_COUNT_STATE_KEY,
     _catalog_pointer_text,
 )
+from chrys.service.agent_middleware.reminders.records import ReminderItem
 from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
 from chrys.service.agent_middleware.system_reminder import (
     wrap_system_reminder as _wrap,
@@ -207,11 +208,10 @@ class TestRefreshLastWordsReminder:
     def test_replaces_stale_note_block_keeping_turn_reminders(self) -> None:
         mw, lw = reminder_pair()
         lw.set_last_words("[old note]")
-        from chrys.service.agent_middleware.system_reminder import _ReminderItem
 
         enriched = SystemReminderMiddleware._create_enriched(
             _user("please do X"),
-            [_ReminderItem("turn", "[runtime]")],
+            [ReminderItem("turn", "[runtime]")],
             lw.render(),
         )
         messages: list[Message] = [enriched]

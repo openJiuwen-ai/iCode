@@ -29,7 +29,7 @@ from chrys.kernel.compaction import included_messages
 from chrys.kernel.context_marks import InputMark, input_marks
 from chrys.kernel.context_plan import ContextPlan, Key, Target
 from chrys.kernel.evidence import message_source
-from chrys.service.agent_middleware.system_reminder import observe_hook_notices
+from chrys.service.agent_middleware.reminders.hook_notices import observe_hook_notices
 from chrys.service.extension_events import HostedProjection, _proposal, _text, hosted_status, request_result_facts
 
 if TYPE_CHECKING:
