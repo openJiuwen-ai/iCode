@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from chrys.service.context.compaction.last_words import CompactionStatus
     from chrys.service.context.compaction.last_words_state import DropRoundBreakerState
     from chrys.service.context.compaction.spill import SpillQuota
+    from chrys.service.extension_state import HistoryEdit
     from chrys.service.extensions import BoundContext
     from chrys.service.hooks.manager import HookManager
     from chrys.service.profiles.agents.schema import CompactionConfig
@@ -352,13 +353,14 @@ async def prepare_extensions(
     *,
     keep: bool = False,
     history: dict[str, Any] | None = None,
+    history_edit: HistoryEdit | None = None,
 ) -> tuple[Warning, ...]:
     """Open resources independently of reminder caching, with the same bindings as the upcoming pass."""
     scope = owner.extension_scope
     with current_invocation_origin.set(origin), current_extension_scope.set(scope):
         if scope is None:
             return await reminder.refresh_extension_context(prompt, keep=keep)
-        warnings = await scope.activate(origin, history)
+        warnings = await scope.activate(origin, history, history_edit=history_edit)
         scope.running = True
         try:
             return warnings + await reminder.refresh_extension_context(prompt, keep=keep)

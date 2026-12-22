@@ -785,6 +785,7 @@ class TurnRunner:
                     prompt,
                     keep=keep,
                     history=loaded.bindings.backend.history_state,
+                    history_edit=self._turn_state.extension_edit,
                 )
         except ExtensionActivationError as exc:
             return exc

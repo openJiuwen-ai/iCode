@@ -220,6 +220,45 @@ def test_tail_edit_hashes_the_live_prefix_once_and_rejects_in_place_changes(monk
     assert extension_state.STATE_KEY not in manager.state
 
 
+def test_activation_rebase_only_advances_the_edit_owning_the_verified_checkpoint() -> None:
+    from copy import deepcopy
+
+    notice = new_analytics_id()
+    opener = _opener("original")
+    opener.additional_properties[HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY] = [notice]
+    state = {"messages": [opener]}
+    extension_state.checkpoint(state, {}, ExtensionEvents({}))
+    original = state[extension_state.STATE_KEY]
+    saved = {"messages": deepcopy(state["messages"]), extension_state.STATE_KEY: original}
+    edit = extension_state.HistoryEdit(state, opening_id="retry")
+    stale = extension_state.HistoryEdit(state, opening_id="other")
+    replacement = extension_state.restore_for_activation(state, edit=edit)
+    assert replacement is not original
+    assert extension_state.restore(saved) is original
+    assert original["removed_notices"] == []
+    stale.commit(state)
+    assert state[extension_state.STATE_KEY] is replacement
+
+    state["messages"].append(Message("assistant", ["activation failed"]))
+    edit.commit(state)
+    record = extension_state.restore(state)
+    assert record["pending_inputs"] == ["retry"]
+    assert record["removed_notices"] == [notice]
+
+
+def test_activation_cannot_transfer_an_unrelated_checkpoint_to_an_older_edit() -> None:
+    opener = _opener("original")
+    opener.additional_properties[HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY] = [new_analytics_id()]
+    state = {"messages": [opener]}
+    extension_state.checkpoint(state, {}, ExtensionEvents({}))
+    edit = extension_state.HistoryEdit(state, opening_id="late")
+    extension_state.checkpoint(state, {}, ExtensionEvents({}))
+    replacement = extension_state.restore_for_activation(state, edit=edit)
+    edit.commit(state)
+    assert extension_state.restore(state) is replacement
+    assert not replacement["pending_inputs"]
+
+
 def test_pending_history_edit_cannot_replace_a_newer_checkpoint() -> None:
     state = {"messages": [_opener("original")]}
     extension_state.checkpoint(state, {}, ExtensionEvents({}))

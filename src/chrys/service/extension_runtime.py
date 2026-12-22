@@ -210,14 +210,20 @@ class ExtensionScope:
             self._restart = True
             await finish_close(asyncio.create_task(self._resources.aclose()))
 
-    async def activate(self, origin: InvocationOrigin, history: dict[str, Any] | None = None) -> tuple[Warning, ...]:
+    async def activate(
+        self,
+        origin: InvocationOrigin,
+        history: dict[str, Any] | None = None,
+        *,
+        history_edit: extension_state.HistoryEdit | None = None,
+    ) -> tuple[Warning, ...]:
         async with self._lock:
             await self.handoff.wait()
             if self._closed:
                 raise RuntimeError("Extension scope is closed")
             if self.active:
                 return ()
-            record = extension_state.restore_for_activation(history) if history else {}
+            record = extension_state.restore_for_activation(history, edit=history_edit) if history else {}
             instances: dict[BoundRuntime, Any] = {}
             failed: dict[BoundRuntime, str] = {}
             missing_snapshots: set[str] = set()

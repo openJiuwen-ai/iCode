@@ -1573,7 +1573,7 @@
         ["awaitable", "await self._hooks.fire_before_turn(user_text, is_retry=is_retry, target_operation_id=target_operation_id)", "unresolved"]
       ],
       "TurnRunner._prepare_request_context": [
-        ["wrapper", "await prepare_extensions(loaded.conversation, loaded.bindings.inputs.origin, loaded.reminder_middleware, prompt, keep=keep, history=loaded.bindings.backend.history_state)", "unresolved", "chrys.orchestration.invoker.runtime.prepare_extensions"],
+        ["wrapper", "await prepare_extensions(loaded.conversation, loaded.bindings.inputs.origin, loaded.reminder_middleware, prompt, keep=keep, history=loaded.bindings.backend.history_state, history_edit=self._turn_state.extension_edit)", "unresolved", "chrys.orchestration.invoker.runtime.prepare_extensions"],
         ["awaitable", "await self._bus.publish(manifest.runtime_update(self._session.session_id))", "unresolved"],
         ["awaitable", "await self._bus.publish(warning)", "unresolved"],
         ["awaitable", "await self._skills.verify_managed_pins(pin)", "unresolved"],
@@ -2822,7 +2822,7 @@
       ],
       "prepare_extensions": [
         ["awaitable", "await reminder.refresh_extension_context(prompt, keep=keep)", "unresolved"],
-        ["awaitable", "await scope.activate(origin, history)", "unresolved"],
+        ["awaitable", "await scope.activate(origin, history, history_edit=history_edit)", "unresolved"],
         ["awaitable", "await reminder.refresh_extension_context(prompt, keep=keep)", "unresolved"]
       ]
     },
