@@ -193,6 +193,39 @@ def _encode(messages, options):
     return result
 
 
+@pytest.mark.parametrize("mode", ["inject", "retry", "restore"])
+async def test_mid_turn_guidance_preserves_the_accepted_tool_prefix(make_pipeline_ctx, mode):
+    @tool(name="collect_data", description="Collect one result")
+    async def collect_data(step: int) -> str:
+        if step == 2 and mode == "inject":
+            await ctx.bus.publish(UserInject(text="keep timezone"), raise_handler_errors=True)
+        return f"result {step}"
+
+    ctx = await make_pipeline_ctx(
+        [
+            MockResponse(tool_calls=[("collect_data", "c1", {"step": 1})]),
+            MockResponse(tool_calls=[("collect_data", "c2", {"step": 2})]),
+            MockResponse(text="done"),
+        ],
+        tools=[collect_data],
+    )
+    if mode != "inject":
+        error_on_nth(ctx, 3)
+    await ctx.send_message("start")
+    accepted = _encode(*ctx.mock_client.call_history[1])
+    if mode == "restore":
+        await ctx.bus.publish(SessionNew(), raise_handler_errors=True)
+        await ctx.engine.on_session_restore(SessionRestore(session_id=ctx.session_id, require_leave_confirmation=False))
+    if mode != "inject":
+        await ctx.bus.publish(UserRetry(text="keep timezone"), raise_handler_errors=True)
+        await wait_for_idle(ctx)
+    continued = _encode(*ctx.mock_client.call_history[-1])
+    for codec, prefix in accepted.items():
+        assert "result 1" in str(prefix)
+        assert "keep timezone" in str(continued[codec][-1])
+        assert continued[codec][: len(prefix)] == prefix, codec
+
+
 @pytest.mark.parametrize("stream", [True, False])
 async def test_last_words_reuses_prior_context_slots_without_second_delivery(
     make_pipeline_ctx, monkeypatch, tmp_path, stream
