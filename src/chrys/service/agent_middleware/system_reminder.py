@@ -293,8 +293,14 @@ def _history_newest_first(state: Mapping[str, Any]) -> Iterable[Message]:
         yield from reversed(block.messages)
 
 
+def has_pending_hook_notices(state: Mapping[str, Any]) -> bool:
+    return any(
+        HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY in m.additional_properties for m in _history_newest_first(state)
+    )
+
+
 def discard_pending_hook_notices(state: Mapping[str, Any]) -> tuple[str, ...] | None:
-    """Retire observations whose in-memory queue did not survive restore.
+    """Retire observations whose in-memory queue was abandoned or did not survive restore.
 
     Return None for unmodified history. A durable record on any carrier,
     including an excluded or folded one, still owns the same notice.

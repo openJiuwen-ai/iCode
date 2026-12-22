@@ -203,15 +203,22 @@ def restore(state: dict[str, Any]) -> dict[str, Any]:
 
 def restore_for_activation(state: dict[str, Any], *, edit: HistoryEdit | None = None) -> dict[str, Any]:
     """Reconcile a fresh runtime with the checkpoint before opening observers."""
+    return reconcile_pending_notices(state, edit=edit)[0]
+
+
+def reconcile_pending_notices(
+    state: dict[str, Any], *, edit: HistoryEdit | None = None
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Apply the same withdrawals to the saved checkpoint and any live observers."""
     from chrys.service.agent_middleware.system_reminder import discard_pending_hook_notices
 
     record = restore(state)
     removed = discard_pending_hook_notices(state)
     if removed is None:
-        return record
+        return record, ()
     if not record:
         state.pop(STATE_KEY, None)
-        return {}
+        return {}, removed
     # Bind both the edit and the notification to the saved snapshot. A failed
     # activation can then retry the restore without losing the withdrawal.
     updated = _rebase(record, _digest(state), removed_notices=removed)
@@ -220,7 +227,7 @@ def restore_for_activation(state: dict[str, Any], *, edit: HistoryEdit | None = 
     # replacement. Saved snapshots can share the old record and must keep it.
     if edit is not None and edit._state is state and edit._record is record:
         edit._record = updated
-    return updated
+    return updated, removed
 
 
 def _rebase(

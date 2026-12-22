@@ -253,7 +253,7 @@ async def remind(request: ModelRequest):
 
 Both queries return `True` for known presence and `False` for known absence. When `view.complete` is false, check `view.incomplete_reason`. With `unknown_prefix`, missing items return `None`. With `legacy_reminders`, only the list of hook notices may be incomplete. Mid-turn inputs retain their known source after saving and restoring. A text match alone cannot establish who sent a legacy input.
 
-Folding can temporarily hide a reminder. When a history edit removes the last input carrying it, `on_history_change` lists it in `event.removed_hook_notices`. An interrupted request can expose a reminder in `before_model` before the host records its text. A live retry can reuse it. On session restore, the host reports its removal before the next `before_model` if no saved input contains the reminder, including folded inputs. Clear local tracking when `event.reset` is true.
+Folding can temporarily hide a reminder. When a history edit removes the last input carrying it, `on_history_change` lists it in `event.removed_hook_notices`. An interrupted request can expose a reminder in `before_model` before the host records its text. A live retry can reuse it. When a new prompt abandons that turn or the session is restored, the host reports its removal before the next `before_model` unless a retained input, including a folded one, has a recorded copy. Clear local tracking when `event.reset` is true.
 
 ### Call the active model
 

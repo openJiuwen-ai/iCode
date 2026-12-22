@@ -66,7 +66,7 @@ from chrys.kernel.images import is_image_content
 from chrys.service import extension_state
 from chrys.service.agent_middleware.events.tool_events import ToolBatchRecord
 from chrys.service.agent_middleware.injection import ConsumedInjection
-from chrys.service.agent_middleware.system_reminder import recorded_hook_notices
+from chrys.service.agent_middleware.system_reminder import has_pending_hook_notices, recorded_hook_notices
 from chrys.service.session.message_metadata import (
     TOOL_RESULT_METADATA_KEY,
     normalize_created_at,
@@ -728,6 +728,15 @@ class SessionHistoryManager:
         messages = state.get("messages")
         if not isinstance(messages, list) or not messages:
             return FreshTurnCleanup()
+        cleanup = self._trim_failed_turn(messages, other_records_present)
+        # The old queue ends even when a partial answer kept the opener.
+        # Trim first so only surviving, recorded carriers protect a notice.
+        if has_pending_hook_notices(state):
+            _, abandoned = extension_state.reconcile_pending_notices(state)
+            cleanup = replace(cleanup, removed_notices=cleanup.removed_notices + abandoned)
+        return cleanup
+
+    def _trim_failed_turn(self, messages: list[Message], other_records_present: bool) -> FreshTurnCleanup:
         end = _trailing_marker_start(messages)
         start = current_turn_start(messages[:end])
         region = messages[start:end]

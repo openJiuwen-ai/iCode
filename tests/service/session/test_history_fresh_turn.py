@@ -53,9 +53,7 @@ def test_retry_carries_pending_input_withdrawals_across_marker_cleanup() -> None
 
 @pytest.mark.parametrize("opener_encoded", [False, True])
 @pytest.mark.parametrize("delta_encoded", [False, True])
-async def test_tail_edit_does_not_withdraw_a_notice_also_present_on_the_retained_opener(
-    opener_encoded, delta_encoded
-) -> None:
+async def test_fresh_turn_only_keeps_notices_recorded_on_the_retained_opener(opener_encoded, delta_encoded) -> None:
     from chrys.service.agent_middleware.system_reminder import observe_hook_notices, recorded_hook_notices
     from tests.support.reminder_calls import enrich_call
     from tests.support.reminder_stack import reminder_pair
@@ -78,9 +76,35 @@ async def test_tail_edit_does_not_withdraw_a_notice_also_present_on_the_retained
     extension_state.checkpoint(manager.state, {}, ExtensionEvents({}))
 
     edit = manager.prepare_fresh_turn()
-    assert edit.removed_notices == (removed,)
-    saved = extension_state.EventHistory.load(extension_state.restore(manager.state))
-    assert saved.drain_notices() == (removed,)
+    expected = (removed,) if opener_encoded else (removed, first)
+    assert edit.removed_notices == expected
+    assert HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY not in opener.additional_properties
+    saved = extension_state.restore(manager.state)
+    assert saved and extension_state.restore_for_activation(manager.state) is saved
+    assert extension_state.EventHistory.load(saved).drain_notices() == expected
+
+
+@pytest.mark.parametrize("folded", [False, True])
+def test_retry_keeps_pending_hook_until_a_fresh_turn_abandons_it(folded) -> None:
+    from chrys.service.context.providers.history import CompressedBlock
+
+    notice = new_analytics_id()
+    carrier = _opener("old")
+    pending = HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY
+    carrier.additional_properties[pending] = [notice]
+    manager = _history([_opener("go") if folded else carrier, Message("assistant", ["partial"])])
+    if folded:
+        manager.state["compressed_msgs"] = [CompressedBlock("old", messages=[carrier])]
+    extension_state.checkpoint(manager.state, {}, ExtensionEvents({}))
+    manager.remove_trailing_markers()
+    assert carrier.additional_properties[pending] == [notice]
+    assert extension_state.restore(manager.state)["removed_notices"] == []
+
+    # No tail left to trim. The old reminder queue still ends with this turn.
+    assert manager.prepare_fresh_turn().removed_notices == (notice,)
+    assert pending not in carrier.additional_properties
+    assert not manager.prepare_fresh_turn().removed_notices
+    assert extension_state.restore_for_activation(manager.state)["removed_notices"] == [notice]
 
 
 @pytest.mark.parametrize("folded", [False, True])
