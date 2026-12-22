@@ -39,6 +39,20 @@ const WHEEL_DELTA: i32 = 120;
 const TAKEOVER_CURSOR_PX: i32 = 12;
 const TYPE_CHUNK_UNITS: usize = 8;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InputSample {
+    cursor: Option<(i32, i32)>,
+    tick: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Activity {
+    Clear,
+    Takeover,
+    Unavailable,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Readback {
     Strict,
     BeforeRefresh,
@@ -52,13 +66,13 @@ pub struct InputController {
     held_right_mouse: bool,
     sends: usize,
     last_known_cursor: Option<(i32, i32)>,
-    last_input_tick: std::cell::Cell<u32>,
+    last_input_tick: std::cell::Cell<Option<u32>>,
     // UIA can activate its own root during a blocking call. Neither losing
     // foreground again nor observing a later passive step ends this interval.
     monitoring: std::cell::Cell<bool>,
     takeover_latched: std::cell::Cell<bool>,
     #[cfg(test)]
-    simulated_input: std::cell::Cell<Option<(i32, i32, u32)>>,
+    simulated_input: std::cell::Cell<Option<InputSample>>,
 }
 
 fn guarded_check<T>(
@@ -83,7 +97,7 @@ impl InputController {
             held_right_mouse: false,
             sends: 0,
             last_known_cursor: None,
-            last_input_tick: 0.into(),
+            last_input_tick: None.into(),
             monitoring: false.into(),
             takeover_latched: false.into(),
             #[cfg(test)]
@@ -93,24 +107,53 @@ impl InputController {
 
     #[cfg(test)]
     pub(super) fn simulate_input(&self, x: i32, y: i32, tick: u32) {
-        self.simulated_input.set(Some((x, y, tick)));
+        self.simulate_sample(Some((x, y)), Some(tick));
     }
 
-    fn sample_input(&self) -> (Option<(i32, i32)>, u32) {
+    #[cfg(test)]
+    pub(super) fn simulate_sample(&self, cursor: Option<(i32, i32)>, tick: Option<u32>) {
+        self.simulated_input.set(Some(InputSample { cursor, tick }));
+    }
+
+    fn sample_cursor(&self) -> Option<(i32, i32)> {
         #[cfg(test)]
-        if let Some((x, y, tick)) = self.simulated_input.get() {
-            return (Some((x, y)), tick);
+        if let Some(sample) = self.simulated_input.get() {
+            return sample.cursor;
         }
-        (get_cursor_pos(), get_last_input_tick())
+        get_cursor_pos()
+    }
+
+    fn sample_tick(&self) -> Option<u32> {
+        #[cfg(test)]
+        if let Some(sample) = self.simulated_input.get() {
+            return sample.tick;
+        }
+        get_last_input_tick()
+    }
+
+    fn sample_input(&self) -> InputSample {
+        InputSample {
+            cursor: self.sample_cursor(),
+            tick: self.sample_tick(),
+        }
+    }
+
+    fn update_baseline(&mut self, sample: InputSample) {
+        if let Some(cursor) = sample.cursor {
+            self.last_known_cursor = Some(cursor);
+        }
+        if let Some(tick) = sample.tick {
+            self.last_input_tick.set(Some(tick));
+        }
     }
 
     pub fn begin_batch(&mut self) {
         self.sends = 0;
         self.takeover_latched.set(false);
         self.monitoring.set(false);
-        let (cursor, tick) = self.sample_input();
-        self.last_known_cursor = cursor;
-        self.last_input_tick.set(tick);
+        let sample = self.sample_input();
+        self.last_known_cursor = sample.cursor;
+        self.last_input_tick.set(sample.tick);
     }
 
     pub(super) fn watch(&self, exposed: bool) -> bool {
@@ -129,6 +172,7 @@ impl InputController {
 
     /// Only a successful, entirely passive capture starts a new input interval.
     /// Sample before the last foreground check so a promotion retains the old baseline.
+    /// Update each field independently so a transient read failure keeps the prior valid value.
     pub(super) fn finish_follow_up(
         &mut self,
         exposed: impl FnOnce() -> bool,
@@ -138,9 +182,8 @@ impl InputController {
         if self.watch(exposed()) {
             return self.ensure_not_taken_over();
         }
-        if let Some((cursor, tick)) = passive_sample {
-            self.last_known_cursor = cursor;
-            self.last_input_tick.set(tick);
+        if let Some(sample) = passive_sample {
+            self.update_baseline(sample);
         }
         Ok(())
     }
@@ -153,12 +196,6 @@ impl InputController {
         self.sends
     }
 
-    /// Detect physical user cursor movement or keyboard/mouse input since batch start / last synthetic event,
-    /// regardless of prior sends (used for foreground UIA batches as well as HID batches).
-    pub fn check_user_input_activity(&self) -> bool {
-        self.conflict_during_refresh(None, Readback::Strict)
-    }
-
     /// While any input or validation remains, every change interrupts. After a
     /// confirmed final HID send an edit control can receive injected keyboard
     /// messages during readback. LastInputInfo has no source, so a tick alone
@@ -167,60 +204,103 @@ impl InputController {
         &self,
         acknowledged: Option<KeyboardTarget>,
         phase: Readback,
-    ) -> bool {
-        if self.takeover_latched.get() {
-            return true;
-        }
-        let (cursor, tick) = self.sample_input();
-        if let (Some((ex, ey)), Some((cx, cy))) = (self.last_known_cursor, cursor)
-            && ((cx - ex).abs() > TAKEOVER_CURSOR_PX || (cy - ey).abs() > TAKEOVER_CURSOR_PX)
-        {
-            self.takeover_latched.set(true);
-            return true;
-        }
-        self.check_tick(tick, phase, || {
+    ) -> Result<(), HelperError> {
+        Self::activity_result(self.check_activity(acknowledged, phase))
+    }
+
+    fn check_activity(&self, acknowledged: Option<KeyboardTarget>, phase: Readback) -> Activity {
+        self.check_activity_with(phase, || {
             acknowledged.is_some_and(|target| target.verify().is_ok())
         })
     }
 
+    fn check_activity_with(&self, phase: Readback, acknowledge: impl FnOnce() -> bool) -> Activity {
+        if self.takeover_latched.get() {
+            return Activity::Takeover;
+        }
+        let sample = self.sample_input();
+        let cursor_state = match (self.last_known_cursor, sample.cursor) {
+            (Some((ex, ey)), Some((cx, cy))) => {
+                if cx.abs_diff(ex) > TAKEOVER_CURSOR_PX as u32
+                    || cy.abs_diff(ey) > TAKEOVER_CURSOR_PX as u32
+                {
+                    self.takeover_latched.set(true);
+                    return Activity::Takeover;
+                }
+                Activity::Clear
+            }
+            _ => Activity::Unavailable,
+        };
+        // Only commit an acknowledged HID readback tick when pointer stability was also verified.
+        let tick_phase = if cursor_state == Activity::Clear {
+            phase
+        } else if matches!(phase, Readback::AfterRefresh) {
+            Readback::BeforeRefresh
+        } else {
+            phase
+        };
+        let tick_state = self.check_tick(sample.tick, tick_phase, acknowledge);
+        match (cursor_state, tick_state) {
+            (_, Activity::Takeover) => Activity::Takeover,
+            (Activity::Clear, Activity::Clear) => Activity::Clear,
+            _ => Activity::Unavailable,
+        }
+    }
+
     fn check_tick(
         &self,
-        sampled: u32,
+        sampled: Option<u32>,
         phase: Readback,
         acknowledge: impl FnOnce() -> bool,
-    ) -> bool {
-        let baseline = self.last_input_tick.get();
-        if baseline == 0 || sampled == 0 || baseline == sampled {
-            return false;
+    ) -> Activity {
+        let (Some(baseline), Some(sampled)) = (self.last_input_tick.get(), sampled) else {
+            return Activity::Unavailable;
+        };
+        if baseline == sampled {
+            return Activity::Clear;
         }
         if !matches!(phase, Readback::Strict) && acknowledge() {
             // Leave the original tick in force through refresh: the child can
             // lose focus after the first check without another physical event.
             // Never absorb input that arrived while verifying the final sample.
             if matches!(phase, Readback::AfterRefresh) {
-                self.last_input_tick.set(sampled);
+                self.last_input_tick.set(Some(sampled));
             }
-            false
+            Activity::Clear
         } else {
             self.takeover_latched.set(true);
-            true
+            Activity::Takeover
+        }
+    }
+
+    fn activity_result(status: Activity) -> Result<(), HelperError> {
+        match status {
+            Activity::Clear => Ok(()),
+            Activity::Takeover => Err(HelperError::new(
+                "human_takeover",
+                "User physical pointer/keyboard input detected; yielding desktop control.",
+            )),
+            Activity::Unavailable => Err(HelperError::new(
+                "unavailable",
+                "Cannot verify desktop user input baseline or live input state (fail-closed).",
+            )),
         }
     }
 
     pub fn ensure_not_taken_over(&self) -> Result<(), HelperError> {
-        if self.check_user_input_activity() {
-            return Err(HelperError::new(
-                "human_takeover",
-                "User physical pointer/keyboard input detected; yielding desktop control.",
-            ));
-        }
-        Ok(())
+        self.conflict_during_refresh(None, Readback::Strict)
+    }
+
+    fn takeover_detected(&self) -> bool {
+        self.check_activity(None, Readback::Strict) == Activity::Takeover
     }
 
     fn record_synthetic_state(&mut self) {
         // A key, wheel or button transition cannot authorize a pointer move.
         self.sends += 1;
-        self.last_input_tick.set(get_last_input_tick());
+        if let Some(tick) = self.sample_tick() {
+            self.last_input_tick.set(Some(tick));
+        }
     }
 
     /// The same gate applies before the first HID event and after a synthetic baseline.
@@ -487,7 +567,7 @@ impl InputController {
     /// Keeps any item whose key-up failed so retries remain honest and never reports false success.
     pub fn release_held_inputs(&mut self) -> Result<(), HelperError> {
         self.release_with(
-            Self::check_user_input_activity,
+            Self::takeover_detected,
             |event| send_inputs(&[event]),
             Self::record_synthetic_state,
         )
@@ -846,7 +926,7 @@ mod tests {
             assert_eq!(calls, usize::from(!exposed));
             assert_eq!(result.is_err(), exposed);
             assert_eq!(
-                ctrl.watch(false) && ctrl.check_user_input_activity(),
+                ctrl.watch(false) && ctrl.ensure_not_taken_over().is_err(),
                 exposed
             );
             ctrl.begin_batch();
@@ -862,6 +942,8 @@ mod tests {
             (true, false, true),
         ] {
             let mut ctrl = InputController::new();
+            ctrl.simulate_input(0, 0, 100);
+            ctrl.begin_batch();
             ctrl.watch(action);
             ctrl.check_exposure(during).unwrap();
             // A later observation of background cannot erase an earlier exposure.
@@ -875,11 +957,20 @@ mod tests {
     #[test]
     fn delayed_focus_change_during_refresh_vetoes_a_provisional_tick() {
         let ctrl = InputController::new();
-        ctrl.last_input_tick.set(110);
-        assert!(!ctrl.check_tick(111, Readback::BeforeRefresh, || true));
-        assert!(ctrl.check_tick(111, Readback::AfterRefresh, || false));
-        assert_eq!(ctrl.last_input_tick.get(), 110);
-        assert!(ctrl.check_user_input_activity());
+        ctrl.last_input_tick.set(Some(110));
+        assert_eq!(
+            ctrl.check_tick(Some(111), Readback::BeforeRefresh, || true),
+            Activity::Clear
+        );
+        assert_eq!(
+            ctrl.check_tick(Some(111), Readback::AfterRefresh, || false),
+            Activity::Takeover
+        );
+        assert_eq!(ctrl.last_input_tick.get(), Some(110));
+        assert_eq!(
+            ctrl.ensure_not_taken_over().unwrap_err().code,
+            "human_takeover"
+        );
     }
 
     #[test]
@@ -932,27 +1023,190 @@ mod tests {
             ctrl.finish_follow_up(|| false, published).unwrap();
             assert_eq!(
                 ctrl.last_input_tick.get(),
-                if published { 150 } else { 100 }
+                Some(if published { 150 } else { 100 })
             );
             ctrl.simulate_input(200, 100, 151);
-            assert!(ctrl.check_user_input_activity());
+            assert_eq!(
+                ctrl.ensure_not_taken_over().unwrap_err().code,
+                "human_takeover"
+            );
         }
     }
 
     #[test]
     fn follow_up_only_accepts_the_exact_acknowledged_tick() {
         let ctrl = InputController::new();
-        ctrl.last_input_tick.set(110);
+        ctrl.last_input_tick.set(Some(110));
         let clock = std::cell::Cell::new(111);
-        assert!(!ctrl.check_tick(111, Readback::BeforeRefresh, || true));
-        assert!(!ctrl.check_tick(clock.get(), Readback::AfterRefresh, || {
-            clock.set(112);
-            true
-        }));
-        assert!(!ctrl.check_tick(111, Readback::Strict, || panic!("already acknowledged")));
-        assert!(ctrl.check_tick(clock.get(), Readback::Strict, || false));
-        assert!(ctrl.check_user_input_activity());
-        assert_eq!(ctrl.last_input_tick.get(), 111);
+        assert_eq!(
+            ctrl.check_tick(Some(111), Readback::BeforeRefresh, || true),
+            Activity::Clear
+        );
+        assert_eq!(
+            ctrl.check_tick(Some(clock.get()), Readback::AfterRefresh, || {
+                clock.set(112);
+                true
+            }),
+            Activity::Clear
+        );
+        assert_eq!(
+            ctrl.check_tick(Some(111), Readback::Strict, || panic!(
+                "already acknowledged"
+            )),
+            Activity::Clear
+        );
+        assert_eq!(
+            ctrl.check_tick(Some(clock.get()), Readback::Strict, || false),
+            Activity::Takeover
+        );
+        assert_eq!(
+            ctrl.ensure_not_taken_over().unwrap_err().code,
+            "human_takeover"
+        );
+        assert_eq!(ctrl.last_input_tick.get(), Some(111));
+    }
+
+    #[test]
+    fn sampling_failure_preserves_baseline_and_unverified_state_blocks_writes() {
+        let cancel = AtomicBool::new(false);
+
+        // Single-read failure during passive follow-up preserves the prior valid field.
+        for (publish_sample, after_user) in [
+            ((Some((0, 0)), None), (Some((0, 0)), Some(300))),
+            ((None, Some(100)), (Some((220, 0)), Some(100))),
+        ] {
+            let mut ctrl = InputController::new();
+            ctrl.simulate_input(0, 0, 100);
+            ctrl.begin_batch();
+            ctrl.simulate_sample(publish_sample.0, publish_sample.1);
+            ctrl.finish_follow_up(|| false, true).unwrap();
+            ctrl.simulate_sample(after_user.0, after_user.1);
+            let mut writes = 0;
+            let err = ctrl
+                .guarded(&cancel, || {
+                    writes += 1;
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(err.code, "human_takeover");
+            assert_eq!(writes, 0);
+        }
+
+        // Without any trusted prior baseline, writes stay blocked until a valid sample arrives.
+        for missing in [(None, Some(100)), (Some((0, 0)), None), (None, None)] {
+            let mut ctrl = InputController::new();
+            ctrl.simulate_sample(missing.0, missing.1);
+            ctrl.begin_batch();
+            ctrl.finish_follow_up(|| false, true).unwrap();
+            ctrl.simulate_sample(Some((0, 0)), Some(100));
+            let mut writes = 0;
+            let err = ctrl
+                .guarded(&cancel, || {
+                    writes += 1;
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(err.code, "unavailable");
+            assert_eq!(writes, 0);
+
+            // Once a valid sample establishes the missing baseline, writes are allowed again.
+            ctrl.finish_follow_up(|| false, true).unwrap();
+            ctrl.guarded(&cancel, || {
+                writes += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(writes, 1);
+        }
+
+        // A live sampling failure blocks writes without falsely latching human_takeover,
+        // while positive takeover on the other readable signal still wins immediately.
+        {
+            let mut ctrl = InputController::new();
+            ctrl.simulate_input(0, 0, 100);
+            ctrl.begin_batch();
+            let mut writes = 0;
+            for transient in [(Some((0, 0)), None), (None, Some(100))] {
+                ctrl.simulate_sample(transient.0, transient.1);
+                let err = ctrl
+                    .guarded(&cancel, || {
+                        writes += 1;
+                        Ok(())
+                    })
+                    .unwrap_err();
+                assert_eq!(err.code, "unavailable");
+                assert_eq!(writes, 0);
+            }
+            // Recovering with unchanged input allows the write (not falsely latched).
+            ctrl.simulate_input(0, 0, 100);
+            ctrl.guarded(&cancel, || {
+                writes += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(writes, 1);
+
+            for positive in [(Some((220, 0)), None), (None, Some(300))] {
+                let mut ctrl = InputController::new();
+                ctrl.simulate_input(0, 0, 100);
+                ctrl.begin_batch();
+                ctrl.simulate_sample(positive.0, positive.1);
+                let mut writes = 0;
+                let err = ctrl
+                    .guarded(&cancel, || {
+                        writes += 1;
+                        Ok(())
+                    })
+                    .unwrap_err();
+                assert_eq!(err.code, "human_takeover");
+                assert_eq!(writes, 0);
+            }
+        }
+
+        // Synthetic HID state updates also preserve the last valid tick when GetLastInputInfo fails.
+        {
+            let mut ctrl = InputController::new();
+            ctrl.simulate_input(0, 0, 100);
+            ctrl.begin_batch();
+            ctrl.simulate_sample(Some((0, 0)), None);
+            ctrl.record_synthetic_state();
+            ctrl.simulate_input(0, 0, 300);
+            assert_eq!(
+                ctrl.ensure_not_taken_over().unwrap_err().code,
+                "human_takeover"
+            );
+        }
+
+        // A valid tick of 0 (49.7-day wraparound) is still a real baseline, never a disabled check.
+        {
+            let mut ctrl = InputController::new();
+            ctrl.simulate_input(0, 0, 0);
+            ctrl.begin_batch();
+            ctrl.simulate_input(0, 0, 1);
+            assert_eq!(
+                ctrl.ensure_not_taken_over().unwrap_err().code,
+                "human_takeover"
+            );
+        }
+
+        // During AfterRefresh, an unreadable cursor withholds acknowledging the tick and does not latch takeover.
+        {
+            let mut ctrl = InputController::new();
+            ctrl.simulate_input(0, 0, 110);
+            ctrl.begin_batch();
+            ctrl.simulate_sample(None, Some(111));
+            assert_eq!(
+                ctrl.check_activity_with(Readback::AfterRefresh, || true),
+                Activity::Unavailable
+            );
+            assert_eq!(ctrl.last_input_tick.get(), Some(110));
+            assert!(!ctrl.takeover_latched.get());
+            assert_eq!(
+                ctrl.check_activity_with(Readback::AfterRefresh, || false),
+                Activity::Takeover
+            );
+            assert!(ctrl.takeover_latched.get());
+        }
     }
 
     #[test]
@@ -973,11 +1227,17 @@ mod tests {
             .unwrap();
         assert_eq!(input.last_known_cursor, expected);
         if get_cursor_pos().is_some() {
-            assert!(input.check_user_input_activity());
+            assert_eq!(
+                input.ensure_not_taken_over().unwrap_err().code,
+                "human_takeover"
+            );
             // Returning to the original pointer location cannot undo a conflict.
             input.last_known_cursor = get_cursor_pos();
             input.record_synthetic_state();
-            assert!(input.check_user_input_activity());
+            assert_eq!(
+                input.ensure_not_taken_over().unwrap_err().code,
+                "human_takeover"
+            );
         }
     }
 
@@ -1410,7 +1670,7 @@ fn cleanup_accounts_for_its_own_events_without_erasing_prior_takeover() {
     for mouse in [false, true] {
         for user in [false, true] {
             let mut ctrl = InputController::new();
-            ctrl.last_input_tick.set(60);
+            ctrl.last_input_tick.set(Some(60));
             if mouse {
                 ctrl.held_left_mouse = true;
             } else {
@@ -1418,17 +1678,17 @@ fn cleanup_accounts_for_its_own_events_without_erasing_prior_takeover() {
             }
             let mut count = 0;
             ctrl.release_with(
-                |c| user || c.last_input_tick.get() != 60,
+                |c| user || c.last_input_tick.get() != Some(60),
                 |_| {
                     count += 1;
                     Ok(())
                 },
-                |c| c.last_input_tick.set(110),
+                |c| c.last_input_tick.set(Some(110)),
             )
             .unwrap();
             assert_eq!(count, 1);
             assert!(!ctrl.has_held_inputs());
-            assert_eq!(ctrl.last_input_tick.get(), 110);
+            assert_eq!(ctrl.last_input_tick.get(), Some(110));
             assert_eq!(ctrl.takeover_latched.get(), user);
         }
     }

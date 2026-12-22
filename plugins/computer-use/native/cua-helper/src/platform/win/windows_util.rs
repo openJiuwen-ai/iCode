@@ -466,17 +466,13 @@ pub fn foreground_root_matches(hwnd: HWND) -> bool {
     }
 }
 
-pub(super) fn get_last_input_tick() -> u32 {
+pub(super) fn get_last_input_tick() -> Option<u32> {
     unsafe {
         let mut info = LASTINPUTINFO {
             cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
             dwTime: 0,
         };
-        if GetLastInputInfo(&mut info).as_bool() {
-            info.dwTime
-        } else {
-            0
-        }
+        GetLastInputInfo(&mut info).as_bool().then_some(info.dwTime)
     }
 }
 
@@ -529,7 +525,9 @@ pub fn focus_hwnd_strict(
         let valid = verify_window_identity(hwnd, pid, created)
             && unsafe { IsWindowVisible(hwnd) }.as_bool();
         let now = get_last_input_tick();
-        if initial_tick != 0 && now != 0 && now != initial_tick {
+        if let (Some(initial), Some(now)) = (initial_tick, now)
+            && now != initial
+        {
             return Err(HelperError::new(
                 "human_takeover",
                 "User input detected during focus. Stop and yield control.",

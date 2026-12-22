@@ -719,6 +719,22 @@ impl PlatformBackend {
         Ok(ObserveResult { state, screenshot })
     }
 
+    fn write_clipboard_guarded(
+        &mut self,
+        cancel: &AtomicBool,
+        write: impl FnOnce(Dispatch<'_>) -> Result<(), HelperError>,
+    ) -> Result<(), HelperError> {
+        if self.frame_pending.is_none() {
+            self.input.begin_batch();
+        }
+        self.input.guarded(cancel, || {
+            write(Dispatch {
+                cancel,
+                activity: &|| self.input.ensure_not_taken_over(),
+            })
+        })
+    }
+
     fn app_command(
         &mut self,
         params: &AppParams,
@@ -1728,21 +1744,25 @@ impl DesktopPlatform for PlatformBackend {
             // Check human takeover on HID batches AND on foreground UIA mutations (without false-triggering
             // background non-interactive desktop sessions where foreground is NULL or unrelated).
             let takeover_active = self.input.watch(false);
-            if (from_frame || (i > 0 && takeover_active)) && self.input.check_user_input_activity()
+            if (from_frame || (i > 0 && takeover_active))
+                && let Err(err) = self.input.ensure_not_taken_over()
             {
+                let is_takeover = err.code == "human_takeover";
                 reports.push(StepReport {
                     index: idx,
                     op: step.op.clone(),
                     status: "stopped".to_string(),
                     target: String::new(),
-                    detail:
-                        "User physical pointer/keyboard input detected; yielding desktop control."
-                            .to_string(),
-                    error_code: "human_takeover".to_string(),
+                    detail: err.message,
+                    error_code: err.code.clone(),
                 });
-                stop_reason = "human_takeover".to_string();
-                warning = "Aborted remaining steps because physical human input was detected."
-                    .to_string();
+                stop_reason = stop_reason_for_code(&err.code).to_string();
+                warning = if is_takeover {
+                    "Aborted remaining steps because physical human input was detected."
+                } else {
+                    "Aborted remaining steps because user input activity could not be verified."
+                }
+                .to_string();
                 break;
             }
 
@@ -1800,14 +1820,15 @@ impl DesktopPlatform for PlatformBackend {
                 HashSet::new()
             };
 
-            if self.input.watch(false) && self.input.check_user_input_activity() {
-                let (rep, stop) = step_error_report(
-                    idx,
-                    &step.op,
-                    &step.ref_id,
-                    "human_takeover",
-                    "User input before dispatch.",
-                );
+            if self.input.watch(false)
+                && let Err(err) = self.input.ensure_not_taken_over()
+            {
+                let detail = if err.code == "human_takeover" {
+                    "User input before dispatch."
+                } else {
+                    err.message.as_str()
+                };
+                let (rep, stop) = step_error_report(idx, &step.op, &step.ref_id, &err.code, detail);
                 reports.push(rep);
                 stop_reason = stop.to_string();
                 break;
@@ -1828,27 +1849,29 @@ impl DesktopPlatform for PlatformBackend {
                     .refs
                     .get(&step.ref_id)
                     .is_some_and(|r| foreground_root_matches(r.hwnd)),
-            ) && self.input.check_user_input_activity()
+            ) && let Err(err) = self.input.ensure_not_taken_over()
             {
                 let sent = match &result {
                     Ok(_) => true,
                     Err(outcome) => outcome.0.status == "uncertain",
                 };
-                let code = if sent {
-                    UNCERTAIN_HUMAN_TAKEOVER
-                } else {
-                    "human_takeover"
-                };
-                let (rep, stop) = step_error_report(
-                    idx,
-                    &step.op,
-                    &step.ref_id,
-                    code,
-                    "User input during desktop operation.",
-                );
-                reports.push(rep);
-                stop_reason = stop.to_string();
-                break;
+                if err.code == "human_takeover" || sent {
+                    let detail = if err.code == "human_takeover" {
+                        "User input during desktop operation.".to_string()
+                    } else {
+                        err.message
+                    };
+                    let err = if sent {
+                        mark_uncertain(HelperError::new(err.code, detail))
+                    } else {
+                        HelperError::new(err.code, detail)
+                    };
+                    let (rep, stop) =
+                        step_error_report(idx, &step.op, &step.ref_id, &err.code, &err.message);
+                    reports.push(rep);
+                    stop_reason = stop.to_string();
+                    break;
+                }
             }
             let focused_hwnd = match result {
                 Ok((rep, focused)) => {
@@ -1910,7 +1933,7 @@ impl DesktopPlatform for PlatformBackend {
                 let field_focus = if checked_batch
                     && params.semantic_continuation
                     && params.block_system_input
-                    && !self.input.check_user_input_activity()
+                    && self.input.ensure_not_taken_over().is_ok()
                     && step.op == "type"
                     && reports.last().is_some_and(|r| r.detail == "uia_value")
                 {
@@ -1964,10 +1987,12 @@ impl DesktopPlatform for PlatformBackend {
                     .is_some_and(|r| foreground_root_matches(r.hwnd))
             })
         };
-        let took_over = self.input.watch(touched_foreground(self))
-            && self
-                .input
-                .conflict_during_refresh(acknowledged_hid, input::Readback::BeforeRefresh);
+        let before_refresh = if self.input.watch(touched_foreground(self)) {
+            self.input
+                .conflict_during_refresh(acknowledged_hid, input::Readback::BeforeRefresh)
+        } else {
+            Ok(())
+        };
         if let Err(rel_err) = self.input.release_held_inputs() {
             if !warning.is_empty() {
                 warning.push(' ');
@@ -2032,13 +2057,30 @@ impl DesktopPlatform for PlatformBackend {
             .as_ref()
             .and_then(|target| parse_window_token(&target.window_id))
             .is_some_and(|(hwnd, _, _)| foreground_root_matches(hwnd));
-        if took_over
-            || (self.input.watch(now_foreground)
-                && self
-                    .input
-                    .conflict_during_refresh(acknowledged_hid, input::Readback::AfterRefresh))
-        {
-            stop_reason = "human_takeover".to_string();
+        let after_refresh = if self.input.watch(now_foreground) {
+            self.input
+                .conflict_during_refresh(acknowledged_hid, input::Readback::AfterRefresh)
+        } else {
+            Ok(())
+        };
+        let refresh_err = match (before_refresh, after_refresh) {
+            (Err(e), _) if e.code == "human_takeover" => Some(e),
+            (_, Err(e)) if e.code == "human_takeover" => Some(e),
+            (Err(e), _) | (_, Err(e)) => Some(e),
+            (Ok(()), Ok(())) => None,
+        };
+        if let Some(err) = refresh_err {
+            if err.code == "human_takeover" {
+                stop_reason = "human_takeover".to_string();
+            } else {
+                if stop_reason.is_empty() {
+                    stop_reason = "step_failed".to_string();
+                }
+                if !warning.is_empty() {
+                    warning.push(' ');
+                }
+                warning.push_str(&err.message);
+            }
         }
         if stop_reason.is_empty()
             && warning.is_empty()
@@ -2069,11 +2111,16 @@ impl DesktopPlatform for PlatformBackend {
         self.input.begin_batch();
         self.input.watch(true);
         let result = self.app_command(params, cancel);
-        if self.input.check_user_input_activity() {
-            return Err(HelperError::new(
-                "human_takeover",
-                "User input during application control. The action may have taken effect. Do not repeat it.",
-            ));
+        if let Err(err) = self.input.ensure_not_taken_over() {
+            if err.code == "human_takeover" {
+                return Err(HelperError::new(
+                    "human_takeover",
+                    "User input during application control. The action may have taken effect. Do not repeat it.",
+                ));
+            }
+            if result.is_ok() {
+                return Err(err);
+            }
         }
         result
     }
@@ -2089,17 +2136,8 @@ impl DesktopPlatform for PlatformBackend {
                 Ok(ClipboardResult { text, truncated })
             }
             "write" => {
-                if self.frame_pending.is_none() {
-                    self.input.begin_batch();
-                }
-                self.input.guarded(cancel, || {
-                    write_clipboard_text(
-                        &params.text,
-                        Dispatch {
-                            cancel,
-                            activity: &|| self.input.ensure_not_taken_over(),
-                        },
-                    )
+                self.write_clipboard_guarded(cancel, |gate| {
+                    write_clipboard_text(&params.text, gate)
                 })?;
                 Ok(ClipboardResult {
                     text: params.text.clone(),
@@ -2873,6 +2911,106 @@ mod tests {
             backend.frame_pending.is_none(),
             "wait early error must clear frame_pending"
         );
+    }
+
+    #[test]
+    fn follow_up_sample_failure_blocks_clipboard_write_on_takeover_and_missing_baseline() {
+        let _guard = TEST_BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut backend = PlatformBackend::new().expect("init backend");
+        let cancel = AtomicBool::new(false);
+        let frame = || CapturedFrame {
+            keyboard: None,
+            window: WindowInfo::default(),
+        };
+
+        // Both single-read failures at passive frame publication retain the prior valid field,
+        // so user input after the screenshot returns still blocks clipboard(write) with 0 writes.
+        for (publish_sample, after_user) in [
+            ((Some((0, 0)), None), (Some((0, 0)), Some(300))),
+            ((None, Some(100)), (Some((220, 0)), Some(100))),
+        ] {
+            backend.input.simulate_input(0, 0, 100);
+            backend.input.begin_batch();
+            backend.frame_pending = Some(frame());
+            backend
+                .input
+                .simulate_sample(publish_sample.0, publish_sample.1);
+            backend.input.finish_follow_up(|| false, true).unwrap();
+            backend.input.simulate_sample(after_user.0, after_user.1);
+            let mut writes = 0usize;
+            let err = backend
+                .write_clipboard_guarded(&cancel, |gate| {
+                    gate.commit(|| {
+                        writes += 1;
+                        Ok(())
+                    })
+                })
+                .unwrap_err();
+            assert_eq!(err.code, "human_takeover");
+            assert_eq!(writes, 0);
+        }
+
+        // Normal sampling: unrelated background activity before publication does not block writes.
+        backend.input.simulate_input(0, 0, 100);
+        backend.input.begin_batch();
+        backend.frame_pending = Some(frame());
+        backend.input.simulate_input(220, 0, 300);
+        backend.input.finish_follow_up(|| false, true).unwrap();
+        let mut writes = 0usize;
+        backend
+            .write_clipboard_guarded(&cancel, |gate| {
+                gate.commit(|| {
+                    writes += 1;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert_eq!(writes, 1);
+
+        // User input after publication still blocks the next write.
+        backend.input.simulate_input(220, 0, 301);
+        let err = backend
+            .write_clipboard_guarded(&cancel, |gate| {
+                gate.commit(|| {
+                    writes += 1;
+                    Ok(())
+                })
+            })
+            .unwrap_err();
+        assert_eq!(err.code, "human_takeover");
+        assert_eq!(writes, 1);
+
+        // Without any trusted prior value, clipboard(write) stays blocked until a valid baseline exists.
+        for missing in [(Some((0, 0)), None), (None, Some(100)), (None, None)] {
+            backend.input.simulate_sample(missing.0, missing.1);
+            backend.input.begin_batch();
+            backend.frame_pending = Some(frame());
+            backend.input.finish_follow_up(|| false, true).unwrap();
+            backend.input.simulate_input(0, 0, 100);
+            let mut writes = 0usize;
+            let err = backend
+                .write_clipboard_guarded(&cancel, |gate| {
+                    gate.commit(|| {
+                        writes += 1;
+                        Ok(())
+                    })
+                })
+                .unwrap_err();
+            assert_eq!(err.code, "unavailable");
+            assert_eq!(writes, 0);
+
+            // Clearing the unverified frame and starting a fresh batch after recovery allows writes.
+            backend.frame_pending = None;
+            backend
+                .write_clipboard_guarded(&cancel, |gate| {
+                    gate.commit(|| {
+                        writes += 1;
+                        Ok(())
+                    })
+                })
+                .unwrap();
+            assert_eq!(writes, 1);
+        }
     }
 
     #[test]
