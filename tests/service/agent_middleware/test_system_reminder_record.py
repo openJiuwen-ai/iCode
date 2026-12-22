@@ -775,6 +775,7 @@ async def _folded_second_turn(
     next_opener = _user("second")
     middleware.prepare_turn()
     last_words.set_last_words("progress note")
+    middleware.queue_hook_reminders(["[LAST_WORDS] ordinary hook"])
     wire = await enrich_call(middleware, [opener, _assistant("a"), next_opener])
     return middleware, opener, next_opener, wire
 
@@ -786,13 +787,12 @@ async def test_restore_folded_reminders_resends_the_catalog_before_last_words(
     before = wire[2]
     before_texts = _texts(before)
     assert before_texts[-1].startswith(_LAST_WORDS_PREFIX)
+    assert _wrap("[LAST_WORDS] ordinary hook") in before_texts[:-1]
     record_before = _record(next_opener)
 
     # A fold below the middleware excludes the catalog's carrier in place.
     opener.additional_properties[EXCLUDED_KEY] = True
-    index = middleware.restore_folded_reminders(wire)
-
-    assert index == 2
+    assert middleware.restore_folded_reminders(wire) == 2
     rebuilt = wire[2]
     assert rebuilt is not before
     assert rebuilt.additional_properties is next_opener.additional_properties

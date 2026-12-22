@@ -29,6 +29,7 @@ from chrys.kernel.compaction import included_messages
 from chrys.kernel.context_marks import InputMark, input_marks
 from chrys.kernel.context_plan import ContextPlan, Key, Target
 from chrys.kernel.evidence import message_source
+from chrys.service.agent_middleware.system_reminder import observe_hook_notices
 from chrys.service.extension_events import HostedProjection, _proposal, _text, hosted_status, request_result_facts
 
 if TYPE_CHECKING:
@@ -257,6 +258,8 @@ class DynamicContext:
                 placement and placement.confirmed and placement.target == target and placement.action != "invalidate"
             )
             states[target.extension].append(ContextState(target.key, target.version, target.text, shown, confirmed))
+        if needed and any(mark.kind == "hook" for mark in snapshot.marks):
+            observe_hook_notices(messages)
         values = await events.request(
             snapshot.messages, incremental, {k: tuple(v) for k, v in states.items()}, _view(snapshot.marks)
         )

@@ -253,7 +253,7 @@ async def remind(request: ModelRequest):
 
 目录和压缩历史查询在确认存在时返回 `True`，确认缺失时返回 `False`。若 `view.complete` 为假，可查看 `view.incomplete_reason`。远端前缀未知时（`unknown_prefix`），未找到的项返回 `None`。旧提醒缺少来源时（`legacy_reminders`），只有 Hook 提醒列表可能不完整。插话在保存和恢复后保留已知来源，仅凭旧记录的文本匹配无法确认用户身份。
 
-折叠可能暂时隐藏提醒。同一提醒可能出现在多条输入中。历史编辑删除最后一条承载它的输入时，`on_history_change` 的 `event.removed_hook_notices` 才会列出该提醒。收到 `event.reset` 时清空本地记录。
+折叠可能暂时隐藏提醒。同一提醒可能出现在多条输入中。历史编辑删除最后一条承载它的输入时，`on_history_change` 的 `event.removed_hook_notices` 才会列出该提醒。即使请求在编码前中止，插件在 `before_model` 中见过的提醒也遵循这个规则。收到 `event.reset` 时清空本地记录。
 
 ### 调用当前模型
 

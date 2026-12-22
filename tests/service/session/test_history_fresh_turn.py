@@ -51,20 +51,29 @@ def test_retry_carries_pending_input_withdrawals_across_marker_cleanup() -> None
     assert record["version"] == events.version
 
 
-async def test_tail_edit_does_not_withdraw_a_notice_also_present_on_the_retained_opener() -> None:
-    from tests.support.reminder_calls import enrich_call, expected_hook_record
+@pytest.mark.parametrize("opener_encoded", [False, True])
+@pytest.mark.parametrize("delta_encoded", [False, True])
+async def test_tail_edit_does_not_withdraw_a_notice_also_present_on_the_retained_opener(
+    opener_encoded, delta_encoded
+) -> None:
+    from chrys.service.agent_middleware.system_reminder import observe_hook_notices, recorded_hook_notices
+    from tests.support.reminder_calls import enrich_call
     from tests.support.reminder_stack import reminder_pair
 
     middleware, _ = reminder_pair(runtime=None)
     middleware.prepare_turn()
     middleware.queue_hook_reminders(["first"])
     opener, injected = _opener("go"), _guidance()
-    await enrich_call(middleware, [opener])
+    observe_hook_notices(await enrich_call(middleware, [opener], requests=int(opener_encoded)))
     middleware.queue_drained_injection_reminders(["second"])
     # A service continuation renders the current turn's notices on the delta alone.
-    await enrich_call(middleware, [injected], options={"previous_response_id": "resp_1"})
-    assert expected_hook_record(opener, "first") == expected_hook_record(injected, "first")
-    removed = expected_hook_record(injected, "second")["notice_id"]
+    delta = await enrich_call(
+        middleware, [injected], options={"previous_response_id": "resp_1"}, requests=int(delta_encoded)
+    )
+    observe_hook_notices(delta)
+    [first] = recorded_hook_notices([opener], include_pending=True)
+    shared, removed = recorded_hook_notices([injected], include_pending=True)
+    assert first == shared != removed
     manager = _history([opener, Message("assistant", ["partial"]), injected])
     extension_state.checkpoint(manager.state, {}, ExtensionEvents({}))
 
@@ -72,6 +81,34 @@ async def test_tail_edit_does_not_withdraw_a_notice_also_present_on_the_retained
     assert edit.removed_notices == (removed,)
     saved = extension_state.EventHistory.load(extension_state.restore(manager.state))
     assert saved.drain_notices() == (removed,)
+
+
+async def test_retry_promotes_only_the_hooks_that_reach_encoding() -> None:
+    from chrys.foundation.models.history_markers import copy_reminder_record
+    from chrys.service.agent_middleware.system_reminder import observe_hook_notices, recorded_hook_notices
+    from tests.support.reminder_calls import enrich_call, expected_hook_record
+    from tests.support.reminder_stack import reminder_pair
+
+    middleware, _ = reminder_pair(runtime=None)
+    middleware.prepare_turn()
+    middleware.queue_hook_reminders(["new hook"])
+    opener = _opener("go")
+    earlier = new_analytics_id()
+    key = HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY
+    opener.additional_properties[key] = [earlier, "invalid", {}]
+    prepared = await enrich_call(middleware, [opener], requests=0)
+    observe_hook_notices(prepared)
+    observe_hook_notices(prepared)
+    assert not recorded_hook_notices([opener])
+    old, new = recorded_hook_notices([opener], include_pending=True)
+    assert old == earlier
+    retry = _opener("go")
+    copy_reminder_record(opener.additional_properties, retry.additional_properties)
+    await enrich_call(middleware, [retry])
+    assert expected_hook_record(retry, "new hook")["notice_id"] == new
+    assert retry.additional_properties[key] == [earlier]
+    assert opener.additional_properties[key] == [earlier, new]
+    assert _history([retry]).prepare_fresh_turn().removed_notices == (new, earlier)
 
 
 def test_live_and_saved_history_apply_the_same_withdrawals_once() -> None:

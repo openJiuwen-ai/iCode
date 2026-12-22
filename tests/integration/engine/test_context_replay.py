@@ -22,6 +22,7 @@ from chrys.foundation.events.types import (
 from chrys.foundation.tool_kinds import set_tool_kind
 from chrys.kernel import tool
 from chrys.kernel.context_delivery import ContextMessages
+from chrys.service.agent_middleware.system_reminder import recorded_hook_notices
 from chrys.service.context.compaction.last_words import LastWordsGenerator
 from chrys.service.llm.context_projection import finalize_context
 from chrys.service.llm.mock import MockResponse
@@ -71,6 +72,54 @@ async def test_interrupted_retry_keeps_guidance_source(make_pipeline_ctx, monkey
     await ctx.bus.publish(UserRetry(), raise_handler_errors=True)
     await wait_for_idle(ctx)
     assert sys.modules["_chrys_extension_identity_probe"].sources == ["human_user"]
+
+
+@pytest.mark.parametrize("restore", [False, True])
+@pytest.mark.parametrize("stop", [False, True])
+async def test_unanswered_input_withdraws_hook_seen_before_encoding(make_pipeline_ctx, monkeypatch, restore, stop):
+    install_file_extension(
+        monkeypatch,
+        "notice_probe",
+        """from chrys.extensions import Extension
+extension = Extension()
+shown, removed = [], []
+@extension.before_model
+async def observe(request):
+    shown.extend(n.notice_id for n in request.visible_context.hook_notices)
+@extension.on_history_change
+async def change(event):
+    removed.extend(n.notice_id for n in event.removed_hook_notices)
+""",
+    )
+    ctx = await make_pipeline_ctx([MockResponse(text="ok"), MockResponse(text="done")], extensions=["notice_probe"])
+    await ctx.send_message("baseline")
+    ctx.engine.current.loaded.reminder_middleware.queue_hook_reminders(["cancelled requirement"], for_next_turn=True)
+    if stop:
+        started = asyncio.Event()
+
+        async def pause(*args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        with monkeypatch.context() as mp:
+            mp.setattr(ctx.mock_client, "_prepare_messages_for_model_call", pause)
+            await ctx.bus.publish(UserMessage(text="abandon"), raise_handler_errors=True)
+            await asyncio.wait_for(started.wait(), ENGINE_TURN_TIMEOUT)
+            await ctx.send_interrupt()
+            await wait_for_idle(ctx)
+    else:
+        error_on_nth(ctx, 1)
+        await ctx.send_message("abandon")
+    probe = sys.modules["_chrys_extension_notice_probe"]
+    [notice] = probe.shown
+    assert not probe.removed
+    stored = await ctx.store.load_session(ctx.session_id)
+    assert not recorded_hook_notices(stored["messages"])
+    if restore:
+        await ctx.bus.publish(SessionNew(), raise_handler_errors=True)
+        await ctx.engine.on_session_restore(SessionRestore(session_id=ctx.session_id, require_leave_confirmation=False))
+    await ctx.send_message("replacement")
+    assert sys.modules["_chrys_extension_notice_probe"].removed == [notice]
 
 
 async def test_consumed_input_keeps_source_after_persistence_and_restore(make_pipeline_ctx, monkeypatch):
@@ -181,6 +230,8 @@ async def basic(request):
         compaction=CompactionConfig(enabled=True),
         max_context_tokens=48000,
     )
+    hook = "[LAST_WORDS] keep this hook"
+    ctx.engine.current.loaded.reminder_middleware.queue_hook_reminders([hook], for_next_turn=True)
     strategy = ctx.engine.current.loaded.bindings._compaction_strategy
 
     gen = LastWordsGenerator(
@@ -217,3 +268,5 @@ async def basic(request):
         assert "[Stable note]" in str(main[:-2])
         assert extended[: len(main)] == main
         assert "<current_task_request>" in str(extended[-1])
+        for offset in (1, 2):
+            assert str(requests[index + offset][1][codec]).count(hook) == 1, codec

@@ -201,7 +201,10 @@ async def update(request):
         await scope.aclose()
 
 
-async def test_hidden_input_change_refreshes_view_and_only_a_withdrawal_removes_the_notice(tmp_path, monkeypatch):
+@pytest.mark.parametrize("encoded", [False, True])
+async def test_hidden_input_change_refreshes_view_and_only_a_withdrawal_removes_the_notice(
+    tmp_path, monkeypatch, encoded
+):
     install_file_extension(monkeypatch, "inspect_view", _OBSERVER)
     parts = await assemble_extensions(extension_build(tmp_path), ["inspect_view"], taken=[])
     scope = parts.new_scope([])
@@ -226,7 +229,7 @@ async def test_hidden_input_change_refreshes_view_and_only_a_withdrawal_removes_
             await source.collect(plan, await enrich_call(mw, [opener]))
             assert observer.requests[-1].visible_context.has_catalog("skills") is False
             mw.queue_hook_reminders(["private notice"])
-            prepared = await enrich_call(mw, [opener])
+            prepared = await enrich_call(mw, [opener], requests=int(encoded))
             await source.collect(plan, prepared)
             await source.collect(plan, prepared)
             initial, updated = observer.requests
@@ -294,6 +297,7 @@ async def test_incremental_request_inherits_only_confirmed_prefix_facts(tmp_path
             assert view.complete and view == first.visible_context
             assert view.has_catalog("skills") and view.has_compacted_history
             assert len(view.hook_notices) == 1
+            assert HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY not in delta[0].additional_properties
             # A projected but unanswered change cannot advance the prefix.
             mw.prepare_turn()
             mw.queue_hook_reminders(["speculative"])

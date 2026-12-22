@@ -99,7 +99,12 @@ from chrys.foundation.models.approval_evidence import (
     read_message_source,
     stamp_content_provenance,
 )
-from chrys.foundation.models.history_markers import HistoryMarkerKind, LastWordsRecord, read_last_words_record
+from chrys.foundation.models.history_markers import (
+    HistoryMarkerKind,
+    LastWordsRecord,
+    read_last_words_record,
+    read_pending_hook_notices,
+)
 from chrys.foundation.models.turns import is_continuation_message, opens_turn
 from chrys.foundation.trajectory.ids import is_valid_analytics_id, new_analytics_id
 from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY, read_analytics_item_id
@@ -113,7 +118,7 @@ from chrys.kernel import (
     is_local_history_conversation_id,
 )
 from chrys.kernel.client import continuation_token_response_id, resolve_effective_conversation_handle
-from chrys.kernel.context_marks import InputMark
+from chrys.kernel.context_marks import InputMark, input_marks
 from chrys.kernel.middleware import ChatMiddleware
 from chrys.service.context.middleware.usage import stored_context_tokens
 from chrys.service.context.reminder_text import REMINDER_TAG_CLOSE, REMINDER_TAG_OPEN, escape_system_reminder_tags
@@ -145,10 +150,7 @@ _log = logging.getLogger(__name__)
 SERVICE_CATALOGS_KEY = "service_catalogs"
 
 LAST_WORDS_PREFIX = "[LAST_WORDS] "
-"""Opens every LAST_WORDS block (rendered by ``compaction.last_words_state``).
-
-Load-bearing: ``refresh_last_words_reminder`` finds the blocks to replace by
-it, so it must stay byte-identical."""
+"""Model-facing label for the progress note."""
 
 
 def wrap_system_reminder(content: str) -> str:
@@ -248,15 +250,40 @@ def _recorded_reminders(properties: Mapping[str, Any]) -> list[_ReminderItem]:
     return items
 
 
-def recorded_hook_notices(messages: Iterable[Message]) -> tuple[str, ...]:
-    """Read the removed messages themselves, even when compaction has hidden them."""
-    return tuple(
-        item.notice_id
-        for message in messages
-        if message.role == "user"
-        for item in _recorded_reminders(message.additional_properties)
-        if item.notice_id
-    )
+def _find_user_message(messages: Sequence[Message]) -> tuple[Message | None, int]:
+    """Return the last user ``Message`` and its index, or ``(None, -1)``."""
+    for i in range(len(messages) - 1, -1, -1):
+        if messages[i].role == "user":
+            return messages[i], i
+    return None, -1
+
+
+def recorded_hook_notices(messages: Iterable[Message], *, include_pending: bool = False) -> tuple[str, ...]:
+    """Read carrier IDs even when compaction has hidden them. Tail edits also undo pending observations."""
+    ids: list[str] = []
+    for message in messages:
+        if message.role == "user":
+            props = message.additional_properties
+            ids.extend(item.notice_id for item in _recorded_reminders(props) if item.notice_id)
+            if include_pending:
+                ids.extend(read_pending_hook_notices(props))
+    return tuple(ids)
+
+
+def observe_hook_notices(messages: Sequence[Message]) -> None:
+    """Remember candidate IDs before an observer can be interrupted, without recording a delivery."""
+    # Only the last user message receives new Hooks. Earlier carriers replay their records.
+    carrier, _ = _find_user_message(messages)
+    if carrier is None:
+        return
+    ids = [mark.value for mark in input_marks((carrier,)) if mark.kind == "hook"]
+    if not ids:
+        return
+    props = carrier.additional_properties
+    pending = read_pending_hook_notices(props)
+    known = set(recorded_hook_notices((carrier,))).union(pending)
+    if new := [key for key in ids if key not in known]:
+        props[HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY] = [*pending, *new]
 
 
 def _history_newest_first(state: Mapping[str, Any]) -> Iterable[Message]:
@@ -286,6 +313,13 @@ def _append_reminders(properties: dict[str, Any], items: Sequence[_ReminderItem]
     records = list(previous) if isinstance(previous, list) else []
     records.extend(item.to_record() for item in items)
     properties[key] = records
+    if pending := read_pending_hook_notices(properties):
+        delivered = {item.notice_id for item in items}
+        remaining = [key for key in pending if key not in delivered]
+        if remaining:
+            properties[HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY] = remaining
+        else:
+            properties.pop(HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY)
 
 
 def _is_visible(message: Message) -> bool:
@@ -960,7 +994,7 @@ class SystemReminderMiddleware(ChatMiddleware):
         count still describes the pre-refresh contents.  Returns the index of
         the replaced entry, or ``None`` when the list was left unmodified.
         """
-        _, last_idx = self._find_user_message(messages)
+        _, last_idx = _find_user_message(messages)
         if last_idx < 0:
             return None
         idx = self._last_words_carrier(messages, last_idx)
@@ -1056,7 +1090,7 @@ class SystemReminderMiddleware(ChatMiddleware):
             in_view = {**request.held, **in_view, **staged}
             request.local = {**local, **staged}
         state = self._turns.current()
-        message, idx = self._find_user_message(messages)
+        message, idx = _find_user_message(messages)
         if state is None or message is None or not _is_visible(message):
             return None
         missing = _catalog_updates(in_view, self._catalog_items(state, in_view), self._withdrawn_notices)
@@ -1084,17 +1118,10 @@ class SystemReminderMiddleware(ChatMiddleware):
         return idx
 
     @staticmethod
-    def _is_last_words_reminder_content(content: Any) -> bool:
-        """Whether a content item is a middleware-authored LAST_WORDS reminder.
-
-        User-authored reminder tags are escaped during enrichment, so a raw
-        wrapped ``[LAST_WORDS]`` block can only come from the LAST_WORDS state.
-        """
-        return (
-            content.type == "text"
-            and content.text is not None
-            and content.text.startswith(f"{REMINDER_TAG_OPEN}\n{LAST_WORDS_PREFIX}")
-        )
+    def _is_last_words_reminder_content(content: Content) -> bool:
+        """Only the host's progress note is replaceable. Hook text may use the same prefix."""
+        origin = content.additional_properties.get(HistoryMarkerKind.REMINDER_ORIGIN_KEY)
+        return isinstance(origin, InputMark) and origin.kind == "progress_note"
 
     def queue_hook_reminders(
         self, reminders: Sequence[str | SkillReferenceReminder], *, for_next_turn: bool = False
@@ -1216,7 +1243,7 @@ class SystemReminderMiddleware(ChatMiddleware):
         # ``Sequence`` accepted at its external boundary.
         messages = cast("list[Message]", context.messages)
         self.reapply_confirmed_deliveries(messages)
-        target, target_idx = self._find_user_message(messages)
+        target, target_idx = _find_user_message(messages)
         if target is not None and not _is_visible(target):
             target, target_idx = None, -1
         records = self._rendered_records(messages)
@@ -1852,14 +1879,6 @@ class SystemReminderMiddleware(ChatMiddleware):
     def _recorded_last_words(self, record: LastWordsRecord) -> str:
         """The recorded block as this session sends it: its dropped-call records are the session's own copies."""
         return self._last_words.recorded_block(record) if self._last_words is not None else record.text
-
-    @staticmethod
-    def _find_user_message(messages: Sequence[Message]) -> tuple[Message | None, int]:
-        """Return the last user ``Message`` and its index, or ``(None, -1)``."""
-        for i in range(len(messages) - 1, -1, -1):
-            if messages[i].role == "user":
-                return messages[i], i
-        return None, -1
 
     @staticmethod
     def _has_system_reminder_tags(message: Message) -> bool:

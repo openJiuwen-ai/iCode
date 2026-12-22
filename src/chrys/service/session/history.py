@@ -604,11 +604,11 @@ class SessionHistoryManager:
             return FreshTurnCleanup()
 
         removed = _user_item_ids(tail)
-        notices = recorded_hook_notices(tail)
+        notices = recorded_hook_notices(tail, include_pending=True)
         if notices:
             # The same Hook can ride both the opener and a service delta.
             # Only deleting its last carrier withdraws it.
-            kept = set(recorded_hook_notices(islice(messages, start)))
+            kept = set(recorded_hook_notices(islice(messages, start), include_pending=True))
             notices = tuple(key for key in dict.fromkeys(notices) if key not in kept)
         extension_state.prepare_tail_edit(state, start, retained, removed_inputs=removed, removed_notices=notices)
         messages[start:] = retained

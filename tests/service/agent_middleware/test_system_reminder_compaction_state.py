@@ -256,6 +256,7 @@ class TestRefreshLastWordsReminder:
         re-misses on it."""
         mw, lw = reminder_pair()
         mw.prepare_turn(usage={})
+        mw.queue_hook_reminders(["[LAST_WORDS] keep this hook"])
         original = _user("please do X")
         compacting = ChatContext(client=None, messages=[original], options=None)
 
@@ -277,6 +278,7 @@ class TestRefreshLastWordsReminder:
         refreshed = compacting.messages[0]
         sent_next = next_call.messages[0]
         assert "[phase4 note]" in (refreshed.contents[-1].text or "")
+        assert any("keep this hook" in (c.text or "") for c in refreshed.contents)
         assert [c.text for c in refreshed.contents] == [c.text for c in sent_next.contents]
 
 
