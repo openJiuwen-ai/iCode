@@ -63,8 +63,9 @@ def test_shadow_exact_match_distinguishes_descriptors_from_arguments(command, ex
 
 @pytest.mark.parametrize("operator", ["&&", "||"])
 @pytest.mark.parametrize("left", ["echo first", "echo first 2>err"])
-def test_list_redirect_belongs_to_final_command(operator, left):
-    prefix = f"{left} {operator} ! "
+@pytest.mark.parametrize("gap", [" ", "\n  ", " # check\n  ", "\n# first\n# second\n\t"])
+def test_list_redirect_belongs_to_final_command(operator, left, gap):
+    prefix = f"{left} {operator}{gap}! "
     command = f"{prefix}cat 0</dev/null 2>&1"
     analysis = analyze(command)
     first, last = analysis.executable_nodes
@@ -73,6 +74,34 @@ def test_list_redirect_belongs_to_final_command(operator, left):
     assert last.source_span == (len(prefix), len(prefix) + 3)
     assert analysis.command_suffixes[-1] == (last.source_span[1], len(command))
     assert all(end <= len(left) for _, end in analysis.command_suffixes[:-1])
+
+
+@pytest.mark.parametrize("prefix", ["true && ", "false || ", "true &&\n  ", "false || # check\n  "])
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [
+        (">log extra", ("cat", "extra")),
+        (">log extra 2>&1", ("cat", "extra")),
+        (">log extra 2>err more", ("cat", "extra", "more")),
+        ("0</dev/null", ("cat",)),
+        ("0 </dev/null", ("cat", "0")),
+        (">log '$arg'", ("cat", "$arg")),
+        ('>log "$arg"', None),
+    ],
+)
+def test_shadow_exact_match_for_final_list_command(prefix, suffix, expected):
+    command = f"{prefix}cat {suffix}"
+    first, last = analyze(command).executable_nodes
+    assert first.argv == (prefix.split()[0],)
+    assert last.argv == expected
+    rules = tuple(
+        Rule(" ".join(argv), Matcher("argv_exact", argv))
+        for argv in [("cat",), ("cat", "0"), ("cat", "extra"), ("cat", "extra", "more"), ("cat", "$arg")]
+    )
+    result = route(command, "bash", Policy("shadow", "fixture", rules))
+    assert result.route is result.policy_candidate is Route.DEFER
+    matches = (CommandMatch(last.source_span, (" ".join(expected),)),) if expected else ()
+    assert result.matches == matches
 
 
 @pytest.mark.parametrize(

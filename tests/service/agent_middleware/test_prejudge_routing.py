@@ -979,20 +979,26 @@ async def test_standalone_argument_after_redirect_preserves_auto_approval(monkey
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
 @pytest.mark.parametrize("argv", ["command -v git", "bash ./build.sh", "env LC_ALL=C grep -q ready build.sh"])
+@pytest.mark.parametrize("gap", [" ", "\n  ", " # check\n  "])
 @pytest.mark.parametrize(
     ("template", "reason"),
     [
-        ("if test -d . && ! {} >/dev/null 2>&1; then echo missing; fi", "if_statement"),
-        ("if test -d . && {} >/dev/null 2>&1; then echo missing; fi", "if_statement"),
-        ("if test -d . && ! {}; then echo missing; fi", "if_statement"),
-        ("false || ! {} >/dev/null", "redirected_statement"),
-        ("false || {} >/dev/null", "redirected_statement"),
-        ("false || ! {}", "negated_command"),
-        ("true && false || ! {} 0</dev/null 2>&-", "redirected_statement"),
+        ("if test -d . &&{gap}! {} >/dev/null 2>&1; then echo missing; fi", "if_statement"),
+        ("if test -d . &&{gap}{} >/dev/null 2>&1; then echo missing; fi", "if_statement"),
+        ("if test -d . &&{gap}! {}; then echo missing; fi", "if_statement"),
+        ("false ||{gap}! {} >/dev/null 2>&1", "redirected_statement"),
+        ("false ||{gap}! {} >/dev/null", "redirected_statement"),
+        ("false ||{gap}{} >/dev/null", "redirected_statement"),
+        ("true &&{gap}{} 0</dev/null", "redirected_statement"),
+        ("false ||{gap}{} >log extra 2>&1", "redirected_statement"),
+        ("false ||{gap}! {}", "negated_command"),
+        ("true && false ||{gap}! {} 0</dev/null 2>&-", "redirected_statement"),
     ],
 )
-async def test_final_list_command_preserves_auto_approval(monkeypatch, caplog, mode, argv, template, reason):
-    command = template.format(argv)
+async def test_final_list_command_preserves_auto_approval(monkeypatch, caplog, mode, argv, gap, template, reason):
+    command = template.format(argv, gap=gap)
+    if reason == "negated_command" and "#" in gap:
+        reason = "comment"
     assert shell_command_review_reason(command, shell_name="bash") is None
     await _assert_carrier_sensitivity(
         monkeypatch, caplog, mode, False, command, argv.split()[0], "clear", clear_reason=reason
@@ -1054,6 +1060,11 @@ async def test_partial_ast_defers_compounds_to_ordinary_review(
         pytest.param("if bash 0<&-; then echo ok; fi", "bash", None, id="close-stdin-shell"),
         pytest.param("if bash 0</dev/null; then echo ok; fi", "bash", None, id="redirect-stdin-no-script"),
         pytest.param("false || ! bash 0</dev/null", "bash", None, id="negated-list-stdin"),
+        pytest.param("false || # check\n  ! bash 0</dev/null", "bash", None, id="commented-list-stdin"),
+        pytest.param("true &&\n  ! command -v git >log extra", "command", None, id="multiline-list-extra-word"),
+        pytest.param("true && bash 0</dev/null", "bash", None, id="list-stdin-no-script"),
+        pytest.param("true && bash 0</dev/null extra", "bash", None, id="list-stdin-trailing-word"),
+        pytest.param("false || command -v git 2> 0</dev/null", "command", None, id="list-missing-file-target"),
         pytest.param("bash 2>&- extra", "bash", None, id="shell-after-close"),
         pytest.param("bash -e 2>&- extra", "bash", None, id="shell-option-after-close"),
         pytest.param("true && ! command -v git >log extra", "command", None, id="negated-list-extra-word"),

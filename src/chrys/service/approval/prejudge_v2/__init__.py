@@ -464,15 +464,17 @@ def _redirect_body(node: Any, data: bytes) -> Any:
             return node
         node = parent
         parent = node.parent
-    # In "left && ! right >log" the grammar wraps the entire list in the
-    # redirected statement. Verify that the negation is its final operand.
-    if node.type == "negated_command" and parent is not None and parent.type == "list" and parent.child_count == 3:
-        left, operator, right = parent.children
+    # The grammar wraps "left && right >log" in a redirected list, even for "! right".
+    # Only comments and layout may intervene between the operator and the final operand.
+    if parent is not None and parent.type == "list" and parent.child_count >= 3:
+        left, operator, *comments, right = parent.children
         if (
             right.id == node.id
+            and right.type in {"command", "negated_command"}
             and left.is_named
             and operator.type in {"&&", "||"}
-            and covered(parent, data, _HORIZONTAL)
+            and all(child.type == "comment" for child in comments)
+            and covered(parent, data, _LAYOUT)
         ):
             return parent
     return node
@@ -493,6 +495,7 @@ def _command_suffix(node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc])
             return redirects[-1].end_byte, []
         return None, []
     literal = bool(redirects)
+    trailing: list[Any] = []
     for redirect in redirects:
         if redirect.type != "file_redirect":
             literal = False
@@ -500,17 +503,13 @@ def _command_suffix(node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc])
         target_literal, arguments = _file_redirect(redirect, data)
         if arguments is None:
             return None, None
-        if arguments:
-            # Do not extend a compound command's verified position past a redirect.
-            if (
-                target_literal
-                and parent.child_count == 2
-                and node.type == "command"
-                and parent.parent.type == "program"
-            ):
-                return None, arguments
-            return None, None
+        trailing.extend(arguments)
         literal &= target_literal
+    if trailing:
+        # Only the final simple command owns words interleaved with its redirects.
+        standalone = node.type == "command" and parent.parent.type == "program" and len(redirects) == 1
+        final_command = node.type == "list" and node.children[-1].type == "command"
+        return None, trailing if literal and (standalone or final_command) else None
     return (redirects[-1].end_byte if literal else None), []
 
 
