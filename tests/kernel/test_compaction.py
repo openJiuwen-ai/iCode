@@ -14,6 +14,7 @@ import json
 import weakref
 from io import BytesIO
 from typing import TYPE_CHECKING, get_args
+from unittest.mock import patch
 
 import pytest
 
@@ -840,12 +841,21 @@ class TestMixedWriterSeam:
                     )
                 return True
 
-        with caplog.at_level("WARNING", logger="chrys.kernel.compaction"):
+        with (
+            caplog.at_level("WARNING", logger="chrys.kernel.compaction"),
+            patch.object(
+                chrys_compaction,
+                "_partial_tool_call_groups",
+                autospec=True,
+                side_effect=chrys_compaction._partial_tool_call_groups,
+            ) as scan,
+        ):
             projected = await chrys_compaction.apply_compaction(
                 messages,
                 strategy=_NonAtomicStrategy(),
             )
 
+        scan.assert_called_once_with(messages)
         assert projected == [messages[0], messages[-1]]
         assert all(message.additional_properties[chrys_compaction.EXCLUDED_KEY] for message in group)
         warnings = [

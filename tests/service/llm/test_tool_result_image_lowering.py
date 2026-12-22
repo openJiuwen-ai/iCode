@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import Callable
 from dataclasses import replace
@@ -17,7 +18,7 @@ from chrys.kernel import Content, Message
 from chrys.service.llm.anthropic_messages.history import encode_messages
 from chrys.service.llm.chat_completions import history as chat_history
 from chrys.service.llm.chat_completions.client import DEEPSEEK, OPENAI
-from chrys.service.llm.images import UNSUPPORTED_IMAGE_TEXT
+from chrys.service.llm.images import UNSUPPORTED_IMAGE_TEXT, WireImage, wire_image
 from chrys.service.llm.openai_responses.client import OPENAI_RESPONSES
 from chrys.service.llm.openai_responses.replay import encode_input
 from tests.support.images import image_bytes
@@ -32,6 +33,56 @@ def _image_result(call_id: str, text: str = "caption") -> Content:
             Content.from_data(image_bytes("PNG"), "image/png"),
         ],
     )
+
+
+@pytest.mark.parametrize("declared", ["image/png", "image/jpeg", "image/png;charset=utf-8"])
+def test_image_encoders_reuse_canonical_uris_and_preserve_the_payload(declared: str) -> None:
+    raw = image_bytes("PNG")
+    image = Content.from_data(raw, declared)
+    stored = image.uri
+    messages = [Message("user", [image])]
+    payload = base64.b64encode(raw).decode("ascii")
+    canonical = f"data:image/png;base64,{payload}"
+    assert wire_image(image) == WireImage("image/png", canonical, payload)
+    assert wire_image(image, include_data=False) == WireImage("image/png", canonical, None)
+
+    chat = chat_history.encode_messages(messages, variant=OPENAI)
+    responses = encode_input(messages, service_side=False, variant=OPENAI_RESPONSES)
+    anthropic = encode_messages(messages)
+
+    for uri in (chat[0]["content"][0]["image_url"]["url"], responses[0]["content"][0]["image_url"]):
+        assert uri == canonical
+        if declared == "image/png":
+            assert uri is stored
+    assert anthropic[0]["content"][0]["source"] == {"type": "base64", "media_type": "image/png", "data": payload}
+    assert image.uri is stored
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "data:image/png;base64",
+        "data:image/png,iVBORw0KGgo=",
+        "data:image/png;base64,",
+        "data:image/png;base64,@@@@",
+        "file:///tmp/private.png",
+    ],
+)
+def test_broken_image_data_uris_in_history_are_omitted(uri: str) -> None:
+    image = Content("data", uri=uri, media_type="image/png")
+    assert wire_image(image) is None
+    assert wire_image(image, include_data=False) is None
+
+
+@pytest.mark.parametrize("declared", ["image/png", "image/jpeg"])
+def test_chat_tool_image_uses_canonical_uri(declared: str) -> None:
+    image = Content.from_data(image_bytes("PNG"), declared)
+    result = Content.from_function_result("call_1", result=[image])
+    prepared = chat_history.encode_messages([Message("tool", [result])], variant=OPENAI)
+    uri = prepared[-1]["content"][-1]["image_url"]["url"]
+    assert uri == Content.from_data(image_bytes("PNG"), "image/png").uri
+    if declared == "image/png":
+        assert uri is image.uri
 
 
 def test_openai_chat_lowers_single_tool_result_image_after_tool_message() -> None:

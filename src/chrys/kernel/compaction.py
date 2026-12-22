@@ -1438,8 +1438,8 @@ async def apply_compaction(
 
     await strategy(working_messages, context)
 
-    partial_groups = _partial_tool_call_groups(working_messages)
     if strict_projection_atomicity:
+        partial_groups = _partial_tool_call_groups(working_messages)
         introduced_partial_groups = [
             group
             for group in partial_groups

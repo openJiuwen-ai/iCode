@@ -634,6 +634,55 @@ class TestScanWorkdirPaths:
         assert scan.truncated is True
         assert scan.source_truncations["git_cached"] is True
 
+    def test_git_fallback_does_not_merge_the_rg_supplement(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def probes(_root: str, *, file_budget: int):
+            return file_scanner_module._PathProbes(
+                rg=file_scanner_module._PathSourceResult([]),
+                git_cached=file_scanner_module._PathSourceResult(["extra.py"], truncated=True),
+                dot_entries=file_scanner_module._PathSourceResult([".new"]),
+                ignored_visible=file_scanner_module._IgnoredVisibleProbe([]),
+                ignored_dot=file_scanner_module._IgnoredVisibleProbe([]),
+            )
+
+        async def git_files(_root: str, _budget: int):
+            return file_scanner_module._PathSourceResult(["fallback.py"])
+
+        monkeypatch.setattr(file_scanner_module, "_run_probes", probes)
+        monkeypatch.setattr(file_scanner_module, "_scan_git_files", git_files)
+        scan = asyncio.run(scan_workdir_paths(str(tmp_path), file_budget=3))
+        assert _paths(scan.paths) == ["fallback.py", ".new"]
+        assert not scan.truncated
+
+    def test_tracked_and_dot_paths_share_the_primary_dedup_set(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def probes(_root: str, *, file_budget: int):
+            return file_scanner_module._PathProbes(
+                rg=file_scanner_module._PathSourceResult(["a.py"]),
+                git_cached=file_scanner_module._PathSourceResult(["a.py", ".tracked"]),
+                dot_entries=file_scanner_module._PathSourceResult([".tracked", ".new"]),
+                ignored_visible=file_scanner_module._IgnoredVisibleProbe([]),
+                ignored_dot=file_scanner_module._IgnoredVisibleProbe([]),
+            )
+
+        seen_sets: list[set[str]] = []
+        append = file_scanner_module._append_unique_paths
+
+        def record(paths: list[str], seen: set[str], candidates: list[str], *, file_budget: int) -> bool:
+            seen_sets.append(seen)
+            return append(paths, seen, candidates, file_budget=file_budget)
+
+        monkeypatch.setattr(file_scanner_module, "_run_probes", probes)
+        monkeypatch.setattr(file_scanner_module, "_append_unique_paths", record)
+
+        scan = asyncio.run(scan_workdir_paths(str(tmp_path), file_budget=3))
+
+        assert _paths(scan.paths) == ["a.py", ".tracked", ".new"]
+        assert scan.file_count == 3 and not scan.truncated
+        assert seen_sets[0] is seen_sets[1]
+
     def test_truncated_sources_are_keyed_and_merged_in_priority_order(
         self,
         tmp_path: Path,
@@ -1154,6 +1203,33 @@ class TestParallelProbeScheduling:
 
 
 class TestDerivedDirectoryReuse:
+    def test_sibling_directories_stop_at_shared_parent_and_preserve_file_spelling(self) -> None:
+        paths = [
+            "a/b/c/first.py",
+            "a/b/c/x/y/nested.py",
+            "other.py",
+            "a//b/d/e/second.py",
+            "a/b/d/e/third.py",
+        ]
+        expected = [
+            "a/",
+            "a/b/",
+            "a/b/c/",
+            "a/b/c/first.py",
+            "a/b/c/x/",
+            "a/b/c/x/y/",
+            "a/b/c/x/y/nested.py",
+            "other.py",
+            "a/b/d/",
+            "a/b/d/e/",
+            "a//b/d/e/second.py",
+            "a/b/d/e/third.py",
+        ]
+        for budget in range(len(expected) + 1):
+            result = _workdir_path_suggestions(paths, suggestion_budget=budget)
+            assert [entry.path for entry in result.suggestions] == expected[:budget]
+            assert result.truncated == (budget < len(expected))
+
     def test_directory_rows_are_derived_once_per_chained_prefix(self) -> None:
         """A path-sorted input reuses the previous directory chain instead of re-joining it."""
         paths = ["src/a.py", "src/b.py", "src/pkg/c.py", "src/pkg/d.py", "zzz/e.py"]

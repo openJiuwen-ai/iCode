@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from copy import copy
 from typing import Any
 
@@ -23,59 +24,11 @@ _CONTENT_TEXT_FIELDS = ("text", "result", "output", "message", "stdout", "stderr
 """Every string field of a plain content the ceiling bounds."""
 
 
-def _content_texts(content: Content) -> list[str]:
-    """The strings *content* contributes to the ceiling, in bounding order."""
-    if content.type == "function_result":
-        texts = [item.text for item in (content.items or []) if item.type == "text" and isinstance(item.text, str)]
-        if isinstance(content.exception, str):
-            texts.append(content.exception)
-        return texts
-    return [value for name in _CONTENT_TEXT_FIELDS if isinstance(value := getattr(content, name, None), str)]
-
-
-def _original_text(result: Any) -> str:
-    """What the tool produced, measured the way the ceiling measured it."""
-    if isinstance(result, str):
-        return result
-    if isinstance(result, Content):
-        return "\n".join(_content_texts(result))
-    if isinstance(result, list) and all(isinstance(item, Content) for item in result):
-        return "\n".join(item.text for item in result if item.type == "text" and isinstance(item.text, str))
-    return _canonical_result_text(result)
-
-
 def _canonical_result_text(result: Any) -> str:
     try:
         return model_json(result, default=str)
     except TypeError, ValueError:
         return str(result)
-
-
-def _bound_content_list(items: list[Content], ceiling: int) -> list[Content] | None:
-    texts = [item.text for item in items if item.type == "text" and isinstance(item.text, str)]
-    if not texts:
-        return None
-    bounded = truncate_content_texts(texts, ceiling)
-    if bounded is None:
-        return None
-
-    output: list[Content] = []
-    text_index = 0
-    for item in items:
-        if item.type == "text" and item.text is not None:
-            replacement = bounded[text_index]
-            text_index += 1
-            if replacement is None:
-                continue
-            if replacement == item.text:
-                output.append(item)
-            else:
-                item_copy = copy(item)
-                item_copy.text = replacement
-                output.append(item_copy)
-        else:
-            output.append(item)
-    return output
 
 
 def _fit_texts_before_exception(texts: list[str], ceiling: int) -> tuple[list[str | None], str]:
@@ -97,92 +50,82 @@ def _fit_texts_before_exception(texts: list[str], ceiling: int) -> tuple[list[st
     return [None] * len(texts), exception
 
 
-def _bound_function_result(content: Content, ceiling: int) -> Content:
-    items = list(content.items or [])
-    item_texts = [item.text for item in items if item.type == "text" and isinstance(item.text, str)]
-    fields = [*item_texts]
-    if isinstance(content.exception, str):
-        fields.append(content.exception)
+def _bound_items(
+    items: Sequence[Content], ceiling: int, exception: str | None = None
+) -> tuple[list[Content], str | None] | None:
+    """Bound text items and an optional exception in the same order they are measured."""
+    fields = [item.text for item in items if item.type == "text" and isinstance(item.text, str)]
+    if isinstance(exception, str):
+        fields.append(exception)
     if not fields:
-        return content
+        return None
     bounded = truncate_content_texts(fields, ceiling)
     if bounded is None:
-        return content
-    if isinstance(content.exception, str) and bounded[-1] is None:
-        bounded_items, bounded_exception = _fit_texts_before_exception(item_texts, ceiling)
-        bounded = [*bounded_items, bounded_exception]
+        return None
+    if isinstance(exception, str):
+        exception = bounded.pop()
+        if exception is None:
+            bounded, exception = _fit_texts_before_exception(fields[:-1], ceiling)
 
-    copied = copy(content)
-    output_items: list[Content] = []
-    text_index = 0
+    output: list[Content] = []
+    replacements = iter(bounded)
     for item in items:
         if item.type == "text" and isinstance(item.text, str):
-            replacement = bounded[text_index]
-            text_index += 1
+            replacement = next(replacements)
             if replacement is None:
                 continue
-            if replacement == item.text:
-                output_items.append(item)
-            else:
-                item_copy = copy(item)
-                item_copy.text = replacement
-                output_items.append(item_copy)
-        else:
-            output_items.append(item)
-    copied.items = output_items
-    copied.result = "\n".join(
-        item.text for item in output_items if item.type == "text" and isinstance(item.text, str) and item.text
-    )
-    if isinstance(content.exception, str):
-        copied.exception = bounded[-1]
-    return copied
+            if replacement != item.text:
+                item = copy(item)
+                item.text = replacement
+        output.append(item)
+    record_payload_truncation(fields)
+    return output, exception
 
 
 def _bound_content(content: Content, ceiling: int) -> Content:
     if content.type == "function_result":
-        return _bound_function_result(content, ceiling)
+        parts = _bound_items(content.items or (), ceiling, content.exception)
+        if parts is None:
+            return content
+        copied = copy(content)
+        copied.items, copied.exception = parts
+        copied.result = "\n".join(
+            item.text for item in copied.items if item.type == "text" and isinstance(item.text, str) and item.text
+        )
+        return copied
 
-    candidates = tuple((name, getattr(content, name, None)) for name in _CONTENT_TEXT_FIELDS)
-    field_names: list[str] = []
-    values: list[str] = []
-    for name, value in candidates:
-        if isinstance(value, str):
-            field_names.append(name)
-            values.append(value)
-    if not values:
+    fields = {name: value for name in _CONTENT_TEXT_FIELDS if isinstance(value := getattr(content, name, None), str)}
+    if not fields:
         return content
-    bounded = truncate_content_texts(values, ceiling)
+    texts = list(fields.values())
+    bounded = truncate_content_texts(texts, ceiling)
     if bounded is None:
         return content
-
     copied = copy(content)
-    for name, value in zip(field_names, bounded, strict=True):
-        if name == "text":
-            copied.text = value
-        elif name == "result":
-            copied.result = value
-        elif name == "output":
-            copied.output = value
-        elif name == "message":
-            copied.message = value
-        elif name == "stdout":
-            copied.stdout = value
-        elif name == "stderr":
-            copied.stderr = value
-        else:
-            copied.exception = value
+    for name, value in zip(fields, bounded, strict=True):
+        setattr(copied, name, value)
+    record_payload_truncation(texts)
     return copied
 
 
 def apply_result_ceiling(result: Any, ceiling: int | None) -> Any:
     """Return *result* bounded to *ceiling*, copying only when it changes."""
-    bounded = _bounded_result(result, ceiling)
-    if bounded is not result:
-        # The backstop is the last thing to shrink a result and the only one
-        # the payload observation would otherwise never hear about — without
-        # this the recorded payload claims it was never truncated.
-        record_payload_truncation(_original_text(result))
-    return bounded
+    if ceiling is None or ceiling <= 0:
+        return result
+
+    if isinstance(result, Content):
+        return _bound_content(result, ceiling)
+    if isinstance(result, list) and all(isinstance(item, Content) for item in result):
+        parts = _bound_items(result, ceiling)
+        return result if parts is None else parts[0]
+
+    # Measure the same serialization that was actually truncated.
+    text = result if isinstance(result, str) else _canonical_result_text(result)
+    bounded_text = truncate_output(text, ceiling)
+    if bounded_text is text:
+        return result
+    record_payload_truncation(text)
+    return bounded_text
 
 
 def preview_result_ceiling(result: Any, ceiling: int | None, *, observation: dict[str, object]) -> Any:
@@ -198,19 +141,3 @@ def preview_result_ceiling(result: Any, ceiling: int | None, *, observation: dic
         return apply_result_ceiling(result, ceiling)
     finally:
         tool_payload_observation.reset(token)
-
-
-def _bounded_result(result: Any, ceiling: int | None) -> Any:
-    if ceiling is None or ceiling <= 0:
-        return result
-    if isinstance(result, str):
-        return truncate_output(result, ceiling)
-    if isinstance(result, list) and all(isinstance(item, Content) for item in result):
-        bounded = _bound_content_list(result, ceiling)
-        return result if bounded is None else bounded
-    if isinstance(result, Content):
-        return _bound_content(result, ceiling)
-
-    serialized = _canonical_result_text(result)
-    bounded_text = truncate_output(serialized, ceiling)
-    return result if bounded_text == serialized else bounded_text

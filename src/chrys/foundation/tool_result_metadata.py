@@ -70,8 +70,24 @@ def read_tool_result_fact(additional_properties: object, key: str, kind: type) -
     return value if isinstance(value, kind) else None
 
 
+_SIZE_CHUNK_CHARS = 65_536
+
+
+def _utf8_size(text: str) -> int:
+    if text.isascii():
+        return len(text)
+    if len(text) <= _SIZE_CHUNK_CHARS:
+        return len(text.encode("utf-8", errors="backslashreplace"))
+    # UTF-8 and backslashreplace both encode each code point independently.
+    # Bound temporary bytes even when a single tool block is many megabytes.
+    return sum(
+        len(text[start : start + _SIZE_CHUNK_CHARS].encode("utf-8", errors="backslashreplace"))
+        for start in range(0, len(text), _SIZE_CHUNK_CHARS)
+    )
+
+
 def record_payload_truncation(
-    original_text: str,
+    original_text: str | list[str],
     *,
     original_bytes: int | None = None,
     artifact_name: str | None = None,
@@ -79,18 +95,23 @@ def record_payload_truncation(
     """Note that the active tool call's output was bounded before reaching the model.
 
     *original_bytes* stands in for *original_text*'s size when the tool saw
-    more output than it kept.
+    more output than it kept. For content blocks, count the UTF-8 bytes
+    and intervening newlines without joining or widening the whole output.
     """
     if (flags := tool_output_flags.get()) is not None:
         flags.add("truncated")
     observation = tool_payload_observation.get(None)
     if observation is None:
         return
-    if original_bytes is None:
-        original_bytes = len(original_text.encode("utf-8", errors="backslashreplace"))
     # First writer wins the size: a later bounding pass only ever sees text
     # that was already shortened, and the reader wants what the tool produced.
-    observation.setdefault("original_bytes", original_bytes)
+    if "original_bytes" not in observation:
+        if original_bytes is None:
+            if isinstance(original_text, str):
+                original_bytes = _utf8_size(original_text)
+            else:
+                original_bytes = sum(map(_utf8_size, original_text)) + max(0, len(original_text) - 1)
+        observation.setdefault("original_bytes", original_bytes)
     observation["truncated"] = True
     if artifact_name:
         observation["artifact_id"] = artifact_name

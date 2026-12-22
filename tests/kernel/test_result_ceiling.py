@@ -4,8 +4,12 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
+from chrys.foundation import tool_result_metadata
 from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
-from chrys.foundation.tool_result_metadata import tool_payload_observation
+from chrys.foundation.tool_result_metadata import tool_output_flags, tool_payload_observation
+from chrys.kernel import _result_ceiling
 from chrys.kernel._result_ceiling import apply_result_ceiling
 from chrys.kernel.types import Content
 
@@ -130,6 +134,49 @@ def test_the_backstop_reports_the_truncation_it_performs() -> None:
     assert observation["original_bytes"] == 10_000
 
 
+def test_observation_measures_the_serialization_that_was_truncated() -> None:
+    source = {"payload": "中" * 10_000}
+    serialize = _result_ceiling._canonical_result_text
+    size = len(serialize(source).encode("utf-8"))
+    with patch.object(_result_ceiling, "_canonical_result_text", autospec=True, side_effect=serialize) as calls:
+        assert _observed(source, 100) == {"original_bytes": size, "truncated": True}
+        calls.assert_called_once_with(source)
+
+
+def test_only_a_first_observation_measures_the_original_content() -> None:
+    source = Content("mcp_server_tool_result", text="中" * 1000, stdout="abc")
+    with patch.object(
+        tool_result_metadata, "_utf8_size", autospec=True, side_effect=tool_result_metadata._utf8_size
+    ) as collect:
+        for result in (source, [Content.from_text("中" * 1000)]):
+            for observation in (None, {"original_bytes": 0}):
+                flags: set[str] = set()
+                with tool_payload_observation.set(observation), tool_output_flags.set(flags):
+                    assert apply_result_ceiling(result, 100) is not result
+                assert flags == {"truncated"}
+                if observation is not None:
+                    assert observation == {"original_bytes": 0, "truncated": True}
+        collect.assert_not_called()
+        assert _observed(source, 100) == {"original_bytes": 3004, "truncated": True}
+        assert [call.args[0] for call in collect.call_args_list] == [source.text, source.stdout]
+
+
+def test_function_result_measures_empty_items_and_original_exception_before_truncation() -> None:
+    parts = ["", "x" * 1000, "", "中", "\udcff"]
+    items = [Content.from_text(text) for text in parts]
+    error = "broken 🙂"
+    source = Content.from_function_result("c1", result=items, exception=error)
+    size = len("\n".join([*parts, error]).encode("utf-8", errors="backslashreplace"))
+    assert _observed(source, 100) == {"original_bytes": size, "truncated": True}
+    assert source.exception == error
+    assert [item.text for item in items] == parts
+
+
+def test_content_list_observation_counts_only_text_and_its_separators() -> None:
+    source = [Content.from_text("中" * 1000), Content.from_data(b"image", "image/png"), Content.from_text("\udcff")]
+    assert _observed(source, 100) == {"original_bytes": 3007, "truncated": True}
+
+
 def test_a_lone_surrogate_in_an_oversized_result_is_still_measured() -> None:
     # An MCP server can return "\ud800" in JSON, and json.loads hands it back
     # as a lone high surrogate. Sizing it must not raise: the tool already ran,
@@ -145,6 +192,12 @@ def test_a_lone_surrogate_in_an_oversized_result_is_still_measured() -> None:
 def test_a_result_that_fits_reports_nothing() -> None:
     assert _observed("short", 100) == {}
     assert _observed(Content.from_text("short"), 100) == {}
+    small = {"payload": "ok"}
+    observation: dict[str, object] = {}
+    flags: set[str] = set()
+    with tool_payload_observation.set(observation), tool_output_flags.set(flags):
+        assert apply_result_ceiling(small, 100) is small
+    assert not observation and not flags
 
 
 def test_the_first_bounding_pass_owns_the_original_size() -> None:
