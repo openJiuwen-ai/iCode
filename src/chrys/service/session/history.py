@@ -608,7 +608,8 @@ class SessionHistoryManager:
         if notices:
             # The same Hook can ride both the opener and a service delta.
             # Only deleting its last carrier withdraws it.
-            kept = set(recorded_hook_notices(islice(messages, start), include_pending=True))
+            folded = (message for block in state.get("compressed_msgs", ()) for message in block.messages)
+            kept = set(recorded_hook_notices(chain(islice(messages, start), folded), include_pending=True))
             notices = tuple(key for key in dict.fromkeys(notices) if key not in kept)
         extension_state.prepare_tail_edit(state, start, retained, removed_inputs=removed, removed_notices=notices)
         messages[start:] = retained

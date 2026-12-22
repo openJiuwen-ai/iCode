@@ -83,6 +83,52 @@ async def test_tail_edit_does_not_withdraw_a_notice_also_present_on_the_retained
     assert saved.drain_notices() == (removed,)
 
 
+@pytest.mark.parametrize("folded", [False, True])
+@pytest.mark.parametrize("trim_first", [False, True])
+def test_restored_notices_keep_recorded_carriers_and_withdraw_abandoned_ids_once(folded, trim_first) -> None:
+    from chrys.kernel import EXCLUDED_KEY
+    from chrys.service.context.providers.history import CompressedBlock
+
+    shared, abandoned = new_analytics_id(), new_analytics_id()
+    pending = HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY
+    carrier = _opener("previous")
+    carrier.additional_properties[HistoryMarkerKind.SYSTEM_REMINDERS_KEY] = [
+        {"kind": "event", "text": "replayable", "notice_id": shared}
+    ]
+    carrier.additional_properties[EXCLUDED_KEY] = True
+    guidance = _guidance()
+    guidance.additional_properties[pending] = [shared, abandoned, abandoned]
+    manager = _history([_opener("start"), Message("assistant", ["partial"]), guidance])
+    if folded:
+        manager.state["compressed_msgs"] = [CompressedBlock("earlier", messages=[carrier])]
+    else:
+        manager.messages.insert(0, carrier)
+    events = ExtensionEvents({})
+    extension_state.checkpoint(manager.state, {}, events)
+
+    if trim_first:
+        assert manager.prepare_fresh_turn().removed_notices == (abandoned,)
+    record = extension_state.restore_for_activation(manager.state)
+    assert record["version"] == events.version
+    assert extension_state.restore(manager.state) == record
+    # An activation cancelled before the callback can reopen the same checkpoint.
+    restored = extension_state.EventHistory.load(extension_state.restore_for_activation(manager.state))
+    assert restored.drain_notices() == (abandoned,)
+    assert not restored.drain_notices()
+    if not trim_first:
+        assert pending not in guidance.additional_properties
+        assert not manager.prepare_fresh_turn().removed_notices
+
+
+def test_restored_notices_cannot_revive_a_stale_checkpoint() -> None:
+    opener = _opener("original")
+    manager = _history([opener])
+    extension_state.checkpoint(manager.state, {}, ExtensionEvents({}))
+    opener.additional_properties[HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY] = [new_analytics_id()]
+    assert not extension_state.restore_for_activation(manager.state)
+    assert not extension_state.restore(manager.state)
+
+
 async def test_retry_promotes_only_the_hooks_that_reach_encoding() -> None:
     from chrys.foundation.models.history_markers import copy_reminder_record
     from chrys.service.agent_middleware.system_reminder import observe_hook_notices, recorded_hook_notices

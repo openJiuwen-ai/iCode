@@ -201,6 +201,23 @@ def restore(state: dict[str, Any]) -> dict[str, Any]:
     return record if record and record.get("history") == _digest(state) else {}
 
 
+def restore_for_activation(state: dict[str, Any]) -> dict[str, Any]:
+    """Reconcile a fresh runtime with the checkpoint before opening observers."""
+    from chrys.service.agent_middleware.system_reminder import discard_pending_hook_notices
+
+    record = restore(state)
+    removed = discard_pending_hook_notices(state)
+    if removed is None:
+        return record
+    if not record:
+        state.pop(STATE_KEY, None)
+        return {}
+    # Bind both the edit and the notification to the saved snapshot. A failed
+    # activation can then retry the restore without losing the withdrawal.
+    state[STATE_KEY] = _rebase(record, _digest(state), removed_notices=removed)
+    return state[STATE_KEY]
+
+
 def _rebase(
     record: dict[str, Any],
     digest: str,

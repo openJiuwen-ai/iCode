@@ -293,6 +293,24 @@ def _history_newest_first(state: Mapping[str, Any]) -> Iterable[Message]:
         yield from reversed(block.messages)
 
 
+def discard_pending_hook_notices(state: Mapping[str, Any]) -> tuple[str, ...] | None:
+    """Retire observations whose in-memory queue did not survive restore.
+
+    Return None for unmodified history. A durable record on any carrier,
+    including an excluded or folded one, still owns the same notice.
+    """
+    pending: list[str] = []
+    for message in _history_newest_first(state):
+        props = message.additional_properties
+        if message.role == "user" and (ids := read_pending_hook_notices(props)):
+            pending.extend(ids)
+            props.pop(HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY)
+    if not pending:
+        return None
+    recorded = set(recorded_hook_notices(_history_newest_first(state)))
+    return tuple(key for key in dict.fromkeys(pending) if key not in recorded)
+
+
 def _visible_records(messages: Sequence[Message]) -> dict[int, list[_ReminderItem]]:
     """Parse visible user messages in wire order, including those without a record yet."""
     return {

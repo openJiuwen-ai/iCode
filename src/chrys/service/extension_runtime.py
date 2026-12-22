@@ -217,7 +217,7 @@ class ExtensionScope:
                 raise RuntimeError("Extension scope is closed")
             if self.active:
                 return ()
-            record = extension_state.restore(history) if history else {}
+            record = extension_state.restore_for_activation(history) if history else {}
             instances: dict[BoundRuntime, Any] = {}
             failed: dict[BoundRuntime, str] = {}
             missing_snapshots: set[str] = set()

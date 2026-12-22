@@ -74,6 +74,21 @@ async def test_interrupted_retry_keeps_guidance_source(make_pipeline_ctx, monkey
     assert sys.modules["_chrys_extension_identity_probe"].sources == ["human_user"]
 
 
+async def _stop_before_encoding(ctx, monkeypatch):
+    started = asyncio.Event()
+
+    async def pause(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ctx.mock_client, "_prepare_messages_for_model_call", pause)
+        await ctx.bus.publish(UserMessage(text="abandon"), raise_handler_errors=True)
+        await asyncio.wait_for(started.wait(), ENGINE_TURN_TIMEOUT)
+        await ctx.send_interrupt()
+        await wait_for_idle(ctx)
+
+
 @pytest.mark.parametrize("restore", [False, True])
 @pytest.mark.parametrize("stop", [False, True])
 async def test_unanswered_input_withdraws_hook_seen_before_encoding(make_pipeline_ctx, monkeypatch, restore, stop):
@@ -95,18 +110,7 @@ async def change(event):
     await ctx.send_message("baseline")
     ctx.engine.current.loaded.reminder_middleware.queue_hook_reminders(["cancelled requirement"], for_next_turn=True)
     if stop:
-        started = asyncio.Event()
-
-        async def pause(*args, **kwargs):
-            started.set()
-            await asyncio.Event().wait()
-
-        with monkeypatch.context() as mp:
-            mp.setattr(ctx.mock_client, "_prepare_messages_for_model_call", pause)
-            await ctx.bus.publish(UserMessage(text="abandon"), raise_handler_errors=True)
-            await asyncio.wait_for(started.wait(), ENGINE_TURN_TIMEOUT)
-            await ctx.send_interrupt()
-            await wait_for_idle(ctx)
+        await _stop_before_encoding(ctx, monkeypatch)
     else:
         error_on_nth(ctx, 1)
         await ctx.send_message("abandon")
@@ -120,6 +124,63 @@ async def change(event):
         await ctx.engine.on_session_restore(SessionRestore(session_id=ctx.session_id, require_leave_confirmation=False))
     await ctx.send_message("replacement")
     assert sys.modules["_chrys_extension_notice_probe"].removed == [notice]
+
+
+@pytest.mark.parametrize("restore", [False, True])
+@pytest.mark.parametrize("guidance", ["", "use UTC"])
+async def test_retry_reconciles_observed_hook_before_restored_plugin_runs(
+    make_pipeline_ctx, monkeypatch, restore, guidance
+):
+    install_file_extension(
+        monkeypatch,
+        "tracked_hook",
+        """from chrys.extensions import ContextUpdate, Extension, withdraw
+extension = Extension()
+seen, removed = [], []
+class Tracker:
+    def __init__(self, snapshot):
+        self.notices = set(snapshot.decode().split()) if snapshot else set()
+    def snapshot(self):
+        return " ".join(self.notices).encode()
+    async def aclose(self):
+        pass
+@extension.runtime
+async def open_tracker(ctx):
+    return Tracker(ctx.snapshot)
+@extension.before_model
+async def observe(request):
+    ids = tuple(n.notice_id for n in request.visible_context.hook_notices)
+    seen.append(ids)
+    active = request.context.runtime.notices
+    active.update(ids)
+    return ContextUpdate("hint", "notice still active") if active else withdraw("hint")
+@extension.on_history_change
+async def change(event):
+    if event.reset:
+        event.context.runtime.notices.clear()
+    for notice in event.removed_hook_notices:
+        event.context.runtime.notices.remove(notice.notice_id)
+        removed.append(notice.notice_id)
+""",
+    )
+    ctx = await make_pipeline_ctx([MockResponse(text="ok"), MockResponse(text="done")], extensions=["tracked_hook"])
+    ctx.engine.current.loaded.reminder_middleware.queue_hook_reminders(["pending hook"], for_next_turn=True)
+    await _stop_before_encoding(ctx, monkeypatch)
+    probe = sys.modules["_chrys_extension_tracked_hook"]
+    [(notice,)] = probe.seen
+    if restore:
+        await ctx.bus.publish(SessionNew(), raise_handler_errors=True)
+        await ctx.engine.on_session_restore(SessionRestore(session_id=ctx.session_id, require_leave_confirmation=False))
+    await ctx.bus.publish(UserRetry(text=guidance), raise_handler_errors=True)
+    await wait_for_idle(ctx)
+    await ctx.send_message("unrelated")
+    assert probe.removed == ([notice] if restore else [])
+    assert probe.seen[1:] == ([(), ()] if restore else [(notice,), (notice,)])
+    assert len(ctx.mock_client.call_history) == 2
+    for messages, _ in ctx.mock_client.call_history:
+        text = " ".join(m.text or "" for m in messages)
+        assert ("pending hook" in text) == (not restore)
+        assert ("notice still active" in text) == (not restore)
 
 
 async def test_consumed_input_keeps_source_after_persistence_and_restore(make_pipeline_ctx, monkeypatch):
