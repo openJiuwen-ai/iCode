@@ -63,8 +63,9 @@ def test_shadow_exact_match_distinguishes_descriptors_from_arguments(command, ex
 
 @pytest.mark.parametrize("operator", ["&&", "||"])
 @pytest.mark.parametrize("left", ["echo first", "echo first 2>err"])
-def test_list_redirect_belongs_to_final_command(operator, left):
-    prefix = f"{left} {operator} ! "
+@pytest.mark.parametrize("gap", [" ", "\n  ", " # check\n  ", "\n# first\n# second\n\t"])
+def test_list_redirect_belongs_to_final_command(operator, left, gap):
+    prefix = f"{left} {operator}{gap}! "
     command = f"{prefix}cat 0</dev/null 2>&1"
     analysis = analyze(command)
     first, last = analysis.executable_nodes

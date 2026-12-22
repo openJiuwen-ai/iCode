@@ -464,15 +464,17 @@ def _redirect_body(node: Any, data: bytes) -> Any:
             return node
         node = parent
         parent = node.parent
-    # In "left && ! right >log" the grammar wraps the entire list in the
-    # redirected statement. Verify that the negation is its final operand.
-    if node.type == "negated_command" and parent is not None and parent.type == "list" and parent.child_count == 3:
-        left, operator, right = parent.children
+    # The grammar wraps "left && ! right >log" in a redirected list.
+    # Only comments and layout may intervene between the operator and the final operand.
+    if parent is not None and parent.type == "list" and parent.child_count >= 3:
+        left, operator, *comments, right = parent.children
         if (
             right.id == node.id
+            and right.type == "negated_command"
             and left.is_named
             and operator.type in {"&&", "||"}
-            and covered(parent, data, _HORIZONTAL)
+            and all(child.type == "comment" for child in comments)
+            and covered(parent, data, _LAYOUT)
         ):
             return parent
     return node
