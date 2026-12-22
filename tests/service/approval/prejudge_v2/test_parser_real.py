@@ -76,6 +76,34 @@ def test_list_redirect_belongs_to_final_command(operator, left, gap):
     assert all(end <= len(left) for _, end in analysis.command_suffixes[:-1])
 
 
+@pytest.mark.parametrize("prefix", ["true && ", "false || ", "true &&\n  ", "false || # check\n  "])
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [
+        (">log extra", ("cat", "extra")),
+        (">log extra 2>&1", ("cat", "extra")),
+        (">log extra 2>err more", ("cat", "extra", "more")),
+        ("0</dev/null", ("cat",)),
+        ("0 </dev/null", ("cat", "0")),
+        (">log '$arg'", ("cat", "$arg")),
+        ('>log "$arg"', None),
+    ],
+)
+def test_shadow_exact_match_for_final_list_command(prefix, suffix, expected):
+    command = f"{prefix}cat {suffix}"
+    first, last = analyze(command).executable_nodes
+    assert first.argv == (prefix.split()[0],)
+    assert last.argv == expected
+    rules = tuple(
+        Rule(" ".join(argv), Matcher("argv_exact", argv))
+        for argv in [("cat",), ("cat", "0"), ("cat", "extra"), ("cat", "extra", "more"), ("cat", "$arg")]
+    )
+    result = route(command, "bash", Policy("shadow", "fixture", rules))
+    assert result.route is result.policy_candidate is Route.DEFER
+    matches = (CommandMatch(last.source_span, (" ".join(expected),)),) if expected else ()
+    assert result.matches == matches
+
+
 @pytest.mark.parametrize(
     ("redirects", "expected_argv"),
     [
