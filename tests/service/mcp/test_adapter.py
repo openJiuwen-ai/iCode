@@ -77,7 +77,10 @@ def test_adapter_accepts_valid_max_tool_result_tokens(value: int | None) -> None
     _validate_config(config)
 
 
-@pytest.mark.parametrize("value", [0, -5, 0.0, True, "30", float("nan"), float("inf")])
+@pytest.mark.parametrize(
+    "value",
+    [0, -5, 0.0, True, "30", float("nan"), float("inf"), float("-inf"), 10**14, 1e20, 10**20, 10**400],
+)
 def test_adapter_rejects_a_timeout_that_is_not_a_positive_number(value: Any) -> None:
     config = MCPServerConfig(name="srv", transport="stdio", command="python")
     config.request_timeout = value
@@ -86,7 +89,7 @@ def test_adapter_rejects_a_timeout_that_is_not_a_positive_number(value: Any) -> 
         _validate_config(config)
 
 
-@pytest.mark.parametrize("value", [None, 1, 30, 2.5])
+@pytest.mark.parametrize("value", [None, 1, 30, 2.5, 10**13, 86400 * 999999999])
 def test_adapter_accepts_a_positive_timeout(value: Any) -> None:
     config = MCPServerConfig(name="srv", transport="stdio", command="python")
     config.request_timeout = value

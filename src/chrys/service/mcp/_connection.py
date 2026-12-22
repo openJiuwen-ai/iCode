@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import math
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.util.env_templates import resolve_env_template_mapping
@@ -62,9 +63,23 @@ def _validate_config(config: MCPServerConfig) -> None:
         raise ValueError(f"MCP server {config.name!r}: 'expose_instructions' must be a boolean")
     timeout = config.request_timeout
     # 0 would read as "no timeout" to the SDK and as an instant timeout to httpx.
-    if timeout is not None and (
-        isinstance(timeout, bool) or not isinstance(timeout, int | float) or not math.isfinite(timeout) or timeout <= 0
-    ):
+    # Reject values that cannot be converted to float or to the timedelta the
+    # MCP client uses, so bad configs fail here instead of with a bare
+    # OverflowError while the connection is being built.
+    timeout_valid = False
+    if timeout is not None and not isinstance(timeout, bool) and isinstance(timeout, int | float):
+        try:
+            timeout_seconds = float(timeout)
+        except OverflowError:
+            timeout_seconds = math.inf
+        if math.isfinite(timeout_seconds) and timeout > 0:
+            try:
+                timedelta(seconds=timeout)
+            except OverflowError, ValueError:
+                timeout_valid = False
+            else:
+                timeout_valid = True
+    if timeout is not None and not timeout_valid:
         raise ValueError(f"MCP server {config.name!r}: 'timeout' must be a positive number of seconds or null")
     cap = config.max_tool_result_tokens
     if not (cap is None or (type(cap) is int and (cap == 0 or cap >= 100))):
