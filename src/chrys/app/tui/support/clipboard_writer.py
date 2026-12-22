@@ -119,8 +119,6 @@ class ClipboardWriter:
                         accepted = False
                     else:
                         _last_batch = self._finished
-        if not accepted:
-            self._report_failure(sequence)
         return accepted
 
     def _report_failure(self, sequence: int) -> None:

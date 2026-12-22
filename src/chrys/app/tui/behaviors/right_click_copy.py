@@ -5,32 +5,116 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
 
 from textual.errors import NoWidget
 from textual.events import Event, MouseDown, MouseMove
 from textual.screen import Screen
+from textual.widget import Widget
 from textual.widgets import TextArea
 
-from chrys.app.tui.clipboard import copy_text_to_clipboards
+from chrys.app.tui.clipboard import ClipboardApp
+from chrys.app.tui.clipboard import copy_text_to_clipboards as _dispatch_copy
+from chrys.app.tui.copy_messages import COPY_FAILED
+from chrys.app.tui.i18n import render_str, widget_localizer
 
 _RightClickScreenCopyBase = Screen[Any] if TYPE_CHECKING else object
+# Ordinary selections dispatch like main's; a prepared expansion may narrow
+# only its own terminal route, while local host fallback stays accepted.
+copy_text_to_clipboards = partial(_dispatch_copy, accept_host_fallback=True)
+
+CopyOutcome = Literal["empty", "copied", "failed", "deferred"]
 
 
-def copy_screen_selection(screen: Screen, *, clear: bool = False) -> bool:
-    """Copy the screen-level selected text and optionally clear it."""
+class PreparedCopyPayload(Protocol):
+    """A prepared clipboard write: its output text, or the notice when the whole request is refused."""
+
+    @property
+    def output(self) -> str: ...
+
+    @property
+    def notice(self) -> str | None: ...
+
+    @property
+    def max_terminal_bytes(self) -> int | None: ...
+
+    @property
+    def success_notice(self) -> str | None: ...
+
+
+@runtime_checkable
+class PreparedCopyProvider(Protocol):
+    """A text widget that expands its selection for the clipboard before writing."""
+
+    def prepare_copy(self, text: str, *, cut: bool = False) -> PreparedCopyPayload: ...
+
+
+def _notify_copy_failed(widget: object) -> None:
+    if isinstance(widget, Widget):
+        widget.notify(render_str(widget_localizer(widget), COPY_FAILED.bind()), severity="error", markup=False)
+
+
+def copy_selection_to_clipboards(app: ClipboardApp, widget: object, selected: str, *, cut: bool = False) -> CopyOutcome:
+    """Write a widget's copy output and return the copy outcome.
+
+    A prepared widget's output is written only after it has been expanded and
+    checked; a refused preparation notifies and leaves the clipboard alone, and
+    an accepted preparation with a success notice notifies once after dispatch.
+    Stock Textual inputs and text areas copy the selection verbatim. A selection
+    whose preparation or write fails returns ``"failed"`` after one notice, so
+    callers keep the key and selection instead of treating it as empty.
+    """
+    if not selected:
+        return "empty"
+    if isinstance(widget, PreparedCopyProvider):
+        prepared = widget.prepare_copy(selected, cut=cut)
+        notice = prepared.notice
+        if notice is not None:
+            if isinstance(widget, Widget):
+                widget.notify(notice, markup=False)
+            return "failed"
+        if prepared.max_terminal_bytes is None:
+            accepted = copy_text_to_clipboards(app, prepared.output)
+        else:
+            accepted = copy_text_to_clipboards(app, prepared.output, max_terminal_bytes=prepared.max_terminal_bytes)
+        if not accepted:
+            _notify_copy_failed(widget)
+            return "failed"
+        if prepared.success_notice is not None and isinstance(widget, Widget):
+            widget.notify(prepared.success_notice, markup=False)
+        return "copied"
+    if not copy_text_to_clipboards(app, selected):
+        _notify_copy_failed(widget)
+        return "failed"
+    return "copied"
+
+
+def _copy_screen_selection(screen: Screen, *, clear: bool) -> CopyOutcome:
     defer = getattr(screen, "defer_selected_text", None)
     if defer is not None and defer(
         partial(copy_screen_selection, screen, clear=clear), key=(copy_screen_selection, clear)
     ):
-        return True
+        return "deferred"
     selected = screen.get_selected_text()
     if not selected:
-        return False
-    copy_text_to_clipboards(screen.app, selected)
+        return "empty"
+    if not copy_text_to_clipboards(screen.app, selected):
+        # Neither clipboard accepted the selection: keep it and notify once.
+        _notify_copy_failed(screen)
+        return "failed"
     if clear:
         screen.clear_selection()
-    return True
+    return "copied"
+
+
+def copy_screen_selection(screen: Screen, *, clear: bool = False) -> CopyOutcome:
+    """Copy the screen-level selected text and optionally clear it on success.
+
+    Only ``"empty"`` means there was no selection to act on; ``"failed"`` and
+    ``"deferred"`` still handled the key and keep the selection until a write
+    succeeds.
+    """
+    return _copy_screen_selection(screen, clear=clear)
 
 
 def cancel_textual_mouse_chain(screen: Screen) -> None:
@@ -102,8 +186,10 @@ class RightClickScreenCopyMixin(_RightClickScreenCopyBase):
         if event.button != 3:
             return False
         screen = cast(Screen, self)
-        if not copy_screen_selection(screen, clear=True):
+        if _copy_screen_selection(screen, clear=True) == "empty":
             return False
+        # A rejected copy keeps the selection and swallows the press, so the
+        # release cannot clear what the user may try to copy again.
         cancel_textual_mouse_chain(screen)
         event.prevent_default()
         event.stop()
@@ -128,28 +214,35 @@ class RightClickScreenCopyMixin(_RightClickScreenCopyBase):
             return
         super()._forward_event(event)
 
-    def _copy_selected_text(self, *, clear: bool = False) -> bool:
+    def _copy_selected_text(self, *, clear: bool = False) -> CopyOutcome:
         return copy_screen_selection(cast(Screen, self), clear=clear)
 
 
-def copy_text_area_or_screen_selection(text_area: TextArea, *, clear: bool = False) -> bool:
+def copy_text_area_or_screen_selection(text_area: TextArea, *, clear: bool = False) -> CopyOutcome:
     """Copy a text-area selection, falling back to the owning screen selection."""
     selected = text_area.selected_text
     if selected:
-        copy_text_to_clipboards(text_area.app, selected)
-        if clear:
+        outcome = copy_selection_to_clipboards(text_area.app, text_area, selected)
+        if clear and outcome == "copied":
             _, end = text_area.selection
             text_area.selection = type(text_area.selection).cursor(end)
-        return True
+        return outcome
     return copy_screen_selection(text_area.screen, clear=clear)
 
 
 def handle_text_area_right_click_copy(text_area: TextArea, event: MouseDown) -> bool:
-    """Copy selected text for a text-area right-click and consume the event."""
+    """Copy selected text for a text-area right-click and consume a handled press.
+
+    The selection is resolved once: a text-area selection first, otherwise the
+    screen selection (which may defer extraction while cold history mounts).
+    Only a truly empty selection lets the press through.
+    """
     if event.button != 3:
         return False
-    if not copy_text_area_or_screen_selection(text_area, clear=True):
+    if copy_text_area_or_screen_selection(text_area, clear=True) == "empty":
         return False
+    # A rejected copy keeps the selection and swallows the press, so Textual
+    # does not move the cursor or start a new selection over it.
     cancel_textual_mouse_chain(text_area.screen)
     event.prevent_default()
     event.stop()

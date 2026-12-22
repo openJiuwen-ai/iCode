@@ -635,9 +635,9 @@ async def test_drag_between_sidebar_and_status_keeps_chat_history_cold(
         await pilot.hover(offset=end)
         assert screen._select_state is not None and screen._select_state.selection_bounds.overlaps(panel.region)
         await pilot.mouse_up(offset=end)
-        handled = right_click_copy.copy_screen_selection(screen)
+        outcome = right_click_copy.copy_screen_selection(screen)
 
-        assert handled is bool(copied)
+        assert outcome == ("copied" if copied else "empty")
         assert all("question " not in text for text in copied)
         assert screen._history_selection_preparation is None
         assert not panel.query("#turn-60")

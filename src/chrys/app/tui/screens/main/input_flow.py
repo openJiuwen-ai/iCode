@@ -368,7 +368,9 @@ class InputFlowController:
             self._state.pending_injection.clear()
             self._state.submit.clear()
             raise
-        owns_draft = submission.draft == draft if draft is not None else submission.draft.sent_text() == text
+        owns_draft = (
+            submission.draft.same_identity(draft) if draft is not None else submission.draft.sent_text() == text
+        )
         if not owns_draft:
             # UserSubmitted also travels through a message queue. Input typed
             # before it arrived belongs to the user, not to this injection's

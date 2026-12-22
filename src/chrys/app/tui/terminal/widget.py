@@ -452,7 +452,7 @@ class Terminal(ScrollView, can_focus=True):
         event.prevent_default()
         event.stop()
         key = event.key
-        if key in ("ctrl+c", "ctrl+insert") and copy_screen_selection(self.screen):
+        if key in ("ctrl+c", "ctrl+insert") and copy_screen_selection(self.screen) != "empty":
             return
         if key == "ctrl+insert":
             pass

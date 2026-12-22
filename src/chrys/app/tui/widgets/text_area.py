@@ -27,9 +27,10 @@ handful of paper-cuts encountered when running inside real terminals:
 * Textual's inherited ``F5`` / ``F6`` / ``F7`` selection bindings are
   disabled because they collide with screen-level F-key shortcuts (the
   main screen uses ``F6`` for the log viewer).
-* ``undo`` / ``redo`` are wrapped to swallow the cursor-out-of-bounds
-  ``ValueError`` / ``IndexError`` Textual occasionally raises after
-  large edits.
+* ``scroll_cursor_visible`` ignores a cursor left outside the document
+  while Textual's undo/redo refreshes scrollbars before restoring the
+  selection; ``undo`` / ``redo`` still fall back to keeping the cursor in
+  bounds if Textual raises ``ValueError`` / ``IndexError``.
 """
 
 from __future__ import annotations
@@ -39,15 +40,17 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from textual import events
 from textual.actions import SkipAction
+from textual.geometry import Offset
 from textual.strip import Strip
 from textual.widgets import TextArea
 
 from chrys.app.tui.behaviors.right_click_copy import (
+    copy_selection_to_clipboards,
     copy_text_area_or_screen_selection,
     handle_text_area_right_click_copy,
 )
 from chrys.app.tui.binding_display import COPY_BINDING, PASTE_BINDING, localized_binding
-from chrys.app.tui.clipboard import copy_text_to_clipboards, paste_text_from_clipboards, uses_native_windows_clipboard
+from chrys.app.tui.clipboard import paste_text_from_clipboards, uses_ssh_terminal
 from chrys.app.tui.i18n import render_str, widget_localizer
 from chrys.foundation.i18n import MessageDef, msg
 from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
@@ -201,6 +204,14 @@ class EnhancedTextArea(TextArea):
             return
         await super()._on_key(event)
 
+    def scroll_cursor_visible(self, center: bool = False, animate: bool = False) -> Offset:
+        """Ignore the transient cursor Textual scrolls before undo/redo restores the selection."""
+        row, column = self.cursor_location
+        document = self.document
+        if not (0 <= row < document.line_count and 0 <= column <= len(document[row])):
+            return Offset(0, 0)
+        return super().scroll_cursor_visible(center=center, animate=animate)
+
     def action_undo(self) -> None:
         if self.read_only:
             return
@@ -250,10 +261,16 @@ class EnhancedTextArea(TextArea):
         if self.read_only:
             return
         text = self._sanitize_paste_text(event.text)
-        # Nothing to paste (a terminal's empty paste with no picture to take) changes nothing, the selection included.
-        if text and (result := self._replace_via_keyboard(text, *self.selection)):
-            self.move_cursor(result.end_location)
+        try:
+            # Nothing to paste (a terminal's empty paste with no picture to take) changes nothing, the selection included.
+            if text and (result := self._replace_via_keyboard(text, *self.selection)):
+                self.move_cursor(result.end_location)
+        finally:
+            self._finish_paste_attempt()
         event.stop()
+
+    def _finish_paste_attempt(self) -> None:
+        """Drop per-paste staging after a paste attempt, including one a subclass refused."""
 
     def _sanitize_paste_text(self, text: str) -> str:
         """Normalize pasted text and apply the optional token cap."""
@@ -285,10 +302,10 @@ class EnhancedTextArea(TextArea):
         Falls through to the screen-level selection (e.g. text rendered
         in chat output) when nothing is selected inside this widget.
         """
-        if not copy_text_area_or_screen_selection(self):
+        if copy_text_area_or_screen_selection(self) == "empty":
             # Match stock TextArea semantics: with nothing to copy anywhere,
             # defer the key to the next namespace (ultimately the app-level
-            # ctrl+c quit hint).
+            # ctrl+c quit hint). A refused or failed selection is handled here.
             raise SkipAction
 
     def handle_right_click_copy(self, event: events.MouseDown) -> bool:
@@ -310,9 +327,14 @@ class EnhancedTextArea(TextArea):
         if not selected:
             return
         start, end = self.selection
-        if not copy_text_to_clipboards(self.app, selected) and uses_native_windows_clipboard():
+        if copy_selection_to_clipboards(self.app, self, selected, cut=True) != "copied":
             return
-        self._delete_via_keyboard(start, end)
+        if uses_ssh_terminal():
+            self.history.checkpoint()
+            self._delete_via_keyboard(start, end)
+            self.history.checkpoint()
+        else:
+            self._delete_via_keyboard(start, end)
 
     def action_paste(self) -> None:
         """Paste from the freshest clipboard available to this frontend."""
@@ -320,5 +342,8 @@ class EnhancedTextArea(TextArea):
             return
         text = paste_text_from_clipboards(self.app)
         text = self._sanitize_paste_text(text)
-        if text and (result := self._replace_via_keyboard(text, *self.selection)):
-            self.move_cursor(result.end_location)
+        try:
+            if text and (result := self._replace_via_keyboard(text, *self.selection)):
+                self.move_cursor(result.end_location)
+        finally:
+            self._finish_paste_attempt()

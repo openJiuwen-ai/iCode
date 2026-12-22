@@ -712,6 +712,123 @@ async def test_hovering_after_a_click_reads_no_document_locations(monkeypatch: p
         assert reads == []
 
 
+async def test_write_draft_undo_redo_restores_fields_on_both_sides() -> None:
+    app = _FieldsApp()
+    async with app.run_test() as pilot:
+        chat = _chat(app)
+        await wait_for(lambda: chat.has_focus, pilot=pilot, description="chat input focused")
+        bar = app.query_one(InputBar)
+        source = ChatDraft("source field text", ((7, 12),))
+        bar.set_draft(source)
+        assert chat.prompt_fields == ((7, 12),)
+
+        bar.expand_prompt(ChatDraft(_TEXT, _TEXT_FIELDS))
+        assert (chat.text, chat.prompt_fields) == (_TEXT, _TEXT_FIELDS)
+
+        chat.undo()
+        assert (chat.text, chat.prompt_fields) == ("", ())
+        chat.undo()
+        assert (chat.text, chat.prompt_fields) == (source.text, source.fields)
+        chat.redo()
+        assert (chat.text, chat.prompt_fields) == ("", ())
+        chat.redo()
+        assert (chat.text, chat.prompt_fields) == (_TEXT, _TEXT_FIELDS)
+
+
+async def test_single_character_whole_write_is_not_batched_with_the_next_edit() -> None:
+    app = _FieldsApp()
+    async with app.run_test() as pilot:
+        chat = _chat(app)
+        await wait_for(lambda: chat.has_focus, pilot=pilot, description="chat input focused")
+        app.query_one(InputBar).set_draft(ChatDraft("a", ((0, 1),)))
+        await pilot.press("b")
+        assert (chat.text, chat.prompt_fields) == ("ab", ((0, 1),))
+
+        chat.undo()
+        assert (chat.text, chat.prompt_fields) == ("a", ((0, 1),))
+        chat.undo()
+        assert (chat.text, chat.prompt_fields) == ("", ())
+        chat.redo()
+        assert (chat.text, chat.prompt_fields) == ("a", ((0, 1),))
+
+
+async def test_history_browse_restores_fields_through_undo_redo() -> None:
+    app = _FieldsApp()
+    async with app.run_test() as pilot:
+        chat = _chat(app)
+        await wait_for(lambda: chat.has_focus, pilot=pilot, description="chat input focused")
+        bar = app.query_one(InputBar)
+        bar.add_to_history("History")
+        bar.set_draft(ChatDraft("field draft", ((6, 11),)))
+        await pilot.press("up")
+        await wait_for(lambda: chat.text == "History", pilot=pilot, description="latest history shown")
+        assert chat.prompt_fields == ()
+
+        await pilot.press("down")
+        await wait_for(lambda: chat.text == "field draft", pilot=pilot, description="draft restored")
+        assert chat.prompt_fields == ((6, 11),)
+        chat.undo()
+        assert (chat.text, chat.prompt_fields) == ("", ())
+        chat.undo()
+        assert (chat.text, chat.prompt_fields) == ("History", ())
+        chat.redo()
+        assert (chat.text, chat.prompt_fields) == ("", ())
+        chat.redo()
+        assert (chat.text, chat.prompt_fields) == ("field draft", ((6, 11),))
+
+
+@pytest.mark.parametrize("finish", ["confirm", "filled"])
+@pytest.mark.parametrize("replay", ["one-step", "two-step"])
+async def test_fields_restored_by_undo_redo_guard_the_next_submit(
+    monkeypatch: pytest.MonkeyPatch, finish: str, replay: str
+) -> None:
+    hold_prompt_fields_confirm_window(monkeypatch)
+    app = _FieldsApp()
+    async with app.run_test() as pilot:
+        if replay == "one-step":
+            chat = await _expanded(pilot, app)
+            chat.undo()
+            assert (chat.text, chat.prompt_fields) == ("", ())
+            chat.redo()
+            assert (chat.text, chat.prompt_fields) == (_TEXT, _TEXT_FIELDS)
+        else:
+            chat = _chat(app)
+            await wait_for(lambda: chat.has_focus, pilot=pilot, description="chat input focused")
+            bar = app.query_one(InputBar)
+            bar.set_draft(ChatDraft("source"))
+            bar.expand_prompt(ChatDraft(_TEXT, _TEXT_FIELDS))
+            assert (chat.text, chat.prompt_fields) == (_TEXT, _TEXT_FIELDS)
+            chat.undo()
+            assert (chat.text, chat.prompt_fields) == ("", ())
+            chat.undo()
+            assert (chat.text, chat.prompt_fields) == ("source", ())
+            chat.redo()
+            assert (chat.text, chat.prompt_fields) == ("", ())
+            chat.redo()
+            assert (chat.text, chat.prompt_fields) == (_TEXT, _TEXT_FIELDS)
+
+        if finish == "confirm":
+            await pilot.press("enter")
+            assert app.submitted == []
+            assert chat.prompt_fields == _TEXT_FIELDS
+            await pilot.press("enter")
+            await wait_for(lambda: app.submitted == [_TEXT], pilot=pilot, description="confirmed send")
+        else:
+            await pilot.press("tab")
+            await pilot.press("a")
+            assert chat.prompt_fields != ()
+            await pilot.press("tab")
+            await wait_for(lambda: chat.selected_text == "text", pilot=pilot, description="second field selected")
+            await pilot.press("b")
+            assert chat.prompt_fields == ()
+            await pilot.press("enter")
+            await wait_for(
+                lambda: app.submitted == ["Translate in a a tone:\n\nb"],
+                pilot=pilot,
+                description="filled field sent",
+            )
+
+
 @pytest.mark.parametrize("emptied_by", ["select-all", "batched-backspaces", "editor-save"])
 async def test_undo_after_emptying_a_draft_restores_its_fields_but_not_its_owner(emptied_by: str) -> None:
     # One rule for every way a draft is emptied: undo brings back what the edit removed,

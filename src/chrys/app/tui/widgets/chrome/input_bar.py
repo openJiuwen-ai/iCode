@@ -377,7 +377,7 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
 
     def _show_history_draft(self, draft: ChatDraft) -> None:
         """Show *draft* while browsing history, the cursor at its end."""
-        self.write_draft(draft)
+        self.rewrite_draft(draft, select_field=False)
 
     async def _refresh_history_entries(self) -> None:
         browser = self._history
@@ -1541,7 +1541,9 @@ class InputBar(Widget):
         """
         if draft.owner is None or draft.is_managed_shortcut:
             return True
-        sent, quotes = expand_with_quote_spans(draft.text.strip(), draft.references)
+        sent, quotes = expand_with_quote_spans(
+            draft.text.strip(), draft.references, offset=len(draft.text) - len(draft.text.lstrip())
+        )
         commands = shell_command_spans(sent)
         if not any(
             start < quote_end and quote_start < end for quote_start, quote_end in quotes for start, end in commands
@@ -1650,10 +1652,11 @@ class InputBar(Widget):
         """Replace the draft with an expanded prompt shortcut, its first unfilled field selected.
 
         The expansion is this draft rewritten around the arguments typed in it:
-        the labels it carries over still name what they named.
+        the labels it carries over still name what they named. An empty
+        expansion is the same reversible clear step as any other empty whole
+        write, with no owner carried by its empty side.
         """
-        current = self.query_one("#chat-input", _ChatTextArea).references
-        self.set_draft(replace(draft, references=current), select_field=True)
+        self.rewrite_draft(draft, select_field=True)
         self.focus_input()
 
     def _lock(self, label: InputLabel, *, stop_style: bool, spin_prompt: bool = True) -> None:
@@ -1776,7 +1779,7 @@ class InputBar(Widget):
     def set_draft(
         self, draft: ChatDraft, *, select_field: bool = False, cursor_location: tuple[int, int] | None = None
     ) -> None:
-        """Replace the whole draft with *draft*, fields and owner included, and refresh controls.
+        """Replace the whole draft with *draft* as a normal reset, and refresh controls.
 
         The cursor ends at its end, or at *cursor_location* (where the editor left it).
         """
@@ -1784,6 +1787,25 @@ class InputBar(Widget):
         text_area = self.query_one("#chat-input", _ChatTextArea)
         text_area._reset_history_browsing()
         text_area.write_draft(draft, select_field=select_field)
+        if cursor_location is not None:
+            with text_area.programmatic_cursor():
+                text_area.move_cursor(cursor_location)
+        self._refresh_interaction_state()
+
+    def rewrite_draft(
+        self, draft: ChatDraft, *, select_field: bool = False, cursor_location: tuple[int, int] | None = None
+    ) -> None:
+        """Replace the whole draft as a reversible user edit, and refresh controls.
+
+        Prompt history, Ctrl+R selection and shortcut expansion share this
+        entry so their actual edit steps stay undoable; the revision advances,
+        history browsing exits, and the cursor ends at the end (or
+        *cursor_location*, where the editor left it).
+        """
+        self._draft_revision += 1
+        text_area = self.query_one("#chat-input", _ChatTextArea)
+        text_area._reset_history_browsing()
+        text_area.rewrite_draft(draft, select_field=select_field)
         if cursor_location is not None:
             with text_area.programmatic_cursor():
                 text_area.move_cursor(cursor_location)

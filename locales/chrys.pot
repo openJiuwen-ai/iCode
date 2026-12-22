@@ -7260,6 +7260,28 @@ msgstr ""
 msgid "tui.diff_quote.source.turn"
 msgstr ""
 
+#. English: Nothing was copied or cut because expanding the selected tags
+#. exceeds {editor_limit} characters. Select smaller sections instead.
+#. chrys-meta={"fingerprint":"86dc02aa3267a3f8b95fe2034bde53d1abe56e6cc46dbf45e24cbc1c399a75fd","multiline":false,"placeholders":["editor_limit"]}
+#: src/chrys/app/tui/widgets/chrome/draft_text_area.py
+msgid "tui.draft.copy_character_limit"
+msgstr ""
+
+#. English: Nothing was copied or cut because expanding the selected tags
+#. exceeds the 64 KiB terminal clipboard limit. Select smaller sections
+#. instead.
+#. chrys-meta={"fingerprint":"ae0a5c81d2ca2967f3f1131ab69df77530c61cf5d705a1f26bea11d6983a2a94","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chrome/draft_text_area.py
+msgid "tui.draft.copy_terminal_limit"
+msgstr ""
+
+#. English: Nothing was cut because expanding the selected tags exceeds the
+#. {limit}-token paste limit. Cut smaller sections instead.
+#. chrys-meta={"fingerprint":"1a745556a620cfe140bae4651933454befc6b1dfcc490fc3580bfd53fef536a1","multiline":false,"placeholders":["limit"]}
+#: src/chrys/app/tui/widgets/chrome/draft_text_area.py
+msgid "tui.draft.cut_token_limit"
+msgstr ""
+
 #. English: Image #{number}
 #. chrys-meta={"fingerprint":"3ccbb7b3b7d5a3d2972da8c90ec05727248326e41d0ee0adaccd7b067e9a725a","multiline":false,"placeholders":["number"]}
 #: src/chrys/app/tui/widgets/chrome/draft_text_area.py
@@ -7289,6 +7311,13 @@ msgstr ""
 #. chrys-meta={"fingerprint":"0179da74259526111826747f4a471481d2a47fe5fc8c5f51bf533100cb4d936a","multiline":false,"placeholders":["limit","original_tokens"]}
 #: src/chrys/app/tui/widgets/chrome/draft_text_area.py
 msgid "tui.draft.quote_truncated"
+msgstr ""
+
+#. English: Saved expanded text to the in-app clipboard. System clipboard
+#. updates over SSH cannot be confirmed.
+#. chrys-meta={"fingerprint":"d0611c10f0a6ae4f923aad17a5304a38969a3666eaa6ca19e1fb8a4cab100840","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chrome/draft_text_area.py
+msgid "tui.draft.ssh_copy_unconfirmed"
 msgstr ""
 
 #. English: Quote truncated
@@ -11692,6 +11721,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"1a572977385ef3f2c0e05ac45b2c7afad8fe010e82d534d384acc94cd87aed24","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/suggestions.py
 msgid "tui.prompt_shortcuts.hint.arguments"
+msgstr ""
+
+#. English: Could not expand the shortcut safely. The draft was left unchanged.
+#. chrys-meta={"fingerprint":"fd3c9d84801ca6834f9ec14d7397035d33a6ddc5ec166a1dff0bf6dec68bd82d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/suggestions.py
+msgid "tui.prompt_shortcuts.invalid_references"
 msgstr ""
 
 #. English: Prompt shortcuts are still being read; press Enter again in a

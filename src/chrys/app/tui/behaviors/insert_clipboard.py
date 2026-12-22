@@ -21,9 +21,9 @@ from textual import events
 from textual.binding import Binding
 from textual.widgets import Input, TextArea
 
-from chrys.app.tui.behaviors.right_click_copy import copy_screen_selection
+from chrys.app.tui.behaviors.right_click_copy import copy_screen_selection, copy_selection_to_clipboards
 from chrys.app.tui.binding_display import COPY_BINDING, PASTE_BINDING, localized_binding
-from chrys.app.tui.clipboard import copy_text_to_clipboards, paste_text_from_clipboards
+from chrys.app.tui.clipboard import paste_text_from_clipboards
 
 if TYPE_CHECKING:
     from textual.app import App
@@ -44,7 +44,7 @@ def copy_with_insert(app: App[Any]) -> None:
     focused = app.focused
     selected = focused.selected_text if isinstance(focused, Input | TextArea) else ""
     if selected:
-        copy_text_to_clipboards(app, selected)
+        copy_selection_to_clipboards(app, focused, selected)
     else:
         copy_screen_selection(app.screen)
 

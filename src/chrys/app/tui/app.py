@@ -1057,7 +1057,8 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
     def copy_to_clipboard(self, text: str) -> None:
         """Include stock Textual copy/cut actions in the native Windows queue."""
         if uses_native_windows_clipboard():
-            copy_text_to_clipboards(self, text)
+            if not copy_text_to_clipboards(self, text):
+                self.notify(render_str(self.localizer, COPY_FAILED.bind()), severity="error", markup=False)
         else:
             super().copy_to_clipboard(text)
 

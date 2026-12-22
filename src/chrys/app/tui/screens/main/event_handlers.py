@@ -131,9 +131,17 @@ from chrys.foundation.i18n import DisplayBlock, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
-from chrys.foundation.text.draft_references import image_labels_to_paths
+from chrys.foundation.text.draft_references import (
+    DraftReference,
+    ReferenceLabel,
+    image_label_path,
+    iter_reference_labels,
+)
 from chrys.foundation.tool_result_metadata import canonical_tool_result_status
-from chrys.orchestration.engine.run.attachments import replace_image_mentions_with_paths
+from chrys.orchestration.engine.run.attachments import (
+    image_mention_path_replacements,
+    replace_image_mentions_with_paths,
+)
 from chrys.orchestration.engine.workspaces import WORKSPACE_REFERENCE_MISSING
 from chrys.orchestration.workdir_migration import MIGRATION_NOTICE
 from chrys.service.approval.policy import ApprovalMode
@@ -2505,15 +2513,86 @@ def _with_image_paths(draft: ChatDraft, cwd: Path) -> ChatDraft:
     mentions inside its folded pastes (which send as the user's own text),
     become paths; quotes attach nothing anyway.
     """
-    # Only pastes are rebuilt; what follows a quote's label stays with that same quote.
-    references = replace(
-        draft.references,
-        entries=tuple(
-            replace(entry, content=replace_image_mentions_with_paths(entry.content, cwd))
-            if entry.kind == "paste"
-            else entry
-            for entry in draft.references.entries
-        ),
+    # Only pastes whose text changes are rebuilt; unchanged entries keep their object identity.
+    references = draft.references
+    entries = tuple(
+        entry
+        if entry.kind != "paste" or (content := replace_image_mentions_with_paths(entry.content, cwd)) == entry.content
+        else replace(entry, content=content)
+        for entry in references.entries
     )
-    text = replace_image_mentions_with_paths(image_labels_to_paths(draft.text, draft.references), cwd)
-    return replace(draft, text=text, references=references)
+    if not entries:
+        text = replace_image_mentions_with_paths(draft.text, cwd)
+        return draft if text == draft.text else replace(draft, text=text)
+    remapped = {id(old): new for old, new in zip(references.entries, entries, strict=True)}
+    staged_parts: list[str] = []
+    staged_spans: list[tuple[DraftReference, int, int]] = []
+    length = last = 0
+    for label in iter_reference_labels(draft.text, references):
+        gap = draft.text[last : label.start]
+        staged_parts.append(gap)
+        length += len(gap)
+        if label.reference.kind == "image":
+            replacement = image_label_path(draft.text, label)
+        else:
+            replacement = draft.text[label.start : label.end]
+            entry = remapped.get(id(label.reference), label.reference)
+            staged_spans.append((entry, length, length + len(replacement)))
+        staged_parts.append(replacement)
+        length += len(replacement)
+        last = label.end
+    staged_parts.append(draft.text[last:])
+    staged = "".join(staged_parts)
+    # Mentions keep the full text's boundaries even though image labels became paths in place.
+    replacements = image_mention_path_replacements(staged, cwd)
+    mapped_spans: list[ReferenceLabel] = []
+    if not replacements:
+        text = staged
+        mapped_spans = [ReferenceLabel(entry, start, end) for entry, start, end in staged_spans]
+    else:
+        pieces: list[str] = []
+        spans = sorted(staged_spans, key=lambda item: item[1])
+        span_index = 0
+        out_len = 0
+        last_end = 0
+        delta = 0
+        for replacement in replacements:
+            start, end, path = replacement.start, replacement.end, replacement.path
+            gap = staged[last_end:start]
+            pieces.append(gap)
+            out_len += len(gap)
+            while span_index < len(spans) and spans[span_index][2] <= start:
+                entry, span_start, span_end = spans[span_index]
+                mapped_spans.append(ReferenceLabel(entry, span_start + delta, span_end + delta))
+                span_index += 1
+            inside: list[tuple[DraftReference, int, int]] = []
+            while span_index < len(spans) and spans[span_index][1] < end:
+                entry, span_start, span_end = spans[span_index]
+                if start <= span_start and span_end <= end:
+                    inside.append((entry, span_start, span_end))
+                span_index += 1
+            if inside:
+                mapped = replacement.map_label_spans(
+                    [(span_start - start, span_end - start) for _entry, span_start, span_end in inside]
+                )
+                for (entry, span_start, span_end), mapped_span in zip(inside, mapped, strict=True):
+                    if mapped_span is None:
+                        continue
+                    mapped_start, mapped_end = mapped_span
+                    if path[mapped_start:mapped_end] == staged[span_start:span_end]:
+                        mapped_spans.append(ReferenceLabel(entry, out_len + mapped_start, out_len + mapped_end))
+            pieces.append(path)
+            out_len += len(path)
+            delta += len(path) - (end - start)
+            last_end = end
+        pieces.append(staged[last_end:])
+        while span_index < len(spans):
+            entry, span_start, span_end = spans[span_index]
+            mapped_spans.append(ReferenceLabel(entry, span_start + delta, span_end + delta))
+            span_index += 1
+        text = "".join(pieces)
+    following = tuple((remapped.get(id(entry), entry), text) for entry, text in references.following)
+    updated = replace(references, entries=entries, following=following)
+    if references.bound is not None:
+        updated = replace(updated, bound=tuple(mapped_spans))
+    return replace(draft, text=text, references=updated)
