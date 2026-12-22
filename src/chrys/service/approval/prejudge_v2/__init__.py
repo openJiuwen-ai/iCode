@@ -357,41 +357,36 @@ def _bash_word_shape(node: Any, data: bytes) -> bool:
     return True
 
 
-def _following_file_redirect(node: Any) -> Any | None:
-    # In "! cat 0<file" the redirect is a sibling of the negation.
-    parent = node.parent
-    if parent is not None and parent.type == "negated_command" and parent.end_byte == node.end_byte:
-        node = parent
-    following = node.next_sibling
-    return following if following is not None and following.type == "file_redirect" else None
-
-
-def _end_before_redirect_fd(node: Any, data: bytes) -> int:
+def _end_before_redirect_fd(node: Any, data: bytes, following: Any | None) -> int:
     """Tree-sitter can attach a descriptor to the preceding command or redirect."""
     end = node.end_byte
     if node.child_count < 2 or data[end : end + 1] not in {b"<", b">"}:
         return end
     previous, fd = node.children[-2:]
-    following = _following_file_redirect(node)
+    # In "2>& 1>log", the first number after >& is its required target.
+    # A further number in "2>&1 0<file" can still belong to the next redirect.
+    if previous.type in {">&", "<&"}:
+        return end
     if (
         fd.type == "number"
         and data[fd.start_byte : end].isdigit()
         and previous.end_byte < fd.start_byte
         and following is not None
+        and following.type == "file_redirect"
         and following.start_byte == end
     ):
         return previous.end_byte
     return end
 
 
-def _parse_command(node: Any, data: bytes, command_end: int, heredoc_arguments: list[Any] | None) -> CommandNode:
-    end = heredoc_arguments[-1].end_byte if heredoc_arguments else command_end
+def _parse_command(node: Any, data: bytes, command_end: int, redirect_arguments: list[Any] | None) -> CommandNode:
+    end = redirect_arguments[-1].end_byte if redirect_arguments else command_end
     text = data[node.start_byte : end].decode("utf-8")
     head = node.child_by_field_name("name")
     if head is None:
         return CommandNode((node.start_byte, node.end_byte), None, (), text)
     argv_children = node.children if command_end == node.end_byte else node.children[:-1]
-    children = argv_children + (heredoc_arguments or [])
+    children = argv_children + (redirect_arguments or [])
     complete = bool(children and children[0].id == head.id and covered(node, data, _HORIZONTAL))
     prefix: list[str] = []
     trailing_literals: list[str] = []
@@ -414,29 +409,43 @@ def _parse_command(node: Any, data: bytes, command_end: int, heredoc_arguments: 
             prefix.append(token)
         else:
             trailing_literals.append(token)
-    return CommandNode(
-        (node.start_byte, end),
-        tuple(prefix) if complete and heredoc_arguments is not None else None,
-        tuple(prefix),
-        text,
-        tuple(trailing_literals),
-    )
+    argv = tuple(prefix) if complete and redirect_arguments is not None else None
+    if argv and redirect_arguments and redirect_arguments[0].parent.type == "file_redirect":
+        # Match all arguments, but retain the command before the redirect for carrier checks.
+        prefix = prefix[: len(argv_children)]
+    return CommandNode((node.start_byte, end), argv, tuple(prefix), text, tuple(trailing_literals))
 
 
-def _simple_file_redirect(node: Any, data: bytes) -> bool:
+def _file_redirect(node: Any, data: bytes) -> tuple[bool, list[Any] | None]:
+    """Check whether the target is literal and return any trailing words, or None for uncertain argv."""
     if node.type != "file_redirect" or not covered(node, data, _HORIZONTAL):
-        return False
-    end = _end_before_redirect_fd(node, data)
-    if any(child.type in {">&-", "<&-"} for child in node.children):
-        return re.fullmatch(rb"[0-9]*[<>]&-", data[node.start_byte : end]) is not None
+        return False, None
+    end = _end_before_redirect_fd(node, data, node.next_sibling)
     # The grammar also labels arguments after a redirect as destinations.
     destinations = node.children_by_field_name("destination")
     if end != node.end_byte:
         destinations = destinations[:-1]
-    if len(destinations) != 1 or not _bash_word_shape(destinations[0], data):
-        return False
-    destination = destinations[0]
-    return _literal_word(data[destination.start_byte : destination.end_byte].decode("ascii")) is not None
+    close = next((child for child in node.children if child.type in {">&-", "<&-"}), None)
+    if close is not None:
+        if not re.fullmatch(rb"[0-9]*[<>]&-", data[node.start_byte : close.end_byte]):
+            return False, None
+        target, arguments, literal = close, destinations, True
+    elif destinations:
+        target, *arguments = destinations
+        raw = data[target.start_byte : target.end_byte].decode("ascii")
+        literal = _bash_word_shape(target, data) and _literal_word(raw) is not None
+    else:
+        return False, None
+    if (arguments[-1] if arguments else target).end_byte != end:
+        return False, None
+    if arguments and arguments[0].start_byte <= target.end_byte:
+        return False, None
+    return literal, arguments
+
+
+def _simple_file_redirect(node: Any, data: bytes) -> bool:
+    literal, arguments = _file_redirect(node, data)
+    return literal and arguments == []
 
 
 def _heredoc_file_redirects(node: Any) -> list[Any]:
@@ -444,28 +453,65 @@ def _heredoc_file_redirects(node: Any) -> list[Any]:
     return node.parent.children[1:-1] + node.children_by_field_name("redirect")
 
 
-def _command_suffix_end(node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc]) -> int | None:
-    """Find the end of a simple command's verified segment."""
+def _redirect_body(node: Any, data: bytes) -> Any:
+    """Find the AST body whose trailing redirects belong to this command."""
     parent = node.parent
     if parent is not None and parent.type in {"subshell", "negated_command"}:
         expected = ["(", "command", ")"] if parent.type == "subshell" else ["!", "command"]
         if parent.child_count != len(expected) or [child.type for child in parent.children] != expected:
-            return None
+            return node
         if not covered(parent, data, _HORIZONTAL):
-            return None
+            return node
         node = parent
         parent = node.parent
+    # In "left && ! right >log" the grammar wraps the entire list in the
+    # redirected statement. Verify that the negation is its final operand.
+    if node.type == "negated_command" and parent is not None and parent.type == "list" and parent.child_count == 3:
+        left, operator, right = parent.children
+        if (
+            right.id == node.id
+            and left.is_named
+            and operator.type in {"&&", "||"}
+            and covered(parent, data, _HORIZONTAL)
+        ):
+            return parent
+    return node
+
+
+def _command_suffix(node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc]) -> tuple[int | None, list[Any] | None]:
+    """Return the verified segment end and any arguments held by a file redirect."""
+    parent = node.parent
     if parent is None or parent.type != "redirected_statement":
-        return node.end_byte if node.type == "subshell" else None
+        return (node.end_byte if node.type == "subshell" else None), []
     if parent.children[0].id != node.id or not covered(parent, data, _HORIZONTAL):
-        return None
+        return None, None
     redirects = parent.children[1:]
     if redirects and redirects[-1].id in heredocs:
         # The fallback blanks the verified opener and body, leaving the file redirects.
         redirects = _heredoc_file_redirects(redirects[-1])
-    if not redirects or not all(_simple_file_redirect(redirect, data) for redirect in redirects):
-        return None
-    return redirects[-1].end_byte
+        if redirects and all(_simple_file_redirect(redirect, data) for redirect in redirects):
+            return redirects[-1].end_byte, []
+        return None, []
+    literal = bool(redirects)
+    for redirect in redirects:
+        if redirect.type != "file_redirect":
+            literal = False
+            continue
+        target_literal, arguments = _file_redirect(redirect, data)
+        if arguments is None:
+            return None, None
+        if arguments:
+            # Do not extend a compound command's verified position past a redirect.
+            if (
+                target_literal
+                and parent.child_count == 2
+                and node.type == "command"
+                and parent.parent.type == "program"
+            ):
+                return None, arguments
+            return None, None
+        literal &= target_literal
+    return (redirects[-1].end_byte if literal else None), []
 
 
 def _literal_heredoc(node: Any, data: bytes, command: str) -> LiteralHeredoc | None:
@@ -581,16 +627,13 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
             if node.has_error:
                 unsupported.append("parse_error")
                 continue
-            command_end = _end_before_redirect_fd(node, data)
-            arguments = heredoc_arguments.get(node.id, [])
-            if (suffix_end := _command_suffix_end(node, data, literal_heredocs)) is not None:
+            body = _redirect_body(node, data)
+            command_end = _end_before_redirect_fd(node, data, body.next_sibling)
+            suffix_end, arguments = _command_suffix(body, data, literal_heredocs)
+            if suffix_end is not None:
                 command_suffixes.append((command_end, suffix_end))
-            elif command_end != node.end_byte or (
-                (redirect := _following_file_redirect(node)) is not None
-                and _following_file_redirect(redirect) is not None
-            ):
-                # Do not match a shortened argv if the redirect chain may hide arguments.
-                arguments = None
+            if arguments is not None:
+                arguments = heredoc_arguments.get(node.id, arguments)
             nodes.append(_parse_command(node, data, command_end, arguments))
             continue
         if node.type not in _CONTAINERS:
@@ -624,7 +667,7 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
     if any(n.argv is None for n in nodes):
         unsupported.append("dynamic_word")
     coverage = SourceCoverage.PARTIAL if unsupported else SourceCoverage.COMPLETE
-    if any(_opaque(n.prefix) for n in nodes):
+    if any(_opaque(n.argv or n.prefix) for n in nodes):
         unsupported.append("opaque_carrier")
     return Analysis(
         coverage,
@@ -801,6 +844,11 @@ def route(command: str, dialect: str, policy: Policy) -> PreJudgeResult:
         )
         argv_sensitive |= classified is True
         unresolved_carrier |= classified is None
+        if node.argv and node.prefix != node.argv:
+            # A trailing word must not resolve an uncertain carrier such as "bash 2>&- extra".
+            before_redirect = shell_argv_may_access_sensitive_data(node.prefix, shell_name=dialect)
+            argv_sensitive |= before_redirect is True
+            unresolved_carrier |= before_redirect is None
     policy_candidate = Route.ALLOW if all_allowed else Route.DEFER
     sensitive = raw_sensitive or argv_sensitive
     if sensitive or unresolved_carrier:
