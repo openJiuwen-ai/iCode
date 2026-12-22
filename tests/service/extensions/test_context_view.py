@@ -100,6 +100,21 @@ async def test_new_marks_on_the_old_opener_invalidate_pending_updates_even_when_
     assert not _RequestSnapshot.capture(expanded, initial).extends_previous
 
 
+def test_appended_hidden_summary_cannot_mask_a_changed_prefix():
+    opener = Message("user", ["one"])
+    summary = _make_summary_message("hidden", "sum", ["a"], "g")
+    extra = Message("user", ["two"], additional_properties={HistoryMarkerKind.INJECTED_KEY: True})
+    original = _RequestSnapshot.capture([opener], None)
+    expanded = _RequestSnapshot.capture([opener, summary, extra], original)
+    assert expanded.extends_previous
+    assert not _RequestSnapshot.capture([summary, opener, extra], original).extends_previous
+    assert not _RequestSnapshot.capture([summary, extra], original).extends_previous
+
+    with_summary = _RequestSnapshot.capture([opener, summary], None)
+    assert _RequestSnapshot.capture([opener, summary, extra], with_summary).extends_previous
+    assert not _RequestSnapshot.capture([opener, extra], with_summary).extends_previous
+
+
 async def test_catalog_withdrawal_only_has_a_directory_when_its_old_body_is_visible():
     directory = "available skills"
     mw, _ = reminder_pair(runtime=None, skill_catalog_provider=lambda: directory)
@@ -152,7 +167,8 @@ async def changed(event):
 """
 
 
-async def test_retry_after_hiding_duplicate_summary_keeps_one_time_update(tmp_path, monkeypatch):
+@pytest.mark.parametrize("append_summary", [False, True])
+async def test_retry_keeps_one_time_update_across_hidden_summaries(tmp_path, monkeypatch, append_summary):
     install_file_extension(
         monkeypatch,
         "retry_view",
@@ -193,9 +209,17 @@ async def update(request):
             mw.prepare_turn()
             mw.queue_hook_reminders(["new"])
             extra = await enrich_call(mw, [Message("user", ["next"])])
-            appended = await source.collect(plan, [second, opener, *extra])
+            suffix = []
+            if append_summary:
+                suffix.append(
+                    Message(
+                        "assistant", ["fold"], additional_properties={HistoryMarkerKind.KEY: HistoryMarkerKind.SUMMARY}
+                    )
+                )
+            appended = await source.collect(plan, [second, opener, *suffix, *extra])
             assert len(observer.requests) == 2
             assert observer.requests[-1].visible_context.hook_notices
+            assert len(observer.requests[-1].visible_context.summaries) == 1 + int(append_summary)
             assert appended.result.targets == original.result.targets
     finally:
         await scope.aclose()

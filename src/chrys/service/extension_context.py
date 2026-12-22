@@ -155,24 +155,30 @@ class _RequestSnapshot:
         seen_operations: set[str] = set()
         extends_previous = False
         mark_start = 0
+        last_item_end = 0
         for position, message in enumerate(visible):
             item = _snapshot(message, position, hosted, seen_operations)
             if item is None:
                 continue
             index = len(items)
             if previous and index == len(previous.messages):
-                # Check marks up to the first new SDK message. Counting raw
-                # messages would make a hidden duplicate summary look like an
-                # edit, or mistake a late reminder on the opener for an append.
-                prefix = input_marks(visible[:position], prefix)
+                # Hidden summaries can follow the last old SDK message. The
+                # old marks must be complete before the new SDK message, and
+                # no new mark may have appeared on the old messages themselves.
+                before = input_marks(visible[:last_item_end], prefix)
+                prefix = input_marks(visible[last_item_end:position], before) if last_item_end < position else before
                 mark_start = position
                 extends_previous = (
-                    tuple(ids) == previous.ids and tuple(items) == previous.messages and prefix == previous.marks
+                    tuple(ids) == previous.ids
+                    and tuple(items) == previous.messages
+                    and len(before) <= len(previous.marks)
+                    and prefix[: len(previous.marks)] == previous.marks
                 )
             elif previous and index < len(previous.messages) and item == previous.messages[index]:
                 item = previous.messages[index]
             ids.append(read_analytics_item_id(message.additional_properties))
             items.append(item)
+            last_item_end = position + 1
         tail = visible[mark_start:] if mark_start else visible
         return cls(tuple(ids), tuple(items), input_marks(tail, prefix), extends_previous)
 
