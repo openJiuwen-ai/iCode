@@ -247,13 +247,13 @@ async def remind(request: ModelRequest):
 
 `view.items` lists distinct read-only entries in order of first appearance. It omits internal text.
 
-- `Catalog(name)` indicates that a `skills` or `mcp` directory appears in the input. Check tool availability separately.
+- `Catalog(name)` indicates that a `skills` or `mcp` directory appears in the input. An older catalog still counts if its body remains visible after a withdrawal. Check tool availability separately.
 - Each `HookNotice(notice_id)` in `view.hook_notices` identifies one rendered hook reminder across retries and replay. Identical reminders coalesced in a turn share one ID. Injecting the same text in a later turn creates a new ID.
 - The `HistorySummary(kind)` entries in `view.summaries` distinguish `history_fold`, `tool_group` and `progress_note`. The first two set `has_compacted_history` to true.
 
-Older sessions may lack provenance, making `view.complete` false. Both queries return `True` for known presence, `False` for known absence and `None` for uncertainty. Mid-turn inputs retain their known source after saving and restoring. A text match alone cannot establish who sent a legacy input.
+Both queries return `True` for known presence and `False` for known absence. When `view.complete` is false, check `view.incomplete_reason`. With `unknown_prefix`, missing items return `None`. With `legacy_reminders`, only the list of hook notices may be incomplete. Mid-turn inputs retain their known source after saving and restoring. A text match alone cannot establish who sent a legacy input.
 
-Folding can temporarily hide a reminder. When a history edit withdraws its input, use `event.removed_hook_notices` in `on_history_change` to identify the affected reminders. Clear local tracking when `event.reset` is true.
+Folding can temporarily hide a reminder. A reminder can appear on several inputs. It appears in `event.removed_hook_notices` in `on_history_change` when a history edit removes the last input carrying it. Clear local tracking when `event.reset` is true.
 
 ### Call the active model
 

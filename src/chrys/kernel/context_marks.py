@@ -17,7 +17,9 @@ if TYPE_CHECKING:
 
 
 class InputMark(NamedTuple):
-    kind: Literal["catalog", "hook", "history_fold", "tool_group", "progress_note", "unknown"]
+    kind: Literal[
+        "catalog", "hook", "history_fold", "tool_group", "progress_note", "legacy_reminders", "unknown_prefix"
+    ]
     value: str = ""
 
 

@@ -247,13 +247,13 @@ async def remind(request: ModelRequest):
 
 `view.items` 按首次出现的顺序列出不同的只读条目，省略内部正文。
 
-- `Catalog(name)` 表示输入中出现了 `skills` 或 `mcp` 目录。工具是否可用需另行判断。
+- `Catalog(name)` 表示输入中出现了 `skills` 或 `mcp` 目录。只要旧目录正文仍可见，即使宿主随后发了撤回通知，查询仍返回 `True`。工具是否可用需另行判断。
 - `view.hook_notices` 中的 `HookNotice(notice_id)` 对应实际呈现的 Hook 提醒。重试和历史回放保留 ID。同轮合并的相同提醒共用一个 ID，后续轮次重新注入有新 ID。
 - `view.summaries` 中的 `HistorySummary(kind)` 区分历史折叠 `history_fold`、工具组摘要 `tool_group` 和进度记录 `progress_note`。前两种会使 `has_compacted_history` 为真。
 
-旧会话可能缺少来源信息，此时 `view.complete` 为假。两个查询在确定存在时返回 `True`，确定缺失时返回 `False`，其余情况返回 `None`。插话在保存和恢复后保留已知来源，仅凭旧记录的文本匹配无法确认用户身份。
+目录和压缩历史查询在确认存在时返回 `True`，确认缺失时返回 `False`。若 `view.complete` 为假，可查看 `view.incomplete_reason`。远端前缀未知时（`unknown_prefix`），未找到的项返回 `None`。旧提醒缺少来源时（`legacy_reminders`），只有 Hook 提醒列表可能不完整。插话在保存和恢复后保留已知来源，仅凭旧记录的文本匹配无法确认用户身份。
 
-折叠可能暂时隐藏提醒。历史编辑撤回承载提醒的输入时，`on_history_change` 的 `event.removed_hook_notices` 提供对应的提醒 ID。收到 `event.reset` 时清空本地记录。
+折叠可能暂时隐藏提醒。同一提醒可能出现在多条输入中。历史编辑删除最后一条承载它的输入时，`on_history_change` 的 `event.removed_hook_notices` 才会列出该提醒。收到 `event.reset` 时清空本地记录。
 
 ### 调用当前模型
 

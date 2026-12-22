@@ -119,18 +119,19 @@ def _snapshot(
 
 
 def _view(marks: tuple[InputMark, ...]) -> ContextView:
-    items: dict[ContextItem, None] = {}
-    complete = True
+    items: list[ContextItem] = []
+    reason = None
     for mark in marks:
-        if mark.kind == "unknown":
-            complete = False
+        if mark.kind in ("unknown_prefix", "legacy_reminders"):
+            if reason != "unknown_prefix":
+                reason = mark.kind
         elif mark.kind == "catalog":
-            items[Catalog(mark.value)] = None
+            items.append(Catalog(mark.value))
         elif mark.kind == "hook":
-            items[HookNotice(mark.value)] = None
+            items.append(HookNotice(mark.value))
         else:
-            items[HistorySummary(mark.kind)] = None
-    return ContextView(tuple(items), complete)
+            items.append(HistorySummary(mark.kind))
+    return ContextView(tuple(items), incomplete_reason=reason)
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +139,7 @@ class _RequestSnapshot:
     ids: tuple[str | None, ...]
     messages: tuple[RequestMessage, ...]
     marks: tuple[InputMark, ...]
+    input_size: int
 
     @classmethod
     def capture(
@@ -159,16 +161,21 @@ class _RequestSnapshot:
                 item = previous.messages[index]
             ids.append(read_analytics_item_id(message.additional_properties))
             items.append(item)
-        return cls(tuple(ids), tuple(items), input_marks(visible, prefix))
+        return cls(tuple(ids), tuple(items), input_marks(visible, prefix), len(visible))
 
-    def extends(self, previous: _RequestSnapshot) -> bool:
+    def extends(
+        self, previous: _RequestSnapshot, messages: Sequence[Message], prefix: tuple[InputMark, ...] = ()
+    ) -> bool:
         size = len(previous.messages)
-        if len(self.messages) == size:
+        if len(self.messages) <= size:
             return self == previous
+        # A late reminder on an old opener can look like a new mark on an
+        # appended message. Check the original input boundary, including
+        # host messages omitted from the SDK transcript.
         return (
             self.ids[:size] == previous.ids
             and self.messages[:size] == previous.messages
-            and self.marks[: len(previous.marks)] == previous.marks
+            and input_marks(included_messages(messages)[: previous.input_size], prefix) == previous.marks
         )
 
 
@@ -239,7 +246,7 @@ class DynamicContext:
             needed = ready - self._collected
             if not needed:
                 return
-        elif previous is None or not snapshot.extends(previous):
+        elif previous is None or not snapshot.extends(previous, messages, plan.remote.marks):
             self._staged.clear()
 
         visible = {p.target.identity: p for p in plan.visible(messages)}

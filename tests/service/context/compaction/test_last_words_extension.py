@@ -280,7 +280,8 @@ def test_replay_preserves_multiple_versions_and_withdrawals_at_original_boundari
     replay = ContextReplay.capture(plan, tuple(entry))
     assert isinstance(replay, ContextReplay)
     assert replay.projection.replay == all_slots
-    rebound = replay.rebind([*(user(m.text) for m in entry), user("instruction")], {})
+    rebound = replay.rebind([user(m.text) for m in entry], {})
+    rebound.append(user("instruction"))
     assert [m.text for m in rebound.observe_encoding()] == [
         "first turn",
         *(p.rendered for p in initial.additions),

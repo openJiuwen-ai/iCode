@@ -396,9 +396,18 @@ class ContextPlan:
         if self.handle.is_continuation or any(not p.confirmed for p in local):
             raise ValueError("Unconfirmed context prefix")
         active = {p.target.identity: p for p in local}
-        allowed = {t.identity for t in self.result.targets if t.text is not None}
-        if any(p.action == "update" and key not in allowed for key, p in active.items()):
-            raise ValueError("Context withdrawal pending")
+        # A restored tool group can put an older version after its replacement.
+        # Only the main request can append a correction to that stale prefix.
+        latest = {p.target.identity: p.rendered for p in self.result.placements if p.confirmed}
+        if any(p.rendered != latest[key] for key, p in active.items()):
+            raise ValueError("Stale context replay")
+        # A single staged successor may still be pending. A version gap can
+        # hide a withdrawal followed by immediate reactivation of the key.
+        live = {t.identity: t.version for t in self.result.targets if t.text is not None}
+        for key, placement in active.items():
+            version = placement.target.version
+            if placement.action == "update" and live.get(key) not in (version, version + 1):
+                raise ValueError("Context withdrawal pending")
         cost = sum(p.cost(self.count) for p in local)
         return Projection(Ledger(placements=local), local, (), cost, 0, cost), ends
 

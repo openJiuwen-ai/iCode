@@ -829,6 +829,7 @@ class _ClientLastWordsCompleter:
         from chrys.foundation.util.chrys_headers import RequestRole
 
         from .compaction import (
+            APPENDED_INSTRUCTION_KEY,
             LastWordsCompletion,
             LastWordsToolCallError,
             internal_side_call_scope,
@@ -862,9 +863,13 @@ class _ClientLastWordsCompleter:
             side_options["store"] = False
         side_options = sanitize_side_call_options(side_options)
 
-        side_messages = _prepare_provider_request_messages([*base_messages, Message("user", [instruction])])
+        side_messages = _prepare_provider_request_messages(base_messages)
         if isinstance(base_messages, ContextReplay):
             side_messages = base_messages.rebind(side_messages, side_options)
+        prompt = Message("user", [instruction])
+        if keep_tool_choice:
+            prompt.additional_properties[APPENDED_INSTRUCTION_KEY] = True
+        side_messages.append(prompt)
         # The scope keeps response instrumentation layered onto
         # ``_inner_get_response`` (intermediate-text publication in
         # particular) silent: even if the model ignores the no-tools

@@ -20,7 +20,7 @@ import logging
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from itertools import chain
+from itertools import chain, islice
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from chrys.foundation.i18n.formatting import format_message
@@ -605,6 +605,11 @@ class SessionHistoryManager:
 
         removed = _user_item_ids(tail)
         notices = recorded_hook_notices(tail)
+        if notices:
+            # The same Hook can ride both the opener and a service delta.
+            # Only deleting its last carrier withdraws it.
+            kept = set(recorded_hook_notices(islice(messages, start)))
+            notices = tuple(key for key in dict.fromkeys(notices) if key not in kept)
         extension_state.prepare_tail_edit(state, start, retained, removed_inputs=removed, removed_notices=notices)
         messages[start:] = retained
         if turns and not keep_turn_markers:

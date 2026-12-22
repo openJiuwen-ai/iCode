@@ -69,6 +69,8 @@ GROUP_TOKEN_ESTIMATOR_VERSION_KEY = "token_estimator_v"
 # ordinary prompt text. Version 5 counts Chat Completions ``reasoning_details``
 # once, as their replayed payload.
 TOKEN_ESTIMATOR_VERSION = 6
+# A side request can append an instruction without starting a new conversation turn.
+APPENDED_INSTRUCTION_KEY = "_chrys_appended_instruction"
 EXCLUDED_KEY = "_excluded"
 EXCLUDE_REASON_KEY = "_exclude_reason"
 SUMMARY_OF_MESSAGE_IDS_KEY = "_summary_of_message_ids"

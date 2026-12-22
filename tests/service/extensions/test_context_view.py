@@ -38,7 +38,7 @@ def test_old_request_constructor_is_unknown_and_presence_wins(tmp_path):
     assert known.has_catalog("skills") and known.has_compacted_history
     assert known.has_catalog("mcp") is None
     with pytest.raises(FrozenInstanceError):
-        known.complete = True
+        known.items = ()
 
 
 async def test_first_render_and_replay_keep_ids_and_distinguish_host_events():
@@ -51,7 +51,10 @@ async def test_first_render_and_replay_keep_ids_and_distinguish_host_events():
     mw.queue_hook_reminders(["hook secret", "hook secret", SkillReferenceReminder("plain reference")])
     words.set_last_words("private progress")
     opener = Message("user", ["hello"])
-    first = _view(input_marks(await enrich_call(mw, [opener])))
+    prepared = await enrich_call(mw, [opener])
+    marks = input_marks(prepared)
+    first = _view(marks)
+    assert _view(input_marks(prepared, marks)) == first
     assert first.complete
     assert first.has_catalog("skills") and first.has_catalog("mcp")
     assert first.has_compacted_history is False
@@ -78,10 +81,23 @@ async def test_appending_a_message_with_new_marks_extends_the_pending_request():
     expanded = await enrich_call(mw, [first, Message("user", ["two"])])
     appended = _RequestSnapshot.capture(expanded, initial)
     assert len(_view(appended.marks).hook_notices) == 2
-    assert appended.extends(initial)
+    assert appended.extends(initial, expanded)
     expanded[0].additional_properties[EXCLUDED_KEY] = True
-    assert not _RequestSnapshot.capture(expanded, appended).extends(appended)
+    assert not _RequestSnapshot.capture(expanded, appended).extends(appended, expanded)
     assert _view(input_marks(expanded)).hook_notices == _view(appended.marks).hook_notices[1:]
+
+
+async def test_new_marks_on_the_old_opener_invalidate_pending_updates_even_when_appending():
+    mw, _ = reminder_pair(runtime=None)
+    mw.prepare_turn()
+    opener = Message("user", ["one"])
+    stamp_message_source(opener.additional_properties, "human_user")
+    initial = _RequestSnapshot.capture(await enrich_call(mw, [opener]), None)
+    mw.queue_hook_reminders(["late event"])
+    await enrich_call(mw, [opener])
+    expanded = await enrich_call(mw, [opener, Message("assistant", ["done"]), Message("user", ["two"])])
+    assert _view(input_marks(expanded[:1])).hook_notices
+    assert not _RequestSnapshot.capture(expanded, initial).extends(initial, expanded)
 
 
 async def test_catalog_withdrawal_only_has_a_directory_when_its_old_body_is_visible():
@@ -108,6 +124,19 @@ async def test_unmarked_event_in_old_record_cannot_establish_absence():
     )
     view = _view(input_marks(await enrich_call(mw, [old])))
     assert not view.complete and not view.hook_notices
+    assert view.incomplete_reason == "legacy_reminders"
+    assert view.has_compacted_history is False
+    assert view.has_catalog("skills") is False
+    assert old.additional_properties[HistoryMarkerKind.SYSTEM_REMINDERS_KEY] == [{"kind": "event", "text": "old hook"}]
+
+
+async def test_empty_skill_reference_does_not_create_a_reminder():
+    mw, _ = reminder_pair(runtime=None)
+    mw.prepare_turn()
+    mw.queue_hook_reminders([SkillReferenceReminder("")])
+    opener = Message("user", ["go"])
+    await enrich_call(mw, [opener])
+    assert all(r["text"] for r in opener.additional_properties.get(HistoryMarkerKind.SYSTEM_REMINDERS_KEY, ()))
 
 
 _OBSERVER = """from chrys.extensions import Extension
@@ -226,6 +255,6 @@ async def test_incremental_request_inherits_only_confirmed_prefix_facts(tmp_path
             await source.collect(legacy, [Message("user", ["delta"])])
             assert observer.requests[-1].visible_context == ContextView()
             await source.collect(local, [Message("user", ["delta"])])
-            assert observer.requests[-1].visible_context == ContextView(complete=True)
+            assert observer.requests[-1].visible_context == ContextView(incomplete_reason=None)
     finally:
         await scope.aclose()

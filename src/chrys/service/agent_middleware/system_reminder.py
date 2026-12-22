@@ -182,14 +182,15 @@ class _ReminderItem:
     """Which catalog a ``catalog`` item is a version of; None for other kinds."""
 
     notice_id: str | None = None
+    legacy_event: bool = False
 
     def origin(self) -> InputMark | None:
         if self.kind == "catalog":
             for source in (SkillsSource, McpSource):
                 if self.name == source.name and self.text != source.withdrawn:
                     return InputMark("catalog", source.name)
-        if self.notice_id == "unknown":
-            return InputMark("unknown")
+        if self.legacy_event:
+            return InputMark("legacy_reminders")
         return InputMark("hook", self.notice_id) if self.notice_id else None
 
     def for_replay(self) -> _ReminderItem:
@@ -201,7 +202,7 @@ class _ReminderItem:
             record["name"] = self.name
         if self.notice_id:
             record["notice_id"] = self.notice_id
-        elif self.kind == "event":
+        elif self.kind == "event" and not self.legacy_event:
             record["source"] = "host"
         return record
 
@@ -211,7 +212,8 @@ def _queued_events(reminders: Sequence[str | SkillReferenceReminder]) -> list[_R
     items = []
     for reminder in dict.fromkeys(reminders):
         if isinstance(reminder, SkillReferenceReminder):
-            items.append(_ReminderItem("event", reminder.text))
+            if reminder.text:
+                items.append(_ReminderItem("event", reminder.text))
         elif reminder:
             items.append(_ReminderItem("event", reminder, notice_id=new_analytics_id()))
     return items
@@ -236,23 +238,24 @@ def _recorded_reminders(properties: Mapping[str, Any]) -> list[_ReminderItem]:
                 if kind in ("memory", "retired_memory")
                 else (name if isinstance(name, str) and name else None)
             )
-            notice_id = None
             if kind == "event" and entry.get("source") != "host":
+                # Older events mix host and Hook output. Never invent a notice ID.
                 raw_id = entry.get("notice_id")
-                # Old records mix host and hook events. They cannot establish absence.
-                notice_id = raw_id if isinstance(raw_id, str) and is_valid_analytics_id(raw_id) else "unknown"
-            items.append(_ReminderItem(cast("_ReminderKind", kind), text, resolved_name, notice_id))
+                notice_id = raw_id if is_valid_analytics_id(raw_id) else None
+                items.append(_ReminderItem("event", text, resolved_name, notice_id, legacy_event=notice_id is None))
+            else:
+                items.append(_ReminderItem(cast("_ReminderKind", kind), text, resolved_name))
     return items
 
 
-def recorded_hook_notices(messages: Sequence[Message]) -> tuple[str, ...]:
+def recorded_hook_notices(messages: Iterable[Message]) -> tuple[str, ...]:
     """Read the removed messages themselves, even when compaction has hidden them."""
     return tuple(
         item.notice_id
         for message in messages
         if message.role == "user"
         for item in _recorded_reminders(message.additional_properties)
-        if item.notice_id and is_valid_analytics_id(item.notice_id)
+        if item.notice_id
     )
 
 
@@ -1884,7 +1887,7 @@ class SystemReminderMiddleware(ChatMiddleware):
         props: dict[str, Any] = {}
         if item_id:
             props[ANALYTICS_ITEM_ID_KEY] = item_id
-        if source == "summary":
+        if source == "summary" and origin is None:
             origin = InputMark("progress_note")
         if origin is not None:
             props[HistoryMarkerKind.REMINDER_ORIGIN_KEY] = origin

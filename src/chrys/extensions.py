@@ -551,18 +551,24 @@ type ContextItem = Catalog | HookNotice | HistorySummary
 class ContextView:
     """Host-managed inputs visible before compaction, including a confirmed remote prefix.
 
-    Items are distinct references in appearance order. A missing item in an
-    incomplete view is unknown. Disappearance alone does not imply withdrawal.
+    Items are distinct references in appearance order. Legacy reminders lack
+    Hook provenance only. Disappearance alone does not imply withdrawal.
     """
 
     items: tuple[ContextItem, ...] = ()
-    complete: bool = False
+    incomplete_reason: Literal["unknown_prefix", "legacy_reminders"] | None = field(
+        default="unknown_prefix", kw_only=True
+    )
+
+    @property
+    def complete(self) -> bool:
+        return self.incomplete_reason is None
 
     def has_catalog(self, name: str) -> bool | None:
         """Whether this directory occurs in the input, independent of tool availability."""
         if Catalog(name) in self.items:
             return True
-        return False if self.complete else None
+        return None if self.incomplete_reason == "unknown_prefix" else False
 
     @property
     def hook_notices(self) -> tuple[HookNotice, ...]:
@@ -577,7 +583,7 @@ class ContextView:
         """A progress note alone does not establish that a history summary is visible."""
         if any(summary.kind in ("history_fold", "tool_group") for summary in self.summaries):
             return True
-        return False if self.complete else None
+        return None if self.incomplete_reason == "unknown_prefix" else False
 
 
 @dataclass(frozen=True, slots=True)

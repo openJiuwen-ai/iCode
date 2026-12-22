@@ -22,7 +22,7 @@ from chrys.kernel.context_delivery import ContextMessages
 from chrys.service.context.compaction.last_words import LastWordsGenerator
 from chrys.service.llm.context_projection import finalize_context
 from chrys.service.llm.mock import MockResponse
-from chrys.service.llm.openai_responses.client import OPENAI_RESPONSES
+from chrys.service.llm.openai_responses.client import DEEPSEEK_RESPONSES, OPENAI_RESPONSES
 from chrys.service.profiles.agents.schema import CompactionConfig
 from chrys.service.profiles.models.schema import ModelProfile
 from tests.service.context.compaction._last_words_helpers import long_structured_note
@@ -95,6 +95,7 @@ def _encode(messages, options):
         messages = copy.copy(messages)
         messages.observer = lambda *args: None
     r = responses(messages, options, variant=OPENAI_RESPONSES, model="model")
+    ds = responses(messages, options, variant=DEEPSEEK_RESPONSES, model="model")
     c = chat(messages, options, variant=OPENAI, model="model")
     a = anthropic(
         messages, options, {}, model="model", base_url="https://api.anthropic.com", default_headers={}
@@ -102,6 +103,7 @@ def _encode(messages, options):
     result = {}
     for name, builder, body, field in [
         ("responses", rr, r, "input"),
+        ("deepseek_responses", rr, ds, "input"),
         ("cc", cr, c, "messages"),
         ("anthropic", ar, a, "messages"),
     ]:

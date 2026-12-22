@@ -51,6 +51,29 @@ def test_retry_carries_pending_input_withdrawals_across_marker_cleanup() -> None
     assert record["version"] == events.version
 
 
+async def test_tail_edit_does_not_withdraw_a_notice_also_present_on_the_retained_opener() -> None:
+    from tests.support.reminder_calls import enrich_call, expected_hook_record
+    from tests.support.reminder_stack import reminder_pair
+
+    middleware, _ = reminder_pair(runtime=None)
+    middleware.prepare_turn()
+    middleware.queue_hook_reminders(["first"])
+    opener, injected = _opener("go"), _guidance()
+    await enrich_call(middleware, [opener])
+    middleware.queue_drained_injection_reminders(["second"])
+    # A service continuation renders the current turn's notices on the delta alone.
+    await enrich_call(middleware, [injected], options={"previous_response_id": "resp_1"})
+    assert expected_hook_record(opener, "first") == expected_hook_record(injected, "first")
+    removed = expected_hook_record(injected, "second")["notice_id"]
+    manager = _history([opener, Message("assistant", ["partial"]), injected])
+    extension_state.checkpoint(manager.state, {}, ExtensionEvents({}))
+
+    edit = manager.prepare_fresh_turn()
+    assert edit.removed_notices == (removed,)
+    saved = extension_state.EventHistory.load(extension_state.restore(manager.state))
+    assert saved.drain_notices() == (removed,)
+
+
 def test_live_and_saved_history_apply_the_same_withdrawals_once() -> None:
     guidance = _guidance()
     notice = new_analytics_id()

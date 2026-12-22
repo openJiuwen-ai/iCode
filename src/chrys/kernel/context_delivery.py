@@ -35,7 +35,7 @@ class ContextPrefix(ServicePrefixState):
 
     image_tokens: int
     pending_calls: tuple[tuple[str, str | None], ...] = ()
-    marks: tuple[InputMark, ...] = (InputMark("unknown"),)
+    marks: tuple[InputMark, ...] = (InputMark("unknown_prefix"),)
 
     @classmethod
     def confirmed(
@@ -290,7 +290,7 @@ class ContextAttempt:
             image_tokens=image_tokens,
             calls=calls,
             placement_tokens=placement_tokens,
-            marks=prefix.marks if isinstance(prefix, ContextPrefix) else (InputMark("unknown"),),
+            marks=prefix.marks if isinstance(prefix, ContextPrefix) else (InputMark("unknown_prefix"),),
         )
 
 
@@ -364,7 +364,7 @@ class ContextReplay(ContextMessages):
         """Bind slots to the new wire wrappers before the appended instruction."""
         ends = {
             slot.placement.anchor: view
-            for original, view in zip(self, views[:-1], strict=True)
+            for original, view in zip(self, views, strict=True)
             for slot in self.slots.get(id(original), ())
         }
         return ContextReplay(views, ends, self.projection, self.handle, options, None)

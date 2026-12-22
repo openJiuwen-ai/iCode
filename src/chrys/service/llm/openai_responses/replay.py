@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.reasoning_origin import replays_to
 from chrys.kernel.compaction import (
+    APPENDED_INSTRUCTION_KEY,
     GROUP_ANNOTATION_KEY,
     GROUP_HAS_REASONING_KEY,
     GROUP_KIND_KEY,
@@ -150,8 +151,14 @@ def encode_input(
         [ReplayPlan(group) for group in groups] if service_side else plan_groups(groups, variant=variant, origin=origin)
     )
     items: list[dict[str, Any]] = []
+    pad_trailing = variant.pad_trailing_reasoning and not service_side
     for _, batch_iter in groupby(plans, key=_batch_key):
         batch = list(batch_iter)
+        # Finish the live turn before encoding the standalone progress prompt.
+        # Its synthetic user role must not move the reasoning boundary.
+        if pad_trailing and batch[0].group.messages[0].additional_properties.get(APPENDED_INSTRUCTION_KEY):
+            items = _pad_trailing_reasoning(items, request_has_tools=request_has_tools)
+            pad_trailing = False
         batch_items = [
             item
             for plan in batch
@@ -170,7 +177,7 @@ def encode_input(
         if isinstance(messages, ContextMessages) and batch_items:
             # Neutral slots do not change which user input governs native reasoning replay.
             items.extend(messages.slots.get(id(batch[-1].group.messages[-1]), ()))
-    if variant.pad_trailing_reasoning and not service_side:
+    if pad_trailing:
         items = _pad_trailing_reasoning(items, request_has_tools=request_has_tools)
     return items
 

@@ -14,7 +14,7 @@ from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
 
 from chrys.kernel import AgentSession, ChatMiddlewareLayer, Content, Message, compaction, tool
-from chrys.kernel.context_delivery import ContextDelivery, Ledger
+from chrys.kernel.context_delivery import ContextDelivery, ContextReplay, Ledger
 from chrys.kernel.exceptions import ChatClientException
 from chrys.orchestration.invoker.attempts import HistoryRollback
 from chrys.service.context.compaction.strategy import UnifiedContextStrategy
@@ -867,7 +867,22 @@ async def test_body_limit_excludes_message_overhead(size):
     assert (text in str(sent)) == (size <= 4000)
 
 
-async def test_reappearing_tool_batch_cannot_revive_withdrawn_target():
+async def test_reactivated_target_cannot_replay_a_retired_version_in_a_summary():
+    session, delivery = _session()
+    raw = [_user("go")]
+    await _send(session, raw)
+    # Activation without a usable snapshot retires v1 before the producer
+    # publishes v3. The side call cannot send the missing correction itself.
+    Ledger.withdraw(session.state["chrys_history"], {KEY[1]})
+    delivery.stage(KEY, "fresh")
+    plan = delivery.begin(session, False, None).prepare({}, len)
+    assert ContextReplay.capture(plan, tuple(raw)) is None
+    main = await _send(session, raw)
+    assert "fresh" in str(main[-1])
+
+
+@pytest.mark.parametrize("replacement", [None, "correct-C"])
+async def test_reappearing_tool_batch_cannot_revive_stale_target(replacement):
     session, delivery = _session()
     raw = [_user("go")]
     await _send(session, raw)
@@ -886,13 +901,23 @@ async def test_reappearing_tool_batch_cannot_revive_withdrawn_target():
                 compaction.set_excluded(msg, excluded=True, reason="fold")
             return True
 
-    delivery.stage(KEY, None)
+    delivery.stage(KEY, replacement)
     folded = await _send(session, raw, strategy=Fold())
-    assert 'action="withdraw"' in str(folded[-1])
+    expected = replacement or 'action="withdraw"'
+    assert expected in str(folded[-1])
     raw.append(_user("next"))
+
+    # A restored tool slot follows the newer user slot on the wire. Only the main
+    # request can append a correction. A read-only side call must use the slice.
+    from copy import deepcopy
+
+    snapshot = deepcopy(raw)
+    UnifiedContextStrategy(max_context_tokens=8192)._reset_stale_exclusions(snapshot)
+    plan = delivery.begin(session, False, None).prepare({}, len)
+    assert ContextReplay.capture(plan, tuple(snapshot)) is None
     restored = await _send(session, raw, strategy=UnifiedContextStrategy(max_context_tokens=8192))
     assert "fail-B" in str(restored)
-    assert 'action="withdraw"' in str(restored[-1])
+    assert expected in str(restored[-1])
     assert await _send(session, raw) == restored
 
 
