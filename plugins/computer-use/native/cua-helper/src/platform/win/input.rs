@@ -48,8 +48,8 @@ struct InputSample {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Activity {
     Clear,
-    Takeover,
     Unavailable,
+    Takeover,
 }
 
 #[derive(Clone, Copy)]
@@ -70,9 +70,14 @@ pub struct InputController {
     // UIA can activate its own root during a blocking call. Neither losing
     // foreground again nor observing a later passive step ends this interval.
     monitoring: std::cell::Cell<bool>,
-    takeover_latched: std::cell::Cell<bool>,
+    // Monotonic batch latch: Clear < Unavailable < Takeover.
+    // Non-destructive sampling failures do not latch Unavailable; destructive key/button
+    // releases do, because the release event itself overwrites LastInputInfo.
+    latched: std::cell::Cell<Activity>,
     #[cfg(test)]
     simulated_input: std::cell::Cell<Option<InputSample>>,
+    #[cfg(test)]
+    simulated_sequence: std::cell::RefCell<std::collections::VecDeque<InputSample>>,
 }
 
 fn guarded_check<T>(
@@ -83,7 +88,23 @@ fn guarded_check<T>(
     activity()?;
     before_input(cancel)?;
     let result = check();
-    activity()?;
+    let post = activity();
+    if let Err(err) = post {
+        if err.code == "human_takeover" {
+            return Err(err);
+        }
+        if result.as_ref().is_err_and(|e| e.code == "human_takeover") {
+            return result;
+        }
+        before_input(cancel)?;
+        return match result {
+            Err(inner) => Err(inner),
+            Ok(_) => Err(err),
+        };
+    }
+    if result.as_ref().is_err_and(|e| e.code == "human_takeover") {
+        return result;
+    }
     before_input(cancel)?;
     result
 }
@@ -99,9 +120,11 @@ impl InputController {
             last_known_cursor: None,
             last_input_tick: None.into(),
             monitoring: false.into(),
-            takeover_latched: false.into(),
+            latched: Activity::Clear.into(),
             #[cfg(test)]
             simulated_input: None.into(),
+            #[cfg(test)]
+            simulated_sequence: std::cell::RefCell::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -112,7 +135,20 @@ impl InputController {
 
     #[cfg(test)]
     pub(super) fn simulate_sample(&self, cursor: Option<(i32, i32)>, tick: Option<u32>) {
+        self.simulated_sequence.borrow_mut().clear();
         self.simulated_input.set(Some(InputSample { cursor, tick }));
+    }
+
+    #[cfg(test)]
+    pub(super) fn simulate_sequence(
+        &self,
+        samples: impl IntoIterator<Item = (Option<(i32, i32)>, Option<u32>)>,
+    ) {
+        self.simulated_input.set(None);
+        *self.simulated_sequence.borrow_mut() = samples
+            .into_iter()
+            .map(|(cursor, tick)| InputSample { cursor, tick })
+            .collect();
     }
 
     fn sample_cursor(&self) -> Option<(i32, i32)> {
@@ -125,13 +161,22 @@ impl InputController {
 
     fn sample_tick(&self) -> Option<u32> {
         #[cfg(test)]
-        if let Some(sample) = self.simulated_input.get() {
-            return sample.tick;
+        {
+            if let Some(sample) = self.simulated_sequence.borrow_mut().pop_front() {
+                return sample.tick;
+            }
+            if let Some(sample) = self.simulated_input.get() {
+                return sample.tick;
+            }
         }
         get_last_input_tick()
     }
 
     fn sample_input(&self) -> InputSample {
+        #[cfg(test)]
+        if let Some(sample) = self.simulated_sequence.borrow_mut().pop_front() {
+            return sample;
+        }
         InputSample {
             cursor: self.sample_cursor(),
             tick: self.sample_tick(),
@@ -147,9 +192,16 @@ impl InputController {
         }
     }
 
+    fn latch(&self, status: Activity) {
+        match (self.latched.get(), status) {
+            (Activity::Takeover, _) | (_, Activity::Clear) => {}
+            (_, next) => self.latched.set(next),
+        }
+    }
+
     pub fn begin_batch(&mut self) {
         self.sends = 0;
-        self.takeover_latched.set(false);
+        self.latched.set(Activity::Clear);
         self.monitoring.set(false);
         let sample = self.sample_input();
         self.last_known_cursor = sample.cursor;
@@ -215,7 +267,7 @@ impl InputController {
     }
 
     fn check_activity_with(&self, phase: Readback, acknowledge: impl FnOnce() -> bool) -> Activity {
-        if self.takeover_latched.get() {
+        if self.latched.get() == Activity::Takeover {
             return Activity::Takeover;
         }
         let sample = self.sample_input();
@@ -224,15 +276,17 @@ impl InputController {
                 if cx.abs_diff(ex) > TAKEOVER_CURSOR_PX as u32
                     || cy.abs_diff(ey) > TAKEOVER_CURSOR_PX as u32
                 {
-                    self.takeover_latched.set(true);
+                    self.latch(Activity::Takeover);
                     return Activity::Takeover;
                 }
                 Activity::Clear
             }
             _ => Activity::Unavailable,
         };
-        // Only commit an acknowledged HID readback tick when pointer stability was also verified.
-        let tick_phase = if cursor_state == Activity::Clear {
+        // Only commit an acknowledged HID readback tick when pointer stability was also verified
+        // and no earlier destructive release already lost verification for this batch.
+        let can_commit = cursor_state == Activity::Clear && self.latched.get() == Activity::Clear;
+        let tick_phase = if can_commit {
             phase
         } else if matches!(phase, Readback::AfterRefresh) {
             Readback::BeforeRefresh
@@ -240,9 +294,9 @@ impl InputController {
             phase
         };
         let tick_state = self.check_tick(sample.tick, tick_phase, acknowledge);
-        match (cursor_state, tick_state) {
-            (_, Activity::Takeover) => Activity::Takeover,
-            (Activity::Clear, Activity::Clear) => Activity::Clear,
+        match (cursor_state, tick_state, self.latched.get()) {
+            (_, Activity::Takeover, _) | (_, _, Activity::Takeover) => Activity::Takeover,
+            (Activity::Clear, Activity::Clear, Activity::Clear) => Activity::Clear,
             _ => Activity::Unavailable,
         }
     }
@@ -268,7 +322,7 @@ impl InputController {
             }
             Activity::Clear
         } else {
-            self.takeover_latched.set(true);
+            self.latch(Activity::Takeover);
             Activity::Takeover
         }
     }
@@ -289,10 +343,6 @@ impl InputController {
 
     pub fn ensure_not_taken_over(&self) -> Result<(), HelperError> {
         self.conflict_during_refresh(None, Readback::Strict)
-    }
-
-    fn takeover_detected(&self) -> bool {
-        self.check_activity(None, Readback::Strict) == Activity::Takeover
     }
 
     fn record_synthetic_state(&mut self) {
@@ -391,7 +441,7 @@ impl InputController {
                 }
                 self.ctrl.record_synthetic_state();
                 self.ctrl.release_held_inputs().map_err(mark_uncertain)?;
-                Ok(())
+                InputController::activity_result(self.ctrl.latched.get()).map_err(mark_uncertain)
             }
 
             fn sleep_between(&mut self) -> bool {
@@ -435,6 +485,7 @@ impl InputController {
             }
             self.check_interrupted(cancel)?;
             self.release_held_inputs()?;
+            Self::activity_result(self.latched.get())?;
             Ok(())
         })();
         if let Err(err) = drag_res {
@@ -532,6 +583,21 @@ impl InputController {
         combo: &str,
         cancel: &AtomicBool,
     ) -> Result<(), HelperError> {
+        self.send_key_combo_with(
+            combo,
+            cancel,
+            || target.verify(),
+            |event| send_inputs(&[event]),
+        )
+    }
+
+    fn send_key_combo_with(
+        &mut self,
+        combo: &str,
+        cancel: &AtomicBool,
+        mut verify: impl FnMut() -> Result<(), HelperError>,
+        mut send: impl FnMut(INPUT) -> Result<(), HelperError>,
+    ) -> Result<(), HelperError> {
         self.ensure_not_taken_over()?;
         let vks = parse_combo(combo)?;
         for (idx, &vk) in vks.iter().enumerate() {
@@ -539,21 +605,39 @@ impl InputController {
             if idx > 0
                 && let Err(err) = self.ensure_not_taken_over()
             {
-                let _ = self.release_held_inputs();
+                let _ = self.release_with(
+                    |ctrl| ctrl.check_activity(None, Readback::Strict),
+                    &mut send,
+                    Self::record_synthetic_state,
+                );
                 return Err(map_err(err));
             }
-            if let Err(err) = self.guarded(cancel, || target.verify()) {
-                let _ = self.release_held_inputs();
+            if let Err(err) = self.guarded(cancel, &mut verify) {
+                let _ = self.release_with(
+                    |ctrl| ctrl.check_activity(None, Readback::Strict),
+                    &mut send,
+                    Self::record_synthetic_state,
+                );
                 return Err(map_err(err));
             }
-            if let Err(err) = send_inputs(&[vk_input(vk, false)]) {
-                let _ = self.release_held_inputs();
+            if let Err(err) = send(vk_input(vk, false)) {
+                let _ = self.release_with(
+                    |ctrl| ctrl.check_activity(None, Readback::Strict),
+                    &mut send,
+                    Self::record_synthetic_state,
+                );
                 return Err(map_err(err));
             }
             self.held_vks.push(vk);
             self.record_synthetic_state();
         }
-        self.release_held_inputs().map_err(mark_uncertain)
+        self.release_with(
+            |ctrl| ctrl.check_activity(None, Readback::Strict),
+            &mut send,
+            Self::record_synthetic_state,
+        )
+        .map_err(mark_uncertain)?;
+        Self::activity_result(self.latched.get()).map_err(mark_uncertain)
     }
 
     pub(super) fn has_held_inputs(&self) -> bool {
@@ -567,24 +651,23 @@ impl InputController {
     /// Keeps any item whose key-up failed so retries remain honest and never reports false success.
     pub fn release_held_inputs(&mut self) -> Result<(), HelperError> {
         self.release_with(
-            Self::takeover_detected,
+            |ctrl| ctrl.check_activity(None, Readback::Strict),
             |event| send_inputs(&[event]),
             Self::record_synthetic_state,
         )
     }
 
-    // A release cannot be vetoed. Preserve evidence before each release and
+    // A release cannot be vetoed. Preserve evidence (including inability to verify
+    // input before the release overwrites LastInputInfo) before each release and
     // advance the baseline only after Windows accepts that individual event.
     fn release_with(
         &mut self,
-        activity: impl Fn(&Self) -> bool,
+        activity: impl Fn(&Self) -> Activity,
         mut send: impl FnMut(INPUT) -> Result<(), HelperError>,
         record: impl Fn(&mut Self),
     ) -> Result<(), HelperError> {
         let mut release = |ctrl: &mut Self, event| {
-            if activity(ctrl) {
-                ctrl.takeover_latched.set(true);
-            }
+            ctrl.latch(activity(ctrl));
             send(event)?;
             record(ctrl);
             Ok::<(), HelperError>(())
@@ -912,7 +995,7 @@ mod tests {
             ctrl.begin_batch();
             assert!(!ctrl.watch(false));
             assert_eq!(ctrl.watch(exposed), exposed);
-            ctrl.takeover_latched.set(true);
+            ctrl.latched.set(Activity::Takeover);
             let mut calls = 0;
             let cancel = AtomicBool::new(false);
             let gate = super::super::Dispatch {
@@ -947,7 +1030,7 @@ mod tests {
             ctrl.watch(action);
             ctrl.check_exposure(during).unwrap();
             // A later observation of background cannot erase an earlier exposure.
-            ctrl.takeover_latched.set(true);
+            ctrl.latched.set(Activity::Takeover);
             assert_eq!(ctrl.check_exposure(false).is_err(), conflict);
             ctrl.begin_batch();
             assert!(!ctrl.watch(false));
@@ -1200,12 +1283,12 @@ mod tests {
                 Activity::Unavailable
             );
             assert_eq!(ctrl.last_input_tick.get(), Some(110));
-            assert!(!ctrl.takeover_latched.get());
+            assert_eq!(ctrl.latched.get(), Activity::Clear);
             assert_eq!(
                 ctrl.check_activity_with(Readback::AfterRefresh, || false),
                 Activity::Takeover
             );
-            assert!(ctrl.takeover_latched.get());
+            assert_eq!(ctrl.latched.get(), Activity::Takeover);
         }
     }
 
@@ -1220,7 +1303,7 @@ mod tests {
         input.held_vks.push(keys::VK_CONTROL.0);
         input
             .release_with(
-                |_| false,
+                |_| Activity::Clear,
                 |_| Ok(()),
                 InputController::record_synthetic_state,
             )
@@ -1678,7 +1761,13 @@ fn cleanup_accounts_for_its_own_events_without_erasing_prior_takeover() {
             }
             let mut count = 0;
             ctrl.release_with(
-                |c| user || c.last_input_tick.get() != Some(60),
+                |c| {
+                    if user || c.last_input_tick.get() != Some(60) {
+                        Activity::Takeover
+                    } else {
+                        Activity::Clear
+                    }
+                },
                 |_| {
                     count += 1;
                     Ok(())
@@ -1689,7 +1778,100 @@ fn cleanup_accounts_for_its_own_events_without_erasing_prior_takeover() {
             assert_eq!(count, 1);
             assert!(!ctrl.has_held_inputs());
             assert_eq!(ctrl.last_input_tick.get(), Some(110));
-            assert_eq!(ctrl.takeover_latched.get(), user);
+            assert_eq!(ctrl.latched.get() == Activity::Takeover, user);
         }
+    }
+}
+
+#[test]
+fn guarded_check_preserves_confirmed_takeover_over_post_sampling_failure() {
+    use std::cell::Cell;
+    let cancel = AtomicBool::new(false);
+    let calls = Cell::new(0usize);
+    let err = guarded_check::<()>(
+        || {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n == 0 {
+                Ok(())
+            } else {
+                Err(HelperError::new("unavailable", "sample failed"))
+            }
+        },
+        &cancel,
+        || {
+            Err(HelperError::new(
+                "human_takeover",
+                "user input during focus",
+            ))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "human_takeover");
+}
+
+#[test]
+fn unverified_input_before_key_release_releases_all_keys_and_stops_clear_and_type() {
+    // 1. Ctrl+A presses Ctrl then A; user presses a key and only the read before releasing A fails.
+    // All held keys must still be released, and neither Backspace nor "X" may be sent.
+    for (pre_release_a, pre_release_ctrl, expected_code) in [
+        (None, Some(210), "uncertain"),
+        (Some(200), Some(210), "uncertain_human_takeover"),
+        (None, Some(250), "uncertain_human_takeover"),
+    ] {
+        let cancel = AtomicBool::new(false);
+        let mut ctrl = InputController::new();
+        ctrl.simulate_sequence([
+            (Some((0, 0)), Some(100)),        // begin_batch
+            (Some((0, 0)), Some(100)),        // send_key_combo("ctrl+a") pre-check
+            (Some((0, 0)), Some(100)),        // guarded(target.verify) pre for Ctrl
+            (Some((0, 0)), Some(100)),        // guarded(target.verify) post for Ctrl
+            (Some((0, 0)), Some(110)),        // record_synthetic_state after Ctrl down
+            (Some((0, 0)), Some(110)),        // idx>0 ensure_not_taken_over before A
+            (Some((0, 0)), Some(110)),        // guarded(target.verify) pre for A
+            (Some((0, 0)), Some(110)),        // guarded(target.verify) post for A
+            (Some((0, 0)), Some(120)),        // record_synthetic_state after A down
+            (Some((0, 0)), pre_release_a),    // release_with pre-check before A up
+            (Some((0, 0)), Some(210)),        // record_synthetic_state after A up
+            (Some((0, 0)), pre_release_ctrl), // release_with pre-check before Ctrl up
+            (Some((0, 0)), Some(220)),        // record_synthetic_state after Ctrl up
+            (Some((0, 0)), Some(220)),        // post-release check / next step check
+            (Some((0, 0)), Some(220)),        // safety extra
+            (Some((0, 0)), Some(220)),        // safety extra
+        ]);
+        ctrl.begin_batch();
+        let mut sent_vks: Vec<(u16, bool)> = Vec::new();
+        let mut typed_x = false;
+        let res = (|| -> Result<(), HelperError> {
+            super::clear_field(&cancel, |combo| {
+                ctrl.send_key_combo_with(
+                    combo,
+                    &cancel,
+                    || Ok(()),
+                    |event| {
+                        let k = unsafe { event.Anonymous.ki };
+                        let is_up = (k.dwFlags & KEYEVENTF_KEYUP) == KEYEVENTF_KEYUP;
+                        sent_vks.push((k.wVk.0, is_up));
+                        Ok(())
+                    },
+                )
+            })?;
+            ctrl.ensure_not_taken_over()?;
+            typed_x = true;
+            Ok(())
+        })();
+        assert!(!ctrl.has_held_inputs(), "no keys may remain held");
+        assert_eq!(
+            sent_vks,
+            vec![
+                (keys::VK_CONTROL.0, false),
+                (u16::from(b'A'), false),
+                (u16::from(b'A'), true),
+                (keys::VK_CONTROL.0, true),
+            ],
+            "must release A and Ctrl without sending Backspace"
+        );
+        assert!(!typed_x, "must not proceed to type X");
+        assert_eq!(res.unwrap_err().code, expected_code);
     }
 }

@@ -511,7 +511,6 @@ pub fn focus_hwnd_strict(
     gate: super::Dispatch<'_>,
 ) -> Result<(), HelperError> {
     let deadline = Instant::now() + Duration::from_millis(250);
-    let initial_tick = get_last_input_tick();
     let initial_foreground = foreground_hwnd();
     let pause = || {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -524,23 +523,14 @@ pub fn focus_hwnd_strict(
     let verify = || {
         let valid = verify_window_identity(hwnd, pid, created)
             && unsafe { IsWindowVisible(hwnd) }.as_bool();
-        let now = get_last_input_tick();
-        if let (Some(initial), Some(now)) = (initial_tick, now)
-            && now != initial
-        {
-            return Err(HelperError::new(
-                "human_takeover",
-                "User input detected during focus. Stop and yield control.",
-            ));
-        }
+        let active = foreground_hwnd();
+        gate.check()?;
         if !valid {
             return Err(HelperError::new(
                 "stale_ref",
                 "Focus target changed. Observe the window again.",
             ));
         }
-        let active = foreground_hwnd();
-        gate.check()?;
         if !unsafe { IsWindowEnabled(hwnd) }.as_bool()
             || (active.is_some() && active != initial_foreground && active != Some(hwnd))
         {

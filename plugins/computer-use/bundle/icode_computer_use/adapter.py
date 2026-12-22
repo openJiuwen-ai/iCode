@@ -165,6 +165,8 @@ async def _gate[T](
             raise
         if isinstance(result, p.ActionOutcome) and (failed := result.preflight_failure) and failed.error_code:
             detail = f"{failed.op} rejected. {failed.detail} Observe before retrying."
+            if result.warning and result.warning not in detail and result.warning != result.cleanup_warning:
+                detail = f"{detail} {result.warning}"
             if result.cleanup_warning:
                 detail = f"{detail} {result.cleanup_warning}"
             raise p.ComputerError(failed.error_code, detail, cleanup_warning=result.cleanup_warning)

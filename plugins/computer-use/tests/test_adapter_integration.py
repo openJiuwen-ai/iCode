@@ -1429,3 +1429,113 @@ async def test_takeover_supersedes_initial_rejection(tmp_path: Path, code: str) 
     assert blocked.value.code == "human_takeover"
     assert len(calls) == 1
     await computer_close(ctx)
+
+
+@pytest.mark.parametrize("focus_code", ["human_takeover", "unavailable"])
+async def test_focus_takeover_blocks_clipboard_and_wait_while_unavailable_does_not_latch(
+    tmp_path: Path, focus_code: p.ErrorCode
+) -> None:
+    clipboard_calls = 0
+    wait_calls = 0
+
+    class _FocusOutcomeDriver(FakeDriver):
+        async def app(
+            self, *, action: p.AppAction, app_id: str = "", window_id: str = "", app_name: str = ""
+        ) -> p.ActionOutcome:
+            if focus_code == "human_takeover":
+                raise p.ComputerError("human_takeover", "User input detected during focus.")
+            raise p.ComputerError("unavailable", "Cannot verify desktop user input state.")
+
+        async def clipboard(self, *, action: p.ClipboardAction, text: str = "") -> p.ClipboardOutcome:
+            nonlocal clipboard_calls
+            clipboard_calls += 1
+            return await super().clipboard(action=action, text=text)
+
+        async def wait(self, request: p.WaitRequest) -> p.ActionOutcome:
+            nonlocal wait_calls
+            wait_calls += 1
+            return await super().wait(request)
+
+    drv = _FocusOutcomeDriver()
+    configure_driver_factory(lambda *_: drv, ComputerConfig(lease_dir=str(tmp_path / f"lease-{focus_code}")))
+    ctx = ToolContext.for_testing(
+        tmp_path,
+        data_dir=tmp_path / "data",
+        session_id=f"s-focus-{focus_code}",
+        invocation_type="turn",
+        invocation_id=f"turn-{focus_code}",
+    )
+    with pytest.raises(ToolError) as focus:
+        await computer_app(ctx, action="focus", window_id="w:1001")
+    assert focus.value.code == focus_code
+
+    if focus_code == "human_takeover":
+        with pytest.raises(ToolError) as clip:
+            await computer_clipboard(ctx, action="write", text="blocked")
+        with pytest.raises(ToolError) as wait:
+            await computer_wait(ctx, until="delay", timeout_ms=100)
+        assert clip.value.code == wait.value.code == "human_takeover"
+        assert clipboard_calls == 0 and wait_calls == 0
+    else:
+        assert "action=write" in await computer_clipboard(ctx, action="write", text="allowed")
+        assert clipboard_calls == 1
+    await computer_close(ctx)
+
+
+async def test_partial_send_detail_and_sampling_warning_both_reach_host(tmp_path: Path) -> None:
+    partial_detail = "SendInput partially delivered only 2/4 events."
+    sampling_warning = "Cannot verify desktop user input baseline or live input state (fail-closed)."
+
+    class _PartialSendDriver(FakeDriver):
+        async def act(self, steps: object, **kwargs: object) -> p.ActionOutcome:
+            return p.ActionOutcome(
+                state=self._state,
+                steps=(p.StepReport(1, "type", "uncertain", detail=partial_detail, error_code="unavailable"),),
+                stop_reason="step_failed",
+                warning=sampling_warning,
+                total_steps=1,
+            )
+
+    drv = _PartialSendDriver()
+    configure_driver_factory(lambda *_: drv, ComputerConfig(lease_dir=str(tmp_path / "lease-partial")))
+    ctx = ToolContext.for_testing(
+        tmp_path, data_dir=tmp_path / "data", session_id="s-partial", invocation_type="turn", invocation_id="turn-p"
+    )
+    out = await computer_act(ctx, [{"op": "type", "ref": "e1", "text": "XY"}])
+    assert isinstance(out, str)
+    assert partial_detail in out
+    assert sampling_warning in out
+    assert "uncertain" in out and "stop=step_failed" in out
+    await computer_close(ctx)
+
+
+async def test_preflight_rejection_preserves_reason_sampling_warning_and_cleanup_warning(tmp_path: Path) -> None:
+    rejection = "Action name changed before dispatch."
+    sampling_warning = "Cannot verify desktop user input baseline or live input state (fail-closed)."
+
+    class _PreflightWarningDriver(FakeDriver):
+        async def act(self, steps: object, **kwargs: object) -> p.ActionOutcome:
+            return p.ActionOutcome(
+                state=self._state,
+                steps=(p.StepReport(1, "click", "error", target="e2", detail=rejection, error_code="blocked"),),
+                stop_reason="step_failed",
+                warning=sampling_warning,
+                total_steps=1,
+            )
+
+        async def release_held_inputs(self) -> None:
+            raise p.ComputerError("unavailable", "simulated release timeout")
+
+    drv = _PreflightWarningDriver()
+    configure_driver_factory(lambda *_: drv, ComputerConfig(lease_dir=str(tmp_path / "lease-preflight-warn")))
+    ctx = ToolContext.for_testing(
+        tmp_path, data_dir=tmp_path / "data", session_id="s-pw", invocation_type="turn", invocation_id="turn-pw"
+    )
+    with pytest.raises(ToolError) as err:
+        await computer_act(ctx, [{"op": "click", "ref": "e2"}])
+    msg = str(err.value)
+    assert err.value.code == "blocked"
+    assert rejection in msg
+    assert sampling_warning in msg
+    assert "Failed to confirm held-input release" in msg
+    await computer_close(ctx)

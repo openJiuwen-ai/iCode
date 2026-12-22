@@ -329,6 +329,66 @@ fn stop_reason_for_code(code: &str) -> &'static str {
     }
 }
 
+fn push_warning(warning: &mut String, note: &str) {
+    if note.is_empty() || warning.contains(note) {
+        return;
+    }
+    if !warning.is_empty() {
+        warning.push(' ');
+    }
+    warning.push_str(note);
+}
+
+fn reconcile_step_outcome(
+    idx: usize,
+    op: &str,
+    ref_id: &str,
+    result: StepExecResult,
+    post_check: Result<(), HelperError>,
+    warning: &mut String,
+) -> StepExecResult {
+    if let Err(err) = post_check {
+        let sent = match &result {
+            Ok(_) => true,
+            Err(outcome) => outcome.0.status == "uncertain",
+        };
+        if err.code == "human_takeover" {
+            let err = if sent {
+                mark_uncertain(HelperError::new(
+                    "human_takeover",
+                    "User input during desktop operation.",
+                ))
+            } else {
+                HelperError::new("human_takeover", "User input during desktop operation.")
+            };
+            return Err(Box::new(step_error_report(
+                idx,
+                op,
+                ref_id,
+                &err.code,
+                &err.message,
+            )));
+        }
+        return match result {
+            Ok(_) => {
+                let err = mark_uncertain(err);
+                Err(Box::new(step_error_report(
+                    idx,
+                    op,
+                    ref_id,
+                    &err.code,
+                    &err.message,
+                )))
+            }
+            Err(boxed) => {
+                push_warning(warning, &err.message);
+                Err(boxed)
+            }
+        };
+    }
+    result
+}
+
 fn step_error_report(
     index: usize,
     op: &str,
@@ -1367,7 +1427,7 @@ impl PlatformBackend {
                         .map_err(map_err)?;
                     self.input
                         .guarded(cancel, || {
-                            focus_hwnd_strict(hwnd, info.pid, info.process_create_time, gate)
+                            focus_hwnd_strict(hwnd, info.pid, info.process_create_time, desktop)
                         })
                         .map_err(map_err)?;
                     if !self.view.window_id().is_empty()
@@ -1844,36 +1904,24 @@ impl DesktopPlatform for PlatformBackend {
                 },
                 cancel,
             );
-            if self.input.watch(
+            let post_check = if self.input.watch(
                 self.view
                     .refs
                     .get(&step.ref_id)
                     .is_some_and(|r| foreground_root_matches(r.hwnd)),
-            ) && let Err(err) = self.input.ensure_not_taken_over()
-            {
-                let sent = match &result {
-                    Ok(_) => true,
-                    Err(outcome) => outcome.0.status == "uncertain",
-                };
-                if err.code == "human_takeover" || sent {
-                    let detail = if err.code == "human_takeover" {
-                        "User input during desktop operation.".to_string()
-                    } else {
-                        err.message
-                    };
-                    let err = if sent {
-                        mark_uncertain(HelperError::new(err.code, detail))
-                    } else {
-                        HelperError::new(err.code, detail)
-                    };
-                    let (rep, stop) =
-                        step_error_report(idx, &step.op, &step.ref_id, &err.code, &err.message);
-                    reports.push(rep);
-                    stop_reason = stop.to_string();
-                    break;
-                }
-            }
-            let focused_hwnd = match result {
+            ) {
+                self.input.ensure_not_taken_over()
+            } else {
+                Ok(())
+            };
+            let focused_hwnd = match reconcile_step_outcome(
+                idx,
+                &step.op,
+                &step.ref_id,
+                result,
+                post_check,
+                &mut warning,
+            ) {
                 Ok((rep, focused)) => {
                     reports.push(rep);
                     focused
@@ -1994,10 +2042,7 @@ impl DesktopPlatform for PlatformBackend {
             Ok(())
         };
         if let Err(rel_err) = self.input.release_held_inputs() {
-            if !warning.is_empty() {
-                warning.push(' ');
-            }
-            warning.push_str(&rel_err.message);
+            push_warning(&mut warning, &rel_err.message);
         }
 
         for step in params.steps.iter().filter(|s| !s.new_role.is_empty()) {
@@ -2076,10 +2121,7 @@ impl DesktopPlatform for PlatformBackend {
                 if stop_reason.is_empty() {
                     stop_reason = "step_failed".to_string();
                 }
-                if !warning.is_empty() {
-                    warning.push(' ');
-                }
-                warning.push_str(&err.message);
+                push_warning(&mut warning, &err.message);
             }
         }
         if stop_reason.is_empty()
@@ -3011,6 +3053,127 @@ mod tests {
                 .unwrap();
             assert_eq!(writes, 1);
         }
+    }
+
+    #[test]
+    fn focus_takeover_survives_subsequent_sampling_failure_and_sampling_only_stays_unavailable() {
+        use windows::Win32::System::Threading::GetCurrentProcessId;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            WS_VISIBLE,
+        };
+        use windows::core::w;
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                -30000,
+                -30000,
+                100,
+                50,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create offscreen focus test window")
+        };
+        let info = window_info_for_hwnd(hwnd, HWND::default(), false)
+            .expect("query offscreen focus window info");
+        let pid = unsafe { GetCurrentProcessId() };
+        assert_eq!(info.pid, pid);
+
+        let run_focus = |ticks: &[Option<u32>]| -> Result<(), HelperError> {
+            let mut input = InputController::new();
+            input.simulate_sequence(ticks.iter().copied().map(|t| (Some((0, 0)), t)));
+            input.begin_batch();
+            input.watch(true);
+            let cancel = AtomicBool::new(false);
+            let gate = Dispatch {
+                cancel: &cancel,
+                activity: &|| input.ensure_not_taken_over(),
+            };
+            let result = input.guarded(&cancel, || {
+                focus_hwnd_strict(hwnd, info.pid, info.process_create_time, gate)
+            });
+            if let Err(err) = input.ensure_not_taken_over() {
+                if err.code == "human_takeover" {
+                    return Err(HelperError::new(
+                        "human_takeover",
+                        "User input during application control. The action may have taken effect. Do not repeat it.",
+                    ));
+                }
+                if result.is_ok() {
+                    return Err(err);
+                }
+            }
+            result
+        };
+
+        // Takeover (100 -> 200) followed by sampling failures must still report human_takeover.
+        let takeover =
+            run_focus(&[Some(100), Some(100), Some(100), Some(200), None, None]).unwrap_err();
+        assert_eq!(takeover.code, "human_takeover");
+
+        // Sampling failure with no user input must stay unavailable (not human_takeover).
+        let unavail = run_focus(&[Some(100), Some(100), Some(100), None, None, None]).unwrap_err();
+        assert_eq!(unavail.code, "unavailable");
+
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn post_step_sampling_failure_preserves_partial_send_detail_and_attaches_warning() {
+        let partial = "SendInput partially delivered only 2/4 events.";
+        let sample_msg =
+            "Cannot verify desktop user input baseline or live input state (fail-closed).";
+        let mut warning = String::new();
+        let (rep, stop) = *reconcile_step_outcome(
+            1,
+            "type",
+            "",
+            Err(Box::new(step_error_report(
+                1,
+                "type",
+                "",
+                "uncertain",
+                partial,
+            ))),
+            Err(HelperError::new("unavailable", sample_msg)),
+            &mut warning,
+        )
+        .unwrap_err();
+        assert_eq!(rep.status, "uncertain");
+        assert_eq!(rep.error_code, "unavailable");
+        assert_eq!(rep.detail, partial);
+        assert_eq!(stop, "step_failed");
+        assert!(warning.contains(sample_msg));
+
+        // Positive takeover during post-step check still supersedes partial send as human_takeover.
+        let mut takeover_warn = String::new();
+        let (rep, stop) = *reconcile_step_outcome(
+            1,
+            "type",
+            "",
+            Err(Box::new(step_error_report(
+                1,
+                "type",
+                "",
+                "uncertain",
+                partial,
+            ))),
+            Err(HelperError::new("human_takeover", "user moved mouse")),
+            &mut takeover_warn,
+        )
+        .unwrap_err();
+        assert_eq!(rep.status, "uncertain");
+        assert_eq!(rep.error_code, "human_takeover");
+        assert_eq!(stop, "human_takeover");
     }
 
     #[test]
