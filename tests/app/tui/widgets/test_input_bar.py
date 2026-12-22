@@ -17,7 +17,6 @@ from textual.widgets import Button, TextArea
 
 from chrys.app.tui import i18n as tui_i18n
 from chrys.app.tui.i18n import LocaleController, LocaleSwitchStatus
-from chrys.app.tui.screens.main.screen import MainScreen
 from chrys.app.tui.screens.main.state import MainScreenState
 from chrys.app.tui.screens.main.view_adapter import MainScreenViewAdapter
 from chrys.app.tui.widgets.chat.panel import ChatPanel
@@ -29,12 +28,14 @@ from chrys.app.tui.widgets.chrome.input_bar import (
     InputBar,
     _ChatTextArea,
 )
+from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
 from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionList
 from chrys.app.tui.widgets.loading import ChrysLoadingIndicator
 from chrys.app.tui.widgets.sidebar.context import ContextPanel, ContextUsageState
 from chrys.foundation.config.settings import Settings
-from chrys.foundation.events.bus import EventBus
 from chrys.foundation.i18n import MessageRef
+from chrys.foundation.text.draft_references import EMPTY_REFERENCES, ReferenceLabel
+from tests.app.tui.widgets._main_screen_input_app import _MainScreenInputBindingApp
 from tests.support.tui_helpers import click_when_settled, wait_for_prompt_history_query
 from tests.support.waiting import wait_for
 
@@ -118,18 +119,6 @@ async def test_pending_retry_disables_submission_without_consuming_draft(submit:
         await pilot.pause()
         assert retries == ["next draft"]
         assert input_bar.value == ""
-
-
-class _MainScreenInputBindingApp(App[None]):
-    def __init__(self) -> None:
-        super().__init__()
-        self.main_screen = MainScreen(EventBus(), engine_provider=None)
-
-    def compose(self) -> ComposeResult:
-        yield from ()
-
-    async def on_mount(self) -> None:
-        await self.push_screen(self.main_screen)
 
 
 async def test_pending_retry_visibly_disables_new_session_but_keeps_editor_available() -> None:
@@ -1111,6 +1100,26 @@ async def test_rewrite_restored_input_leaves_identical_text_and_its_cursor_alone
         assert adapter.rewrite_restored_input(restore, "describe shot.png") is True
         assert input_bar.value == "describe shot.png"
         assert text_area.cursor_location == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_rewrite_restored_input_replaces_same_value_references_by_identity() -> None:
+    async with _InputBarApp().run_test(size=(120, 15)) as pilot:
+        input_bar = pilot.app.query_one(InputBar)
+        adapter = _draft_restore_adapter(input_bar)
+        references, original = EMPTY_REFERENCES.with_new("quote", "said")
+        text = f"{original.label}!"
+        draft = ChatDraft(text, references=references.at((ReferenceLabel(original, 0, len(original.label)),)))
+        restore = adapter.restore_input_text(draft)
+        assert restore is not None
+        assert input_bar.draft().references.entries[0] is original
+
+        replacement, incoming = EMPTY_REFERENCES.with_new("quote", "said")
+        assert incoming == original and incoming.identity is not original.identity
+        incoming_references = replacement.at((ReferenceLabel(incoming, 0, len(incoming.label)),))
+        assert adapter.rewrite_restored_input(restore, text, references=incoming_references) is True
+        assert input_bar.value == text
+        assert input_bar.draft().references.entries[0] is incoming
 
 
 @pytest.mark.asyncio

@@ -22,7 +22,7 @@ from chrys.app.tui.widgets.chrome.input_bar import InputBar
 from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft, ShortcutIntent
 from chrys.app.tui.widgets.editor import MESSAGE_EDITOR_MAX_CHARACTERS, EditorMode, VimKeymap, VimState
 from chrys.foundation.events.bus import EventBus
-from chrys.foundation.text.draft_references import DraftReferences, expand_references
+from chrys.foundation.text.draft_references import DraftReferences, expand_references, iter_reference_labels
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.tui_helpers import click_when_settled
 from tests.support.waiting import wait_for
@@ -51,6 +51,13 @@ def _no_disk_or_observers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(GitBranchMonitor, "_start_observer", lambda _monitor, _target: None)
 
 
+def _positional(text: str, references: DraftReferences) -> DraftReferences:
+    """Bind the occurrences a non-SSH composer holds for *text*."""
+    if references.bound is None:
+        return references.at(tuple(iter_reference_labels(text, references)))
+    return references
+
+
 def _draft(*, fields: bool = True, owner: bool = True, kind: str = "mixed") -> ChatDraft:
     references = DraftReferences()
     labels: list[str] = []
@@ -72,7 +79,7 @@ def _draft(*, fields: bool = True, owner: bool = True, kind: str = "mixed") -> C
         text,
         ((start, start + 5),) if fields else (),
         ShortcutIntent("shortcut", "Code", "model") if owner else None,
-        references,
+        _positional(text, references),
     )
 
 
@@ -150,7 +157,8 @@ async def test_open_editor_expands_sending_forms_and_shifts_fields(entry: str, k
 async def test_editor_cursor_maps_both_label_edges(entry: str) -> None:
     app = _App()
     references, reference = DraftReferences().with_new("paste", "first\nlast")
-    draft = ChatDraft(f"a{reference.label}z", references=references)
+    text = f"a{reference.label}z"
+    draft = ChatDraft(text, references=_positional(text, references))
     async with app.run_test(size=(120, 36)) as pilot:
         for edge in ("before", "after"):
             with _case(edge=edge):
@@ -172,7 +180,8 @@ async def test_clean_editor_round_trip_preserves_cursor_at_adjacent_label_edges(
         "paste", "first line\nsecond line\nthird line\nfourth line\nfifth line\nlast line"
     )
     references, second = references.with_new("paste", "x\ny\nz\nq\nr\ns")
-    draft = ChatDraft(f"{first.label}{second.label} tail", references=references)
+    text = f"{first.label}{second.label} tail"
+    draft = ChatDraft(text, references=_positional(text, references))
     async with app.run_test(size=(120, 36)) as pilot:
         bar = app.main.query_one(InputBar)
         area = bar.query_one("#chat-input", TextArea)
@@ -207,7 +216,8 @@ async def test_click_paste_opens_only_its_text_titled_by_its_label_in_initial_mo
     app = _App()
     app.main._editor_mode = mode
     references, reference = DraftReferences().with_new("paste", "first\nsecond")
-    draft = ChatDraft(f"{reference.label} and {reference.label}", references=references)
+    text = f"{reference.label} and {reference.label}"
+    draft = ChatDraft(text, references=_positional(text, references))
     async with app.run_test(size=(120, 36)) as pilot:
         bar = app.main.query_one(InputBar)
         bar.set_draft(draft)

@@ -8,23 +8,36 @@ import asyncio
 import threading
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from rich.cells import cell_len
 from textual.css.query import NoMatches
 
 from chrys.app.tui.i18n import LocaleController
+from chrys.app.tui.screens.guides import GuideDialog
 from chrys.app.tui.screens.main import suggestions as suggestions_module
 from chrys.app.tui.screens.main.suggestions import SuggestionHandler
 from chrys.app.tui.screens.main.view_adapter import MainScreenViewAdapter
 from chrys.app.tui.support import prompt_search as prompt_search_module
 from chrys.app.tui.support.prompt_search import PromptMatch, PromptSearchIndex, PromptSearchResult
-from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionItem
+from chrys.app.tui.widgets.chrome.commands import SubcommandArgument
+from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionItem, SuggestionList
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.types import AgentRuntimeDetails, RuntimeSkillDetails
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.prompt_shortcuts import PromptShortcut
+from tests.app.tui.screens._prompt_flow_helpers import (
+    _A_SIX_LINES,
+    _TAG,
+    _highlighted_row,
+    _memory_clipboard,
+    _ready,
+    _two_agent_registry,
+    _type,
+)
+from tests.support.tui_app_harness import make_chrys_app
 from tests.support.tui_helpers import (
     AgentProfileStub,
     AgentRegistryStub,
@@ -1110,6 +1123,121 @@ def test_trigger_enter_submits_unmatched_text_but_keeps_a_matched_draft(
     assert screen.submitted == []
 
 
+class _SuggestionExecution:
+    """Record each consumed suggestion path's single action, through the real view adapter."""
+
+    def __init__(self) -> None:
+        self.screen = make_suggestion_screen()
+        self.handler = make_suggestion_handler(self.screen)
+        self.handler.build_slash_commands()
+        self.actions: list[tuple[str, str]] = []
+        self.handler._callbacks = replace(
+            self.handler._callbacks,
+            submit_user_text=lambda text: self.actions.append(("submit", text)),
+            start_agent_profile_switch=lambda name: self.actions.append(("agent", name)),
+            start_model_profile_switch=lambda profile: self.actions.append(("model", profile)),
+        )
+        base = next(command for command in self.handler._slash_commands if command.name == "help")
+        self.command = replace(
+            base,
+            name="consume",
+            action=lambda value: self.actions.append(("command", value)),
+            subcommands=None,
+        )
+        self.exact_command = replace(
+            self.command,
+            subcommand_arguments={"set": SubcommandArgument(exact=True)},
+        )
+        self.handler._slash_commands = [self.command]
+
+    def select(self, entry: str, *, execute: bool = True) -> None:
+        if entry == "skill":
+            self.screen.input_bar.value = "/rev"
+            self.handler.on_suggestion_selected("commands", "review", execute=execute, kind="skill")
+        elif entry == "command":
+            self.screen.input_bar.value = "/consume"
+            self.handler.on_suggestion_selected("commands", "consume", execute=execute, kind="command")
+        elif entry == "subcommand-exact":
+            self.handler._suggestion_mode = "subcommands"
+            self.handler._active_command = self.exact_command
+            self.handler._active_subcommand = "set"
+            self.screen.input_bar.value = "/consume set value"
+            self.handler.on_suggestion_selected("subcommands", "value", execute=execute)
+        elif entry == "subcommand-parameterless":
+            self.handler._suggestion_mode = "subcommands"
+            self.handler._active_command = self.command
+            self.screen.input_bar.value = "/consume sub"
+            self.handler.on_suggestion_selected("subcommands", "sub", execute=execute)
+        elif entry == "agents":
+            self.screen.input_bar.value = "#Code"
+            self.handler.on_suggestion_selected("agents", "Code", execute=execute)
+        else:
+            assert entry == "models"
+            self.screen.input_bar.value = "$fast"
+            self.handler.on_suggestion_selected("models", "fast-id", execute=execute)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["skill", "command", "subcommand-exact", "subcommand-parameterless", "agents", "models"],
+)
+def test_suggestion_execution_consumes_input_for_every_entry(entry: str) -> None:
+    flow = _SuggestionExecution()
+
+    flow.select(entry)
+
+    assert flow.screen.input_bar.value == ""
+    assert (
+        flow.actions
+        == {
+            "skill": [("submit", "/review")],
+            "command": [("command", "")],
+            "subcommand-exact": [("command", "set value")],
+            "subcommand-parameterless": [("command", "sub")],
+            "agents": [("agent", "Code")],
+            "models": [("model", "fast-id")],
+        }[entry]
+    )
+
+
+@pytest.mark.parametrize(
+    ("entry", "busy"),
+    [
+        ("skill", False),
+        ("command", False),
+        ("subcommand-exact", False),
+        ("agents", True),
+        ("models", True),
+    ],
+)
+def test_unexecuted_suggestion_keeps_input_and_runs_nothing(entry: str, busy: bool) -> None:
+    flow = _SuggestionExecution()
+    if busy:
+        claim = flow.screen.state.session.try_claim_transition(object())
+        assert claim is not None
+        with claim:
+            flow.select(entry)
+    else:
+        flow.select(entry, execute=False)
+    assert flow.screen.input_bar.value != ""
+    assert flow.actions == []
+    assert flow.handler._view.suggestions_active is False
+
+
+def test_exact_subcommand_without_matching_draft_does_not_consume_or_run() -> None:
+    flow = _SuggestionExecution()
+    flow.handler._suggestion_mode = "subcommands"
+    flow.handler._active_command = flow.exact_command
+    flow.handler._active_subcommand = "set"
+    flow.screen.input_bar.value = "/consume set other"
+
+    flow.handler.on_suggestion_selected("subcommands", "value", execute=True)
+
+    assert flow.screen.input_bar.value == "/consume set other"
+    assert flow.actions == []
+    assert flow.screen.input_bar.replacements == [("/", "/consume set value")]
+
+
 def test_command_suggestion_enter_without_selection_keeps_submit_fallback() -> None:
     screen = make_suggestion_screen()
     screen.input_bar.value = "/mcp"
@@ -1122,3 +1250,101 @@ def test_command_suggestion_enter_without_selection_keeps_submit_fallback() -> N
     # As Enter with the list closed: the input bar's own submit path takes the draft.
     assert screen.input_bar.submitted_drafts == ["/mcp"]
     assert screen.submitted == []
+
+
+@pytest.mark.asyncio
+async def test_help_suggestion_consumption_keeps_draft_through_undo_redo_and_new_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = make_chrys_app(tmp_path / "state", agent_registry=_two_agent_registry(tmp_path))
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, chat, sent = await _ready(pilot, monkeypatch)
+        clipboard_text, _host_writes, _terminal_writes = _memory_clipboard(monkeypatch, app, ssh=False)
+        selected: list[str] = []
+        guides: list[str] = []
+        original_selected = main._suggestions.on_suggestion_selected
+        original_guide = main._view_adapter.open_guide
+
+        def record_selected(mode: str, text: str, execute: bool, kind: str = "") -> None:
+            selected.append(f"{mode}:{text}:{execute}:{kind}")
+            original_selected(mode, text, execute, kind)
+
+        def record_guide(locale_controller: object) -> None:
+            guides.append(type(locale_controller).__name__)
+            original_guide(locale_controller)
+
+        monkeypatch.setattr(main._suggestions, "on_suggestion_selected", record_selected)
+        monkeypatch.setattr(main._view_adapter, "open_guide", record_guide)
+        clipboard_text["value"] = _A_SIX_LINES
+        await pilot.press("ctrl+v")
+        await wait_for(lambda: chat.text == _TAG, pilot=pilot, description="six lines folded")
+        await pilot.press("ctrl+a", "ctrl+c")
+        await wait_for(lambda: clipboard_text["value"] == _A_SIX_LINES, pilot=pilot, description="copied expanded")
+        await pilot.press("end", "enter")
+        await wait_for(lambda: sent.texts == [_A_SIX_LINES], pilot=pilot, description="seed sent")
+        await wait_for(lambda: chat.text == "", pilot=pilot, description="seed cleared")
+        await pilot.press("ctrl+v")
+        await wait_for(lambda: chat.text == _TAG, pilot=pilot, description="pasted back")
+        await _type(pilot, "UNIQUE")
+        await wait_for(lambda: chat.text == f"{_TAG}UNIQUE", pilot=pilot, description="suffix typed")
+        await pilot.press("ctrl+a", "backspace")
+        await wait_for(lambda: chat.text == "", pilot=pilot, description="cleared for suggestions")
+        await _type(pilot, "/help")
+        await wait_for(
+            lambda: (
+                (suggestions := main.query_one(SuggestionList)).is_visible
+                and not suggestions.is_loading
+                and main._suggestions.suggestion_mode == "commands"
+                and suggestions._highlighted is not None
+                and _highlighted_row(main).split()[0] == "/help"
+            ),
+            pilot=pilot,
+            description="/help row selectable",
+        )
+        await pilot.press("enter")
+        await wait_for(
+            lambda: isinstance(app.screen, GuideDialog) and app.screen.is_mounted,
+            pilot=pilot,
+            description="help opened",
+        )
+        await pilot.press("escape")
+        await wait_for(
+            lambda: app.screen is main and chat.has_focus,
+            pilot=pilot,
+            description="help closed and composer focused",
+        )
+        for _ in range(3):
+            await pilot.press("ctrl+z")
+        await wait_for(lambda: chat.text == f"{_TAG}UNIQUE", pilot=pilot, description="undo recovers draft")
+        assert selected == ["commands:help:True:command"]
+        assert len(guides) == 1
+        assert sent.texts == [_A_SIX_LINES]
+
+        for _ in range(3):
+            await pilot.press("ctrl+y")
+        await wait_for(lambda: chat.text == "", pilot=pilot, description="redo reaches empty")
+        assert selected == ["commands:help:True:command"]
+        assert len(guides) == 1
+        assert sent.texts == [_A_SIX_LINES]
+
+        for _ in range(3):
+            await pilot.press("ctrl+z")
+        await wait_for(lambda: chat.text == f"{_TAG}UNIQUE", pilot=pilot, description="undo recovers again")
+        chat.move_cursor(chat.document.end)
+        await _type(pilot, " SUFFIX")
+        await wait_for(lambda: chat.text == f"{_TAG}UNIQUE SUFFIX", pilot=pilot, description="suffix added")
+        await pilot.press("ctrl+y")
+        await pilot.pause()
+        assert chat.text == f"{_TAG}UNIQUE SUFFIX"
+        assert selected == ["commands:help:True:command"]
+        assert len(guides) == 1
+        assert sent.texts == [_A_SIX_LINES]
+
+        await pilot.press("ctrl+a", "ctrl+c")
+        expected = f"{_A_SIX_LINES}UNIQUE SUFFIX"
+        await wait_for(lambda: clipboard_text["value"] == expected, pilot=pilot, description="copied edited body")
+        await pilot.press("end", "enter")
+        await wait_for(lambda: len(sent.texts) == 2, pilot=pilot, description="edited draft sent")
+        assert sent.texts == [_A_SIX_LINES, expected]
+        assert selected == ["commands:help:True:command"]
+        assert len(guides) == 1

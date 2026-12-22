@@ -1821,6 +1821,5 @@ async def test_releasing_a_drag_after_activity_arrives_updates_highlight_copy_an
         assert screen.selections == selection
 
         await _click_pill(app, pilot, popup)
-        assert screen.query_one(InputBar).draft().references.get("quote", 1) == DraftReference(
-            "quote", 1, copied.strip()
-        )
+        input_bar = screen.query_one(InputBar)
+        assert input_bar.draft().references.get("quote", 1) == DraftReference("quote", 1, copied.strip())

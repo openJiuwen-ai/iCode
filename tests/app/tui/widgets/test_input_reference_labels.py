@@ -11,49 +11,21 @@ from types import SimpleNamespace
 import pytest
 from textual.app import App, ComposeResult
 from textual.events import Paste
+from textual.widgets.text_area import Selection
 
+from chrys.app.tui.clipboard import wait_for_clipboard
 from chrys.app.tui.i18n import LocaleController
 from chrys.app.tui.support import prompt_history
 from chrys.app.tui.widgets.chrome import input_bar as input_bar_module
 from chrys.app.tui.widgets.chrome.input_bar import InputBar, _ChatTextArea
-from chrys.app.tui.widgets.chrome.prompt_draft import ShortcutIntent
+from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft, ShortcutIntent
 from chrys.foundation.config.settings import Settings
-from chrys.foundation.text.draft_references import iter_reference_labels
+from chrys.foundation.text.draft_references import EMPTY_REFERENCES, ReferenceLabel
 from chrys.foundation.text.mentions import format_file_mention
+from tests.app.tui.widgets._input_reference_helpers import _SIX_LINES, _LabelApp, _live, _parts
 from tests.support.toasts import shown_toasts
 from tests.support.tui_helpers import click_when_settled, png_bytes
 from tests.support.waiting import wait_for
-
-
-class _LabelApp(App):
-    def __init__(self) -> None:
-        super().__init__()
-        self.opened: list[InputBar.ReferenceOpened] = []
-        self.submitted: list[InputBar.UserSubmitted] = []
-        self.editors: list[InputBar.EditorRequested] = []
-
-    def compose(self) -> ComposeResult:
-        yield InputBar()
-
-    def on_input_bar_reference_opened(self, event: InputBar.ReferenceOpened) -> None:
-        self.opened.append(event)
-
-    def on_input_bar_editor_requested(self, event: InputBar.EditorRequested) -> None:
-        self.editors.append(event)
-
-    def on_input_bar_user_submitted(self, event: InputBar.UserSubmitted) -> None:
-        self.submitted.append(event)
-
-
-def _parts(app: _LabelApp) -> tuple[InputBar, _ChatTextArea]:
-    input_bar = app.query_one(InputBar)
-    return input_bar, input_bar.query_one("#chat-input", _ChatTextArea)
-
-
-def _live(text_area: _ChatTextArea) -> list[str]:
-    return [
-        text_area.text[label.start : label.end] for label in iter_reference_labels(text_area.text, text_area.references)
-    ]
 
 
 @pytest.mark.asyncio
@@ -228,19 +200,28 @@ async def test_undo_and_redo_of_the_only_paste_keep_its_label_live() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cutting_a_whole_draft_and_pasting_it_back_keeps_its_label_live() -> None:
+async def test_cutting_a_whole_draft_and_pasting_it_back_folds_a_new_paste(
+    copied_clipboard: list[str],
+) -> None:
     app = _LabelApp()
-    async with app.run_test(size=(100, 30)):
+    async with app.run_test(size=(100, 30)) as pilot:
         input_bar, text_area = _parts(app)
         text_area.focus()
         await text_area._on_paste(Paste(_SIX_LINES))
 
         text_area.select_all()
         text_area.action_cut()
+        await wait_for_clipboard(app)
         assert input_bar.value == ""
-        await text_area._on_paste(Paste(app.clipboard))
+        assert copied_clipboard == [_SIX_LINES]
+        await text_area._on_paste(Paste(copied_clipboard[0]))
+        new_label = "[Pasted text #2 +5 lines]"
+        assert text_area.text == new_label
+        assert _live(text_area) == [new_label]
 
         assert input_bar.draft().sent_text() == _SIX_LINES
+        await pilot.press("enter")
+        assert [event.text for event in app.submitted] == [_SIX_LINES]
 
 
 @pytest.mark.asyncio
@@ -355,9 +336,6 @@ async def test_history_brings_a_sent_message_back_as_the_text_it_sent() -> None:
 
         assert input_bar.value == "> said"
         assert not text_area.references
-
-
-_SIX_LINES = "def f():\n    return 1\n\nprint(f())\n# fifth\n# sixth"
 
 
 @pytest.mark.asyncio
@@ -568,7 +546,7 @@ async def test_an_insert_the_draft_refuses_keeps_the_undo_steps(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
-async def test_labels_read_in_the_composers_language() -> None:
+async def test_labels_read_in_the_composers_language(copied_clipboard: list[str]) -> None:
     class _ChineseApp(App):
         def __init__(self) -> None:
             self.locale_controller = LocaleController(Settings(locale="zh-Hans"))
@@ -588,6 +566,10 @@ async def test_labels_read_in_the_composers_language() -> None:
 
         assert input_bar.value == "[引用 #1] [粘贴文本 #1 +5 行]"
         assert _live(text_area) == ["[引用 #1]", "[粘贴文本 #1 +5 行]"]
+        text_area.selection = Selection(text_area.document.end, (0, len("[引用 #1] ")))
+        await pilot.press("ctrl+insert")
+        await wait_for_clipboard(app)
+        assert copied_clipboard == [_SIX_LINES]
         assert input_bar.draft().sent_text() == f"> said\n\n {_SIX_LINES}"
 
 
@@ -662,3 +644,444 @@ async def test_a_quote_is_capped_as_a_paste_of_the_same_text_is() -> None:
         quote = text_area.references.get("quote", 1)
         assert quote is not None
         assert quote.content == pasted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("locale", "first", "literal"),
+    [
+        ("en", "[Pasted text #1 +5 lines]", "[Pasted text #2 +6 lines]"),
+        ("zh-Hans", "[粘贴文本 #1 +5 行]", "[粘贴文本 #2 +6 行]"),
+    ],
+)
+async def test_editing_a_paste_never_expands_a_neighboring_literal(
+    locale: str, first: str, literal: str, copied_clipboard: list[str]
+) -> None:
+    app = _LabelApp()
+    app.locale_controller = LocaleController(Settings(locale=locale))
+    async with app.run_test(size=(120, 40)):
+        bar, area = _parts(app)
+        area.focus()
+        suffix = f" literal {literal}"
+        area.insert(first + suffix)
+        area.selection = Selection((0, 0), (0, len(first)))
+        await area._on_paste(Paste(_SIX_LINES))
+        before = bar.draft()
+        edited = _SIX_LINES + "\nseven"
+        bar.edit_paste(area.references.entries[0], edited, start=0)
+        assert bar.draft().sent_text() == edited + suffix
+        area.select_all()
+        area.action_copy()
+        await wait_for_clipboard(app)
+        assert copied_clipboard == [edited + suffix]
+        area.action_undo()
+        assert bar.draft() == before
+        area.action_redo()
+        assert bar.draft().sent_text() == edited + suffix
+        area.action_undo()
+        area.action_undo()
+        assert bar.draft().sent_text() == first + suffix
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+async def test_copy_after_undo_keeps_literal_text(partial: bool, copied_clipboard: list[str]) -> None:
+    app = _LabelApp()
+    async with app.run_test(size=(100, 30)) as pilot:
+        _bar, area = _parts(app)
+        area.focus()
+        literal = "[Pasted text #1 +5 lines]"
+        area.insert(literal)
+        if partial:
+            area.move_cursor((0, literal.index("1") + 1))
+        else:
+            area.select_all()
+        area.action_delete_left()
+        area.select_all()
+        await area._on_paste(Paste(_SIX_LINES))
+        area.action_undo()
+        area.action_undo()
+        assert area.text == literal
+        await pilot.press("ctrl+a", "ctrl+c")
+        await wait_for_clipboard(app)
+        assert copied_clipboard == [literal]
+        assert _bar.draft().sent_text() == literal
+        area.action_redo()
+        area.action_redo()
+        await pilot.press("ctrl+a", "ctrl+c")
+        await wait_for_clipboard(app)
+        assert copied_clipboard == [literal, _SIX_LINES]
+
+
+@pytest.mark.asyncio
+async def test_typing_the_same_spelling_as_a_live_label_stays_text(copied_clipboard: list[str]) -> None:
+    app = _LabelApp()
+    async with app.run_test(size=(100, 30)) as pilot:
+        bar, area = _parts(app)
+        area.focus()
+        assert area.insert_reference("quote", "said")
+        area.insert(" literal ")
+        literal = "[Quote #1]"
+        await pilot.press(*literal)
+        assert bar.draft().sent_text() == f"> said\n\n  literal {literal}"
+        area.select_all()
+        await pilot.press("ctrl+c")
+        await wait_for_clipboard(app)
+        assert copied_clipboard == [bar.draft().sent_text()]
+        assert literal in copied_clipboard[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["literal", "live"])
+async def test_pasting_a_copied_same_spelled_literal_keeps_it_literal(target: str, copied_clipboard: list[str]) -> None:
+    app = _LabelApp()
+    async with app.run_test(size=(100, 30)) as pilot:
+        bar, area = _parts(app)
+        area.focus()
+        await area._on_paste(Paste(_SIX_LINES))
+        label = area.text
+        await pilot.press(*["space" if char == " " else char for char in " " + label])
+        area.selection = Selection((0, len(label) + 1), area.document.end)
+        await pilot.press("ctrl+c")
+        await wait_for_clipboard(app)
+        assert copied_clipboard == [label]
+        before = bar.draft().sent_text()
+        assert before == f"{_SIX_LINES} {label}"
+
+        if target == "literal":
+            await area._on_paste(Paste(copied_clipboard[0]))
+            submitted = before
+            assert (area.text, _live(area), bar.draft().sent_text()) == (f"{label} {label}", [label], before)
+        else:
+            area.selection = Selection((0, 0), (0, len(label)))
+            await area._on_paste(Paste(copied_clipboard[0]))
+            submitted = f"{label} {label}"
+            assert (area.text, _live(area), bar.draft().sent_text()) == (submitted, [], submitted)
+            area.action_undo()
+            assert (area.text, _live(area), bar.draft().sent_text()) == (submitted, [label], before)
+            area.action_redo()
+            assert (area.text, _live(area), bar.draft().sent_text()) == (submitted, [], submitted)
+
+        await pilot.press("enter")
+        assert [event.text for event in app.submitted] == [submitted]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("append", [False, True], ids=["overwrite", "append"])
+async def test_editing_a_paste_whose_new_label_matches_ordinary_text_keeps_it_literal_and_repastes_new(
+    append: bool, copied_clipboard: list[str]
+) -> None:
+    app = _LabelApp()
+    async with app.run_test(size=(100, 30)) as pilot:
+        bar, area = _parts(app)
+        area.focus()
+        await area._on_paste(Paste(_SIX_LINES))
+        original = "[Pasted text #1 +5 lines]"
+        assert area.text == original
+        area.select_all()
+        await pilot.press("ctrl+x")
+        await wait_for_clipboard(app)
+        assert copied_clipboard == [_SIX_LINES]
+        await pilot.press("ctrl+z")
+        assert area.text == original
+        assert _live(area) == [original]
+
+        grown = "[Pasted text #1 +6 lines]"
+        area.move_cursor(area.document.end)
+        await area._on_paste(Paste(grown))
+        assert area.text == original + grown
+        assert _live(area) == [original]
+
+        edited = _SIX_LINES + "\nseven"
+        bar.edit_paste(area.references.entries[0], edited, start=0)
+        assert area.text == grown + grown
+        assert _live(area) == [grown]
+        assert bar.draft().sent_text() == edited + grown
+
+        area.selection = Selection((0, len(grown)), area.document.end)
+        await pilot.press("backspace")
+        assert area.text == grown
+        bar.edit_paste(area.references.entries[0], _SIX_LINES, start=0)
+        assert area.text == original
+        assert bar.draft().sent_text() == _SIX_LINES
+
+        if append:
+            area.move_cursor(area.document.end)
+        else:
+            area.select_all()
+        await area._on_paste(Paste(copied_clipboard[0]))
+        new_label = "[Pasted text #2 +5 lines]"
+        expected = _SIX_LINES + (_SIX_LINES if append else "")
+        expected_text = original + new_label if append else new_label
+        expected_live = [original, new_label] if append else [new_label]
+        assert area.text == expected_text
+        assert _live(area) == expected_live
+        assert bar.draft().sent_text() == expected
+        await pilot.press("enter")
+        assert [event.text for event in app.submitted] == [expected]
+
+
+@pytest.mark.asyncio
+async def test_a_trailing_unicode_line_separator_before_a_label_keeps_it_live(
+    copied_clipboard: list[str],
+) -> None:
+    app = _LabelApp()
+    async with app.run_test(size=(100, 30)) as pilot:
+        bar, area = _parts(app)
+        area.focus()
+        await area._on_paste(Paste(_SIX_LINES))
+        label = area.text
+        area.move_cursor((0, 0))
+        await area._on_paste(Paste("abc\u2028"))
+
+        assert area.text == "abc" + label
+        assert _live(area) == [label]
+        assert bar.draft().sent_text() == "abc" + _SIX_LINES
+        area.action_undo()
+        assert area.text == label
+        assert _live(area) == [label]
+        area.action_redo()
+        assert area.text == "abc" + label
+        assert _live(area) == [label]
+
+        area.select_all()
+        await pilot.press("ctrl+c")
+        await wait_for_clipboard(app)
+        assert copied_clipboard == ["abc" + _SIX_LINES]
+        await pilot.press("enter")
+        assert [event.text for event in app.submitted] == ["abc" + _SIX_LINES]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["insert", "replace"])
+async def test_comment_with_live_label_name_stays_literal(mode: str, copied_clipboard: list[str]) -> None:
+    app = _LabelApp()
+    async with app.run_test(size=(100, 30)) as pilot:
+        bar, area = _parts(app)
+        area.focus()
+        await area._on_paste(Paste(_SIX_LINES))
+        paste_label = area.text
+        if mode == "insert":
+            assert bar.insert_reference("quote", "said", following_text=f"check {paste_label}") == "[Quote #1]"
+            quote_label = "[Quote #1]"
+            original_text = paste_label
+            original_live = [paste_label]
+        else:
+            handle = bar.add_diff_quote("said", "old")
+            assert handle is not None
+            assert bar.replace_diff_comment(handle, "old", f"check {paste_label}") == "success"
+            quote_label = handle.label
+            original_text = f"{paste_label}\n{quote_label}\nold\n"
+            original_live = [paste_label, quote_label]
+
+        text = f"{paste_label}\n{quote_label}\ncheck {paste_label}\n"
+        expected = f"{_SIX_LINES}\n> said\n\ncheck {paste_label}"
+        assert area.text == text
+        assert _live(area) == [paste_label, quote_label]
+        assert bar.draft().sent_text() == expected
+
+        area.action_undo()
+        assert area.text == original_text
+        assert _live(area) == original_live
+        if mode == "replace":
+            assert bar.diff_comment(handle) == "old"
+        area.action_redo()
+        assert area.text == text
+        assert _live(area) == [paste_label, quote_label]
+        assert bar.draft().sent_text() == expected
+        if mode == "replace":
+            assert bar.diff_comment(handle) == f"check {paste_label}"
+
+        area.selection = Selection((0, 0), (0, len(paste_label)))
+        await pilot.press("ctrl+c")
+        await wait_for_clipboard(app)
+        assert copied_clipboard == [_SIX_LINES]
+        area.select_all()
+        await pilot.press("ctrl+c")
+        await wait_for_clipboard(app)
+        assert copied_clipboard == [
+            _SIX_LINES,
+            f"{_SIX_LINES}\n> said\n\ncheck {paste_label}\n",
+        ]
+        await pilot.press("enter")
+        assert [event.text for event in app.submitted] == [expected]
+
+
+@pytest.mark.asyncio
+async def test_file_completion_write_keeps_a_label_shaped_filename_literal(
+    copied_clipboard: list[str],
+) -> None:
+    filename = "[Pasted text #1 +5 lines].md"
+    mention = format_file_mention(filename, always_quote=False)
+    app = _LabelApp()
+    async with app.run_test(size=(100, 30)) as pilot:
+        bar, area = _parts(app)
+        area.focus()
+        await area._on_paste(Paste(_SIX_LINES))
+        label = area.text
+        await area._on_paste(Paste(" @"))
+        assert area.text == f"{label} @"
+        bar.replace_trigger_text("@", f"{mention} ")
+
+        expected_text = f"{label} {mention} "
+        expected = f"{_SIX_LINES} {mention}"
+        assert area.text == expected_text
+        assert _live(area) == [label]
+        assert bar.draft().sent_text() == expected
+        area.select_all()
+        await pilot.press("ctrl+c")
+        await wait_for_clipboard(app)
+        assert copied_clipboard == [f"{_SIX_LINES} {mention} "]
+        await pilot.press("enter")
+        assert [event.text for event in app.submitted] == [expected]
+
+
+def _count_document_offsets(area: _ChatTextArea) -> list[object]:
+    document = area.document
+    calls: list[object] = []
+    for name in ("get_index_from_location", "get_location_from_index"):
+        original = getattr(document, name)
+
+        def counted(*args: object, _original=original) -> object:
+            calls.append(args)
+            return _original(*args)
+
+        setattr(document, name, counted)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_long_draft_cursor_paint_edit_and_label_delete_use_no_document_offsets() -> None:
+    line_count = 20_000
+    lines = [f"line {number}\n" for number in range(line_count)]
+    lines[19_970] = "line [literal] 19970\n"
+    text = "".join(lines)
+    app = _LabelApp()
+    async with app.run_test(size=(100, 30)) as pilot:
+        bar, area = _parts(app)
+        bar.replace_editor_draft(ChatDraft(text), cursor_location=(line_count, 0))
+        await wait_for(lambda: area.text == text, pilot=pilot, description="long draft imported")
+        area.focus()
+        await area._on_paste(Paste(_SIX_LINES))
+        labels = _live(area)
+        assert len(labels) == 1
+        label = labels[0]
+        assert area.text == text + label
+
+        calls = _count_document_offsets(area)
+        for _ in range(40):
+            await pilot.press("up")
+        assert area.cursor_location[0] == line_count - 40
+        for _ in range(10):
+            await pilot.press("q")
+        assert area.text.count("q") == 10
+
+        style = area.get_component_rich_style("draft--reference", partial=False)
+        label_line = area.get_line(line_count)
+        assert label_line.plain == label
+        assert [(span.start, span.end) for span in label_line.spans if span.style == style] == [(0, len(label))]
+        assert area.get_line(19_970).plain == "line [literal] 19970"
+
+        area.selection = Selection((line_count, 0), (line_count, len(label)))
+        await pilot.press("backspace")
+        assert _live(area) == []
+        assert label not in area.text
+        for _ in range(10):
+            await pilot.press("up")
+        for _ in range(5):
+            await pilot.press("y")
+        assert calls == []
+
+
+class _CountingLines(list[str]):
+    reads = 0
+
+    def __getitem__(self, index: object) -> str:
+        type(self).reads += 1
+        return super().__getitem__(index)  # type: ignore[index]
+
+
+@pytest.mark.asyncio
+async def test_dense_bracket_lines_after_undo_do_not_rescan_from_start() -> None:
+    line_count = 20_000
+    text = "[]" + "\n[]" * (line_count - 1)
+    app = _LabelApp()
+    async with app.run_test(size=(100, 30)) as pilot:
+        bar, area = _parts(app)
+        bar.replace_editor_draft(ChatDraft(text), cursor_location=(line_count - 1, 2))
+        await wait_for(lambda: area.text == text, pilot=pilot, description="dense draft imported")
+        area.focus()
+        await area._on_paste(Paste(_SIX_LINES))
+        label = _live(area)[0]
+        await pilot.press("x")
+        area.action_undo()
+        assert area.text == text + label
+        counting = _CountingLines(area.document._lines)
+        area.document._lines = counting
+        _CountingLines.reads = 0
+
+        for _ in range(40):
+            area.action_cursor_up()
+        first = _CountingLines.reads
+        for _ in range(40):
+            area.action_cursor_up()
+        await pilot.pause()
+        area.get_line(line_count - 1)
+        assert first < line_count * 2
+        assert _CountingLines.reads - first < line_count
+        assert area.cursor_location[0] == line_count - 81
+
+
+@pytest.mark.asyncio
+async def test_label_index_follows_import_fields_same_length_newline_and_undo() -> None:
+    references, entry = EMPTY_REFERENCES.with_new("quote", "said")
+    text = f"$X\n{entry.label}\ntail"
+    label_start = text.index(entry.label)
+    references = references.at((ReferenceLabel(entry, label_start, label_start + len(entry.label)),))
+    app = _LabelApp()
+    async with app.run_test(size=(100, 30)) as pilot:
+        bar, area = _parts(app)
+        bar.set_draft(ChatDraft(text, fields=((0, 2),), references=references))
+        await wait_for(lambda: area.text == text, pilot=pilot, description="draft with field imported")
+        area.focus()
+        assert _live(area) == [entry.label]
+        assert area.prompt_fields == ((0, 2),)
+        label_style = area.get_component_rich_style("draft--reference", partial=False)
+        field_style = area.get_component_rich_style("draft--prompt-field", partial=False)
+
+        def spans(row: int, style: object) -> list[tuple[int, int]]:
+            return [(span.start, span.end) for span in area.get_line(row).spans if span.style == style]
+
+        assert spans(0, field_style) == [(0, 2)]
+        assert spans(1, label_style) == [(0, len(entry.label))]
+
+        calls = _count_document_offsets(area)
+        area.move_cursor((1, 0))
+        await pilot.press("z")
+        assert area.text == f"$X\nz{entry.label}\ntail"
+        area.selection = Selection((1, 0), (1, 1))
+        area._replace_via_keyboard("\n", (1, 0), (1, 1))
+        assert area.text == f"$X\n\n{entry.label}\ntail"
+        assert _live(area) == [entry.label]
+        assert area.references.bound[0].start == label_start + 1
+        assert spans(0, field_style) == [(0, 2)]
+        assert spans(2, label_style) == [(0, len(entry.label))]
+        area.move_cursor((2, 3))
+        await pilot.pause()
+        assert area.cursor_location == (2, len(entry.label))
+
+        area.action_undo()
+        assert area.text == f"$X\nz{entry.label}\ntail"
+        assert _live(area) == [entry.label]
+        assert spans(0, field_style) == [(0, 2)]
+        assert spans(1, label_style) == [(1, 1 + len(entry.label))]
+        area.action_redo()
+        assert area.text == f"$X\n\n{entry.label}\ntail"
+        assert _live(area) == [entry.label]
+        assert spans(2, label_style) == [(0, len(entry.label))]
+
+        area.selection = Selection((2, 0), (2, len(entry.label)))
+        await pilot.press("backspace")
+        assert _live(area) == []
+        assert area.prompt_fields == ((0, 2),)
+        assert calls == []

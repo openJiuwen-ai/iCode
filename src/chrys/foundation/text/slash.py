@@ -20,6 +20,8 @@ class SlashDraft:
     """What follows that whitespace, as typed, lines included; empty when nothing does."""
     bare: bool
     """The draft is the token alone, nothing after it, not even whitespace: a suggestion list may filter on it."""
+    arguments_start: int
+    """Where :attr:`arguments` begins in the parsed text (its end when no argument text follows)."""
 
 
 def parse_slash_draft(text: str) -> SlashDraft | None:
@@ -32,4 +34,8 @@ def parse_slash_draft(text: str) -> SlashDraft | None:
     match = _SLASH_DRAFT_RE.match(text)
     if match is None:
         return None
-    return SlashDraft(name=match.group(1), arguments=match.group(3) or "", bare=match.group(2) is None)
+    arguments = match.group(3) or ""
+    arguments_start = match.start(3) if match.group(3) is not None else match.end()
+    return SlashDraft(
+        name=match.group(1), arguments=arguments, bare=match.group(2) is None, arguments_start=arguments_start
+    )

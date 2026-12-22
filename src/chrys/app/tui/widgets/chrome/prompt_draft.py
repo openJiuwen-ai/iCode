@@ -78,10 +78,9 @@ class ChatDraft:
     Whatever moves a draft as a whole (history, the editor, a send that
     gives it back) moves all of it together, so a draft comes back the way
     it left. An edit that empties the text ends the fields and owner; the
-    references last until the draft itself is over, so undo and a paste
-    back still find what a label stands for. A draft that leaves the
-    composer is one undo step that brings all of it back
-    (``DraftTextArea.leave_draft``).
+    references last until the draft itself is over, so undo and redo still
+    find what a label stands for. A draft that leaves the composer is one
+    undo step that brings all of it back (``DraftTextArea.leave_draft``).
     """
 
     text: str
@@ -89,29 +88,45 @@ class ChatDraft:
     owner: ShortcutIntent | None = None
     references: DraftReferences = EMPTY_REFERENCES
 
+    def __post_init__(self) -> None:
+        references = self.references
+        if references and references.bound is not None:
+            labels = tuple(iter_reference_labels(self.text, references))
+            if len(labels) != len(references.bound):
+                object.__setattr__(self, "references", references.at(labels))
+
     @property
     def is_managed_shortcut(self) -> bool:
         return self.owner is not None and self.owner.plugin_pin is not None
 
+    def same_identity(self, other: ChatDraft) -> bool:
+        """Whether *other* equals this draft and carries the same reference identities."""
+        return self == other and self.references.same_identity(other.references)
+
     def sent_text(self) -> str:
         """The text this draft sends: stripped, its labels expanded (``expand_references``)."""
-        return expand_references(self.text.strip(), self.references)
+        return expand_references(self.text.strip(), self.references, offset=len(self.text) - len(self.text.lstrip()))
 
-    def command_text(self) -> str:
-        """The text a submit reads a ``/command`` from: the one rule for routing and the send button.
+    def command_source(self) -> tuple[str, int | None]:
+        """The command text a submit reads and its start in this draft, when it still has one.
 
         A draft that starts with ``/`` is read as written, so a label among a
-        shortcut's arguments stays one argument. One that starts with a label
-        is read as it sends: a long paste folds by its size, so a command it
-        holds is the command that goes out.
+        shortcut's arguments stays one argument; the source start is its left
+        trim in :attr:`text`. One that starts with a label is read as it sends:
+        a long paste folds by its size, so a command it holds is the command
+        that goes out, but its sent text is already materialized and has no
+        source span in this draft. A managed expansion is always message text.
         """
-        # A managed expansion is always message text, even after editing.
         if self.is_managed_shortcut:
-            return ""
+            return "", None
         text = self.text.strip()
         if parse_slash_draft(text) is not None or not self.references or not text.startswith("["):
-            return text
-        return self.sent_text()
+            return text, len(self.text) - len(self.text.lstrip())
+        return self.sent_text(), None
+
+    def command_text(self) -> str:
+        """The text a submit reads a ``/command`` from: the one rule for routing and the send button."""
+        return self.command_source()[0]
 
 
 @dataclass(frozen=True, slots=True)

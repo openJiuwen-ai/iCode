@@ -556,7 +556,7 @@ class MainScreenViewAdapter:
         text; compare the whole draft, including fields and references, too.
         """
         input_bar = self._screen.query_one(InputBar)
-        if input_bar.draft_revision == submission.revision and input_bar.draft() == submission.draft:
+        if input_bar.draft_revision == submission.revision and input_bar.draft().same_identity(submission.draft):
             input_bar.unlock_and_clear()
 
     def restore_input_draft(self, draft: str | ChatDraft) -> bool:
@@ -616,7 +616,7 @@ class MainScreenViewAdapter:
         # in-progress IME composition, so leave the composer alone.
         current = input_bar.draft()
         table = current.references if references is None else references
-        if text != restore.text or table != current.references:
+        if text != restore.text or not table.same_identity(current.references):
             # The restore's own draft, rewritten: the prompt shortcut it came back
             # with stays its owner (its commands follow the new text).
             input_bar.set_draft(ChatDraft(text, owner=current.owner, references=table))
@@ -1694,11 +1694,18 @@ class MainScreenViewAdapter:
     def input_value(self) -> str:
         return str(self._screen.query_one(InputBar).value)
 
+    def input_draft(self) -> ChatDraft:
+        return self._screen.query_one(InputBar).draft()
+
     def input_references(self) -> DraftReferences:
         return self._screen.query_one(InputBar).draft().references
 
-    def set_input_value(self, value: str) -> None:
-        self._screen.query_one(InputBar).value = value
+    def consume_suggestion_input(self) -> None:
+        """Clear the draft a listed suggestion consumed as one reversible step."""
+        self._screen.query_one(InputBar).rewrite_draft(ChatDraft(""))
+
+    def select_input_history(self, text: str) -> None:
+        self._screen.query_one(InputBar).rewrite_draft(ChatDraft(text))
 
     def replace_input_trigger_text(self, trigger: str, replacement: str) -> None:
         self._screen.query_one(InputBar).replace_trigger_text(trigger, replacement)

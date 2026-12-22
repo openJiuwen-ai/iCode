@@ -196,6 +196,7 @@ When the agent is idle, type `!` in an empty input field to open a shell in the 
 - **Files**: Type `@` to open the file picker and press **Enter** to insert the selected path. For names with spaces or special punctuation (such as `report (1).png`), choose from the list or quote it as `@"report (1).png"`.
 - **Images and long text**: Pasting or dropping an image inserts an **[Image #1]** tag; long pasted text folds into a **[Pasted text #1 …]** tag. Click an image or quote tag to preview it, click a pasted-text tag to edit it, or press **Ctrl+O** to edit the full message.
 - **Quotes and `/diff` comments**: Select conversation text to click **Quote** (inserts **[Quote #1]**) or **Copy**. In `/diff`, hover a line and click 💬 to write a line comment, then press **Enter** to add it to your input.
+- **Copy or cut tags**: Copying or cutting selected tags expands them into plain text (pasted text as the original text, quotes as Markdown block quotes, and images as `@path` mentions). In an SSH terminal, the expanded text is saved to the in-app clipboard, though writing to your local system clipboard is not guaranteed.
 - **Recover a sent message**: Press **Ctrl+Z** in the empty input box right after sending to restore the message with its tags.
 
 ### Read and copy replies

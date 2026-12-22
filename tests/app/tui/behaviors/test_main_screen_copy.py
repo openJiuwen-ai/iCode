@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from textual.app import App, ComposeResult
 from textual.errors import NoWidget
@@ -15,7 +17,9 @@ from textual.widget import Widget
 from textual.widgets import Static
 from textual.widgets.text_area import Selection as TextAreaSelection
 
+from chrys.app.tui import clipboard
 from chrys.app.tui.behaviors import right_click_copy
+from chrys.app.tui.behaviors.right_click_copy import CopyOutcome
 from chrys.app.tui.clipboard import wait_for_clipboard
 from chrys.app.tui.screens.main.copy_actions import parse_copy_arguments
 from chrys.app.tui.screens.main.screen import MainScreen
@@ -32,9 +36,11 @@ from chrys.app.tui.widgets.chat.renderers.sub_agent import SubAgentToolCall
 from chrys.app.tui.widgets.chat.tool_call import ToolGroup, is_tool_copy_excluded
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
 from chrys.app.tui.widgets.text_area import EnhancedTextArea
+from chrys.foundation import platform as platform_helpers
 from chrys.foundation.events.bus import EventBus
 from chrys.kernel import Content
 from tests.support.pilot_barrier import screen_is_settled
+from tests.support.toasts import shown_toasts
 from tests.support.tui_helpers import open_process_for, png_bytes
 from tests.support.waiting import wait_for
 
@@ -242,6 +248,45 @@ async def test_right_click_copies_chat_selection_then_clears_it(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
+async def test_action_copy_text_failure_keeps_selection_and_notifies_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(clipboard, "_clipboard_frontend", lambda: "terminal")
+    info = replace(platform_helpers.get_platform(), os_name="linux")
+    monkeypatch.setattr(platform_helpers, "get_platform", lambda: info)
+    app = _MainScreenApp()
+    async with app.run_test() as pilot:
+        screen = app.main_screen
+        panel = screen.query_one(ChatPanel)
+        text = "screen copy failure"
+        await panel.add_user_message(text)
+        await pilot.pause()
+        message = screen.query_one(UserMessage)
+        body = await _rendered_user_body(pilot, message)
+        selection = Selection(Offset(0, 0), Offset(len(text), 0))
+        screen.selections = {body: selection}
+        app._clipboard = "old value"
+
+        def reject_terminal(_text: str) -> None:
+            raise OSError("terminal unavailable")
+
+        def reject_host(_text: str) -> None:
+            raise OSError("host unavailable")
+
+        monkeypatch.setattr(app, "copy_to_clipboard", reject_terminal)
+        monkeypatch.setattr(clipboard, "clipboard_copy", reject_host)
+
+        screen.action_copy_text()
+        await pilot.pause()
+
+        assert screen.selections == {body: selection}
+        assert app.clipboard == "old value"
+        messages = [str(toast.message) for toast in shown_toasts(app)]
+        assert len(messages) == 1
+        assert "Could not copy" in messages[0]
+
+
+@pytest.mark.asyncio
 async def test_right_click_input_selection_wins_over_stale_chat_selection(monkeypatch: pytest.MonkeyPatch) -> None:
     app = _MainScreenApp()
     async with app.run_test() as pilot:
@@ -249,7 +294,7 @@ async def test_right_click_input_selection_wins_over_stale_chat_selection(monkey
         text_area_copy_calls: list[tuple[EnhancedTextArea, bool, str]] = []
         original_text_area_copy = right_click_copy.copy_text_area_or_screen_selection
 
-        def record_text_area_copy(text_area: EnhancedTextArea, *, clear: bool = False) -> bool:
+        def record_text_area_copy(text_area: EnhancedTextArea, *, clear: bool = False) -> CopyOutcome:
             text_area_copy_calls.append((text_area, clear, text_area.selected_text))
             return original_text_area_copy(text_area, clear=clear)
 
