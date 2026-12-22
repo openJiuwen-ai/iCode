@@ -101,6 +101,7 @@ from chrys.orchestration.workflows.agent_node_build import (
     build_acp_node,
     build_kernel_node,
 )
+from chrys.orchestration.workflows.loop_session import DetachedUsageSettlement
 from chrys.service.agent_middleware.events.hosted_tools import FinalSegment
 from chrys.service.context.compaction.strategy import CompactionRetrySnapshot
 from chrys.service.session.sub_agent_logs import SubAgentLogStats
@@ -339,10 +340,12 @@ class WorkflowAgentShell:
                 usage=self._last_usage_details,
                 origin=self.origin,
                 seed_item_id=self._seed_item_id,
-                archive=self._archive,
-                archive_attempt=self._archive_attempt,
-                agent_name=self._display_name,
-                context_tokens=self._stats.total_tokens,
+                usage_settlement=DetachedUsageSettlement(
+                    archive=self._archive,
+                    attempt=self._archive_attempt,
+                    agent_name=self._display_name,
+                    context_tokens=self._stats.total_tokens,
+                ),
             )
         return None
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import logging
 from collections.abc import Mapping
 from pathlib import Path
@@ -349,5 +350,143 @@ async def test_read_node_transcript_falls_back_to_session_meta_when_usage_summar
             read_node_usage(store.run_dir, "a@iter#1", 1)
         with pytest.raises(WorkflowStorageFailed):
             await archive.add_usage_tokens(1, 10)
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        {},
+        {"tool_call_count": -1, "total_usage_tokens": 150, "usage_unreported_attempts": 1},
+        {"tool_call_count": True, "total_usage_tokens": 150, "usage_unreported_attempts": 1},
+        {"tool_call_count": 3, "total_usage_tokens": "150", "usage_unreported_attempts": 1},
+        {"tool_call_count": 3, "total_usage_tokens": 150},
+    ],
+)
+async def test_read_node_transcript_falls_back_when_usage_summary_has_invalid_fields(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, bad_payload: dict[str, Any]
+) -> None:
+    """Valid JSON missing fields, with wrong types, or with negatives is rejected strictly and falls back on replay."""
+    store = WorkflowRunStore.open(
+        spec=RunSpec(manifest={}, environment={}, resolved_nodes=()),
+        input_text="go",
+        run_dir=tmp_path / "run",
+        header=header(),
+        source=b"",
+    )
+    archive = AgentNodeArchive(store, activation_id="a@iter#1", invocation_id="inv", profile_name="QA")
+    stats = SubAgentLogStats(tool_call_count=3, total_tokens=90, total_usage_tokens=150, usage_unreported_attempts=1)
+    try:
+        await archive.write(
+            attempt=1,
+            status="completed",
+            error="",
+            state={"messages": [Message("user", ["hi"]), Message("assistant", ["ok"])]},
+            acp_state=None,
+            stats=stats,
+        )
+        usage_path = node_value_path(store.run_dir, "a@iter#1", 1, NODE_RECORD_USAGE)
+        usage_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+
+        with caplog.at_level(logging.WARNING, logger="chrys.service.workflows.transcript"):
+            loaded = read_node_transcript(store.run_dir, "a@iter#1", 1)
+
+        assert loaded is not None
+        assert loaded.usage == NodeUsage(tool_calls=3, usage_tokens=150, unreported_attempts=1)
+        assert loaded.context_tokens == 90
+        assert any("a@iter#1" in record.message and "falling back" in record.message for record in caplog.records)
+
+        with pytest.raises(ValueError, match="usage record has invalid"):
+            read_node_usage(store.run_dir, "a@iter#1", 1)
+        with pytest.raises(WorkflowStorageFailed):
+            await archive.add_usage_tokens(1, 10)
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize(
+    "stale_payload",
+    [
+        {"tool_call_count": 3, "total_usage_tokens": 90, "usage_unreported_attempts": 1},
+        {"tool_call_count": 2, "total_usage_tokens": 150, "usage_unreported_attempts": 1},
+        {"tool_call_count": 3, "total_usage_tokens": 150, "usage_unreported_attempts": 0},
+    ],
+)
+async def test_read_node_transcript_falls_back_when_usage_summary_lags_session_meta(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, stale_payload: dict[str, int]
+) -> None:
+    """When NODE_RECORD_USAGE lags behind a newer session snapshot for the same attempt, replay falls back to meta."""
+    store = WorkflowRunStore.open(
+        spec=RunSpec(manifest={}, environment={}, resolved_nodes=()),
+        input_text="go",
+        run_dir=tmp_path / "run",
+        header=header(),
+        source=b"",
+    )
+    archive = AgentNodeArchive(store, activation_id="a@iter#1", invocation_id="inv", profile_name="QA")
+    stats = SubAgentLogStats(tool_call_count=3, total_tokens=90, total_usage_tokens=150, usage_unreported_attempts=1)
+    try:
+        await archive.write(
+            attempt=1,
+            status="completed",
+            error="",
+            state={"messages": [Message("user", ["hi"]), Message("assistant", ["ok"])]},
+            acp_state=None,
+            stats=stats,
+        )
+        usage_path = node_value_path(store.run_dir, "a@iter#1", 1, NODE_RECORD_USAGE)
+        usage_path.write_text(json.dumps(stale_payload), encoding="utf-8")
+
+        # Graph summary reader still reads only the small usage file directly.
+        assert read_node_usage(store.run_dir, "a@iter#1", 1) == NodeUsage(
+            tool_calls=stale_payload["tool_call_count"],
+            usage_tokens=stale_payload["total_usage_tokens"],
+            unreported_attempts=stale_payload["usage_unreported_attempts"],
+        )
+
+        with caplog.at_level(logging.WARNING, logger="chrys.service.workflows.transcript"):
+            loaded = read_node_transcript(store.run_dir, "a@iter#1", 1)
+
+        assert loaded is not None
+        assert loaded.usage == NodeUsage(tool_calls=3, usage_tokens=150, unreported_attempts=1)
+        assert loaded.context_tokens == 90
+        assert any("lags session metadata" in record.message for record in caplog.records)
+    finally:
+        await store.close()
+
+
+async def test_read_node_transcript_prefers_higher_usage_summary_after_rollback_accounting(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Post-attempt rollback usage updates make NODE_RECORD_USAGE higher than session.meta and must be adopted."""
+    store = WorkflowRunStore.open(
+        spec=RunSpec(manifest={}, environment={}, resolved_nodes=()),
+        input_text="go",
+        run_dir=tmp_path / "run",
+        header=header(),
+        source=b"",
+    )
+    archive = AgentNodeArchive(store, activation_id="a@iter#1", invocation_id="inv", profile_name="QA")
+    stats = SubAgentLogStats(tool_call_count=2, total_tokens=95, total_usage_tokens=120, usage_unreported_attempts=0)
+    try:
+        await archive.write(
+            attempt=1,
+            status="completed",
+            error="",
+            state={"messages": [Message("user", ["hi"]), Message("assistant", ["ok"])]},
+            acp_state=None,
+            stats=stats,
+        )
+        updated = await archive.add_usage_tokens(1, 18)
+        assert updated == NodeUsage(tool_calls=2, usage_tokens=138, unreported_attempts=0)
+
+        with caplog.at_level(logging.WARNING, logger="chrys.service.workflows.transcript"):
+            loaded = read_node_transcript(store.run_dir, "a@iter#1", 1)
+
+        assert loaded is not None
+        assert loaded.usage == NodeUsage(tool_calls=2, usage_tokens=138, unreported_attempts=0)
+        assert loaded.context_tokens == 95
+        assert caplog.records == []
     finally:
         await store.close()

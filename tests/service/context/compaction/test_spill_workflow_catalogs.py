@@ -388,7 +388,7 @@ def test_rollback_spill_records_keeps_quota_charged_until_failed_unlink_succeeds
         tmp_path,
         quota,
         directory_prefix=wf_dir.parent,
-        keep_record_keys=(),
+        after_commit_seq=0,
     )
     # Failed unlink: record is hidden from live catalog/pointers, NOT reported removed, and bytes stay charged!
     assert removed == ()
@@ -405,7 +405,7 @@ def test_rollback_spill_records_keeps_quota_charged_until_failed_unlink_succeeds
         tmp_path,
         quota,
         directory_prefix=wf_dir.parent,
-        keep_record_keys=(),
+        after_commit_seq=0,
     )
     assert not file_path.exists()
     assert quota.spent_bytes == 0
@@ -465,7 +465,7 @@ def test_write_spill_batch_drains_pending_unlinks_without_double_reserving_tight
         root,
         quota,
         directory_prefix=wf_dir_1.parent,
-        keep_record_keys=(),
+        after_commit_seq=0,
     )
     assert removed == ()
     assert quota.pending_unlink_paths() == (first.entries[0].relative_path,)
@@ -614,6 +614,7 @@ def test_spill_quota_catalog_root_index_matches_full_scan_across_writes_reclaims
         round_number=1,
         session_id="s-idx",
     )
+    node_a_checkpoint_seq = quota.commit_sequence()
     res_b1 = write_spill_batch(
         tmp_path,
         quota,
@@ -656,10 +657,8 @@ def test_spill_quota_catalog_root_index_matches_full_scan_across_writes_reclaims
     assert quota.live_record_count(directory_prefix=node_b_dir, excluded_relative_paths=(a2_path,)) == 1
     assert quota.live_record_count(directory_prefix=root_dir, excluded_relative_paths=(main_path,)) == 0
 
-    # Rollback removes only the rolled-back record from both the catalog-root index and global mirror.
-    first_record = quota.catalog_records_under(node_a_dir)[0]
-    keep_keys = frozenset({(first_record.record_id, first_record.relative_path)})
-    rollback_spill_records(tmp_path, quota, directory_prefix=node_a_dir, keep_record_keys=keep_keys)
+    # Rollback removes only the post-checkpoint record under node_a, leaving pre-checkpoint a1 and sibling b1 intact.
+    rollback_spill_records(tmp_path, quota, directory_prefix=node_a_dir, after_commit_seq=node_a_checkpoint_seq)
     assert [r.relative_path for r in quota.catalog_records_under(node_a_dir)] == [a1_path]
     assert quota.live_record_count(directory_prefix=node_a_dir) == 1
     assert [r.relative_path for r in quota.live_catalog_records()] == [main_path, a1_path, b1_path]
@@ -707,7 +706,7 @@ def test_rollback_spill_records_tolerates_projection_io_error_and_fsyncs_directo
     monkeypatch.setattr(spill_module, "_rebuild_manifest_projections", _boom)
     monkeypatch.setattr(spill_module, "_fsync_directory_chains", _spy_fsync)
 
-    removed = rollback_spill_records(tmp_path, quota, directory_prefix=node_dir, keep_record_keys=frozenset())
+    removed = rollback_spill_records(tmp_path, quota, directory_prefix=node_dir, after_commit_seq=0)
     assert removed == (record_rel,)
     assert not (tmp_path / record_rel).exists()
     assert quota.live_record_count(directory_prefix=node_dir) == 0
@@ -765,7 +764,7 @@ def test_incremental_scoped_catalog_projections_do_not_scan_full_session_catalog
     )
     assert not (tmp_path / sub_dir.parent / "catalog.jsonl").exists()
 
-    rollback_spill_records(tmp_path, quota, directory_prefix=wf_dir.parent, keep_record_keys=frozenset())
+    rollback_spill_records(tmp_path, quota, directory_prefix=wf_dir.parent, after_commit_seq=0)
     assert not (tmp_path / wf_dir.parent / "catalog.jsonl").exists()
 
 
@@ -859,9 +858,9 @@ def test_rollback_spill_records_removes_reused_record_id_at_new_path_after_evict
     assert res_a.entries[0].record_id == "aaaaaaaa"
     assert res_k.entries[0].record_id == "bbbbbbbb"
 
-    # Snapshot pre-checkpoint (record_id, relative_path) keys, as LoopNodeSession.acquire() does.
-    keep_keys = frozenset((r.record_id, r.relative_path) for r in quota.catalog_records_under(node_dir))
-    assert len(keep_keys) == 2
+    # Capture the O(1) monotonic commit sequence, as LoopNodeSession.acquire() does.
+    checkpoint_seq = quota.commit_sequence()
+    assert checkpoint_seq == 2
 
     # First post-checkpoint write C evicts A (oldest FIFO), freeing 'aaaaaaaa' from the live catalog.
     res_c = write_spill_batch(
@@ -896,7 +895,7 @@ def test_rollback_spill_records_removes_reused_record_id_at_new_path_after_evict
     assert (root / path_k).is_file()
 
     # Rollback must delete C and B (despite B reusing A's record_id) while keeping pre-checkpoint K intact.
-    removed = rollback_spill_records(root, quota, directory_prefix=node_dir, keep_record_keys=keep_keys)
+    removed = rollback_spill_records(root, quota, directory_prefix=node_dir, after_commit_seq=checkpoint_seq)
     assert removed == (path_c, path_b)
     assert not (root / path_c).exists()
     assert not (root / path_b).exists()
@@ -954,7 +953,7 @@ def test_rollback_spill_records_rebuilds_projections_and_fsyncs_when_later_tombs
     monkeypatch.setattr(spill_module, "_fsync_directory_chains", _spy_fsync)
 
     with pytest.raises(OSError, match="disk full on second tombstone"):
-        rollback_spill_records(tmp_path, quota, directory_prefix=node_dir, keep_record_keys=frozenset())
+        rollback_spill_records(tmp_path, quota, directory_prefix=node_dir, after_commit_seq=0)
 
     # First record was deleted; its projection and directory durability must still be flushed in finally.
     assert not (tmp_path / path1).exists()
@@ -963,3 +962,31 @@ def test_rollback_spill_records_rebuilds_projections_and_fsyncs_when_later_tombs
     assert Path(path1).name not in manifest_text
     assert Path(path2).name in manifest_text
     assert fsynced and (tmp_path / turn_dir) in fsynced[0] and (tmp_path / node_dir) in fsynced[0]
+
+
+def test_commit_sequence_stays_monotonic_across_disable_and_reinitialize(tmp_path: Path) -> None:
+    """SpillQuota commit sequences stay monotonic even after disable_storage() and re-reconciliation."""
+    quota = SpillQuota()
+    turn_dir = workflow_dropped_turn_relative_path("run-seq", "coder", 1, scope_id="s1")
+    node_dir = turn_dir.parent
+
+    assert quota.commit_sequence() == 0
+    write_spill_batch(
+        tmp_path,
+        quota,
+        [_tool_group("s1", [("s1", "read_file", {"path": "a.txt"}, "A" * 300, None)])],
+        record_dir=turn_dir,
+        absolute_turn=1,
+        round_number=1,
+        session_id="s-seq",
+    )
+    seq_after_first = quota.commit_sequence()
+    assert seq_after_first == 1
+
+    quota.disable_storage()
+    assert quota.commit_sequence() == seq_after_first
+
+    reconcile_spill_storage(tmp_path, quota)
+    assert quota.commit_sequence() > seq_after_first
+    assert len(quota.catalog_records_under(node_dir, after_commit_seq=seq_after_first)) == 1
+    assert quota.catalog_records_under(node_dir, after_commit_seq=quota.commit_sequence()) == ()

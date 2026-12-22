@@ -48,7 +48,7 @@ from chrys.orchestration.invoker.contracts import AbortCause
 from chrys.orchestration.workflows.agent_archive import AgentNodeArchive
 from chrys.orchestration.workflows.agent_node import WorkflowAgentShell
 from chrys.orchestration.workflows.agent_node_build import AgentNodeResources
-from chrys.orchestration.workflows.loop_session import LoopNodeSession, StagedLoopCommit
+from chrys.orchestration.workflows.loop_session import LoopErrorCollector, LoopNodeSession, StagedLoopCommit
 from chrys.orchestration.workflows.worker_client import (
     AskUnavailable,
     AttemptTimeout,
@@ -214,28 +214,6 @@ class _LoopState:
         self.pending_commits = []
         for staged in pending:
             staged.discard()
-
-
-class _LoopErrorCollector:
-    """Retain the highest-priority loop failure (preferring WorkflowStorageFailed) and log secondary ones."""
-
-    __slots__ = ("_log_secondary", "first_error", "first_label")
-
-    def __init__(self, log_secondary: Callable[[str, Exception], object]) -> None:
-        self._log_secondary = log_secondary
-        self.first_error: Exception | None = None
-        self.first_label = ""
-
-    def capture(self, exc: Exception, label: str) -> None:
-        if self.first_error is None:
-            self.first_error = exc
-            self.first_label = label
-        elif isinstance(exc, WorkflowStorageFailed) and not isinstance(self.first_error, WorkflowStorageFailed):
-            self._log_secondary(self.first_label, self.first_error)
-            self.first_error = exc
-            self.first_label = label
-        else:
-            self._log_secondary(label, exc)
 
 
 class WorkflowRunner:
@@ -573,7 +551,7 @@ class WorkflowRunner:
             kind == KIND_LOOP
             and failure is not None
             and failure.error_class is ErrorClass.LOOP_NO_VALUE
-            and decision.state in (ActivationState.AWAITING_RETRY, ActivationState.RETRYING)
+            and decision.state is ActivationState.AWAITING_RETRY
         ):
             # Bind the per-loop rollback task BEFORE publishing awaiting_retry so an
             # inline retry subscriber yielding on the event bus can never bypass it.
@@ -869,8 +847,6 @@ class WorkflowRunner:
 
     async def _backoff(self, decision: ScheduleRetry) -> None:
         await asyncio.sleep(decision.backoff)
-        if not await self._await_loop_rollback(decision.ref.activation_id):
-            return
         await self._feed(lambda: self._scheduler.backoff_elapsed(decision.ref))
 
     async def _deadline(self, timeout: float) -> None:
@@ -1100,7 +1076,7 @@ class WorkflowRunner:
         prior: asyncio.Task[None] | None,
     ) -> None:
         _RUNNER_ROLLBACK.set(self)
-        errors = _LoopErrorCollector(
+        errors = LoopErrorCollector(
             lambda label, exc: self._log_exception(
                 logging.WARNING,
                 "workflow run %s: loop %s secondary rollback error (%s)",
@@ -1189,8 +1165,8 @@ class WorkflowRunner:
             )
             self._unexpected_failure(summary)
 
-    async def _close_loop_state_sessions(self, state: _LoopState, *, report_immediately: bool) -> _LoopErrorCollector:
-        errors = _LoopErrorCollector(
+    async def _close_loop_state_sessions(self, state: _LoopState, *, report_immediately: bool) -> LoopErrorCollector:
+        errors = LoopErrorCollector(
             lambda node_id, exc: self._log_exception(
                 logging.WARNING,
                 "workflow run %s: loop session %s did not close cleanly",

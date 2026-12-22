@@ -12,7 +12,7 @@ import logging
 import os
 import re
 import threading
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -178,7 +178,8 @@ class SpillQuota:
         self._catalog_record_id_by_path: dict[str, str] = {}
         self._live_catalog_records_by_directory: dict[str, dict[str, CatalogRecord]] = {}
         self._live_catalog_records_by_catalog_root: dict[str, dict[str, CatalogRecord]] = {}
-        self._live_record_count = 0
+        self._commit_seq_by_path: dict[str, int] = {}
+        self._next_commit_seq = 0
         self._root_catalog_live_record_count = 0
         self._pending_unlink_bytes_by_path: dict[str, int] = {}
         self._storage_available = True
@@ -403,18 +404,39 @@ class SpillQuota:
         with self._lock:
             return tuple(self._live_catalog_records_by_id.values())
 
-    def catalog_records_under(self, directory_prefix: Path) -> tuple[CatalogRecord, ...]:
-        """Return ordered live catalog records stored beneath *directory_prefix*."""
+    def commit_sequence(self) -> int:
+        """Return the monotonic commit sequence for O(1) rollback checkpoints."""
+        with self._lock:
+            return self._next_commit_seq
+
+    def catalog_records_under(
+        self, directory_prefix: Path, *, after_commit_seq: int | None = None
+    ) -> tuple[CatalogRecord, ...]:
+        """Return ordered live catalog records stored beneath *directory_prefix*.
+
+        When *after_commit_seq* is set, only records committed strictly after
+        that sequence number are returned.
+        """
         root_key = directory_prefix.as_posix().rstrip("/")
         if _is_indexed_catalog_root(directory_prefix):
             with self._lock:
-                return tuple(self._live_catalog_records_by_catalog_root.get(root_key, {}).values())
+                records = tuple(self._live_catalog_records_by_catalog_root.get(root_key, {}).values())
+                if after_commit_seq is None:
+                    return records
+                return tuple(
+                    record
+                    for record in records
+                    if self._commit_seq_by_path.get(record.relative_path, 0) > after_commit_seq
+                )
         prefix = f"{root_key}/"
         with self._lock:
             return tuple(
                 record
                 for record in self._live_catalog_records_by_id.values()
                 if record.relative_path.startswith(prefix)
+                and (
+                    after_commit_seq is None or self._commit_seq_by_path.get(record.relative_path, 0) > after_commit_seq
+                )
             )
 
     def catalog_records_for_directories(self, relative_dirs: Iterable[Path]) -> tuple[CatalogRecord, ...]:
@@ -445,7 +467,7 @@ class SpillQuota:
         self._catalog_record_id_by_path.clear()
         self._live_catalog_records_by_directory.clear()
         self._live_catalog_records_by_catalog_root.clear()
-        self._live_record_count = 0
+        self._commit_seq_by_path.clear()
         self._root_catalog_live_record_count = 0
         self._pending_unlink_bytes_by_path.clear()
 
@@ -456,11 +478,12 @@ class SpillQuota:
             self._live_record_counts_by_catalog_root[catalog_root] = (
                 self._live_record_counts_by_catalog_root.get(catalog_root, 0) + count
             )
-        self._live_record_count += count
         if not _is_isolated_workflow_record_path(relative_path):
             self._root_catalog_live_record_count += count
 
     def _index_catalog_record(self, record: CatalogRecord) -> None:
+        self._next_commit_seq += 1
+        self._commit_seq_by_path[record.relative_path] = self._next_commit_seq
         self._live_catalog_records_by_id[record.record_id] = record
         self._catalog_record_id_by_path[record.relative_path] = record.record_id
         directory = Path(record.relative_path).parent.as_posix()
@@ -473,7 +496,6 @@ class SpillQuota:
         count = self._live_record_counts_by_path.get(relative_path, 0)
         if not count:
             return None
-        self._live_record_count -= 1
         if not _is_isolated_workflow_record_path(relative_path):
             self._root_catalog_live_record_count -= 1
         if count <= 1:
@@ -490,6 +512,7 @@ class SpillQuota:
         return catalog_root
 
     def _unindex_catalog_record(self, relative_path: str, catalog_root: str | None) -> None:
+        self._commit_seq_by_path.pop(relative_path, None)
         record_id = self._catalog_record_id_by_path.pop(relative_path, None)
         if record_id is None:
             return
@@ -854,7 +877,7 @@ def write_spill_batch(
                     live_records=quota.catalog_records_for_directories(dirty_projection_dirs),
                     relative_dirs=dirty_projection_dirs,
                 )
-                _rebuild_scoped_catalog_projections(
+                _sync_workflow_catalog_projections(
                     root,
                     quota=quota,
                     relative_dirs=dirty_projection_dirs,
@@ -1120,7 +1143,7 @@ def reconcile_spill_storage(session_root: Path, quota: SpillQuota) -> SpillRecon
         )
         try:
             _rebuild_manifest_projections(root, live_records=live)
-            _rebuild_scoped_catalog_projections(root, quota=quota, live_records=live)
+            _reconcile_workflow_catalog_projections(root, live_records=live)
         except OSError, RuntimeError:
             # The append-only catalog and records are authoritative. A stale
             # convenience projection must not prevent session hydration.
@@ -1528,26 +1551,24 @@ def rollback_spill_records(
     quota: SpillQuota,
     *,
     directory_prefix: Path,
-    keep_record_keys: Collection[tuple[str, str]],
+    after_commit_seq: int,
 ) -> tuple[str, ...]:
-    """Tombstone and remove spill records created beneath *directory_prefix* after a checkpoint.
+    """Tombstone and remove spill records committed beneath *directory_prefix* after *after_commit_seq*.
 
-    *keep_record_keys* identifies pre-checkpoint records by ``(record_id, relative_path)`` so an
-    evicted record's short ID reused by a post-checkpoint write at another path is still rolled back.
+    Using the quota's monotonic commit sequence keeps checkpoints O(1) while
+    still rolling back post-checkpoint writes that reuse an evicted short ID or
+    path, without touching records outside *directory_prefix*.
     """
+    if after_commit_seq < 0:
+        raise ValueError("after_commit_seq must be non-negative")
     root = session_root.resolve()
     if not _dropped_directory_within_root(root, directory_prefix):
         return ()
-    keep = set(keep_record_keys)
     removed_paths: list[str] = []
     affected_dirs: set[Path] = set()
     with quota.catalog_lock:
         _drain_pending_unlinks(root, quota)
-        targets = [
-            record
-            for record in quota.catalog_records_under(directory_prefix)
-            if (record.record_id, record.relative_path) not in keep
-        ]
+        targets = quota.catalog_records_under(directory_prefix, after_commit_seq=after_commit_seq)
         if not targets:
             return ()
         try:
@@ -1587,7 +1608,7 @@ def rollback_spill_records(
                         live_records=quota.catalog_records_for_directories(affected_dirs),
                         relative_dirs=affected_dirs,
                     )
-                    _rebuild_scoped_catalog_projections(root, quota=quota, relative_dirs=affected_dirs)
+                    _sync_workflow_catalog_projections(root, quota=quota, relative_dirs=affected_dirs)
                 except OSError, RuntimeError:
                     # Authoritative tombstones and quota updates already landed; convenience
                     # projection I/O failures must not abort activation rollback.
@@ -1892,77 +1913,79 @@ def _rebuild_manifest_projections(
         atomic_write_text(directory / MANIFEST_FILE_NAME, "\n".join(lines))
 
 
-def _rebuild_scoped_catalog_projections(
+def _write_workflow_catalog(catalog_path: Path, records: Sequence[CatalogRecord]) -> None:
+    catalog_path.parent.mkdir(parents=True, exist_ok=True)
+    body = "".join(
+        json.dumps(record.to_catalog_line(), ensure_ascii=False, sort_keys=True) + "\n" for record in records
+    )
+    atomic_write_text(catalog_path, body)
+
+
+def _sync_workflow_catalog_projections(
     root: Path,
     *,
     quota: SpillQuota,
-    relative_dirs: Iterable[Path] | None = None,
-    live_records: Sequence[CatalogRecord] | None = None,
+    relative_dirs: Iterable[Path],
 ) -> None:
-    """Reconcile or remove isolated ``catalog.jsonl`` files for workflow dropped roots.
+    """Incrementally maintain workflow ``catalog.jsonl`` files for touched directories in O(1) when live.
 
-    Workflow dropped roots own their own authoritative ``catalog.jsonl`` (kept live
-    and unlinked when empty); sub-agent records remain solely in the session root
-    catalog alongside their per-turn ``manifest.md`` files.
+    Authoritative workflow catalogs already receive append-only lines and
+    tombstones during write/eviction; incremental batches only remove empty
+    catalogs or recreate missing ones without scanning unrelated directories.
     """
-    records_by_root: dict[Path, list[CatalogRecord]] | None = None
-    if relative_dirs is not None:
-        workflow_roots = {
-            relative_dir.parent for relative_dir in relative_dirs if _is_workflow_dropped_root(relative_dir.parent)
-        }
-        if not workflow_roots:
-            return
-        if live_records is not None:
-            records_by_root = {}
-            for record in live_records:
-                dropped_root = Path(record.relative_path).parent.parent
-                if dropped_root in workflow_roots:
-                    records_by_root.setdefault(dropped_root, []).append(record)
-    else:
-        source = quota.live_catalog_records() if live_records is None else live_records
-        records_by_root = {}
-        for record in source:
-            dropped_root = Path(record.relative_path).parent.parent
-            if _is_workflow_dropped_root(dropped_root):
-                records_by_root.setdefault(dropped_root, []).append(record)
-        workflow_roots = set(records_by_root)
-        workflows_dir = root / COMPACTIONS_DIR_NAME / WORKFLOWS_DIR_NAME
-        if workflows_dir.is_dir():
-            for path in workflows_dir.rglob(CATALOG_FILE_NAME):
-                try:
-                    dropped_root = path.parent.relative_to(root)
-                except ValueError:
-                    continue
-                if _is_workflow_dropped_root(dropped_root):
-                    workflow_roots.add(dropped_root)
-
+    workflow_roots = {
+        relative_dir.parent for relative_dir in relative_dirs if _is_workflow_dropped_root(relative_dir.parent)
+    }
     for dropped_root in sorted(workflow_roots, key=lambda path: path.as_posix()):
         if not _dropped_directory_within_root(root, dropped_root):
             continue
-        catalog_rel = dropped_root / CATALOG_FILE_NAME
-        catalog_path = _validated_catalog_path(root, relative_path=catalog_rel)
-        if records_by_root is None:
-            if catalog_path.is_file() and quota.live_record_count(directory_prefix=dropped_root) > 0:
-                # Authoritative workflow catalogs already received append-only lines
-                # and tombstones during write/eviction; leave live ones untouched on
-                # incremental batches in O(1) without scanning other catalog roots.
-                continue
-            records: Sequence[CatalogRecord] = quota.catalog_records_under(dropped_root)
+        catalog_path = _validated_catalog_path(root, relative_path=dropped_root / CATALOG_FILE_NAME)
+        if quota.live_record_count(directory_prefix=dropped_root) == 0:
+            catalog_path.unlink(missing_ok=True)
+            continue
+        if catalog_path.is_file():
+            continue
+        records = quota.catalog_records_under(dropped_root)
+        if records:
+            _write_workflow_catalog(catalog_path, records)
         else:
-            records = records_by_root.get(dropped_root, ())
+            catalog_path.unlink(missing_ok=True)
+
+
+def _reconcile_workflow_catalog_projections(
+    root: Path,
+    *,
+    live_records: Sequence[CatalogRecord],
+) -> None:
+    """Reconcile all workflow ``catalog.jsonl`` files during full session hydration and recovery.
+
+    Sub-agent records remain solely in the session root catalog alongside their
+    per-turn ``manifest.md`` files.
+    """
+    records_by_root: dict[Path, list[CatalogRecord]] = {}
+    for record in live_records:
+        dropped_root = Path(record.relative_path).parent.parent
+        if _is_workflow_dropped_root(dropped_root):
+            records_by_root.setdefault(dropped_root, []).append(record)
+    workflow_roots = set(records_by_root)
+    workflows_dir = root / COMPACTIONS_DIR_NAME / WORKFLOWS_DIR_NAME
+    if workflows_dir.is_dir():
+        for path in workflows_dir.rglob(CATALOG_FILE_NAME):
+            try:
+                dropped_root = path.parent.relative_to(root)
+            except ValueError:
+                continue
+            if _is_workflow_dropped_root(dropped_root):
+                workflow_roots.add(dropped_root)
+    for dropped_root in sorted(workflow_roots, key=lambda path: path.as_posix()):
+        if not _dropped_directory_within_root(root, dropped_root):
+            continue
+        catalog_path = _validated_catalog_path(root, relative_path=dropped_root / CATALOG_FILE_NAME)
+        records = records_by_root.get(dropped_root, ())
         if not records:
             catalog_path.unlink(missing_ok=True)
             continue
-        if relative_dirs is not None and catalog_path.is_file():
-            # Authoritative workflow catalogs already received append-only lines
-            # and tombstones during write/eviction; leave live ones untouched on
-            # incremental batches unless cleaned empty above.
-            continue
-        catalog_path.parent.mkdir(parents=True, exist_ok=True)
-        body = "".join(
-            json.dumps(record.to_catalog_line(), ensure_ascii=False, sort_keys=True) + "\n" for record in records
-        )
-        atomic_write_text(catalog_path, body)
+        _write_workflow_catalog(catalog_path, records)
 
 
 def _policy_entries(

@@ -28,7 +28,7 @@ from chrys.service.workflows.store import (
     node_value_path,
     read_json_object,
 )
-from chrys.service.workflows.transcript import NodeUsage
+from chrys.service.workflows.transcript import NodeUsage, parse_node_usage_payload
 
 logger = logging.getLogger(__name__)
 
@@ -124,19 +124,23 @@ class AgentNodeArchive:
     def _add_usage_tokens_sync(self, attempt: int, delta_tokens: int) -> NodeUsage:
         path = node_value_path(self._store.run_dir, self._activation_id, attempt, NODE_RECORD_USAGE)
         payload = read_json_object(path, node_record_limit(NODE_RECORD_USAGE))
-        counters: dict[str, int] = {}
-        for key in ("tool_call_count", "total_usage_tokens", "usage_unreported_attempts"):
-            raw = payload.get(key)
-            if type(raw) is not int or raw < 0:
-                raise ValueError(f"Workflow node usage record has invalid {key!r}")
-            counters[key] = raw
-        counters["total_usage_tokens"] += delta_tokens
-        self._store.write_node_value(self._activation_id, attempt, NODE_RECORD_USAGE, counters)
-        return NodeUsage(
-            tool_calls=counters["tool_call_count"],
-            usage_tokens=counters["total_usage_tokens"],
-            unreported_attempts=counters["usage_unreported_attempts"],
+        current = parse_node_usage_payload(payload)
+        updated = NodeUsage(
+            tool_calls=current.tool_calls,
+            usage_tokens=current.usage_tokens + delta_tokens,
+            unreported_attempts=current.unreported_attempts,
         )
+        self._store.write_node_value(
+            self._activation_id,
+            attempt,
+            NODE_RECORD_USAGE,
+            {
+                "tool_call_count": updated.tool_calls,
+                "total_usage_tokens": updated.usage_tokens,
+                "usage_unreported_attempts": updated.unreported_attempts,
+            },
+        )
+        return updated
 
     async def _write_record(self, attempt: int, envelope: dict[str, Any]) -> None:
         await asyncio.to_thread(self._write_snapshot, attempt, envelope)

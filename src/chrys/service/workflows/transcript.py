@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import errno
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,15 @@ class NodeUsage:
     unreported_attempts: int = 0
 
 
+def parse_node_usage_payload(payload: Mapping[str, Any]) -> NodeUsage:
+    """Validate and parse a persisted ``NODE_RECORD_USAGE`` mapping strictly."""
+    return NodeUsage(
+        tool_calls=_strict_counter(payload, "tool_call_count"),
+        usage_tokens=_strict_counter(payload, "total_usage_tokens"),
+        unreported_attempts=_strict_counter(payload, "usage_unreported_attempts"),
+    )
+
+
 def read_node_usage(run_dir: Path, activation_id: str, attempt: int) -> NodeUsage | None:
     """Read the small graph summary without deserializing the agent history."""
     path = node_value_path(run_dir, activation_id, attempt, NODE_RECORD_USAGE)
@@ -41,11 +51,7 @@ def read_node_usage(run_dir: Path, activation_id: str, attempt: int) -> NodeUsag
         if exc.errno in (errno.ENOENT, errno.ENOTDIR):
             return None
         raise
-    return NodeUsage(
-        _counter(payload, "tool_call_count"),
-        _counter(payload, "total_usage_tokens"),
-        _counter(payload, "usage_unreported_attempts"),
-    )
+    return parse_node_usage_payload(payload)
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +111,11 @@ def read_node_transcript(run_dir: Path, activation_id: str, attempt: int) -> Nod
     context_mode = raw_context_mode if isinstance(raw_context_mode, str) and raw_context_mode else "isolated"
     raw_inherited = meta.get("inherited_from_activation")
     inherited_from_activation = raw_inherited if isinstance(raw_inherited, str) else ""
+    meta_usage = NodeUsage(
+        _counter(meta, "tool_call_count"),
+        _counter(meta, "total_usage_tokens"),
+        _counter(meta, "usage_unreported_attempts"),
+    )
     try:
         summary_usage = read_node_usage(run_dir, activation_id, attempt)
     except OSError, ValueError:
@@ -115,15 +126,16 @@ def read_node_transcript(run_dir: Path, activation_id: str, attempt: int) -> Nod
             exc_info=True,
         )
         summary_usage = None
-    usage = (
-        summary_usage
-        if summary_usage is not None
-        else NodeUsage(
-            _counter(meta, "tool_call_count"),
-            _counter(meta, "total_usage_tokens"),
-            _counter(meta, "usage_unreported_attempts"),
+    if summary_usage is not None and _usage_lags(summary_usage, meta_usage):
+        logger.warning(
+            "Workflow node usage summary for %s attempt %s lags session metadata (%s < %s); falling back to session metadata",
+            activation_id,
+            attempt,
+            summary_usage,
+            meta_usage,
         )
-    )
+        summary_usage = None
+    usage = summary_usage if summary_usage is not None else meta_usage
     return NodeTranscript(
         replay=replay,
         status=str(meta.get("status", "")),
@@ -133,6 +145,21 @@ def read_node_transcript(run_dir: Path, activation_id: str, attempt: int) -> Nod
         context_mode=context_mode,
         turn_index=turn_index,
         inherited_from_activation=inherited_from_activation,
+    )
+
+
+def _strict_counter(payload: Mapping[str, Any], key: str) -> int:
+    raw = payload.get(key)
+    if type(raw) is not int or raw < 0:
+        raise ValueError(f"Workflow node usage record has invalid {key!r}")
+    return raw
+
+
+def _usage_lags(summary: NodeUsage, baseline: NodeUsage) -> bool:
+    return (
+        summary.tool_calls < baseline.tool_calls
+        or summary.usage_tokens < baseline.usage_tokens
+        or summary.unreported_attempts < baseline.unreported_attempts
     )
 
 

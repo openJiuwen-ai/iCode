@@ -3572,12 +3572,24 @@
       ]
     },
     "chrys.orchestration.workflows.loop_session": {
-      "LoopActivationCheckpoint._run_async_rollback": [
-        ["thread_pool", "await asyncio.to_thread(rollback_spill_records, self.resources.session_dir, self.resources.spill_quota, directory_prefix=self.parts.spill_record_dir, keep_record_keys=self.spill_record_keys)", "unresolved"],
+      "LoopActivationCheckpoint._publish_rollback_progress": [
+        ["awaitable", "await self.resources.bus.publish(InvocationProgress(origin=origin, agent_name=usage_settlement.agent_name, tool_call_count=updated_usage.tool_calls, total_tokens=usage_settlement.context_tokens, total_usage_tokens=updated_usage.usage_tokens, usage_unreported_attempts=updated_usage.unreported_attempts, session_id=self.resources.session_id or None))", "unresolved"]
+      ],
+      "LoopActivationCheckpoint._record_detached_usage": [
+        ["awaitable", "await usage_settlement.archive.add_usage_tokens(usage_settlement.attempt, delta_tokens)", "unresolved"]
+      ],
+      "LoopActivationCheckpoint._rollback_extensions": [
         ["awaitable", "await scope.rollback_activation(origin, inputs=(seed_item_id,))", "unresolved"],
         ["awaitable", "await self.resources.usage_publisher.drain()", "unresolved"],
-        ["awaitable", "await archive.add_usage_tokens(archive_attempt, delta_tokens)", "unresolved"],
-        ["awaitable", "await self.resources.bus.publish(InvocationProgress(origin=origin, agent_name=agent_name, tool_call_count=updated_usage.tool_calls, total_tokens=context_tokens, total_usage_tokens=updated_usage.usage_tokens, usage_unreported_attempts=updated_usage.unreported_attempts, session_id=self.resources.session_id or None))", "unresolved"]
+        ["wrapper", "await self._record_detached_usage(usage_settlement, errors)", "unresolved", "chrys.orchestration.workflows.loop_session.LoopActivationCheckpoint._record_detached_usage"],
+        ["wrapper", "await self._publish_rollback_progress(origin, usage_settlement, updated_usage)", "unresolved", "chrys.orchestration.workflows.loop_session.LoopActivationCheckpoint._publish_rollback_progress"]
+      ],
+      "LoopActivationCheckpoint._rollback_spills": [
+        ["thread_pool", "await asyncio.to_thread(rollback_spill_records, self.resources.session_dir, self.resources.spill_quota, directory_prefix=self.parts.spill_record_dir, after_commit_seq=self.spill_checkpoint_seq)", "unresolved"]
+      ],
+      "LoopActivationCheckpoint._run_async_rollback": [
+        ["wrapper", "await self._rollback_spills(errors)", "unresolved", "chrys.orchestration.workflows.loop_session.LoopActivationCheckpoint._rollback_spills"],
+        ["wrapper", "await self._rollback_extensions(origin, seed_item_id=seed_item_id, usage_settlement=usage_settlement, errors=errors)", "unresolved", "chrys.orchestration.workflows.loop_session.LoopActivationCheckpoint._rollback_extensions"]
       ],
       "LoopActivationCheckpoint.drain_rollback": [
         ["wrapper", "await finish_close(task)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
@@ -3608,7 +3620,7 @@
         ["wrapper", "await finish_close(self._close_task)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "StagedLoopCommit.rollback": [
-        ["awaitable", "await self.checkpoint.rollback(self.origin, seed_item_id=self.seed_item_id, archive=self.archive, archive_attempt=self.archive_attempt, agent_name=self.agent_name, context_tokens=self.context_tokens)", "unresolved"]
+        ["awaitable", "await self.checkpoint.rollback(self.origin, seed_item_id=self.seed_item_id, usage_settlement=self.usage_settlement)", "unresolved"]
       ],
       "_ActivePassRouter.begin": [
         ["awaitable", "await callbacks.observer.begin(request, resources)", "unresolved"]
@@ -3720,7 +3732,6 @@
       ],
       "WorkflowRunner._backoff": [
         ["sleep", "await asyncio.sleep(decision.backoff)", "unresolved"],
-        ["wrapper", "await self._await_loop_rollback(decision.ref.activation_id)", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._await_loop_rollback"],
         ["wrapper", "await self._feed(lambda: self._scheduler.backoff_elapsed(decision.ref))", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._feed"]
       ],
       "WorkflowRunner._close_loop_sessions": [
