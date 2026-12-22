@@ -76,7 +76,20 @@ def test_list_redirect_belongs_to_final_command(operator, left, gap):
     assert all(end <= len(left) for _, end in analysis.command_suffixes[:-1])
 
 
-@pytest.mark.parametrize("prefix", ["true && ", "false || ", "true &&\n  ", "false || # check\n  "])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "true && ",
+        "false || ",
+        "true &&\n  ",
+        "false || # check\n  ",
+        "printf hello | ",
+        "printf hello |& ",
+        "printf hello | # check\n  ",
+        "printf hello | tr a b | ",
+        "true && printf hello | ",
+    ],
+)
 @pytest.mark.parametrize(
     ("suffix", "expected"),
     [
@@ -89,10 +102,11 @@ def test_list_redirect_belongs_to_final_command(operator, left, gap):
         ('>log "$arg"', None),
     ],
 )
-def test_shadow_exact_match_for_final_list_command(prefix, suffix, expected):
+def test_shadow_exact_match_for_final_command(prefix, suffix, expected):
     command = f"{prefix}cat {suffix}"
-    first, last = analyze(command).executable_nodes
-    assert first.argv == (prefix.split()[0],)
+    *before, last = analyze(command).executable_nodes
+    assert before[0].argv == (("printf", "hello") if prefix.startswith("printf") else (prefix.split()[0],))
+    assert tuple(before) == analyze(prefix + "cat").executable_nodes[:-1]
     assert last.argv == expected
     rules = tuple(
         Rule(" ".join(argv), Matcher("argv_exact", argv))
@@ -102,6 +116,36 @@ def test_shadow_exact_match_for_final_list_command(prefix, suffix, expected):
     assert result.route is result.policy_candidate is Route.DEFER
     matches = (CommandMatch(last.source_span, (" ".join(expected),)),) if expected else ()
     assert result.matches == matches
+
+
+@pytest.mark.parametrize("prefix", ["! ", "printf hello | ", "true && ! "])
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("<<'EOF' extra", ("cat", "extra")),
+        ("<<'EOF' extra # comment", ("cat", "extra")),
+        ("<<'EOF'", ("cat",)),
+        ("<<'EOF' >out extra", None),
+        ("<<'EOF' $arg", None),
+        ("<<EOF extra", None),
+    ],
+)
+def test_shadow_heredoc_arguments_belong_to_final_command(prefix, header, expected):
+    command = f"{prefix}cat {header}\nhi\nEOF"
+    node = analyze(command).executable_nodes[-1]
+    assert node.argv == expected
+    rules = (
+        Rule("plain", Matcher("argv_exact", ("cat",))),
+        Rule("extra", Matcher("argv_exact", ("cat", "extra"))),
+    )
+    result = route(command, "bash", Policy("shadow", "fixture", rules))
+    assert result.route is result.policy_candidate is Route.DEFER
+    if expected is None:
+        assert not result.matches
+    else:
+        start = len(prefix)
+        end = start + len("cat") if len(expected) == 1 else command.index("extra") + len("extra")
+        assert result.matches == (CommandMatch((start, end), ("plain" if len(expected) == 1 else "extra",)),)
 
 
 @pytest.mark.parametrize(

@@ -987,6 +987,8 @@ async def test_standalone_argument_after_redirect_preserves_auto_approval(monkey
         "{} --release >log 2>&1",
         "{} >log --release",
         "true && {} >log --release 2>&1",
+        "printf hello | {} >log --release 2>&1",
+        "printf hello | {} 0</dev/null",
     ],
 )
 async def test_script_arguments_among_redirects_preserve_auto_approval(monkeypatch, caplog, mode, argv, template):
@@ -1083,6 +1085,9 @@ async def test_partial_ast_defers_compounds_to_ordinary_review(
         pytest.param("false || # check\n  ! bash 0</dev/null", "bash", None, id="commented-list-stdin"),
         pytest.param("true &&\n  ! command -v git >log extra", "command", None, id="multiline-list-extra-word"),
         pytest.param("true && bash 0</dev/null", "bash", None, id="list-stdin-no-script"),
+        pytest.param("printf hello | bash 0</dev/null", "bash", None, id="pipeline-stdin-no-script"),
+        pytest.param("! bash <<'EOF' extra\nhi\nEOF", "bash", None, id="negated-heredoc-trailing-word"),
+        pytest.param("printf hello | bash <<'EOF' extra\nhi\nEOF", "bash", None, id="pipeline-heredoc-trailing-word"),
         pytest.param("true && bash 0</dev/null extra", "bash", None, id="list-stdin-trailing-word"),
         pytest.param("false || command -v git 2> 0</dev/null", "command", None, id="list-missing-file-target"),
         pytest.param("bash 2>&- extra", "bash", None, id="shell-after-close"),
