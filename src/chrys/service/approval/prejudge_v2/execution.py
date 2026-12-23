@@ -8,6 +8,7 @@ import asyncio
 import os
 import stat
 import sys
+import threading
 from collections import deque
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -20,12 +21,13 @@ from chrys.foundation.platform.runtime_paths import build_shell_subprocess_env
 from chrys.foundation.util.abandonable import run_abandonable
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from chrys.foundation.platform import ShellInfo
 
 _BASH_DIALECTS = frozenset({"bash", "git_bash"})
 _INVALIDATED = "The structured approval no longer binds this shell launch."
+_LAUNCH_CHECK_SLOTS = threading.BoundedSemaphore(4)
 type _Identity = tuple[int, int]
 type _Locations = tuple[tuple[str, _PathState], ...]
 type _LaunchSnapshot = tuple[_Locations, _Locations, _Locations]
@@ -148,6 +150,31 @@ def _launch_snapshot(
     return None if lookup is None else (required, search_path, lookup)
 
 
+async def _run_launch_check[**P, T](name: str, check: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T | None:
+    """Bound outstanding filesystem reads across preparation and revalidation."""
+    if not _LAUNCH_CHECK_SLOTS.acquire(blocking=False):
+        return None
+    started = False
+
+    def work() -> T:
+        nonlocal started
+        started = True
+        try:
+            return check(*args, **kwargs)
+        finally:
+            # Cancelling the waiter leaves a blocked read running. Only the
+            # worker can return its slot once the read has finished.
+            _LAUNCH_CHECK_SLOTS.release()
+
+    try:
+        return await run_abandonable(name, work)
+    except Exception:
+        # Thread creation can fail before work() takes ownership.
+        if not started:
+            _LAUNCH_CHECK_SLOTS.release()
+        raise
+
+
 def _prepare_launch(
     locations: tuple[str, ...], executables: tuple[str, ...], roots: tuple[str, ...]
 ) -> tuple[dict[str, str], _LaunchSnapshot] | None:
@@ -199,7 +226,7 @@ class ApprovedShell:
 
     async def require_launch(self, shell: ShellInfo, source: str) -> None:
         self._require_claim(shell, source)
-        snapshot = await run_abandonable(
+        snapshot = await _run_launch_check(
             "icode-prejudge-recheck", _launch_snapshot, self.locations, self.environment, self.executables, self.roots
         )
         self._require_claim(shell, source)
@@ -226,9 +253,7 @@ async def prepare_shell(
         shell_path,
         *(word for word in executables if "/" in word or "\\" in word),
     )
-    # Both preparation and revalidation use a daemon thread per read. Cancellation
-    # stops the wait, so repeated calls on a hung mount can leave blocked threads.
-    prepared = await run_abandonable("icode-prejudge-prepare", _prepare_launch, locations, executables, roots)
+    prepared = await _run_launch_check("icode-prejudge-prepare", _prepare_launch, locations, executables, roots)
     validity.require_valid()
     if prepared is None:
         return None
