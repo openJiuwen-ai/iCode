@@ -1647,12 +1647,12 @@ def test_bootstrap_and_retry_warnings_stay_english_across_locales(
 
     assert human["en"] == human["zh-Hans"]
     assert human["en"][0] == 0
-    assert "Warning: NO_PROXY is invalid for httpx" in human["en"][2]
+    assert "Warning: Ignored invalid entries in NO_PROXY" in human["en"][2]
     assert "Ignoring invalid CHRYS_MAX_TRANSIENT_RETRIES='invalid'" in human["en"][2]
     assert machine["en"][2] == machine["zh-Hans"][2]
     assert [json.loads(line) for line in machine["en"][2].splitlines()] == [
         {
-            "warning": "NO_PROXY is invalid for httpx and was ignored ('bad'). Remove or fix this environment value.",
+            "warning": "Ignored invalid entries in NO_PROXY ('bad').",
             "code": "invalid_no_proxy",
         },
         {
@@ -1938,7 +1938,7 @@ def test_each_main_invocation_uses_a_fresh_prepared_runtime_holder(
 
     assert run_cli.main(["hello", "--agent", "Headless"]) == 0
     first = capsys.readouterr()
-    assert "Warning: NO_PROXY is invalid for httpx" in first.err
+    assert "Warning: Ignored invalid entries in NO_PROXY" in first.err
 
     assert run_cli.main(["hello", "--agent", "Headless"]) == 1
     second = capsys.readouterr()

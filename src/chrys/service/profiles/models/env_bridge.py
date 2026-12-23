@@ -23,12 +23,7 @@ from chrys.foundation.config.user_settings import flatten_user_doc, user_setting
 from chrys.foundation.config.yaml_store import read_yaml_doc
 
 _NO_PROXY_ENV_VARS: tuple[str, ...] = ("NO_PROXY", "no_proxy")
-"""Both casings httpx consults for proxy-bypass, in precedence order.
-
-Uppercase wins; httpx falls back to lowercase only when ``NO_PROXY`` is
-unset/empty.  Anything that writes or scrubs the bypass list must touch
-both forms so a stale lowercase value can't shadow the canonical one.
-"""
+"""Check both names independently since urllib prefers the lowercase value."""
 
 _PROXY_URL_ENV_VARS: tuple[str, ...] = (
     "HTTP_PROXY",
@@ -185,20 +180,44 @@ def _scrub_env(names: tuple[str, ...], is_valid: Callable[[str], bool]) -> dict[
     return scrubbed
 
 
+def _normalize_no_proxy_entry(entry: str) -> str:
+    """Unwrap only a bare IPv6 literal, never a port or network restriction."""
+    from httpx._utils import is_ipv6_hostname
+
+    if entry.startswith("[") and entry.endswith("]") and "/" not in entry and is_ipv6_hostname(entry[1:-1]):
+        return entry[1:-1]
+    return entry
+
+
 def sanitize_no_proxy_env() -> dict[str, str]:
-    """Remove invalid ``NO_PROXY`` / ``no_proxy`` env vars; return what was scrubbed.
+    """Keep usable bypass rules and return only rejected entries for each variable.
 
-    Called once at startup so an invalid environment value cannot crash
-    the LLM client constructor.  Both casings
-    are checked because httpx consults each (uppercase wins, lowercase is
-    the fallback) — a bad lowercase ``no_proxy`` exported by the shell
-    would otherwise still crash.
-
-    Returns a mapping from var name to the scrubbed value (empty mapping
-    when nothing was wrong).  Caller surfaces a user-visible warning per
-    entry.
+    httpx adds its own brackets to IPv6 literals. Accept the bracketed
+    spelling used by other tools. Leave valid lists (including the
+    bypass-everything wildcard) untouched.
     """
-    return _scrub_env(_NO_PROXY_ENV_VARS, is_valid_no_proxy)
+    scrubbed: dict[str, str] = {}
+    for var in _NO_PROXY_ENV_VARS:
+        raw = os.environ.get(var)
+        if not raw or is_valid_no_proxy(raw):
+            continue
+        kept: list[str] = []
+        rejected: list[str] = []
+        for entry in map(str.strip, raw.split(",")):
+            if not entry:
+                continue
+            normalized = _normalize_no_proxy_entry(entry)
+            if _validate_no_proxy_entry(normalized):
+                kept.append(normalized)
+            else:
+                rejected.append(_mask_proxy_credentials(entry))
+        if kept:
+            os.environ[var] = ",".join(dict.fromkeys(kept))
+        else:
+            del os.environ[var]
+        if rejected:
+            scrubbed[var] = ",".join(rejected)
+    return scrubbed
 
 
 def sanitize_proxy_url_env() -> dict[str, str]:

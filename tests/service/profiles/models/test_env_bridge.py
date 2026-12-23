@@ -239,6 +239,45 @@ def test_sanitize_no_proxy_env_keeps_valid(monkeypatch: pytest.MonkeyPatch) -> N
     assert os.environ["NO_PROXY"] == "localhost,*.example.com"
 
 
+@pytest.mark.parametrize("name", ["NO_PROXY", "no_proxy"])
+@pytest.mark.parametrize("ipv6", ["::1,[::1]", "[::1]"])
+def test_sanitize_no_proxy_env_preserves_direct_routes(monkeypatch: pytest.MonkeyPatch, name: str, ipv6: str) -> None:
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("ALL_PROXY", "http://proxy.example:3128")
+    monkeypatch.setenv(name, f"localhost,127.0.0.1,{ipv6},100.102.234.81")
+
+    assert sanitize_no_proxy_env() == {}
+    assert os.environ[name] == "localhost,127.0.0.1,::1,100.102.234.81"
+    with httpx.Client() as client:
+        for host in ("localhost", "127.0.0.1", "[::1]", "100.102.234.81"):
+            assert client._transport_for_url(httpx.URL(f"http://{host}:8090/v1")) is client._transport
+        assert client._transport_for_url(httpx.URL("http://other.example")) is not client._transport
+
+
+def test_sanitize_no_proxy_env_reports_only_bad_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("NO_PROXY", "bad:port, .example.com, [2001:db8::1], [:::],,localhost")
+
+    assert sanitize_no_proxy_env() == {"NO_PROXY": "bad:port,[:::]"}
+    assert os.environ["NO_PROXY"] == ".example.com,2001:db8::1,localhost"
+    assert sanitize_no_proxy_env() == {}
+
+
+def test_sanitize_no_proxy_env_does_not_widen_port_rules_or_show_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("NO_PROXY", "[::1]:8090,http://user:secret@host:bad,localhost")
+
+    assert sanitize_no_proxy_env() == {"NO_PROXY": "[::1]:8090,http://***@host:bad"}
+    assert os.environ["NO_PROXY"] == "localhost"
+
+
+def test_sanitize_no_proxy_env_preserves_wildcard(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("NO_PROXY", "bad:port, *, [::1]")
+    assert sanitize_no_proxy_env() == {}
+    assert os.environ["NO_PROXY"] == "bad:port, *, [::1]"
+
+
 def test_sanitize_no_proxy_env_scrubs_uppercase(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("no_proxy", raising=False)
     monkeypatch.setenv("NO_PROXY", "host\twithtab")
@@ -251,7 +290,7 @@ def test_sanitize_no_proxy_env_scrubs_uppercase(monkeypatch: pytest.MonkeyPatch)
     reason="Windows env vars are case-insensitive: setting 'no_proxy' actually sets 'NO_PROXY'.",
 )
 def test_sanitize_no_proxy_env_scrubs_lowercase(monkeypatch: pytest.MonkeyPatch) -> None:
-    """httpx falls back to lowercase when NO_PROXY is empty — must scrub it too."""
+    """A malformed lowercase value can also break httpx construction."""
     monkeypatch.delenv("NO_PROXY", raising=False)
     monkeypatch.setenv("no_proxy", "bad\nvalue")
     assert sanitize_no_proxy_env() == {"no_proxy": "bad\nvalue"}

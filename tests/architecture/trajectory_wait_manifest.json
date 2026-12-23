@@ -5491,6 +5491,11 @@
         ["wrapper", "await _append_response_record(log_path, profile, response_session_id, exchange_id, response_record)", "unresolved", "chrys.service.llm.raw_http_log._append_response_record"]
       ]
     },
+    "chrys.service.llm.sdk_openai": {
+      "RetryGuardedAsyncOpenAI._prepare_options": [
+        ["awaitable", "await super()._prepare_options(options)", "unresolved"]
+      ]
+    },
     "chrys.service.llm.sdk_retry": {
       "DeterministicConnectionSleepGuard._sleep_for_retry": [
         ["awaitable", "await super()._sleep_for_retry(**kwargs)", "unresolved"]
