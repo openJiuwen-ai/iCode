@@ -52,6 +52,7 @@ from chrys.foundation.events.types import (
     InvocationStarted,
 )
 from chrys.foundation.hosted_tools import HostedToolStatus
+from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.approval_evidence import stamp_message_source
 from chrys.foundation.models.execution_validity import ExecutionValidity, ExecutionValidityLatch
 from chrys.foundation.models.invocations import InvocationOrigin
@@ -68,7 +69,6 @@ from chrys.kernel import AgentResponse, Message
 from chrys.orchestration.invoker.acp import AcpConversation, AcpInvocationCounters
 from chrys.orchestration.invoker.acp_protocol import AcpUpdateTranslator
 from chrys.orchestration.invoker.attempts import drop_continuation_token, has_live_continuation_token
-from chrys.orchestration.invoker.child_history import active_input_message
 from chrys.orchestration.invoker.content_projection import ContentProjector
 from chrys.orchestration.invoker.contracts import (
     AbortCause,
@@ -93,17 +93,20 @@ from chrys.orchestration.invoker.resources import Conversation, PassResources, P
 from chrys.orchestration.invoker.runtime import prepare_extensions
 from chrys.orchestration.workflows.agent_archive import CoalescedCheckpoint
 from chrys.orchestration.workflows.agent_node_build import (
+    AcpNodeCallbacks,
     AcpNodeParts,
-    AgentNodeCallbacks,
     AgentNodeResources,
+    KernelNodeCallbacks,
     KernelNodeParts,
     build_acp_node,
     build_kernel_node,
 )
+from chrys.orchestration.workflows.loop_session import DetachedUsageSettlement
 from chrys.service.agent_middleware.events.hosted_tools import FinalSegment
-from chrys.service.session.history import SessionHistoryManager, stamp_history_item_ids
+from chrys.service.context.compaction.strategy import CompactionRetrySnapshot
 from chrys.service.session.sub_agent_logs import SubAgentLogStats
 from chrys.service.tools.background import TaskScope
+from chrys.service.workflows.graph import CONTEXT_MODE_LOOP
 from chrys.service.workflows.scheduler import ErrorClass, FailureReport
 from chrys.service.workflows.store import WorkflowStorageFailed
 
@@ -111,6 +114,7 @@ if TYPE_CHECKING:
     from chrys.foundation.models.invocations import ContentStatus
     from chrys.kernel import ChatResponse, Content
     from chrys.orchestration.workflows.agent_archive import AgentNodeArchive
+    from chrys.orchestration.workflows.loop_session import LoopActivationCheckpoint, LoopNodeSession, StagedLoopCommit
     from chrys.service.approval.policy import ApprovalMode
     from chrys.service.workflows.admission import AgentBinding
 
@@ -154,13 +158,18 @@ class WorkflowAgentShell:
         resources: AgentNodeResources,
         archive: AgentNodeArchive,
         run_validity: ExecutionValidity | None = None,
+        loop_session: LoopNodeSession | None = None,
     ) -> None:
         self._binding = binding
         self._node_id = node_id
         self._invocation_id = invocation_id
         self._resources = resources
         self._archive = archive
-        self._activation_latch = ExecutionValidityLatch(run_validity, resources.parent_validity)
+        self._loop_session = loop_session
+        self._activation_latch = ExecutionValidityLatch(
+            loop_session.validity if loop_session is not None else run_validity,
+            resources.parent_validity,
+        )
         self._archive_attempt = 1
         self._checkpoint: CoalescedCheckpoint | None = None
         self._stats = SubAgentLogStats()
@@ -188,10 +197,15 @@ class WorkflowAgentShell:
         self._evidence = InvocationEvidence(invocation_id)
         self._passes = 0
         self._usage_total = 0
+        self._last_usage_details: dict[str, Any] = {}
+        self._turn_index = 0
+        self._inherited_from_activation = ""
+        self._activation_checkpoint: LoopActivationCheckpoint | None = None
         self._seed_item_id = new_analytics_id()
         self._prompt = ""
         self._active_run_input: list[Any] = []
         self._pass_start_index = 0
+        self._pass_anchor_offset: int | None = None
 
     # ------------------------------------------------------------------ identity
 
@@ -207,6 +221,14 @@ class WorkflowAgentShell:
     @property
     def invocation_id(self) -> str:
         return self._invocation_id
+
+    @property
+    def loop_session(self) -> LoopNodeSession | None:
+        return self._loop_session
+
+    @property
+    def last_turn_usage(self) -> Mapping[str, Any]:
+        return self._last_usage_details
 
     def abort_cause(self) -> AbortCause | None:
         """The latched caller cause; also the kernel observer's abort-cause port."""
@@ -243,8 +265,21 @@ class WorkflowAgentShell:
         if attempt != self.origin.attempt:
             self.origin = replace(self.origin, attempt=attempt)
             self._emitter = BoundEmitter(self._resources.bus, self.origin)
+            if isinstance(self._parts, KernelNodeParts):
+                self._parts.events.bind_origin(self.origin)
 
     async def _open_backend(self) -> None:
+        if self._loop_session is not None:
+            self._parts, self._activation_checkpoint, self._unbind = await self._loop_session.acquire(
+                self,
+                callbacks=self._kernel_callbacks(),
+                invocation_id=self._invocation_id,
+                stats=self._stats,
+                archive_log_dir=self._archive.log_dir,
+            )
+            self._turn_index = self._loop_session.turn_index
+            self._inherited_from_activation = self._loop_session.last_completed_activation
+            return
         conversation = await self._prepared.open(self._open_conversation)
         self._unbind = conversation.bind_operation(self)
 
@@ -296,13 +331,45 @@ class WorkflowAgentShell:
             self._ticket = None
             self._resume = False
 
+    def stage_loop_activation(self, *, activation_id: str) -> StagedLoopCommit | None:
+        """End this node's turn grants now and hand off multi-turn settlement to the loop barrier."""
+        checkpoint, self._activation_checkpoint = self._activation_checkpoint, None
+        if checkpoint is not None:
+            return checkpoint.stage(
+                activation_id=activation_id,
+                usage=self._last_usage_details,
+                origin=self.origin,
+                seed_item_id=self._seed_item_id,
+                usage_settlement=DetachedUsageSettlement(
+                    archive=self._archive,
+                    attempt=self._archive_attempt,
+                    agent_name=self._display_name,
+                    context_tokens=self._stats.total_tokens,
+                ),
+            )
+        return None
+
+    def release_loop_binding(self) -> None:
+        """Synchronously detach from a shared loop session before the next iteration activates."""
+        unbind, self._unbind = self._unbind, None
+        if unbind is not None:
+            unbind()
+
     async def close(self) -> None:
         """Release the conversation, then drain the session's usage tail (including other publishers).
 
         Safe to call more than once. The shared drain keeps session persistence behind usage delivery.
         """
         self._activation_latch.invalidate(AbortCause.OWNER_CLOSE.value)
-        if self._backend is not None:
+        if self._loop_session is not None:
+            rollback_busy = self._activation_checkpoint is not None and self._activation_checkpoint.rollback_in_flight
+            if (self._run_task is None or self._run_task.done()) and not rollback_busy:
+                self.release_loop_binding()
+            else:
+                if self._backend is not None:
+                    self._backend.invalidate_active(AbortCause.OWNER_CLOSE.value)
+                self.request_close(AbortCause.OWNER_CLOSE)
+        elif self._backend is not None:
             self._backend.invalidate_active(AbortCause.OWNER_CLOSE.value)
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._close(), name="chrys.workflow.agent.close")
@@ -311,18 +378,29 @@ class WorkflowAgentShell:
     async def _close(self) -> None:
         _PASS_SHELL.set(self)
         self._activation_latch.invalidate(AbortCause.OWNER_CLOSE.value)
-        if self._backend is not None:
-            self._backend.invalidate_active(AbortCause.OWNER_CLOSE.value)
-        self._prepared.invalidate_conversations(AbortCause.OWNER_CLOSE.value)
-        unbind, self._unbind = self._unbind, None
-        if unbind is not None:
-            unbind()
+        if self._loop_session is not None:
+            # Let an in-flight pass or spill rollback unwind before detaching the shared router.
+            await self._drain()
+            self.release_loop_binding()
+        else:
+            if self._backend is not None:
+                self._backend.invalidate_active(AbortCause.OWNER_CLOSE.value)
+            self._prepared.invalidate_conversations(AbortCause.OWNER_CLOSE.value)
+            unbind, self._unbind = self._unbind, None
+            if unbind is not None:
+                unbind()
         await self._flush_progress()
         try:
-            await self._prepared.aclose()
+            if self._loop_session is None:
+                if isinstance(self._parts, KernelNodeParts):
+                    self._parts.approval.end_turn()
+                await self._prepared.aclose()
             if self._checkpoint is not None:
                 await self._checkpoint.close()
         finally:
+            if self._activation_checkpoint is not None:
+                self._activation_checkpoint.discard()
+                self._activation_checkpoint = None
             await self._resources.usage_publisher.drain()
 
     async def _flush_progress(self) -> None:
@@ -349,6 +427,7 @@ class WorkflowAgentShell:
         self._acp_translators.clear()
         result: AgentAttemptResult | None = None
         error = ""
+        shell_token = _PASS_SHELL.set(self)
         try:
             if self._backend is None and (failure := await self._reopen_backend()) is not None:
                 result = AgentAttemptResult("failed", failure=failure)
@@ -367,7 +446,10 @@ class WorkflowAgentShell:
             error = format_exception_diagnostic(exc)
             raise
         finally:
-            await finish_close(asyncio.create_task(self._finish_attempt(result, error)))
+            try:
+                await finish_close(asyncio.create_task(self._finish_attempt(result, error)))
+            finally:
+                _PASS_SHELL.reset(shell_token)
 
     async def _finish_attempt(self, result: AgentAttemptResult | None, error: str) -> None:
         # Delivery belongs to the pass boundary, even while the activation is
@@ -422,9 +504,11 @@ class WorkflowAgentShell:
         if isinstance(self._parts, KernelNodeParts):
             if intent is RunIntent.FRESH:
                 await self._prepare_fresh_pass(self._parts)
-            # Prepare outside the pass deadline. A resumed pass keeps the original reminders.
+            # Prepare outside the pass deadline. A resumed pass keeps the original reminders;
+            # a fresh loop iteration or outgoing-edge restart refreshes extension context for the new prompt.
+            keep_extension_context = (intent is not RunIntent.FRESH) if self._loop_session is not None else True
             warnings = await prepare_extensions(
-                self._parts.backend.owner, self.origin, self._parts.reminder, prompt, keep=True
+                self._parts.backend.owner, self.origin, self._parts.reminder, prompt, keep=keep_extension_context
             )
             for warning in warnings:
                 await self._resources.bus.publish(warning)
@@ -533,6 +617,8 @@ class WorkflowAgentShell:
         task = self._run_task
         if task is not None and not task.done():
             await asyncio.gather(task, return_exceptions=True)
+        if self._activation_checkpoint is not None:
+            await self._activation_checkpoint.drain_rollback()
 
     # ------------------------------------------------------------------ KernelPassObserver
 
@@ -559,7 +645,9 @@ class WorkflowAgentShell:
         self._projector = ContentProjector(self._emitter, agent_name=self._display_name)
         parts.events.bind_text_segments(self._projector.end_segment)
         self._pass_status = "completed"
-        self._pass_start_index = len(parts.history.messages())
+        self._pass_start_index, self._pass_anchor_offset = parts.history.capture_pass_position(
+            activation_anchor_id=self._loop_anchor_id()
+        )
         resources.begin()
         self._active_run_input = list(request.messages)
         await self._save_transcript()
@@ -571,7 +659,13 @@ class WorkflowAgentShell:
     async def failed(self, error: Exception, /) -> None:
         self._pass_status = "failed"
         parts = self._require_kernel_parts()
-        parts.history.repair_after_failure(self._active_run_input, self._pass_start_index, self._take_unlanded_answer())
+        parts.history.repair_after_failure(
+            self._active_run_input,
+            self._pass_start_index,
+            self._take_unlanded_answer(),
+            activation_anchor_id=self._loop_anchor_id(),
+            pass_anchor_offset=self._pass_anchor_offset,
+        )
         if self._abort_cause is None:
             # An aborted pass can still end in an error; finished() settles its cards as interrupted.
             await parts.events.reject_hosted_attempt(clean_error_message(error), status=HostedToolStatus.FAILED)
@@ -584,7 +678,11 @@ class WorkflowAgentShell:
                 # A cut-off pass saved no history: keep its completed tool work and the answer it showed, so the
                 # archive shows them and a resumed attempt continues after the work instead of running it again.
                 self._parts.history.repair_after_failure(
-                    self._active_run_input, self._pass_start_index, self._take_unlanded_answer()
+                    self._active_run_input,
+                    self._pass_start_index,
+                    self._take_unlanded_answer(),
+                    activation_anchor_id=self._loop_anchor_id(),
+                    pass_anchor_offset=self._pass_anchor_offset,
                 )
             if isinstance(self._parts, KernelNodeParts):
                 self._parts.reminder.reapply_confirmed_deliveries(self._parts.history.messages())
@@ -622,23 +720,31 @@ class WorkflowAgentShell:
 
     # ------------------------------------------------------------------ construction
 
-    async def _open_conversation(self, conversation: Conversation) -> Conversation:
-        conversation.attach_parent_validity(self._activation_latch.validity)
-        callbacks = AgentNodeCallbacks(
+    def _kernel_callbacks(self) -> KernelNodeCallbacks:
+        return KernelNodeCallbacks(
             observer=self,
             content=lambda: self._projector,
             response_ready=self.response_ready,
             checkpoint=self._mark_dirty,
             usage=self._on_usage,
-            side_call_usage=self._on_side_call_usage,
+            side_call_usage=lambda usage: self._on_side_call_usage(usage, source_kind="last_words"),
+            recall_usage=lambda usage: self._on_side_call_usage(usage, source_kind="context_recall"),
             wire_retry=self._publish_wire_retry,
             service_retry=self._publish_service_retry,
             interruptible_sleep=self._interruptible_sleep,
+            emitter=lambda: self._emitter,
+        )
+
+    def _acp_callbacks(self) -> AcpNodeCallbacks:
+        return AcpNodeCallbacks(
             emitter=lambda: self._emitter,
             acp_usage=self._on_acp_usage,
             adopt_translator=self._adopt_acp_translator,
             acp_counters=self._acp_counters,
         )
+
+    async def _open_conversation(self, conversation: Conversation) -> Conversation:
+        conversation.attach_parent_validity(self._activation_latch.validity)
         if self._binding.agent.acp is not None:
             self._parts = build_acp_node(
                 conversation,
@@ -647,7 +753,7 @@ class WorkflowAgentShell:
                 invocation_id=self._invocation_id,
                 res=self._resources,
                 archive=self._archive,
-                callbacks=callbacks,
+                callbacks=self._acp_callbacks(),
                 parent_validity=conversation.validity,
             )
         else:
@@ -657,8 +763,8 @@ class WorkflowAgentShell:
                 node_id=self._node_id,
                 invocation_id=self._invocation_id,
                 res=self._resources,
-                archive=self._archive,
-                callbacks=callbacks,
+                archive_log_dir=self._archive.log_dir,
+                callbacks=self._kernel_callbacks(),
                 stats=self._stats,
             )
         # Construction awaits sub-agent registration, MCP connection and skill discovery; a mode
@@ -721,6 +827,26 @@ class WorkflowAgentShell:
         return RunIntent.FRESH
 
     async def _prepare_fresh_pass(self, parts: KernelNodeParts) -> None:
+        if self._loop_session is not None:
+            drop_continuation_token(
+                parts.run_kwargs,
+                session=parts.backend.session,
+            )
+            if self._passes and self._activation_checkpoint is not None:
+                self._active_run_input = []
+                self._pass_start_index = 0
+                self._pass_anchor_offset = None
+                self._last_usage_details = {}
+                await self._activation_checkpoint.rollback(
+                    self.origin, seed_item_id=self._seed_item_id, reopen_attempt=True
+                )
+                self._seed_item_id = new_analytics_id()
+            parts.reminder.prepare_turn(
+                usage=self._loop_session.last_turn_usage,
+                preserve_last_words=False,
+                preserve_turn_reminders=False,
+            )
+            return
         self._drop_service_continuation()
         if not self._passes:
             return
@@ -734,6 +860,7 @@ class WorkflowAgentShell:
         scope = parts.backend.owner.extension_scope
         if scope is not None:
             await scope.restart()
+        self._seed_item_id = new_analytics_id()
         parts.reminder.prepare_turn()
 
     def _next_request(
@@ -742,7 +869,10 @@ class WorkflowAgentShell:
         """Consume the ticket and repair retry input only after preparation succeeds."""
         ticket, self._ticket = self._ticket, None
         if isinstance(backend, KernelConversation) and intent is not RunIntent.FRESH:
-            messages, withdrawn = self._require_kernel_parts().history.retry_input(self._seed_input)
+            anchor_id = self._seed_item_id if self._loop_session is not None else None
+            messages, withdrawn = self._require_kernel_parts().history.retry_input(
+                self._seed_input, activation_anchor_id=anchor_id
+            )
         else:
             # ACP starts a new session from the prompt even when retrying a failed transport.
             messages, withdrawn = self._seed_input(), ()
@@ -753,6 +883,7 @@ class WorkflowAgentShell:
         self._resume = False
         if isinstance(outcome, Ok):
             self._ticket = None
+            self._invalidate_service_session_if_prefix_rewritten()
             if isinstance(outcome.backend_payload, AgentResponse):
                 # The node's value is the final segment, as a sub-agent's result is; what the agent wrote
                 # between tool calls is already in the transcript.
@@ -781,9 +912,7 @@ class WorkflowAgentShell:
             error_class = ErrorClass.AGENT_TRANSIENT if transient else ErrorClass.AGENT_NON_TRANSIENT
             return AgentAttemptResult(
                 "failed",
-                failure=FailureReport(
-                    error_class, redact_single_line_log_text(outcome.error), backend_approved=approved
-                ),
+                failure=FailureReport(error_class, self._format_failure_message(outcome), backend_approved=approved),
             )
         if not isinstance(outcome, Aborted):
             raise TypeError("Expected an aborted agent outcome after handling success and failure.")
@@ -806,6 +935,42 @@ class WorkflowAgentShell:
             )
         return AgentAttemptResult("cancelled")
 
+    def _invalidate_service_session_if_prefix_rewritten(self) -> None:
+        """Drop Responses service-side handle when local compaction/folding rewrote history prefix."""
+        if (
+            self._loop_session is None
+            or not isinstance(self._parts, KernelNodeParts)
+            or self._activation_checkpoint is None
+            or not self._parts.backend.service_session_id
+        ):
+            return
+        before = self._activation_checkpoint.history_snapshot.caller_state
+        if not isinstance(before, CompactionRetrySnapshot):
+            return
+        after = self._parts.compaction.snapshot_retry_state()
+        if (
+            after.prefix_rewrite_count > before.prefix_rewrite_count
+            or after.published_fold_count > before.published_fold_count
+        ):
+            self._parts.backend.service_session_id = ""
+            self._parts.reminder.clear_service_catalogs()
+
+    def _format_failure_message(self, outcome: Failed) -> str:
+        message = redact_single_line_log_text(outcome.error)
+        exc = outcome.exception
+        if exc is not None and classify_error(exc).kind is ErrorKind.CONTEXT_OVERFLOW:
+            max_ctx = self._binding.model.max_context_tokens if self._binding.model is not None else None
+            display_message, _ = display_fields(exc, max_context_tokens=max_ctx)
+            guidance = (
+                redact_single_line_log_text(format_message(display_message)) if display_message is not None else ""
+            )
+            if max_ctx is not None and "Max Context Window" not in guidance and "max_context_tokens" not in guidance:
+                config_hint = f'Check "Max Context Window" (max_context_tokens={max_ctx}) in the model profile.'
+                guidance = f"{guidance} {config_hint}".strip()
+            if guidance and guidance not in message:
+                message = f"{message} ({guidance})" if message else guidance
+        return message
+
     def _retryable(self, outcome: Failed) -> bool:
         """Whether repeating the failed pass can succeed: a clear refusal, quota or configuration error cannot."""
         if outcome.category is not FailureCategory.UNCLASSIFIED:
@@ -815,6 +980,9 @@ class WorkflowAgentShell:
             return False
         # A stall already outlasted the in-pass retries; a later attempt may find the stream moving again.
         return is_retryable(exception) or classify_error(exception).kind is ErrorKind.STREAM_STALLED
+
+    def _loop_anchor_id(self) -> str | None:
+        return self._seed_item_id if self._loop_session is not None else None
 
     def _repeats_hosted_work(self, outcome: Failed | Aborted) -> bool:
         """Whether resuming would run provider-hosted tool calls a second time.
@@ -829,7 +997,11 @@ class WorkflowAgentShell:
             return False
         if parts.backend.service_session_storage_enabled:
             return outcome.effects.hosted_observed.observed > 0
-        return bool(parts.hosted_unkept(parts.history.messages()[self._pass_start_index :]))
+        activation_messages = parts.history.activation_messages(
+            activation_anchor_id=self._loop_anchor_id(),
+            pass_start_index=self._pass_start_index,
+        )
+        return bool(parts.hosted_unkept(activation_messages))
 
     def _has_live_continuation_token(self) -> bool:
         return isinstance(self._parts, KernelNodeParts) and has_live_continuation_token(self._parts.run_kwargs)
@@ -891,16 +1063,23 @@ class WorkflowAgentShell:
             # Keep message identities while merging into a detached list. This
             # reuses the same recovery merge as Chat without mutating the
             # active model history or deduplicating repeated provider call IDs.
-            state = dict(self._parts.history.state())
-            state["messages"] = list(state.get("messages", []))
-            input_message = active_input_message(self._active_run_input)
-            if not state["messages"] and input_message is not None:
-                state["messages"].append(input_message)
-            manager = SessionHistoryManager()
-            manager.bind(state)
-            manager.merge_loop_messages(self._parts.history.recorder, insert_index=self._pass_start_index)
-            stamp_history_item_ids(state)
+            state = self._parts.history.archive_state(
+                self._active_run_input,
+                self._pass_start_index,
+                activation_anchor_id=self._loop_anchor_id(),
+                pass_anchor_offset=self._pass_anchor_offset,
+            )
             self._parts.reminder.reapply_confirmed_deliveries(state["messages"], snapshot=True)
+        extra_meta = (
+            {
+                "context_mode": CONTEXT_MODE_LOOP,
+                "loop_id": self._loop_session.loop_id,
+                "turn_index": self._turn_index,
+                "inherited_from_activation": self._inherited_from_activation,
+            }
+            if self._loop_session is not None
+            else None
+        )
         await self._archive.write(
             attempt=self._archive_attempt,
             status=status,
@@ -908,6 +1087,7 @@ class WorkflowAgentShell:
             state=state,
             acp_state=acp_state,
             stats=self._stats,
+            extra_meta=extra_meta,
         )
         if status != "running" and isinstance(self._parts, KernelNodeParts) and self._parts.sub_agent_tools is not None:
             # Children's control records go once the attempt's terminal transcript is on disk, as after
@@ -956,7 +1136,8 @@ class WorkflowAgentShell:
         if isinstance(self._parts, KernelNodeParts) and not self._has_live_continuation_token():
             # The retried request's hosted cards will not finish; a poll of a created response still may.
             await self._parts.events.reject_hosted_attempt(message)
-        display_message, display_hint = display_fields(exc, retry_notice=True)
+        max_ctx = self._binding.model.max_context_tokens if self._binding.model is not None else None
+        display_message, display_hint = display_fields(exc, retry_notice=True, max_context_tokens=max_ctx)
         await emitter.publish(
             InvocationRetryAttempt(
                 scope=scope,
@@ -972,12 +1153,12 @@ class WorkflowAgentShell:
             )
         )
 
-    def _on_side_call_usage(self, usage_details: Mapping[str, Any]) -> None:
-        """Charge summary generation to this node without replacing its context-window reading."""
+    def _on_side_call_usage(self, usage_details: Mapping[str, Any], *, source_kind: str = "last_words") -> None:
+        """Charge side-call spend (last-words summary or context recall) without replacing context window."""
         self._resources.usage_publisher.accumulate_side_call_usage(
             usage_details,
             agent_profile=self._binding.agent.name,
-            usage_source_id=f"{self._invocation_id}:last_words",
+            usage_source_id=f"{self._invocation_id}:{source_kind}",
             max_context_tokens=self._binding.model.max_context_tokens if self._binding.model is not None else None,
         )
         self._usage_total += int(usage_details.get("total_token_count") or 0)
@@ -1000,8 +1181,15 @@ class WorkflowAgentShell:
         *_rest: Any,
     ) -> None:
         self._usage_total += total
+        window_input_tokens = local_tokens if use_local_context_estimate else input_tokens
+        window_total_tokens = window_input_tokens + output_tokens if use_local_context_estimate else total
+        self._last_usage_details = {
+            "input_token_count": window_input_tokens,
+            "output_token_count": output_tokens,
+            "total_token_count": window_total_tokens,
+        }
         if isinstance(self._parts, KernelNodeParts):
-            self._parts.events.record_usage(total, self._usage_total)
+            self._parts.events.record_usage(window_total_tokens, self._usage_total)
         self._resources.usage_publisher.accumulate_invocation_usage(
             total,
             input_tokens=input_tokens,

@@ -968,9 +968,10 @@ async def test_a_mode_change_during_node_construction_reaches_its_sub_agents(
         node_id: str,
         invocation_id: str,
         res: Any,
-        archive: Any,
+        archive_log_dir: Any,
         callbacks: Any,
         stats: Any,
+        loop_scope: Any = None,
     ) -> KernelNodeParts:
         parts = await real_build(
             conversation,
@@ -978,9 +979,10 @@ async def test_a_mode_change_during_node_construction_reaches_its_sub_agents(
             node_id=node_id,
             invocation_id=invocation_id,
             res=res,
-            archive=archive,
+            archive_log_dir=archive_log_dir,
             callbacks=callbacks,
             stats=stats,
+            loop_scope=loop_scope,
         )
         built.append(parts)
         return parts

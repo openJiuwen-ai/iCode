@@ -177,6 +177,14 @@ class ExclusionLedger:
         """Restore anchors captured at retry-attempt entry."""
         self._excluded_anchors = list(anchors)
 
+    def snapshot_removed_group_ids(self) -> frozenset[str]:
+        """Capture removed group IDs so whole-attempt rollback does not poison restored positional IDs."""
+        return frozenset(self._removed_group_ids)
+
+    def restore_removed_group_ids(self, group_ids: frozenset[str]) -> None:
+        """Restore removed group IDs captured at attempt entry."""
+        self._removed_group_ids = set(group_ids)
+
     def snapshot_excluded_anchors(self, messages: list[Message]) -> None:
         """Snapshot the exclusions provider state does not hold yet, for after-run propagation."""
         self._excluded_anchors = [

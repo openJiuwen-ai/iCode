@@ -563,6 +563,7 @@ class SystemReminderMiddleware(ChatMiddleware):
         file_read_available: bool = False,
         spill_quota: SpillQuota | None = None,
         catalog_pointer_enabled: bool = True,
+        catalog_relative_path: Path | None = None,
         skill_catalog_provider: Callable[[], str | None] | None = None,
         todo_state_provider: Callable[[], str | None] | None = None,
         background_tasks_provider: Callable[[], str | None] | None = None,
@@ -597,6 +598,7 @@ class SystemReminderMiddleware(ChatMiddleware):
             file_read_available=file_read_available,
             spill_quota=spill_quota,
             catalog_pointer_enabled=catalog_pointer_enabled,
+            catalog_relative_path=catalog_relative_path,
             extension_contexts=extension_contexts,
         )
         sources = self._sources

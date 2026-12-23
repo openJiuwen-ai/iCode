@@ -12,7 +12,7 @@ import json
 import logging
 import os
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import uuid4
 from weakref import WeakKeyDictionary
@@ -416,6 +416,16 @@ class ApprovalMiddleware(FunctionMiddleware):
     def bind_publisher(self, publisher: InvocationPublisher | None) -> None:
         """Bind future tool callbacks; in-flight approvals retain their publisher."""
         self._publisher = publisher
+        if (
+            publisher is not None
+            and self._inherited_context is not None
+            and self._inherited_context.kind == "workflow_anchor"
+            and self._inherited_context.origin_invocation_id != publisher.origin.invocation_id
+        ):
+            self._inherited_context = replace(
+                self._inherited_context,
+                origin_invocation_id=publisher.origin.invocation_id,
+            )
 
     def bind_pass(self, binding: PassExecutionBinding | None) -> None:
         """Bind the active pass's fixed validity and commit-task scope; cleared when the pass ends."""

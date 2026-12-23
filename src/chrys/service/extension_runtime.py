@@ -151,6 +151,7 @@ class ExtensionScope:
         self.handoff = ExtensionHandoff()
         self.running = False
         self._restart = False
+        self._tracking_activation = False
 
     def inherit_session_resources(self, previous: ExtensionScope) -> None:
         """At an idle main-chat rebuild commit, move ownership before releasing the old build.
@@ -187,6 +188,25 @@ class ExtensionScope:
             state.pop(extension_state.STATE_KEY, None)
             return
         extension_state.checkpoint(state, self.instances, self.events)
+
+    def begin_activation(self) -> None:
+        """Enable activation-scoped event tracking for a loop node that may roll back whole."""
+        self._tracking_activation = True
+        if self.events is not None:
+            self.events.begin_activation()
+
+    def end_activation(self) -> None:
+        """Disable activation-scoped event tracking once the activation commits or closes."""
+        self._tracking_activation = False
+        if self.events is not None:
+            self.events.end_activation()
+
+    async def rollback_activation(self, origin: InvocationOrigin, *, inputs: tuple[str, ...] = ()) -> None:
+        """Invalidate all still-live events emitted during the current activation and flush observers."""
+        if self.events is not None:
+            with current_invocation_origin.set(origin), current_extension_scope.set(self):
+                self.events.rollback_activation(inputs=inputs)
+                await self.events.flush_changes()
 
     async def withdraw(
         self,
@@ -269,9 +289,14 @@ class ExtensionScope:
                         and inspect.getattr_static(instance, "snapshot", None)
                     ):
                         missing_snapshots.add(runtime.extension_id)
-                events = None
-                if any(bound.observers for bound in instances):
-                    events = ExtensionEvents(instances, managed_observers=self.managed_observers)
+                events = (
+                    ExtensionEvents(instances, managed_observers=self.managed_observers)
+                    if any(bound.observers for bound in instances)
+                    else None
+                )
+                if events is not None:
+                    if self._tracking_activation:
+                        events.begin_activation()
                     if self._restart:
                         await events.change("restart", reset=True)
                     elif record or (history and history.get("messages")):

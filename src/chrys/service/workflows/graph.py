@@ -16,6 +16,9 @@ from types import MappingProxyType
 from typing import Any
 
 from chrys.service.workflows.sdk._builder import (
+    CONTEXT_MODE_ISOLATED,
+    CONTEXT_MODE_LOOP,
+    CONTEXT_MODES,
     KIND_AGENT,
     KIND_JOIN,
     KIND_LOOP,
@@ -27,6 +30,7 @@ from chrys.service.workflows.sdk._builder import (
 
 NODE_KINDS = frozenset({KIND_AGENT, KIND_PYTHON, KIND_JOIN, KIND_LOOP})
 ON_EXHAUSTED_VALUES = frozenset({ON_EXHAUSTED_CONTINUE, ON_EXHAUSTED_FAIL})
+CONTEXT_MODE_VALUES = frozenset(CONTEXT_MODES)
 
 
 class ManifestError(ValueError):
@@ -90,6 +94,7 @@ class AgentSpec:
     profile: str
     model: str | None
     instructions_suffix: str
+    context_mode: str = CONTEXT_MODE_ISOLATED
 
     @classmethod
     def from_manifest(cls, raw: Mapping[str, Any]) -> AgentSpec:
@@ -99,7 +104,11 @@ class AgentSpec:
         suffix = raw.get("instructions_suffix")
         if suffix is not None and not isinstance(suffix, str):
             raise ManifestError("agent.instructions_suffix must be a str or null.")
-        return cls(profile, _optional_string(raw, "model"), suffix or "")
+        raw_context_mode = raw.get("context_mode", CONTEXT_MODE_ISOLATED)
+        if not isinstance(raw_context_mode, str) or raw_context_mode not in CONTEXT_MODE_VALUES:
+            raise ManifestError("agent.context_mode must be isolated|loop.")
+        context_mode = raw_context_mode
+        return cls(profile, _optional_string(raw, "model"), suffix or "", context_mode)
 
 
 @dataclass(frozen=True, slots=True)
@@ -347,6 +356,8 @@ def _node_from(
         if not isinstance(agent_raw, Mapping):
             raise ManifestError(f"agent node {node_id!r} needs an agent object.")
         agent = AgentSpec.from_manifest(agent_raw)
+        if agent.context_mode == CONTEXT_MODE_LOOP and parent_loop is None:
+            raise ManifestError(f"agent node {node_id!r} context_mode='loop' requires a parent loop.")
     loop: LoopSpec | None = None
     if kind == KIND_LOOP:
         loop_raw = raw.get("loop")

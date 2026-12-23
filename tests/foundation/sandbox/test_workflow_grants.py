@@ -169,3 +169,305 @@ run(scenario)
     assert "WS" in result["workspace"], result
     assert "SECOND" in result["other"], result
     assert result["grants"] == [str(sandbox.granted / "more.txt")]
+
+
+_PARALLEL_LOOP_WORKFLOW = r"""
+from pathlib import Path
+from dataclasses import replace as dc_replace
+import pytest
+from chrys.foundation.events.types import (
+    ApprovalRequest,
+    ApprovalResponse,
+    InvocationToolCallResult,
+    WorkflowNodeRetryRequest,
+    WorkflowNodeStateChanged,
+)
+from chrys.foundation.sandbox.process.runtime import confine
+from chrys.orchestration.engine.build import builder as builder_module
+from chrys.orchestration.workflows import agent_node_build as agent_node_module
+from chrys.service.llm.mock import MockChatClient, MockResponse
+from chrys.service.profiles.agents.schema import ApprovalConfig, ModelConfig
+from chrys.service.profiles.models.schema import ModelProfile
+from tests.orchestration.workflows._hosting import (
+    make_workdir, write_workflow, make_host, make_profile, confirm, run as run_workflow,
+)
+
+async def scenario():
+    patch = pytest.MonkeyPatch()
+    project = make_workdir(Path(WS))
+    if LAYOUT == "disjoint":
+        dir_a = Path(GRANT) / "a_dir"
+        file_a = str(dir_a / "a.txt")
+        file_b = str(Path(GRANT) / "b_dir" / "b.txt")
+    elif LAYOUT == "shared_dir":
+        dir_a = Path(GRANT) / "shared"
+        file_a = str(dir_a / "a.txt")
+        file_b = str(dir_a / "b.txt")
+    else:
+        dir_a = Path(GRANT) / "shared"
+        file_a = str(dir_a / "a.txt")
+        file_b = str(dir_a / "sub" / "b.txt")
+    dir_a_real = str(dir_a.resolve())
+    file_b_real = str(Path(file_b).resolve())
+
+    a_first_read_done = asyncio.Event()
+    b_first_read_done = asyncio.Event()
+    a_turn_ended = asyncio.Event()
+    b_iter2_started = asyncio.Event()
+    turn_end_observations = []
+
+    orig_end_turn = RT.end_turn
+
+    def tracked_end_turn(scope_key, *, owner=None):
+        before = {g.path for g in RT.grants.entries(scope_key) if g.kind == "turn"}
+        orig_end_turn(scope_key, owner=owner)
+        after = {g.path for g in RT.grants.entries(scope_key) if g.kind == "turn"}
+        revoked = before - after
+        if b_first_read_done.is_set() and not a_turn_ended.is_set() and before:
+            turn_end_observations.append({
+                "revoked_a": dir_a_real in revoked,
+                "b_still_covered": any(confine.is_within(file_b_real, p) for p in after),
+            })
+            a_turn_ended.set()
+
+    patch.setattr(RT, "end_turn", tracked_end_turn)
+
+    class _ClientA(MockChatClient):
+        def __init__(self):
+            responses = [
+                MockResponse(tool_calls=[("read_file", "a-read-1", {"path": file_a})]),
+                MockResponse(text="a-iter1-attempt1"),
+            ]
+            if A_OUTCOME == "outgoing_rollback":
+                responses.append(MockResponse(text="a-iter1-attempt2"))
+            responses.append(MockResponse(text="a-iter2"))
+            super().__init__(responses=responses)
+
+        def _inner_get_response(self, *, messages, stream, options, **kwargs):
+            call_no = self._call_index
+            inner = super()._inner_get_response(messages=messages, stream=stream, options=options, **kwargs)
+
+            async def _gated():
+                if LAYOUT == "disjoint":
+                    if call_no == 0:
+                        await b_first_read_done.wait()
+                else:
+                    if call_no == 1:
+                        a_first_read_done.set()
+                        await b_first_read_done.wait()
+                return await inner
+
+            return _gated()
+
+    class _ClientB(MockChatClient):
+        def __init__(self):
+            super().__init__(responses=[
+                MockResponse(tool_calls=[("read_file", "b-read-1", {"path": file_b})]),
+                MockResponse(tool_calls=[("read_file", "b-read-2", {"path": file_b})]),
+                MockResponse(text="b-iter1"),
+                MockResponse(tool_calls=[("read_file", "b-read-iter2", {"path": file_b})]),
+                MockResponse(text="b-iter2"),
+            ])
+
+        def _inner_get_response(self, *, messages, stream, options, **kwargs):
+            call_no = self._call_index
+            inner = super()._inner_get_response(messages=messages, stream=stream, options=options, **kwargs)
+
+            async def _gated():
+                if LAYOUT != "disjoint" and call_no == 0:
+                    await a_first_read_done.wait()
+                elif call_no == 1:
+                    b_first_read_done.set()
+                    await a_turn_ended.wait()
+                elif call_no == 3:
+                    b_iter2_started.set()
+                return await inner
+
+            return _gated()
+
+    main_client = MockChatClient(responses=[])
+    client_a = _ClientA()
+    client_b = _ClientB()
+
+    async def _main_client(*_args, **kwargs):
+        main_client._on_intermediate_text = kwargs.get("on_intermediate_text")
+        return main_client
+
+    async def _create_client(*args, **kwargs):
+        model = args[0] if args else kwargs.get("profile")
+        chosen = client_a if getattr(model, "id", "") == "model-a" else client_b
+        chosen._on_intermediate_text = kwargs.get("on_intermediate_text")
+        return chosen
+
+    patch.setattr(builder_module, "create_client", _main_client)
+    patch.setattr(agent_node_module, "create_client", _create_client)
+
+    edge_body = (
+        "_edge_calls = 0\n"
+        "def check_a(v):\n"
+        "    global _edge_calls\n"
+        "    _edge_calls += 1\n"
+        "    if _edge_calls == 1:\n"
+        "        raise RuntimeError('transient outgoing failure')\n"
+        "    return True\n"
+        if A_OUTCOME == "outgoing_rollback"
+        else "def check_a(v):\n    return True\n"
+    )
+    script = (
+        "from chrys.workflows import Retry, WorkflowBuilder\n"
+        "step = 0\n"
+        "def merge(value):\n"
+        "    global step\n"
+        "    step += 1\n"
+        "    return f'step-{step}'\n"
+        + edge_body
+        + "wf = WorkflowBuilder('parallel_grants')\n"
+        "def body(scope):\n"
+        "    fan = scope.python('fan', lambda v: v)\n"
+        "    a = scope.agent('node_a', profile='p_a', context_mode='loop',\n"
+        "                    retry=Retry(max_attempts=2, backoff=0))\n"
+        "    b = scope.agent('node_b', profile='p_b', context_mode='loop')\n"
+        "    a_gate = scope.python('a_gate', lambda v: v.text)\n"
+        "    joiner = scope.python('join', merge)\n"
+        "    scope.edge(fan, a)\n"
+        "    scope.edge(fan, b)\n"
+        "    scope.edge(a, a_gate, when=check_a)\n"
+        "    scope.join([a_gate, b], joiner)\n"
+        "    return fan, joiner\n"
+        "loop = wf.loop('work', body=body, until=lambda _v: step >= 2, max_iterations=2)\n"
+        "wf.start(loop)\n"
+        "wf.output(loop)\n"
+        "workflow = wf.build()\n"
+    )
+    write_workflow(project, "parallel_grants", script.encode("utf-8"))
+
+    prof_main = dc_replace(make_profile("main", builtins=["filesystem.read"]), approval=ApprovalConfig(default="skip"))
+    prof_a = dc_replace(
+        make_profile("p_a", builtins=["filesystem.read"]),
+        approval=ApprovalConfig(default="skip"),
+        model=ModelConfig(profile_id="model-a"),
+    )
+    prof_b = dc_replace(
+        make_profile("p_b", builtins=["filesystem.read"]),
+        approval=ApprovalConfig(default="skip"),
+        model=ModelConfig(profile_id="model-b"),
+    )
+    host = make_host(
+        Path(CONFIG),
+        project=project,
+        profiles=[prof_main, prof_a, prof_b],
+        models=[
+            ModelProfile(id="model-a", name="mock-a", provider="mock", model_id="mock", stream=False),
+            ModelProfile(id="model-b", name="mock-b", provider="mock", model_id="mock", stream=False),
+        ],
+        profile_name="main",
+        allow_user_interaction=True,
+        approval_mode=ApprovalMode.MANUAL,
+    )
+
+    prompts = []
+    tool_results = []
+    retried_a = False
+
+    async def on_approval(event):
+        if event.presentation_kind != "sandbox.read":
+            await host.event_bus.publish(ApprovalResponse(request_id=event.request_id, approved=True))
+            return
+        approve = not b_iter2_started.is_set()
+        prompts.append({"tool": event.tool_name, "intent": event.intent_summary, "approved": approve})
+        await host.event_bus.publish(
+            ApprovalResponse(
+                request_id=event.request_id,
+                approved=approve,
+                remember_choice="EXACT_TURN" if approve else "",
+            )
+        )
+
+    async def on_tool_result(event):
+        if event.tool_name == "read_file":
+            tool_results.append(event.result)
+
+    async def on_node_state(event):
+        nonlocal retried_a
+        if event.node_id == "node_a" and event.state == "awaiting_retry" and not retried_a:
+            retried_a = True
+            await host.event_bus.publish(
+                WorkflowNodeRetryRequest(
+                    run_id=event.run_id,
+                    node_id=event.node_id,
+                    activation_id=event.activation_id,
+                    request_id="retry-node-a",
+                    expected_failed_attempt=event.attempt,
+                )
+            )
+
+    await host.event_bus.subscribe(ApprovalRequest, on_approval)
+    await host.event_bus.subscribe(InvocationToolCallResult, on_tool_result)
+    await host.event_bus.subscribe(WorkflowNodeStateChanged, on_node_state)
+    try:
+        await confirm(host, "parallel_grants")
+        outcome, _events = await asyncio.wait_for(
+            run_workflow(host, "parallel_grants", input_text="start"), timeout=20
+        )
+        results["outcome"] = outcome.outcome.value
+        results["prompts"] = prompts
+        results["tool_results"] = tool_results
+        results["retried_a"] = retried_a
+        results["turn_end_observations"] = turn_end_observations
+        results["remaining_turn_grants"] = [
+            g.path for g in RT.grants.entries(host.workflow_session_id) if g.kind == "turn"
+        ]
+    finally:
+        await host.shutdown()
+        await host.event_bus.unsubscribe(ApprovalRequest, on_approval)
+        await host.event_bus.unsubscribe(InvocationToolCallResult, on_tool_result)
+        await host.event_bus.unsubscribe(WorkflowNodeStateChanged, on_node_state)
+        patch.undo()
+
+run(scenario)
+"""
+
+
+@pytest.mark.parametrize("layout", ["disjoint", "shared_dir", "parent_child"])
+@pytest.mark.parametrize("a_outcome", ["commit", "outgoing_rollback"])
+def test_parallel_loop_node_end_turn_keeps_sibling_turn_grant(sandbox: Sandbox, layout: str, a_outcome: str) -> None:
+    if layout == "disjoint":
+        dir_a = sandbox.granted / "a_dir"
+        dir_b = sandbox.granted / "b_dir"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        (dir_a / "a.txt").write_text("GRANTED-A", encoding="utf-8")
+        (dir_b / "b.txt").write_text("GRANTED-B", encoding="utf-8")
+    elif layout == "shared_dir":
+        shared = sandbox.granted / "shared"
+        shared.mkdir()
+        (shared / "a.txt").write_text("GRANTED-A", encoding="utf-8")
+        (shared / "b.txt").write_text("GRANTED-B", encoding="utf-8")
+    else:
+        shared = sandbox.granted / "shared"
+        nested = shared / "sub"
+        nested.mkdir(parents=True)
+        (shared / "a.txt").write_text("GRANTED-A", encoding="utf-8")
+        (nested / "b.txt").write_text("GRANTED-B", encoding="utf-8")
+
+    result = sandbox.run(
+        TOOLS + f"\nLAYOUT={layout!r}\nA_OUTCOME={a_outcome!r}\n" + _PARALLEL_LOOP_WORKFLOW,
+        env={"PYTHONPATH": str(Path(__file__).resolve().parents[3])},
+    )
+    assert result["__status__"]["value"] == "active", result
+    assert result["outcome"] == "completed", result
+    assert result["retried_a"] is (a_outcome == "outgoing_rollback"), result
+    assert result["turn_end_observations"] == [{"revoked_a": layout == "disjoint", "b_still_covered": True}], result
+    tool_results = result["tool_results"]
+    assert len(tool_results) == 4, tool_results
+    assert sum("GRANTED-A" in item for item in tool_results) == 1, tool_results
+    assert sum("GRANTED-B" in item for item in tool_results) == 2, tool_results
+    assert tool_results[-1].startswith("Error: sandbox:"), tool_results
+    prompts = result["prompts"]
+    if layout == "disjoint":
+        # Iter 1 B grant, iter 1 A grant, and iter 2 B re-prompt after B's own turn ended.
+        assert [p["approved"] for p in prompts] == [True, True, False], prompts
+    else:
+        # Iter 1 A grants the shared folder once; B reuses it before and after A ends; iter 2 B must re-prompt.
+        assert [p["approved"] for p in prompts] == [True, False], prompts
+    assert result["remaining_turn_grants"] == [], result

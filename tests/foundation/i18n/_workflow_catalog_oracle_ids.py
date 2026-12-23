@@ -132,6 +132,7 @@ WORKFLOW_MESSAGE_IDS = frozenset(
         "tui.workflow.command",
         "tui.workflow.confirm.button",
         "tui.workflow.confirm.title",
+        "tui.workflow.context_mode.loop",
         "tui.workflow.default_model",
         "tui.workflow.mode.chat",
         "tui.workflow.mode.workflow",

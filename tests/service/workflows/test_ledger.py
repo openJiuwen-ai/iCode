@@ -213,6 +213,64 @@ def test_legacy_and_current_confirmations_keep_only_the_last_entry(tmp_path, new
     assert json.loads(path.read_bytes())["entries"] == [unrelated.to_dict(), expected.to_dict()]
 
 
+def test_ledger_compatibility_across_context_mode_upgrade_isolated_and_loop(tmp_path: Path) -> None:
+    """TC-SDK-05: untouched legacy source stays confirmed; explicit isolated keeps spec_digest; loop changes it."""
+    import hashlib
+
+    from chrys.service.workflows.admission import spec_digest
+    from chrys.service.workflows.sdk import WorkflowBuilder
+    from chrys.service.workflows.sdk._builder import SCHEMA_VERSION
+    from chrys.service.workflows.values import canonical_json
+
+    def _build_manifest(context_mode: str | None) -> dict[str, object]:
+        wf = WorkflowBuilder("compat")
+
+        def body(scope):
+            kwargs = {} if context_mode is None else {"context_mode": context_mode}
+            node = scope.agent("coder", profile="Code", **kwargs)
+            return node, node
+
+        loop = wf.loop("L", body=body, until=lambda _v: True, max_iterations=2)
+        wf.start(loop)
+        wf.output(loop)
+        return wf.build().manifest()
+
+    def _manifest_digest(manifest: dict[str, object]) -> str:
+        return hashlib.sha256(canonical_json(manifest).encode("utf-8")).hexdigest()
+
+    legacy_manifest = _build_manifest(None)
+    isolated_manifest = _build_manifest("isolated")
+    loop_manifest = _build_manifest("loop")
+
+    legacy_md = _manifest_digest(legacy_manifest)
+    isolated_md = _manifest_digest(isolated_manifest)
+    loop_md = _manifest_digest(loop_manifest)
+    assert isolated_md == legacy_md
+    assert loop_md != legacy_md
+
+    legacy_spec = spec_digest("src-legacy", legacy_md, SCHEMA_VERSION)
+    upgraded_untouched_spec = spec_digest("src-legacy", isolated_md, SCHEMA_VERSION)
+    edited_explicit_isolated_spec = spec_digest("src-edited-isolated", isolated_md, SCHEMA_VERSION)
+    loop_spec = spec_digest("src-loop", loop_md, SCHEMA_VERSION)
+    assert upgraded_untouched_spec == legacy_spec
+    assert edited_explicit_isolated_spec != legacy_spec
+    assert loop_spec != legacy_spec
+
+    ledger = ConfirmationLedger(ledger_path(tmp_path))
+    legacy_entry = _entry(entry_digest="src-legacy", spec_digest=legacy_spec)
+    ledger.confirm(legacy_entry)
+    reloaded = ConfirmationLedger(ledger_path(tmp_path))
+
+    # Untouched legacy file upgraded in place keeps both entry_digest and manifest_digest -> stays confirmed.
+    assert reloaded.is_confirmed(_entry(entry_digest="src-legacy", spec_digest=upgraded_untouched_spec))
+    # Editing source to spell out context_mode='isolated' keeps manifest_digest identical but changes entry_digest.
+    assert not reloaded.is_confirmed(
+        _entry(entry_digest="src-edited-isolated", spec_digest=edited_explicit_isolated_spec)
+    )
+    # Opting into context_mode='loop' changes manifest_digest and spec_digest -> requires fresh confirmation.
+    assert not reloaded.is_confirmed(_entry(entry_digest="src-loop", spec_digest=loop_spec))
+
+
 def test_legacy_trust_covers_native_content_only_and_managed_scopes_are_independent(tmp_path: Path) -> None:
     path = ledger_path(tmp_path)
     path.parent.mkdir(parents=True)

@@ -88,3 +88,7 @@ class ContextWarningSource:
     def delivered(self, _messages: Sequence[Message]) -> None:
         """Request observer: a request carried the warning, which disarms it."""
         self._armed = False
+
+    def restore_armed(self, armed: bool) -> None:
+        """Restore armed state after a whole-activation rollback removes the delivered turn."""
+        self._armed = armed

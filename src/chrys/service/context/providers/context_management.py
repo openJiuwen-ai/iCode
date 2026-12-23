@@ -47,8 +47,9 @@ from chrys.service.llm.one_shot import get_final_response
 from chrys.service.tools.result_metadata import tool_error
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
 
+    from chrys.foundation.util.chrys_headers import RequestScope
     from chrys.service.context.compaction import CompressInfo, UnifiedContextStrategy
     from chrys.service.profiles.models.schema import ModelProfile
 
@@ -225,6 +226,8 @@ class ContextManagementProvider(ContextProvider):
         parent_session_id: str | None = None,
         session_dir: Path | None = None,
         tool_result_ceiling_tokens: int | None = None,
+        request_scope: RequestScope | None = None,
+        on_side_call_usage: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> None:
         super().__init__(source_id)
         self._profile = profile
@@ -234,6 +237,8 @@ class ContextManagementProvider(ContextProvider):
         self._session_id = session_id
         self._parent_session_id = parent_session_id
         self._session_dir = session_dir
+        self._request_scope = request_scope
+        self._on_side_call_usage = on_side_call_usage
         self._session: AgentSession | None = None
         self._strategy = strategy
         self._on_compress = on_compress
@@ -462,6 +467,7 @@ class ContextManagementProvider(ContextProvider):
         )
 
         try:
+            from chrys.foundation.errors import ProviderResponseError
             from chrys.foundation.util.chrys_headers import RequestRole
             from chrys.service.llm.clients import scoped_client
             from chrys.service.profiles.models.options import effective_chat_options
@@ -477,18 +483,26 @@ class ContextManagementProvider(ContextProvider):
             async with scoped_client(
                 self._profile,
                 request_role=RequestRole.CONTEXT_RECALL,
+                request_scope=self._request_scope,
                 session_id=self._session_id,
                 parent_session_id=self._parent_session_id,
                 session_dir=self._session_dir,
             ) as client:
                 with side_call_scope(ActorRole.COMPACTION):
-                    response = await get_final_response(
-                        client,
-                        messages,
-                        stream=self._profile.stream,
-                        options=chat_options,
-                        timeout=self._profile.http_read_timeout,
-                    )
+                    try:
+                        response = await get_final_response(
+                            client,
+                            messages,
+                            stream=self._profile.stream,
+                            options=chat_options,
+                            timeout=self._profile.http_read_timeout,
+                        )
+                    except ProviderResponseError as err:
+                        if err.usage_details and self._on_side_call_usage is not None:
+                            self._report_recall_usage(err.usage_details)
+                        raise
+            if self._on_side_call_usage is not None and response.usage_details:
+                self._report_recall_usage(response.usage_details)
             return response.text or "No answer could be generated from the compressed context."
         except Exception as e:
             logger.warning("recall_context failed: %s", format_exception_log_summary(e))
@@ -497,6 +511,14 @@ class ContextManagementProvider(ContextProvider):
                 _RECALL_OVERFLOW_TEXT if is_context_overflow(e) else _RECALL_FAILED_TEXT,
                 details={"compressed_context_id": compressed_context_id},
             )
+
+    def _report_recall_usage(self, usage_details: Mapping[str, Any]) -> None:
+        if self._on_side_call_usage is None:
+            return
+        try:
+            self._on_side_call_usage(usage_details)
+        except Exception:
+            logger.debug("recall_context usage report failed", exc_info=True)
 
     def _list_compressed_contexts(
         self,
