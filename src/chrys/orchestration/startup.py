@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 _INVALID_NO_PROXY_ENV = msg(
     "startup.invalid_no_proxy_env",
-    fallback="{var} is invalid for httpx and was ignored ({value}). Remove or fix this environment value.",
+    fallback="Ignored invalid entries in {var} ({value}).",
 )
 _INVALID_PROXY_ENV = msg(
     "startup.invalid_proxy_env",
@@ -245,7 +245,7 @@ def bootstrap_runtime(
     warnings.extend(
         Warning(
             code="invalid_no_proxy",
-            message=f"{var} is invalid for httpx and was ignored ({value!r}). Remove or fix this environment value.",
+            message=f"Ignored invalid entries in {var} ({value!r}).",
             display_message=_INVALID_NO_PROXY_ENV.bind(var=var, value=repr(value)),
         )
         for var, value in sanitize_no_proxy_env().items()

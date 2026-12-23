@@ -511,6 +511,49 @@ async def test_openai_async_client_passes_empty_key_when_profile_and_env_missing
     await _assert_empty_api_key_provider(client.kwargs["api_key"])
 
 
+@pytest.mark.parametrize(
+    ("key", "defaults", "extra", "expected"),
+    [
+        ("", None, {}, []),
+        ("", {"Authorization": "Custom static"}, {}, ["Custom static"]),
+        ("", None, {"authorization": "Custom request"}, ["Custom request"]),
+        ("sk-profile", None, {}, ["Bearer sk-profile"]),
+    ],
+)
+async def test_openai_authorization_on_the_wire(
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    defaults: dict[str, str] | None,
+    extra: dict[str, str],
+    expected: list[str],
+) -> None:
+    import httpx
+
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-provider")
+    sent: list[list[str]] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers.get_list("Authorization"))
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(record)) as http:
+        client = _build_openai_sdk_client(
+            api_key=key,
+            api_key_env="DEEPSEEK_API_KEY",
+            base_url="http://127.0.0.1:8090/v1",
+            timeout=1.0,
+            max_retries=0,
+            default_headers=defaults,
+            http_client=http,
+        )
+        await client.chat.completions.create(model="m", messages=[], extra_headers=extra)
+        await client.responses.create(model="m", input="hi", extra_headers=extra)
+
+    assert sent == [expected, expected]
+
+
 def test_openai_async_client_omits_base_url_when_neither_set(monkeypatch: pytest.MonkeyPatch) -> None:
     """Neither profile nor env sets base_url → key omitted (SDK uses default)."""
     monkeypatch.setattr("chrys.service.llm.sdk_openai.RetryGuardedAsyncOpenAI", _Spy)

@@ -2282,12 +2282,11 @@ msgstr "文件变更通知条目数"
 msgid "settings.workspace.mru_max_entries.label"
 msgstr "保留的最近工作目录数"
 
-#. English: {var} is invalid for httpx and was ignored ({value}). Remove or fix
-#. this environment value.
-#. chrys-meta={"fingerprint":"fa5d2528293a58608be0b69bd450b86f89d0afdab3b2cd20e47b1d2c03c721fd","multiline":false,"placeholders":["value","var"]}
+#. English: Ignored invalid entries in {var} ({value}).
+#. chrys-meta={"fingerprint":"6b481f1b71db80a1079e233cd7d6e2795ff7f64dbe045336321af32d5a3c734e","multiline":false,"placeholders":["value","var"]}
 #: src/chrys/orchestration/startup.py
 msgid "startup.invalid_no_proxy_env"
-msgstr "环境变量 {var} 的值对 httpx 无效，已忽略（{value}）。请移除或修正该环境变量。"
+msgstr "已忽略 {var} 中的无效条目（{value}）。"
 
 #. English: {var} is not a proxy address {app} can use and was ignored
 #. ({value}). Use an http://, https://, socks5:// or socks5h:// address, or
