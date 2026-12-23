@@ -118,6 +118,29 @@ def test_shadow_exact_match_for_final_command(prefix, suffix, expected):
     assert result.matches == matches
 
 
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{} && echo ok",
+        "{} || echo retry",
+        "{} | cat",
+        "if true; then {}; fi",
+        "if false; then :; elif true; then echo start; {}; fi",
+        "if false; then :; else {}; fi",
+    ],
+)
+def test_nested_redirect_preserves_argument_span_and_prefix(template):
+    command = template.format("bash ./build.sh >log --release 2>&1")
+    start = command.index("bash")
+    end = command.index(" 2>&1")
+    analysis = analyze(command)
+    (script,) = (node for node in analysis.executable_nodes if node.source_span[0] == start)
+    assert script.argv == ("bash", "./build.sh", "--release")
+    assert script.prefix == ("bash", "./build.sh")
+    assert script.source_span == (start, end)
+    assert (end, end + len(" 2>&1")) in analysis.command_suffixes
+
+
 @pytest.mark.parametrize("prefix", ["! ", "printf hello | ", "true && ! "])
 @pytest.mark.parametrize(
     ("header", "expected"),
