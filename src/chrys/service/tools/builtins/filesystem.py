@@ -312,17 +312,17 @@ def _default_eol_for_new_file(path: str) -> str:
     return os.linesep
 
 
-def decode_write_preview_before(raw: bytes) -> tuple[str, str]:
-    """Return display-safe existing content for overwrite approval previews."""
+def _decode_write_preview_before_with_encoding(raw: bytes) -> tuple[str, str, str | None]:
+    """Return display-safe existing content, preview reason, and detected encoding."""
     from chrys.foundation.text.encoding import EncodingDetector
 
     if EncodingDetector.looks_binary(raw):
-        return "", f"content-only; existing binary file ({len(raw)} bytes) not shown"
+        return "", f"content-only; existing binary file ({len(raw)} bytes) not shown", None
 
     detector = EncodingDetector()
     detection = detector.detect_from_bytes(raw)
     if detection.is_binary:
-        return "", f"content-only; existing binary file ({len(raw)} bytes) not shown"
+        return "", f"content-only; existing binary file ({len(raw)} bytes) not shown", None
 
     encoding = detection.encoding or "utf-8"
     normalized_encoding = encoding.lower().replace("_", "-")
@@ -330,8 +330,14 @@ def decode_write_preview_before(raw: bytes) -> tuple[str, str]:
     try:
         before_text = raw.decode(encoding, errors=decode_errors)
     except LookupError, UnicodeDecodeError:
-        return "", "content-only; existing file could not be decoded"
-    return _replace_surrogate_escapes(normalize_line_endings(before_text)), ""
+        return "", "content-only; existing file could not be decoded", None
+    return _replace_surrogate_escapes(normalize_line_endings(before_text)), "", encoding
+
+
+def decode_write_preview_before(raw: bytes) -> tuple[str, str]:
+    """Return display-safe existing content for overwrite approval previews."""
+    before_display_content, content_only_reason, _encoding = _decode_write_preview_before_with_encoding(raw)
+    return before_display_content, content_only_reason
 
 
 def plan_write_file(
@@ -389,8 +395,10 @@ def plan_write_file(
             else:
                 with open(source, "rb") as f:
                     raw = f.read()
-            eol = _detect_line_ending(raw, resolved)
-            before_display_content, content_only_reason = decode_write_preview_before(raw)
+            before_display_content, content_only_reason, detected_encoding = _decode_write_preview_before_with_encoding(
+                raw
+            )
+            eol = _detect_line_ending(raw, resolved, encoding=detected_encoding)
         else:
             eol = _default_eol_for_new_file(resolved)
 

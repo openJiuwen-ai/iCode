@@ -928,6 +928,32 @@ def test_edit_file_preserves_utf16_crlf_and_cjk_lf_endings(tmp_path: Path) -> No
     assert cjk_lf_file.read_bytes().decode("utf-16") == "不不不\nALPHA\n"
 
 
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+@pytest.mark.parametrize("with_bom", [False, True])
+def test_write_file_preserves_multibyte_crlf_on_overwrite(tmp_path: Path, encoding: str, with_bom: bool) -> None:
+    """write_file(overwrite=True) preserves CRLF for UTF-16/UTF-32 files with or without a BOM."""
+    path = tmp_path / "sample.txt"
+    prefix = "\ufeff" if with_bom else ""
+    path.write_bytes((prefix + "alpha\r\nbeta\r\n").encode(encoding))
+
+    res = write_file(path=str(path), content="x\ny\n", overwrite=True)
+
+    assert "Error" not in res
+    assert path.read_bytes() == b"x\r\ny\r\n"
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+def test_write_file_preserves_bomless_multibyte_cjk_lf_on_overwrite(tmp_path: Path, encoding: str) -> None:
+    """BOM-less UTF-16/UTF-32 LF files containing U+4E0D ('不', 0x0D 0x4E) keep LF on overwrite."""
+    path = tmp_path / "cjk_lf.txt"
+    path.write_bytes("不不不\nhello\n".encode(encoding))
+
+    res = write_file(path=str(path), content="x\ny\n", overwrite=True)
+
+    assert "Error" not in res
+    assert path.read_bytes() == b"x\ny\n"
+
+
 def test_default_eol_shell_scripts() -> None:
     for ext in (".sh", ".bash", ".zsh", ".fish", ".ksh", ".csh", ".tcsh", ".command"):
         assert _default_eol_for_new_file(f"/tmp/script{ext}") == "\n", ext
