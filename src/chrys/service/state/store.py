@@ -25,8 +25,8 @@ from chrys.foundation.config.settings import resolve_sessions_dir
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.models.session_surface import SessionSurface, parse_session_surface
 from chrys.foundation.models.side_questions import SideQuestionEntry
+from chrys.foundation.platform.files import _atomic_write_bytes, open_binary_read_with_retry
 from chrys.foundation.platform.files import atomic_write_text as _common_atomic_write_text
-from chrys.foundation.platform.files import open_binary_read_with_retry
 from chrys.foundation.platform.paths import dir_identity
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.util.abandonable import run_abandonable
@@ -736,9 +736,8 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
 
     def _heal_primary_unlocked(self, session_id: str, checkpoint: _CheckpointFile) -> None:
         try:
-            payload = dump_session_envelope(checkpoint.envelope)
-            _atomic_write_text(self._session_file(session_id), payload)
-            _atomic_write_text(self._backup_file(session_id), payload)
+            written = _atomic_write_text(self._session_file(session_id), dump_session_envelope(checkpoint.envelope))
+            self._update_backup_unlocked(session_id, written)
             logger.warning("Recovered corrupt session %s from %s", session_id, checkpoint.path)
         except Exception:
             logger.warning("Failed to heal session %s from %s", session_id, checkpoint.path, exc_info=True)
@@ -1104,14 +1103,17 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         successful write, but is itself updated atomically when it succeeds.
         Returns the checkpoint identity of the bytes written.
         """
-        payload = dump_session_envelope(data)
-        written = _atomic_write_text(self._session_file(session_id), payload)
+        written = _atomic_write_text(self._session_file(session_id), dump_session_envelope(data))
         self._delete_recovery_session_unlocked(session_id)
+        self._update_backup_unlocked(session_id, written)
+        return session_checkpoint_of(data, written)
+
+    def _update_backup_unlocked(self, session_id: str, written: bytes) -> None:
+        """Best-effort backup of the exact bytes returned by the primary text writer."""
         try:
-            _atomic_write_text(self._backup_file(session_id), payload)
+            _atomic_write_bytes(self._backup_file(session_id), written)
         except OSError:
             logger.warning("Failed to update session backup for %s", session_id, exc_info=True)
-        return session_checkpoint_of(data, written)
 
     def _save_session_sync(
         self,
@@ -2145,12 +2147,7 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
                 meta["custom_title"] = final_custom
             if generated_needs_write:
                 meta["generated_title"] = final_generated
-            payload = json.dumps(envelope, indent=2, ensure_ascii=False)
-            _atomic_write_text(session_file, payload)
-            try:
-                _atomic_write_text(self._backup_file(session_id), payload)
-            except OSError:
-                logger.warning("Failed to update session backup for %s", session_id, exc_info=True)
+            self._update_backup_unlocked(session_id, _atomic_write_text(session_file, dump_session_envelope(envelope)))
             self._patch_recovery_titles_unlocked(
                 session_id,
                 custom_title=final_custom if custom_needs_write else None,

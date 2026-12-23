@@ -9,6 +9,9 @@ import re
 TOKEN_UNITS_PER_TOKEN = 100
 """Fixed-point scale for accumulating estimates without per-chunk rounding."""
 
+MIN_UNITS_PER_CHAR = 25
+"""Every character contributes at least a quarter token."""
+
 _CJK_IDEOGRAPH_RANGES = (
     (0x4E00, 0x9FFF),  # CJK Unified Ideographs
     (0x3400, 0x4DBF),  # CJK Unified Ideographs Extension A
@@ -19,6 +22,12 @@ _CJK_IDEOGRAPH_RANGES = (
 _CJK_IDEOGRAPH_RUN = re.compile(
     "[" + "".join(f"{chr(first)}-{chr(last)}" for first, last in _CJK_IDEOGRAPH_RANGES) + "]+"
 )
+_SCAN_CHARS = 16_384
+
+
+def tokens_from_units(units: int) -> int:
+    """Round a complete estimate once, charging at least one token even for empty text."""
+    return max(1, units // TOKEN_UNITS_PER_TOKEN)
 
 
 class MixedLanguageTokenizer:
@@ -28,7 +37,7 @@ class MixedLanguageTokenizer:
     """
 
     def count_tokens(self, text: str) -> int:
-        return max(1, self.count_token_units(text) // TOKEN_UNITS_PER_TOKEN)
+        return tokens_from_units(self.count_token_units(text))
 
     def count_token_units(self, text: str) -> int:
         """Return additive hundredths of a token, with zero for empty text.
@@ -39,5 +48,16 @@ class MixedLanguageTokenizer:
         """
         # Counted in C: compaction estimates whole conversations on the event
         # loop, where a per-character Python loop held it for seconds.
-        ideographs = sum(map(len, _CJK_IDEOGRAPH_RUN.findall(text)))
-        return len(text) * 25 + ideographs * 35
+        units = len(text) * MIN_UNITS_PER_CHAR
+        if text.isascii():
+            return units
+        if len(text) <= _SCAN_CHARS:
+            ideographs = sum(map(len, _CJK_IDEOGRAPH_RUN.findall(text)))
+        else:
+            # Alternating scripts can yield a match for every other character.
+            # Bound the temporary list without copying slices. A run split at a
+            # boundary contributes the same total length across the two scans.
+            ideographs = 0
+            for start in range(0, len(text), _SCAN_CHARS):
+                ideographs += sum(map(len, _CJK_IDEOGRAPH_RUN.findall(text, start, start + _SCAN_CHARS)))
+        return units + ideographs * 35

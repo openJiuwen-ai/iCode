@@ -163,7 +163,7 @@ class SessionColumn:
     numeric: bool = False
     """Right-align cell contents (counts / sizes)."""
     searched: bool = True
-    """The search reads its cells, so a match is highlighted there (see ``_searchable_haystack``)."""
+    """The search reads its cells, so a match is highlighted there (see ``_matches_cells``)."""
 
 
 COLUMNS: tuple[SessionColumn, ...] = (
@@ -277,16 +277,21 @@ def row_cells(
     workspace_names: WorkspaceNames = _NO_WORKSPACE_NAMES,
 ) -> dict[str, str]:
     """Plain display strings for a Chat row, keyed by column key."""
-    cells = _chat_search_cells(meta, workspace_names)
+    return _complete_chat_cells(_chat_search_cells(meta, workspace_names), meta, now, render_message)
+
+
+def _complete_chat_cells(
+    cells: dict[str, str], meta: ChatSessionMeta, now: datetime | None, render_message: Callable[[MessageRef], str]
+) -> dict[str, str]:
+    """Add display-only columns after matching the searchable cells."""
     cells.setdefault("workspace", "")
-    return cells | {
-        "last_active": time_ago(meta.updated_at, now=now, render_message=render_message),
-        "size": format_size(meta.size_bytes),
-    }
+    cells["last_active"] = time_ago(meta.updated_at, now=now, render_message=render_message)
+    cells["size"] = format_size(meta.size_bytes)
+    return cells
 
 
-def _searchable_haystack(cells: dict[str, str]) -> str:
-    """Lower-cased searchable text: the strings of the searched cells.
+def _matches_cells(cells: dict[str, str], query_norm: str) -> bool:
+    """Search the strings of the visible columns selected for matching.
 
     These are the cells before the table fits them to the window: the full
     title and workspace name, and the directory name already capped at
@@ -304,7 +309,7 @@ def _searchable_haystack(cells: dict[str, str]) -> str:
     other needs a folder walk per session, which a search across every
     session cannot afford.
     """
-    return "\n".join(cells.values()).lower()
+    return not query_norm or query_norm in "\n".join(cells.values()).lower()
 
 
 @dataclass(frozen=True, slots=True)
@@ -337,8 +342,7 @@ def chat_match(
     if not query_norm:
         return SearchMatch(cells=True, prompt=False)
     return SearchMatch(
-        cells=query_norm
-        in _searchable_haystack(_chat_search_cells(meta, workspace_names, directory_cache=directory_cache)),
+        cells=_matches_cells(_chat_search_cells(meta, workspace_names, directory_cache=directory_cache), query_norm),
         prompt=query_norm in _prompt_haystack(meta).lower(),
     )
 
@@ -357,8 +361,9 @@ def workflow_match(
     if not query_norm:
         return SearchMatch(cells=True, prompt=False)
     return SearchMatch(
-        cells=query_norm
-        in _searchable_haystack(_workflow_search_cells(meta, run, status_labels, directory_cache=directory_cache)),
+        cells=_matches_cells(
+            _workflow_search_cells(meta, run, status_labels, directory_cache=directory_cache), query_norm
+        ),
         prompt=query_norm in run.input_text.lower(),
     )
 
@@ -379,19 +384,25 @@ def rank_search_matches(
     :func:`workflow_status_labels`), so it can run off the event loop.
     """
     query_norm = normalize_query(query)
+    if not query_norm:
+        return tuple(entry for entry in entries if entry.meta.kind == "chat" or entry.meta.latest_run is not None)
     visible: list[SessionListingEntry] = []
     prompt_only: list[SessionListingEntry] = []
     directory_cache: dict[str, str] = {}
     for entry in entries:
         meta = entry.meta
-        match = (
-            chat_match(meta, query_norm, workspace_names, directory_cache=directory_cache)
-            if meta.kind == "chat"
-            else workflow_match(meta, query_norm, status_labels, directory_cache=directory_cache)
-        )
-        if match.cells:
+        if meta.kind == "chat":
+            cells = _chat_search_cells(meta, workspace_names, directory_cache=directory_cache)
+            prompt = _prompt_haystack(meta)
+        elif (run := meta.latest_run) is not None:
+            cells = _workflow_search_cells(meta, run, status_labels, directory_cache=directory_cache)
+            prompt = run.input_text
+        else:
+            continue
+        # Ranking only needs the first hit. Leave the full prompt untouched for visible matches.
+        if _matches_cells(cells, query_norm):
             visible.append(entry)
-        elif match.prompt:
+        elif query_norm in prompt.lower():
             prompt_only.append(entry)
     return (*visible, *prompt_only)
 
@@ -449,8 +460,30 @@ _PROMPT_SNIPPET_CONTEXT = 24
 """Characters of first-prompt context kept on each side of a match."""
 
 
-def _prompt_snippet(prompt: str, query_norm: str) -> str:
-    """Whitespace-collapsed context around the first match in *prompt*.
+def _source_index(prompt: str, offset: int) -> int:
+    """Locate a character of prompt.lower() in the original prompt.
+
+    Only İ expands under default lowercasing. Count it in the left half
+    of each remaining range, so the total number of characters scanned
+    stays linear even if the match is at the very end.
+    """
+    lo, hi = 0, min(offset, len(prompt) - 1)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        width = mid - lo + prompt.count("İ", lo, mid)
+        if offset < width:
+            hi = mid - 1
+        else:
+            lo = mid
+            offset -= width
+    return lo
+
+
+def _row_match(cells: dict[str, str], query_norm: str, prompt: str) -> tuple[bool, str]:
+    """Whether to show this row and, for a prompt-only hit, its first snippet.
+
+    A visible hit needs no snippet. Otherwise one search both filters the
+    row and locates its tooltip evidence.
 
     Lowercasing may change string length ("İ" lowers to "i" plus a
     combining dot), so an index found in ``prompt.lower()`` cannot be
@@ -460,41 +493,27 @@ def _prompt_snippet(prompt: str, query_norm: str) -> str:
     copy — the same string the row-match filter searches, including its
     Greek final-sigma context handling; re-finding in a char-by-char
     lowered copy could hit an earlier position the filter never matched.
-    The slow path only builds a lowered-offset → source-offset table,
-    which stays aligned because per-char lower widths equal whole-string
-    lower widths: the sole expanding default mapping ("İ") is
-    unconditional, and the sole conditional one (final sigma) keeps
-    width 1 either way.
     """
-    if not query_norm:
-        return ""
+    if _matches_cells(cells, query_norm):
+        return True, ""
     lowered = prompt.lower()
     index = lowered.find(query_norm)
     if index < 0:
-        return ""
+        return False, ""
     if len(lowered) == len(prompt):
         # Equal lengths guarantee a 1:1 char mapping (every char lowers
         # to at least one char), so the index is a source offset already.
         match_start = index
         match_end = index + len(query_norm)
     else:
-        offsets: list[int] = []
-        for position, char in enumerate(prompt):
-            offsets.extend([position] * len(char.lower()))
-        if len(offsets) != len(lowered):
-            # A casing rule broke the width alignment (none exists in
-            # current Unicode): clamp rather than crash or mis-slice far.
-            match_start = min(index, len(prompt) - 1)
-            match_end = min(index + len(query_norm), len(prompt))
-        else:
-            match_start = offsets[index]
-            match_end = offsets[index + len(query_norm) - 1] + 1
+        match_start = _source_index(prompt, index)
+        match_end = _source_index(prompt, index + len(query_norm) - 1) + 1
     start = max(0, match_start - _PROMPT_SNIPPET_CONTEXT)
     end = min(len(prompt), match_end + _PROMPT_SNIPPET_CONTEXT)
     snippet = " ".join(prompt[start:end].split())
     prefix = "…" if start > 0 else ""
     suffix = "…" if end < len(prompt) else ""
-    return f"{prefix}{snippet}{suffix}"
+    return True, f"{prefix}{snippet}{suffix}"
 
 
 @dataclass(frozen=True)
@@ -557,17 +576,17 @@ def build_workflow_rows(
     query_norm = normalize_query(query)
     column = column_by_key(sort_column, workflow=True)
     status_labels = workflow_status_labels(render_message)
+    directory_cache: dict[str, str] = {}
     rows = []
     for meta in sessions:
         if meta.kind != "workflow" or meta.latest_run is None:
             continue
         run = meta.latest_run
-        match = workflow_match(meta, query_norm, status_labels)
-        if match.any:
-            cells = _workflow_search_cells(meta, run, status_labels) | {
-                "last_active": time_ago(run.updated_at, now=now, render_message=render_message),
-                "size": format_size(meta.size_bytes),
-            }
+        cells = _workflow_search_cells(meta, run, status_labels, directory_cache=directory_cache)
+        matched, snippet = _row_match(cells, query_norm, run.input_text)
+        if matched:
+            cells["last_active"] = time_ago(run.updated_at, now=now, render_message=render_message)
+            cells["size"] = format_size(meta.size_bytes)
             rows.append(
                 SessionRow(
                     meta,
@@ -575,15 +594,23 @@ def build_workflow_rows(
                     "",
                     cells,
                     True,
-                    prompt_only=not match.cells,
-                    prompt_snippet=_prompt_snippet(run.input_text, query_norm) if not match.cells else "",
+                    prompt_only=bool(snippet),
+                    prompt_snippet=snippet,
                     workflow=run,
                     cwd=meta.primary_cwd,
                 )
             )
 
+    return _rank_flat_rows(rows, column, sort_reverse, query_norm)
+
+
+def _rank_flat_rows(
+    rows: list[SessionRow], column: SessionColumn, sort_reverse: bool, query_norm: str
+) -> list[SessionRow]:
+    """Order matching rows without forks by the user's sort, with prompt-only hits last."""
     rows.sort(key=column.sort_value, reverse=sort_reverse)
-    rows.sort(key=lambda row: row.prompt_only)
+    if query_norm:
+        rows.sort(key=lambda row: row.prompt_only)
     return rows
 
 
@@ -624,44 +651,47 @@ def build_session_rows(
             continue
         by_short.setdefault(session_short_id(meta.session_id), meta)
 
-    children: dict[str, list[ChatSessionMeta]] = {}
-    roots: list[ChatSessionMeta] = []
-    for meta in by_short.values():
-        short = session_short_id(meta.session_id)
-        parent_short = session_short_id(meta.parent_session_id) if meta.parent_session_id else ""
-        if parent_short and parent_short != short and parent_short in by_short:
-            children.setdefault(parent_short, []).append(meta)
+    children: dict[str, list[str]] = {}
+    roots: list[str] = []
+    for short, meta in by_short.items():
+        parent = session_short_id(meta.parent_session_id) if meta.parent_session_id else ""
+        if parent and parent != short and parent in by_short:
+            children.setdefault(parent, []).append(short)
         else:
-            roots.append(meta)
+            roots.append(short)
 
-    # Parent cycles (corrupt data) leave members unreachable from any root;
-    # promote them so every session still lists.  The emitted-set below
-    # keeps the traversal from looping or duplicating rows.
-    reachable: set[str] = set()
-    stack = [session_short_id(root.session_id) for root in roots]
-    while stack:
-        short = stack.pop()
-        if short in reachable:
-            continue
-        reachable.add(short)
-        stack.extend(session_short_id(child.session_id) for child in children.get(short, ()))
-    roots.extend(meta for short, meta in by_short.items() if short not in reachable)
-
-    rows_by_short = {
-        short: SessionRow(
+    rows_by_short: dict[str, SessionRow] = {}
+    directory_cache: dict[str, str] = {}
+    for short, meta in by_short.items():
+        cells = _chat_search_cells(meta, workspace_names, directory_cache=directory_cache)
+        matched, snippet = _row_match(cells, query_norm, _prompt_haystack(meta))
+        if not matched and short not in children:
+            continue  # Only a parent can anchor a matching fork.
+        rows_by_short[short] = SessionRow(
             meta,
             0,
             "",
-            row_cells(meta, now=now, render_message=render_message, workspace_names=workspace_names),
-            True,
+            _complete_chat_cells(cells, meta, now, render_message),
+            matched,
+            prompt_only=bool(snippet),
+            prompt_snippet=snippet,
             cwd=listed_cwd(meta, workspace_names),
         )
-        for short, meta in by_short.items()
-    }
-    matches = {short: chat_match(meta, query_norm, workspace_names) for short, meta in by_short.items()}
-    cell_matched = {short: match.cells for short, match in matches.items()}
-    prompt_matched = {short: match.prompt for short, match in matches.items()}
-    matched = {short: match.any for short, match in matches.items()}
+
+    if not children:
+        return _rank_flat_rows(list(rows_by_short.values()), column, sort_reverse, query_norm)
+
+    # Parent cycles leave members unreachable from any root. Promote
+    # them so every session lists, then emit each at most once.
+    reachable: set[str] = set()
+    pending = roots.copy()
+    while pending:
+        short = pending.pop()
+        if short in reachable:
+            continue
+        reachable.add(short)
+        pending.extend(children.get(short, ()))
+    roots.extend(short for short in by_short if short not in reachable)
 
     # Bottom-up subtree visibility: a row stays when it matches or any
     # descendant does (ancestors anchor the tree for matching forks).
@@ -671,7 +701,7 @@ def build_session_rows(
     # decides the root-level cell-vs-prompt ordering below.
     visible: dict[str, bool] = {}
     cell_reach: dict[str, bool] = {}
-    for start in by_short:
+    for start in rows_by_short if query_norm else ():
         if start in visible:
             continue
         on_path: set[str] = set()
@@ -680,72 +710,48 @@ def build_session_rows(
             short, expanded = walk.pop()
             if expanded:
                 on_path.discard(short)
-                child_shorts = [session_short_id(child.session_id) for child in children.get(short, ())]
-                visible[short] = matched[short] or any(visible.get(child, False) for child in child_shorts)
-                cell_reach[short] = cell_matched[short] or any(cell_reach.get(child, False) for child in child_shorts)
+                child_shorts = children.get(short, ())
+                row = rows_by_short[short]
+                visible[short] = row.matched or any(visible.get(child, False) for child in child_shorts)
+                cell_reach[short] = (row.matched and not row.prompt_only) or any(
+                    cell_reach.get(child, False) for child in child_shorts
+                )
                 continue
-            if short in visible or short in on_path:
+            if short not in rows_by_short or short in visible or short in on_path:
                 continue
             on_path.add(short)
             walk.append((short, True))
             walk.extend(
-                (child_short, False)
-                for child in children.get(short, ())
-                if (child_short := session_short_id(child.session_id)) not in visible and child_short not in on_path
+                (child, False) for child in children.get(short, ()) if child not in visible and child not in on_path
             )
 
-    def ranked(metas: list[ChatSessionMeta]) -> list[ChatSessionMeta]:
-        """Sibling ordering: the user's sort, then a stable partition that
-        moves subtrees found only through prompt text behind subtrees with
-        a visible cell match (no-op without a query — everything
-        cell-matches).  Applied at EVERY level, not just the roots, so a
-        prompt-only fork cannot overtake its visibly matching sibling."""
-        result = sorted(
-            metas, key=lambda meta: sort_key(rows_by_short[session_short_id(meta.session_id)]), reverse=sort_reverse
-        )
-        result.sort(key=lambda meta: not cell_reach[session_short_id(meta.session_id)])
+    def ranked(siblings: list[str]) -> list[str]:
+        """Sort every sibling group by the user's sort, then move prompt-only subtrees last."""
+        if query_norm:
+            siblings = [short for short in siblings if visible.get(short)]
+        result = sorted(siblings, key=lambda short: sort_key(rows_by_short[short]), reverse=sort_reverse)
+        if query_norm:
+            result.sort(key=lambda short: not cell_reach[short])
         return result
-
-    def guide_prefix(ancestor_last_flags: tuple[bool, ...]) -> str:
-        if not ancestor_last_flags:
-            return ""
-        runs = ["  " if is_last else "│ " for is_last in ancestor_last_flags[:-1]]
-        runs.append("└ " if ancestor_last_flags[-1] else "├ ")
-        return "".join(runs)
 
     rows: list[SessionRow] = []
     emitted: set[str] = set()
-    # Pre-order DFS with an explicit stack (children pushed reversed so the
-    # ranked order pops first).
-    stack: list[tuple[ChatSessionMeta, tuple[bool, ...]]] = [
-        (root, ()) for root in reversed(ranked(roots)) if visible[session_short_id(root.session_id)]
-    ]
+    # Pre-order DFS. Siblings share the completed guide of their ancestors.
+    stack = [(short, 0, "", True) for short in reversed(ranked(roots))]
     while stack:
-        meta, ancestor_last_flags = stack.pop()
-        short = session_short_id(meta.session_id)
+        short, depth, indent, last = stack.pop()
         if short in emitted:
             continue
         emitted.add(short)
-        rows.append(
-            replace(
-                rows_by_short[short],
-                depth=len(ancestor_last_flags),
-                tree_prefix=guide_prefix(ancestor_last_flags),
-                matched=matched[short],
-                prompt_only=prompt_matched[short] and not cell_matched[short],
-                prompt_snippet=(
-                    _prompt_snippet(_prompt_haystack(meta), query_norm)
-                    if prompt_matched[short] and not cell_matched[short]
-                    else ""
-                ),
-            )
-        )
-        kept = [
-            child
-            for child in ranked(children.get(short, []))
-            if visible[session_short_id(child.session_id)] and session_short_id(child.session_id) not in emitted
-        ]
-        last_index = len(kept) - 1
-        for index in range(last_index, -1, -1):
-            stack.append((kept[index], (*ancestor_last_flags, index == last_index)))
+        row = rows_by_short[short]
+        if depth:
+            row = replace(row, depth=depth, tree_prefix=indent + ("└ " if last else "├ "))
+        rows.append(row)
+        if short not in children:
+            continue
+        if depth:
+            indent += "  " if last else "│ "
+        kept = [child for child in ranked(children[short]) if child not in emitted]
+        for index, child in enumerate(reversed(kept)):
+            stack.append((child, depth + 1, indent, index == 0))
     return rows

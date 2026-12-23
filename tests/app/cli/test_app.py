@@ -19,6 +19,31 @@ from chrys.foundation.platform.files import atomic_write_owner_only_text
 from tests.support.paths import REPO_ROOT
 
 
+@pytest.mark.parametrize("command", ["run", "acp"])
+@pytest.mark.parametrize(("prefix", "flag"), [([], "-h"), ([], "--help"), (["--sandbox"], "--help")])
+def test_standalone_help_skips_runtime_imports(monkeypatch, capsys, command: str, prefix: list[str], flag: str) -> None:
+    monkeypatch.setitem(sys.modules, f"chrys.app.cli.{command}", None)
+    monkeypatch.setattr(sys, "argv", [APP_COMMAND, *prefix, command, flag])
+    with pytest.raises(SystemExit) as exit_info:
+        cli_app.main()
+    assert exit_info.value.code == 0
+    output = capsys.readouterr()
+    assert f"{APP_COMMAND} {command}" in output.out
+    assert "--agent" in output.out
+    assert not output.err
+
+
+@pytest.mark.parametrize(("command", "option"), [("run", "-a"), ("acp", "--approval")])
+def test_help_after_a_missing_option_value_still_reports_the_error(monkeypatch, capsys, command, option) -> None:
+    monkeypatch.setattr(sys, "argv", [APP_COMMAND, command, option, "--help"])
+    with pytest.raises(SystemExit) as exit_info:
+        cli_app.main()
+    assert exit_info.value.code == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert option in output.err
+
+
 def test_chrys_run_dispatches_to_run_subcommand(monkeypatch) -> None:
     calls: list[list[str]] = []
 
@@ -33,6 +58,10 @@ def test_chrys_run_dispatches_to_run_subcommand(monkeypatch) -> None:
 
     assert cli_app.main() == 7
     assert calls == [["hello", "--agent", "Code"]]
+
+    monkeypatch.setattr(sys, "argv", ["chrys", "run", "-a", "Code", "--", "--help"])
+    assert cli_app.main() == 7
+    assert calls[-1] == ["-a", "Code", "--", "--help"]
 
 
 def test_pyapp_main_exits_with_dispatcher_return_code(monkeypatch) -> None:

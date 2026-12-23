@@ -413,7 +413,7 @@ def encode_content(
 
 def image_part(content: Content) -> dict[str, Any]:
     """An ``image_url`` part, or a text part saying the image was left out when the API can't read it."""
-    if (image := wire_image(content)) is None:
+    if (image := wire_image(content, include_data=False)) is None:
         return {"type": "text", "text": UNSUPPORTED_IMAGE_TEXT}
     return _image_url_part(image, content)
 
@@ -482,7 +482,7 @@ def lower_function_result(content: Content) -> tuple[str, list[dict[str, Any]]]:
             texts.append(item.text or "")
         elif item.type in ("data", "uri"):
             if is_image_content(item) and isinstance(item.uri, str):
-                if (image := wire_image(item)) is None:
+                if (image := wire_image(item, include_data=False)) is None:
                     texts.append(UNSUPPORTED_IMAGE_TEXT)
                     continue
                 images.append({"type": "text", "text": f"Image from tool call {content.call_id}, item {position}:"})

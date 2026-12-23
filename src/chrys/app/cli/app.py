@@ -337,6 +337,13 @@ def main() -> int:
     if argv in (["--help"], ["-h"]):
         build_parser().print_help()
         return 0
+    # Only short-circuit standalone help. A later "--help" may be prompt
+    # text after "--", or follow an option that must report a parse error.
+    if len(argv) == 2 and argv[0] in {"run", "acp"} and argv[1] in {"-h", "--help"}:
+        from chrys.app.cli.runtime_parsers import build_acp_parser, build_run_parser
+
+        parser = build_run_parser() if argv[0] == "run" else build_acp_parser()
+        parser.parse_args(argv[1:])
     if argv and argv[0] in _PLURAL_ALIASES:
         argv = [_PLURAL_ALIASES[argv[0]], *argv[1:]]
     if argv and argv[0] == "run":

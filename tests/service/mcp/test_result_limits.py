@@ -136,6 +136,34 @@ async def test_list_result_is_copy_bounded_and_keeps_non_text_items(tmp_path: Pa
     assert spill_file.read_text() == f"{'x' * 10_000}\n\nlater text"
 
 
+@pytest.mark.parametrize("padding", ["", " ", "\t", " \t\u3000"], ids=["empty", "space", "tab", "mixed"])
+async def test_blank_lines_do_not_hide_mcp_payload_or_omission_notice(tmp_path: Path, padding: str) -> None:
+    body = f"{padding}\nHEAD" + "x" * 40_000 + f"TAIL\n{padding}\n"
+    source = [Content.from_text(body), Content.from_text("later")]
+
+    (item,) = await truncate_mcp_result(source, 8000, tmp_path)
+
+    assert item.text.startswith(f"{padding}\nHEAD") and item.text.endswith(f"TAIL\n{padding}\n")
+    assert item.text.count("truncated") == 1
+    assert "[1 further text items omitted.]" in item.text
+    assert _tokenizer.count_tokens(item.text) <= 8000
+    (spill,) = (tmp_path / TOOL_RESULTS_DIR_NAME).glob("mcp_*.txt")
+    assert str(spill) in item.text
+    assert spill.read_text(encoding="utf-8") == f"{body}\n\nlater"
+
+
+async def test_final_mcp_block_fits_after_crlf_normalization() -> None:
+    rows = [f"row{i:04d}" for i in range(1000)]
+    first = Content.from_text("x")
+    last = Content.from_text("\r\n".join(rows))
+
+    prefix, item = await truncate_mcp_result([first, last], 2000, None)
+
+    assert prefix is first
+    assert item.text == "\n".join(rows)
+    assert _tokenizer.count_tokens(f"{prefix.text}\n{item.text}") <= 2000
+
+
 async def test_list_result_keeps_spill_notice_when_first_item_fits_its_slot(tmp_path: Path) -> None:
     first = Content.from_text("中" * 132)
     later = Content.from_text("x" * 10_000)

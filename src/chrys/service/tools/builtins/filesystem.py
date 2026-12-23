@@ -34,7 +34,7 @@ from chrys.foundation.platform.files import (
 )
 from chrys.foundation.platform.paths import resolve_existing_path, resolve_workspace_path
 from chrys.foundation.text.images import MAX_IMAGE_BYTES, ImageProcessingError, load_image_file
-from chrys.foundation.text.lines import normalize_line_endings, split_lines
+from chrys.foundation.text.lines import iter_line_spans, normalize_line_endings, split_lines
 from chrys.kernel import Content, FunctionTool
 from chrys.service.mutations.pipeline import observe_publication
 from chrys.service.tools.approval_targets import (
@@ -385,7 +385,7 @@ def _read_file_impl(
 ) -> str:
 
     from chrys.foundation.text.encoding import EncodingDetector
-    from chrys.foundation.text.tokenizer import TOKEN_UNITS_PER_TOKEN, MixedLanguageTokenizer
+    from chrys.foundation.text.tokenizer import MIN_UNITS_PER_CHAR, TOKEN_UNITS_PER_TOKEN, MixedLanguageTokenizer
 
     if type(offset) is not int or offset < 1:
         return tool_error("invalid_offset", "offset must be an integer >= 1 (the first line is 1).")
@@ -438,8 +438,7 @@ def _read_file_impl(
         with open(resolved, encoding=encoding, errors="replace") as f:
             content = f.read()
 
-        lines = split_lines(content)
-        total_lines = len(lines)
+        lines, total_lines = iter_line_spans(content, offset - 1, limit)
         total_chars = len(content)
 
         # The default offset also admits an empty file.
@@ -449,8 +448,6 @@ def _read_file_impl(
                 f"offset ({offset}) is beyond the end of the file ({total_lines} lines).",
                 details={"offset": offset, "total_lines": total_lines},
             )
-        lines = lines[offset - 1 : offset - 1 + limit]
-
         header = f"File: {display_resolved} ({total_lines} lines, {total_chars} chars)\n"
         # Keep fractional estimates across lines instead of rounding each line.
         remaining_units = max_tokens * TOKEN_UNITS_PER_TOKEN - tokenizer.count_token_units(header)
@@ -463,13 +460,20 @@ def _read_file_impl(
         next_line = offset
         long_lines: list[tuple[int, int]] = []
 
-        for i, line in enumerate(lines):
+        for i, (start, end) in enumerate(lines):
             line_num = offset + i
-            original_length = len(line)
+            original_length = end - start
             # A single-line read can recover a long line, within the token budget.
             char_truncated = limit != 1 and original_length > _MAX_LINE_DISPLAY_CHARS
             if char_truncated:
-                line = line[:_MAX_LINE_DISPLAY_CHARS] + "... [truncated]"
+                line = content[start : start + _MAX_LINE_DISPLAY_CHARS] + "... [truncated]"
+            elif limit == 1:
+                # Keep one character past the largest possible fit so an
+                # oversized line still takes the normal partial-line path.
+                cap = max(0, remaining_units // MIN_UNITS_PER_CHAR + 1)
+                line = content[start : min(end, start + cap)]
+            else:
+                line = content[start:end]
             formatted = f"{line_num}|{line}\n"
             line_units = tokenizer.count_token_units(formatted)
             if line_units > remaining_units:
@@ -503,6 +507,7 @@ def _read_file_impl(
             last_line_num = line_num
             next_line = line_num + 1
 
+        del lines, content  # A partially consumed iterator still holds the file text.
         result = header + "".join(output_lines)
 
         if long_lines:
