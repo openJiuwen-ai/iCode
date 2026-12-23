@@ -1085,3 +1085,94 @@ def test_windows_path_update_powershell_logic(
     assert outcome["found"] is expect_found
     assert outcome["wrote"] is (not expect_found)
     assert outcome["updated"] == expected_updated
+
+
+@pytest.mark.parametrize(
+    ("initial_path", "install_dir", "expected_installed_path"),
+    [
+        # LOCALAPPDATA=C:\Apps;Beta with empty original PATH -> uninstall restores empty PATH.
+        ("", r"C:\Apps;Beta\chrys\bin", r'"C:\Apps;Beta\chrys\bin"'),
+        # LOCALAPPDATA=C:\Apps;Beta with D:\Other original PATH -> uninstall restores D:\Other.
+        (r"D:\Other", r"C:\Apps;Beta\chrys\bin", r'"C:\Apps;Beta\chrys\bin";D:\Other'),
+        # Original PATH has NFD Rene\u0301 while install dir is NFC Ren\u00e9 -> uninstall preserves NFD entry.
+        (
+            "C:\\Users\\Rene\u0301\\AppData\\Local\\chrys\\bin",
+            "C:\\Users\\Ren\u00e9\\AppData\\Local\\chrys\\bin",
+            "C:\\Users\\Ren\u00e9\\AppData\\Local\\chrys\\bin;C:\\Users\\Rene\u0301\\AppData\\Local\\chrys\\bin",
+        ),
+        # Original PATH differs only by soft hyphen U+00AD -> uninstall preserves it.
+        (
+            "C:\\Users\\Al\u00adice\\AppData\\Local\\chrys\\bin",
+            "C:\\Users\\Alice\\AppData\\Local\\chrys\\bin",
+            "C:\\Users\\Alice\\AppData\\Local\\chrys\\bin;C:\\Users\\Al\u00adice\\AppData\\Local\\chrys\\bin",
+        ),
+        # Original PATH has quoted entry with double semicolons and siblings -> preserved verbatim & in order.
+        (
+            r'"C:\Tools;;Beta";D:\Other;C:\Users\Alice\AppData\Local\chrys\bin2',
+            r"C:\Users\Alice\AppData\Local\chrys\bin",
+            r'C:\Users\Alice\AppData\Local\chrys\bin;"C:\Tools;;Beta";D:\Other;C:\Users\Alice\AppData\Local\chrys\bin2',
+        ),
+    ],
+)
+def test_windows_path_install_reinstall_uninstall_roundtrip_powershell(
+    initial_path: str,
+    install_dir: str,
+    expected_installed_path: str,
+) -> None:
+    """Run real PowerShell install -> reinstall -> uninstall scripts against a temporary Process variable."""
+    import json
+    import shutil
+
+    from chrys.app import uninstaller
+
+    pwsh = shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
+    if pwsh is None:
+        pytest.skip("PowerShell is not available in this environment")
+
+    def run_ps_script(script: str, current_path: str, env_key: str) -> dict[str, object]:
+        # Redirect registry User Path calls in the production script to a temporary Process env var.
+        scoped = script.replace(
+            '[Environment]::GetEnvironmentVariable("Path", "User")',
+            '[Environment]::GetEnvironmentVariable("ICODE_TEST_PATH", "Process")',
+        ).replace(
+            '[Environment]::SetEnvironmentVariable("Path", $updated, "User")',
+            '[Environment]::SetEnvironmentVariable("ICODE_TEST_PATH", $updated, "Process"); $wrote = $true',
+        )
+        assert scoped != script
+        harness = (
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+            "$wrote = $false; "
+            "$msg = . { "
+            + scoped
+            + " }; "
+            + '$final = [Environment]::GetEnvironmentVariable("ICODE_TEST_PATH", "Process"); '
+            + '@{ wrote = $wrote; msg = [string]$msg; path = if ($null -eq $final) { "" } else { $final } }'
+            + " | ConvertTo-Json -Compress"
+        )
+        proc = subprocess.run(
+            [pwsh, "-NoProfile", "-Command", harness],
+            env={**os.environ, env_key: install_dir, "ICODE_TEST_PATH": current_path},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        return json.loads(proc.stdout.strip())
+
+    # 1. First install adds exactly one entry.
+    first_install = run_ps_script(installer._WINDOWS_ADD_USER_PATH_SCRIPT, initial_path, "ICODE_INSTALL_DIR")
+    assert first_install["wrote"] is True
+    assert first_install["path"] == expected_installed_path
+
+    # 2. Reinstall detects the entry and does not write.
+    reinstall = run_ps_script(installer._WINDOWS_ADD_USER_PATH_SCRIPT, str(first_install["path"]), "ICODE_INSTALL_DIR")
+    assert reinstall["wrote"] is False
+    assert reinstall["msg"] == "Already in PATH"
+    assert reinstall["path"] == expected_installed_path
+
+    # 3. Uninstall removes only the installed entry and restores the exact original PATH.
+    uninstall = run_ps_script(uninstaller._DROP_USER_PATH_ENTRY, str(reinstall["path"]), "ICODE_UNINSTALL_DIR")
+    assert uninstall["wrote"] is True
+    assert uninstall["msg"] == "removed"
+    assert uninstall["path"] == initial_path

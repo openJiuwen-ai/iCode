@@ -567,9 +567,13 @@ def _installed_commands(alias: Path | None) -> str:
     return f"'{APP_COMMAND}' or '{_INSTALLED_BINARY}'" if alias is not None else f"'{_INSTALLED_BINARY}'"
 
 
-_WINDOWS_COMPUTE_PATH_UPDATE_PS = (
-    '$dir = $env:ICODE_INSTALL_DIR.TrimEnd("\\"); '
+# Shared PowerShell helper that splits $p on semicolons outside double quotes,
+# compares each entry against $dir (stripping matching outer quotes and trailing
+# backslashes with OrdinalIgnoreCase), and records $found and $kept (all
+# non-matching entries verbatim in their original order).
+_WINDOWS_PARTITION_USER_PATH_PS = (
     "$found = $false; "
+    "$kept = @(); "
     "if ($p) { "
     '$inQuote = $false; $buf = ""; $entries = @(); '
     "for ($i = 0; $i -lt $p.Length; $i++) { "
@@ -584,11 +588,20 @@ _WINDOWS_COMPUTE_PATH_UPDATE_PS = (
     "if ($e.Length -ge 2 -and $e.StartsWith('\"') -and $e.EndsWith('\"')) { "
     "$e = $e.Substring(1, $e.Length - 2) "
     "} "
-    'if ($e -and [string]::Equals($e.TrimEnd("\\"), $dir, [StringComparison]::OrdinalIgnoreCase)) { $found = $true; break } '
+    'if ($e -and [string]::Equals($e.TrimEnd("\\"), $dir, [StringComparison]::OrdinalIgnoreCase)) { '
+    "$found = $true "
+    "} else { "
+    "$kept += $entry "
     "} "
     "} "
-    '$pathEntry = if ($dir.Contains(";")) { [string][char]34 + $dir + [char]34 } else { $dir }; '
-    '$updated = if ($found) { $p } elseif ($p) { $pathEntry + ";" + $p } else { $pathEntry }; '
+    "} "
+)
+
+_WINDOWS_COMPUTE_PATH_UPDATE_PS = (
+    '$dir = $env:ICODE_INSTALL_DIR.TrimEnd("\\"); '
+    + _WINDOWS_PARTITION_USER_PATH_PS
+    + '$pathEntry = if ($dir.Contains(";")) { [string][char]34 + $dir + [char]34 } else { $dir }; '
+    + '$updated = if ($found) { $p } elseif ($p) { $pathEntry + ";" + $p } else { $pathEntry }; '
 )
 
 _WINDOWS_ADD_USER_PATH_SCRIPT = (

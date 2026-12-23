@@ -23,6 +23,7 @@ from pathlib import Path
 from chrys.app.install_flavor import InstallFlavor, detect_install_flavor, uninstall_command
 from chrys.app.installer import (
     _INSTALLED_BINARY,
+    _WINDOWS_PARTITION_USER_PATH_PS,
     _find_pyapp_version_dir,
     _find_windows_powershell,
     _print_error,
@@ -36,19 +37,21 @@ from chrys.foundation.branding import APP_COMMAND, APP_DISPLAY_NAME
 from chrys.foundation.platform import conventional_config_dir, get_platform
 from chrys.foundation.platform.paths import real_path
 
+_WINDOWS_COMPUTE_PATH_REMOVAL_PS = (
+    '$dir = $env:ICODE_UNINSTALL_DIR.TrimEnd("\\"); '
+    + _WINDOWS_PARTITION_USER_PATH_PS
+    + '$updated = if ($found) { $kept -join ";" } else { $p }; '
+)
+
 # Drops the folder named by ICODE_UNINSTALL_DIR from the user PATH and prints "removed" when it
 # was there. Like `icode install`, it goes through .NET, which writes the other entries back with
 # any %VARIABLE% in them expanded. A .NET call that fails ends only its own statement, so without
 # "Stop" a refused write would still print "removed" and exit 0.
 _DROP_USER_PATH_ENTRY = (
     '$ErrorActionPreference = "Stop"; '
-    '$dir = $env:ICODE_UNINSTALL_DIR.TrimEnd("\\"); '
-    '$path = [Environment]::GetEnvironmentVariable("Path", "User"); '
-    "if ($path) { "
-    '$parts = @($path -split ";"); '
-    '$kept = @($parts | Where-Object { $_.TrimEnd("\\") -ne $dir }); '
-    "if ($kept.Count -ne $parts.Count) { "
-    '[Environment]::SetEnvironmentVariable("Path", ($kept -join ";"), "User"); "removed" } }'
+    '$p = [Environment]::GetEnvironmentVariable("Path", "User"); '
+    + _WINDOWS_COMPUTE_PATH_REMOVAL_PS
+    + 'if ($found) { [Environment]::SetEnvironmentVariable("Path", $updated, "User"); "removed" }'
 )
 
 # Windows keeps a running program's files locked, and this process runs from the very files it
