@@ -50,6 +50,7 @@ process 后端随 iCode 主安装包提供，只有请求保护时才加载。�
 | 位置 | 命令和文件工具 |
 |---|---|
 | 本会话的工作文件夹 | 可改 |
+| [当前会话的临时目录](../daily-use/sessions.md#会话临时文件) | 内置文件工具可改。Shell 可读取和运行脚本，不能写入 |
 | 系统临时文件夹 | 可改 |
 | 构建缓存，比如 `~/.cache`、`~/.npm`、`~/.cargo/registry` | 可改 |
 | 其他位置 | 不可改，除非你授权 |
@@ -65,9 +66,7 @@ process 后端随 iCode 主安装包提供，只有请求保护时才加载。�
 
 会话存储遵循 `CHRYS_SESSION_ROOT_DIR` 或 `storage.session_root_dir`，修改位置在下次启动时生效。iCode 仅向内部存储开放 `sessions/` 目录。路径授权和 `sandbox.files.commands.write_paths` 都不能授予内部存储的写权限。
 
-内置文件工具可按[审批规则](approval.md)管理当前会话 `tmp/` 子目录中的文件。Shell 命令可以读取和运行该目录中的脚本，但脚本本身不能写入该目录。建议将结果输出到标准输出。需要写入临时数据库等中间文件时，可让脚本使用运行结束后自动清理的系统临时目录。
-
-如果会话目录通过链接指向 `sessions/` 之外的位置，Shell 访问其 `tmp/` 目录时遵循目标位置原有的授权规则。链接本身不会授予读取权限。
+如果会话目录链接到 `sessions/` 之外，Shell 访问临时文件时遵循目标位置的权限设置。
 
 钩子、技能脚本和 MCP 服务也受同样的限制：钩子往主目录中这些文件夹以外的位置写文件，会收到 Operation not permitted。请让它写到工作文件夹或临时文件夹，或把它的文件夹加入 `sandbox.files.commands.write_paths`。
 

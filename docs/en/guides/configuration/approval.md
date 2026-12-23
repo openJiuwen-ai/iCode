@@ -18,17 +18,9 @@ Which tool calls require approval is determined by the agent profile's `approval
 >
 > **Manual mode does not prompt on every tool call.** Only calls that require approval open a dialog; safe read-only or auto-approved operations still run directly (see [Understand automatic approval and safety protections](#understand-automatic-approval-and-safety-protections)).
 
-In MANUAL and AUTO modes, built-in writes and edits outside the session's working directories require human confirmation for every call, except in [the current session's temporary directory](../daily-use/sessions.md). The dialog shows the resolved destination. BYPASS skips this check.
+In MANUAL and AUTO, you must confirm each write or edit that built-in file tools make outside your working directories, except in [the current session’s temporary folder](../daily-use/sessions.md#session-temporary-files). The dialog shows the resolved path. BYPASS skips this check.
 
-In both MANUAL and AUTO, the agent can use `write_file` and `edit_file` to create, overwrite and edit ordinary files in its session temporary directory without asking you or the judge. This exception takes precedence over `filesystem.write: require` and tool-specific `require` rules, even with automatic Git edits off. Project rollback does not restore these files. Save any results you want to keep outside the session temporary directory.
-
-For session temporary files, `read_file`, `write_file`, `edit_file` and `delete_session_tmp` require review for sensitive paths, detected credentials or existing files larger than 1 MiB. The initial check cannot inspect larger files in full. Clearing a file or deleting a single file also requires review. In MANUAL, you decide. In AUTO, the judge receives the verified session directory, target and operation. The judge can approve cleanup of disposable files and is instructed to flag sensitive changes for your review.
-
-When `read_file` requires approval for a session temporary file, the dialog and the judge use the resolved path. `view_image` follows its usual approval rules. Running a script or deleting files through Shell follows the usual command policy. System temporary folders such as `/tmp` receive no special approval.
-
-On macOS and Linux, `write_file` creates private session temporary files. Shell scripts and files starting with `#!` are executable by the owner. If the volume lacks hard links, iCode tries an exclusive rename. If neither operation is available, creation fails without overwriting any existing file. Choose a session storage volume that supports either operation.
-
-On Windows, a script run as administrator may create files owned by the Administrators group. Session file tools can reject those files during ownership checks. Use `write_file` to create files the agent needs to manage.
+In that folder, the agent can create, edit or overwrite ordinary files without approval, even if you set file writes to `require`. Clearing or deleting a file still requires review. So do reads and writes involving sensitive data or existing files larger than 1 MiB. The usual rules apply to Shell commands and system temporary folders.
 
 ## Switch approval modes in the TUI
 

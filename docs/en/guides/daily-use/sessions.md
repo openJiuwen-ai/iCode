@@ -101,19 +101,15 @@ Deletion permanently removes the conversation history, undo snapshots, and diagn
 - **Session ID**: Shown in the upper-left **Session: …** header and in the **F1** session list. Click the header to [copy the ID or open its folder](#change-the-session-title).
 - **Storage path**: Run `/settings sessions` (or press **F10** → **Sessions**) and check **In use** under **Session storage root**. The default is `~/.chrys/sessions` on macOS/Linux and `%APPDATA%\chrys\sessions` on Windows, with one subdirectory per session ID.
 
-### Session temporary files
-
-Agents with file write access can use `<session directory>/tmp/` for verification scripts and intermediate files. The main agent, sub-agents and workflow nodes have separate default subdirectories and can share files by path. iCode creates directories on first write. Resuming a session keeps its temporary files. Project rollback leaves them alone and `/fork` omits them.
-
-iCode copies temporary files during migration and removes them when you delete the session. If the session directory itself is a symbolic link or a Windows junction, the migration report lists that session as failed. Deleting such a session removes only the link. The files stay at the target location.
-
-Save deliverables elsewhere. When using Shell to deliver a temporary file to the project, prefer copying it. Moving it may leave the project file as the only copy, which iCode preserves during rollback. See [approval rules](../configuration/approval.md).
-
 > **Security note**
 >
 > Avoid storing iCode's configuration or sessions on volumes that do not enforce per-user permissions (such as exFAT drives or macOS volumes with "Ignore ownership on this volume" enabled), as other local accounts could read your sessions and API keys.
 
 To back up or move your setup, copy the entire configuration directory.
+
+### Session temporary files
+
+The agent can save verification scripts and intermediate results in the `tmp/` folder inside your session directory. These files are still available when you resume the session. Project rollback leaves them unchanged and `/fork` skips them. **Before deleting the session, copy any files you want to keep to your project or another folder.**
 
 ## Migrate session storage
 

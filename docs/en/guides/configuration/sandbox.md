@@ -31,7 +31,7 @@ The example above enables the [file-access sandbox](./file-sandbox.md). Its exis
 
 ### Process backend approval
 
-A process-backend path grant permits access to a path. Tool approval is separate. Outside the working directories, built-in writes and edits require human approval for each call in MANUAL and AUTO, even with a turn or session path grant. [Session temporary files](approval.md) have their own rules.
+Even if you grant access to a folder for a turn or session, iCode may still [ask you to approve](approval.md#understand-the-three-approval-modes) changes outside your working directories.
 
 Changing the approval mode while a call waits for sandbox access does not change that call’s path prompts or ordinary approval requirement, including a call accessing multiple paths. The new mode applies to subsequent calls.
 

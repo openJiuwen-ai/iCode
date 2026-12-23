@@ -50,6 +50,7 @@ The sandbox also limits what commands and file tools can change, so that nothing
 | Location | Commands and file tools |
 |---|---|
 | The session's working folders | Can change |
+| [The current session's temporary folder](../daily-use/sessions.md#session-temporary-files) | Built-in file tools can make changes. Shell can read and run scripts but cannot write here |
 | The system temporary folders | Can change |
 | Build caches such as `~/.cache`, `~/.npm`, `~/.cargo/registry` | Can change |
 | Other locations | Can't change, unless you grant it |
@@ -65,9 +66,7 @@ Rolling back a turn follows the same rules: a file is put back only where the ag
 
 Session storage follows `CHRYS_SESSION_ROOT_DIR` or `storage.session_root_dir`. Changes take effect at the next start. iCode opens only the `sessions/` directory for internal storage. Path grants and `sandbox.files.commands.write_paths` cannot grant write access to this storage.
 
-Built-in file tools can manage files in the current session's `tmp/` subdirectory under the [approval rules](approval.md). Shell commands can read and run scripts in that directory, but the scripts themselves cannot write there. Print results to standard output. If a script needs a writable file such as a temporary database, use a system temporary directory that the script cleans up automatically.
-
-If the session directory links to a location outside `sessions/`, Shell access to its `tmp/` directory follows the usual rules for that location. The link itself grants no read access.
+If the session directory links outside `sessions/`, Shell access to temporary files follows the permissions of the target location.
 
 Hooks, skill scripts and MCP servers run under the same limits: a hook that writes to a file in your home outside these folders gets "Operation not permitted". Have it write in the working folder or a temporary folder, or add its folder under `sandbox.files.commands.write_paths`.
 
