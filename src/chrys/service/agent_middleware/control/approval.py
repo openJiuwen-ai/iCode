@@ -1125,7 +1125,9 @@ class ApprovalMiddleware(FunctionMiddleware):
         targets = reuse.targets if reuse is not None else file_targets
         request_args = parsed_args
         file_referent = None
-        if (external_write or tmp_review is not None) and file_targets is not None and file_targets.files:
+        if file_targets is not None and file_targets.session_tmp is not None:
+            request_args = {**parsed_args, "path": str(file_targets.session_tmp.path)}
+        elif external_write and file_targets is not None and file_targets.files:
             target = file_targets.files[0]
             request_args = {**parsed_args, "path": target.path}
             file_referent = target.referent
@@ -1274,7 +1276,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                                         args=(
                                             {"path": request_args["path"]}
                                             if tmp_review and tmp_review["sensitive"]
-                                            else parsed_args
+                                            else request_args
                                         ),
                                         session_tmp=tmp_review,
                                         workspace_roots=list(self._workspace_roots),

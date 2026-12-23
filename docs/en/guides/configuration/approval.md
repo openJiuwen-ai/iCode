@@ -20,7 +20,11 @@ Which tool calls require approval is determined by the agent profile's `approval
 
 In MANUAL and AUTO modes, built-in writes and edits outside the session's working directories require human confirmation for every call, except in [the current session's temporary directory](../daily-use/sessions.md). The dialog shows the resolved destination. BYPASS skips this check.
 
-The agent can create, overwrite and edit ordinary files in its session temporary directory with `write_file` and `edit_file` without asking you or the judge. This works even with automatic Git edits off. Reading or changing files with sensitive paths or detected credentials, clearing a file and removing one file with `delete_session_tmp` still require review. In AUTO, the judge receives the verified session location and can approve cleanup of disposable files. In MANUAL, you decide. Running a script or deleting files through Shell follows the usual command policy. System temporary folders such as `/tmp` receive no special approval.
+In both MANUAL and AUTO, the agent can use `write_file` and `edit_file` to create, overwrite and edit ordinary files in its session temporary directory without asking you or the judge. This exception takes precedence over `filesystem.write: require` and tool-specific `require` rules, even with automatic Git edits off. Project rollback does not restore these files. Save any results you want to keep outside the session temporary directory.
+
+Reading or changing a file with a sensitive path or detected credentials, clearing a file and deleting a single file with `delete_session_tmp` require review. In MANUAL, you decide. In AUTO, the judge receives the verified session directory, target and operation. The judge can approve cleanup of disposable files and is instructed to flag sensitive changes for your review. When reading a session temporary file requires approval, the dialog and the judge use the resolved path.
+
+Running a script or deleting files through Shell follows the usual command policy. System temporary folders such as `/tmp` receive no special approval.
 
 Existing temporary files larger than 1 MiB require review because the initial check cannot inspect all of their contents. On macOS and Linux, new temporary files are private to the current user. Shell scripts and files starting with `#!` are executable by that user.
 

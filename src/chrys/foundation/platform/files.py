@@ -1833,8 +1833,7 @@ def _atomic_write_owner_only_posix(
             break
         if fd < 0:
             raise SecureFileError("Unable to allocate an owner-only temporary file.")
-        # os.replace preserves the inode, so the O_EXCL-created temp identity
-        # is also the published target's identity for every cleanup below.
+        # Both link and replace publish the inode of the O_EXCL-created temp.
         written_identity = os.fstat(fd)
         os.fchmod(fd, _OWNER_ONLY_MODE | (stat.S_IXUSR if executable else 0))
         _strip_created_posix_acl(fd)
@@ -1846,11 +1845,12 @@ def _atomic_write_owner_only_posix(
             os.fsync(file.fileno())
         if create_only:
             os.link(temp_name, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
+            published = True
             os.unlink(temp_name, dir_fd=directory_fd)
         else:
             os.replace(temp_name, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+            published = True
         temp_name = ""
-        published = True
         verify_fd = os.open(
             filename,
             os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0),

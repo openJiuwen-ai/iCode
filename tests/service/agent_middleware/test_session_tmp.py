@@ -320,7 +320,7 @@ async def test_tmp_sensitive_reads_split_credentials_and_failed_edits(calls):
 
 
 async def test_tmp_read_checks_the_unique_whitespace_match(calls):
-    call, mw, _, reviews, root = calls
+    call, mw, requests, reviews, root = calls
     mw._policy = ApprovalPolicy(ApprovalConfig(default="auto"))
     path = root / "Sample\u202fAM.txt"
     requested = root / "Sample AM.txt"
@@ -330,10 +330,20 @@ async def test_tmp_read_checks_the_unique_whitespace_match(calls):
 
     secret = "ghp_" + "q" * 24
     await call("write_file", path, overwrite=True, content=secret)
-    assert secret in await call("read_file", requested)
+    assert secret in await call("read_file", requested, limit=1)
+    assert requests[-1].args == {"path": str(path), "limit": 1}
+    assert reviews[-1].args == {"path": str(path)}
     assert reviews[-1].session_tmp["operation"] == "read"
     assert reviews[-1].session_tmp["target"] == path.name
     assert reviews[-1].session_tmp["sensitive"]
+
+
+async def test_required_tmp_read_shows_resolved_path_without_dropping_options(calls):
+    call, _, requests, reviews, root = calls
+    path = root / "Sample\u202fAM.txt"
+    await call("write_file", path, content="measurement")
+    assert "measurement" in await call("read_file", root / "Sample AM.txt", limit=1)
+    assert requests[-1].args == reviews[-1].args == {"path": str(path), "limit": 1}
 
 
 async def test_session_tmp_reads_classify_contents_and_recheck_identity(calls):

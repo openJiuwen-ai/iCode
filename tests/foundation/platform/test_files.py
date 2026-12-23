@@ -668,6 +668,27 @@ def test_atomic_owner_only_write_omits_published_artifact_if_reverification_fail
     assert list(tmp_path.glob(".unverified.bin.*.tmp")) == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX hard-link publication")
+def test_create_only_rolls_back_if_unlinking_temp_fails(tmp_path, monkeypatch) -> None:
+    target = tmp_path / "artifact.bin"
+    unlink = os.unlink
+    failed = False
+
+    def fail_once(name, *, dir_fd=None):
+        nonlocal failed
+        if not failed and name.endswith(".tmp"):
+            failed = True
+            assert target.read_bytes() == b"payload"
+            raise OSError("temporary unlink failed")
+        unlink(name, dir_fd=dir_fd)
+
+    monkeypatch.setattr(files.os, "unlink", fail_once)
+    with pytest.raises(OSError, match="temporary unlink failed"):
+        files.atomic_write_owner_only_bytes(target, b"payload", create_only=True)
+
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode assertion")
 def test_secure_open_create_is_exclusive_and_existing_truncate_is_verified(tmp_path) -> None:
     target = tmp_path / "secure.txt"
