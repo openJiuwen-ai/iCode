@@ -17,8 +17,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from chrys.foundation.platform.paths import resolve_workspace_path
+
+if TYPE_CHECKING:
+    from chrys.service.tools.session_tmp import SessionTmpFile
 
 CHANGED_AFTER_APPROVAL = "{target} changed after approval; request approval again."
 
@@ -62,6 +66,7 @@ class ApprovedTargets:
     files: tuple[FileWriteTarget, ...] | None = None
     cwd: str | None = None
     existed: bool | None = None
+    session_tmp: SessionTmpFile | None = None
 
 
 _approved: ContextVar[ApprovedTargets | None] = ContextVar("approved_targets", default=None)
@@ -128,6 +133,8 @@ def approved_write_path(path: str, *, base_cwd: str | None = None) -> str:
     if approved is None or approved.files is None:
         return path
     target = file_write_target(path, base_cwd=base_cwd)
+    if approved.session_tmp is not None:
+        approved.session_tmp.verify()
     if approved.existed is not None and (
         baseline_file_exists(target.path) is not approved.existed or not os.path.isdir(os.path.dirname(target.path))
     ):
@@ -135,6 +142,11 @@ def approved_write_path(path: str, *, base_cwd: str | None = None) -> str:
     if target not in approved.files:
         raise ValueError(CHANGED_AFTER_APPROVAL.format(target="File destination"))
     return target.path
+
+
+def approved_tmp_file() -> SessionTmpFile | None:
+    targets = _approved.get()
+    return targets.session_tmp if targets else None
 
 
 def approved_create_only() -> bool:

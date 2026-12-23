@@ -31,7 +31,7 @@ import struct
 import sys
 import time
 from collections import deque
-from contextlib import AsyncExitStack, suppress
+from contextlib import AsyncExitStack, nullcontext, suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, cast
 
@@ -1274,7 +1274,12 @@ class ShellTools:
         self, command: str, shell: ShellInfo, cwd: str, timeout: int | float, reason: str = ""
     ) -> tuple[CapturedOutput, int]:
         """Run *command* in a PTY (Unix only). Returns ``(output, returncode)``."""
-        run = await _spawn_pty(command, shell, cwd)
+        from chrys.service.tools.session_tmp import shell_read_paths
+
+        sandbox = guard.current()
+        reads = await asyncio.to_thread(shell_read_paths, self._session_dir) if sandbox.active else []
+        with sandbox.launching_configured(reads=reads) if reads else nullcontext():
+            run = await _spawn_pty(command, shell, cwd)
         returncode = await self._follow(run, command, reason, cwd, timeout)
         (output,) = run.captured()
         return output, returncode

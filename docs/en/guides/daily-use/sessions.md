@@ -101,6 +101,10 @@ Deletion permanently removes the conversation history, undo snapshots, and diagn
 - **Session ID**: Shown in the upper-left **Session: …** header and in the **F1** session list. Click the header to [copy the ID or open its folder](#change-the-session-title).
 - **Storage path**: Run `/settings sessions` (or press **F10** → **Sessions**) and check **In use** under **Session storage root**. The default is `~/.chrys/sessions` on macOS/Linux and `%APPDATA%\chrys\sessions` on Windows, with one subdirectory per session ID.
 
+### Session temporary files
+
+Agents with file write access can use `<session directory>/tmp/` for verification scripts and intermediate files. The main agent, sub-agents and workflow nodes have separate default subdirectories and can share files by path. iCode creates directories on first write. Temporary files survive resume and storage migration. Project rollback leaves them alone, `/fork` omits them and deleting the session removes them. Save deliverables elsewhere. See [approval rules](../configuration/approval.md).
+
 > **Security note**
 >
 > Avoid storing iCode's configuration or sessions on volumes that do not enforce per-user permissions (such as exFAT drives or macOS volumes with "Ignore ownership on this volume" enabled), as other local accounts could read your sessions and API keys.

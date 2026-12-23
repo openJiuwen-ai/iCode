@@ -15,14 +15,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.events.types import SandboxAccessDenied
 from chrys.foundation.sandbox.process import client as sandbox_client
+from chrys.foundation.sandbox.process import policy
 from chrys.foundation.sandbox.process import reads as sandbox_reads
 from chrys.foundation.sandbox.process.grants import GrantStoreBusy
 from chrys.foundation.trajectory.context import current_tool_operation_id, current_trajectory
 from chrys.foundation.trajectory.event_types import EventType
+from chrys.foundation.util.session_ids import session_short_id
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -71,9 +74,7 @@ class SandboxToolCalls:
             )
             validity.require_valid()
             self._require_host()
-            targets = await asyncio.to_thread(
-                sandbox_reads.write_targets, tool_kind, context.arguments, host.workspace_cwd
-            )
+            targets = await asyncio.to_thread(self._write_targets, context, tool_kind, host.workspace_cwd)
             validity.require_valid()
             self._require_host()
             await self._grant_mentions(scope, tool_name, validity)
@@ -100,6 +101,24 @@ class SandboxToolCalls:
                     rt.revoke(grant_id)
                 if denials and validity.is_valid and not self._closed:
                     await self._report(tuple(denials), tool_name, call_id)
+
+    def _write_targets(self, context: Any, tool_kind: str, cwd: str | None) -> list[str]:
+        """Only a bound file tool may use host storage. Never grant it to a process."""
+        targets = sandbox_reads.write_targets(tool_kind, context.arguments, cwd)
+        if len(targets) != 1 or not Path(targets[0]).is_relative_to(self._rt.sessions_dir):
+            return targets
+        from chrys.service.tools.builtins.filesystem import FilesystemTools
+
+        writer = FilesystemTools.writer_of(context.function)
+        root = self._rt.sessions_dir / session_short_id(self._key) / "tmp"
+        if writer and writer.session_id == self._key and writer.tmp_root == root:
+            raw = context.arguments.get("path")
+            if isinstance(raw, str) and not policy.is_protected(targets[0], self._rt.settings.floor_extra):
+                with contextlib.suppress(OSError, ValueError):
+                    tmp = writer.temporary_file(raw)
+                    if tmp and str(tmp.path) == targets[0]:
+                        return []
+        return targets
 
     async def _grant_mentions(self, scope: Scope, tool_name: str, validity: ExecutionValidity) -> None:
         """Honor user-selected paths even when the first tool is a shell command."""

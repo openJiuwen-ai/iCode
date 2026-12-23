@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
+from chrys.foundation.errors.redaction import contains_credential
 from chrys.foundation.events.types import (
     ApprovalCancelled,
     ApprovalRequest,
@@ -81,6 +82,7 @@ from chrys.service.approval.policy import ApprovalMode
 from chrys.service.approval.prejudge_v2 import Policy, Route, load_policy, route
 from chrys.service.approval.prejudge_v2.execution import isolated_shell_call, prepare_shell, supports_isolated_launch
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding, PreparedReuse
+from chrys.service.approval.review_types import SessionTmpReview
 from chrys.service.approval.safety_classifier import (
     ShellReviewReason,
     path_arg_may_access_sensitive_data,
@@ -89,7 +91,12 @@ from chrys.service.approval.safety_classifier import (
 )
 from chrys.service.sandbox import tool_calls
 from chrys.service.tools.approval_targets import ApprovedTargets, approved_targets
-from chrys.service.tools.builtins.filesystem import FilesystemTools
+from chrys.service.tools.builtins.filesystem import (
+    EditFilePlan,
+    FilesystemTools,
+    decode_write_preview_before,
+    plan_edit_file,
+)
 from chrys.service.tools.builtins.shell import ShellTools
 from chrys.service.tools.result_metadata import tool_error
 from chrys.service.trajectory.approvals import ApprovalTrace
@@ -146,6 +153,7 @@ if TYPE_CHECKING:
     from chrys.service.approval.reuse import Candidate
     from chrys.service.approval.turn_context import TurnContextHolder
     from chrys.service.hooks.manager import HookManager
+    from chrys.service.tools.session_tmp import SessionTmpFile
 
 
 def _args_digest(args: object) -> str:
@@ -322,6 +330,51 @@ class ApprovalRoots:
             with contextlib.suppress(OSError, ValueError):
                 resolved_archive.append(os.path.realpath(os.path.abspath(root)))
         return cls(tuple(resolved_workspace), tuple(resolved_archive))
+
+
+def _temporary_file_review(tmp: SessionTmpFile, name: str, args: dict[str, Any]) -> SessionTmpReview:
+    """Describe the actual change, including credentials assembled by a partial edit."""
+    sensitive = target_may_access_sensitive_data(str(tmp.path))
+    # Unknown large inputs need review. Never load their entire contents just to classify a call.
+    limit = 1024 * 1024
+    if tmp.size > limit:
+        sensitive = True
+        operation = {"delete_session_tmp": "delete", "read_file": "read"}.get(name, "unresolved")
+    elif name == "edit_file":
+        old, new = args.get("old_string"), args.get("new_string")
+        if not isinstance(old, str) or not isinstance(new, str):
+            raise ValueError("Expected text for edit_file.")
+        plan = plan_edit_file(str(tmp.path), old, new, replace_all=args.get("replace_all", False))
+        if isinstance(plan, EditFilePlan):
+            sensitive |= contains_credential(plan.before_text) or contains_credential(plan.after_text)
+            operation = "clear" if not plan.after_text.strip() else "edit"
+        else:
+            sensitive |= contains_credential(old) or contains_credential(new)
+            operation = "unresolved"
+    else:
+        if tmp.signature:
+            with tmp.open() as source:
+                raw = source.read(limit + 1)
+            before, warning = decode_write_preview_before(raw)
+            sensitive |= len(raw) > limit or bool(warning) or contains_credential(before)
+        if name == "read_file":
+            operation = "read"
+        elif name == "delete_session_tmp":
+            if tmp.signature is None:
+                raise ValueError("No such session temporary file.")
+            operation = "delete"
+        else:
+            content = args.get("content")
+            if not isinstance(content, str):
+                raise ValueError("Expected text for write_file.")
+            sensitive |= contains_credential(content)
+            operation = "clear" if tmp.size and not content.strip() else "write"
+    return {
+        "root": str(tmp.root),
+        "target": str(tmp.path.relative_to(tmp.root)),
+        "operation": operation,
+        "sensitive": sensitive,
+    }
 
 
 class ApprovalMiddleware(FunctionMiddleware):
@@ -519,13 +572,37 @@ class ApprovalMiddleware(FunctionMiddleware):
     def approval_mode(self) -> ApprovalMode:
         return self._approval_mode
 
-    def _prepare_file_write(self, writer: FilesystemTools, args: dict[str, Any]) -> tuple[ApprovedTargets, bool]:
+    def _prepare_file_write(
+        self, writer: FilesystemTools, args: dict[str, Any], tool_name: str, mode: ApprovalMode
+    ) -> tuple[ApprovedTargets, bool, SessionTmpReview | None]:
         targets = writer.approval_targets(args, require_resolved=True)
         # A read-only artifact handle is rejected by the write tool itself.
         if targets.files is None:
-            return targets, False
+            return targets, False, None
+        tmp = writer.temporary_file(args["path"]) if writer.session_id == self._session_id else None
+        if tmp is not None:
+            if targets.files[0].path != str(tmp.path) or targets.files[0].link_target is not None:
+                raise ValueError("Session temporary file changed while resolving its path.")
+            targets = replace(targets, session_tmp=tmp)
+            with approved_targets(targets):
+                review = _temporary_file_review(tmp, tool_name, args) if mode != ApprovalMode.BYPASS else None
+            return targets, False, review
+        if tool_name == "delete_session_tmp":
+            raise ValueError("Only files in the current session temporary directory can be removed.")
         roots = self._write_roots or list(ApprovalRoots.resolve([writer.working_directory], None).workspace)
-        return targets, any(not target.is_within(roots) for target in targets.files)
+        return targets, any(not target.is_within(roots) for target in targets.files), None
+
+    def _prepare_tmp_read(
+        self, reader: FilesystemTools, path: str
+    ) -> tuple[ApprovedTargets | None, SessionTmpReview | None]:
+        tmp = reader.temporary_file(path)
+        if tmp is None:
+            return None, None
+        targets = ApprovedTargets(session_tmp=tmp)
+        if tmp.signature is None:
+            return targets, None
+        review = _temporary_file_review(tmp, "read_file", {})
+        return targets, review if review["sensitive"] else None
 
     async def process(
         self,
@@ -716,10 +793,15 @@ class ApprovalMiddleware(FunctionMiddleware):
         fs_writer = FilesystemTools.writer_of(context.function) if tool_kind == KIND_FILESYSTEM_WRITE else None
         file_targets: ApprovedTargets | None = None
         external_write = False
-        if fs_writer is not None and mode is not ApprovalMode.BYPASS:
+        tmp_review: SessionTmpReview | None = None
+        if fs_writer is not None and (
+            mode is not ApprovalMode.BYPASS
+            or fs_writer.is_temporary_path(parsed_args.get("path"))
+            or tool_name == "delete_session_tmp"
+        ):
             try:
-                file_targets, external_write = await run_abandonable(
-                    "icode-write-target", self._prepare_file_write, fs_writer, parsed_args
+                file_targets, external_write, tmp_review = await run_abandonable(
+                    "icode-write-target", self._prepare_file_write, fs_writer, parsed_args, tool_name, mode
                 )
             except (OSError, ValueError) as exc:
                 validity.require_valid()
@@ -733,6 +815,38 @@ class ApprovalMiddleware(FunctionMiddleware):
                 or (target.referent is not None and target_may_access_sensitive_data(target.referent))
                 for target in file_targets.files or ()
             )
+
+        if tool_kind == KIND_FILESYSTEM_READ and mode != ApprovalMode.BYPASS:
+            reader = FilesystemTools.reader_of(context.function)
+            path = parsed_args.get("path")
+            if (
+                reader
+                and reader.session_id == self._session_id
+                and isinstance(path, str)
+                and reader.is_temporary_path(path)
+            ):
+                try:
+                    file_targets, tmp_review = await run_abandonable(
+                        "icode-read-target", self._prepare_tmp_read, reader, path
+                    )
+                except (OSError, ValueError) as exc:
+                    validity.require_valid()
+                    context.result = tool_error("read_failed", str(exc))
+                    return
+                validity.require_valid()
+                sensitive_filesystem_read |= tmp_review is not None
+
+        if tmp_review is not None and fs_writer is not None:
+            sensitive_filesystem_write |= tmp_review["sensitive"]
+            if not sensitive_filesystem_write and tmp_review["operation"] in {"write", "edit"}:
+                decision = _decision(
+                    request_id="", tool_name=tool_name, status="auto_approved", call_id=call_id, tool_order=tool_order
+                )
+                decision["scope"] = "session_tmp"
+                self._decisions.append(decision)
+                with approved_targets(file_targets):
+                    await call_next()
+                return
 
         from chrys.foundation.tool_call_context import get_tool_context
 
@@ -813,7 +927,8 @@ class ApprovalMiddleware(FunctionMiddleware):
             if prejudge_mode == "shadow":
                 prepared_shell = None
         if (
-            not policy_requires_approval
+            tmp_review is None
+            and not policy_requires_approval
             and not dev_sub_agent_review
             and shell_review is None
             and not sensitive_filesystem_read
@@ -871,6 +986,7 @@ class ApprovalMiddleware(FunctionMiddleware):
         # Auto-approve file writes inside workspace git repos.
         if (
             tool_kind == KIND_FILESYSTEM_WRITE
+            and tmp_review is None
             and not external_write
             and not sensitive_filesystem_write
             and self._workspace_roots
@@ -914,7 +1030,7 @@ class ApprovalMiddleware(FunctionMiddleware):
         # back content chrys itself archived from the conversation, so the
         # dialog would gate nothing — even under a ``require`` rule or a
         # sensitive-looking archived tool name in the filename.
-        if tool_kind == KIND_FILESYSTEM_READ and self._session_archive_read_roots:
+        if tool_kind == KIND_FILESYSTEM_READ and tmp_review is None and self._session_archive_read_roots:
             raw = context.arguments
             file_path = raw.get("path", "") if isinstance(raw, dict) else ""
             if (
@@ -951,11 +1067,14 @@ class ApprovalMiddleware(FunctionMiddleware):
                     tool_order=tool_order,
                 )
             )
-            await call_next()
+            with approved_targets(file_targets) if file_targets is not None else contextlib.nullcontext():
+                await call_next()
             return
 
         binding = (
-            self._reuse if not external_write and self._reuse is not None and self._reuse.supports(context) else None
+            self._reuse
+            if tmp_review is None and not external_write and self._reuse is not None and self._reuse.supports(context)
+            else None
         )
         reuse: PreparedReuse | None = None
         if binding is not None:
@@ -989,14 +1108,15 @@ class ApprovalMiddleware(FunctionMiddleware):
         targets = reuse.targets if reuse is not None else file_targets
         request_args = parsed_args
         file_referent = None
-        if external_write and file_targets is not None and file_targets.files:
+        if (external_write or tmp_review is not None) and file_targets is not None and file_targets.files:
             target = file_targets.files[0]
             request_args = {**parsed_args, "path": target.path}
             file_referent = target.referent
 
         writer = None
         if (
-            not external_write
+            tmp_review is None
+            and not external_write
             and not sensitive_filesystem_write
             and self._tool_kinds.get("read_file") == KIND_FILESYSTEM_READ
             and not self._policy.should_require_approval("read_file", KIND_FILESYSTEM_READ)
@@ -1011,6 +1131,8 @@ class ApprovalMiddleware(FunctionMiddleware):
             call_id=call_id,
             tool_order=tool_order,
         )
+        if tmp_review is not None:
+            decision["scope"] = "session_tmp"
         if reuse is not None and reuse.observation is not None:
             decision["baseline_action"] = json.dumps(reuse.observation)
         authorization = (
@@ -1132,7 +1254,12 @@ class ApprovalMiddleware(FunctionMiddleware):
                                         user_messages=self._turn_context.user_messages,
                                         tool_name=tool_name,
                                         tool_kind=tool_kind,
-                                        args=parsed_args,
+                                        args=(
+                                            {"path": request_args["path"]}
+                                            if tmp_review and tmp_review["sensitive"]
+                                            else parsed_args
+                                        ),
+                                        session_tmp=tmp_review,
                                         workspace_roots=list(self._workspace_roots),
                                     ),
                                     decision_future=future,

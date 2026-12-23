@@ -1,0 +1,333 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Exercise real tool invocation through approval, including the bound publication target."""
+
+from __future__ import annotations
+
+import os
+import stat
+from dataclasses import replace
+
+import pytest
+
+from chrys.foundation.config.settings import Settings
+from chrys.foundation.events.bus import EventBus
+from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse
+from chrys.foundation.models.session_env import SessionEnvironment
+from chrys.foundation.models.workspace import Workspace
+from chrys.kernel.middleware import FunctionInvocationContext
+from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
+from chrys.service.agent_middleware.reminders.runtime_env import RuntimeEnvSource
+from chrys.service.approval.formal import build_formal_user_prompt
+from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
+from chrys.service.approval.review_types import ApprovalReviewRequest, JudgeVerdict, build_user_prompt
+from chrys.service.profiles.agents.schema import ApprovalConfig, ToolsConfig
+from chrys.service.tools import packs
+from chrys.service.tools.names import chrys_reserved_tool_names
+from tests.support.secure_files import plant_owner_only_bytes
+from tests.support.symlinks import junction_or_skip, symlink_or_skip
+
+
+class Judge:
+    def __init__(self):
+        self.reviews = []
+
+    async def evaluate_request(self, request: ApprovalReviewRequest):
+        self.reviews.append(request.judge_input)
+        return JudgeVerdict(True, "test")
+
+
+@pytest.fixture
+def build(tmp_path):
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    return packs.ToolBuild(
+        tools=ToolsConfig(builtins=["filesystem.write", "filesystem.read"]),
+        agent_name="General",
+        runtime=SessionEnvironment.capture("example", Workspace.from_cwd(str(cwd))),
+        session_id="example",
+        session_dir=tmp_path.resolve() / "sessions" / "example",
+        settings=Settings(),
+    )
+
+
+@pytest.fixture
+async def calls(build):
+    bus = EventBus()
+    tools = {t.name: t for t in (await packs.assemble_tools(build)).tools}
+    judge = Judge()
+    requests = []
+    middleware = ApprovalMiddleware(
+        ApprovalPolicy(ApprovalConfig(default="require")),
+        bus,
+        session_id=build.session_id,
+        workspace_cwd=build.runtime.cwd,
+        approval_mode=ApprovalMode.AUTO,
+        approval_judge=judge,
+        allow_git_writes=lambda: False,
+    )
+
+    async def respond(event):
+        requests.append(event)
+        if not event.judging:
+            await bus.publish(ApprovalResponse(request_id=event.request_id, approved=False))
+
+    async def call(name, path, **args):
+        tool = tools[name]
+        ctx = FunctionInvocationContext(tool, {"path": str(path), **args})
+
+        async def execute():
+            result = await tool.invoke(arguments=ctx.arguments, context=ctx)
+            ctx.result = "".join(getattr(item, "text", "") or "" for item in result)
+
+        await middleware.process(ctx, execute)
+        return ctx.result
+
+    await bus.subscribe(ApprovalRequest, respond)
+    try:
+        yield call, middleware, requests, judge.reviews, build.session_dir / "tmp"
+    finally:
+        await middleware.close()
+        await bus.unsubscribe(ApprovalRequest, respond)
+
+
+@pytest.mark.parametrize("mode", [ApprovalMode.MANUAL, ApprovalMode.AUTO, ApprovalMode.BYPASS])
+async def test_repeated_edits_need_no_approval(calls, mode):
+    call, mw, requests, reviews, root = calls
+    mw.set_approval_mode(mode)
+    path = root / "agents" / "任务 1" / "check.mjs"
+    assert "Written" in await call("write_file", path, content="console.log(1)")
+    for i in range(1, 4):
+        assert "Replaced" in await call("edit_file", path, old_string=str(i), new_string=str(i + 1))
+    assert path.read_text() == "console.log(4)"
+    assert "Written" in await call("write_file", path, content="console.log(5)", overwrite=True)
+    assert not requests and not reviews
+    if mode != ApprovalMode.BYPASS:
+        assert [d["scope"] for d in mw.drain_decisions()] == ["session_tmp"] * 5
+
+
+async def test_clear_sensitive_and_delete_reach_both_judge_formats(calls):
+    call, _, requests, reviews, root = calls
+    path = root / "main" / "a.py"
+    await call("write_file", path, content="test")
+    await call("edit_file", path, old_string="test", new_string="  ")
+    await call("write_file", path, overwrite=True, content="ok")
+    await call("write_file", path, overwrite=True, content="")
+    await call("write_file", root / ".env", content="fixture")
+    secret = "ghp_" + "x" * 24
+    await call("write_file", root / "notes.txt", content=secret)
+    await call("delete_session_tmp", path)
+    assert not path.exists()
+    assert [item.session_tmp["operation"] for item in reviews] == ["clear", "clear", "write", "write", "delete"]
+    assert all(r.judging and not r.human_only and not r.reuse_offer for r in requests)
+    for review in reviews:
+        for prompt in (build_user_prompt(review), build_formal_user_prompt(review, [])):
+            assert "session_tmp" in prompt and secret not in prompt
+    assert reviews[2].session_tmp["sensitive"] and reviews[3].session_tmp["sensitive"]
+
+
+async def test_manual_denial_and_unrelated_external_paths(calls):
+    call, mw, requests, reviews, root = calls
+    path = root / "main" / "check"
+    await call("write_file", path, content="keep")
+    for outside in [
+        root.parent / "session.json",
+        root.parent / "tmp2" / "other",
+        root.parents[1] / "another" / "tmp" / "other",
+    ]:
+        await call("write_file", outside, content="other")
+        assert requests[-1].human_only and not outside.exists()
+    mw.set_approval_mode(ApprovalMode.MANUAL)
+    await call("delete_session_tmp", path)
+    await call("write_file", path, overwrite=True, content="")
+    assert len(requests) == 5 and not reviews
+    assert path.read_text() == "keep"
+
+
+async def test_invalid_cleanup_and_linked_files_are_never_auto_approved(calls, tmp_path):
+    call, _, requests, reviews, root = calls
+    root.mkdir(parents=True)
+    other = tmp_path / "outside"
+    plant_owner_only_bytes(other, b"keep")
+    for path in (root, other, root / ".." / "tmp" / "x"):
+        assert "Error:" in await call("delete_session_tmp", path)
+    linked = root / "link"
+    symlink_or_skip(linked, other)
+    parent = root / "linked"
+    symlink_or_skip(parent, tmp_path, target_is_directory=True)
+    for path in (linked, parent / "outside"):
+        await call("delete_session_tmp", path)
+        await call("write_file", path, overwrite=True, content="bad")
+    assert other.read_text() == "keep" and not reviews
+    assert all(request.human_only for request in requests)
+
+
+async def test_delete_rechecks_identity_after_review(calls):
+    call, mw, _, _, root = calls
+    path = root / "target"
+    await call("write_file", path, content="original")
+
+    async def change(_):
+        path.unlink()
+        plant_owner_only_bytes(path, b"changed")
+
+    await mw._bus.subscribe(ApprovalRequest, change)
+    try:
+        assert "Error:" in await call("delete_session_tmp", path)
+        assert path.read_text() == "changed"
+    finally:
+        await mw._bus.unsubscribe(ApprovalRequest, change)
+
+
+async def test_tool_registration_and_runtime_hint(build):
+    assert "delete_session_tmp" in chrys_reserved_tool_names()
+    read_only = replace(build, tools=ToolsConfig(builtins=["filesystem.read"]))
+    assert packs.session_tmp_dir(read_only, "main") is None
+    assert "delete_session_tmp" not in {t.name for t in (await packs.assemble_tools(read_only)).tools}
+    assert packs.session_tmp_dir(replace(build, session_dir=None), "main") is None
+    remote = replace(build, settings=Settings(sandbox_enabled=True, sandbox_backend="jiuwenbox"))
+    assert packs.session_tmp_dir(remote, "main") is None
+    assert "delete_session_tmp" not in {t.name for t in (await packs.assemble_tools(remote)).tools}
+
+    def hint(task):
+        directory = packs.session_tmp_dir(build, "agents", task)
+        return RuntimeEnvSource(build.runtime, shell_tool_enabled=True, session_tmp_dir=directory).snapshot()
+
+    assert hint("agent1") != hint("agent2")
+    assert "delete_session_tmp" in hint("agent1")
+
+
+async def test_tmp_sensitive_reads_split_credentials_and_failed_edits(calls):
+    call, _, _, reviews, root = calls
+    path = root / "check"
+    await call("write_file", path, content="ghp_" + "x" * 12)
+    await call("edit_file", path, old_string="x" * 12, new_string="x" * 24)
+    await call("edit_file", path, old_string="absent", new_string="ghp_" + "z" * 24)
+    await call("delete_session_tmp", path)
+    await call("write_file", root / ".env", content="example")
+    await call("read_file", root / ".env")
+    assert [review.session_tmp["operation"] for review in reviews] == ["edit", "unresolved", "delete", "write", "read"]
+    assert all(review.session_tmp["sensitive"] and set(review.args) == {"path"} for review in reviews)
+
+
+async def test_session_tmp_reads_classify_contents_and_recheck_identity(calls):
+    call, mw, requests, reviews, root = calls
+    mw._policy = ApprovalPolicy(ApprovalConfig(default="auto"))
+    path = root / "notes.txt"
+    await call("write_file", path, content="ordinary")
+    assert "ordinary" in await call("read_file", path)
+    assert not requests
+    secret = "ghp_" + "q" * 24
+    path.unlink()
+    plant_owner_only_bytes(path, secret.encode())
+
+    async def replace_on_review(_):
+        path.unlink()
+        plant_owner_only_bytes(path, b"replacement")
+
+    await mw._bus.subscribe(ApprovalRequest, replace_on_review)
+    try:
+        result = await call("read_file", path)
+    finally:
+        await mw._bus.unsubscribe(ApprovalRequest, replace_on_review)
+    assert reviews[0].session_tmp["operation"] == "read"
+    assert reviews[0].session_tmp["sensitive"] and set(reviews[0].args) == {"path"}
+    assert "Error:" in result and "replacement" not in result and secret not in result
+
+
+async def test_binary_and_oversize_edits_are_not_auto_approved(calls):
+    call, mw, requests, reviews, root = calls
+    root.mkdir(parents=True)
+    path = root / "example.pdf"
+    plant_owner_only_bytes(path, b"%PDF-1.7\nhello")
+    result = await call("edit_file", path, old_string="hello", new_string="changed")
+    assert "binary" in result and path.read_bytes() == b"%PDF-1.7\nhello"
+    assert reviews[0].session_tmp["operation"] == "unresolved"
+    large = root / "large.txt"
+    plant_owner_only_bytes(large, b"a" * (1024 * 1024) + b"b")
+    mw.set_approval_mode(ApprovalMode.MANUAL)
+    await call("edit_file", large, old_string="b", new_string="c")
+    assert len(requests) == 2 and large.read_bytes().endswith(b"b")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX script mode")
+async def test_session_tmp_preserves_owner_execute_without_granting_other_access(calls):
+    call, _, _, _, root = calls
+    for name, text, mode in (("task", "#!/bin/sh\necho 1", 0o700), ("task.sh", "echo 1", 0o700), ("data", "1", 0o600)):
+        path = root / name
+        await call("write_file", path, content=text)
+        assert stat.S_IMODE(path.stat().st_mode) == mode
+        await call("edit_file", path, old_string="1", new_string="2")
+        assert stat.S_IMODE(path.stat().st_mode) == mode
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory spelling")
+async def test_windows_session_tmp_uses_on_disk_parent_spelling(calls):
+    call, _, requests, _, root = calls
+    root.mkdir(parents=True)
+    alternate = root.with_name("TMP")
+    if not alternate.exists():
+        pytest.skip("Case-sensitive directory")
+    path = alternate / "child" / "test.txt"
+    assert "Written" in await call("write_file", path, content="ok")
+    assert "Replaced" in await call("edit_file", path, old_string="ok", new_string="done")
+    assert not requests and (root / "child" / "test.txt").read_text() == "done"
+
+
+def test_session_tmp_concurrent_create_and_replace(tmp_path):
+    from chrys.foundation.platform.files import atomic_write_owner_only_bytes
+    from chrys.service.tools.session_tmp import SessionTmpFile
+
+    root = tmp_path.resolve() / "tmp"
+    root.mkdir()
+    path = root / "first"
+    target = SessionTmpFile.capture(root, str(path), str(root))
+    plant_owner_only_bytes(path, b"keep")
+    with pytest.raises(ValueError, match="changed"):
+        target.write(b"wrong")
+    with pytest.raises(FileExistsError):
+        atomic_write_owner_only_bytes(path, b"wrong", create_only=True)
+    assert path.read_bytes() == b"keep"
+
+
+def test_session_tmp_hard_links(tmp_path):
+    from chrys.service.tools.session_tmp import SessionTmpFile
+
+    root = tmp_path.resolve() / "tmp"
+    root.mkdir()
+    path = root / "linked"
+    outside = tmp_path / "file"
+    plant_owner_only_bytes(outside, b"keep")
+    try:
+        path.hardlink_to(outside)
+    except OSError:
+        pytest.skip("hard links unavailable")
+    with pytest.raises(ValueError, match="regular"):
+        SessionTmpFile.capture(root, str(path), str(root))
+
+
+def test_windows_session_tmp_rejects_junctions_and_reserved_names(tmp_path):
+    from chrys.service.tools.session_tmp import SessionTmpFile
+
+    root = tmp_path.resolve() / "tmp"
+    root.mkdir()
+    outside = tmp_path.resolve() / "outside"
+    outside.mkdir()
+    junction_or_skip(root / "linked", outside)
+    with pytest.raises(OSError, match="reparse point"):
+        SessionTmpFile.capture(root, str(root / "linked" / "file.txt"), str(root))
+    for name in ("CON.txt", "report.txt:stream"):
+        with pytest.raises(ValueError, match="Reserved"):
+            SessionTmpFile.capture(root, str(root / name), str(root))
+
+
+def test_windows_signature_handles_narrower_volume_and_file_ids(monkeypatch):
+    from types import SimpleNamespace
+
+    from chrys.foundation.platform import files
+
+    info = SimpleNamespace(st_dev=47, st_ino=101, st_size=4, st_mtime_ns=19)
+    monkeypatch.setattr(files, "_is_windows", lambda: True)
+    sig = (info.st_dev | (1 << 48), info.st_ino | (1 << 96), info.st_size, info.st_mtime_ns)
+    assert files.matches_file_signature(info, sig)
+    assert not files.matches_file_signature(info, (*sig[:3], info.st_mtime_ns + 1))

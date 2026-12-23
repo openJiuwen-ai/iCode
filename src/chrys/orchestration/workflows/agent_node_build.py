@@ -442,6 +442,7 @@ async def _build_kernel_node(
         shell_tool_enabled=any(get_tool_kind(tool) == KIND_SHELL for tool in tools),
         tool_names=[*(tool.name for tool in tools), *context_tool_names, *skill_tool_names],
         session_root=res.session_dir,
+        session_tmp_dir=tool_packs.session_tmp_dir(tool_build, "workflows", scope_id),
         file_read_available=any(get_tool_kind(tool) == KIND_FILESYSTEM_READ for tool in tools),
         spill_quota=res.spill_quota,
         catalog_pointer_enabled=is_loop,

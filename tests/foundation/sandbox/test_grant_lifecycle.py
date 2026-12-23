@@ -334,3 +334,47 @@ run(scenario)
     assert not link.is_symlink(), result
     assert link.read_text() == "edited"
     assert (sandbox.ws / "f.txt").read_text() == "WS"
+
+
+def test_session_tmp_tools_and_command_read_only_access(sandbox):
+    body = r"""
+from chrys.foundation.util.session_ids import session_short_id
+session = RT.sessions_dir / session_short_id(env.session_id)
+session.mkdir(parents=True,exist_ok=True)
+(session/'session.json').write_text('INTERNAL')
+other = RT.sessions_dir / 'other' / 'tmp'
+other.mkdir(parents=True)
+(other/'secret').write_text('OTHER')
+fs = FilesystemTools(env, session_dir=session, session_id=env.session_id)
+TOOLSET.update({tool.name:tool for tool in [*fs.tools(), *ShellTools(env, session_dir=session).tools()]})
+async def scenario():
+    mw = middleware()
+    path = str(session / 'tmp' / 'main' / 'check.sh')
+    try:
+        results['create'] = await call(mw,'write_file',path=path,content="#!/bin/sh\necho HELLO")
+        results['edit'] = await call(mw,'edit_file',path=path,old_string="HELLO",new_string="DONE")
+        results['read'] = await call(mw,'read_file',path=path)
+        results['asked'] = list(ASKED)
+        results['run'] = await call(mw,SHELL,command=f'"{path}"',reason='run')
+        results['write'] = await call(mw,SHELL,command=f'echo replaced > "{path}"',reason='check read only')
+        results['private'] = await call(mw,SHELL,command=f'cat "{session}/session.json" "{other}/secret"',reason='check scope')
+        results['file'] = await call(mw,'read_file',path=path)
+        results['denied'] = await call(mw,'write_file',path=str(other/'secret'),content='BAD',overwrite=True)
+        ANSWER.update(approved=True)
+        results['delete'] = await call(mw,'delete_session_tmp',path=path)
+        results['gone'] = not os.path.exists(path)
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    result = sandbox.run(TOOLS + body)
+    assert result["__status__"]["value"] == "active"
+    assert result["asked"] == []
+    assert "Written" in result["create"], result
+    assert "Replaced" in result["edit"], result
+    assert "DONE" in result["read"]
+    assert "DONE" in result["run"], result
+    assert "DONE" in result["file"]
+    assert "INTERNAL" not in result["private"] and "OTHER" not in result["private"]
+    assert result["denied"].startswith("Error:")
+    assert result["gone"], result

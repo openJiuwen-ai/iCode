@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from chrys.foundation.platform.files import secure_unlink_owner_verified
+from chrys.foundation.platform.files import file_signature, secure_unlink_owner_verified
 from chrys.foundation.util.lock import FileLock
 from chrys.foundation.util.session_ids import session_short_id
 from chrys.service.state._session_files import (
@@ -54,11 +54,6 @@ def _is_link_dir(path: Path, *, entry: os.stat_result | None = None) -> bool:
     return False
 
 
-def _stat_signature(st: os.stat_result) -> tuple[int, ...]:
-    signature = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-    return signature if sys.platform == "win32" else (*signature, st.st_ctime_ns)
-
-
 def _regular_file_info(path: Path) -> tuple[tuple[int, ...], float] | None:
     """Return the file signature (including POSIX ctime) and mtime for a regular non-symlink file."""
     try:
@@ -67,7 +62,7 @@ def _regular_file_info(path: Path) -> tuple[tuple[int, ...], float] | None:
         return None
     if not stat.S_ISREG(st.st_mode):
         return None
-    return _stat_signature(st), st.st_mtime
+    return file_signature(st), st.st_mtime
 
 
 def _regular_file_signature(path: Path) -> tuple[int, ...] | None:
@@ -111,7 +106,7 @@ def _blob_content_matches_name(
         )
         if not (dev_matches and ino_matches and st.st_size == exp_size and st.st_mtime_ns == exp_mtime_ns):
             return False
-        if sys.platform != "win32" and _stat_signature(st) != expected_sig:
+        if sys.platform != "win32" and file_signature(st) != expected_sig:
             return False
         hasher = hashlib.sha256()
         while chunk := os.read(fd, 65536):
@@ -218,7 +213,7 @@ def _unlink_batch(
                     st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
                 except OSError:
                     return None
-                if not stat.S_ISREG(st.st_mode) or _stat_signature(st) != expected_sig:
+                if not stat.S_ISREG(st.st_mode) or file_signature(st) != expected_sig:
                     return None
                 if st.st_uid != os.geteuid():
                     return None

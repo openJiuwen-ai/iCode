@@ -708,6 +708,16 @@ def _normalize_diagnostic_text(text: str) -> str:
     return "".join(pieces)
 
 
+def contains_credential(text: str) -> bool:
+    """Recognize credential material without treating formatted JSON as a redaction."""
+    return bool(
+        _BEARER_TOKEN_RE.search(text)
+        or _STANDALONE_SECRET_RE.search(text)
+        or re.search(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----", text)
+        or _redact_unquoted_secret_kvs(_redact_quoted_secret_kvs(text)) != text
+    )
+
+
 def redact_sensitive_text(text: str, *, max_scan_chars: int | None = None) -> str:
     """Redact recognized credentials, consuming folded lines that belong to a sensitive value."""
     # Do not slice an untrusted value before redaction. A cut can hide its credential marker.

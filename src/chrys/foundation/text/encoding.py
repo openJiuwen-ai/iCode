@@ -26,7 +26,7 @@ from charset_normalizer import from_bytes
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
-    from typing import Literal
+    from typing import BinaryIO, Literal
 
 _DETECT_SAMPLE_BYTES = 64 * 1024  # 64 KiB probe window
 _DETECT_TAIL_BYTES = 4  # Enough to complete any UTF-8 sequence that starts at the sample edge.
@@ -181,9 +181,13 @@ class EncodingDetector:
         method short-circuits and returns ``is_binary=True``.
         """
         with path.open("rb") as f:
-            raw = f.read(sample_size)
-            raw += f.read(_DETECT_TAIL_BYTES)
-            sample_is_prefix = bool(f.read(1))
+            return self.detect_stream(f, sample_size)
+
+    def detect_stream(self, source: BinaryIO, sample_size: int = _DETECT_SAMPLE_BYTES) -> DetectionResult:
+        """Consume a prefix of an already opened file using the same checks as detect_file."""
+        raw = source.read(sample_size)
+        raw += source.read(_DETECT_TAIL_BYTES)
+        sample_is_prefix = bool(source.read(1))
 
         if not raw:
             return DetectionResult("utf-8", False)

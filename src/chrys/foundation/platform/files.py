@@ -1256,6 +1256,23 @@ def _windows_secure_unlink(path: Path, identity: os.stat_result | None) -> None:
         os.close(fd)
 
 
+def file_signature(st: os.stat_result) -> tuple[int, ...]:
+    signature = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    return signature if _is_windows() else (*signature, st.st_ctime_ns)
+
+
+def matches_file_signature(entry: os.stat_result, expected: tuple[int, ...]) -> bool:
+    """Compare an opened handle with the entry inspected by name before approval."""
+    if not _is_windows():
+        return file_signature(entry) == expected
+    exp_dev, exp_ino, exp_size, exp_mtime_ns = expected
+    # Windows lstat may report wider IDs than GetFileInformationByHandle.
+    # The secure open has already verified the handle's final path.
+    dev_matches = not exp_dev or entry.st_dev in (0, exp_dev, exp_dev & 0xFFFFFFFF)
+    ino_matches = not exp_ino or entry.st_ino in (0, exp_ino, exp_ino & 0xFFFFFFFFFFFFFFFF)
+    return dev_matches and ino_matches and entry.st_size == exp_size and entry.st_mtime_ns == exp_mtime_ns
+
+
 def secure_unlink_owner_verified(
     path: Path,
     *,
@@ -1326,10 +1343,7 @@ def _owner_verified_unlink(
             return False
         if not stat.S_ISREG(entry.st_mode) or (verify_owner and entry.st_uid != _posix_effective_uid()):
             return False
-        if (
-            expected_signature is not None
-            and (entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns) != expected_signature
-        ):
+        if expected_signature is not None and not matches_file_signature(entry, expected_signature):
             return False
         if not unlink:
             return os.access(".", os.W_OK | os.X_OK, dir_fd=directory_fd, effective_ids=True)
@@ -1375,24 +1389,8 @@ def _windows_secure_unlink_owner_verified(
     FILE_DISPOSITION_INFO_CLASS = 4
     handle = wintypes.HANDLE(_windows_osfhandle(fd))
     try:
-        if expected_signature is not None:
-            entry = os.fstat(fd)
-            exp_dev, exp_ino, exp_size, exp_mtime_ns = expected_signature
-            # On Windows, os.lstat() (name-based) can report a 64-bit or 0 st_dev
-            # while os.fstat() (GetFileInformationByHandle) reports a 32-bit
-            # dwVolumeSerialNumber; _windows_secure_open already verified the
-            # handle's final path matches *path*.
-            dev_matches = (
-                exp_dev == 0 or entry.st_dev == 0 or entry.st_dev == exp_dev or entry.st_dev == (exp_dev & 0xFFFFFFFF)
-            )
-            ino_matches = (
-                exp_ino == 0
-                or entry.st_ino == 0
-                or entry.st_ino == exp_ino
-                or entry.st_ino == (exp_ino & 0xFFFFFFFFFFFFFFFF)
-            )
-            if not (dev_matches and ino_matches and entry.st_size == exp_size and entry.st_mtime_ns == exp_mtime_ns):
-                return False
+        if expected_signature is not None and not matches_file_signature(os.fstat(fd), expected_signature):
+            return False
         return bool(
             api.kernel32.SetFileInformationByHandle(
                 handle,
@@ -1722,9 +1720,13 @@ def _windows_reopen_same_file(path: Path, pinned_fd: int) -> int:
     return fd
 
 
-def atomic_write_owner_only_bytes(path: Path, payload: bytes, *, create_parents: bool = True) -> None:
+def atomic_write_owner_only_bytes(
+    path: Path, payload: bytes, *, create_parents: bool = True, create_only: bool = False, executable: bool = False
+) -> None:
     """Atomically replace *path* with an owner-only byte payload.
 
+    On POSIX *executable* adds only the owner's execute bit.
+    With *create_only* true an existing destination is never replaced.
     With *create_parents* false a missing parent directory is an error rather than made: a record
     rewritten in place must not resurrect a directory deleted since the record was read.
     """
@@ -1732,12 +1734,14 @@ def atomic_write_owner_only_bytes(path: Path, payload: bytes, *, create_parents:
     if create_parents:
         path.parent.mkdir(parents=True, exist_ok=True)
     if not _is_windows():
-        _atomic_write_owner_only_posix(path, payload)
+        _atomic_write_owner_only_posix(path, payload, create_only=create_only, executable=executable)
         return
-    _write_windows_owner_only(path, payload, verify_before_replace=False)
+    _write_windows_owner_only(path, payload, verify_before_replace=False, create_only=create_only)
 
 
-def _write_windows_owner_only(path: Path, payload: bytes, *, verify_before_replace: bool) -> None:
+def _write_windows_owner_only(
+    path: Path, payload: bytes, *, verify_before_replace: bool, create_only: bool = False
+) -> None:
     fd, tmp_path = _create_windows_owner_only_temp(path)
     published = False
     # os.replace preserves the file object, so the temp identity is also the
@@ -1753,7 +1757,10 @@ def _write_windows_owner_only(path: Path, payload: bytes, *, verify_before_repla
             os.fsync(file.fileno())
         if verify_before_replace:
             os.close(secure_open_owner_only(tmp_path, read=True))
-        replace_with_retry(tmp_path, path)
+        if create_only:
+            publish_file_no_replace(tmp_path, path)
+        else:
+            replace_with_retry(tmp_path, path)
         published = True
         if not verify_before_replace:
             os.close(secure_open_owner_only(path, read=True))
@@ -1796,7 +1803,9 @@ def _unlink_verified_posix(name: str, directory_fd: int, identity: os.stat_resul
             os.unlink(name, dir_fd=directory_fd)
 
 
-def _atomic_write_owner_only_posix(path: Path, payload: bytes) -> None:
+def _atomic_write_owner_only_posix(
+    path: Path, payload: bytes, *, create_only: bool = False, executable: bool = False
+) -> None:
     directory_fd, filename = _open_posix_parent(path)
     temp_name = ""
     fd = -1
@@ -1821,7 +1830,7 @@ def _atomic_write_owner_only_posix(path: Path, payload: bytes) -> None:
         # os.replace preserves the inode, so the O_EXCL-created temp identity
         # is also the published target's identity for every cleanup below.
         written_identity = os.fstat(fd)
-        os.fchmod(fd, _OWNER_ONLY_MODE)
+        os.fchmod(fd, _OWNER_ONLY_MODE | (stat.S_IXUSR if executable else 0))
         _strip_created_posix_acl(fd)
         verify_owner_only_fd(fd)
         with os.fdopen(fd, "wb") as file:
@@ -1829,7 +1838,11 @@ def _atomic_write_owner_only_posix(path: Path, payload: bytes) -> None:
             file.write(payload)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(temp_name, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        if create_only:
+            os.link(temp_name, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
+            os.unlink(temp_name, dir_fd=directory_fd)
+        else:
+            os.replace(temp_name, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
         temp_name = ""
         published = True
         verify_fd = os.open(

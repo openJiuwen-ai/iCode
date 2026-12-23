@@ -51,8 +51,10 @@ class RuntimeEnvSource:
         *,
         shell_tool_enabled: bool,
         workspace_section: bool = False,
+        session_tmp_dir: str | None = None,
     ) -> None:
         self._runtime = runtime
+        self._session_tmp_dir = session_tmp_dir
         self._shell_tool_enabled = shell_tool_enabled
         # Only the main agent reads its workspace here; a sub-agent gets no workspace
         # context, just the workspace folders it may work in, listed as working directories.
@@ -76,6 +78,13 @@ class RuntimeEnvSource:
             f"  Shell: {extra.name} {extra.version} ({extra.path})".rstrip() for extra in rt.platform.extra_shells
         )
         lines.extend(self._workspace_lines(rt))
+        if self._session_tmp_dir:
+            lines.append(
+                f"  Session temporary directory: {model_path(self._session_tmp_dir)}\n"
+                "  Prefer write_file and edit_file here for temporary scripts and intermediate files. "
+                "Keep deliverables in their requested location. Use delete_session_tmp only for your own "
+                "unneeded files. In the process sandbox, commands have read-only access here. Use stdout for results."
+            )
         if self._shell_tool_enabled:
             lines.extend(_format_python_execution_paths_hint())
         working_dirs = () if self._workspace_section and rt.workspace_name else rt.working_dirs

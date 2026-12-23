@@ -63,7 +63,9 @@ process 后端随 iCode 主安装包提供，只有请求保护时才加载。�
 
 回滚一个回合也遵守同样的规则：文件只会恢复到智能体现在能改动的位置。如果它路径上的某个文件夹后来被换成了指向外面的链接，这个文件不会被恢复，回滚结果会写明原因。
 
-会话存储遵循 `CHRYS_SESSION_ROOT_DIR` 或 `storage.session_root_dir`，开启沙箱时也一样。iCode 会在施加隔离前解析存储位置，使新建和恢复的会话都能在此保存。只向 iCode 的内部存储开放 `sessions/` 目录，不会开放配置指定的整个父目录。命令和文件工具不能改写内部存储，写入授权或 `sandbox.files.commands.write_paths` 也不能绕过此保护。修改存储位置在下次启动时生效。
+会话存储遵循 `CHRYS_SESSION_ROOT_DIR` 或 `storage.session_root_dir`，修改位置在下次启动时生效。iCode 仅向内部存储开放 `sessions/` 目录。路径授权和 `sandbox.files.commands.write_paths` 都不能授予内部存储的写权限。
+
+内置文件工具可按[审批规则](approval.md)管理当前会话 `tmp/` 子目录中的文件。Shell 命令可只读访问该目录来运行验证脚本，建议将结果输出到标准输出。
 
 钩子、技能脚本和 MCP 服务也受同样的限制：钩子往主目录中这些文件夹以外的位置写文件，会收到 Operation not permitted。请让它写到工作文件夹或临时文件夹，或把它的文件夹加入 `sandbox.files.commands.write_paths`。
 

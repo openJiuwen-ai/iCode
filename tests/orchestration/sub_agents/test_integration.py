@@ -1637,3 +1637,41 @@ async def test_an_interrupt_while_a_finished_sub_agents_commands_stop_keeps_it_c
         assert metadata["sub_agent_audit_complete"] is True
     finally:
         await ctx.cleanup()
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_child_session_tmp_writes_skip_approval_and_project_rollback(tmp_path, agent_engine) -> None:
+    create = {"path": "", "content": "console.log(1)"}
+    edit = {"path": "", "old_string": "1", "new_string": "2"}
+    ctx = await _make_ctx(
+        tmp_path,
+        main_outcomes=[_sub_tool_call("verify"), MockResponse(text="done")],
+        sub_outcomes=[
+            MockResponse(tool_calls=[("write_file", "create", create)]),
+            MockResponse(tool_calls=[("edit_file", "edit", edit)]),
+            MockResponse(text="verified"),
+        ],
+        sub_builtins=["filesystem.write"],
+        agent_engine=agent_engine,
+    )
+    root = ctx.store.session_dir(ctx.session_id) / "tmp"
+    script = root / "shared" / "check.mjs"
+    create["path"] = edit["path"] = str(script)
+
+    async def decline(request: ApprovalRequest) -> None:
+        await ctx.bus.publish(ApprovalResponse(request_id=request.request_id, approved=False))
+
+    await ctx.bus.subscribe(ApprovalRequest, decline)
+    try:
+        await ctx.bus.publish(UserMessage(text="delegate"))
+        await ctx.wait_for_idle()
+        assert not any(isinstance(event, ApprovalRequest) for event in ctx.events)
+        assert script.read_text(encoding="utf-8") == "console.log(2)"
+        assert not ctx.engine.mutation_tracker.get_rollback_plan(1).paths
+        messages, _ = ctx.sub_client.call_history[0]
+        prompt = "\n".join(message.text or "" for message in messages)
+        assert json.dumps(str(root / "agents"), ensure_ascii=False)[:-1] in prompt
+        assert "delete_session_tmp" in prompt
+    finally:
+        await ctx.bus.unsubscribe(ApprovalRequest, decline)
+        await ctx.cleanup()
