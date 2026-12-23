@@ -256,8 +256,13 @@ def publish_file_no_replace(source: Path, target: Path) -> None:
     if _is_windows():
         os.rename(source, target)
         return
+    _publish_no_replace_posix(source, target)
+
+
+def _publish_no_replace_posix(source: str | Path, target: str | Path, *, dir_fd: int | None = None) -> bool:
+    """Return True if the source name remains after exclusive publication."""
     try:
-        os.link(source, target, follow_symlinks=False)
+        os.link(source, target, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
     except OSError as exc:
         # Some filesystems have no hard links; EPERM is also used for that, and
         # the native rename still enforces filesystem permissions itself. Not
@@ -266,32 +271,27 @@ def publish_file_no_replace(source: Path, target: Path) -> None:
         # keys then fall back to their directory layout, see key_files.py).
         if exc.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM}:
             raise
-        _rename_file_no_replace(source, target)
+        _rename_file_no_replace(source, target, dir_fd=dir_fd)
+        return False
+    return True
 
 
-def _rename_file_no_replace(source: Path, target: Path) -> None:
-    """Use an exclusive native rename; never emulate it with check + replace."""
+def _rename_file_no_replace(source: str | Path, target: str | Path, *, dir_fd: int | None = None) -> None:
+    """Use an exclusive native rename relative to the same directory as the link attempt."""
     from chrys.foundation.platform import get_platform
 
     platform = get_platform()
     libc = ctypes.CDLL(None, use_errno=True)
+    signature = (ctypes.c_int, [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint])
     try:
         if platform.is_macos:
-            declare_functions(libc, {"renamex_np": (ctypes.c_int, [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint])})
-            # Darwin's RENAME_EXCL rejects even a dangling target symlink.
-            result = libc.renamex_np(os.fsencode(source), os.fsencode(target), 0x00000004)
+            declare_functions(libc, {"renameatx_np": signature})
+            fd = -2 if dir_fd is None else dir_fd  # Darwin AT_FDCWD
+            result = libc.renameatx_np(fd, os.fsencode(source), fd, os.fsencode(target), 0x00000004)  # RENAME_EXCL
         elif platform.is_linux:
-            declare_functions(
-                libc,
-                {
-                    "renameat2": (
-                        ctypes.c_int,
-                        [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint],
-                    )
-                },
-            )
-            # AT_FDCWD, RENAME_NOREPLACE; no raw syscall numbers tied to an ABI.
-            result = libc.renameat2(-100, os.fsencode(source), -100, os.fsencode(target), 1)
+            declare_functions(libc, {"renameat2": signature})
+            fd = -100 if dir_fd is None else dir_fd  # Linux AT_FDCWD
+            result = libc.renameat2(fd, os.fsencode(source), fd, os.fsencode(target), 1)  # RENAME_NOREPLACE
         else:
             raise OSError(errno.ENOTSUP, "Atomic no-replace rename is unavailable.")
     except AttributeError as exc:
@@ -1844,9 +1844,10 @@ def _atomic_write_owner_only_posix(
             file.flush()
             os.fsync(file.fileno())
         if create_only:
-            os.link(temp_name, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd, follow_symlinks=False)
+            source_remains = _publish_no_replace_posix(temp_name, filename, dir_fd=directory_fd)
             published = True
-            os.unlink(temp_name, dir_fd=directory_fd)
+            if source_remains:
+                os.unlink(temp_name, dir_fd=directory_fd)
         else:
             os.replace(temp_name, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
             published = True

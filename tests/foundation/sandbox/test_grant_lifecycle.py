@@ -336,10 +336,17 @@ run(scenario)
     assert (sandbox.ws / "f.txt").read_text() == "WS"
 
 
-def test_session_tmp_tools_and_command_read_only_access(sandbox):
+@pytest.mark.parametrize("hard_links", [True, False])
+def test_session_tmp_tools_and_command_read_only_access(sandbox, hard_links):
     body = r"""
+import errno
 from chrys.foundation.platform.files import directory_ignores_case
+from chrys.foundation.sandbox.process import patches
 from chrys.foundation.util.session_ids import session_short_id
+def no_links(*args, **kwargs):
+    raise OSError(errno.ENOTSUP, "Hard links unavailable")
+if not HARD_LINKS:
+    patches._original_link = no_links
 session = RT.sessions_dir / session_short_id(env.session_id)
 session.mkdir(parents=True,exist_ok=True)
 (session/'session.json').write_text('INTERNAL')
@@ -370,7 +377,7 @@ async def scenario():
         await mw.close()
 run(scenario)
 """
-    result = sandbox.run(TOOLS + body)
+    result = sandbox.run(TOOLS + f"HARD_LINKS={hard_links!r}\n" + body)
     assert result["__status__"]["value"] == "active"
     assert result["asked"] == []
     assert "Written" in result["create"], result
