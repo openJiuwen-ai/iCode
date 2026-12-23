@@ -709,7 +709,7 @@ async def test_session_tmp_host_evidence_reaches_both_review_strategies(monkeypa
             arguments_json=json.dumps({"path": "/session/tmp/check", **args}),
         )
         for name, args in (
-            ("write_file", {"content": secret}),
+            ("write_file", {"content": "https://user:example@host.invalid/"}),
             ("edit_file", {"old_string": secret, "new_string": "clean"}),
         )
     )
@@ -722,7 +722,7 @@ async def test_session_tmp_host_evidence_reaches_both_review_strategies(monkeypa
     async with _judge(monkeypatch, [reply], auto_review=strategy) as (judge, calls):
         assert (await judge.evaluate_request(request)).approved
         prompt = json.loads(calls[0].content)["messages"][1]["content"]
-        assert secret not in prompt
+        assert secret not in prompt and "user:example" not in prompt
         if strategy == "formal":
             assert prompt.count("sensitive_content_withheld") == 2
             runtime = json.loads(prompt.split("<pending_action>")[1].split("</pending_action>")[0])["runtime"]

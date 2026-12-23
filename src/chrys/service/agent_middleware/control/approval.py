@@ -41,7 +41,7 @@ from chrys.foundation.models.execution_validity import (
 )
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.platform import get_platform
-from chrys.foundation.platform.paths import resolve_workspace_path
+from chrys.foundation.platform.paths import resolve_existing_path, resolve_workspace_path
 from chrys.foundation.tool_approval import declares_requires_approval
 from chrys.foundation.tool_kinds import (
     KIND_FILESYSTEM_READ,
@@ -332,6 +332,15 @@ class ApprovalRoots:
         return cls(tuple(resolved_workspace), tuple(resolved_archive))
 
 
+def _tmp_content_is_sensitive(tmp: SessionTmpFile, limit: int) -> bool:
+    if tmp.signature is None:
+        return False
+    with tmp.open() as source:
+        raw = source.read(limit + 1)
+    before, warning = decode_write_preview_before(raw)
+    return len(raw) > limit or bool(warning) or contains_credential(before)
+
+
 def _temporary_file_review(tmp: SessionTmpFile, name: str, args: dict[str, Any]) -> SessionTmpReview:
     """Describe the actual change, including credentials assembled by a partial edit."""
     sensitive = target_may_access_sensitive_data(str(tmp.path))
@@ -349,14 +358,13 @@ def _temporary_file_review(tmp: SessionTmpFile, name: str, args: dict[str, Any])
             sensitive |= contains_credential(plan.before_text) or contains_credential(plan.after_text)
             operation = "clear" if not plan.after_text.strip() else "edit"
         else:
-            sensitive |= contains_credential(old) or contains_credential(new)
-            operation = "unresolved"
+            # A failed preview has no before_text. Check the original before letting
+            # a routine match error reach the agent without a review.
+            sensitive |= contains_credential(old) or contains_credential(new) or _tmp_content_is_sensitive(tmp, limit)
+            match_error = plan.kind in {"empty_old_string", "missing", "identical", "not_found", "ambiguous"}
+            operation = "edit" if match_error and not sensitive else "unresolved"
     else:
-        if tmp.signature:
-            with tmp.open() as source:
-                raw = source.read(limit + 1)
-            before, warning = decode_write_preview_before(raw)
-            sensitive |= len(raw) > limit or bool(warning) or contains_credential(before)
+        sensitive |= _tmp_content_is_sensitive(tmp, limit)
         if name == "read_file":
             operation = "read"
         elif name == "delete_session_tmp":
@@ -598,6 +606,13 @@ class ApprovalMiddleware(FunctionMiddleware):
         tmp = reader.temporary_file(path)
         if tmp is None:
             return None, None
+        if tmp.signature is None:
+            # Bind the same unique Unicode/whitespace fallback that read_file will open.
+            resolved = resolve_existing_path(path, base_cwd=reader.working_directory)
+            if resolved is not None:
+                tmp = reader.temporary_file(resolved)
+                if tmp is None:
+                    raise ValueError("Resolved file is outside the session temporary directory.")
         targets = ApprovedTargets(session_tmp=tmp)
         if tmp.signature is None:
             return targets, None

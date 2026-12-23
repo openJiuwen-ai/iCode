@@ -126,6 +126,32 @@ async def test_clear_sensitive_and_delete_reach_both_judge_formats(calls):
     assert reviews[2].session_tmp["sensitive"] and reviews[3].session_tmp["sensitive"]
 
 
+async def test_ordinary_script_and_credential_urls(calls):
+    call, _, requests, reviews, root = calls
+    path = root / "main" / "sort.py"
+    script = (
+        "# Bearer token parsing at https://example.invalid/docs?page=2#examples\n"
+        "print(sorted(['b', 'a'], key=str.lower))\n"
+        "results.sort(key=len)\n"
+        "results.sort(\n    key=lambda x: len(x),\n)\n"
+        "if key == 'a': pass\n"
+    )
+    assert "Written" in await call("write_file", path, content=script)
+    assert "Replaced" in await call("edit_file", path, old_string="lower", new_string="upper")
+    assert not requests and not reviews
+
+    sensitive = (
+        'url = "https://user:example@host.invalid/"',
+        'url = "https://host.invalid/?session=example"',
+        'client(key="example")',
+        "key=example",
+    )
+    for i, content in enumerate(sensitive):
+        await call("write_file", root / f"fetch{i}.py", content=content)
+    assert len(reviews) == len(sensitive)
+    assert all(review.session_tmp["sensitive"] and set(review.args) == {"path"} for review in reviews)
+
+
 async def test_empty_write_without_overwrite_does_not_request_clearance(calls):
     call, _, requests, reviews, root = calls
     path = root / "example"
@@ -246,6 +272,23 @@ async def test_tool_registration_and_runtime_hint(build):
     assert "delete_session_tmp" in hint("agent1")
 
 
+async def test_failed_tmp_edit_classifies_the_original_before_returning_errors(calls):
+    call, _, requests, reviews, root = calls
+    path = root / "notes.txt"
+    await call("write_file", path, content="repeat repeat")
+    assert "not found" in await call("edit_file", path, old_string="absent", new_string="ok")
+    assert "appears 2 times" in await call("edit_file", path, old_string="repeat", new_string="ok")
+    assert not requests and not reviews
+    assert path.read_text() == "repeat repeat"
+
+    secret = "ghp_" + "x" * 24
+    await call("write_file", path, overwrite=True, content=secret)
+    assert "not found" in await call("edit_file", path, old_string="absent", new_string="ok")
+    assert reviews[-1].session_tmp["operation"] == "unresolved"
+    assert reviews[-1].session_tmp["sensitive"] and set(reviews[-1].args) == {"path"}
+    assert path.read_text() == secret
+
+
 async def test_tmp_sensitive_reads_split_credentials_and_failed_edits(calls):
     call, _, _, reviews, root = calls
     path = root / "check"
@@ -257,6 +300,23 @@ async def test_tmp_sensitive_reads_split_credentials_and_failed_edits(calls):
     await call("read_file", root / ".env")
     assert [review.session_tmp["operation"] for review in reviews] == ["edit", "unresolved", "delete", "write", "read"]
     assert all(review.session_tmp["sensitive"] and set(review.args) == {"path"} for review in reviews)
+
+
+async def test_tmp_read_checks_the_unique_whitespace_match(calls):
+    call, mw, _, reviews, root = calls
+    mw._policy = ApprovalPolicy(ApprovalConfig(default="auto"))
+    path = root / "Sample\u202fAM.txt"
+    requested = root / "Sample AM.txt"
+    await call("write_file", path, content="measurement")
+    assert "measurement" in await call("read_file", requested)
+    assert not reviews
+
+    secret = "ghp_" + "q" * 24
+    await call("write_file", path, overwrite=True, content=secret)
+    assert secret in await call("read_file", requested)
+    assert reviews[-1].session_tmp["operation"] == "read"
+    assert reviews[-1].session_tmp["target"] == path.name
+    assert reviews[-1].session_tmp["sensitive"]
 
 
 async def test_session_tmp_reads_classify_contents_and_recheck_identity(calls):
@@ -292,6 +352,7 @@ async def test_binary_and_oversize_edits_are_not_auto_approved(calls):
     result = await call("edit_file", path, old_string="hello", new_string="changed")
     assert "binary" in result and path.read_bytes() == b"%PDF-1.7\nhello"
     assert reviews[0].session_tmp["operation"] == "unresolved"
+    assert reviews[0].session_tmp["sensitive"] and set(reviews[0].args) == {"path"}
     large = root / "large.txt"
     plant_owner_only_bytes(large, b"a" * (1024 * 1024) + b"b")
     mw.set_approval_mode(ApprovalMode.MANUAL)
