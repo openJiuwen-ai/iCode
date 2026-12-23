@@ -30,6 +30,7 @@ from chrys.service.analytics.usage_report import (
     load_usage_report,
     week_start,
 )
+from chrys.service.profiles.file_scan import unreadable_notes
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.state.store import JsonFileStateStore
 
@@ -250,7 +251,13 @@ def _load_report() -> UsageReport:
     for warning in (*bootstrap.warnings, *settings_warning_events(bootstrap.loaded)):
         sys.stderr.write(f"Warning: {warning.message}\n")
     model_registry = ModelProfileRegistry()
-    model_registry.load_all()
+    profile_dir, profile_scan = model_registry.read_profiles()
+    model_registry.install_profiles(profile_dir, profile_scan)
+    if profile_notes := unreadable_notes(profile_scan, basenames=True):
+        notes_text = ", ".join(display.one_line(str(note)) for note in profile_notes.values)
+        sys.stderr.write(
+            f"Warning: skipped unreadable model profiles ({notes_text}); profile grouping may be incomplete.\n"
+        )
     profile_names = {profile.id: profile.name for profile in model_registry.list_profiles()}
     sessions_dir = resolve_sessions_dir(get_platform().config_dir, create=False)
     store = JsonFileStateStore(sessions_dir) if sessions_dir.is_dir() else None
@@ -321,7 +328,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--since ({since.isoformat()}) must be on or before --until ({until.isoformat()})")
 
     headless.configure_logging()
-    report = _load_report()
+    try:
+        report = _load_report()
+    except OSError as exc:
+        headless.write_error(
+            f"Could not read usage sessions: {headless.exception_message(exc)}",
+            as_json=args.json,
+            code="usage_read_failed",
+        )
+        return 1
     start, end = _resolve_date_bounds(
         report,
         range_preset=args.range_preset,

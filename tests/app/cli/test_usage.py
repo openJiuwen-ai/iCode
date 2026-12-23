@@ -5,8 +5,12 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from dataclasses import replace
 from datetime import date
+from pathlib import Path
 
 import pytest
 
@@ -242,3 +246,182 @@ def test_usage_all_range_with_only_future_records(monkeypatch, capsys) -> None:
 
     assert cli_usage.main(["--range", "all", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["range"] == {"start": "2026-04-15", "end": "2026-04-15"}
+
+
+def _isolated_cli_env(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    """Build an isolated config root and subprocess env for Windows and POSIX."""
+    home = tmp_path / "home"
+    appdata = tmp_path / "appdata"
+    home.mkdir(parents=True, exist_ok=True)
+    appdata.mkdir(parents=True, exist_ok=True)
+    config_dir = (appdata / "chrys") if sys.platform == "win32" else (home / ".chrys")
+    config_dir.mkdir(parents=True, exist_ok=True)
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "APPDATA": str(appdata),
+        "PYTHONIOENCODING": "utf-8",
+    }
+    env.pop("CHRYS_SESSION_ROOT_DIR", None)
+    return config_dir, env
+
+
+def _write_exchange_session(sessions_dir: Path, session_name: str, *, model: str, profile_id: str) -> Path:
+    from chrys.foundation.trajectory.envelope import Actor
+    from chrys.foundation.trajectory.event_types import EventType, ExchangeOutcome
+    from tests.service.analytics._events import TURN_ID, EventLog
+
+    log = EventLog()
+    log.add(
+        EventType.MODEL_EXCHANGE_FINISHED,
+        log.next_sequence,
+        turn_id=TURN_ID,
+        actor=Actor(kind="agent", role="main"),
+        occurred_at="2026-04-15T12:00:00+00:00",
+        payload={
+            "outcome": ExchangeOutcome.SUCCESS,
+            "response_model": model,
+            "model_profile_id": profile_id,
+            "usage": {"normalized": {"input_total": 100, "cache_read": 0, "output_total": 50}},
+        },
+    )
+    path = sessions_dir / session_name / "trajectory" / "events.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    log.write(path)
+    return path
+
+
+def _run_usage_subprocess(
+    args: list[str],
+    *,
+    env: dict[str, str],
+    cwd: Path,
+    preamble: str = "",
+) -> subprocess.CompletedProcess[str]:
+    code = f"{preamble}\nfrom chrys.app.cli.app import main\nraise SystemExit(main())\n"
+    return subprocess.run(
+        [sys.executable, "-c", code, "usage", *args],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+
+
+def _posix_chmod_enforced() -> bool:
+    return sys.platform != "win32" and hasattr(os, "geteuid") and os.geteuid() != 0
+
+
+def test_usage_cli_warns_when_model_profile_invalid_and_keeps_valid_json(tmp_path: Path) -> None:
+    """Real subprocess: skipping an invalid model profile warns on stderr while stdout remains valid JSON."""
+    config_dir, env = _isolated_cli_env(tmp_path)
+    models_dir = config_dir / "models"
+    models_dir.mkdir(parents=True)
+    sessions_dir = config_dir / "sessions"
+
+    (models_dir / "prof-a.yaml").write_text(
+        "id: prof-a\nname: Primary\nprovider: anthropic\nmodel_id: claude-sonnet\n",
+        encoding="utf-8",
+    )
+    prof_b = models_dir / "prof-b.yaml"
+    prof_b.write_text(
+        "id: prof-b\nname: Backup\nprovider: anthropic\nmodel_id: claude-sonnet\n",
+        encoding="utf-8",
+    )
+    _write_exchange_session(sessions_dir, "sess-1", model="claude-sonnet", profile_id="prof-a")
+    _write_exchange_session(sessions_dir, "sess-2", model="claude-sonnet", profile_id="prof-b")
+
+    valid_run = _run_usage_subprocess(["--range", "all", "--group", "model", "--json"], env=env, cwd=tmp_path)
+    assert valid_run.returncode == 0, valid_run.stderr
+    assert valid_run.stderr == ""
+    valid_data = json.loads(valid_run.stdout)
+    assert valid_data["total"]["calls"] == 2
+    assert len(valid_data["rows"]) == 2
+
+    # Drop required `name` from the second profile; both calls collapse into one row, so stderr must warn.
+    prof_b.write_text("id: prof-b\nprovider: anthropic\nmodel_id: claude-sonnet\n", encoding="utf-8")
+
+    broken_run = _run_usage_subprocess(["--range", "all", "--group", "model", "--json"], env=env, cwd=tmp_path)
+    assert broken_run.returncode == 0, broken_run.stderr
+    assert "Traceback" not in broken_run.stderr
+    assert "prof-b.yaml" in broken_run.stderr
+    assert "profile grouping" in broken_run.stderr
+    broken_data = json.loads(broken_run.stdout)
+    assert broken_data["total"]["calls"] == 2
+    assert len(broken_data["rows"]) == 1
+
+
+def test_usage_cli_unreadable_single_log_skips_without_traceback(tmp_path: Path) -> None:
+    """Real subprocess: one unreadable log exits 0, counts remaining calls, and emits only the summary warning."""
+    config_dir, env = _isolated_cli_env(tmp_path)
+    sessions_dir = config_dir / "sessions"
+    _write_exchange_session(sessions_dir, "sess-ok", model="claude-sonnet", profile_id="prof-a")
+
+    bad_log = sessions_dir / "sess-bad" / "trajectory" / "events.jsonl"
+    use_chmod = _posix_chmod_enforced()
+    if use_chmod:
+        bad_log.parent.mkdir(parents=True)
+        bad_log.write_text("{}\n", encoding="utf-8")
+        bad_log.chmod(0o000)
+    else:
+        # On Windows (or root on POSIX), a directory at events.jsonl triggers OSError on open() without ACL changes.
+        bad_log.mkdir(parents=True)
+
+    try:
+        result = _run_usage_subprocess(["--range", "all", "--json"], env=env, cwd=tmp_path)
+    finally:
+        if use_chmod:
+            bad_log.chmod(0o644)
+
+    assert result.returncode == 0, result.stderr
+    assert "Traceback" not in result.stderr
+    assert "Warning: skipped 1 session log" in result.stderr
+    data = json.loads(result.stdout)
+    assert data["unreadable_logs"] == 1
+    assert data["total"]["calls"] == 1
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_usage_cli_unreadable_sessions_dir_fails_cleanly_without_traceback(tmp_path: Path, as_json: bool) -> None:
+    """Real subprocess: an unreadable sessions/ directory fails non-zero with empty stdout and concise stderr."""
+    config_dir, env = _isolated_cli_env(tmp_path)
+    sessions_dir = config_dir / "sessions"
+    sessions_dir.mkdir(parents=True)
+
+    use_chmod = _posix_chmod_enforced()
+    preamble = ""
+    if use_chmod:
+        sessions_dir.chmod(0o000)
+    else:
+        # On Windows (or root on POSIX), simulate PermissionError from os.scandir(sessions_dir) inside the subprocess.
+        preamble = (
+            "import os, pathlib\n"
+            f"_blocked = os.path.normcase(str(pathlib.Path({str(sessions_dir)!r}).resolve()))\n"
+            "_real_scandir = os.scandir\n"
+            "def _guarded_scandir(path='.'):\n"
+            "    if os.path.normcase(str(pathlib.Path(path).resolve())) == _blocked:\n"
+            "        raise PermissionError(13, 'Permission denied', str(path))\n"
+            "    return _real_scandir(path)\n"
+            "os.scandir = _guarded_scandir\n"
+        )
+
+    args = ["--json"] if as_json else []
+    try:
+        result = _run_usage_subprocess(args, env=env, cwd=tmp_path, preamble=preamble)
+    finally:
+        if use_chmod:
+            sessions_dir.chmod(0o755)
+
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert "Traceback" not in result.stderr
+    assert result.stderr.strip() != ""
+    if as_json:
+        err_payload = json.loads(result.stderr)
+        assert err_payload["code"] == "usage_read_failed"
+        assert "Could not read usage sessions" in err_payload["error"]
+    else:
+        assert "Error: Could not read usage sessions" in result.stderr
