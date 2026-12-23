@@ -1145,7 +1145,7 @@ def test_navigation_and_suggestions_respect_transition_busy_vs_agent_loading(tmp
         view=SimpleNamespace(  # type: ignore[arg-type]
             is_attached=False,
             input_value=lambda: input_values[-1],
-            set_input_value=input_values.append,
+            consume_suggestion_input=lambda: input_values.append(""),
             hide_suggestions=lambda: None,
             show_suggestions=lambda *_a, **_k: executed.append("show"),
             update_suggestions=lambda _items, *, disabled=None, **_k: updated_disabled.append(disabled),

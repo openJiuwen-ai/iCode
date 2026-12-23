@@ -26,6 +26,7 @@ from textual.app import App, ComposeResult
 from textual.events import Paste
 from textual.widgets.text_area import Selection
 
+from chrys.app.tui.clipboard import wait_for_clipboard
 from chrys.app.tui.screens.main.screen import MainScreen
 from chrys.app.tui.widgets.chat.messages import AgentMessage, UserMessage
 from chrys.app.tui.widgets.chat.panel import ChatPanel
@@ -37,10 +38,12 @@ from chrys.app.tui.widgets.chrome.image_paste import (
 from chrys.app.tui.widgets.chrome.input_bar import InputBar, _ChatTextArea
 from chrys.foundation.config.settings import SESSION_ROOT_DIR_ENV_VAR
 from chrys.foundation.events.bus import EventBus
+from chrys.foundation.text.draft_references import bracketed_label_spellings, iter_reference_labels
 from chrys.foundation.text.mentions import format_file_mention
 from chrys.foundation.util.session_ids import session_short_id
 from chrys.orchestration.engine.run.attachments import parse_image_mentions
 from chrys.service.state.store import JsonFileStateStore
+from tests.app.tui.widgets._input_reference_helpers import _LabelApp, _parts
 from tests.support.images import image_bytes
 from tests.support.tui_app_harness import make_chrys_app
 from tests.support.tui_helpers import png_bytes
@@ -911,6 +914,45 @@ async def test_chat_input_paste_turns_image_path_into_label(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ssh", [False, True], ids=["local", "ssh"])
+async def test_multi_image_paste_extracts_occupied_labels_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ssh: bool
+) -> None:
+    first = _write_image(tmp_path / "first.png")
+    second = _write_image(tmp_path / "second.png")
+    calls: list[str] = []
+
+    def record(text: str) -> frozenset[str]:
+        calls.append(text)
+        return bracketed_label_spellings(text)
+
+    monkeypatch.setattr("chrys.app.tui.widgets.chrome.draft_text_area.bracketed_label_spellings", record)
+    if ssh:
+        monkeypatch.setenv("SSH_CONNECTION", "client 123 server 22")
+    async with _InputBarApp().run_test() as pilot:
+        input_bar = pilot.app.query_one(InputBar)
+        input_bar.set_paste_cwd(str(tmp_path))
+        input_bar.value = "keep [Image #1] [Image #3]"
+        text_area = input_bar.query_one("#chat-input", _ChatTextArea)
+        text_area.focus()
+        await pilot.pause()
+        await text_area._on_paste(Paste(f"{first}\n{second}"))
+        await pilot.pause()
+
+        draft = input_bar.draft()
+        assert calls == ["keep [Image #1] [Image #3]"]
+        assert input_bar.value == "keep [Image #1] [Image #3] [Image #2] [Image #4] "
+        assert [item.reference.label for item in iter_reference_labels(draft.text, draft.references)] == [
+            "[Image #2]",
+            "[Image #4]",
+        ]
+        mentions = " ".join(format_file_mention(str(path)) for path in (first, second))
+        sent = draft.sent_text()
+        assert sent.endswith(mentions)
+        assert "[Image #1] [Image #3] " in sent
+
+
+@pytest.mark.asyncio
 async def test_chat_input_paste_inserts_invalid_urlish_text_unchanged(tmp_path: Path) -> None:
     text = "// a\uff1a"
 
@@ -1325,3 +1367,56 @@ async def test_an_empty_paste_with_no_clipboard_image_leaves_the_selection(
         await text_area._on_paste(Paste(""))
 
         assert input_bar.value == "hello world"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["action_paste", "input_bar"], ids=["ctrl-v-action", "input-bar-method"])
+async def test_copying_an_image_label_expands_its_path_and_later_bitmaps_remain_independent(
+    entry: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    copied_clipboard: list[str],
+) -> None:
+    first = _write_image(tmp_path / "first.png")
+    second = _write_image(tmp_path / "second.png")
+    images = iter((first, second))
+    monkeypatch.setattr(
+        "chrys.app.tui.widgets.chrome.draft_text_area.save_clipboard_image_to_file",
+        lambda _dir: next(images),
+    )
+
+    app = _LabelApp()
+    async with app.run_test(size=(100, 30)) as pilot:
+        input_bar, text_area = _parts(app)
+        text_area.focus()
+        await pilot.pause()
+
+        def paste_bitmap() -> None:
+            if entry == "action_paste":
+                text_area.action_paste()
+            else:
+                assert input_bar.insert_clipboard_image_paste() is True
+
+        paste_bitmap()
+        await pilot.pause()
+        _assert_labelled(input_bar, first)
+        text_area.select_all()
+        await pilot.press("ctrl+c")
+        await wait_for_clipboard(app)
+        assert copied_clipboard == [format_file_mention(str(first)) + " "]
+        await pilot.press("enter")
+        await wait_for(lambda: len(app.submitted) == 1, pilot=pilot, description="first bitmap submitted")
+        assert [event.text for event in app.submitted] == [format_file_mention(str(first))]
+        assert input_bar.value == ""
+
+        text_area.focus()
+        await pilot.pause()
+        paste_bitmap()
+        await pilot.pause()
+        _assert_labelled(input_bar, second)
+        await pilot.press("enter")
+        await wait_for(lambda: len(app.submitted) == 2, pilot=pilot, description="second bitmap submitted")
+        assert [event.text for event in app.submitted] == [
+            format_file_mention(str(first)),
+            format_file_mention(str(second)),
+        ]

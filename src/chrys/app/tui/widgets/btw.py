@@ -37,7 +37,7 @@ from chrys.app.tui.widgets.loading import RunningTitle
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
 from chrys.app.tui.widgets.text_area import MESSAGE_EDITOR_PASTE_MAX_TOKENS, NEWLINE_SHORTCUT_KEYS, EnhancedTextArea
 from chrys.foundation.i18n import DisplayBlock, msg
-from chrys.foundation.text.draft_references import DraftReferences
+from chrys.foundation.text.draft_references import EMPTY_REFERENCES, DraftReferences
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -579,7 +579,7 @@ class BtwInputRow(Vertical):
         self._submitting = False
         input = self.query_one(BtwFollowUpInput)
         target = draft if isinstance(draft, ChatDraft) else ChatDraft(draft)
-        if input.chat_draft() == target:
+        if input.chat_draft().same_identity(target):
             if not preserve_history:
                 input.history.clear()
             return
@@ -672,13 +672,48 @@ class BtwInputRow(Vertical):
 
 
 def _prune_unused_references(draft: ChatDraft) -> ChatDraft:
-    """Drop deleted quote payloads before parking a draft in the per-thread cache."""
-    if not draft.references:
+    """Drop deleted quote payloads before parking a draft in the per-thread cache.
+
+    Non-empty tables keep their matching rule: an unbound table resolves by
+    label spelling, while a bound table resolves only its explicit positions
+    (an empty binding means no live labels). Once every entry is pruned the
+    cache uses the canonical empty table, including a zero-entry explicit
+    empty binding, so text that only looks like a label stays literal.
+    """
+    references = draft.references
+    if not references:
+        if references.bound == () and references != EMPTY_REFERENCES:
+            return ChatDraft(draft.text, draft.fields, draft.owner, EMPTY_REFERENCES)
         return draft
-    live = tuple(entry for entry in draft.references.entries if entry.label in draft.text)
-    if len(live) == len(draft.references.entries):
+    if references.bound is None:
+        live = tuple(entry for entry in references.entries if entry.label in draft.text)
+        if len(live) == len(references.entries):
+            return draft
+        if not live:
+            return ChatDraft(draft.text, draft.fields, draft.owner, EMPTY_REFERENCES)
+        live_ids = {id(entry) for entry in live}
+        following = tuple(pair for pair in references.following if id(pair[0]) in live_ids)
+        return ChatDraft(
+            draft.text,
+            draft.fields,
+            draft.owner,
+            DraftReferences(live, following),
+        )
+    span_refs = {id(span.reference) for span in references.bound}
+    live = tuple(entry for entry in references.entries if id(entry) in span_refs)
+    if len(live) == len(references.entries):
         return draft
-    return ChatDraft(draft.text, draft.fields, draft.owner, DraftReferences(live))
+    if not live:
+        return ChatDraft(draft.text, draft.fields, draft.owner, EMPTY_REFERENCES)
+    live_ids = {id(entry) for entry in live}
+    spans = tuple(span for span in references.bound if id(span.reference) in live_ids)
+    following = tuple(pair for pair in references.following if id(pair[0]) in live_ids)
+    return ChatDraft(
+        draft.text,
+        draft.fields,
+        draft.owner,
+        DraftReferences(live, following, bound=spans),
+    )
 
 
 async def _await_update(task: asyncio.Task[None]) -> None:

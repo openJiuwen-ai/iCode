@@ -236,3 +236,35 @@ def test_clear_submitted_input_keeps_a_draft_edited_since(
 
     expected = ("", False, ["unlock_and_clear"]) if cleared else (draft, locked, [])
     assert (input_bar.value, input_bar.locked, calls) == expected
+
+
+def test_clear_submitted_input_keeps_same_values_with_new_reference_identity() -> None:
+    from types import SimpleNamespace
+
+    from chrys.app.tui.widgets.chrome.input_bar import InputBar
+    from chrys.foundation.text.draft_references import EMPTY_REFERENCES
+
+    sent_refs, _ = EMPTY_REFERENCES.with_new("quote", "said")
+    current_refs, _ = EMPTY_REFERENCES.with_new("quote", "said")
+    submitted = ChatDraft("ask", references=sent_refs)
+    current = ChatDraft("ask", references=current_refs)
+    assert current == submitted
+    assert not current.same_identity(submitted)
+    calls: list[str] = []
+    input_bar = SimpleNamespace(
+        value=current.text,
+        locked=True,
+        draft_revision=1,
+        draft=lambda: current,
+        unlock_and_clear=lambda: calls.append("unlock_and_clear"),
+        unlock_and_keep=lambda: calls.append("unlock_and_keep"),
+    )
+
+    def query_one(widget_type: type) -> object:
+        assert widget_type is InputBar
+        return input_bar
+
+    adapter = MainScreenViewAdapter(SimpleNamespace(query_one=query_one), state=MainScreenState())  # type: ignore[arg-type]
+    adapter.clear_submitted_input(ports.InputSubmission(submitted, 1))
+
+    assert (input_bar.value, input_bar.locked, calls) == (current.text, True, [])

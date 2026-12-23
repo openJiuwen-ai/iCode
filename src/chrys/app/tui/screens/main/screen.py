@@ -2191,12 +2191,15 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if event.key != "tab" or self._workflow.workflow_mode:
             return
         input_bar = self.query_one(InputBar)
-        if input_bar.shell_mode or not input_bar.draft_has_focus or input_bar.draft().is_managed_shortcut:
+        if input_bar.shell_mode or not input_bar.draft_has_focus:
             return
-        typed = self._suggestions.resolve_typed_name(str(input_bar.value))
+        draft = input_bar.draft()
+        if draft.is_managed_shortcut:
+            return
+        typed = self._suggestions.resolve_typed_name(draft.text, source_start=0)
         if typed.kind == "pending":
             self._warn_slash_command(_SHORTCUTS_LOADING_TAB.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
-        elif not self._suggestions.expand_typed_name(typed):
+        elif not self._suggestions.expand_typed_name(typed, draft):
             return
         event.stop()
         event.prevent_default()
@@ -2639,7 +2642,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             route = self._prompt_card.route(draft, continue_button=request.continue_turn and not request.runs_commands)
             return "message" if route == "send" else "taken"
         intent: SubmitRoute = "continue" if request.continue_turn else "message"
-        text = draft.command_text()
+        text, source_start = draft.command_source()
         slash = parse_slash_draft(text)
         if request.runs_commands and slash is not None and slash.name == "btw":
             if not slash.arguments.strip():
@@ -2651,11 +2654,11 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 self._show_model_unconfigured_dialog()
                 return "taken"
             return "command"
-        typed = self._suggestions.resolve_typed_name(text)
+        typed = self._suggestions.resolve_typed_name(text, source_start=source_start)
         if typed.kind == "pending":
             self._warn_slash_command(_SHORTCUTS_LOADING.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
             return "taken"
-        if self._suggestions.expand_typed_name(typed):
+        if self._suggestions.expand_typed_name(typed, draft):
             return "taken"
         if draft.owner is not None and (typed.kind == "none" or not request.runs_commands):
             route = self._prompt_card.route(draft, continue_button=request.continue_turn and not request.runs_commands)
@@ -3410,9 +3413,10 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
 
     def action_copy_text(self) -> None:
         """Copy selected text to both terminal and system clipboard."""
-        if not self._copy_selected_text():
+        if self._copy_selected_text() == "empty":
             # Match stock Screen semantics: an empty selection defers the
             # key to the next namespace (the app-level ctrl+c quit hint).
+            # A refused or failed selection is handled and keeps the key.
             raise SkipAction
 
     def _pending_selection_history(self) -> tuple[ChatPanel, object, HistorySelectionRange] | None:
