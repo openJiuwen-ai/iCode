@@ -2337,7 +2337,7 @@ class ChrysAcpServer:
             # identifies the invocation call that owns its progress updates.
             toolCallId=event.call_id or event.request_id,
             title=tool_call_title(event.tool_name, event.tool_kind, event.args, intent_summary=event.intent_summary),
-            kind=acp_tool_kind(event.tool_kind),
+            kind=acp_tool_kind(event.tool_kind, event.tool_name),
             status="pending",
             rawInput=to_json_object(display_args),
             rawOutput=reason or None,

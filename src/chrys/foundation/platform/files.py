@@ -1777,9 +1777,15 @@ def _write_windows_owner_only(
         raise
 
 
+def _atomic_temp_name(filename: str) -> str:
+    """Keep room for the random suffix even when the destination fills a directory entry."""
+    stem = filename if len(os.fsencode(filename)) <= atomic_write_basename_budget() else "chrys"
+    return f".{stem}.{secrets.token_hex(_ATOMIC_NAME_TOKEN_BYTES)}.tmp"
+
+
 def _create_windows_owner_only_temp(path: Path) -> tuple[int, Path]:
     for _attempt in range(128):
-        temp_path = path.parent / f".{path.name}.{secrets.token_hex(_ATOMIC_NAME_TOKEN_BYTES)}.tmp"
+        temp_path = path.parent / _atomic_temp_name(path.name)
         try:
             return secure_open_owner_only(temp_path, write=True, create=True), temp_path
         except SecureFileError as exc:
@@ -1813,7 +1819,7 @@ def _atomic_write_owner_only_posix(
     written_identity: os.stat_result | None = None
     try:
         for _attempt in range(128):
-            candidate = f".{filename}.{secrets.token_hex(_ATOMIC_NAME_TOKEN_BYTES)}.tmp"
+            candidate = _atomic_temp_name(filename)
             try:
                 fd = os.open(
                     candidate,

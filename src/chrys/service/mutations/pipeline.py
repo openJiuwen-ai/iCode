@@ -55,6 +55,7 @@ from chrys.service.mutations.types import (
     SnapshotSkipReason,
 )
 from chrys.service.tools.background import BACKGROUND_DIR_NAME
+from chrys.service.tools.session_tmp import is_session_tmp_parent
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Mapping
@@ -164,9 +165,7 @@ def _is_session_artifact(tracker: MutationTracker, path: str) -> bool:
     root = str(session / "tmp") + os.sep
     if not os.path.normcase(absolute).startswith(os.path.normcase(root)):
         return False
-    # Resolve the session itself, never a redirect of its tmp child.
-    physical_root = os.path.join(os.path.realpath(session), "tmp") + os.sep
-    return (os.path.realpath(os.path.dirname(absolute)) + os.sep).startswith(physical_root)
+    return is_session_tmp_parent(session, os.path.realpath(os.path.dirname(absolute)))
 
 
 def _track_file_mutation_before(

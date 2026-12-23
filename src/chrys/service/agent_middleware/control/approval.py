@@ -368,7 +368,7 @@ def _temporary_file_review(tmp: SessionTmpFile, name: str, args: dict[str, Any])
             if not isinstance(content, str):
                 raise ValueError("Expected text for write_file.")
             sensitive |= contains_credential(content)
-            operation = "clear" if tmp.size and not content.strip() else "write"
+            operation = "clear" if tmp.size and args.get("overwrite") and not content.strip() else "write"
     return {
         "root": str(tmp.root),
         "target": str(tmp.path.relative_to(tmp.root)),
@@ -805,8 +805,10 @@ class ApprovalMiddleware(FunctionMiddleware):
                 )
             except (OSError, ValueError) as exc:
                 validity.require_valid()
-                context.result = tool_error(
-                    "write_target_unresolved", f"could not resolve the file write target — {exc}"
+                context.result = (
+                    tool_error("delete_failed", str(exc))
+                    if tool_name == "delete_session_tmp"
+                    else tool_error("write_target_unresolved", f"could not resolve the file write target — {exc}")
                 )
                 return
             validity.require_valid()

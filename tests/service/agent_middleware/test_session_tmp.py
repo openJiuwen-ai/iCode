@@ -126,6 +126,24 @@ async def test_clear_sensitive_and_delete_reach_both_judge_formats(calls):
     assert reviews[2].session_tmp["sensitive"] and reviews[3].session_tmp["sensitive"]
 
 
+async def test_empty_write_without_overwrite_does_not_request_clearance(calls):
+    call, _, requests, reviews, root = calls
+    path = root / "example"
+    await call("write_file", path, content="preserve")
+    assert "already exists" in await call("write_file", path, content="")
+    assert path.read_text() == "preserve" and not requests and not reviews
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows path length depends on the host long path policy")
+async def test_long_session_tmp_name_leaves_room_for_atomic_publication(calls):
+    call, _, requests, reviews, root = calls
+    path = root / ("a" * 240 + ".txt")
+    assert "Written" in await call("write_file", path, content="first")
+    assert "Replaced" in await call("edit_file", path, old_string="first", new_string="second")
+    assert path.read_text() == "second" and not requests and not reviews
+    assert list(root.iterdir()) == [path]
+
+
 async def test_manual_denial_and_unrelated_external_paths(calls):
     call, mw, requests, reviews, root = calls
     path = root / "main" / "check"
@@ -156,10 +174,41 @@ async def test_invalid_cleanup_and_linked_files_are_never_auto_approved(calls, t
     parent = root / "linked"
     symlink_or_skip(parent, tmp_path, target_is_directory=True)
     for path in (linked, parent / "outside"):
-        await call("delete_session_tmp", path)
-        await call("write_file", path, overwrite=True, content="bad")
-    assert other.read_text() == "keep" and not reviews
-    assert all(request.human_only for request in requests)
+        assert "Error:" in await call("delete_session_tmp", path)
+        assert "Error:" in await call("write_file", path, overwrite=True, content="bad")
+    assert other.read_text() == "keep" and not reviews and not requests
+
+
+async def test_cleanup_waits_for_a_pending_write_and_rechecks_the_file(calls, monkeypatch):
+    import asyncio
+    import threading
+
+    from chrys.foundation.platform.files import atomic_write_owner_only_bytes
+    from chrys.service.tools.builtins import filesystem
+    from tests.support.waiting import wait_for
+
+    call, mw, _, _, root = calls
+    mw.set_approval_mode(ApprovalMode.BYPASS)
+    path = root / "shared"
+    await call("write_file", path, content="original")
+    lock_for = filesystem._fs_write_lock
+    waiting = threading.Event()
+
+    def observed_lock(name, cwd):
+        lock = lock_for(name, cwd)
+        waiting.set()
+        return lock
+
+    monkeypatch.setattr(filesystem, "_fs_write_lock", observed_lock)
+    # Simulate an edit between planning and publishing its new file.
+    async with asyncio.TaskGroup() as group:
+        with lock_for(str(path), None):
+            cleanup = group.create_task(call("delete_session_tmp", path))
+            await wait_for(lambda: waiting.is_set() or cleanup.done(), description="cleanup waiting for edit")
+            assert not cleanup.done()
+            atomic_write_owner_only_bytes(path, b"updated")
+    assert "Error:" in cleanup.result()
+    assert path.read_bytes() == b"updated"
 
 
 async def test_delete_rechecks_identity_after_review(calls):
@@ -262,12 +311,17 @@ async def test_session_tmp_preserves_owner_execute_without_granting_other_access
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows directory spelling")
-async def test_windows_session_tmp_uses_on_disk_parent_spelling(calls):
+@pytest.mark.parametrize("existing", [True, False])
+async def test_windows_session_tmp_uses_on_disk_parent_spelling(calls, existing):
+    from chrys.foundation.platform.files import directory_ignores_case
+
     call, _, requests, _, root = calls
-    root.mkdir(parents=True)
-    alternate = root.with_name("TMP")
-    if not alternate.exists():
+    root.parent.mkdir(parents=True)
+    if not directory_ignores_case(str(root.parent)):
         pytest.skip("Case-sensitive directory")
+    if existing:
+        root.mkdir()
+    alternate = root.with_name("TMP")
     path = alternate / "child" / "test.txt"
     assert "Written" in await call("write_file", path, content="ok")
     assert "Replaced" in await call("edit_file", path, old_string="ok", new_string="done")

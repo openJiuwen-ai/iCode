@@ -677,7 +677,7 @@ _FS_WRITE_LOCKS_GUARD = threading.Lock()
 
 
 def _fs_write_lock(path: str, base_cwd: str | None) -> threading.Lock:
-    """Return the lock that serializes write/edit operations on *path*.
+    """Return the lock that serializes mutations of *path*.
 
     Chrys runs sync ``FunctionTool``s through ``asyncio.to_thread``, so two
     write/edit calls in one tool batch can run concurrently in worker threads.
@@ -1087,11 +1087,12 @@ class FilesystemTools:
     def delete_session_tmp(self, path: Annotated[str, "Absolute path of one temporary file."]) -> str:
         """Remove one no-longer-needed file in this session's temporary directory. No directories or patterns."""
         try:
-            checked = approved_write_path(path, base_cwd=self.working_directory)
-            target = approved_tmp_file() or self.temporary_file(checked)
-            if target is None or target.root != self.tmp_root:
-                raise ValueError("Expected a file in the current session's temporary directory.")
-            target.delete()
+            with _fs_write_lock(path, self.working_directory):
+                checked = approved_write_path(path, base_cwd=self.working_directory)
+                target = approved_tmp_file() or self.temporary_file(checked)
+                if target is None or target.root != self.tmp_root:
+                    raise ValueError("Expected a file in the current session's temporary directory.")
+                target.delete()
         except (OSError, ValueError) as exc:
             return tool_error("delete_failed", str(exc))
         return f"Removed {surrogate_safe_text(checked)}."

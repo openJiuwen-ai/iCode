@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from chrys.foundation.platform.files import (
     atomic_write_owner_only_bytes,
     create_owner_only_directory,
+    directory_ignores_case,
     file_signature,
     matches_file_signature,
     secure_open_owner_verified_binary,
@@ -25,6 +26,22 @@ from chrys.service.tools.approval_targets import baseline_file_exists
 
 if TYPE_CHECKING:
     from typing import BinaryIO
+
+
+def is_session_tmp_parent(session: Path, physical_parent: str) -> bool:
+    """Match the real parent without following a redirect of the session's tmp directory."""
+    physical_session = os.path.realpath(session)
+    root = os.path.join(physical_session, "tmp")
+    if (physical_parent + os.sep).startswith(root + os.sep):
+        return True
+    # realpath preserves a missing tail. Accept e.g. TMP on first write only
+    # when that directory name really is case-insensitive in this session.
+    return (
+        os.name == "nt"
+        and physical_parent.startswith(physical_session + os.sep)
+        and Path(physical_parent).is_relative_to(root)
+        and directory_ignores_case(physical_session)
+    )
 
 
 def shell_read_paths(session_dir: Path | None) -> list[str]:
@@ -62,7 +79,7 @@ class SessionTmpFile:
             # Windows can be case-sensitive per directory. Use the stored spelling
             # of existing parents, as file_write_target does, before trusting it.
             path = Path(os.path.realpath(path.parent, strict=os.path.ALLOW_MISSING)) / path.name
-            if not str(path).startswith(str(root) + os.sep):
+            if not is_session_tmp_parent(root.parent, str(path.parent)):
                 raise ValueError("Invalid session temporary file path.")
         for parent in path.parents:
             if parent == root.parent:
