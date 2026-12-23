@@ -88,7 +88,9 @@ class RuntimeEnvSource:
             )
             if self._shell_tool_enabled and guard.current().active:
                 lines.append(
-                    "  Process sandbox active: Shell and scripts can read and run files here but cannot write here. "
+                    "  Process sandbox active. Within session storage, Shell and scripts can read and run files "
+                    "here but cannot write here. If the session links outside session storage, the target's "
+                    "usual sandbox permissions apply. "
                     "Keep scripts here even when their output goes elsewhere. Prefer stdout. For temporary data "
                     "that must be written to disk, use a self-cleaning temporary directory for the data only."
                 )

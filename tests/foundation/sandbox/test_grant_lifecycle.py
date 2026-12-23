@@ -398,7 +398,7 @@ run(scenario)
 
 
 @pytest.mark.parametrize("alternate_case", [False, True])
-def test_linked_session_tmp_shell_reads_follow_storage_identity(sandbox, alternate_case):
+def test_linked_session_tmp_access_follows_storage_identity(sandbox, alternate_case):
     sessions = sandbox.root / "config" / "sessions"
     sessions.mkdir()
     archive = sandbox.other
@@ -415,6 +415,8 @@ def test_linked_session_tmp_shell_reads_follow_storage_identity(sandbox, alterna
         + r"""
 from chrys.foundation.util.session_ids import session_short_id
 session = RT.sessions_dir / session_short_id(env.session_id)
+fs = FilesystemTools(env, session_dir=session, session_id=env.session_id)
+TOOLSET.update({t.name: t for t in fs.write_tools()})
 TOOLSET.update({t.name: t for t in ShellTools(env, session_dir=session).tools()})
 
 async def scenario():
@@ -429,6 +431,14 @@ async def scenario():
         results["allowed"] = await call(mw, SHELL, command=command, reason="read note")
         mw.reset()
         results["expired"] = await call(mw, SHELL, command=command, reason="read note")
+        ASKED.clear()
+        script = str(session / "tmp" / "main" / "check.py")
+        results["create"] = await call(mw, "write_file", path=script, content="print(1)")
+        if "Written" in results["create"]:
+            results["edit"] = await call(mw, "edit_file", path=script, old_string="1", new_string="2")
+            ANSWER.update(approved=True, remember="")
+            results["delete"] = await call(mw, "delete_session_tmp", path=script)
+        results["asked"] = [request["tool"] for request in ASKED]
     finally:
         await mw.close()
 run(scenario)
@@ -438,3 +448,9 @@ run(scenario)
     assert ("ARCHIVE_NOTE" in result["initial"]) is internal, result
     assert "ARCHIVE_NOTE" in result["grant"] and "ARCHIVE_NOTE" in result["allowed"], result
     assert ("ARCHIVE_NOTE" in result["expired"]) is internal, result
+    if internal:
+        assert "Written" in result["create"] and "Replaced" in result["edit"], result
+        assert "Removed" in result["delete"] and result["asked"] == ["delete_session_tmp"], result
+    else:
+        assert result["create"].startswith("Error: sandbox:"), result
+    assert not (scratch / "main" / "check.py").exists()

@@ -103,7 +103,11 @@ Deletion permanently removes the conversation history, undo snapshots, and diagn
 
 ### Session temporary files
 
-Agents with file write access can use `<session directory>/tmp/` for verification scripts and intermediate files. The main agent, sub-agents and workflow nodes have separate default subdirectories and can share files by path. iCode creates directories on first write. Temporary files survive resume and storage migration. Project rollback leaves them alone, `/fork` omits them and deleting the session removes them. Save deliverables elsewhere. When using Shell to deliver a temporary file to the project, prefer copying it. Moving it may leave the project file as the only copy, which iCode preserves during rollback. See [approval rules](../configuration/approval.md).
+Agents with file write access can use `<session directory>/tmp/` for verification scripts and intermediate files. The main agent, sub-agents and workflow nodes have separate default subdirectories and can share files by path. iCode creates directories on first write. Resuming a session keeps its temporary files. Project rollback leaves them alone and `/fork` omits them.
+
+iCode copies temporary files during migration and removes them when you delete the session. If the session directory itself is a symbolic link or a Windows junction, the migration report lists that session as failed. Deleting such a session removes only the link. The files stay at the target location.
+
+Save deliverables elsewhere. When using Shell to deliver a temporary file to the project, prefer copying it. Moving it may leave the project file as the only copy, which iCode preserves during rollback. See [approval rules](../configuration/approval.md).
 
 > **Security note**
 >

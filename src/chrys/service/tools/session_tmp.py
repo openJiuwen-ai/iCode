@@ -73,9 +73,14 @@ def is_session_tmp_parent(tmp_root: Path, physical_parent: str) -> bool:
     )
 
 
+def is_in_session_storage(root: Path, sessions_dir: Path) -> bool:
+    """Check the pinned tmp path against session storage, even before the first write."""
+    return root.is_relative_to(sessions_dir) or _mac_tmp_alias(sessions_dir, root) is not None
+
+
 def shell_read_paths(root: Path | None, sessions_dir: Path) -> list[str]:
     """Only expose a link-free temporary directory inside session storage."""
-    if root is None or (not root.is_relative_to(sessions_dir) and _mac_tmp_alias(sessions_dir, root) is None):
+    if root is None or not is_in_session_storage(root, sessions_dir):
         return []
     try:
         if root.is_dir():

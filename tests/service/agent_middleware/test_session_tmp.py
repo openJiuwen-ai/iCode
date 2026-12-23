@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import os
 import stat
+import subprocess
+import sys
 from dataclasses import replace
 
 import pytest
@@ -15,6 +17,7 @@ from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.models.workspace import Workspace
+from chrys.foundation.platform.process import windows_hidden_subprocess_kwargs
 from chrys.kernel.middleware import FunctionInvocationContext
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.agent_middleware.reminders.runtime_env import RuntimeEnvSource
@@ -321,6 +324,18 @@ async def test_delete_rechecks_identity_after_review(calls):
         await mw._bus.unsubscribe(ApprovalRequest, change)
 
 
+def test_session_tmp_imports_before_mutation_tracker(tmp_path):
+    # This test module already loaded the tracker through the approval middleware.
+    home = str(tmp_path)
+    subprocess.run(
+        [sys.executable, "-c", "import chrys.service.tools.session_tmp"],
+        env={**os.environ, "HOME": home, "USERPROFILE": home, "APPDATA": home},
+        stdin=subprocess.DEVNULL,
+        check=True,
+        **windows_hidden_subprocess_kwargs(),
+    )
+
+
 async def test_tool_registration_and_runtime_hint(build):
     assert "delete_session_tmp" in chrys_reserved_tool_names()
     local_tools = {t.name: t for t in (await packs.assemble_tools(build)).tools}
@@ -356,6 +371,7 @@ def test_session_tmp_hint_describes_only_active_shell_restrictions(build, monkey
     ).snapshot()
     assert hint and "write_file creates missing directories" in hint
     assert ("cannot write here" in hint) == (active and shell)
+    assert ("outside session storage" in hint) == (active and shell)
 
 
 async def test_failed_tmp_edit_classifies_the_original_before_returning_errors(calls):
