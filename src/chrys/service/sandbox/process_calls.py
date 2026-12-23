@@ -107,10 +107,16 @@ class SandboxToolCalls:
         if len(targets) != 1:
             return targets
         from chrys.service.tools.builtins.filesystem import FilesystemTools
+        from chrys.service.tools.session_tmp import session_tmp_root
 
         writer = FilesystemTools.writer_of(context.function)
-        root = self._rt.sessions_dir / session_short_id(self._key) / "tmp"
-        if writer and writer.session_id == self._key and writer.tmp_root == root:
+        root = session_tmp_root(self._rt.sessions_dir / session_short_id(self._key))
+        if (
+            writer
+            and writer.session_id == self._key
+            and writer.tmp_root == root
+            and root.is_relative_to(self._rt.sessions_dir)
+        ):
             raw = context.arguments.get("path")
             if (
                 isinstance(raw, str)

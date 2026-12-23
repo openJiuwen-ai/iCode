@@ -1899,18 +1899,26 @@ async def test_copy_through_renamed_directory_keeps_original_dependency(tmp_path
 
 
 @pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
-async def test_rollback_distinguishes_session_tmp_by_directory_identity(tmp_path: Path) -> None:
+@pytest.mark.parametrize("linked", [False, True])
+async def test_rollback_distinguishes_session_tmp_by_directory_identity(tmp_path: Path, linked: bool) -> None:
     work = tmp_path / "work"
     work.mkdir()
     root = tmp_path / "session" / "tmp"
+    if linked:
+        archive = tmp_path / "archive"
+        archive.mkdir()
+        symlink_or_skip(root.parent, archive, target_is_directory=True)
     root.mkdir(parents=True)
     alternate = root.with_name("TMP")
     alternate.mkdir(exist_ok=True)
     scratch = alternate / "test.txt"
     scratch.write_text("before")
-    tracker = await _run_and_reopen(work, f'echo after > "{scratch}" && touch project.txt')
+    ordinary = root / "ordinary.txt"
+    ordinary.write_text("before")
+    tracker = await _run_and_reopen(work, f'echo after > "{scratch}" && echo after > "{ordinary}" && touch project.txt')
     tracker.rollback_turns({1})
     assert not (work / "project.txt").exists()
+    assert ordinary.read_text().strip() == "after"
     assert scratch.read_text().strip() == ("after" if root.samefile(alternate) else "before")
 
 

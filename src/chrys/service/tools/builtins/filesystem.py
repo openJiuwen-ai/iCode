@@ -53,7 +53,7 @@ from chrys.service.tools.session_artifacts import (
     resolve_document_markdown_artifact_handle,
     resolve_tool_session_dir,
 )
-from chrys.service.tools.session_tmp import SessionTmpFile, session_tmp_candidate
+from chrys.service.tools.session_tmp import SessionTmpFile, session_tmp_candidate, session_tmp_root
 from chrys.service.tools.workspace_paths import missing_base_cwd_error
 
 if TYPE_CHECKING:
@@ -1034,7 +1034,8 @@ class FilesystemTools:
     ) -> None:
         self._runtime = runtime
         self.session_id = session_id
-        self.tmp_root = session_dir / "tmp" if session_id and session_dir else None
+        self.tmp_root = session_tmp_root(session_dir) if session_id and session_dir else None
+        self._session_alias = session_dir if self.tmp_root and str(self.tmp_root.parent) != str(session_dir) else None
         self._session_dir = resolve_tool_session_dir(
             runtime.platform.config_dir,
             session_id=session_id,
@@ -1082,10 +1083,12 @@ class FilesystemTools:
         if self.tmp_root is None or not isinstance(path, str):
             return False
         absolute = resolve_workspace_path(path, base_cwd=self.working_directory)
-        return session_tmp_candidate(self.tmp_root, absolute)
+        return session_tmp_candidate(self.tmp_root, absolute, session_alias=self._session_alias)
 
     def temporary_file(self, path: str) -> SessionTmpFile | None:
-        return SessionTmpFile.capture(self.tmp_root, path, self.working_directory) if self.tmp_root else None
+        if self.tmp_root is None:
+            return None
+        return SessionTmpFile.capture(self.tmp_root, path, self.working_directory, session_alias=self._session_alias)
 
     @tool(kind=KIND_FILESYSTEM_WRITE)
     def delete_session_tmp(self, path: Annotated[str, "Absolute path of one temporary file."]) -> str:

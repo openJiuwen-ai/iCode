@@ -162,11 +162,11 @@ def _is_session_artifact(tracker: MutationTracker, path: str, *, resolve_aliases
     absolute = os.path.abspath(path)
     if os.path.normcase(os.path.dirname(absolute)) == os.path.normcase(str(session / BACKGROUND_DIR_NAME)):
         return True
-    # File tools receive user paths, including directory aliases. Shell scans
-    # already settle physical entries and can skip unrelated paths cheaply.
-    if not resolve_aliases and not session_tmp_candidate(session / "tmp", absolute):
+    # Shell redirects may name the session link before execution. The scan
+    # reports physical paths afterwards. Skip unrelated paths cheaply in both.
+    if not resolve_aliases and not session_tmp_candidate(tracker.session_tmp_root, absolute, session_alias=session):
         return False
-    return is_session_tmp_parent(session, os.path.dirname(entry_display_path(absolute)))
+    return is_session_tmp_parent(tracker.session_tmp_root, os.path.dirname(entry_display_path(absolute)))
 
 
 def _track_file_mutation_before(

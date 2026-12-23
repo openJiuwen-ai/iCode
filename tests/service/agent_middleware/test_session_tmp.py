@@ -38,15 +38,24 @@ class Judge:
 
 
 @pytest.fixture
-def build(tmp_path):
+def build(tmp_path, request):
     cwd = tmp_path / "work"
     cwd.mkdir()
+    session = tmp_path.resolve() / "sessions" / "example"
+    if link := getattr(request, "param", None):
+        archive = tmp_path.resolve() / "archive"
+        archive.mkdir()
+        session.parent.mkdir()
+        if link == "junction":
+            junction_or_skip(session, archive)
+        else:
+            symlink_or_skip(session, archive, target_is_directory=True)
     return packs.ToolBuild(
         tools=ToolsConfig(builtins=["filesystem.write", "filesystem.read"]),
         agent_name="General",
         runtime=SessionEnvironment.capture("example", Workspace.from_cwd(str(cwd))),
         session_id="example",
-        session_dir=tmp_path.resolve() / "sessions" / "example",
+        session_dir=session,
         settings=Settings(),
     )
 
@@ -189,6 +198,61 @@ async def test_manual_denial_and_unrelated_external_paths(calls):
     await call("write_file", path, overwrite=True, content="")
     assert len(requests) == 5 and not reviews
     assert path.read_text() == "keep"
+
+
+@pytest.mark.parametrize("build", ["symlink", "junction"], indirect=True)
+async def test_linked_session_uses_its_archive_but_never_follows_links_below_it(build, calls, tmp_path):
+    call, mw, requests, reviews, root = calls
+    path = root / "main" / "check.txt"
+    assert str(path.parent) == packs.session_tmp_dir(build, "main")
+    assert "Written" in await call("write_file", path, content="before")
+    assert "Replaced" in await call("edit_file", path.resolve(), old_string="before", new_string="after")
+    assert not requests and not reviews
+    assert "after" in await call("read_file", path)
+    await call("delete_session_tmp", path)
+    assert not path.exists() and reviews[-1].session_tmp["root"] == str(root.resolve())
+    assert reviews[-1].session_tmp["target"] == str(path.relative_to(root))
+
+    sibling = build.session_dir.with_name("EXAMPLE")
+    if not sibling.exists():
+        await call("write_file", sibling / "tmp" / "other", content="other")
+        assert requests[-1].human_only and not sibling.exists()
+
+    mw.set_approval_mode(ApprovalMode.BYPASS)
+    assert "Written" in await call("write_file", path, content="again")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    symlink_or_skip(root / "linked", outside, target_is_directory=True)
+    assert "Error:" in await call("write_file", root / "linked" / "test", content="bad")
+    assert not (outside / "test").exists()
+
+
+@pytest.mark.parametrize("build", ["symlink"], indirect=True)
+async def test_session_link_retarget_does_not_move_tmp_approval(build, calls, tmp_path):
+    call, _, requests, reviews, root = calls
+    other = tmp_path / "other"
+    other.mkdir()
+    build.session_dir.unlink()
+    symlink_or_skip(build.session_dir, other, target_is_directory=True)
+    assert "Error:" in await call("write_file", root / "test.txt", content="bad")
+    assert not (other / "tmp").exists() and not requests and not reviews
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows stored file name validation")
+async def test_windows_session_tmp_checks_the_stored_leaf_spelling(calls):
+    call, _, requests, reviews, root = calls
+    path = root / "Report.txt"
+    alternate = root / "report.txt"
+    assert "Written" in await call("write_file", path, content="before")
+    if not alternate.exists():
+        pytest.skip("Case-sensitive directory")
+    assert alternate.samefile(path)
+    assert os.path.realpath(alternate, strict=True) == str(path)
+    result = await call("edit_file", alternate, old_string="before", new_string="changed")
+    assert "Expected a regular, unlinked session temporary file" in result
+    assert path.read_text() == "before"
+    assert "Replaced" in await call("edit_file", path, old_string="before", new_string="after")
+    assert not requests and not reviews
 
 
 async def test_invalid_cleanup_and_linked_files_are_never_auto_approved(calls, tmp_path):

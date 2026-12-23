@@ -336,8 +336,8 @@ run(scenario)
     assert (sandbox.ws / "f.txt").read_text() == "WS"
 
 
-@pytest.mark.parametrize("hard_links", [True, False])
-def test_session_tmp_tools_and_command_read_only_access(sandbox, hard_links):
+@pytest.mark.parametrize(("hard_links", "linked"), [(True, False), (False, False), (True, True)])
+def test_session_tmp_tools_and_command_read_only_access(sandbox, hard_links, linked):
     body = r"""
 import errno
 from chrys.foundation.platform.files import directory_ignores_case
@@ -348,6 +348,10 @@ def no_links(*args, **kwargs):
 if not HARD_LINKS:
     patches._original_link = no_links
 session = RT.sessions_dir / session_short_id(env.session_id)
+if LINKED:
+    archive = RT.sessions_dir / 'archive'
+    archive.mkdir(parents=True)
+    session.symlink_to(archive, target_is_directory=True)
 session.mkdir(parents=True,exist_ok=True)
 (session/'session.json').write_text('INTERNAL')
 other = RT.sessions_dir / 'other' / 'tmp'
@@ -377,7 +381,7 @@ async def scenario():
         await mw.close()
 run(scenario)
 """
-    result = sandbox.run(TOOLS + f"HARD_LINKS={hard_links!r}\n" + body)
+    result = sandbox.run(TOOLS + f"HARD_LINKS={hard_links!r}\nLINKED={linked!r}\n" + body)
     assert result["__status__"]["value"] == "active"
     assert result["asked"] == []
     assert "Written" in result["create"], result

@@ -22,7 +22,7 @@ from chrys.foundation.platform.files import (
     secure_unlink_owner_verified,
     validate_link_free_parent,
 )
-from chrys.foundation.platform.paths import resolve_workspace_path
+from chrys.foundation.platform.paths import real_path, resolve_workspace_path
 from chrys.service.mutations.coordination import landing_key
 from chrys.service.mutations.path_identity import same_directory_entry
 from chrys.service.tools.approval_targets import baseline_file_exists
@@ -31,9 +31,21 @@ if TYPE_CHECKING:
     from typing import BinaryIO
 
 
-def session_tmp_candidate(root: Path, absolute: str) -> bool:
+def session_tmp_root(session: Path) -> Path:
+    """Pin a linked archive at binding time. Never resolve links inside it, including tmp itself."""
+    archive = real_path(session)
+    # A link to a volume root must never turn the system tmp directory into session storage.
+    return (archive if archive.name else session) / "tmp"
+
+
+def session_tmp_candidate(root: Path, absolute: str, *, session_alias: Path | None = None) -> bool:
     """Lexical prefilter only. The file tool and rollback verify directory identity separately."""
-    return landing_key(absolute + os.sep).startswith(landing_key(str(root) + os.sep))
+    key = landing_key(absolute + os.sep)
+    return key.startswith(landing_key(str(root) + os.sep)) or (
+        session_alias is not None
+        and session_alias != root.parent
+        and key.startswith(landing_key(str(session_alias / "tmp") + os.sep))
+    )
 
 
 def _mac_tmp_alias(root: Path, path: Path) -> Path | None:
@@ -44,28 +56,26 @@ def _mac_tmp_alias(root: Path, path: Path) -> Path | None:
     return candidate if same_directory_entry(str(root), str(candidate)) else None
 
 
-def is_session_tmp_parent(session: Path, physical_parent: str) -> bool:
+def is_session_tmp_parent(tmp_root: Path, physical_parent: str) -> bool:
     """Match the real parent without following a redirect of the session's tmp directory."""
-    physical_session = os.path.realpath(session)
-    root = os.path.join(physical_session, "tmp")
+    root = str(tmp_root)
     if (physical_parent + os.sep).startswith(root + os.sep):
         return True
     if get_platform().is_macos:
-        return _mac_tmp_alias(Path(root), Path(physical_parent)) is not None
+        return _mac_tmp_alias(tmp_root, Path(physical_parent)) is not None
     # realpath preserves a missing tail. Accept e.g. TMP on first write only
     # when that directory name really is case-insensitive in this session.
     return (
         os.name == "nt"
-        and physical_parent.startswith(physical_session + os.sep)
-        and Path(physical_parent).is_relative_to(root)
-        and directory_ignores_case(physical_session)
+        and physical_parent.startswith(str(tmp_root.parent) + os.sep)
+        and Path(physical_parent).is_relative_to(tmp_root)
+        and directory_ignores_case(str(tmp_root.parent))
     )
 
 
-def shell_read_paths(session_dir: Path | None) -> list[str]:
+def shell_read_paths(root: Path | None) -> list[str]:
     """Only expose an existing, link-free temporary directory to the command."""
-    if session_dir is not None:
-        root = session_dir / "tmp"
+    if root is not None:
         try:
             if root.is_dir():
                 validate_link_free_parent(root / "file")
@@ -83,8 +93,15 @@ class SessionTmpFile:
     signature: tuple[int, ...] | None
 
     @classmethod
-    def capture(cls, root: Path, raw: str, cwd: str) -> SessionTmpFile | None:
+    def capture(cls, root: Path, raw: str, cwd: str, *, session_alias: Path | None = None) -> SessionTmpFile | None:
         path = Path(resolve_workspace_path(raw, base_cwd=cwd))
+        if session_alias is not None and session_tmp_candidate(session_alias / "tmp", str(path)):
+            # Check the spelling supplied by the tool, including on case-sensitive Windows directories.
+            prefix = Path(*path.parts[: len(session_alias.parts)])
+            if str(prefix) == str(session_alias) or same_directory_entry(str(prefix), str(session_alias)):
+                if str(real_path(session_alias)) != str(root.parent):
+                    raise ValueError("Session temporary directory changed.")
+                path = root.parent / path.relative_to(prefix)
         if not path.is_relative_to(root):
             alias = _mac_tmp_alias(root, path)
             if alias is None:
@@ -100,7 +117,7 @@ class SessionTmpFile:
             # Windows can be case-sensitive per directory. Use the stored spelling
             # of existing parents, as file_write_target does, before trusting it.
             path = Path(os.path.realpath(path.parent, strict=os.path.ALLOW_MISSING)) / path.name
-            if not is_session_tmp_parent(root.parent, str(path.parent)):
+            if not is_session_tmp_parent(root, str(path.parent)):
                 raise ValueError("Invalid session temporary file path.")
         for parent in path.parents:
             if parent == root.parent:

@@ -85,6 +85,7 @@ from chrys.service.mutations.types import (
     TurnMutations,
     blocked_landings,
 )
+from chrys.service.tools.session_tmp import session_tmp_root
 
 logger = logging.getLogger(__name__)
 
@@ -351,6 +352,7 @@ class MutationTracker:
 
     def __init__(self, store: SnapshotStore) -> None:
         self._store = store
+        self.session_tmp_root = session_tmp_root(store.mutations_dir.parent)
         self._log = MutationLog()
         self._directory_rows: dict[str, dict[str, list[FileMutation]]] = {}
         self._pending_shell_captures: set[ShellCapture] = set()
