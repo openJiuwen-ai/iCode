@@ -156,15 +156,17 @@ class _ShellObservation:
 # ---------------------------------------------------------------------------
 
 
-def _is_session_artifact(tracker: MutationTracker, path: str) -> bool:
+def _is_session_artifact(tracker: MutationTracker, path: str, *, resolve_aliases: bool = False) -> bool:
     """Session scratch files and background command logs do not belong to project rollback."""
     session = tracker.store.mutations_dir.parent
     absolute = os.path.abspath(path)
     if os.path.normcase(os.path.dirname(absolute)) == os.path.normcase(str(session / BACKGROUND_DIR_NAME)):
         return True
-    if not session_tmp_candidate(session / "tmp", absolute):
+    # File tools receive user paths, including directory aliases. Shell scans
+    # already settle physical entries and can skip unrelated paths cheaply.
+    if not resolve_aliases and not session_tmp_candidate(session / "tmp", absolute):
         return False
-    return is_session_tmp_parent(session, os.path.realpath(os.path.dirname(absolute)))
+    return is_session_tmp_parent(session, os.path.dirname(entry_display_path(absolute)))
 
 
 def _track_file_mutation_before(
@@ -180,7 +182,7 @@ def _track_file_mutation_before(
     if not file_path:
         return None
     resolved = resolve_workspace_path(file_path, base_cwd=workspace_cwd)
-    if _is_session_artifact(tracker, resolved):
+    if _is_session_artifact(tracker, resolved, resolve_aliases=True):
         return None
     if tool_name == "write_file":
         op = MutationOp.CREATE if not os.path.exists(resolved) else MutationOp.MODIFY

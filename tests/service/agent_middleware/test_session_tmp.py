@@ -259,13 +259,18 @@ async def test_delete_rechecks_identity_after_review(calls):
 
 async def test_tool_registration_and_runtime_hint(build):
     assert "delete_session_tmp" in chrys_reserved_tool_names()
+    local_tools = {t.name: t for t in (await packs.assemble_tools(build)).tools}
     read_only = replace(build, tools=ToolsConfig(builtins=["filesystem.read"]))
     assert packs.session_tmp_dir(read_only, "main") is None
     assert "delete_session_tmp" not in {t.name for t in (await packs.assemble_tools(read_only)).tools}
     assert packs.session_tmp_dir(replace(build, session_dir=None), "main") is None
     remote = replace(build, settings=Settings(sandbox_enabled=True, sandbox_backend="jiuwenbox"))
     assert packs.session_tmp_dir(remote, "main") is None
-    assert "delete_session_tmp" not in {t.name for t in (await packs.assemble_tools(remote)).tools}
+    remote_tools = {t.name: t for t in (await packs.assemble_tools(remote)).tools}
+    assert "delete_session_tmp" not in remote_tools
+    for name in ("write_file", "edit_file"):
+        assert "0600" in local_tools[name].description and "0700" in local_tools[name].description
+        assert "session temporary path" not in remote_tools[name].description
 
     def hint(task):
         directory = packs.session_tmp_dir(build, "agents", task)

@@ -1049,6 +1049,11 @@ class FilesystemTools:
     def write_tools(self) -> list[FunctionTool]:
         tools = [self.write_file, self.edit_file]
         if self.tmp_root is not None:
+            for writer in tools:
+                writer.description += (
+                    "\n\nThe session temporary path has its own POSIX permission rules. "
+                    "Writes and edits set owner-only access (0600, or 0700 for executable files)."
+                )
             tools.append(self.delete_session_tmp)
         return tools
 
