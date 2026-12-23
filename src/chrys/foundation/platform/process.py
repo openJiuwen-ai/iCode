@@ -693,6 +693,22 @@ def _windows_environment_block(env: dict[str, str]) -> object:
 
 
 _WINDOWS_DEFAULT_PATHEXT = (".COM", ".EXE", ".BAT", ".CMD")
+# Script/association extensions commonly present in PATHEXT that CreateProcessW
+# cannot execute directly and that _spawn_windows_managed_stdio_process does not
+# wrap in an interpreter. Automatic PATHEXT lookup skips these so a side-by-side
+# usable launcher (such as npm's .cmd shim next to .ps1) is not shadowed.
+_WINDOWS_UNSUPPORTED_SCRIPT_EXTENSIONS = frozenset(
+    {
+        ".ps1",
+        ".vbs",
+        ".vbe",
+        ".js",
+        ".jse",
+        ".wsf",
+        ".wsh",
+        ".msc",
+    }
+)
 
 
 def _windows_resolve_application(command: str, env: dict[str, str], cwd: str) -> str:
@@ -723,7 +739,12 @@ def _windows_resolve_application(command: str, env: dict[str, str], cwd: str) ->
         )
         or _WINDOWS_DEFAULT_PATHEXT
     )
-    has_extension = bool(ntpath.splitext(command)[1])
+    suffix = ntpath.splitext(command)[1]
+    known_pathext = tuple({extension.casefold() for extension in (*extensions, *_WINDOWS_DEFAULT_PATHEXT)})
+    has_pathext = bool(suffix) and command.casefold().endswith(known_pathext)
+    auto_extensions = tuple(
+        extension for extension in extensions if extension.casefold() not in _WINDOWS_UNSUPPORTED_SCRIPT_EXTENSIONS
+    )
     for raw_directory in (lookup.get("path") or "").split(";"):
         directory = raw_directory.strip().strip('"')
         if not directory:
@@ -737,7 +758,12 @@ def _windows_resolve_application(command: str, env: dict[str, str], cwd: str) ->
             # not even the isfile probe consults parent state.
             continue
         base = ntpath.join(directory, command)
-        candidates = (base,) if has_extension else tuple(base + extension for extension in extensions)
+        if has_pathext:
+            candidates = (base,)
+        elif suffix:
+            candidates = (*(base + extension for extension in auto_extensions), base)
+        else:
+            candidates = tuple(base + extension for extension in auto_extensions)
         for candidate in candidates:
             if os.path.isfile(candidate) and not is_windows_store_python_stub(candidate):
                 return ntpath.normpath(candidate)

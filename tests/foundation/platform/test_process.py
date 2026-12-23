@@ -342,6 +342,127 @@ def test_windows_application_resolution_never_consults_parent_drive_state(
     assert probes == [r"D:\present\agent.EXE"]
 
 
+def test_windows_application_resolution_appends_pathext_for_dotted_commands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dotted commands prefer PATHEXT matches while explicit PATHEXT names probe exact names only."""
+    present = {
+        r"C:\Python312\python3.12.EXE",
+        r"C:\tools\my.tool",
+        r"C:\tools\my.tool.CMD",
+        r"C:\tools\my.tool.ps1",
+        r"C:\tools\only.custom",
+    }
+    present_casefolded = {path.casefold() for path in present}
+    monkeypatch.setattr(os.path, "isfile", lambda candidate: candidate.casefold() in present_casefolded)
+    monkeypatch.setattr(process_mod, "is_windows_store_python_stub", lambda _candidate: False)
+
+    env = {"PATH": r"C:\Python312;C:\tools", "PATHEXT": ".COM;.EXE;.BAT;.CMD"}
+    assert process_mod._windows_resolve_application("python3.12", env, r"C:\ws") == r"C:\Python312\python3.12.EXE"
+    # npm cmd-shim creates POSIX `my.tool` beside `my.tool.cmd`; configured PATHEXT must win over exact name.
+    assert process_mod._windows_resolve_application("my.tool", env, r"C:\ws") == r"C:\tools\my.tool.CMD"
+    # Dotted names with no PATHEXT match still fall back to exact name within the directory.
+    assert process_mod._windows_resolve_application("only.custom", env, r"C:\ws") == r"C:\tools\only.custom"
+
+    # Explicit default-PATHEXT extension (e.g. `.cmd`) must probe exact names only even if PATHEXT is narrow.
+    multi_present = {
+        r"C:\A\agent.cmd.EXE",
+        r"C:\B\agent.cmd",
+        r"C:\A\agent.xYz.EXE",
+        r"C:\B\agent.xYz",
+    }
+    multi_casefolded = {path.casefold() for path in multi_present}
+    probes: list[str] = []
+
+    def recording_isfile(candidate: str) -> bool:
+        probes.append(candidate)
+        return candidate.casefold() in multi_casefolded
+
+    monkeypatch.setattr(os.path, "isfile", recording_isfile)
+
+    narrow_env = {"PATH": r"C:\A;C:\B", "PATHEXT": ".EXE"}
+    assert process_mod._windows_resolve_application("agent.cmd", narrow_env, r"C:\ws") == r"C:\B\agent.cmd"
+    assert probes == [r"C:\A\agent.cmd", r"C:\B\agent.cmd"]
+
+    # Mixed-case custom extension listed in PATHEXT must also probe exact names only.
+    probes.clear()
+    custom_env = {"PATH": r"C:\A;C:\B", "PATHEXT": ".EXE;.XYZ"}
+    assert process_mod._windows_resolve_application("agent.xYz", custom_env, r"C:\ws") == r"C:\B\agent.xYz"
+    assert probes == [r"C:\A\agent.xYz", r"C:\B\agent.xYz"]
+
+    # Explicit compound extension listed in PATHEXT (e.g. `.TOOL.V2`) must also probe exact names only.
+    compound_present = {
+        r"C:\A\agent.tool.v2.exe",
+        r"C:\B\agent.tool.v2",
+    }
+    compound_casefolded = {path.casefold() for path in compound_present}
+    compound_probes: list[str] = []
+
+    def recording_compound_isfile(candidate: str) -> bool:
+        compound_probes.append(candidate)
+        return candidate.casefold() in compound_casefolded
+
+    monkeypatch.setattr(os.path, "isfile", recording_compound_isfile)
+    compound_env = {"PATH": r"C:\A;C:\B", "PATHEXT": ".EXE;.TOOL.V2"}
+    assert process_mod._windows_resolve_application("agent", compound_env, r"C:\ws") == r"C:\B\agent.TOOL.V2"
+    compound_probes.clear()
+    assert process_mod._windows_resolve_application("agent.tool.v2", compound_env, r"C:\ws") == r"C:\B\agent.tool.v2"
+    assert compound_probes == [r"C:\A\agent.tool.v2", r"C:\B\agent.tool.v2"]
+
+
+async def test_windows_spawn_skips_unsupported_script_pathext_and_uses_cmd_wrapper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Automatic PATHEXT lookup skips .ps1 scripts and routes side-by-side .cmd wrappers through cmd.exe."""
+    present = {
+        r"C:\tools\my.tool",
+        r"C:\tools\my.tool.ps1",
+        r"C:\tools\my.tool.cmd",
+    }
+    present_casefolded = {path.casefold() for path in present}
+    monkeypatch.setattr(os.path, "isfile", lambda candidate: os.fspath(candidate).casefold() in present_casefolded)
+    monkeypatch.setattr(os.path, "exists", lambda candidate: os.fspath(candidate).casefold() in present_casefolded)
+    monkeypatch.setattr(process_mod, "is_windows_store_python_stub", lambda _candidate: False)
+
+    env = {"PATH": r"C:\tools", "PATHEXT": ".PS1;.EXE;.CMD"}
+    assert process_mod._windows_resolve_application("my.tool", env, r"C:\ws") == r"C:\tools\my.tool.CMD"
+
+    api = SimpleNamespace(kernel32=SimpleNamespace(SetHandleInformation=lambda handle, mask, flags: 1))
+    captured: list[tuple[str, str]] = []
+
+    def fake_create_process(
+        _api: Any,
+        application: str,
+        command_line_text: str,
+        **_kwargs: Any,
+    ) -> int:
+        captured.append((application, command_line_text))
+        return 2  # ERROR_FILE_NOT_FOUND to stop after inspecting launch args
+
+    monkeypatch.setattr(process_mod, "_windows_process_api", lambda: api)
+    monkeypatch.setattr(process_mod, "_windows_create_job", lambda _api: 101)
+    monkeypatch.setattr(process_mod, "_make_windows_pipe_pairs", lambda: ((11, 12), (21, 22), (31, 32)))
+    monkeypatch.setattr(process_mod, "_windows_create_process", fake_create_process)
+    monkeypatch.setattr(process_mod, "_close_windows_handle", lambda _handle: None)
+
+    with pytest.raises(OSError, match="Unable to create the Windows subprocess"):
+        await process_mod._spawn_windows_managed_stdio_process(
+            "my.tool",
+            ("--version",),
+            cwd=r"C:\ws",
+            env=env,
+            limit=64 * 1024,
+            parent_env={"ComSpec": r"C:\Windows\System32\cmd.exe"},
+        )
+
+    assert len(captured) == 1
+    application, command_line_text = captured[0]
+    assert application == r"C:\Windows\System32\cmd.exe"
+    assert (
+        command_line_text == '"C:\\Windows\\System32\\cmd.exe" /d /s /v:off /c ""C:\\tools\\my.tool.CMD" "--version""'
+    )
+
+
 def test_windows_batch_serializer_quotes_representable_values() -> None:
     assert serialize_windows_batch_command(r"C:\Tools\agent.cmd", ["hello world", "&"]) == (
         '"C:\\Tools\\agent.cmd" "hello world" "&"'
