@@ -73,16 +73,17 @@ def is_session_tmp_parent(tmp_root: Path, physical_parent: str) -> bool:
     )
 
 
-def shell_read_paths(root: Path | None) -> list[str]:
-    """Only expose an existing, link-free temporary directory to the command."""
-    if root is not None:
-        try:
-            if root.is_dir():
-                validate_link_free_parent(root / "file")
-                if not root.is_mount():
-                    return [str(root)]
-        except OSError:
-            pass
+def shell_read_paths(root: Path | None, sessions_dir: Path) -> list[str]:
+    """Only expose a link-free temporary directory inside session storage."""
+    if root is None or (not root.is_relative_to(sessions_dir) and _mac_tmp_alias(sessions_dir, root) is None):
+        return []
+    try:
+        if root.is_dir():
+            validate_link_free_parent(root / "file")
+            if not root.is_mount():
+                return [str(root)]
+    except OSError:
+        pass
     return []
 
 

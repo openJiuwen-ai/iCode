@@ -1277,7 +1277,12 @@ class ShellTools:
     ) -> tuple[CapturedOutput, int]:
         """Run *command* in a PTY (Unix only). Returns ``(output, returncode)``."""
         sandbox = guard.current()
-        reads = await asyncio.to_thread(shell_read_paths, self._tmp_root) if sandbox.active else []
+        runtime = sandbox.active_runtime()
+        reads = (
+            await asyncio.to_thread(shell_read_paths, self._tmp_root, runtime.sessions_dir)
+            if runtime is not None
+            else []
+        )
         with sandbox.launching_configured(reads=reads) if reads else nullcontext():
             run = await _spawn_pty(command, shell, cwd)
         returncode = await self._follow(run, command, reason, cwd, timeout)

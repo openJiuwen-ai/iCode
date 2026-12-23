@@ -67,6 +67,8 @@ Session storage follows `CHRYS_SESSION_ROOT_DIR` or `storage.session_root_dir`. 
 
 Built-in file tools can manage files in the current session's `tmp/` subdirectory under the [approval rules](approval.md). Shell commands can read and run scripts in that directory, but the scripts themselves cannot write there. Print results to standard output. If a script needs a writable file such as a temporary database, use a system temporary directory that the script cleans up automatically.
 
+If the session directory links to a location outside `sessions/`, Shell access to its `tmp/` directory follows the usual rules for that location. The link itself grants no read access.
+
 Hooks, skill scripts and MCP servers run under the same limits: a hook that writes to a file in your home outside these folders gets "Operation not permitted". Have it write in the working folder or a temporary folder, or add its folder under `sandbox.files.commands.write_paths`.
 
 When Shell write tracing is available, iCode uses a temporary file for each command and removes it after processing the trace. If it cannot reserve the file, the command runs without tracing.

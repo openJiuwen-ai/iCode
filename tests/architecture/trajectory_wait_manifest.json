@@ -6634,7 +6634,7 @@
         ["wrapper", "await self._follow(run, command, reason, cwd, timeout)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._follow"]
       ],
       "ShellTools._execute_pty": [
-        ["thread_pool", "await asyncio.to_thread(shell_read_paths, self._tmp_root)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(shell_read_paths, self._tmp_root, runtime.sessions_dir)", "unresolved"],
         ["wrapper", "await _spawn_pty(command, shell, cwd)", "unresolved", "chrys.service.tools.builtins.shell._spawn_pty"],
         ["wrapper", "await self._follow(run, command, reason, cwd, timeout)", "unresolved", "chrys.service.tools.builtins.shell.ShellTools._follow"]
       ],

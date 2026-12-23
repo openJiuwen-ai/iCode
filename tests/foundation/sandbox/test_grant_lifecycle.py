@@ -4,6 +4,9 @@
 
 import pytest
 
+from chrys.foundation.util.session_ids import session_short_id
+from tests.support.symlinks import symlink_or_skip
+
 from .conftest import needs_kernel
 from .test_tools_and_attacks import TOOLS
 
@@ -392,3 +395,46 @@ run(scenario)
     assert "INTERNAL" not in result["private"] and "OTHER" not in result["private"]
     assert result["denied"].startswith("Error:")
     assert result["gone"], result
+
+
+@pytest.mark.parametrize("alternate_case", [False, True])
+def test_linked_session_tmp_shell_reads_follow_storage_identity(sandbox, alternate_case):
+    sessions = sandbox.root / "config" / "sessions"
+    sessions.mkdir()
+    archive = sandbox.other
+    if alternate_case:
+        archive = sessions.with_name("Sessions") / "archive"
+        archive.mkdir(parents=True)
+    internal = archive.parent.samefile(sessions)
+    symlink_or_skip(sessions / session_short_id("sess-1"), archive, target_is_directory=True)
+    scratch = archive / "tmp"
+    scratch.mkdir()
+    (scratch / "note.txt").write_text("ARCHIVE_NOTE", encoding="utf-8")
+    result = sandbox.run(
+        TOOLS
+        + r"""
+from chrys.foundation.util.session_ids import session_short_id
+session = RT.sessions_dir / session_short_id(env.session_id)
+TOOLSET.update({t.name: t for t in ShellTools(env, session_dir=session).tools()})
+
+async def scenario():
+    mw = middleware()
+    path = str(session / "tmp" / "note.txt")
+    command = f'cat "{path}"'
+    try:
+        results["initial"] = await call(mw, SHELL, command=command, reason="read note")
+        ANSWER.update(approved=True, remember="EXACT_TURN")
+        results["grant"] = await call(mw, "read_file", path=path)
+        ANSWER.update(approved=False)
+        results["allowed"] = await call(mw, SHELL, command=command, reason="read note")
+        mw.reset()
+        results["expired"] = await call(mw, SHELL, command=command, reason="read note")
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    )
+    assert result["__status__"]["value"] == "active"
+    assert ("ARCHIVE_NOTE" in result["initial"]) is internal, result
+    assert "ARCHIVE_NOTE" in result["grant"] and "ARCHIVE_NOTE" in result["allowed"], result
+    assert ("ARCHIVE_NOTE" in result["expired"]) is internal, result
