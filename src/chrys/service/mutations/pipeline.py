@@ -55,7 +55,7 @@ from chrys.service.mutations.types import (
     SnapshotSkipReason,
 )
 from chrys.service.tools.background import BACKGROUND_DIR_NAME
-from chrys.service.tools.session_tmp import is_session_tmp_parent
+from chrys.service.tools.session_tmp import is_session_tmp_parent, session_tmp_candidate
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Mapping
@@ -162,8 +162,7 @@ def _is_session_artifact(tracker: MutationTracker, path: str) -> bool:
     absolute = os.path.abspath(path)
     if os.path.normcase(os.path.dirname(absolute)) == os.path.normcase(str(session / BACKGROUND_DIR_NAME)):
         return True
-    root = str(session / "tmp") + os.sep
-    if not os.path.normcase(absolute).startswith(os.path.normcase(root)):
+    if not session_tmp_candidate(session / "tmp", absolute):
         return False
     return is_session_tmp_parent(session, os.path.realpath(os.path.dirname(absolute)))
 

@@ -338,6 +338,7 @@ run(scenario)
 
 def test_session_tmp_tools_and_command_read_only_access(sandbox):
     body = r"""
+from chrys.foundation.platform.files import directory_ignores_case
 from chrys.foundation.util.session_ids import session_short_id
 session = RT.sessions_dir / session_short_id(env.session_id)
 session.mkdir(parents=True,exist_ok=True)
@@ -352,6 +353,8 @@ async def scenario():
     path = str(session / 'tmp' / 'main' / 'check.sh')
     try:
         results['create'] = await call(mw,'write_file',path=path,content="#!/bin/sh\necho HELLO")
+        if directory_ignores_case(str(session)):
+            path = str(session / 'TMP' / 'main' / 'check.sh')
         results['edit'] = await call(mw,'edit_file',path=path,old_string="HELLO",new_string="DONE")
         results['read'] = await call(mw,'read_file',path=path)
         results['asked'] = list(ASKED)

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import (
     atomic_write_owner_only_bytes,
     create_owner_only_directory,
@@ -22,10 +23,25 @@ from chrys.foundation.platform.files import (
     validate_link_free_parent,
 )
 from chrys.foundation.platform.paths import resolve_workspace_path
+from chrys.service.mutations.coordination import landing_key
+from chrys.service.mutations.path_identity import same_directory_entry
 from chrys.service.tools.approval_targets import baseline_file_exists
 
 if TYPE_CHECKING:
     from typing import BinaryIO
+
+
+def session_tmp_candidate(root: Path, absolute: str) -> bool:
+    """Lexical prefilter only. The file tool and rollback verify directory identity separately."""
+    return landing_key(absolute + os.sep).startswith(landing_key(str(root) + os.sep))
+
+
+def _mac_tmp_alias(root: Path, path: Path) -> Path | None:
+    """Darwin realpath preserves spelling. Confirm candidate aliases on the actual volume."""
+    if not get_platform().is_macos or not session_tmp_candidate(root, str(path)):
+        return None
+    candidate = Path(*path.parts[: len(root.parts)])
+    return candidate if same_directory_entry(str(root), str(candidate)) else None
 
 
 def is_session_tmp_parent(session: Path, physical_parent: str) -> bool:
@@ -34,6 +50,8 @@ def is_session_tmp_parent(session: Path, physical_parent: str) -> bool:
     root = os.path.join(physical_session, "tmp")
     if (physical_parent + os.sep).startswith(root + os.sep):
         return True
+    if get_platform().is_macos:
+        return _mac_tmp_alias(Path(root), Path(physical_parent)) is not None
     # realpath preserves a missing tail. Accept e.g. TMP on first write only
     # when that directory name really is case-insensitive in this session.
     return (
@@ -68,7 +86,10 @@ class SessionTmpFile:
     def capture(cls, root: Path, raw: str, cwd: str) -> SessionTmpFile | None:
         path = Path(resolve_workspace_path(raw, base_cwd=cwd))
         if not path.is_relative_to(root):
-            return None
+            alias = _mac_tmp_alias(root, path)
+            if alias is None:
+                return None
+            root = alias
         relative = path.relative_to(root)
         if not relative.parts or ".." in Path(raw).parts:
             raise ValueError("Invalid session temporary file path.")

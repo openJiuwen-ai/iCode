@@ -135,6 +135,8 @@ async def test_ordinary_script_and_credential_urls(calls):
         "results.sort(key=len)\n"
         "results.sort(\n    key=lambda x: len(x),\n)\n"
         "if key == 'a': pass\n"
+        "d = {key: value for key, value in items}\n"
+        "def lookup(key: str) -> str: return key.upper()\n"
     )
     assert "Written" in await call("write_file", path, content=script)
     assert "Replaced" in await call("edit_file", path, old_string="lower", new_string="upper")
@@ -145,6 +147,7 @@ async def test_ordinary_script_and_credential_urls(calls):
         'url = "https://host.invalid/?session=example"',
         'client(key="example")',
         "key=example",
+        "key: example",
     )
     for i, content in enumerate(sensitive):
         await call("write_file", root / f"fetch{i}.py", content=content)
@@ -371,22 +374,31 @@ async def test_session_tmp_preserves_owner_execute_without_granting_other_access
         assert stat.S_IMODE(path.stat().st_mode) == mode
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows directory spelling")
 @pytest.mark.parametrize("existing", [True, False])
-async def test_windows_session_tmp_uses_on_disk_parent_spelling(calls, existing):
+async def test_session_tmp_uses_on_disk_parent_spelling(calls, existing):
     from chrys.foundation.platform.files import directory_ignores_case
 
-    call, _, requests, _, root = calls
+    call, mw, requests, reviews, root = calls
     root.parent.mkdir(parents=True)
-    if not directory_ignores_case(str(root.parent)):
-        pytest.skip("Case-sensitive directory")
     if existing:
         root.mkdir()
     alternate = root.with_name("TMP")
     path = alternate / "child" / "test.txt"
+    if not directory_ignores_case(str(root.parent)):
+        await call("write_file", path, content="ok")
+        assert not path.exists() and not reviews
+        return
     assert "Written" in await call("write_file", path, content="ok")
     assert "Replaced" in await call("edit_file", path, old_string="ok", new_string="done")
-    assert not requests and (root / "child" / "test.txt").read_text() == "done"
+    actual = root / "child" / "test.txt"
+    assert not requests and actual.read_text() == "done"
+    mw._policy = ApprovalPolicy(ApprovalConfig(default="auto"))
+    await call("write_file", actual, overwrite=True, content="ghp_" + "x" * 24)
+    await call("read_file", path)
+    await call("delete_session_tmp", path)
+    assert not actual.exists()
+    assert [r.session_tmp["operation"] for r in reviews] == ["write", "read", "delete"]
+    assert all(r.session_tmp["sensitive"] for r in reviews)
 
 
 def test_session_tmp_concurrent_create_and_replace(tmp_path):

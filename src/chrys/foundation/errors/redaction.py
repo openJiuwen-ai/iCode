@@ -726,10 +726,11 @@ def _has_url_credential(text: str) -> bool:
     return False
 
 
-# Ignore a bare "key" used in a comparison or callback argument when scanning
-# scripts. Keep literal assignments and the diagnostic redactor unchanged.
+# Ignore a bare "key" in recognizable code expressions (comparison, callback,
+# dictionary comprehension or type annotation). Keep diagnostic redaction unchanged.
 _CODE_KEY_RE = re.compile(
     r"(?<=[ \t(])key(?=[ \t]*==)"
+    r"|(?<=[{(,])\s*key(?=:\s*[A-Za-z_]\w*(?:\s+for\b|\s*\)\s*->))"
     r"|(?<=[(,])\s*key(?=[ \t]*=[ \t]*(?:lambda[ \t]+\w+\s*:|[A-Za-z_]\w*(?:\.\w+)*\s*[,)]))"
 )
 

@@ -1898,6 +1898,22 @@ async def test_copy_through_renamed_directory_keeps_original_dependency(tmp_path
     assert source.read_bytes() == (b"later" if edited else b"unique")
 
 
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+async def test_rollback_distinguishes_session_tmp_by_directory_identity(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    root = tmp_path / "session" / "tmp"
+    root.mkdir(parents=True)
+    alternate = root.with_name("TMP")
+    alternate.mkdir(exist_ok=True)
+    scratch = alternate / "test.txt"
+    scratch.write_text("before")
+    tracker = await _run_and_reopen(work, f'echo after > "{scratch}" && touch project.txt')
+    tracker.rollback_turns({1})
+    assert not (work / "project.txt").exists()
+    assert scratch.read_text().strip() == ("after" if root.samefile(alternate) else "before")
+
+
 @pytest.mark.skipif(get_platform().is_windows, reason="POSIX cp and mv")
 @pytest.mark.parametrize("command", ["cp", "mv"])
 @pytest.mark.parametrize("existing", [False, True])

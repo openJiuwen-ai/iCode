@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.events.types import SandboxAccessDenied
@@ -105,7 +104,7 @@ class SandboxToolCalls:
     def _write_targets(self, context: Any, tool_kind: str, cwd: str | None) -> list[str]:
         """Only a bound file tool may use host storage. Never grant it to a process."""
         targets = sandbox_reads.write_targets(tool_kind, context.arguments, cwd)
-        if len(targets) != 1 or not Path(targets[0]).is_relative_to(self._rt.sessions_dir):
+        if len(targets) != 1:
             return targets
         from chrys.service.tools.builtins.filesystem import FilesystemTools
 
@@ -113,7 +112,11 @@ class SandboxToolCalls:
         root = self._rt.sessions_dir / session_short_id(self._key) / "tmp"
         if writer and writer.session_id == self._key and writer.tmp_root == root:
             raw = context.arguments.get("path")
-            if isinstance(raw, str) and not policy.is_protected(targets[0], self._rt.settings.floor_extra):
+            if (
+                isinstance(raw, str)
+                and writer.is_temporary_path(raw)
+                and not policy.is_protected(targets[0], self._rt.settings.floor_extra)
+            ):
                 with contextlib.suppress(OSError, ValueError):
                     tmp = writer.temporary_file(raw)
                     if tmp and str(tmp.path) == targets[0]:

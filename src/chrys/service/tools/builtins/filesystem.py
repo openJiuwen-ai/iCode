@@ -36,6 +36,7 @@ from chrys.foundation.platform.paths import resolve_existing_path, resolve_works
 from chrys.foundation.text.images import MAX_IMAGE_BYTES, ImageProcessingError, load_image_file
 from chrys.foundation.text.lines import iter_line_spans, normalize_line_endings, split_lines
 from chrys.kernel import Content, FunctionTool
+from chrys.service.mutations.coordination import landing_key
 from chrys.service.mutations.pipeline import observe_publication
 from chrys.service.tools.approval_targets import (
     ApprovedTargets,
@@ -52,7 +53,7 @@ from chrys.service.tools.session_artifacts import (
     resolve_document_markdown_artifact_handle,
     resolve_tool_session_dir,
 )
-from chrys.service.tools.session_tmp import SessionTmpFile
+from chrys.service.tools.session_tmp import SessionTmpFile, session_tmp_candidate
 from chrys.service.tools.workspace_paths import missing_base_cwd_error
 
 if TYPE_CHECKING:
@@ -687,10 +688,8 @@ def _fs_write_lock(path: str, base_cwd: str | None) -> threading.Lock:
     still proceed in parallel; reads remain lock-free.
     """
     try:
-        # realpath (not just normpath) so symlink aliases to the same physical
-        # file share one lock — matching chrys's path-identity convention
-        # (runtime_paths.paths_equal, approval middleware).
-        key = os.path.normcase(os.path.realpath(resolve_workspace_path(path, base_cwd=base_cwd)))
+        # Potential aliases share a lock. Approval checks actual directory identity.
+        key = landing_key(os.path.realpath(resolve_workspace_path(path, base_cwd=base_cwd)))
     except Exception:
         key = "\x00unresolved"
     with _FS_WRITE_LOCKS_GUARD:
@@ -1074,11 +1073,11 @@ class FilesystemTools:
         return owner if isinstance(owner, cls) else None
 
     def is_temporary_path(self, path: object) -> bool:
-        return bool(
-            self.tmp_root
-            and isinstance(path, str)
-            and Path(resolve_workspace_path(path, base_cwd=self.working_directory)).is_relative_to(self.tmp_root)
-        )
+        """A cheap candidate check. Only temporary_file verifies directory identity."""
+        if self.tmp_root is None or not isinstance(path, str):
+            return False
+        absolute = resolve_workspace_path(path, base_cwd=self.working_directory)
+        return session_tmp_candidate(self.tmp_root, absolute)
 
     def temporary_file(self, path: str) -> SessionTmpFile | None:
         return SessionTmpFile.capture(self.tmp_root, path, self.working_directory) if self.tmp_root else None
@@ -1089,8 +1088,9 @@ class FilesystemTools:
         try:
             with _fs_write_lock(path, self.working_directory):
                 checked = approved_write_path(path, base_cwd=self.working_directory)
-                target = approved_tmp_file() or self.temporary_file(checked)
-                if target is None or target.root != self.tmp_root:
+                target = self.temporary_file(checked)
+                approved = approved_tmp_file()
+                if target is None or (approved is not None and target != approved):
                     raise ValueError("Expected a file in the current session's temporary directory.")
                 target.delete()
         except (OSError, ValueError) as exc:
