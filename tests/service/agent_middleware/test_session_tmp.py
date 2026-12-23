@@ -275,6 +275,20 @@ async def test_tool_registration_and_runtime_hint(build):
     assert "delete_session_tmp" in hint("agent1")
 
 
+@pytest.mark.parametrize(("active", "shell"), [(True, True), (False, True), (True, False)])
+def test_session_tmp_hint_describes_only_active_shell_restrictions(build, monkeypatch, active, shell):
+    from types import SimpleNamespace
+
+    from chrys.foundation import guard
+
+    monkeypatch.setattr(guard, "current", lambda: SimpleNamespace(active=active))
+    hint = RuntimeEnvSource(
+        build.runtime, shell_tool_enabled=shell, session_tmp_dir=packs.session_tmp_dir(build, "main")
+    ).snapshot()
+    assert hint and "write_file creates missing directories" in hint
+    assert ("cannot write here" in hint) == (active and shell)
+
+
 async def test_failed_tmp_edit_classifies_the_original_before_returning_errors(calls):
     call, _, requests, reviews, root = calls
     path = root / "notes.txt"

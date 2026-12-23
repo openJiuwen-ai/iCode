@@ -12,6 +12,7 @@ import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from chrys.foundation import guard
 from chrys.foundation.models.workspace import control_chars_as_spaces
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.platform.runtime_paths import normalize_path as _normalise_path
@@ -81,10 +82,16 @@ class RuntimeEnvSource:
         if self._session_tmp_dir:
             lines.append(
                 f"  Session temporary directory: {model_path(self._session_tmp_dir)}\n"
-                "  Prefer write_file and edit_file here for temporary scripts and intermediate files. "
-                "Keep deliverables in their requested location. Use delete_session_tmp only for your own "
-                "unneeded files. In the process sandbox, commands have read-only access here. Use stdout for results."
+                "  Save temporary scripts and intermediate files here with write_file and edit_file. "
+                "write_file creates missing directories. Keep deliverables in their requested location. "
+                "Use delete_session_tmp only for your own unneeded files."
             )
+            if self._shell_tool_enabled and guard.current().active:
+                lines.append(
+                    "  Process sandbox active: Shell and scripts can read and run files here but cannot write here. "
+                    "Keep scripts here even when their output goes elsewhere. Prefer stdout. For temporary data "
+                    "that must be written to disk, use a self-cleaning temporary directory for the data only."
+                )
         if self._shell_tool_enabled:
             lines.extend(_format_python_execution_paths_hint())
         working_dirs = () if self._workspace_section and rt.workspace_name else rt.working_dirs

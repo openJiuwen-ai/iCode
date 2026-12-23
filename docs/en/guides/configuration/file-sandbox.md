@@ -65,7 +65,7 @@ Rolling back a turn follows the same rules: a file is put back only where the ag
 
 Session storage follows `CHRYS_SESSION_ROOT_DIR` or `storage.session_root_dir`. Changes take effect at the next start. iCode opens only the `sessions/` directory for internal storage. Path grants and `sandbox.files.commands.write_paths` cannot grant write access to this storage.
 
-Built-in file tools can manage files in the current session's `tmp/` subdirectory under the [approval rules](approval.md). Shell commands get read-only access to that directory so they can run a verification script. Use standard output for results.
+Built-in file tools can manage files in the current session's `tmp/` subdirectory under the [approval rules](approval.md). Shell commands can read and run scripts in that directory, but the scripts themselves cannot write there. Print results to standard output. If a script needs a writable file such as a temporary database, use a system temporary directory that the script cleans up automatically.
 
 Hooks, skill scripts and MCP servers run under the same limits: a hook that writes to a file in your home outside these folders gets "Operation not permitted". Have it write in the working folder or a temporary folder, or add its folder under `sandbox.files.commands.write_paths`.
 
