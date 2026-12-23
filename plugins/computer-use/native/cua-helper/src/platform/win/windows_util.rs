@@ -41,10 +41,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, PostMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    SetForegroundWindow, ShowWindowAsync, WM_CLOSE, WindowFromPoint,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTGROWBOX, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
+    SMTO_NORMAL, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow,
+    ShowWindowAsync, WM_CLOSE, WM_NCHITTEST, WindowFromPoint,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -442,6 +444,49 @@ pub fn window_info_at_point(x: i32, y: i32) -> Option<WindowInfo> {
         let fg = GetForegroundWindow();
         window_info_for_hwnd(effective, fg, false)
     }
+}
+
+fn is_window_chrome_drag_hit(hit: isize) -> bool {
+    matches!(
+        hit as u32,
+        HTCAPTION
+            | HTGROWBOX
+            | HTLEFT
+            | HTRIGHT
+            | HTTOP
+            | HTTOPLEFT
+            | HTTOPRIGHT
+            | HTBOTTOM
+            | HTBOTTOMLEFT
+            | HTBOTTOMRIGHT
+    )
+}
+
+/// Reject drags starting on identifiable window chrome (title bar or resize borders) before pressing.
+pub fn reject_window_chrome_drag(hwnd: HWND, x: i32, y: i32) -> Result<(), HelperError> {
+    let (Ok(xi), Ok(yi)) = (i16::try_from(x), i16::try_from(y)) else {
+        return Ok(());
+    };
+    let lparam = ((yi as u16 as usize) << 16) | (xi as u16 as usize);
+    let mut hit: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NCHITTEST,
+            WPARAM(0),
+            LPARAM(lparam as isize),
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            50,
+            Some(&mut hit),
+        )
+    };
+    if ok.0 != 0 && is_window_chrome_drag_hit(hit as isize) {
+        return Err(HelperError::new(
+            "blocked",
+            "Drag supports in-window content only; moving or resizing windows by title bar or border is not supported. Use computer_app for window state.",
+        ));
+    }
+    Ok(())
 }
 
 /// Verify that the current foreground window belongs to the same root top-level window as *hwnd*.
@@ -1952,5 +1997,57 @@ mod tests {
         assert!(window_action_settled("restore", true, false, true));
         assert!(window_action_settled("restore", true, false, false));
         assert!(!window_action_settled("restore", true, true, false));
+    }
+
+    #[test]
+    fn reject_window_chrome_drag_blocks_titlebar_and_borders_and_allows_client() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HTCLIENT, HTCLOSE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+        use windows::core::w;
+
+        assert!(is_window_chrome_drag_hit(HTCAPTION as isize));
+        assert!(is_window_chrome_drag_hit(HTRIGHT as isize));
+        assert!(is_window_chrome_drag_hit(HTBOTTOMRIGHT as isize));
+        assert!(is_window_chrome_drag_hit(HTGROWBOX as isize));
+        assert!(!is_window_chrome_drag_hit(HTCLIENT as isize));
+        assert!(!is_window_chrome_drag_hit(HTCLOSE as isize));
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("EDIT"),
+                w!("Chrome Drag Test"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                -30000,
+                -30000,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create offscreen overlapped test window");
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect).expect("query window rect");
+
+            // Title bar and right resize border are rejected before any mouse press.
+            let title_err = reject_window_chrome_drag(hwnd, rect.left + 120, rect.top + 12)
+                .expect_err("title bar drag must be blocked");
+            assert_eq!(title_err.code, "blocked");
+            assert!(title_err.message.contains("in-window content only"));
+
+            let border_err = reject_window_chrome_drag(hwnd, rect.right - 2, rect.top + 200)
+                .expect_err("border resize drag must be blocked");
+            assert_eq!(border_err.code, "blocked");
+
+            // Client interior remains allowed for in-window content drag.
+            reject_window_chrome_drag(hwnd, rect.left + 300, rect.top + 200)
+                .expect("client interior drag must be allowed");
+
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

@@ -40,8 +40,8 @@ use self::windows_util::{
     detect_host_ancestor_pids, enable_dpi_awareness, enumerate_windows, enumerate_windows_checked,
     focus_hwnd_strict, foreground_hwnd, foreground_root_matches, foreground_window_info,
     get_display_info, is_point_occluded, launch_app, manage_hwnd, parse_window_token,
-    read_clipboard_text, resolve_trusted_windows_exe, verify_window_identity, window_info_at_point,
-    window_info_for_hwnd, write_clipboard_text,
+    read_clipboard_text, reject_window_chrome_drag, resolve_trusted_windows_exe,
+    verify_window_identity, window_info_at_point, window_info_for_hwnd, write_clipboard_text,
 };
 
 const DEFAULT_BLOCKED_HOTKEYS: &[&str] = &[
@@ -1612,8 +1612,12 @@ impl PlatformBackend {
                 );
                 check_point_policy(x, y)?;
                 check_point_policy(tx, ty)?;
+                let hwnd = raw_hwnd()?;
                 self.input
-                    .drag(raw_hwnd()?, (x, y), (tx, ty), cancel, |pt| {
+                    .guarded(cancel, || reject_window_chrome_drag(hwnd, x, y))
+                    .map_err(map_err)?;
+                self.input
+                    .drag(hwnd, (x, y), (tx, ty), cancel, |pt| {
                         verify_point_target(pt.0, pt.1)
                     })
                     .map_err(map_err)?;

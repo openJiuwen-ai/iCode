@@ -345,6 +345,7 @@ async def computer_act(
         "Pass view_id only for refs. Use type(ref,text,clear=true) directly for value controls "
         "(default appends). Use set_checked(ref,checked=true/false) when caps includes set_checked. "
         "Supported op: set_checked, click, double_click, right_click, move, drag, scroll, type, key, press, hotkey, wait, wait_text, focus. "
+        "Drag is for in-window content only (not moving/resizing windows by title bar or border; use computer_app for window state). "
         "Use timeout_ms for wait and wait_text. Reserve amount for scroll. Prefer wait_text with match_role='text' "
         "for status labels when supported. Focus restores minimized windows. "
         "Stops immediately on human_takeover, elevated_target, occluded, dialog_opened, or step_failed without losing earlier progress.",
