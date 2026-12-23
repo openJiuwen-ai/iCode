@@ -220,10 +220,25 @@ def _normalize_env(env: Any) -> dict[str, str] | None:
 _LISTEN_URI_ENV = "JIUWENBOX_LISTEN"
 
 
-def build_child_env(env_override: dict[str, str] | None) -> dict[str, str]:
+def _normalize_name_list(value: Any, field: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError(f"{field} must be a list of strings")
+    return tuple(value)
+
+
+def build_child_env(
+    env_override: dict[str, str] | None,
+    env_remove: tuple[str, ...] = (),
+    env_remove_prefixes: tuple[str, ...] = (),
+) -> dict[str, str]:
     """Merge an exec environment while preserving runtime-owned metadata.
 
-    Public so host-side tests can exercise reserved-key handling without
+    ``env_remove`` and ``env_remove_prefixes`` apply to the inherited
+    environment before overrides, so a caller can drop shell startup hooks
+    and stale Git command-line configuration and then set the values it does
+    want. Public so host-side tests can exercise reserved-key handling without
     poking private helpers. Keep in sync with ``apply_sandbox_ip_env`` in
     ``daemon_ipc.py`` (this script cannot import that module in-sandbox).
     """
@@ -233,6 +248,12 @@ def build_child_env(env_override: dict[str, str] | None) -> dict[str, str]:
     # close_fds=True closes the fd, and removing the variable avoids exposing
     # an unusable internal descriptor number.
     merged_env.pop(LISTENER_FD_ENV, None)
+    for name in env_remove:
+        merged_env.pop(name, None)
+    if env_remove_prefixes:
+        for name in tuple(merged_env):
+            if name.startswith(env_remove_prefixes):
+                merged_env.pop(name, None)
     if env_override is not None:
         merged_env.update(env_override)
     # The management listen URL is not a sandbox environment variable; the
@@ -1575,6 +1596,8 @@ def _handle_exec(
         command = _stringify_command(command)
 
         env_override = _normalize_env(header.get("env"))
+        env_remove = _normalize_name_list(header.get("env_remove"), "env_remove")
+        env_remove_prefixes = _normalize_name_list(header.get("env_remove_prefixes"), "env_remove_prefixes")
         workdir = header.get("workdir")
         if workdir is not None and not isinstance(workdir, str):
             raise ValueError("workdir must be a string")
@@ -1598,13 +1621,15 @@ def _handle_exec(
         if (
             not cgroup_procs
             and not claimed
+            and not env_remove
+            and not env_remove_prefixes
             and header.get("python_fastpath")
             and _fastpath_enabled()
         ):
             if _try_fastpath_exec(conn, command, header, stdin_bytes):
                 return
 
-        merged_env = build_child_env(env_override)
+        merged_env = build_child_env(env_override, env_remove, env_remove_prefixes)
 
         token = _COMMAND_CGROUP_FDS.set(tuple(claimed))
         try:

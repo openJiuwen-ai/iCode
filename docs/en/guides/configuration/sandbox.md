@@ -91,6 +91,8 @@ When jiuwenbox is enabled and cannot run a command—including on Windows or mac
 
 [Approval modes](./approval.md) still apply before any command enters the sandbox; declined commands do not run.
 
+When approval can auto-approve a command that runs directly, the sandbox runs the same validated argv, not the command text through a shell, and applies the same pager and Git settings as the host path. For an approval-safe command, iCode also asks the built-in sandbox server to remove shell startup hooks (`BASH_ENV`, `ENV`, `ZDOTDIR`), language or dynamic-loader injection variables, and Git command-line configuration (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_*`) before the command starts, so it begins from the same clean base as an approval-safe command on the host. If you use a `sandbox.url` service, it must support the same cleanup. An older service is refused for an approval-safe command with a message to update it, instead of running without the cleanup.
+
 ### Output and execution differences
 
 jiuwenbox changes how Shell commands run.

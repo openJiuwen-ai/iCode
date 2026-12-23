@@ -195,7 +195,7 @@ tools:
 
 | Preset | Behavior |
 | --- | --- |
-| `read_only` | Allows only commands in the built-in list (e.g. `ls`, `cat`, `rg`, `git`, `python`, `curl`, PowerShell `Get-Content`) and blocks unquoted redirections and command substitutions. Does not inspect arguments, subcommands, or scripts—**not a read-only guarantee or security sandbox**. |
+| `read_only` | Allows only commands in the built-in list (e.g. `ls`, `cat`, `rg`, `git`, `python`, `curl`, PowerShell `Get-Content`) and blocks unquoted redirections and command substitutions. Does not inspect arguments, subcommands, or scripts—**not a read-only guarantee or security sandbox**. Approval auto-approval does not use this filter; see [Understand automatic approval and safety protections](../guides/configuration/approval.md#understand-automatic-approval-and-safety-protections). |
 | `unrestricted` | No shell filtering (same as omitting). |
 
 Only the preset names above are valid; any other value causes the profile to be skipped.

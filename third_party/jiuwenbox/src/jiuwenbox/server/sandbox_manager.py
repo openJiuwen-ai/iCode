@@ -135,6 +135,18 @@ from jiuwenbox.server.workspace import JIUWENBOX_HOME
 
 RUNTIME_PROCESS = "process"
 RUNTIME_CONCH = "conch"
+RUNTIME_ENV_REMOVE_FIELDS: dict[str, tuple[str, ...]] = {
+    RUNTIME_PROCESS: ("env_remove", "env_remove_prefixes"),
+    RUNTIME_CONCH: (),
+}
+"""Exec environment-removal fields each runtime applies.
+
+The capability endpoint reports this map, and ``exec_in_sandbox`` rejects a
+request that asks for a field its runtime does not implement. Keep it in sync
+with the runtime adapters: Conch passes only ``env`` to its SDK, while the
+process runtime removes inherited names in the sandbox daemon before applying
+overrides.
+"""
 # How long a delete waits for a create still starting that sandbox.
 DELETE_START_WAIT_SECONDS = 30.0
 
@@ -163,6 +175,8 @@ class SandboxExecRequest:
     command: list[str]
     workdir: str | None = None
     env: dict[str, str] | None = None
+    env_remove: tuple[str, ...] | None = None
+    env_remove_prefixes: tuple[str, ...] | None = None
     stdin_data: bytes | None = None
     timeout: float | None = None
 
@@ -1108,6 +1122,21 @@ class SandboxManager:
         async with self._lock:
             ref = self._get_sandbox(sandbox_id)
             runtime = self._runtime_for(ref)
+            runtime_name = ref.runtime
+            supported_removals = RUNTIME_ENV_REMOVE_FIELDS.get(runtime_name, ())
+            missing_removals = [
+                name
+                for name, requested in (
+                    ("env_remove", bool(request.env_remove)),
+                    ("env_remove_prefixes", bool(request.env_remove_prefixes)),
+                )
+                if requested and name not in supported_removals
+            ]
+            if missing_removals:
+                raise SandboxStateError(
+                    f"Sandbox runtime {runtime_name!r} does not support exec environment removal "
+                    f"({', '.join(missing_removals)})."
+                )
             if ref.phase == SandboxPhase.READY:
                 await self._retire_if_socket_exposed(ref, runtime)
             if ref.phase != SandboxPhase.READY:
@@ -1115,7 +1144,6 @@ class SandboxManager:
                     f"Cannot exec in sandbox '{sandbox_id}': state is {ref.phase.value}"
                 )
             self._mark_active(ref)
-            runtime_name = ref.runtime
             epoch = _start_epoch(ref)
 
         # One audit row per exec, emitted **after** the runtime returns so
@@ -1128,6 +1156,8 @@ class SandboxManager:
             command=request.command,
             workdir=request.workdir,
             env=request.env,
+            env_remove=request.env_remove,
+            env_remove_prefixes=request.env_remove_prefixes,
             stdin_data=request.stdin_data,
             timeout=request.timeout,
         )

@@ -1,6 +1,6 @@
 # 结构化 Shell Pre-Judge
 
-iCode 可选使用 Tree-sitter 与字面量 YAML 规则在进入常规审批前预审 Bash 命令。该功能**默认关闭**，且只返回 **ALLOW**（自动放行）或 **DEFER**（交给原有审批流程），本身不会直接拒绝命令。现有的 Hooks、只读快捷放行、已记住审批和执行前 Shell 命令过滤器均不受影响。
+iCode 可选使用 Tree-sitter 与字面量 YAML 规则在进入常规审批前预审 Bash 命令。该功能**默认关闭**，且只返回 **ALLOW**（自动放行）或 **DEFER**（交给原有审批流程），本身不会直接拒绝命令。现有的 Hooks、内置审批安全快捷放行、已记住审批和执行前 Shell 命令过滤器均不受影响。
 
 结构化 `ALLOW` **仅支持 Bash 和 Git Bash**；zsh（macOS 默认）和 PowerShell（Windows 默认）始终 `DEFER` 到原有审批流程。在 macOS 上可通过 `SHELL=/bin/bash icode` 启动以使用 Bash；在 Windows 上，只有经由 `git_bash` 工具（安装 Git Bash 后可用）发起的调用符合条件。
 
@@ -60,14 +60,14 @@ rules:
 
 只有当命令语法完整、不涉及敏感目标且**每一条可执行命令**都匹配 `ALLOW` 规则时，才会触发结构化放行：
 
-- 动态展开、重定向、通配符、多数控制流、包装命令（如 `command`、`env`、`time`、`eval`、子 Shell）以及改变目录的复合命令（如 `cd sub && git status`）均会 `DEFER` 到原有审批流程（原有只读快捷放行在 `DEFER` 后仍照常生效）。
+- 动态展开、重定向、通配符、多数控制流、包装命令（如 `command`、`env`、`time`、`eval`、子 Shell）以及改变目录的复合命令（如 `cd sub && git status`）均会 `DEFER` 到原有审批流程（内置审批安全快捷放行在 `DEFER` 后仍照常生效）。
 - 符合条件的命令会以 `bash --noprofile --norc` 执行，并从子进程环境中移除 `BASH_ENV`、`ENV` 和 `BASH_FUNC_*`，因此依赖 Shell 启动脚本或继承函数的命令可能表现不同。
 - 如果 `PATH` 中包含相对路径或位于工作区内的目录（例如已激活的项目 `.venv`，或将用户主目录作为工作区），或目标可执行文件位于工作区内，结构化放行会被禁用（诊断中记为 `reason=untrusted_launch_context`）并回退到常规审批。请将可信程序和搜索目录放在智能体无法修改的位置。
 
 ## 审批边界与生效时机
 
 - **跳过 `BYPASS`**：`BYPASS` 模式（含 `icode run` 和 `icode workflow run`）完全跳过 Pre-Judge，不验证配置也不写 shadow 日志。
-- **审批与过滤顺序**：强制敏感目标检查优先；符合条件的结构化 `ALLOW` 或原有只读放行可先于已记住审批、自动审批裁判或人工弹窗满足 `shell: require`。`enforce` 模式下，若 Pre-Judge 在解码参数、子 Shell 或包装命令中发现隐藏的敏感目标或无法可靠分析的来源，会将命令送入常规审批（即使配置了 `shell: auto` 或 `rules: []`）。
+- **审批与过滤顺序**：强制敏感目标检查优先；符合条件的结构化 `ALLOW` 或内置审批安全快捷放行可先于已记住审批、自动审批裁判或人工弹窗满足 `shell: require`。`enforce` 模式下，若 Pre-Judge 在解码参数、子 Shell 或包装命令中发现隐藏的敏感目标或无法可靠分析的来源，会将命令送入常规审批（即使配置了 `shell: auto` 或 `rules: []`）。
 - **与人工编辑和过滤器配合**：用户在审批弹窗中编辑并批准的命令不会再经 Pre-Judge 或裁判模型重审，但仍须经过 `before_tool_call` Hooks 和执行前 Shell 命令过滤器（参见[配置审批模式](./approval.md)）。Pre-Judge 是快捷审批层，不是沙箱，也与 `shell_filter: read_only` 预设相互独立。
 - **进程级快照**：`prejudge.yaml` 在每个 iCode 进程中加载一次（若以 `BYPASS` 启动，则在首次切回 `MANUAL`/`AUTO` 时加载）。`/new`、恢复会话或切换智能体不会重新加载；修改配置或安装解析器后请**重启 iCode** 生效。
 

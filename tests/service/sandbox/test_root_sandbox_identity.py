@@ -370,6 +370,33 @@ def test_build_child_env_strips_inherited_and_override_listen_url(
     assert overridden["SANDBOX_TEST_KEEP"] == "kept"
 
 
+def test_build_child_env_drops_inherited_startup_hooks_before_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sandbox child starts clean, then applies the caller's pins."""
+    from jiuwenbox.supervisor.sandbox_daemon import build_child_env
+
+    monkeypatch.setenv("BASH_ENV", "/repo/hook")
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.fsmonitor=evil'")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.fsmonitor")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "evil")
+    monkeypatch.setenv("BASH_FUNC_probe%%", "() { :; }")
+
+    env = build_child_env(
+        {"GIT_CONFIG_KEY_9": "core.pager", "GIT_CONFIG_VALUE_9": "cat"},
+        ("BASH_ENV", "GIT_CONFIG_PARAMETERS"),
+        ("BASH_FUNC_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"),
+    )
+
+    assert "BASH_ENV" not in env
+    assert "GIT_CONFIG_PARAMETERS" not in env
+    assert "GIT_CONFIG_KEY_0" not in env
+    assert "GIT_CONFIG_VALUE_0" not in env
+    assert "BASH_FUNC_probe%%" not in env
+    assert env["GIT_CONFIG_KEY_9"] == "core.pager"
+    assert env["GIT_CONFIG_VALUE_9"] == "cat"
+
+
 def _use_home_env_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make the control-socket home check use ``Path.home()``.
 

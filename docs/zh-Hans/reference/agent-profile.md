@@ -195,7 +195,7 @@ tools:
 
 | 预设 | 行为 |
 | --- | --- |
-| `read_only` | 仅允许内置命令列表（如 `ls`、`cat`、`rg`、`git`、`python`、`curl`、PowerShell `Get-Content` 等），并阻止未加引号的重定向与命令替换。不检查参数、子命令或脚本内容，**不保证只读，也不是安全沙箱**。 |
+| `read_only` | 仅允许内置命令列表（如 `ls`、`cat`、`rg`、`git`、`python`、`curl`、PowerShell `Get-Content` 等），并阻止未加引号的重定向与命令替换。不检查参数、子命令或脚本内容，**不保证只读，也不是安全沙箱**。审批的自动放行不使用这个过滤器；参阅[了解自动放行与安全保护](../guides/configuration/approval.md#了解自动放行与安全保护)。 |
 | `unrestricted` | 不过滤 Shell 命令（与省略相同）。 |
 
 仅支持上表中的预设名；其他值会导致该智能体配置无效并被跳过。

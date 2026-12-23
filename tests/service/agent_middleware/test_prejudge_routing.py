@@ -379,7 +379,7 @@ async def test_enforce_without_command_text_logs_defer_and_asks(monkeypatch, cap
         ("git\\\nstatus", 0, 1),  # Escaped newline is not static argv [git, status]
         ('unsafe_tool -f "pyproject."*', 0, 1),  # Concatenated glob is dynamic
         ("unsafe_tool -f {a,b}.txt", 0, 1),  # Brace expansion is dynamic
-        ("echo ~", 1, 0),  # Structured DEFER; legacy readonly approval still applies
+        ("echo ~", 0, 1),  # Tilde expansion is shell syntax; ordinary approval applies
     ],
 )
 async def test_real_parser_yaml_policy_and_approval_integration(
@@ -429,7 +429,7 @@ async def test_real_parser_yaml_policy_and_approval_integration(
         assert executions == expected_executions
         assert len(requests) == expected_requests
         if command == "echo ~":
-            assert middleware._decisions[-1]["status"] == "auto_approved"
+            assert middleware._decisions[-1]["status"] == "user_rejected"
         if expected_requests:
             assert context.metadata[approval_module._REJECTION_SOURCE_KEY] == "user"
     finally:
@@ -545,8 +545,7 @@ async def test_real_parser_empty_policy_preserves_ordinary_review(tmp_path, monk
     loaded = load_policy(path)
     assert loaded.rules == ()
     monkeypatch.setattr(approval_module, "load_policy", lambda _: loaded)
-    tool = FunctionTool(name="bash")
-    set_tool_kind(tool, KIND_SHELL)
+    tool = bound_bash_tool()
     bus = EventBus()
     requests = []
 
@@ -569,7 +568,7 @@ async def test_real_parser_empty_policy_preserves_ordinary_review(tmp_path, monk
 
     try:
         await middleware.process(context, execute)
-        reviewed = command == "ls *.py"
+        reviewed = command != "sort f"
         assert len(requests) == int(reviewed)
         assert executed is not reviewed
         assert middleware._decisions[-1]["status"] == ("user_rejected" if reviewed else "auto_approved")
@@ -1284,8 +1283,7 @@ async def test_shadow_logs_spans_without_command_text(monkeypatch, caplog):
         ),
     )
     bus = EventBus()
-    tool = FunctionTool(name="bash")
-    set_tool_kind(tool, KIND_SHELL)
+    tool = bound_bash_tool()
     middleware = ApprovalMiddleware(
         ApprovalPolicy(ApprovalConfig(default="skip"), tools=[tool]),
         bus,

@@ -17,10 +17,11 @@ from chrys.service.tools.builtins.shell_filter import _REDIRECT_OPERATORS, _oper
 
 _SENSITIVE_TARGET_RE = re.compile(
     r"""(?ix)
-    (^|[\s'"`=:/\\])
+    (^|[\s'"`=:/\\*?])
     (
         \.env(?:\.(?!example|sample|template)\w[\w.-]*)?
         | \.envrc
+        | proc[/\\](?:self|thread-self|\d+)[/\\]environ
         | \.git[/\\](?:config(?:\.worktree)?|hooks)
         | \.git-credentials
         | \.config[/\\]git[/\\]credentials
@@ -40,7 +41,7 @@ _SENSITIVE_TARGET_RE = re.compile(
         | bank[_-]?account|credit[_-]?card|card[_-]?number|payment[_-]?method
         | crypto[_-]?wallet|wallet\.dat
     )
-    (?=$|[\s'"`;|&<>/\\])
+    (?=$|[\s'"`;|&<>/\\*?])
     """
 )
 _ENV_DUMP_RE = re.compile(
@@ -100,6 +101,7 @@ _COMMAND_REQUIRED_WRAPPERS = frozenset({"nohup", "setsid", "stdbuf", "doas"})
 _PREJUDGE_OPAQUE_WRAPPERS = frozenset({"su"})
 _SOURCE_BUILTINS = frozenset({"source", "."})
 PREJUDGE_SHELL_NAMES = POSIX_SHELL_NAMES | BUSYBOX_SHELL_APPLETS | frozenset({"mksh", "yash", "rbash"})
+_KNOWN_SHELL_NAMES = POSIX_SHELL_NAMES | frozenset({"", "git_bash", "cmd", "powershell", "pwsh"})
 _POSIX_SHELL_LONG_OPTIONS_WITH_VALUES = frozenset({"--init-file", "--rcfile"})
 _POSIX_SHELL_SHORT_OPTIONS_WITH_VALUES = frozenset({"-O", "-o", "+O", "+o"})
 _PREJUDGE_BASH_LONG_FLAGS = frozenset({"--noprofile", "--norc", "--posix", "--login", "--restricted", "--verbose"})
@@ -1070,8 +1072,11 @@ def _posix_command_indirection_may_access_sensitive_data(
 
 
 def _source_has_sensitive_target(command: str, *, shell_name: str, posix_env_access: bool) -> bool:
-    powershell_env_access = shell_name in ("pwsh", "powershell") and _POWERSHELL_ENV_ACCESS_RE.search(command)
-    windows_env_access = shell_name in ("", "cmd")
+    unknown_shell = shell_name not in _KNOWN_SHELL_NAMES
+    powershell_env_access = (unknown_shell or shell_name in ("pwsh", "powershell")) and (
+        _POWERSHELL_ENV_ACCESS_RE.search(command)
+    )
+    windows_env_access = unknown_shell or shell_name in ("", "cmd")
     return bool(
         powershell_env_access
         or (posix_env_access and _posix_command_references_sensitive_env(command))
@@ -1205,8 +1210,38 @@ def _dynamic_words_need_review(command: str, shell_name: str) -> bool:
     return _SIMPLE_POSIX_ECHO.fullmatch(command) is None
 
 
+def _words_are_env_dump(words: tuple[tuple[str, bool], ...]) -> bool:
+    """Whether decoded POSIX words invoke ``env``/``printenv`` without a child command."""
+    if not words:
+        return False
+    if any(word in _REDIRECT_OPERATORS or word in _POSIX_CONTROL_OPERATORS for word, _ in words):
+        return False
+    name = posixpath.basename(words[0][0])
+    if name == "printenv":
+        return True
+    if name != "env":
+        return False
+    rest = [word for word, _ in words[1:]]
+    if not rest:
+        return True
+    if all(_POSIX_ENV_ASSIGNMENT_RE.fullmatch(word) for word in rest):
+        return True
+    if rest[0].startswith("-"):
+        return False
+    if not _POSIX_ENV_ASSIGNMENT_RE.fullmatch(rest[0]):
+        return posixpath.basename(rest[0]) in {"env", "printenv"}
+    index = 0
+    while index < len(rest) and _POSIX_ENV_ASSIGNMENT_RE.fullmatch(rest[index]):
+        index += 1
+    return index < len(rest) and rest[index] in {"env", "printenv"}
+
+
 def _shell_review_reason(command: str, *, shell_name: str, depth: int) -> ShellReviewReason | None:
-    posix_env_access = shell_name in ("", "git_bash") or shell_name in POSIX_SHELL_NAMES
+    # An executor whose dialect is unknown (for example an extension's custom
+    # KIND_SHELL tool) still gets every dialect's sensitive-access checks.
+    unknown_shell = shell_name not in _KNOWN_SHELL_NAMES
+    posix_env_access = unknown_shell or shell_name in ("", "git_bash") or shell_name in POSIX_SHELL_NAMES
+    windows_env_access = unknown_shell or shell_name in ("", "cmd")
     if (not posix_env_access and _ENV_DUMP_RE.search(command)) or _source_has_sensitive_target(
         command, shell_name=shell_name, posix_env_access=posix_env_access
     ):
@@ -1216,8 +1251,20 @@ def _shell_review_reason(command: str, *, shell_name: str, depth: int) -> ShellR
         return ShellReviewReason.UNRESOLVED_SYNTAX
 
     words = approval_shell_words(command, shell_name=shell_name)
-    if words is not None and any(target_may_access_sensitive_data(word) for word, _ in words):
-        return ShellReviewReason.SENSITIVE_TARGET
+    if words is not None:
+        if any(target_may_access_sensitive_data(word) for word, _ in words):
+            return ShellReviewReason.SENSITIVE_TARGET
+        if not any(dynamic for _, dynamic in words):
+            # Quote concatenation hides wrappers and assignments from the raw
+            # text (``en''v``), so classify the words the shell would pass too.
+            normalized = shlex.join(word for word, _ in words)
+            if (
+                (posix_env_access and _words_are_env_dump(words))
+                or (posix_env_access and _posix_command_references_sensitive_env(normalized))
+                or (windows_env_access and _windows_command_references_sensitive_env(normalized))
+                or target_may_access_sensitive_data(normalized)
+            ):
+                return ShellReviewReason.SENSITIVE_TARGET
 
     nested_reason = (
         _posix_indirection_review_reason(command, shell_name=shell_name, depth=depth) if posix_env_access else None

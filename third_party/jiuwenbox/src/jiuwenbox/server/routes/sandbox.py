@@ -27,6 +27,8 @@ from jiuwenbox.models.sandbox import (
 )
 from jiuwenbox.server.runtime.errors import SandboxNotFoundError
 from jiuwenbox.server.sandbox_manager import (
+    RUNTIME_ENV_REMOVE_FIELDS,
+    RUNTIME_PROCESS,
     CreateDelivery,
     SandboxBackgroundExecRequest,
     SandboxExecRequest,
@@ -159,6 +161,8 @@ class ExecRequest(BaseModel):
     command: list[str]
     workdir: str | None = None
     env: dict[str, str] | None = None
+    env_remove: list[str] | None = None
+    env_remove_prefixes: list[str] | None = None
     stdin: str | None = None
     timeout_seconds: int | None = None
 
@@ -323,6 +327,8 @@ async def exec_in_sandbox(
                 command=list(request.command),
                 workdir=request.workdir,
                 env=request.env,
+                env_remove=tuple(request.env_remove) if request.env_remove else None,
+                env_remove_prefixes=tuple(request.env_remove_prefixes) if request.env_remove_prefixes else None,
                 stdin_data=stdin_data,
                 timeout=request.timeout_seconds,
             ),
@@ -514,3 +520,14 @@ async def search_files(
             status_code=404, content={"error": f"Directory not found: {sandbox_path}"}
         )
     return {"items": items}
+
+
+@router.get("/capabilities")
+async def capabilities() -> dict[str, object]:
+    """Features a client can rely on, split by the runtime that applies them."""
+    return {
+        "default_runtime": RUNTIME_PROCESS,
+        "exec_env_remove": {
+            runtime: list(fields) for runtime, fields in RUNTIME_ENV_REMOVE_FIELDS.items()
+        },
+    }

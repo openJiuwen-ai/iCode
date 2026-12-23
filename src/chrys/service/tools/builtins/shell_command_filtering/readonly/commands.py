@@ -9,10 +9,8 @@ import re
 from chrys.service.tools.builtins.shell_command_filtering.readonly.git import _is_safe_git
 
 _VERSION_HELP_ARGS_BY_COMMAND = {
-    "cargo": frozenset({("--version",), ("-V",), ("--help",), ("-h",), ("help",), ("version",)}),
     "curl": frozenset({("--version",), ("-V",), ("--help",), ("-h",)}),
     "dotnet": frozenset({("--version",), ("--info",), ("--list-sdks",), ("--list-runtimes",), ("--help",), ("-h",)}),
-    "go": frozenset({("version",), ("help",)}),
     "java": frozenset({("-version",), ("--version",), ("-help",), ("--help",), ("-h",)}),
     "mypy": frozenset({("--version",), ("-V",), ("--help",), ("-h",)}),
     "node": frozenset({("--version",), ("-v",), ("--help",), ("-h",)}),
@@ -20,7 +18,8 @@ _VERSION_HELP_ARGS_BY_COMMAND = {
     "npx": frozenset({("--version",), ("-v",), ("--help",), ("-h",)}),
     "pip": frozenset({("--version",), ("-V",), ("--help",), ("-h",)}),
     "pip3": frozenset({("--version",), ("-V",), ("--help",), ("-h",)}),
-    "pytest": frozenset({("--version",), ("--help",), ("-h",)}),
+    # pytest --help/-h runs plugin and conftest loading; only the version probe is inert.
+    "pytest": frozenset({("--version",), ("-V",)}),
     "python": frozenset({("--version",), ("-V",), ("--help",), ("-h",)}),
     "python3": frozenset({("--version",), ("-V",), ("--help",), ("-h",)}),
     "ruby": frozenset({("--version",), ("-v",), ("--help",), ("-h",)}),
@@ -58,6 +57,8 @@ _UNIQ_OPTIONS_NO_VALUE = frozenset(
     }
 )
 _UNIQ_OPTIONS_WITH_VALUE = frozenset({"-f", "--skip-fields", "-s", "--skip-chars", "-w", "--check-chars"})
+_PS_SAFE_ARGS = frozenset({(), ("aux",), ("-f",), ("-l",)})
+"""``ps`` forms that only list process metadata; ``e``/``E``/``-o`` can print environments."""
 _UNIQ_OPTION_PREFIXES_WITH_VALUE = ("-f", "-s", "-w", "--skip-fields=", "--skip-chars=", "--check-chars=")
 _LESS_BLOCKED_LONG_ARGS = frozenset({"--log-file", "--LOG-FILE"})
 _LESS_BLOCKED_SHORT_CHARS = frozenset({"o", "O"})
@@ -146,6 +147,11 @@ def _pip_list_short_cluster_is_blocked(arg: str) -> bool:
     return False
 
 
+def _is_pip_blocked_option(arg: str) -> bool:
+    """Return whether *arg* can write a file or launch another program through pip."""
+    return _is_pip_log_arg(arg) or _is_long_option_abbreviation(arg, "--python")
+
+
 def _is_safe_pip(args: list[str]) -> bool:
     if not args:
         return False
@@ -155,7 +161,7 @@ def _is_safe_pip(args: list[str]) -> bool:
     for arg in args[1:]:
         if arg == "--":
             break
-        if _is_pip_log_arg(arg):
+        if _is_pip_blocked_option(arg):
             return False
         if subcommand == "list" and (
             _pip_list_short_cluster_is_blocked(arg)
@@ -182,7 +188,9 @@ def _is_safe_ruff(args: list[str]) -> bool:
             sub_args, _RUFF_NON_FIXING_CHECK_ARGS
         )
     if subcommand == "format":
-        return _has_any_ruff_arg(sub_args, _RUFF_NON_WRITING_FORMAT_ARGS)
+        return _has_any_ruff_arg(sub_args, _RUFF_NON_WRITING_FORMAT_ARGS) and _has_any_ruff_arg(
+            sub_args, _RUFF_NO_CACHE_ARGS
+        )
     return False
 
 
@@ -329,6 +337,11 @@ def _is_safe_find(args: list[str]) -> bool:
 
 def _is_safe_env(args: list[str]) -> bool:
     return all(_ENV_ASSIGNMENT_RE.fullmatch(arg) is not None for arg in args)
+
+
+def _is_safe_ps(args: list[str]) -> bool:
+    """Only exact process-listing forms; environment/field options go to approval."""
+    return tuple(args) in _PS_SAFE_ARGS
 
 
 def _xargs_command_start(args: list[str]) -> int | None:
@@ -483,6 +496,8 @@ def _is_safe_special_command(command: str, args: list[str]) -> bool:
         return _is_safe_less(args)
     if command in {"pip", "pip3"}:
         return _is_safe_version_help_command(command, args) or _is_safe_pip(args)
+    if command == "ps":
+        return _is_safe_ps(args)
     if command == "ruff":
         return _is_safe_ruff(args)
     if command == "sed":

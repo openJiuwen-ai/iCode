@@ -175,13 +175,15 @@ approval:
 - 符合可选的[结构化 Shell Pre-Judge](./prejudge.md) 用户级策略的 Bash 命令（跨智能体配置和工作区生效，在已记住审批或自动审批裁判之前放行；敏感目标检查与独立的 Shell 命令过滤器仍照常生效；返回 `DEFER` 后仍可由原有审批流程批准）。
 - 会话工作目录的 Git 仓库内、不涉及敏感目标的文件写入（可在 **设置 → 安全管控 → 审批** 关闭“允许直接修改 Git 仓库内的文件”）。
 
-设置 `approval.default: auto` 且显式设置 `approval.overrides: {}` 时，`if command -v git; then echo ok; fi` 和 `xargs -n1 wc -l` 等 Bash 命令可以免审批执行（省略 `approval.overrides` 仍会保留默认的 `shell: require` 覆盖规则）。在 `shell: require` 下，`xargs -n1 wc -l` 不符合只读免审批条件，可改用 `xargs -n 1 wc -l`。
+设置 `approval.default: auto` 且显式设置 `approval.overrides: {}` 时，Shell 调用由审批策略本身放行；敏感目标和无法解析的 Shell 语法检查仍然生效。省略 `approval.overrides` 会保留默认的 `shell: require` 覆盖规则。在该规则下，只有内置的审批安全快捷放行可以让 `ls -la`、`cat README.md`、`grep TODO README.md` 这类简单只读命令跳过弹窗；包含管道、重定向、`xargs` 或 `git` 的命令仍需要审批。
 
 以下操作默认受安全保护，在手动和自动模式下均需审批（绕过模式会跳过保护）：
 
 - **敏感目标**：访问 `.env`、凭据、私钥等敏感文件的读写或 Shell 命令，即使位于 Git 仓库内也不自动放行。输出环境变量的命令（如 `printenv` 或未指定程序的 `env`）也需要审批，即使命令名带引号或通过 `sudo` 等包装命令执行。
 - **Skill 脚本**：在本机运行，默认需要审批。启用[进程沙箱](file-sandbox.md)后，脚本的文件访问受沙箱规则限制。使用第三方 Skill 前请先审阅其脚本。
 - **网络工具**：`web_search` 和 `web_fetch` 默认需要审批（显式 `approval.overrides` 优先；服务端自带搜索不受此约束），详见[审批网络工具调用](./web-tools.md#审批网络工具调用)。
+
+除匹配[结构化 Shell Pre-Judge](./prejudge.md) 策略的命令外，内置自动放行的范围被有意收窄：命令中不能包含管道、重定向、通配符、变量或命令替换、花括号或波浪号展开，以及其他会改变传给程序的实际参数的 Shell 语法；引号内的字面文本可以保留。包含上述任一结构的命令都需要审批。PowerShell 和 `cmd` Shell 命令目前一律需要审批。即使命令名看起来只读，只要它可以启动其他程序、读取密钥或改变系统状态，也不会自动放行，例如 `rg --pre`、`less`、`more`、`tree -o`、`date -s`、`hostname`、`jq`、`find`、`xargs`、`pip`、`go version`（Go 工具链可能下载 go.mod 指定的版本）和 `cargo --version`（rustup 代理可能安装工具链）。`ps` 仅放行普通的进程列表形式；`pytest` 一律需要审批，因为旧版本的版本查询也可能加载项目代码；所有 Git 命令都需要审批。Git 的实际行为不仅取决于参数，还取决于配置：`branch.sort` 和 `tag.sort` 可能读取提交或标签对象，`mailmap.blob` 等设置也可能读取对象，`core.fsmonitor` 和 diff/textconv 辅助程序可能启动其他程序，partial clone 还可能拉取缺失对象并写入对象库。你批准后，命令会按正常的终端语义运行。`read_only` Shell 过滤器是另一套尽力而为的过滤规则，不是审批边界；参阅[智能体配置参考](../../reference/agent-profile.md#tools)。
 
 ## 在 TUI 中验证审批模式
 

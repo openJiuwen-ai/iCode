@@ -22,6 +22,8 @@ class RuntimeExecRequest:
     command: list[str]
     workdir: str | None = None
     env: dict[str, str] | None = None
+    env_remove: tuple[str, ...] | None = None
+    env_remove_prefixes: tuple[str, ...] | None = None
     stdin_data: bytes | None = None
     timeout: float | None = None
 

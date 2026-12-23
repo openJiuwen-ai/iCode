@@ -366,4 +366,4 @@ def test_unsupported_dialect_warns_allow_is_inactive(caplog):
     assert result.route is pj.Route.DEFER
     assert "ALLOW rules are inactive" in caplog.text
     assert "fish" in caplog.text
-    assert "legacy readonly shortcut" in caplog.text
+    assert "approval-safe shortcut" in caplog.text

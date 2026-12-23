@@ -297,6 +297,27 @@ async def test_execute_forwards_shell_name_to_command_filter(monkeypatch: pytest
 # ──────────────────── Safe read-only detection ──────────────────────────
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rg --pre ./x.sh -e y .",
+        "rg --pre=./x.sh -e y .",
+        "rg --pre$IFS./x.sh -e y .",
+        "rg -n foo .",
+        "tree -o out .",
+        "date -s 2020-01-01",
+        "hostname evil",
+    ],
+)
+def test_legacy_readonly_check_rejects_exec_or_mutation_commands(command: str) -> None:
+    """The legacy best-effort predicate must not label exec/mutation surfaces as read-only.
+
+    Approval no longer uses this function, but keeping it permissive would invite a
+    future caller to reintroduce the same bypass.
+    """
+    assert not is_safe_readonly_command(command)
+
+
 def test_safe_readonly_simple_ls() -> None:
     assert is_safe_readonly_command("ls -la")
 
@@ -550,8 +571,6 @@ def test_safe_readonly_allows_dev_version_help_probes() -> None:
     assert is_safe_readonly_command("uv --version")
     assert is_safe_readonly_command("pytest --version")
     assert is_safe_readonly_command("mypy --help")
-    assert is_safe_readonly_command("cargo --version")
-    assert is_safe_readonly_command("go version")
     assert is_safe_readonly_command("java -version")
     assert is_safe_readonly_command("dotnet --info")
     assert is_safe_readonly_command("wget --version")
@@ -569,6 +588,8 @@ def test_safe_readonly_rejects_bare_version_help_targets() -> None:
     assert not is_safe_readonly_command("npm version")
     assert not is_safe_readonly_command("npx version")
     assert not is_safe_readonly_command("mypy help")
+    assert not is_safe_readonly_command("go version")
+    assert not is_safe_readonly_command("cargo --version")
 
 
 def test_safe_readonly_rejects_arbitrary_dev_execution() -> None:
@@ -582,8 +603,10 @@ def test_safe_readonly_rejects_arbitrary_dev_execution() -> None:
 def test_safe_readonly_allows_ruff_check_only() -> None:
     assert is_safe_readonly_command("ruff check --no-cache --no-fix src tests")
     assert is_safe_readonly_command("ruff check --no-cache --diff src tests")
-    assert is_safe_readonly_command("ruff format --check src tests")
-    assert is_safe_readonly_command("ruff format --diff src tests")
+    assert is_safe_readonly_command("ruff format --check --no-cache src tests")
+    assert is_safe_readonly_command("ruff format --diff --no-cache src tests")
+    assert not is_safe_readonly_command("ruff format --check src tests")
+    assert not is_safe_readonly_command("ruff format --diff src tests")
     assert not is_safe_readonly_command("ruff check --no-cache src tests")
     assert not is_safe_readonly_command("ruff check --no-cache --config fix=true src")
     assert not is_safe_readonly_command("ruff check --no-cache --no-fix -o report.txt src")
@@ -598,8 +621,8 @@ def test_safe_readonly_allows_ruff_check_only() -> None:
     assert not is_safe_readonly_command("ruff check --no-cache --no-fix --add-ignore=reason src")
     assert not is_safe_readonly_command("ruff check --output-file report.txt src")
     assert not is_safe_readonly_command("ruff format src")
-    assert is_safe_readonly_command("ruff format --check -- src")
-    assert is_safe_readonly_command("ruff format --diff -- src")
+    assert is_safe_readonly_command("ruff format --check --no-cache -- src")
+    assert is_safe_readonly_command("ruff format --diff --no-cache -- src")
     assert not is_safe_readonly_command("ruff format src -- --check")
     assert not is_safe_readonly_command("ruff format src -- --diff")
     assert not is_safe_readonly_command("ruff format -- --check src")
@@ -625,6 +648,7 @@ def test_safe_readonly_allows_pip_readonly_inspection() -> None:
     assert not is_safe_readonly_command("pip list -lo")
     assert not is_safe_readonly_command("pip list -lu")
     assert not is_safe_readonly_command("pip list -vo")
+    assert not is_safe_readonly_command("pip list -ou")
     assert not is_safe_readonly_command("pip list --no-index -of./local")
     assert not is_safe_readonly_command("pip list --log /tmp/pip.log")
     assert not is_safe_readonly_command("pip list --log=/tmp/pip.log")
