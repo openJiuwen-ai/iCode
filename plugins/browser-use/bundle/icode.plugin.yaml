@@ -1,0 +1,22 @@
+plugin_api: 1
+id: icode/browser-use
+name: Browser Use
+description: Run scoped JavaScript against an isolated local Chrome browser.
+version: 0.3.0
+inputs:
+  helper: {type: path, kind: file}
+settings:
+  inline_screenshots: {type: boolean, default: false}
+components:
+  extension/browser:
+    path: icode_browser_use
+    runtime: host
+    default_enabled: false
+    inputs: [helper]
+    settings: [inline_screenshots]
+    exports:
+      runtime: session
+      contexts: [browser_state]
+      tools: [browser_open, browser_query, browser_run, browser_close]
+  skill/browser:
+    path: skills/browser

@@ -1,0 +1,27 @@
+[package]
+name = "icode-browser-js-helper"
+version = "0.3.0"
+edition = "2024"
+description = "Restricted pure-compute Boa JS helper and test-only AppContainer sandbox probe for iCode Browser Use v0.3."
+
+[[bin]]
+name = "browser-js-helper"
+path = "src/main.rs"
+
+[[bin]]
+name = "browser-js-sandbox-probe"
+path = "src/sandbox_probe.rs"
+
+[dependencies]
+boa_engine = { version = "=0.22.0", default-features = false }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+
+[patch.crates-io]
+windows-link = { path = "vendor/windows-link" }
+getrandom = { path = "vendor/getrandom" }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = "symbols"

@@ -194,6 +194,26 @@ icode plugin configure acme/check-kit --scope workdir --set strict=true
 - 按 `"vision" in ctx.model_capabilities` 判断模型能否看图。通过 `ToolOutput(text="...", images=(ImageData(data, "image/png"),))` 返回 PNG、JPEG 或 WebP。审查钩子只收到文字和图片数。Python `after_tool` 返回空字符串时会同时扣留文字和图片。[脚本钩子](../../reference/hooks.md) 用 `withhold_result: true` 达到相同效果。若动作可能已执行，先核对结果再决定是否重试。
 - Shell 和 Skill 的长输出只有在审查后保留原结果时才会另存为文件。`before_model` 观察者读取已提交的工具正文。纯图结果的正文为空，即使模型收到图片占位符也是如此。
 
+### 给 Code 接入 Browser Use
+
+Browser Use 在 Windows L2 AppContainer + JobObject 沙箱隔离的纯 Rust `boa_engine` helper 中执行短 JavaScript，并通过受限 CDP 代理驱动独立的本地 Chrome 实例。首个交付平台为 Windows 11 x64；非 Windows 平台在具备等价内核沙箱前默认 fail-closed 拒绝启动。请在源码仓库根目录构建 helper 并在配置时显式绑定。
+
+```sh
+cargo build --release --manifest-path plugins/browser-use/native/browser-js/Cargo.toml
+icode plugin validate ./plugins/browser-use/bundle
+icode plugin pack ./plugins/browser-use/bundle --out ./browser-use.icode-plugin.zip
+icode plugin inspect ./browser-use.icode-plugin.zip
+icode plugin install ./browser-use.icode-plugin.zip --scope workdir --select skill/browser
+icode plugin configure icode/browser-use --scope workdir --consumer Code \
+  --bind-input helper=./plugins/browser-use/native/browser-js/target/release/browser-js-helper.exe \
+  --attach extensions=extension/browser
+icode plugin show icode/browser-use --scope workdir
+```
+
+在此目录重新加载 iCode。该插件导出四个工具（`browser_open`、`browser_query`、`browser_run`、`browser_close`）、纯缓存上下文 `browser_state` 以及 `skill/browser`；其中 `browser_open` 和 `browser_run` 需要审批。启动前设置 `ICODE_BROWSER_ALLOWED_ORIGINS`（写操作需显式设置 `ICODE_BROWSER_WRITE_ORIGINS`）；默认限制私网及回环地址，导航检查不隔离页面子资源流量。
+
+驱动仅负责单次动作的原生激活对象、编辑字段归属/名称及必要接收上下文核对、最多一次释放，并在按下后冲突或弹窗中断时隔离销毁实例。v0.3 不支持原生 `Enter` 按键和 SVG `<a>` 链接点击（多行文本请用 `fill()`，按钮请显式 `click()`）。驱动不模拟跨步骤表单事务，也不替模型判断业务意图；提交后请通过 `browser_query` 核对应用回执，遇到 `unknown` 禁止自动重放，结束后调用 `browser_close`。
+
 ### 切换 Agent 时保留浏览器
 
 每次构建独立创建实例时，使用 `exports.runtime: build` 和 `@extension.runtime`。要在切换 Agent 时保留浏览器标签页等资源，同时声明 `exports.runtime: session` 和 `@extension.runtime(scope="session")`。iCode 会自动推导 `session_runtime` 能力。确认前请逐一核对预览中的参与 Agent，它们可以使用同一份运行中的资源。
