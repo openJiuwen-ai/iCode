@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import create_autospec
 
 import pytest
 
@@ -572,6 +573,84 @@ async def test_slow_launch_checks_keep_the_loop_responsive(bash_tool, blocked_ch
             assert not middleware.drain_decisions()
             if action == "change-shell-args":
                 assert "structured approval no longer binds this shell launch" in context.result
+
+
+@pytest.mark.parametrize("stage", ["prepare", "recheck"])
+async def test_cancelled_launch_checks_hold_capacity_until_reads_finish(bash_tool, monkeypatch, stage):
+    source = "echo fixture"
+    shell = bash_tool.shell
+    await _write_policy([{"argv_exact": ["review_fixture_tool", "sample"]}])
+    pending = await prepare_shell(shell, source, ("echo",), ())
+    assert pending is not None and pending.claim(shell, source)
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    release = threading.Event()
+    workers: list[threading.Thread] = []
+    original = execution._launch_snapshot
+
+    def stalled_snapshot(
+        locations: tuple[str, ...], env: Mapping[str, str], executables: tuple[str, ...], roots: tuple[str, ...]
+    ):
+        if len(workers) >= 4:
+            raise AssertionError("An extra filesystem read started while all four checks were blocked")
+        worker = threading.current_thread()
+        if worker.name == f"icode-prejudge-{stage}":
+            workers.append(worker)
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(timeout=ENGINE_TURN_TIMEOUT):
+                raise AssertionError("The launch check was never released")
+        return original(locations, env, executables, roots)
+
+    async def check() -> None:
+        binding = await prepare_shell(shell, source, ("echo",), ())
+        if stage == "recheck":
+            assert binding is not None and binding.claim(shell, source)
+            await binding.require_launch(shell, source)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(execution, "_launch_snapshot", stalled_snapshot)
+        try:
+            for _ in range(4):
+                entered.clear()
+                task = asyncio.create_task(check())
+                try:
+                    await wait_for(lambda task=task: entered.is_set() or task.done())
+                    assert entered.is_set() and not task.done()
+                finally:
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+                assert task.cancelled()
+
+            assert len(workers) == 4 and all(worker.is_alive() for worker in workers)
+            assert await prepare_shell(shell, source, ("echo",), ()) is None
+            tool = bash_tool.tools()[0]
+            async with _approval(tool) as (middleware, requests):
+                await _invoke(middleware, tool, "review_fixture_tool sample")
+                assert len(requests) == 1
+                assert [entry["status"] for entry in middleware.drain_decisions()] == ["user_rejected"]
+            with pytest.raises(ApprovalInvalidatedError):
+                await pending.require_launch(shell, source)
+            assert not pending.issued
+        finally:
+            release.set()
+            await wait_for(lambda: all(not worker.is_alive() for worker in workers))
+
+    retry = await prepare_shell(shell, source, ("echo",), ())
+    assert retry is not None and retry.claim(shell, source)
+    await retry.require_launch(shell, source)
+    assert retry.issued
+
+
+@pytest.mark.parametrize("failure", ["run_abandonable", "_launch_snapshot"])
+async def test_launch_check_capacity_recovers_from_start_and_read_errors(bash_tool, monkeypatch, failure):
+    with monkeypatch.context() as patch:
+        target = execution.run_abandonable if failure == "run_abandonable" else execution._launch_snapshot
+        patch.setattr(execution, failure, create_autospec(target, side_effect=RuntimeError("check failed")))
+        for _ in range(4):
+            with pytest.raises(RuntimeError, match="check failed"):
+                await prepare_shell(bash_tool.shell, "echo fixture", ("echo",), ())
+    assert await prepare_shell(bash_tool.shell, "echo fixture", ("echo",), ()) is not None
 
 
 async def test_bash_launch_permit_is_consumed_once(bash_tool):

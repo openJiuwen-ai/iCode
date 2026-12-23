@@ -4536,10 +4536,13 @@
     },
     "chrys.service.approval.prejudge_v2.execution": {
       "ApprovedShell.require_launch": [
-        ["wrapper", "await run_abandonable('icode-prejudge-recheck', _launch_snapshot, self.locations, self.environment, self.executables, self.roots)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"]
+        ["wrapper", "await _run_launch_check('icode-prejudge-recheck', _launch_snapshot, self.locations, self.environment, self.executables, self.roots)", "unresolved", "chrys.service.approval.prejudge_v2.execution._run_launch_check"]
+      ],
+      "_run_launch_check": [
+        ["wrapper", "await run_abandonable(name, work)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"]
       ],
       "prepare_shell": [
-        ["wrapper", "await run_abandonable('icode-prejudge-prepare', _prepare_launch, locations, executables, roots)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"]
+        ["wrapper", "await _run_launch_check('icode-prejudge-prepare', _prepare_launch, locations, executables, roots)", "unresolved", "chrys.service.approval.prejudge_v2.execution._run_launch_check"]
       ]
     },
     "chrys.service.approval.review_types": {

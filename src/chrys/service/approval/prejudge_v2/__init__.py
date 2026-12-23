@@ -680,13 +680,14 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
             if operator is not None and operator.type in {"<<", "<<="}:
                 arithmetic_shift_spans.append((operator.start_byte, operator.end_byte))
         allowed = _CONTAINER_PUNCTUATION.get(node.type, ())
-        # In reverse order, "then" separates the branch body from the condition.
-        operand_or_branch = node.type in {"list", "pipeline", "if_statement", "elif_clause", "else_clause"}
+        # A do_group contains only the loop body. In reverse order, "then"
+        # separates an if/elif body from its condition.
+        operand_or_body = node.type in {"list", "pipeline", "if_statement", "elif_clause", "else_clause", "do_group"}
         for child in reversed(node.children):
             if child.type == "then":
-                operand_or_branch = False
+                operand_or_body = False
             if child.is_named:
-                if operand_or_branch and child.type == "redirected_statement":
+                if operand_or_body and child.type == "redirected_statement":
                     nested_redirects.add(child.id)
                 pending.append((child, depth + 1))
             elif data[child.start_byte : child.end_byte] not in allowed:
