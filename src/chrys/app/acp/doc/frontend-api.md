@@ -670,13 +670,17 @@ default (TUI/CLI sessions are unpinned, so they pick up an edited
 In standard `session/request_permission`, `toolCall` is a `ToolCallUpdate` for
 the call that needs approval. For a main-agent tool call its `toolCallId` is the
 id of that call's `tool_call` and `tool_call_update` notifications, so the
-request applies to the card the client already shows (with status `pending`).
-Sub-agent tool calls get no standard card of their own (their activity is noted
-on the parent call's card); their permission's `toolCallId` matches `callId` in
-`chrys/sub_agent_tool_call_start` and `chrys/sub_agent_tool_call_result`. A
-permission forwarded from an ACP sub-agent names no local tool call and carries
-an id of its own. The client answers by the request's JSON-RPC `id`;
-`toolCallId` is not an approval handle.
+request applies to the card the client already shows (with status `pending`);
+once the user allows the request, the server emits a `tool_call_update` with
+status `in_progress` (carrying the active turn metadata) before resuming the
+tool. `toolCall._meta.chrys.approvalRequestId` carries the approval `requestId`
+so clients can pair a flagged `chrys/approval_reviewed` verdict with the
+permission dialog that follows. Sub-agent tool calls get no standard card of
+their own (their activity is noted on the parent call's card); their permission's
+`toolCallId` matches `callId` in `chrys/sub_agent_tool_call_start` and
+`chrys/sub_agent_tool_call_result`. A permission forwarded from an ACP sub-agent
+names no local tool call and carries an id of its own. The client answers by the
+request's JSON-RPC `id`; `toolCallId` is not an approval handle.
 
 A request may carry `toolCall._meta.chrys.humanOnly: true`. An approval host
 must preserve this requirement when forwarding the request and may only select
@@ -869,7 +873,10 @@ One-way `ext_notification` pushes, bridged from `EventBus`:
 
 - Runtime / session: `chrys/runtime_update`, `chrys/session_restored`,
   `chrys/usage_update`, `chrys/profile_switched`, `chrys/workspace_updated`,
-  `chrys/approval_reviewed`, `chrys/sandbox_denied`. A sandbox refusal includes `path`, `tool`,
+  `chrys/approval_reviewed`, `chrys/sandbox_denied`. `chrys/approval_reviewed`
+  includes `requestId`, `approved`, `reason`, plus `toolCallId` when matched to
+  a pending approval request, `triggered` when rules matched, and `failureReason`
+  when the reviewer failed. A sandbox refusal includes `path`, `tool`,
   `outcome`, `access`, and `toolCallId` when the calling tool has an ID. An explicit rejection
   reports `declined`, an unanswered request reports `refused`, and failure to persist an
   approved grant reports `grant_failed`. In each case the tool does not run. This event covers file
@@ -1076,13 +1083,6 @@ Priority: P1 = high-value VS Code UX, P2 = can stay TUI-only for now.
 - **[P1] Richer CRUD validation.** Profile/MCP write/delete is functional, but
   field-level validation feedback and a config-dir MCP overlay beyond
   session-create are still thin.
-- **[P2] Tool status after an allowed permission.** The permission sets the
-  main-agent card to `pending`; after an allow the backend sends no
-  `in_progress` update, so unless the client restores the status itself the
-  card stays `pending` until the tool reports progress or finishes.
-- **[P2] Linking a judge verdict to its permission.** `chrys/approval_reviewed`
-  carries the approval `requestId`; the permission that follows a flagged
-  verdict carries only the tool's `toolCallId`, and no field links the two.
 - **[P2] Warnings outside a prompt.** `chrys/warning` is sent while a prompt runs,
   and for what a session's setup or a settings change rejected. When the first
   thing a session records comes before its first prompt (a session-start or
