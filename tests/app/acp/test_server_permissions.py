@@ -1326,3 +1326,95 @@ async def test_allowed_permission_resume_update_timeout_does_not_block_response(
 
     assert len(responses) == 1
     assert responses[0].approved is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("trigger", ["cancel", "close_session", "approval_cancelled"])
+async def test_cancel_during_resume_tool_card_update_exits_turn_immediately(
+    monkeypatch: pytest.MonkeyPatch, trigger: str
+) -> None:
+    """Cancelling while restoring a tool card to in_progress stops waiting immediately and finalizes as cancelled."""
+    from chrys.foundation.models.approval_reuse import ApprovalReuseOffer
+
+    resume_entered = asyncio.Event()
+    release_resume = asyncio.Event()
+
+    host = _FakeHost(
+        event_bus=EventBus(),
+        events=[
+            InvocationToolCallStart(
+                origin=InvocationOrigin("turn", "s1", "inv-1", None),
+                call_id="call-resume-cancel",
+                tool_name="read_file",
+                tool_kind="filesystem.read",
+                args={"path": "/folder/a.txt"},
+                session_id="s1",
+            ),
+            ApprovalRequest(
+                request_id="req-resume-cancel",
+                call_id="call-resume-cancel",
+                tool_name="read_file",
+                presentation_kind="sandbox.read",
+                args={"path": "/folder/a.txt"},
+                session_id="s1",
+                reuse_offer=ApprovalReuseOffer(kind="read_folder", targets=("/folder",)),
+            ),
+        ],
+        outcome=Cancelled(),
+    )
+    manager = _FakeManager(host)
+    client = _FakeClient(option_id="allow_session")
+    real_session_update = client.session_update
+
+    async def _blocking_resume_update(session_id: str, update: Any, **kwargs: Any) -> None:
+        if isinstance(update, acp_schema.ToolCallProgress) and update.status == "in_progress":
+            resume_entered.set()
+            await release_resume.wait()
+        await real_session_update(session_id=session_id, update=update, **kwargs)
+
+    monkeypatch.setattr(client, "session_update", _blocking_resume_update)
+
+    server = ChrysAcpServer(manager, initial_vision=False)  # type: ignore[arg-type]
+    server.on_connect(client)
+    await server._watch_nested_wait_cancellations(manager._session)  # type: ignore[arg-type]
+    responses: list[ApprovalResponse] = []
+
+    async def _collect(event: ApprovalResponse) -> None:
+        responses.append(event)
+
+    await host.event_bus.subscribe(ApprovalResponse, _collect)
+
+    async with running_task(server.prompt([text_block("turn 1")], session_id="s1")) as prompt_task:
+        await wait_for_started(resume_entered, prompt_task, description="resume tool card update started")
+
+        # Keep the 5s timeout intact and never release the blocked update event; cancellation must wake immediately.
+        if trigger == "cancel":
+            await asyncio.wait_for(server.cancel("s1"), timeout=1.0)
+        elif trigger == "close_session":
+            await asyncio.wait_for(server.close_session("s1"), timeout=1.0)
+        else:
+            await host.event_bus.publish(ApprovalCancelled(request_id="req-resume-cancel", session_id="s1"))
+
+        response = await asyncio.wait_for(prompt_task, timeout=1.0)
+
+    assert response.stop_reason == "cancelled"
+    assert len(responses) == 1
+    assert responses[0].approved is False
+    assert responses[0].outcome == "cancelled"
+    assert responses[0].remember_choice == ""
+    assert server._pending_permission_cancels == {}
+    assert server._pending_permission_tasks == {}
+    if trigger == "close_session":
+        assert manager.lifecycle_calls == ["begin_close:s1", "cancel:s1", "close:s1"]
+
+    # Even if the blocked update event later unblocks, no late allow response may be published.
+    release_resume.set()
+    await asyncio.sleep(0)
+    assert len(responses) == 1
+
+    # When the session remains open, a subsequent turn on the same session must succeed immediately.
+    if trigger != "close_session":
+        host.events = []
+        host.outcome = EndTurn()
+        next_response = await asyncio.wait_for(server.prompt([text_block("turn 2")], session_id="s1"), timeout=1.0)
+        assert next_response.stop_reason == "end_turn"

@@ -2346,74 +2346,116 @@ class ChrysAcpServer:
         self._pending_permission_tasks[cancel_key] = request_task
         approved = False
         try:
-            done, _pending = await asyncio.wait(
-                {request_task, cancel_future},
-                # asyncio.wait uses None for an unlimited, still-cancellable wait.
-                timeout=self._permission_timeout_seconds or None,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if cancel_future in done:
-                outcome = "cancelled"
-                reason_text = "ACP permission request was cancelled."
-            elif request_task not in done:
-                outcome = "timeout"
-                reason_text = "ACP permission request timed out."
-            else:
-                try:
-                    choice = request_task.result().outcome
-                except asyncio.CancelledError:
+            try:
+                done, _pending = await asyncio.wait(
+                    {request_task, cancel_future},
+                    # asyncio.wait uses None for an unlimited, still-cancellable wait.
+                    timeout=self._permission_timeout_seconds or None,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if cancel_future in done:
                     outcome = "cancelled"
-                    reason_text = "ACP permission request failed or was cancelled."
+                    reason_text = "ACP permission request was cancelled."
+                elif request_task not in done:
+                    outcome = "timeout"
+                    reason_text = "ACP permission request timed out."
                 else:
-                    if isinstance(choice, acp_schema.DeniedOutcome):
+                    try:
+                        choice = request_task.result().outcome
+                    except asyncio.CancelledError:
                         outcome = "cancelled"
-                        reason_text = "ACP permission request was cancelled."
-                    elif (
-                        folder
-                        and isinstance(choice, acp_schema.AllowedOutcome)
-                        and choice.option_id == _ALLOW_SESSION_OPTION_ID
-                    ):
-                        outcome = "user"
-                        approved = True
-                        remember = "EXACT_SESSION"
-                        reason_text = ""
-                    elif isinstance(choice, acp_schema.AllowedOutcome) and choice.option_id in {
-                        _ALLOW_OPTION_ID,
-                        _REJECT_OPTION_ID,
-                    }:
-                        outcome = "user"
-                        approved = choice.option_id == _ALLOW_OPTION_ID
-                        reason_text = "" if approved else "Rejected by ACP client."
+                        reason_text = "ACP permission request failed or was cancelled."
                     else:
-                        outcome = "error"
-                        reason_text = "ACP client returned an unknown permission option."
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            outcome = "error"
-            reason_text = "ACP permission request failed or was cancelled."
+                        if isinstance(choice, acp_schema.DeniedOutcome):
+                            outcome = "cancelled"
+                            reason_text = "ACP permission request was cancelled."
+                        elif (
+                            folder
+                            and isinstance(choice, acp_schema.AllowedOutcome)
+                            and choice.option_id == _ALLOW_SESSION_OPTION_ID
+                        ):
+                            outcome = "user"
+                            approved = True
+                            remember = "EXACT_SESSION"
+                            reason_text = ""
+                        elif isinstance(choice, acp_schema.AllowedOutcome) and choice.option_id in {
+                            _ALLOW_OPTION_ID,
+                            _REJECT_OPTION_ID,
+                        }:
+                            outcome = "user"
+                            approved = choice.option_id == _ALLOW_OPTION_ID
+                            reason_text = "" if approved else "Rejected by ACP client."
+                        else:
+                            outcome = "error"
+                            reason_text = "ACP client returned an unknown permission option."
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                outcome = "error"
+                reason_text = "ACP permission request failed or was cancelled."
+            finally:
+                if self._pending_permission_tasks.get(cancel_key) is request_task:
+                    self._pending_permission_tasks.pop(cancel_key, None)
+                if request_task.done():
+                    _observe_task_exception(request_task)
+                else:
+                    request_task.cancel()
+                    request_task.add_done_callback(_observe_task_exception)
+
+            if (
+                approved
+                and bridge is not None
+                and (resume_update := bridge.resume_tool_call_update(event.call_id)) is not None
+            ):
+                if cancel_future.done():
+                    approved = False
+                    outcome = "cancelled"
+                    reason_text = "ACP permission request was cancelled."
+                    remember = ""
+                else:
+                    resume_task = asyncio.create_task(
+                        client.session_update(session_id=session_id, update=resume_update)
+                    )
+                    try:
+                        resume_done, _resume_pending = await asyncio.wait(
+                            {resume_task, cancel_future},
+                            timeout=_RESUME_TOOL_CARD_TIMEOUT_SECONDS,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if cancel_future in resume_done:
+                            approved = False
+                            outcome = "cancelled"
+                            reason_text = "ACP permission request was cancelled."
+                            remember = ""
+                        elif resume_task in resume_done:
+                            try:
+                                resume_task.result()
+                            except asyncio.CancelledError:
+                                logger.debug(
+                                    "Cancelled while restoring tool card %s to in_progress",
+                                    event.call_id,
+                                    exc_info=True,
+                                )
+                            except Exception:
+                                logger.debug(
+                                    "Failed to restore tool card %s to in_progress",
+                                    event.call_id,
+                                    exc_info=True,
+                                )
+                        else:
+                            logger.debug(
+                                "Timed out restoring tool card %s to in_progress",
+                                event.call_id,
+                            )
+                    finally:
+                        if resume_task.done():
+                            _observe_task_exception(resume_task)
+                        else:
+                            resume_task.cancel()
+                            resume_task.add_done_callback(_observe_task_exception)
         finally:
             if self._pending_permission_cancels.get(cancel_key) is cancel_future:
                 self._pending_permission_cancels.pop(cancel_key, None)
-            if self._pending_permission_tasks.get(cancel_key) is request_task:
-                self._pending_permission_tasks.pop(cancel_key, None)
-            if request_task.done():
-                _observe_task_exception(request_task)
-            else:
-                request_task.cancel()
-                request_task.add_done_callback(_observe_task_exception)
-        if (
-            approved
-            and bridge is not None
-            and (resume_update := bridge.resume_tool_call_update(event.call_id)) is not None
-        ):
-            try:
-                await asyncio.wait_for(
-                    client.session_update(session_id=session_id, update=resume_update),
-                    timeout=_RESUME_TOOL_CARD_TIMEOUT_SECONDS,
-                )
-            except Exception:
-                logger.debug("Failed to restore tool card %s to in_progress", event.call_id, exc_info=True)
         await event_bus.publish(
             ApprovalResponse(
                 request_id=event.request_id,
