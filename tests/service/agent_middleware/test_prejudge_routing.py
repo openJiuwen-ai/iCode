@@ -1000,6 +1000,30 @@ async def test_script_arguments_among_redirects_preserve_auto_approval(monkeypat
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("argv", ["bash ./build.sh", "env LC_ALL=C bash ./build.sh"])
+@pytest.mark.parametrize(
+    "layout",
+    ["--release 2>err", "2>err --release", "--release >log 2>&1", ">log --release 2>&1", ">log 2>&1 --release"],
+)
+@pytest.mark.parametrize(
+    ("template", "reason"),
+    [
+        ("{} && echo ok", "redirected_statement"),
+        ("{} || echo retry", "redirected_statement"),
+        ("{} | cat", "redirected_statement"),
+        ("if true; then {}; fi", "if_statement"),
+        ("if false; then echo skipped; else {}; fi", "if_statement"),
+    ],
+)
+async def test_nested_script_arguments_among_redirects(monkeypatch, caplog, mode, argv, layout, template, reason):
+    command = template.format(f"{argv} {layout}")
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, argv.split()[0], "clear", clear_reason=reason
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
 @pytest.mark.parametrize("argv", ["command -v git", "bash ./build.sh", "env LC_ALL=C grep -q ready build.sh"])
 @pytest.mark.parametrize("gap", [" ", "\n  ", " # check\n  "])
 @pytest.mark.parametrize(
@@ -1093,6 +1117,22 @@ async def test_partial_ast_defers_compounds_to_ordinary_review(
         pytest.param("bash 2>&- extra", "bash", None, id="shell-after-close"),
         pytest.param("bash >log extra 2>&1", "bash", None, id="shell-between-redirects"),
         pytest.param("bash >log 2>&1 extra", "bash", None, id="shell-after-redirects"),
+        pytest.param("bash 2>err ./build.sh | cat", "bash", None, id="pipeline-missing-script-before-redirect"),
+        pytest.param(
+            "if true; then env LC_ALL=C bash >log ./build.sh 2>&1; fi", "env", None, id="branch-missing-script"
+        ),
+        pytest.param(
+            'bash ./build.sh >"$log" --release && echo ok',
+            "bash",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="list-dynamic-redirect",
+        ),
+        pytest.param(
+            "if false; then echo skipped; else bash ./build.sh 2> 0</dev/null --release; fi",
+            "bash",
+            None,
+            id="branch-missing-target",
+        ),
         pytest.param("bash ./build.sh 2> 0</dev/null extra", "bash", None, id="missing-target-before-extra"),
         pytest.param("bash -e 2>&- extra", "bash", None, id="shell-option-after-close"),
         pytest.param("true && ! command -v git >log extra", "command", None, id="negated-list-extra-word"),

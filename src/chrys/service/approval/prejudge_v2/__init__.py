@@ -497,7 +497,9 @@ def _redirect_body(node: Any, data: bytes) -> Any:
     return node
 
 
-def _command_suffix(node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc]) -> tuple[int | None, list[Any] | None]:
+def _command_suffix(
+    node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc], nested_redirects: set[int]
+) -> tuple[int | None, list[Any] | None]:
     """Return the verified segment end and any arguments held by a file redirect."""
     parent = node.parent
     if parent is None or parent.type != "redirected_statement":
@@ -528,10 +530,15 @@ def _command_suffix(node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc])
         trailing.extend(arguments)
         literal &= target_literal
     if trailing:
-        # Verified file redirects preserve the order of interleaved command arguments.
+        if not literal:
+            return None, None
+        # A direct command owns its arguments even when the redirected statement
+        # is itself an operand. The final redirect can extend past the last word.
+        if node.type == "command" and parent.id in nested_redirects:
+            return parent.end_byte, trailing
         standalone = node.type == "command" and parent.parent.type == "program"
         final_command = node.type in {"list", "pipeline"} and node.children[-1].type in {"command", "pipeline"}
-        return None, trailing if literal and (standalone or final_command) else None
+        return None, trailing if standalone or final_command else None
     return (redirects[-1].end_byte if literal else None), []
 
 
@@ -629,6 +636,7 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
     nodes: list[CommandNode] = []
     unsupported: list[str] = []
     literal_heredocs: dict[int, LiteralHeredoc] = {}
+    nested_redirects: set[int] = set()
     command_suffixes: list[tuple[int, int]] = []
     arithmetic_shift_spans: list[tuple[int, int]] = []
     if (data[: root.start_byte] + data[root.end_byte :]).strip(_LAYOUT):
@@ -649,10 +657,11 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
                 continue
             body = _redirect_body(node, data)
             command_end = _end_before_redirect_fd(node, data, body.next_sibling)
-            suffix_end, arguments = _command_suffix(body, data, literal_heredocs)
-            if suffix_end is not None:
-                command_suffixes.append((command_end, suffix_end))
-            nodes.append(_parse_command(node, data, command_end, arguments))
+            suffix_end, arguments = _command_suffix(body, data, literal_heredocs, nested_redirects)
+            parsed = _parse_command(node, data, command_end, arguments)
+            if suffix_end is not None and parsed.argv and parsed.source_span[1] < suffix_end:
+                command_suffixes.append((parsed.source_span[1], suffix_end))
+            nodes.append(parsed)
             continue
         if node.type not in _CONTAINERS:
             unsupported.append(node.type)
@@ -671,8 +680,14 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
             if operator is not None and operator.type in {"<<", "<<="}:
                 arithmetic_shift_spans.append((operator.start_byte, operator.end_byte))
         allowed = _CONTAINER_PUNCTUATION.get(node.type, ())
+        # In reverse order, "then" separates the branch body from the condition.
+        operand_or_branch = node.type in {"list", "pipeline", "if_statement", "elif_clause", "else_clause"}
         for child in reversed(node.children):
+            if child.type == "then":
+                operand_or_branch = False
             if child.is_named:
+                if operand_or_branch and child.type == "redirected_statement":
+                    nested_redirects.add(child.id)
                 pending.append((child, depth + 1))
             elif data[child.start_byte : child.end_byte] not in allowed:
                 unsupported.append("unsupported_punctuation")
