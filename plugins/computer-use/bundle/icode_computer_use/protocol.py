@@ -294,9 +294,8 @@ class ActionOutcome:
 
     @property
     def batch_complete(self) -> bool:
-        return (
-            not self.stop_reason and len(self.steps) == self.total_steps and all(s.status == "ok" for s in self.steps)
-        )
+        complete = not self.stop_reason and len(self.steps) == self.total_steps
+        return complete and all(s.status == "ok" for s in self.steps)
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,20 +323,23 @@ class WaitRequest:
     match_role: str = ""
 
 
-class ComputerDriver(Protocol):
-    """One owner starts the driver once. Close may race any operation, including start.
+@dataclass(frozen=True, slots=True)
+class ShutdownReport:
+    release: Literal["unknown", "confirmed", "failed"] = "unknown"
+    error: ComputerError | None = None
+    forced: bool = False
 
-    Report typed errors without desktop content. After dispatch, preserve partial progress
-    in ActionOutcome. Release held inputs after every batch, cancel and close. Notify
-    disconnects on the registry loop. State accessors must never perform I/O.
-    """
+
+class ComputerDriver(Protocol):
+    """Start once per owner. Close can race any call. Peeks do no I/O. Notify disconnects on the registry loop.
+    Preserve partial results, keep typed errors desktop-free and release inputs after batches, cancellation and close."""
 
     @property
     def is_open(self) -> bool: ...
     @property
     def is_connected(self) -> bool: ...
     def peek_state(self) -> DesktopState | None: ...
-    def peek_shutdown_error(self) -> ComputerError | None: ...
+    def peek_shutdown(self) -> ShutdownReport: ...
     async def start(self, *, on_disconnect: Callable[[], None] | None = None) -> None: ...
     async def list_apps(self) -> AppListOutcome: ...
     async def observe(self, request: ObserveRequest) -> ObserveOutcome: ...
@@ -357,7 +359,6 @@ class ComputerDriver(Protocol):
     async def release_held_inputs(self) -> None: ...  # Idempotently release held modifiers/buttons.
     async def close(self) -> None: ...  # Release held inputs and gracefully shut down the helper.
     def finalize_exit(self) -> None: ...
-
     def terminate_sync(self) -> None: ...  # Force-kill helper process tree synchronously.
 
 

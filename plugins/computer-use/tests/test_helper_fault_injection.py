@@ -1982,3 +1982,53 @@ for line in sys.stdin:
             await drv.release_held_inputs()
     finally:
         await drv.close()
+
+
+async def test_disconnect_with_unsettled_input_requires_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class DisconnectOnAct(_ControllableChildProcess):
+        def _on_write(self, line: bytes, *, reply_hello: bool) -> None:
+            super()._on_write(line, reply_hello=reply_hello)
+            if json.loads(line)["method"] == "act":
+                self.push_eof()
+
+    proc = DisconnectOnAct()
+    monkeypatch.setattr(driver_mod, "spawn_helper", lambda argv, log_path: proc)
+    owner = Owner(("disconnect", "session", ""), "session", 0.0)
+    drv = HelperDriver(owner, ComputerConfig(), helper_argv=["fake"])
+    await drv.start()
+    with pytest.raises(ComputerError):
+        await drv.act([NormalizedStep("wait", timeout_ms=1)])
+    assert proc.alive and not drv.is_connected
+    with pytest.raises(ComputerError, match="without confirming clean shutdown/input release"):
+        await drv.close()
+    assert drv.peek_shutdown_error() is not None
+    assert not drv.is_open and proc.terminate_calls == 1
+
+
+async def test_close_distinguishes_waiter_and_worker_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
+    shutdown = threading.Event()
+
+    class PausedShutdown(_ControllableChildProcess):
+        def _on_write(self, line: bytes, *, reply_hello: bool) -> None:
+            if json.loads(line)["method"] == "shutdown":
+                shutdown.set()
+                return
+            super()._on_write(line, reply_hello=reply_hello)
+
+    proc = PausedShutdown()
+    monkeypatch.setattr(driver_mod, "spawn_helper", lambda argv, log_path: proc)
+    drv = HelperDriver(Owner(("cancel", "session", ""), "session", 0.0), ComputerConfig(), helper_argv=["fake"])
+    await drv.start()
+    waiter = asyncio.create_task(drv.close())
+    assert await asyncio.to_thread(shutdown.wait, 2)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert drv.is_open
+    drv.terminate_sync()
+    assert not drv.is_open
+    await drv.close()
+    await drv.close()
+    assert proc.terminate_calls == 1

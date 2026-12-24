@@ -976,3 +976,74 @@ def test_trajectory_eval_detects_structured_takeovers_and_handles_missing_usage(
     # 1 + 1 from the two single-check receipts + 2 exact 'verified' items from the mixed receipt = 4 (not 7/8).
     assert scored_checks["verified"] == 4
     assert scored_checks["passed"] is True
+
+
+@pytest.mark.parametrize("separator", [" ", "\u2028", "\u2029"])
+def test_jsonl_preserves_unicode_separators(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, separator: str) -> None:
+    title = f"My{separator}Doc"
+    frames = [
+        {
+            "id": 1,
+            "ok": True,
+            "result": {"version": "1", "state": {"permission_ok": True, "windows": [{"title": title}]}},
+        },
+        {"id": 2, "ok": True, "result": {"shutdown": True}},
+    ]
+    wire = "".join(json.dumps(frame, ensure_ascii=False) + "\n" for frame in frames)
+    monkeypatch.setattr(setup_cli, "_run_handshake", lambda binary, *, timeout: (0, wire, ""))
+    assert setup_cli._probe_helper(tmp_path / "helper")[0]
+    artifact = {
+        "reason": "compiler-artifact",
+        "target": {"name": "icode-cua-helper", "kind": ["bin"]},
+        "executable": title,
+    }
+    assert setup_cli._parse_cargo_executable(json.dumps(artifact, ensure_ascii=False) + "\n") == Path(title)
+
+
+def test_uninstall_distinguishes_inaccessible_from_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    args = ["--uninstall", "--install-dir", str(tmp_path)]
+    assert setup_cli.main(args) == 0
+    assert "No helper binary present" in capsys.readouterr().out
+    target = tmp_path / setup_cli._exe_name()
+    target.write_bytes(b"installed")
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "exists", lambda path: False)
+
+        def denied(path: Path) -> None:
+            raise PermissionError("directory inaccessible")
+
+        patch.setattr(Path, "unlink", denied)
+        rc = setup_cli.main(args)
+    assert rc == 1
+    assert "directory inaccessible" in capsys.readouterr().err
+    assert target.read_bytes() == b"installed"
+
+
+@pytest.mark.parametrize("failure", ["cargo", "size"])
+def test_build_expected_failures_leave_install_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, failure: str
+) -> None:
+    (tmp_path / "Cargo.toml").write_text("", encoding="utf-8")
+    installed = tmp_path / setup_cli._exe_name()
+    installed.write_bytes(b"old")
+    artifact = tmp_path / "built"
+    artifact.write_bytes(b"oversize")
+    monkeypatch.setattr(setup_cli, "_MAX_BINARY_BYTES", 4)
+    monkeypatch.setattr(setup_cli, "which_trusted", lambda name: "cargo")
+
+    def build(cmd, *, cwd, stdin, stdout, text, encoding, errors, check):
+        if failure == "cargo":
+            raise PermissionError("cannot launch")
+        row = {
+            "reason": "compiler-artifact",
+            "target": {"name": "icode-cua-helper", "kind": ["bin"]},
+            "executable": str(artifact),
+        }
+        return setup_cli.subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(row))
+
+    monkeypatch.setattr(setup_cli.subprocess, "run", build)
+    assert setup_cli.main(["--build", "--source-dir", str(tmp_path), "--install-dir", str(tmp_path)]) == 1
+    assert ("cannot launch" if failure == "cargo" else "exceeded") in capsys.readouterr().err
+    assert installed.read_bytes() == b"old"

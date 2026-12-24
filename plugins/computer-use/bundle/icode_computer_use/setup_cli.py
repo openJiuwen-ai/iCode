@@ -218,7 +218,7 @@ def _probe_helper(binary: Path) -> tuple[bool, str]:
         return False, f"Helper exited with non-zero code {rc}: {err_out}"
 
     replies: dict[int, dict[str, Any]] = {}
-    for ln in stdout_text.splitlines():
+    for ln in stdout_text.split("\n"):
         if not ln.strip():
             continue
         try:
@@ -365,7 +365,7 @@ def _find_manifest(source_dir: str) -> Path | None:
 def _parse_cargo_executable(stdout: str, *, bin_name: str = "icode-cua-helper") -> Path | None:
     """Extract the built binary path from ``cargo build --message-format=json-render-diagnostics``."""
     found: Path | None = None
-    for line in stdout.splitlines():
+    for line in stdout.split("\n"):
         raw = line.strip()
         if not raw or not raw.startswith("{"):
             continue
@@ -412,16 +412,20 @@ def _cmd_build(source_dir: str, install_dir: Path, *, skip_probe: bool = False) 
     if (manifest.parent / "Cargo.lock").is_file():
         cmd.append("--locked")
     print(f"Building native helper from {manifest} ...")
-    res = subprocess.run(
-        cmd,
-        cwd=str(manifest.parent),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=str(manifest.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError as exc:
+        print(f"FAIL: Cannot start Cargo ({cargo}): {exc}", file=sys.stderr)
+        return 1
     if res.returncode != 0:
         return res.returncode
     built = _parse_cargo_executable(res.stdout or "")
@@ -434,8 +438,9 @@ def _cmd_build(source_dir: str, install_dir: Path, *, skip_probe: bool = False) 
     try:
         with open(built, "rb") as src:
             staged, digest = _stage_stream_and_hash(src, install_dir)
-    except OSError as exc:
-        return _file_op_error("stage", install_dir, exc)
+    except (OSError, ValueError) as exc:
+        print(f"FAIL: Cannot stage {built} in {install_dir}: {exc}", file=sys.stderr)
+        return 1
     return _install_from_staged(staged, digest, "", install_dir, skip_probe=skip_probe)
 
 
@@ -477,10 +482,10 @@ def _cmd_install_from(source: str, expected_sha256: str, install_dir: Path, *, s
 def _cmd_uninstall(install_dir: Path) -> int:
     target = install_dir / _exe_name()
     try:
-        if not target.exists():
-            print(f"No helper binary present at {target}")
-            return 0
         target.unlink()
+    except FileNotFoundError:
+        print(f"No helper binary present at {target}")
+        return 0
     except OSError as exc:
         return _file_op_error("remove", target, exc)
     print(f"Removed {target}")

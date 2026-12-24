@@ -97,6 +97,9 @@ async def test_computer_bundle_round_trip(tmp_path: Path, explicit_close: bool) 
         def peek_state(self) -> Any:
             return adapter.p.DesktopState()
 
+        def peek_shutdown(self) -> Any:
+            return adapter.p.ShutdownReport("confirmed" if self.close_calls else "unknown")
+
         async def close(self) -> None:
             self.is_open = False
             self.close_calls += 1

@@ -23,7 +23,8 @@ from typing import Any
 
 from .. import protocol as p
 from ..policy import ComputerConfig, Owner
-from ..protocol import ComputerError
+from ..protocol import ComputerError, ShutdownReport
+from ..shutdown import shutdown_error, unconfirmed, wait_for_close
 from . import _win32
 from . import _wire as w
 from ._wire import MAX_SCREENSHOT_BYTES
@@ -51,7 +52,8 @@ class HelperDriver:
         self._spawn_done.set()
         self._spawn_task: asyncio.Task[ChildProcess] | None = None
         self._close_task: asyncio.Task[None] | None = None
-        self._shutdown_error: ComputerError | None = None
+        self._shutdown = ShutdownReport()
+        self._forced = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._on_disconnect: Callable[[], None] | None = None
         self._disconnect_notified = False
@@ -79,10 +81,8 @@ class HelperDriver:
     def is_open(self) -> bool:
         """True while a spawn is pending OR an OS process tree is still alive (NEVER masked by ``_closing``)."""
         with self._proc_lock:
-            if self._spawn_inflight:
-                return True
-            proc = self._proc
-        return proc is not None and proc.alive
+            spawning, proc = self._spawn_inflight, self._proc
+        return spawning or (proc is not None and proc.alive)
 
     @property
     def is_connected(self) -> bool:
@@ -90,20 +90,18 @@ class HelperDriver:
         with self._proc_lock:
             if self._closing or self._disconnected:
                 return False
-            if self._spawn_inflight:
-                return True
-            proc = self._proc
-        return proc is not None and proc.alive
+            spawning, proc = self._spawn_inflight, self._proc
+        return spawning or (proc is not None and proc.alive)
 
     def peek_state(self) -> p.DesktopState | None:
         with self._proc_lock:
             return None if self._closing or self._disconnected else self._state
 
-    def peek_shutdown_error(self) -> ComputerError | None:
-        return self._shutdown_error
+    def peek_shutdown(self) -> ShutdownReport:
+        return replace(self._shutdown, forced=self._forced)
 
-    def _record_shutdown_error(self, err: ComputerError) -> None:
-        self._shutdown_error = self._shutdown_error or err
+    def peek_shutdown_error(self) -> ComputerError | None:
+        return shutdown_error(self.peek_shutdown())
 
     def _resolve_argv(self) -> list[str]:
         if self._helper_argv is not None:
@@ -146,7 +144,7 @@ class HelperDriver:
                 raise ComputerError("unavailable", "HelperDriver was already started.")
             self._closing = False
             self._close_task = None
-            self._shutdown_error = None
+            self._shutdown = ShutdownReport()
             self._disconnect_notified = False
             self._disconnected = False
             self._spawn_inflight = True
@@ -508,15 +506,12 @@ class HelperDriver:
     async def close(self) -> None:
         with self._proc_lock:
             task = self._close_task
-        if task is None or task.cancelled() or (task.done() and self.is_open):
-            if task is not None and task.cancelled() and not self.is_open:
-                await asyncio.to_thread(self.finalize_exit)
-                return
+        if task is None or (task.done() and self.is_open):
             task = asyncio.create_task(self._close_once())
             task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
             with self._proc_lock:
                 self._close_task = task
-        await asyncio.shield(task)
+        await wait_for_close(task, self)
 
     async def _close_once(self) -> None:
         with self._proc_lock:
@@ -541,27 +536,33 @@ class HelperDriver:
                 await asyncio.to_thread(self.finalize_exit)
             return
 
-        shutdown_cleanup_err: ComputerError | None = None
-        if proc.alive and can_rpc:
+        was_alive = proc.alive
+        if had_inflight and self._shutdown.release == "unknown":
+            self._shutdown = unconfirmed()
+        if was_alive and can_rpc:
             total_timeout = 1.2 if had_inflight else 2.0
             if had_inflight:
                 await self.cancel_inflight()
-            sent: list[bool] = []
-            shutdown_cleanup_err = await w.settle_shutdown(
-                self._rpc("shutdown", {}, on_written=lambda: sent.append(True)),
+
+            def record(report: ShutdownReport) -> None:
+                if self._shutdown.release == "unknown":
+                    self._shutdown = report
+
+            await w.settle_shutdown(
+                self._rpc("shutdown", {}, on_written=lambda: record(unconfirmed())),
                 proc.wait_for_exit(timeout=total_timeout),
                 timeout=total_timeout,
-                was_sent=lambda: had_inflight or bool(sent),
-                on_error=self._record_shutdown_error,
+                record=record,
             )
         if proc.alive:
             await proc.terminate_tree(timeout=3.0)
+            self._forced = not proc.alive
 
         self._fail_all_pending("Native CUA helper closed.")
         if not proc.alive:
             await asyncio.to_thread(self.finalize_exit)
-            if shutdown_cleanup_err is not None:
-                raise shutdown_cleanup_err
+            if was_alive and (error := self.peek_shutdown_error()) is not None:
+                raise error
 
     def terminate_sync(self) -> None:
         with self._proc_lock:
@@ -577,6 +578,7 @@ class HelperDriver:
             proc = self._proc
         if proc is not None and proc.alive:
             proc.terminate_tree_sync(timeout=3.0)
+            self._forced = not proc.alive
         self._fail_all_pending("Native CUA helper terminated.")
         self.finalize_exit()
 

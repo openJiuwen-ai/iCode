@@ -202,6 +202,7 @@ def test_extension_imports_follow_one_way_layers() -> None:
     # Include lazy imports inside functions. The package facade alone may load the adapter.
     layers = [
         {"protocol", "helper._win32"},
+        {"shutdown"},
         {"verification", "policy", "lease", "egress", "screenshots", "helper._wire"},
         {"helper.process", "stages"},
         {"helper.driver", "setup_cli"},

@@ -250,6 +250,8 @@ icode plugin show icode/computer-use --scope workdir
 
 在此目录重新加载 iCode。挂载只对 Code 主对话生效。可让 Code 用 `computer_list_apps` 列出窗口，再用 `computer_observe` 的 `ui_tree` 模式查看指定窗口。请审查输入、应用操作和剪贴板请求。最后用 `computer_close` 释放桌面。
 
+助手确认已释放输入后，进程仍可能需要强制终止。回收空闲助手时，如果释放失败或未能确认待处理的输入已释放，本次会话接管会在新助手启动前停止。请检查桌面状态、按键和鼠标按钮后再试。操作超时后，请先确认操作是否已生效，避免重复执行。
+
 一旦检测到 UI 自动化目标进入前台，接管检查就会持续到关联截图结束。全程在后台且未使用桌面输入或检查点的操作保持被动模式。若 helper 缺少 `continuous_capture`，保留已确认的操作结果，单独使用 `computer_observe` 截图，不要重复操作。
 
 双击返回 `uncertain` 时，第一击可能已经生效，请先核实结果。核对目标或焦点时发生的用户输入也可能触发 `human_takeover`。即使步骤同时标记为 `uncertain`，也应结束本轮操作。最后一次鼠标或键盘操作完成校验后，若焦点和指针保持不变，Windows 输入时间戳无法区分软件注入和在原控件中继续打字。请等工具返回后再操作桌面。若 helper 断连，已保存的截图仍可查看，继续操作前用 `computer_observe` 获取新引用和帧 ID。

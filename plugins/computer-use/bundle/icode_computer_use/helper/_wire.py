@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-import contextlib
 import os
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
@@ -25,6 +24,7 @@ from ..protocol import (
     NormalizedStep,
     ObserveRequest,
     ScreenshotOutcome,
+    ShutdownReport,
     StepOp,
     StepReport,
     StepStatus,
@@ -33,6 +33,7 @@ from ..protocol import (
     WindowInfo,
     normalize_window_id,
 )
+from ..shutdown import unconfirmed
 from ._win32 import pipe_is_closed
 
 MAX_SCREENSHOT_BYTES = 24 * 1024 * 1024  # 24 MiB decoded PNG ceiling
@@ -489,111 +490,50 @@ def decode_screenshot_sync(shot_raw: Mapping[str, Any], region: Bounds | None = 
     )
 
 
-def classify_shutdown_outcome(
-    *,
-    done: bool,
-    sent: bool,
-    result: Mapping[str, Any] | None = None,
-    exc: BaseException | None = None,
-) -> ComputerError | None:
-    """Return a cleanup ``ComputerError`` when shutdown failed or lacked confirmation, else ``None``.
-
-    Once a ``shutdown`` request has been written (``sent=True``), only an explicit boolean
-    ``{"shutdown": True}`` confirms clean input release; disconnects, non-True values, or
-    timeouts report unconfirmed release, while explicit RPC cleanup errors pass through.
-    A disconnect before writing ``shutdown`` (``sent=False``) treats the helper as already closed.
-    """
-    unconfirmed = ComputerError("unavailable", "Desktop helper exited without confirming clean shutdown/input release.")
-    if not done:
-        return unconfirmed
-    if exc is None:
-        return None if (isinstance(result, Mapping) and result.get("shutdown") is True) else unconfirmed
-    if isinstance(exc, RpcReplyError):
-        return ComputerError(exc.code, f"Desktop helper exited, but shutdown cleanup failed: {exc.message}")
-    if isinstance(exc, ComputerError):
-        if is_disconnect_error(exc.message):
-            return unconfirmed if sent else None
-        return ComputerError(exc.code, f"Desktop helper exited, but shutdown cleanup failed: {exc.message}")
-    if isinstance(exc, (TimeoutError, OSError)):
-        return unconfirmed
-    raise exc
-
-
-def forced_close_error(known: ComputerError | None, reason: str) -> ComputerError:
-    """Build the cleanup error after outer forceful termination, preserving any known shutdown error."""
-    if known is not None:
-        return ComputerError(known.code, f"{known.message} (forcefully terminated: {reason})")
-    return ComputerError(
-        "unavailable",
-        f"Desktop helper was forcefully terminated ({reason}) without confirming clean shutdown/input release.",
-    )
-
-
 async def settle_shutdown(
     rpc_coro: Awaitable[dict[str, Any]],
     exit_coro: Awaitable[bool],
     *,
     timeout: float,
-    was_sent: Callable[[], bool],
-    on_error: Callable[[ComputerError], None] | None = None,
-) -> ComputerError | None:
-    """Await ``shutdown`` RPC reply and process exit concurrently under one deadline."""
+    record: Callable[[ShutdownReport], None],
+) -> None:
+    """Publish the RPC observation before waiting for process exit, under one deadline."""
     deadline = time.monotonic() + timeout
-    recorded: ComputerError | None = None
 
-    def _remember(err: ComputerError) -> None:
-        nonlocal recorded
-        if recorded is None:
-            recorded = err
-            if on_error is not None:
-                on_error(err)
-
-    async def _run_rpc() -> dict[str, Any]:
+    async def receive() -> ShutdownReport:
         try:
-            return await rpc_coro
+            result = await rpc_coro
         except RpcReplyError as exc:
-            _remember(ComputerError(exc.code, f"Desktop helper exited, but shutdown cleanup failed: {exc.message}"))
-            raise
+            report = ShutdownReport("failed", ComputerError(exc.code, f"Shutdown cleanup failed: {exc.message}"))
+        except ComputerError as exc:
+            if is_disconnect_error(exc.message):
+                # Preserve the driver's outstanding obligation, if any. A disconnect
+                # before the first write on an idle peer creates no new obligation.
+                return ShutdownReport()
+            report = ShutdownReport(error=exc)
+        except OSError:
+            report = unconfirmed()
+        else:
+            report = ShutdownReport("confirmed") if result.get("shutdown") is True else unconfirmed()
+        record(report)
+        return report
 
-    rpc_task: asyncio.Task[dict[str, Any]] = asyncio.ensure_future(_run_rpc())
-    exit_task: asyncio.Task[bool] = asyncio.ensure_future(exit_coro)
-
-    def _record_if_ready() -> ComputerError | None:
-        if recorded is not None or not rpc_task.done() or rpc_task.cancelled():
-            return recorded
-        exc = rpc_task.exception()
-        res = rpc_task.result() if exc is None else None
-        if (err := classify_shutdown_outcome(done=True, sent=was_sent(), result=res, exc=exc)) is not None:
-            _remember(err)
-        return recorded
-
+    rpc_task = asyncio.create_task(receive())
+    exit_task = asyncio.ensure_future(exit_coro)
     try:
-        while not (rpc_task.done() and exit_task.done()):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            pending = {t for t in (rpc_task, exit_task) if not t.done()}
-            await asyncio.wait(pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
-            err = _record_if_ready()
-            if exit_task.done() and not rpc_task.done():
-                if (settle := min(0.15, max(0.0, deadline - time.monotonic()))) > 0:
-                    await asyncio.wait({rpc_task}, timeout=settle)
-                _record_if_ready()
-                break
-            if err is not None and not exit_task.done():
-                if (settle := min(0.2, max(0.0, deadline - time.monotonic()))) > 0:
-                    await asyncio.wait({exit_task}, timeout=settle)
-                break
+        await asyncio.wait({rpc_task, exit_task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        remaining = max(0.0, deadline - time.monotonic())
+        if not rpc_task.done() and exit_task.done():
+            # Allow the reader to deliver a final frame already in the pipe.
+            await asyncio.wait({rpc_task}, timeout=min(0.15, remaining))
+        if not rpc_task.done():
+            record(unconfirmed())
+        elif rpc_task.result().error is not None:
+            await asyncio.wait({exit_task}, timeout=min(0.2, remaining))
+        elif not exit_task.done():
+            await asyncio.wait({exit_task}, timeout=remaining)
     finally:
-        _record_if_ready()
         for task in (rpc_task, exit_task):
             if not task.done():
                 task.cancel()
-        with contextlib.suppress(BaseException):
-            await asyncio.gather(rpc_task, exit_task, return_exceptions=True)
-    if recorded is not None:
-        return recorded
-    rpc_done = rpc_task.done() and not rpc_task.cancelled()
-    rpc_exc = rpc_task.exception() if rpc_done else None
-    rpc_res = rpc_task.result() if (rpc_done and rpc_exc is None) else None
-    return classify_shutdown_outcome(done=rpc_done, sent=was_sent(), result=rpc_res, exc=rpc_exc)
+        await asyncio.gather(rpc_task, exit_task, return_exceptions=True)
