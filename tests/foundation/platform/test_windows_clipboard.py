@@ -5,11 +5,14 @@
 from __future__ import annotations
 
 import ctypes
+import io
 from dataclasses import replace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
 from chrys.foundation import platform
+from chrys.foundation.platform import clipboard_worker
 
 
 @pytest.mark.parametrize("failure", [PermissionError, OSError])
@@ -99,3 +102,77 @@ def test_windows_copy_owns_window_and_transfers_or_frees_memory(monkeypatch: pyt
         expected.append(("free", 73))
     assert calls == expected
     assert kernel32.buffer.raw[: len(expected_bytes)] == expected_bytes
+
+
+@pytest.mark.parametrize(
+    ("scenario", "status"),
+    [
+        ("transient", 0),
+        ("persistent", 2),
+        ("set", 1),
+        ("empty", 1),
+        ("other", 1),
+        ("superseded", 2),
+        ("late", 2),
+        ("oversleep", 2),
+    ],
+)
+def test_worker_retries_only_contention_before_emptying_the_clipboard(
+    monkeypatch: pytest.MonkeyPatch, scenario: str, status: int
+) -> None:
+    calls: list[tuple] = []
+    now = 0.0
+
+    class BusyUser32(_User32):
+        def OpenClipboard(self, window: int | None) -> bool:
+            self.calls.append(("open", window))
+            return scenario in ("empty", "set") or (scenario in ("transient", "late") and now >= 0.35)
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds + (clipboard_worker.OPEN_RETRY_SECONDS if scenario == "oversleep" else 0)
+        assert now < 2.0
+
+    clock = ModuleType("clipboard_clock")
+    clock.monotonic = lambda: now
+    clock.sleep = sleep
+    monkeypatch.setattr(clipboard_worker, "time", clock)
+    api = platform._Win32ClipboardAPI(BusyUser32(calls, scenario), _Kernel32(calls))
+    monkeypatch.setattr(platform, "_win32_clipboard_api", lambda: api)
+    error = OSError if scenario == "other" else PermissionError
+    monkeypatch.setattr(platform, "_win32_error", lambda: error("failure"))
+
+    class Replies(io.BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            nonlocal now
+            if scenario == "late":
+                now += clipboard_worker.OPEN_RETRY_SECONDS
+            return super().read(size)
+
+    output = io.BytesIO()
+    replies = b"" if scenario == "superseded" else b"Y" * 100
+    monkeypatch.setattr(
+        clipboard_worker,
+        "sys",
+        SimpleNamespace(
+            stdin=SimpleNamespace(buffer=Replies(b'"text"\n' + replies)), stdout=SimpleNamespace(buffer=output)
+        ),
+    )
+    assert clipboard_worker.main() == status
+    # Exactly one retry request per failed open, except the final denied
+    # attempt when the budget expires. Only a committed write is acknowledged.
+    retries = calls.count(("open", 41)) - int(scenario not in ("superseded", "late"))
+    assert output.getvalue() == b"2" + b"B" * retries + (b"D" if status == 0 else b"")
+    assert calls.count(("window", "STATIC", -3)) == calls.count(("destroy", 41)) == 1
+    assert calls.count(("empty",)) == int(scenario in ("transient", "empty", "set"))
+    assert calls.count(("set", platform.CF_UNICODETEXT, 73)) == int(scenario in ("transient", "set"))
+    assert calls.count(("free", 73)) == int(status != 0)
+    if scenario == "persistent":
+        assert 1.0 <= now < 2.0
+    elif scenario in ("superseded", "late", "oversleep"):
+        assert calls.count(("open", 41)) == 1
+    elif scenario == "transient":
+        assert 0.35 <= now < 0.4
+    else:
+        assert calls.count(("open", 41)) == 1
+        assert now == 0

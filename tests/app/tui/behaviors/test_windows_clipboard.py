@@ -384,7 +384,7 @@ async def test_rejected_native_cut_preserves_the_editor_selection(
     await clipboard.close_clipboard(app)
 
 
-@pytest.mark.parametrize("outcome", ["retry", "failure", "superseded"])
+@pytest.mark.parametrize("outcome", ["success", "failure", "superseded"])
 async def test_chat_copy_feedback_waits_for_the_current_native_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
@@ -398,7 +398,8 @@ async def test_chat_copy_feedback_waits_for_the_current_native_result(
         if len(attempts) == 1:
             entered.set()
             assert release.wait(10)
-            raise PermissionError("clipboard busy")
+            if outcome != "success":
+                raise PermissionError("clipboard busy")
         copied.append(text)
 
     def notify(message, *, title="", severity="information", timeout=None, markup=True) -> None:
@@ -406,8 +407,6 @@ async def test_chat_copy_feedback_waits_for_the_current_native_result(
             notices.append((str(message), title, severity))
 
     monkeypatch.setattr(clipboard, "clipboard_copy", write)
-    if outcome == "failure":
-        monkeypatch.setattr(clipboard_writer, "_COPY_RETRY_SECONDS", 0)
     app = make_chrys_app(tmp_path)
     monkeypatch.setattr(app, "notify", notify)
     try:

@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import Future
 from threading import Event
-from types import ModuleType
 
 import pytest
 
@@ -16,68 +15,9 @@ from chrys.app.tui.support.clipboard_writer import ClipboardWriter
 from tests.support.waiting import wait_for
 
 
-async def test_transient_contention_retries_without_reporting_failure() -> None:
-    attempts: list[str] = []
-    failed: list[int] = []
-
-    def write(text: str) -> None:
-        attempts.append(text)
-        if len(attempts) < 3:
-            raise PermissionError("clipboard held by another process")
-
-    writer = ClipboardWriter(write, on_failure=failed.append)
-    try:
-        assert writer.submit("selection")
-        await writer.wait()
-        assert attempts == ["selection"] * 3
-        assert failed == []
-        assert writer.when_copied(lambda: pytest.fail("already completed"))
-    finally:
-        await writer.close()
-
-
-@pytest.mark.parametrize("recovers", [False, True])
-async def test_slow_first_attempt_does_not_spend_the_retry_window(
-    monkeypatch: pytest.MonkeyPatch, recovers: bool
-) -> None:
-    now = 0.0
-    attempts: list[str] = []
-    failed: list[int] = []
-
-    def monotonic() -> float:
-        return now
-
-    def sleep(seconds: float) -> None:
-        nonlocal now
-        now += seconds
-
-    def write(text: str) -> None:
-        nonlocal now
-        attempts.append(text)
-        # Simulate interpreter startup longer than the outer retry budget.
-        now += clipboard_writer._COPY_RETRY_SECONDS + 1
-        if not recovers or len(attempts) == 1:
-            raise PermissionError("clipboard temporarily locked")
-
-    clock = ModuleType("clipboard_retry_clock")
-    clock.monotonic = monotonic
-    clock.sleep = sleep
-    monkeypatch.setattr(clipboard_writer, "time", clock)
-    writer = ClipboardWriter(write, on_failure=failed.append)
-    try:
-        assert writer.submit("selection")
-        await writer.wait()
-        assert attempts == ["selection", "selection"]
-        assert failed == ([] if recovers else [1])
-        assert writer.when_copied(lambda: None) is recovers
-    finally:
-        await writer.close()
-
-
-async def test_persistent_contention_reports_failure_once_and_later_copy_recovers(monkeypatch) -> None:
+async def test_persistent_contention_reports_failure_once_and_later_copy_recovers() -> None:
     failed: list[int] = []
     attempts: list[str] = []
-    monkeypatch.setattr(clipboard_writer, "_COPY_RETRY_SECONDS", 0)
 
     def write(text: str) -> None:
         attempts.append(text)
