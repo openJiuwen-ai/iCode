@@ -15505,6 +15505,14 @@ msgid "tui.tool_card.group.action.commands"
 msgid_plural "tui.tool_card.group.action.commands#plural"
 msgstr[0] "运行 {count} 条命令"
 
+#. English: deleted {count} file
+#. English-plural: deleted {count} files
+#. chrys-meta={"fingerprint":"3dbb4b21e05a7c5d3a36369188b8a925d4fb28157db3f9dd019a266edf320911","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/fold_rows.py
+msgid "tui.tool_card.group.action.deletes"
+msgid_plural "tui.tool_card.group.action.deletes#plural"
+msgstr[0] "删除 {count} 个文件"
+
 #. English: edited {count} file
 #. English-plural: edited {count} files
 #. chrys-meta={"fingerprint":"f1576baeb747f15519a9d5120f4811fa8c1d1886465d3b2cdd5a8b994ecedbee","multiline":false,"placeholders":[]}
@@ -15596,6 +15604,12 @@ msgstr[0] "网页搜索 {count} 次"
 #: src/chrys/app/tui/widgets/chat/tool_call.py
 msgid "tui.tool_card.group.activity.agent_detail"
 msgstr "正在运行 {agent}：{activity}"
+
+#. English: Deleting {path}
+#. chrys-meta={"fingerprint":"c7aac4d95df7346df8557468dce43f2eaaf39e8116edf5dbe6e4e49fd4bd47ae","multiline":false,"placeholders":["path"]}
+#: src/chrys/app/tui/widgets/chat/tool_call.py
+msgid "tui.tool_card.group.activity.deleting"
+msgstr "正在删除 {path}"
 
 #. English: Editing {path}
 #. chrys-meta={"fingerprint":"98f3d0f358ea826fe72fd40abaae6cc44e3f95a25251b0cde114742b585f47e7","multiline":false,"placeholders":["path"]}
@@ -15735,6 +15749,12 @@ msgstr "运行子智能体 {agent}"
 msgid "tui.tool_card.group.single.command"
 msgstr "运行命令：{command}"
 
+#. English: Deleted {path}
+#. chrys-meta={"fingerprint":"f278ac151281765ef6fdfb63dce9b82175d493413e3779167d6e5cc32ed7d57c","multiline":false,"placeholders":["path"]}
+#: src/chrys/app/tui/widgets/chat/single_call_row.py
+msgid "tui.tool_card.group.single.delete"
+msgstr "删除 {path}"
+
 #. English: Edited {path}
 #. chrys-meta={"fingerprint":"bb9b228aa0f09749b0ad6d370e3f215b863a4fc91331441454addea935b69ca3","multiline":false,"placeholders":["path"]}
 #: src/chrys/app/tui/widgets/chat/single_call_row.py
@@ -15872,6 +15892,14 @@ msgstr[0] "{count} 个子智能体"
 msgid "tui.tool_card.group.summary.commands"
 msgid_plural "tui.tool_card.group.summary.commands#plural"
 msgstr[0] "{count} 条命令"
+
+#. English: {count} deletion
+#. English-plural: {count} deletions
+#. chrys-meta={"fingerprint":"8079c30589500e7bfba3bbfea643fdf8a5f2488ecc98bc7e558fcf7b5ef7d823","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/fold_rows.py
+msgid "tui.tool_card.group.summary.deletes"
+msgid_plural "tui.tool_card.group.summary.deletes#plural"
+msgstr[0] "{count} 次删除"
 
 #. English: {count} edit
 #. English-plural: {count} edits

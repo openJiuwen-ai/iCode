@@ -924,6 +924,9 @@ class SubAgentTools:
                 active_tools = tools
                 providers = shared_providers
                 invocation_reminders = reminder_inputs.copy()
+                invocation_reminders["session_tmp_dir"] = tool_packs.session_tmp_dir(
+                    tool_build, "agents", invocation_id
+                )
                 if invocation_servers and mcp_adapter:
                     sub_mcp = mcp_adapter.for_invocation()
                     owner.own(sub_mcp.disconnect_all)

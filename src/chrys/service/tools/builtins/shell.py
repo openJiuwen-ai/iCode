@@ -31,7 +31,7 @@ import struct
 import sys
 import time
 from collections import deque
-from contextlib import AsyncExitStack, suppress
+from contextlib import AsyncExitStack, nullcontext, suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, cast
 
@@ -90,6 +90,7 @@ from chrys.service.tools.result_metadata import (
     record_tool_success,
     tool_error,
 )
+from chrys.service.tools.session_tmp import session_tmp_root, shell_read_paths
 from chrys.service.tools.spill import bound_process_output
 from chrys.service.tools.workspace_paths import missing_base_cwd_error, working_dir_missing_error
 
@@ -869,6 +870,7 @@ class ShellTools:
         self._filter = command_filter
         self._shell = shell or runtime.platform.shell
         self._session_dir = session_dir
+        self._tmp_root = session_tmp_root(session_dir) if session_dir else None
         self._tasks = background_tasks
         self._session_wide_background = session_wide_background
         self._settings = settings
@@ -1274,7 +1276,15 @@ class ShellTools:
         self, command: str, shell: ShellInfo, cwd: str, timeout: int | float, reason: str = ""
     ) -> tuple[CapturedOutput, int]:
         """Run *command* in a PTY (Unix only). Returns ``(output, returncode)``."""
-        run = await _spawn_pty(command, shell, cwd)
+        sandbox = guard.current()
+        runtime = sandbox.active_runtime()
+        reads = (
+            await asyncio.to_thread(shell_read_paths, self._tmp_root, runtime.sessions_dir)
+            if runtime is not None
+            else []
+        )
+        with sandbox.launching_configured(reads=reads) if reads else nullcontext():
+            run = await _spawn_pty(command, shell, cwd)
         returncode = await self._follow(run, command, reason, cwd, timeout)
         (output,) = run.captured()
         return output, returncode

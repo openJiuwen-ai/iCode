@@ -101,6 +101,25 @@ async def blocked_permission_prompt(
 
 
 @pytest.mark.anyio
+async def test_session_tmp_cleanup_permission_identifies_deletion() -> None:
+    host = _FakeHost(event_bus=EventBus())
+    client = _FakeClient()
+    server = ChrysAcpServer(_FakeManager(host), initial_vision=False)  # type: ignore[arg-type]
+    server.on_connect(client)
+    event = ApprovalRequest(
+        request_id="r1",
+        tool_name="delete_session_tmp",
+        tool_kind="filesystem.write",
+        args={"path": "/session/tmp/example.py"},
+        session_id="s1",
+    )
+    await server._handle_event("s1", event, AcpEventBridge(), {})
+    card = client.permission_requests[0].tool_call
+    assert card.kind == "delete"
+    assert card.title == "Delete /session/tmp/example.py"
+
+
+@pytest.mark.anyio
 async def test_manual_approval_request_bridges_to_acp_permission() -> None:
     host = _FakeHost(event_bus=EventBus())
     client = _FakeClient()

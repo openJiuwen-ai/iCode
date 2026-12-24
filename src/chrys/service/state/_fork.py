@@ -341,7 +341,7 @@ class SessionForkMixin:
                 # The trajectory log is per-session execution history: the
                 # fork opens its own (see service.trajectory.fork), and the
                 # parent's writer may hold this one open right now.
-                excluded.update(name for name in names if name.casefold() in {"trajectory", SANDBOX_EVENTS_FILE})
+                excluded.update(name for name in names if name.casefold() in {"trajectory", "tmp", SANDBOX_EVENTS_FILE})
                 # Remembered session permissions belong only to the original session.
                 excluded.update(
                     name for name in names if name.casefold() in {"approval-grants.json", "approval-grants.json.lock"}

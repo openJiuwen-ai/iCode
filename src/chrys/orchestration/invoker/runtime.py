@@ -103,6 +103,7 @@ class ReminderInputs(TypedDict):
     memory_text: NotRequired[str]
     tool_names: NotRequired[list[str] | None]
     session_root: NotRequired[Path | None]
+    session_tmp_dir: NotRequired[str | None]
     file_read_available: NotRequired[bool]
     spill_quota: NotRequired[SpillQuota | None]
     catalog_pointer_enabled: NotRequired[bool]

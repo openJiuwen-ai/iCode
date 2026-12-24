@@ -20,6 +20,7 @@ _FIXED_CHRYS_TOOL_NAMES = frozenset(
         # Built-in tools.
         "ask_user",
         "convert_document",
+        "delete_session_tmp",
         "edit_file",
         "glob",
         "grep",

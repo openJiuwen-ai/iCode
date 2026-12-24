@@ -105,14 +105,15 @@ UNHOOKED_FILE_CALLS = {
     ("_io", "FileIO"),
     ("_io", "open"),
     ("libc", "renamex_np"),
+    ("libc", "renameatx_np"),
     ("libc", "renameat2"),
 }
 NATIVE_RENAME_HELPERS = {"publish_file_no_replace", "atomic_create_text"}
 
 ACCOUNTED_FILE_CALLS = {
     ("foundation/sandbox/process/client.py", "publish_file_no_replace"): "audit key in the user config directory",
-    ("foundation/platform/files.py", "libc.renamex_np"): "publish_file_no_replace, below",
-    ("foundation/platform/files.py", "libc.renameat2"): "publish_file_no_replace, below",
+    ("foundation/platform/files.py", "libc.renameatx_np"): "exclusive rename checks both entries in patches.py",
+    ("foundation/platform/files.py", "libc.renameat2"): "exclusive rename checks both entries in patches.py",
     ("foundation/platform/files.py", "publish_file_no_replace"): "its own definition and atomic create",
     ("foundation/platform/key_files.py", "publish_file_no_replace"): "iCode's key files in its config folder",
     (

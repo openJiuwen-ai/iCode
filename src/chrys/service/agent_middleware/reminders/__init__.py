@@ -75,6 +75,7 @@ def build_sources(
     file_change_provider: Callable[[], str | None] | None,
     tool_names: Sequence[str] | None,
     session_root: Path | None,
+    session_tmp_dir: str | None = None,
     file_read_available: bool,
     spill_quota: SpillQuota | None,
     catalog_pointer_enabled: bool,
@@ -90,7 +91,10 @@ def build_sources(
             automatic_compaction=automatic_compaction,
         ),
         runtime_env=RuntimeEnvSource(
-            runtime, shell_tool_enabled=shell_tool_enabled, workspace_section=workspace_section
+            runtime,
+            shell_tool_enabled=shell_tool_enabled,
+            workspace_section=workspace_section,
+            session_tmp_dir=session_tmp_dir,
         ),
         memory=MemorySource(memory_text) if memory_text is not None else None,
         sub_agents=SubAgentsSource(sub_agent_names),

@@ -4,6 +4,9 @@
 
 import pytest
 
+from chrys.foundation.util.session_ids import session_short_id
+from tests.support.symlinks import symlink_or_skip
+
 from .conftest import needs_kernel
 from .test_tools_and_attacks import TOOLS
 
@@ -334,3 +337,120 @@ run(scenario)
     assert not link.is_symlink(), result
     assert link.read_text() == "edited"
     assert (sandbox.ws / "f.txt").read_text() == "WS"
+
+
+@pytest.mark.parametrize(("hard_links", "linked"), [(True, False), (False, False), (True, True)])
+def test_session_tmp_tools_and_command_read_only_access(sandbox, hard_links, linked):
+    body = r"""
+import errno
+from chrys.foundation.platform.files import directory_ignores_case
+from chrys.foundation.sandbox.process import patches
+from chrys.foundation.util.session_ids import session_short_id
+def no_links(*args, **kwargs):
+    raise OSError(errno.ENOTSUP, "Hard links unavailable")
+if not HARD_LINKS:
+    patches._original_link = no_links
+session = RT.sessions_dir / session_short_id(env.session_id)
+if LINKED:
+    archive = RT.sessions_dir / 'archive'
+    archive.mkdir(parents=True)
+    session.symlink_to(archive, target_is_directory=True)
+session.mkdir(parents=True,exist_ok=True)
+(session/'session.json').write_text('INTERNAL')
+other = RT.sessions_dir / 'other' / 'tmp'
+other.mkdir(parents=True)
+(other/'secret').write_text('OTHER')
+fs = FilesystemTools(env, session_dir=session, session_id=env.session_id)
+TOOLSET.update({tool.name:tool for tool in [*fs.tools(), *ShellTools(env, session_dir=session).tools()]})
+async def scenario():
+    mw = middleware()
+    path = str(session / 'tmp' / 'main' / 'check.sh')
+    try:
+        results['create'] = await call(mw,'write_file',path=path,content="#!/bin/sh\necho HELLO")
+        if directory_ignores_case(str(session)):
+            path = str(session / 'TMP' / 'main' / 'check.sh')
+        results['edit'] = await call(mw,'edit_file',path=path,old_string="HELLO",new_string="DONE")
+        results['read'] = await call(mw,'read_file',path=path)
+        results['asked'] = list(ASKED)
+        results['run'] = await call(mw,SHELL,command=f'"{path}"',reason='run')
+        results['write'] = await call(mw,SHELL,command=f'echo replaced > "{path}"',reason='check read only')
+        results['private'] = await call(mw,SHELL,command=f'cat "{session}/session.json" "{other}/secret"',reason='check scope')
+        results['file'] = await call(mw,'read_file',path=path)
+        results['denied'] = await call(mw,'write_file',path=str(other/'secret'),content='BAD',overwrite=True)
+        ANSWER.update(approved=True)
+        results['delete'] = await call(mw,'delete_session_tmp',path=path)
+        results['gone'] = not os.path.exists(path)
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    result = sandbox.run(TOOLS + f"HARD_LINKS={hard_links!r}\nLINKED={linked!r}\n" + body)
+    assert result["__status__"]["value"] == "active"
+    assert result["asked"] == []
+    assert "Written" in result["create"], result
+    assert "Replaced" in result["edit"], result
+    assert "DONE" in result["read"]
+    assert "DONE" in result["run"], result
+    assert "DONE" in result["file"]
+    assert "INTERNAL" not in result["private"] and "OTHER" not in result["private"]
+    assert result["denied"].startswith("Error:")
+    assert result["gone"], result
+
+
+@pytest.mark.parametrize("alternate_case", [False, True])
+def test_linked_session_tmp_access_follows_storage_identity(sandbox, alternate_case):
+    sessions = sandbox.root / "config" / "sessions"
+    sessions.mkdir()
+    archive = sandbox.other
+    if alternate_case:
+        archive = sessions.with_name("Sessions") / "archive"
+        archive.mkdir(parents=True)
+    internal = archive.parent.samefile(sessions)
+    symlink_or_skip(sessions / session_short_id("sess-1"), archive, target_is_directory=True)
+    scratch = archive / "tmp"
+    scratch.mkdir()
+    (scratch / "note.txt").write_text("ARCHIVE_NOTE", encoding="utf-8")
+    result = sandbox.run(
+        TOOLS
+        + r"""
+from chrys.foundation.util.session_ids import session_short_id
+session = RT.sessions_dir / session_short_id(env.session_id)
+fs = FilesystemTools(env, session_dir=session, session_id=env.session_id)
+TOOLSET.update({t.name: t for t in fs.write_tools()})
+TOOLSET.update({t.name: t for t in ShellTools(env, session_dir=session).tools()})
+
+async def scenario():
+    mw = middleware()
+    path = str(session / "tmp" / "note.txt")
+    command = f'cat "{path}"'
+    try:
+        results["initial"] = await call(mw, SHELL, command=command, reason="read note")
+        ANSWER.update(approved=True, remember="EXACT_TURN")
+        results["grant"] = await call(mw, "read_file", path=path)
+        ANSWER.update(approved=False)
+        results["allowed"] = await call(mw, SHELL, command=command, reason="read note")
+        mw.reset()
+        results["expired"] = await call(mw, SHELL, command=command, reason="read note")
+        ASKED.clear()
+        script = str(session / "tmp" / "main" / "check.py")
+        results["create"] = await call(mw, "write_file", path=script, content="print(1)")
+        if "Written" in results["create"]:
+            results["edit"] = await call(mw, "edit_file", path=script, old_string="1", new_string="2")
+            ANSWER.update(approved=True, remember="")
+            results["delete"] = await call(mw, "delete_session_tmp", path=script)
+        results["asked"] = [request["tool"] for request in ASKED]
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    )
+    assert result["__status__"]["value"] == "active"
+    assert ("ARCHIVE_NOTE" in result["initial"]) is internal, result
+    assert "ARCHIVE_NOTE" in result["grant"] and "ARCHIVE_NOTE" in result["allowed"], result
+    assert ("ARCHIVE_NOTE" in result["expired"]) is internal, result
+    if internal:
+        assert "Written" in result["create"] and "Replaced" in result["edit"], result
+        assert "Removed" in result["delete"] and result["asked"] == ["delete_session_tmp"], result
+    else:
+        assert result["create"].startswith("Error: sandbox:"), result
+    assert not (scratch / "main" / "check.py").exists()

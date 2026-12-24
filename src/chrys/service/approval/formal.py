@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from chrys.foundation.errors import classify_error
+from chrys.foundation.errors.redaction import contains_credential
 from chrys.foundation.models.approval_evidence import ApprovalEvidence, EvidencePart
 from chrys.foundation.models.ask_user import AskUserAnswer, AskUserQuestion, format_ask_user_result
 from chrys.foundation.text.model_json import model_json
@@ -35,6 +36,7 @@ from chrys.service.approval.review_types import (
     JudgeVerdict,
     current_time_fields,
 )
+from chrys.service.approval.safety_classifier import path_arg_may_access_sensitive_data
 
 _log = logging.getLogger(__name__)
 
@@ -88,6 +90,14 @@ def _part_row(part: EvidencePart) -> dict[str, Any] | None:
         except ValueError, RecursionError:
             # Evidence can retain the original text of a rejected call.
             arguments = part.arguments_json
+        # A later review can include earlier writes in its evidence, even when the
+        # pending action itself (e.g. cleanup) only carries a path.
+        if part.tool_name in {"write_file", "edit_file"} and isinstance(arguments, dict):
+            text = (arguments.get(key) for key in ("content", "old_string", "new_string"))
+            if path_arg_may_access_sensitive_data(arguments) or any(
+                contains_credential(v) for v in text if isinstance(v, str)
+            ):
+                arguments = {"path": arguments.get("path"), "sensitive_content_withheld": True}
         return _tool_row(part.tool_name or part.kind, arguments)
     record = part.ask_user_record
     if (
@@ -159,6 +169,8 @@ def _can_review(evidence: ApprovalEvidence, rows: Sequence[dict[str, Any]]) -> b
 def build_formal_user_prompt(request: ApprovalJudgeInput, rows: Sequence[dict[str, Any]]) -> str:
     """Render only the supplied evidence and keep the reviewed call separate."""
     runtime = {"tool_kind": request.tool_kind, **current_time_fields(), "workspace_roots": request.workspace_roots}
+    if request.session_tmp:
+        runtime["session_tmp"] = request.session_tmp
     context = "\n".join(_formal_json(row) for row in rows)
     pending = _formal_json({**_tool_row(request.tool_name, request.args), "runtime": runtime})
     return f"<context>\n{context}\n</context>\n\n<pending_action>\n{pending}\n</pending_action>"

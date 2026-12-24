@@ -47,9 +47,9 @@ from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
-    from pathlib import Path
 
     from chrys.app.tui.screens.main.dialog_controllers import ApprovalDialogHandle
+    from chrys.service.approval.review_types import ApprovalReviewRequest
 
 # ---------------------------------------------------------------------------
 # S4: Approval auto-approve with rollback
@@ -355,27 +355,18 @@ class TestInterruptWhileTheJudgeReviews:
         release = asyncio.Event()
         cancelled: list[str] = []
 
-        async def held_evaluate(
-            _judge: ApprovalJudge,
-            user_message: str,
-            tool_name: str,
-            tool_kind: str,
-            args: dict[str, Any],
-            workspace_roots: list[str],
-            request_id: str = "",
-            log_dir: Path | None = None,
-            user_messages: list[str] | None = None,
-        ) -> JudgeVerdict:
+        async def held_review(_judge: ApprovalJudge, request: ApprovalReviewRequest) -> JudgeVerdict:
+            assert request.judge_input.session_tmp is None
             entered.set()
             try:
                 await release.wait()
             except asyncio.CancelledError:
-                cancelled.append(request_id)
+                cancelled.append(request.request_id)
                 raise
             raise AssertionError("the judge was released instead of cancelled")
 
         monkeypatch.setattr(
-            ApprovalJudge, "evaluate", create_autospec(ApprovalJudge.evaluate, side_effect=held_evaluate)
+            ApprovalJudge, "evaluate_request", create_autospec(ApprovalJudge.evaluate_request, side_effect=held_review)
         )
         responses = [
             MockResponse(tool_calls=[("guarded_echo", "g1", {"message": "judged"})]),

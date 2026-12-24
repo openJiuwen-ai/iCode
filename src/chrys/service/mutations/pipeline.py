@@ -55,6 +55,7 @@ from chrys.service.mutations.types import (
     SnapshotSkipReason,
 )
 from chrys.service.tools.background import BACKGROUND_DIR_NAME
+from chrys.service.tools.session_tmp import is_session_tmp_parent, session_tmp_candidate
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Mapping
@@ -155,10 +156,17 @@ class _ShellObservation:
 # ---------------------------------------------------------------------------
 
 
-def _is_background_task_file(tracker: MutationTracker, path: str) -> bool:
-    """Whether *path* is a background command's log or stop file, which no rollback restores."""
-    directory = tracker.store.mutations_dir.parent / BACKGROUND_DIR_NAME
-    return os.path.normcase(os.path.dirname(os.path.abspath(path))) == os.path.normcase(str(directory))
+def _is_session_artifact(tracker: MutationTracker, path: str, *, resolve_aliases: bool = False) -> bool:
+    """Session scratch files and background command logs do not belong to project rollback."""
+    session = tracker.store.mutations_dir.parent
+    absolute = os.path.abspath(path)
+    if os.path.normcase(os.path.dirname(absolute)) == os.path.normcase(str(session / BACKGROUND_DIR_NAME)):
+        return True
+    # Shell redirects may name the session link before execution. The scan
+    # reports physical paths afterwards. Skip unrelated paths cheaply in both.
+    if not resolve_aliases and not session_tmp_candidate(tracker.session_tmp_root, absolute, session_alias=session):
+        return False
+    return is_session_tmp_parent(tracker.session_tmp_root, os.path.dirname(entry_display_path(absolute)))
 
 
 def _track_file_mutation_before(
@@ -174,7 +182,7 @@ def _track_file_mutation_before(
     if not file_path:
         return None
     resolved = resolve_workspace_path(file_path, base_cwd=workspace_cwd)
-    if _is_background_task_file(tracker, resolved):
+    if _is_session_artifact(tracker, resolved, resolve_aliases=True):
         return None
     if tool_name == "write_file":
         op = MutationOp.CREATE if not os.path.exists(resolved) else MutationOp.MODIFY
@@ -263,7 +271,7 @@ def _track_shell_scan_before(
     resolved = {
         path: entry_display_path(path)
         for path, _ in targets
-        if path not in evidence.removal_globs and not _is_background_task_file(tracker, path)
+        if path not in evidence.removal_globs and not _is_session_artifact(tracker, path)
     }
     # A quoted sh -c body is opaque to the detector. The prover can still
     # identify an exact inner redirect. Capture its pre-image even without
@@ -274,7 +282,7 @@ def _track_shell_scan_before(
             writer not in detected
             and landing_key(writer) in proof.expected
             and not os.path.isdir(writer)
-            and not _is_background_task_file(tracker, writer)
+            and not _is_session_artifact(tracker, writer)
         ):
             targets.append((writer, MutationOp.MODIFY))
             resolved[writer] = writer
@@ -417,7 +425,7 @@ def _track_shell_scan_before(
                 path in pre_snapshot_targets
                 or path in scan
                 or path in manual_removals
-                or _is_background_task_file(tracker, path)
+                or _is_session_artifact(tracker, path)
             ):
                 continue
             if not restore_parent_unchanged(path):
@@ -807,7 +815,7 @@ def _track_shell_scan_before(
                 origin = os.path.realpath(candidate, strict=True) if follow else candidate
                 if origin in pre_snapshot_targets or origin in scan or origin in indirect:
                     continue
-                if not Path(origin).is_relative_to(scope) or _is_background_task_file(tracker, origin):
+                if not Path(origin).is_relative_to(scope) or _is_session_artifact(tracker, origin):
                     tracker.note_shell_detection_truncated(capture)
                     continue
                 entry = os.lstat(origin)
@@ -1075,7 +1083,7 @@ def _nested_copy_paths(moves: list[_Transfer], removed: set[str], tracker: Mutat
                 raise OSError("Excluded copy subtree")
             for root in (move.source, move.directory or move.destination):
                 path = os.path.join(root, name)
-                if os.path.realpath(path) != path or _is_background_task_file(tracker, path):
+                if os.path.realpath(path) != path or _is_session_artifact(tracker, path):
                     raise OSError("Unverified copy path")
                 try:
                     entry = os.lstat(path)
@@ -1495,7 +1503,7 @@ def _capture_transfers(
                 )
                 continue
             sources = [os.path.join(root, name) for name in matches]
-            if move and not _is_background_task_file(tracker, src):
+            if move and not _is_session_artifact(tracker, src):
                 # A potential dotglob match alone does not authorize reading
                 # hidden contents. Only expand the usual explicit matches.
                 backups = [
@@ -2707,7 +2715,7 @@ def _settle_shell_observations(
     stable = [row for row in observations if _observation_key(row.path) == fold_case(row.path)]
     redirected = len(stable) != len(observations)
     truncated |= redirected
-    observed = _merge_shell_observations(stable)
+    observed = _merge_shell_observations([row for row in stable if not _is_session_artifact(tracker, row.path)])
     observations = list(observed.values())
     transfers = ctx.shell_scan_before["moves"] if ctx.shell_scan_before else []
     # Inventory knows about deeper files even when the bounded shallow

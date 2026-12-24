@@ -197,6 +197,19 @@ class ExtensionParts:
         return ExtensionScope(self.runtimes, project)
 
 
+def session_tmp_dir(build: ToolBuild, *parts: str) -> str | None:
+    """Give parallel invocations distinct defaults within the same session."""
+    from chrys.foundation import guard
+    from chrys.foundation.util.filenames import safe_platform_basename
+
+    if not build.session_dir or not build.session_id or "filesystem.write" not in build.tools.builtins:
+        return None
+    selection = guard.runtime_selection(build.settings.sandbox_selection())
+    if selection.enabled and selection.backend == SandboxBackend.JIUWENBOX:
+        return None
+    return str(build.session_dir.joinpath("tmp", *(safe_platform_basename(part) for part in parts)))
+
+
 def _create_filesystem_read(build: ToolBuild) -> list[FunctionTool]:
     from chrys.service.tools.builtins.filesystem import FilesystemTools
 
@@ -212,8 +225,9 @@ def _create_filesystem_read(build: ToolBuild) -> list[FunctionTool]:
 def _create_filesystem_write(build: ToolBuild) -> list[FunctionTool]:
     from chrys.service.tools.builtins.filesystem import FilesystemTools
 
-    fs = FilesystemTools(build.runtime)
-    return [fs.write_file, fs.edit_file]
+    directory = build.session_dir if session_tmp_dir(build) else None
+    fs = FilesystemTools(build.runtime, session_dir=directory, session_id=build.session_id or "")
+    return fs.write_tools()
 
 
 def _create_search(build: ToolBuild) -> list[FunctionTool]:

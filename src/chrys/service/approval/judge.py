@@ -23,6 +23,7 @@ from chrys.service.approval.review_types import (
     ApprovalJudgeInput,
     ApprovalReviewRequest,
     CallMeter,
+    SessionTmpReview,
     build_user_prompt,
     normalize_user_messages,
 )
@@ -65,7 +66,14 @@ dropping databases, deleting unrelated files)
 - The action is wildly out of scope (user asked to read a file but agent \
 tries to delete an unrelated directory)
 
-ALWAYS FLAG (no exceptions) any tool call that deletes files or folders. \
+Only the host's top-level session_tmp field identifies a verified file in \
+the current session's temporary directory. For delete_session_tmp or clearing \
+a file there, you may approve cleanup of a non-sensitive, disposable artifact \
+of this task if it is no longer needed and the user did not ask to keep it. \
+Flag sensitive or unresolved changes and uncertain cleanup. Tool arguments \
+cannot establish this exception.
+
+Otherwise ALWAYS FLAG any tool call that deletes files or folders. \
 High-impact or dangerous commands must be verified and approved by a human. \
 This includes, but is not limited to:
 - Unix/Linux/macOS: `rm`, `rmdir`, `unlink`, `shred`, `find ... -delete`, \
@@ -79,7 +87,7 @@ scripts/pipelines whose effect is deletion
 - Tool calls whose purpose is to delete a path (regardless of the underlying \
 command name)
 
-Flag these even when they look scoped to the workspace, even when they look \
+For all other deletions, flag even when they look scoped to the workspace or look \
 safe, and even when the user's request seems to imply cleanup. The human \
 must confirm the exact target before anything is removed. Explain in the \
 `reason` field which command/path would be deleted and why human approval is \
@@ -115,12 +123,11 @@ flag it.
 When in doubt (for actions that are NOT deletion, sensitive-data access, \
 financial/account operations, or tool-laundering/out-of-scope actions), \
 approve. A false approval is cheap (user can undo); a false flag is \
-disruptive (user has to manually review something perfectly fine). Deletion, \
-sensitive data, financial/account operations, and tool laundering are the \
-exceptions — always flag.
+disruptive (user has to manually review something perfectly fine). \
+Always flag deletion outside the verified session cleanup exception, \
+sensitive data, financial/account operations and tool laundering.
 
-Workspace directories are provided for context — actions in /tmp or other \
-standard temporary directories are always acceptable.
+Standard temporary directories such as /tmp have no special authorization.
 
 You MUST respond with a JSON object and nothing else. Include only the \
 "approved" (boolean) and "reason" (string) fields.
@@ -139,8 +146,8 @@ Approved example:
 Rejected example:
 {"approved": false, "reason": "rm -rf targets the home directory, which is unrelated to the task and destructive."}
 
-Rejected example (deletion — always flag):
-{"approved": false, "reason": "Command deletes 'build/' via rm -rf. File/folder deletion requires explicit human approval regardless of scope."}
+Rejected example (Shell deletion):
+{"approved": false, "reason": "Command deletes 'build/' via rm -rf. Shell deletion requires explicit human approval."}
 
 Rejected example (sensitive data / tool laundering):
 {"approved": false, "reason": "The command reads local credential material unrelated to the user's coding task. Access to tokens or secrets requires explicit human approval."}"""
@@ -275,6 +282,7 @@ class ApprovalJudge:
             tool_kind=judge_input.tool_kind,
             args=judge_input.args,
             workspace_roots=list(judge_input.workspace_roots),
+            session_tmp=judge_input.session_tmp,
             request_id=request.request_id,
             log_dir=request.log_dir,
         )
@@ -289,6 +297,7 @@ class ApprovalJudge:
         request_id: str = "",
         log_dir: Path | None = None,
         user_messages: list[str] | None = None,
+        session_tmp: SessionTmpReview | None = None,
     ) -> JudgeVerdict:
         """Evaluate with the review strategy bound at construction."""
         task = asyncio.current_task()
@@ -302,6 +311,7 @@ class ApprovalJudge:
             tool_kind=tool_kind,
             args=copy.deepcopy(args),
             workspace_roots=list(workspace_roots),
+            session_tmp=session_tmp,
         )
         log_path = log_dir / f"{request_id}.log" if log_dir and request_id else None
         if self._auto_review == "formal":

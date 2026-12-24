@@ -1896,3 +1896,63 @@ async def test_copy_through_renamed_directory_keeps_original_dependency(tmp_path
     tracker.rollback_turns({1})
     assert out.read_bytes() == (b"unique" if edited else b"old")
     assert source.read_bytes() == (b"later" if edited else b"unique")
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+@pytest.mark.parametrize("linked", [False, True])
+async def test_rollback_distinguishes_session_tmp_by_directory_identity(tmp_path: Path, linked: bool) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    root = tmp_path / "session" / "tmp"
+    if linked:
+        archive = tmp_path / "archive"
+        archive.mkdir()
+        symlink_or_skip(root.parent, archive, target_is_directory=True)
+    root.mkdir(parents=True)
+    alternate = root.with_name("TMP")
+    alternate.mkdir(exist_ok=True)
+    scratch = alternate / "test.txt"
+    scratch.write_text("before")
+    ordinary = root / "ordinary.txt"
+    ordinary.write_text("before")
+    tracker = await _run_and_reopen(work, f'echo after > "{scratch}" && echo after > "{ordinary}" && touch project.txt')
+    tracker.rollback_turns({1})
+    assert not (work / "project.txt").exists()
+    assert ordinary.read_text().strip() == "after"
+    assert scratch.read_text().strip() == ("after" if root.samefile(alternate) else "before")
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX cp and mv")
+@pytest.mark.parametrize("command", ["cp", "mv"])
+@pytest.mark.parametrize("existing", [False, True])
+async def test_project_delivery_from_session_tmp_preserves_last_copy(
+    tmp_path: Path, command: str, existing: bool
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    source = tmp_path / "session" / "tmp" / "main" / "result.txt"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"deliverable")
+    target = work / "out.txt"
+    if existing:
+        target.write_bytes(b"prior")
+
+    tracker = await _run_and_reopen(work, f'{command} "{source}" out.txt')
+    plan = tracker.get_rollback_plan()
+    assert str(source) not in plan.paths
+    recovery = []
+    tracker.rollback_turns({1}, plan=plan, recovery_paths=recovery)
+    if command == "cp":
+        assert str(target) in plan.paths
+        assert source.read_bytes() == b"deliverable"
+        if existing:
+            assert target.read_bytes() == b"prior"
+        else:
+            assert not target.exists()
+    else:
+        # The skipped scratch source has no backup. Undo must preserve its only remaining copy.
+        assert not source.exists()
+        assert target.read_bytes() == b"deliverable"
+        if existing:
+            (directory,) = recovery
+            assert (Path(directory) / "0").read_bytes() == b"prior"

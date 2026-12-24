@@ -87,6 +87,7 @@ _WEB_SEARCHES = msg(
 )
 _FETCHES = msg("tui.tool_card.group.summary.fetches", fallback="{count} fetch", plural_fallback="{count} fetches")
 _EDITS = msg("tui.tool_card.group.summary.edits", fallback="{count} edit", plural_fallback="{count} edits")
+_DELETES = msg("tui.tool_card.group.summary.deletes", fallback="{count} deletion", plural_fallback="{count} deletions")
 _COMMANDS = msg("tui.tool_card.group.summary.commands", fallback="{count} command", plural_fallback="{count} commands")
 _SKILL_CALLS = msg(
     "tui.tool_card.group.summary.skill_calls", fallback="{count} skill call", plural_fallback="{count} skill calls"
@@ -112,6 +113,7 @@ _CATEGORIES: Final[tuple[tuple[str, MessageDef], ...]] = (
     ("web_search", _WEB_SEARCHES),
     ("fetch", _FETCHES),
     ("edit", _EDITS),
+    ("delete", _DELETES),
     ("command", _COMMANDS),
     ("skill", _SKILL_CALLS),
     ("mcp", _MCP_CALLS),
@@ -164,6 +166,9 @@ _FETCHED_PAGES = msg(
 _EDITED_FILES = msg(
     "tui.tool_card.group.action.edits", fallback="edited {count} file", plural_fallback="edited {count} files"
 )
+_DELETED_FILES = msg(
+    "tui.tool_card.group.action.deletes", fallback="deleted {count} file", plural_fallback="deleted {count} files"
+)
 _RAN_COMMANDS = msg(
     "tui.tool_card.group.action.commands", fallback="ran {count} command", plural_fallback="ran {count} commands"
 )
@@ -200,6 +205,7 @@ _ACTIONS: Final[tuple[MessageDef, ...]] = (
     _RAN_WEB_SEARCHES,
     _FETCHED_PAGES,
     _EDITED_FILES,
+    _DELETED_FILES,
     _RAN_COMMANDS,
     _USED_SKILLS,
     _MADE_MCP_CALLS,
@@ -240,8 +246,10 @@ def duration_words(localizer: Localizer, seconds: int) -> str:
     return render_str(localizer, words)
 
 
-def tool_category(tool_kind: str, hosted_family: str = "") -> str:
+def tool_category(tool_kind: str, hosted_family: str = "", *, tool_name: str = "") -> str:
     """The category a folded row counts a call under: a provider-hosted call by its family, others by kind."""
+    if not hosted_family and tool_kind == KIND_FILESYSTEM_WRITE and tool_name == "delete_session_tmp":
+        return "delete"
     return _CATEGORY_BY_HOSTED_FAMILY.get(hosted_family) or _CATEGORY_BY_KIND.get(tool_kind, "other")
 
 

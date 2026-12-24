@@ -664,7 +664,7 @@ def _tool_call_start(content: dict[str, object], replay_id: str, kind: str) -> a
     return start_tool_call(
         replay_id,
         name.replace("_", " ").strip() or "Tool call",
-        kind=acp_tool_kind(kind),
+        kind=acp_tool_kind(kind, name),
         status="in_progress",
         raw_input=_tool_args(content),
     )

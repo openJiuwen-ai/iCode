@@ -626,3 +626,16 @@ async def test_fork_omits_unreadable_learning_progress_and_allows_new_progress(t
     _save_progress(child, {"child-evidence"})
     assert _completed(child) == ["child-evidence"]
     assert _completed(progress) == ["parent-evidence"]
+
+
+async def test_fork_excludes_only_session_root_tmp(tmp_path: Path) -> None:
+    store = JsonFileStateStore(tmp_path)
+    await store.save_session("parent", {"messages": [Message("user", ["hi"])], "compressed_msgs": []})
+    parent = store.session_dir("parent")
+    for directory in (parent / "tmp", parent / "extra" / "tmp"):
+        directory.mkdir(parents=True)
+        (directory / "check").write_text("script", encoding="utf-8")
+    fork = store.session_dir(store.fork_session("parent"))
+    assert not (fork / "tmp").exists()
+    assert (fork / "extra" / "tmp" / "check").is_file()
+    assert (parent / "tmp" / "check").is_file()

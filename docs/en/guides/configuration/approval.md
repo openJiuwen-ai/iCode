@@ -18,7 +18,9 @@ Which tool calls require approval is determined by the agent profile's `approval
 >
 > **Manual mode does not prompt on every tool call.** Only calls that require approval open a dialog; safe read-only or auto-approved operations still run directly (see [Understand automatic approval and safety protections](#understand-automatic-approval-and-safety-protections)).
 
-In MANUAL and AUTO modes, built-in file writes or edits targeting paths outside the session's working directories always ask for human confirmation and display the resolved destination (BYPASS skips this check).
+In MANUAL and AUTO, you must confirm each write or edit that built-in file tools make outside your working directories, except in [the current session’s temporary folder](../daily-use/sessions.md#session-temporary-files). The dialog shows the resolved path. BYPASS skips this check.
+
+In that folder, the agent can create, edit or overwrite ordinary files without approval, even if you set file writes to `require`. Clearing or deleting a file still requires review. So do reads and writes involving sensitive data or existing files larger than 1 MiB. The usual rules apply to Shell commands and system temporary folders.
 
 ## Switch approval modes in the TUI
 

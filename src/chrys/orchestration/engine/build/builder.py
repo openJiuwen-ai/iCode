@@ -886,6 +886,7 @@ async def build_agent(
             workspace_section=True,
             tool_names=[*tool_names, *context_tool_names, *skill_tool_names],
             session_root=effective_session_dir,
+            session_tmp_dir=tool_packs.session_tmp_dir(tool_build, "main"),
             file_read_available=KIND_FILESYSTEM_READ in tool_kinds.values(),
             spill_quota=spill_quota,
             skill_catalog_provider=skills_provider.render_catalog_reminder if skills_provider else None,

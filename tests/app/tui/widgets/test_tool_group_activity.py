@@ -391,6 +391,7 @@ def test_loading_indicator_pause_and_resume_are_safe_before_mount() -> None:
     ("tool_name", "tool_kind", "args", "expected"),
     [
         ("edit_file", KIND_FILESYSTEM_WRITE, {"path": "notes.md"}, "Editing notes.md"),
+        ("delete_session_tmp", KIND_FILESYSTEM_WRITE, {"path": "notes.md"}, "Deleting notes.md"),
         ("grep", KIND_SEARCH, {"pattern": "TODO"}, "Searching for TODO"),
         ("glob", KIND_SEARCH, {"pattern": "*.py"}, "Finding *.py"),
         ("load_skill", KIND_SKILL, {"skill_name": "documents"}, "Loading skill documents"),

@@ -12,6 +12,7 @@ import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from chrys.foundation import guard
 from chrys.foundation.models.workspace import control_chars_as_spaces
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.platform.runtime_paths import normalize_path as _normalise_path
@@ -51,8 +52,10 @@ class RuntimeEnvSource:
         *,
         shell_tool_enabled: bool,
         workspace_section: bool = False,
+        session_tmp_dir: str | None = None,
     ) -> None:
         self._runtime = runtime
+        self._session_tmp_dir = session_tmp_dir
         self._shell_tool_enabled = shell_tool_enabled
         # Only the main agent reads its workspace here; a sub-agent gets no workspace
         # context, just the workspace folders it may work in, listed as working directories.
@@ -76,6 +79,21 @@ class RuntimeEnvSource:
             f"  Shell: {extra.name} {extra.version} ({extra.path})".rstrip() for extra in rt.platform.extra_shells
         )
         lines.extend(self._workspace_lines(rt))
+        if self._session_tmp_dir:
+            lines.append(
+                f"  Session temporary directory: {model_path(self._session_tmp_dir)}\n"
+                "  Save temporary scripts and intermediate files here with write_file and edit_file. "
+                "write_file creates missing directories. Keep deliverables in their requested location. "
+                "Use delete_session_tmp only for your own unneeded files."
+            )
+            if self._shell_tool_enabled and guard.current().active:
+                lines.append(
+                    "  Process sandbox active. Within session storage, Shell and scripts can read and run files "
+                    "here but cannot write here. If the session links outside session storage, the target's "
+                    "usual sandbox permissions apply. "
+                    "Keep scripts here even when their output goes elsewhere. Prefer stdout. For temporary data "
+                    "that must be written to disk, use a self-cleaning temporary directory for the data only."
+                )
         if self._shell_tool_enabled:
             lines.extend(_format_python_execution_paths_hint())
         working_dirs = () if self._workspace_section and rt.workspace_name else rt.working_dirs
