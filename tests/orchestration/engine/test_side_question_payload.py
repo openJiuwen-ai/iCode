@@ -91,7 +91,7 @@ async def _run_side_question(monkeypatch: pytest.MonkeyPatch, runtime_meta: Any)
     side = side_questions.SideQuestions(
         bus=SimpleNamespace(),
         session=session,
-        current=SimpleNamespace(),
+        current=SimpleNamespace(require_loaded=lambda: SimpleNamespace(plugin_admission=None)),
         permits=SimpleNamespace(),
         history=SimpleNamespace(),
         recorder=SimpleNamespace(),

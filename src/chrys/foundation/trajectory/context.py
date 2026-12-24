@@ -384,6 +384,9 @@ class ExchangeTrace:
             "started_at": self._started_at,
         }
         self._request_model = data.get("request_model")
+        # A client can explicitly mask the profile's default on a rejected request.
+        if self._request_model is None:
+            data.pop("request_model", None)
         self.context.sink.emit_soon(
             self.context.draft(
                 EventType.MODEL_EXCHANGE_STARTED,
@@ -447,9 +450,11 @@ class ExchangeTrace:
             "chunk_count": self._chunk_count,
             "stall_count": self._stall_count,
         }
-        if "response_model" not in data and self._request_model is not None:
-            # A response that named no model, or a failed one, is still the model the start marker
-            # asked (a per-request override, not the profile's): its tokens count under it.
+        # Never let the static profile overwrite the start marker's choice.
+        # Without a served model, usage is attributed to the requested one.
+        if self._request_model is None:
+            data.pop("request_model", None)
+        elif "response_model" not in data or "request_model" in data:
             data["request_model"] = self._request_model
         clock = measurement(MeasurementSource.MONOTONIC_CLOCK, method_version=1)
         provenance: dict[str, Mapping[str, Any]] = {"/payload/duration_ms": clock}

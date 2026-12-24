@@ -1,7 +1,7 @@
 # Simplified Chinese translations for Chrys.
 msgid ""
 msgstr ""
-"Project-Id-Version: Chrys 0.39.0\n"
+"Project-Id-Version: Chrys 0.41.0\n"
 "Report-Msgid-Bugs-To: \n"
 "POT-Creation-Date: 2026-01-01 00:00+0000\n"
 "PO-Revision-Date: 2026-01-01 00:00+0000\n"
@@ -12,7 +12,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Generated-By: Babel 2.19.0\n"
 
 #. English: Allowed once, but the approval could not be remembered. Check
 #. storage permissions or manage grants with icode approval.
@@ -147,6 +147,42 @@ msgstr "自动加载的记忆内容已在词元上限处截断。已加载 {load
 #: src/chrys/orchestration/engine/build/builder.py
 msgid "builder.protected_chat_options_stripped"
 msgstr "已移除受保护的 Chat 选项键：{keys}。这些键不能再在配置文件 YAML 中设置，因为它们会绕过上下文准入。该处不支持可复用提示词和配置文件固定的续接 ID；store: true 仅启用自动管理的 Responses 续接。"
+
+#. English: Skill '{target}' has conflicting disable-model-invocation keys;
+#. skipping skill.
+#. chrys-meta={"fingerprint":"8c3e21a393f012d3a81559e5df047ae95a031a3105c2e74e7588ab6b187660f3","multiline":false,"placeholders":["target"]}
+#: src/chrys/service/skills/adapter.py
+msgid "builder.skill_invalid_switch_conflict"
+msgstr "Skill '{target}' 存在冲突的 disable-model-invocation 字段，已跳过该 Skill。"
+
+#. English: Skill '{target}' ({source}) has an invalid disable-model-invocation
+#. value; treating as true (hidden from automatic matching, still invocable by
+#. name).
+#. chrys-meta={"fingerprint":"4cf7e256715ab5fd9e1bbda8369b614913c84aaceb2db599f6aeed8696971b20","multiline":false,"placeholders":["source","target"]}
+#: src/chrys/service/skills/adapter.py
+msgid "builder.skill_invalid_switch_file"
+msgstr "Skill '{target}'（{source}）的 disable-model-invocation 值无效，已按 true 处理（从自动匹配目录隐藏，仍可点名调用）。"
+
+#. English: Skill '{target}' failed to load — conflicting
+#. disable-model-invocation keys ({source}).
+#. chrys-meta={"fingerprint":"e10e153e2bd3f2ece18a39cac7919b0ea2cc372d81645c99b3b97d4adf07eecc","multiline":false,"placeholders":["source","target"]}
+#: src/chrys/service/skills/loader.py
+msgid "builder.skill_invalid_switch_file_conflict"
+msgstr "Skill '{target}'（{source}）加载失败：存在冲突的 disable-model-invocation 字段。"
+
+#. English: Skill '{target}' failed to load — malformed
+#. disable-model-invocation value ({source}).
+#. chrys-meta={"fingerprint":"d0c7e55e90afd0b2ee40632a4cc7ee01a7df295c5acdf0404037e358d81a7c46","multiline":false,"placeholders":["source","target"]}
+#: src/chrys/service/skills/loader.py
+msgid "builder.skill_invalid_switch_file_malformed"
+msgstr "Skill '{target}'（{source}）加载失败：disable-model-invocation 值格式错误，无法解析。"
+
+#. English: Skill '{target}' has an invalid disable-model-invocation value;
+#. treating as true (hidden from automatic matching, still invocable by name).
+#. chrys-meta={"fingerprint":"50aa06ddaee23b99a839062565946e7e4ad682a3fe5860ff39263ce78f609c51","multiline":false,"placeholders":["target"]}
+#: src/chrys/service/skills/adapter.py
+msgid "builder.skill_invalid_switch_managed"
+msgstr "Skill '{target}' 的 disable-model-invocation 值无效，已按 true 处理（从自动匹配目录隐藏，仍可点名调用）。"
 
 #. English: Agent {agent} starts without its web tools: {reason}
 #. chrys-meta={"fingerprint":"f46183a2ff19ece59e3ce3ca28c4b38e7d36a9ca513bff3f1ca3fbf018df26f8","multiline":false,"placeholders":["agent","reason"]}
@@ -491,12 +527,12 @@ msgstr "命令 {command} 已被停止，消息未发送。"
 msgid "coordinator.prompt_command_timed_out"
 msgstr "命令 {command} 未在 {seconds} 秒内结束，消息未发送。"
 
-#. English: A shortcut's prompt that runs commands is not added to a running
-#. task. Send it when the task ends.
-#. chrys-meta={"fingerprint":"a4bdba6881e2e4eb7237c33c9eb92ecbef013ffc6e130505364fbc2a298cb2cc","multiline":false,"placeholders":[]}
+#. English: This shortcut starts a new turn. Send it when the current task
+#. ends.
+#. chrys-meta={"fingerprint":"e9fca8667820c4f1dc611b4c50e11b44f4ab55d2ede5c7681b5e9b04b49b3bb8","multiline":false,"placeholders":[]}
 #: src/chrys/orchestration/engine/run/coordinator.py
 msgid "coordinator.prompt_shortcut_busy"
-msgstr "会运行命令的快捷指令提示词不会加入正在运行的任务，请等任务结束后再发送。"
+msgstr "这条快捷指令会开启新一轮对话。请等当前任务结束后再发送。"
 
 #. English: /{name} is not a shortcut in this working folder any more, so its
 #. commands did not run. Nothing was sent.
@@ -584,6 +620,13 @@ msgstr "未配置状态存储。"
 #: src/chrys/orchestration/engine/session_lifecycle.py
 msgid "engine.fork_turn_active"
 msgstr "轮次进行中无法派生会话。"
+
+#. English: The agent for new sessions is unavailable. Select another agent or
+#. enable it and reload.
+#. chrys-meta={"fingerprint":"ed8ac41347b18facfc1ba1e614c8ca0d83a3c40ab02cdd6c948e36f01d1184ee","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "engine.new_session_agent_unavailable"
+msgstr "新会话要使用的智能体不可用。请选择其他智能体，或启用该智能体后重新加载。"
 
 #. English: Start an Unspecified session to choose a working directory.
 #. chrys-meta={"fingerprint":"4781ccefdb90f537ceb12600751a746c110e556494fafc80358a3b92906f903e","multiline":false,"placeholders":[]}
@@ -1026,6 +1069,14 @@ msgstr "找不到请求的 Agent 配置 {profile}。会话恢复已停止。"
 msgid "restore.service_session_incompatible"
 msgstr "此会话保存时使用了 OpenAI Responses 服务会话。当前智能体/模型配置、工作区、服务地址或存储模式与其不兼容，{app} 将仅从本地历史继续。"
 
+#. English: This session has no saved context size for the OpenAI Responses
+#. conversation. {app} will use local history to calculate the space available
+#. for the next reply.
+#. chrys-meta={"fingerprint":"5f7d7e42753d96b65e5ae05e23e83224e3d9209413b4230c7b04a37ee799f8a3","multiline":false,"placeholders":["app"]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "restore.service_usage_unknown"
+msgstr "此会话未记录 OpenAI Responses 服务端已占用的上下文空间。{app} 将根据本地历史计算下一次回答的可用空间。"
+
 #. English: Cannot restore because the active session changed before
 #. installation.
 #. chrys-meta={"fingerprint":"20d28fe846ebe1e72479865204619f269fe570257a2b7822604ee70b087b7740","multiline":false,"placeholders":[]}
@@ -1112,6 +1163,12 @@ msgstr "选择器加载后对话已更改，撤回已取消。"
 msgid "rollback.detection_incomplete"
 msgstr "未能检测到撤回轮次中的全部文件变更。"
 
+#. English: over backup limit, partial scan/revert
+#. chrys-meta={"fingerprint":"2f5f524c2a0c8b0734401d484b264f82ff91d3f23d8f1268a8ad1407e0ce801e","multiline":false,"placeholders":[]}
+#: src/chrys/service/mutations/types.py
+msgid "rollback.exclusion.backup_limit"
+msgstr "超出备份限额，仅部分检测或恢复"
+
 #. English: backup missing or unreadable
 #. chrys-meta={"fingerprint":"8ef6089c079c092e2dab5e7efe19c8f62384f03a0d16fb17dddce8bb7d4c802e","multiline":false,"placeholders":[]}
 #: src/chrys/service/mutations/types.py
@@ -1130,11 +1187,11 @@ msgstr "内部和外部均有修改"
 msgid "rollback.exclusion.foreign"
 msgstr "已被另一会话更改"
 
-#. English: move source unrecoverable
-#. chrys-meta={"fingerprint":"4e8476059f2019606105c04ddc5a46ce6291066bc23c747e8f959ece6d1c54fb","multiline":false,"placeholders":[]}
+#. English: to avoid losing files
+#. chrys-meta={"fingerprint":"07488f90577f10e9e6a967ce04027138fbcb40e432f6a2f45d08caa4d88475be","multiline":false,"placeholders":[]}
 #: src/chrys/service/mutations/types.py
 msgid "rollback.exclusion.move_poisoned"
-msgstr "移动源无法恢复"
+msgstr "以免丢失文件"
 
 #. English: changed by another session since
 #. chrys-meta={"fingerprint":"dd6c1cc6799b6770b44405e1f4f62daf064b96c8bdf4231bd915cb64bdbd9c80","multiline":false,"placeholders":[]}
@@ -1153,6 +1210,12 @@ msgstr "{path}（{reason}）"
 #: src/chrys/service/mutations/types.py
 msgid "rollback.exclusion.unrestorable"
 msgstr "无可恢复的备份"
+
+#. English: cannot verify that undoing this change is safe
+#. chrys-meta={"fingerprint":"b05bcf2329fa0c54aea8a8f2d4a3b548f5beb2aa160d128440b11dd17a850954","multiline":false,"placeholders":[]}
+#: src/chrys/service/mutations/types.py
+msgid "rollback.exclusion.unverified_content"
+msgstr "无法确认能否安全撤销"
 
 #. English: File restoration results: {detail}
 #. chrys-meta={"fingerprint":"a0a3d14c40179d2389efdaf41e774be2108ba72553762744dfe024941975835c","multiline":true,"placeholders":["detail"]}
@@ -1218,6 +1281,12 @@ msgstr "文件还原结果未知。请检查工作文件。"
 msgid "rollback.result.already_matched"
 msgstr "{matched_count} 个已匹配"
 
+#. English: File was edited later, keeping current content
+#. chrys-meta={"fingerprint":"553a720d3c9358bcef258371057b1d9e691d04b7220ed78fb790b1b9be1ae43f","multiline":false,"placeholders":[]}
+#: src/chrys/service/mutations/types.py
+msgid "rollback.result.edited_later"
+msgstr "文件后来被改写，已保留当前内容"
+
 #. English: error
 #. chrys-meta={"fingerprint":"ef063f36525f2aee40bd79716475b9f33e4e3193143fd168e277f29d606e40ad","multiline":false,"placeholders":[]}
 #: src/chrys/service/mutations/types.py
@@ -1242,7 +1311,7 @@ msgstr "失败：{preview}{suffix}"
 #: src/chrys/service/mutations/types.py
 msgid "rollback.result.files_excluded"
 msgid_plural "rollback.result.files_excluded#plural"
-msgstr[0] "{count} 个文件已从还原中排除：{preview}{suffix}"
+msgstr[0] "已排除 {count} 个路径：{preview}{suffix}"
 
 #. English: {count} file restored
 #. English-plural: {count} files restored
@@ -1257,6 +1326,27 @@ msgstr[0] "已还原 {count} 个文件"
 #: src/chrys/service/mutations/types.py
 msgid "rollback.result.more_suffix"
 msgstr "（另有 {extra_count} 个）"
+
+#. English: Could not create or verify recovery copies; these files were not
+#. modified: {error}
+#. chrys-meta={"fingerprint":"37f12ba5c6f06b8f1f6bcba35950f8a03ef6a66d974e9dae0d4bd6be48596ad1","multiline":false,"placeholders":["error"]}
+#: src/chrys/service/mutations/types.py
+msgid "rollback.result.recovery_failed"
+msgstr "无法创建或校验恢复副本，未修改这组文件：{error}"
+
+#. English: Rollback recovery files remain in {path}, so check index.json
+#. against the original paths.
+#. chrys-meta={"fingerprint":"40c77f84b4ec78c78be56871222ce159a4cf8446c969dc1e16075243604853fc","multiline":false,"placeholders":["path"]}
+#: src/chrys/service/mutations/types.py
+msgid "rollback.result.recovery_retained"
+msgstr "回滚恢复文件保留在 {path}，请对照 index.json 核对原路径。"
+
+#. English: Kept to avoid deleting the only copy because the original was not
+#. restored
+#. chrys-meta={"fingerprint":"cb1ce16bf1a6c9194ff1aa195d6000f2cbfd80b729584f21bf8b866de79a711e","multiline":false,"placeholders":[]}
+#: src/chrys/service/mutations/types.py
+msgid "rollback.result.source_not_restored"
+msgstr "因原路径未恢复，已保留目标以免删除唯一副本"
 
 #. English: Discard cancelled because the workspace or runtime changed after
 #. the picker was loaded.
@@ -1501,13 +1591,6 @@ msgstr "允许直接修改 Git 仓库内的文件"
 #: src/chrys/foundation/config/settings.py
 msgid "settings.approval.auto_review.label"
 msgstr "自动审查策略"
-
-#. English: Suggest rules every N saved main replies (0 = off, activate
-#. manually)
-#. chrys-meta={"fingerprint":"43ddc06ee0646ed1741eecb7a84ce99dcb89f23317c066cb3dffef83ab658c1a","multiline":false,"placeholders":[]}
-#: src/chrys/foundation/config/settings.py
-msgid "settings.approval.baseline_learning_interval_replies.label"
-msgstr "每 N 次成功保存主智能体回复后建议规则（0 关闭，须手动激活）"
 
 #. English: Default approval mode
 #. chrys-meta={"fingerprint":"c8e65280cb85901d51d8d710a52c18865fd88c7247b342d14df96d915ed2b0fa","multiline":false,"placeholders":[]}
@@ -2199,12 +2282,11 @@ msgstr "文件变更通知条目数"
 msgid "settings.workspace.mru_max_entries.label"
 msgstr "保留的最近工作目录数"
 
-#. English: {var} is invalid for httpx and was ignored ({value}). Remove or fix
-#. this environment value.
-#. chrys-meta={"fingerprint":"fa5d2528293a58608be0b69bd450b86f89d0afdab3b2cd20e47b1d2c03c721fd","multiline":false,"placeholders":["value","var"]}
+#. English: Ignored invalid entries in {var} ({value}).
+#. chrys-meta={"fingerprint":"6b481f1b71db80a1079e233cd7d6e2795ff7f64dbe045336321af32d5a3c734e","multiline":false,"placeholders":["value","var"]}
 #: src/chrys/orchestration/startup.py
 msgid "startup.invalid_no_proxy_env"
-msgstr "环境变量 {var} 的值对 httpx 无效，已忽略（{value}）。请移除或修正该环境变量。"
+msgstr "已忽略 {var} 中的无效条目（{value}）。"
 
 #. English: {var} is not a proxy address {app} can use and was ignored
 #. ({value}). Use an http://, https://, socks5:// or socks5h:// address, or
@@ -2860,13 +2942,14 @@ msgstr "+ 添加文件夹"
 msgid "tui.agent_config.memory.current_path"
 msgstr "当前：{path}{note}"
 
-#. English: Pre-load reference content into the agent's system prompt at
-#. session start. Files and folders can be absolute or relative to the working
-#. directory. Only .md and .txt files. Combined cap: 35,000 tokens.
-#. chrys-meta={"fingerprint":"17ca8e90d3648bfd171cdb535499db1d0a8b0b325a7c786707fa5be635e4ab5c","multiline":false,"placeholders":[]}
+#. English: When the agent loads, it reads the configured memory files and
+#. folders. Only .md and .txt files are supported. Paths may be absolute or
+#. relative to the working directory, with a combined limit of 35,000 estimated
+#. tokens. Loaded text is saved in local session history.
+#. chrys-meta={"fingerprint":"03c7000490c9f5bb64d8e05bbbba3cecf0a50044f351503acffd5b0bff370e26","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/memory.py
 msgid "tui.agent_config.memory.description"
-msgstr "在会话开始时将参考内容预加载到智能体的系统提示词中。文件和文件夹可使用绝对路径或相对工作目录的路径。仅支持 .md 和 .txt 文件。总上限：35,000 个词元。"
+msgstr "智能体加载时会读取配置的记忆文件和文件夹，仅支持 .md 和 .txt，支持绝对路径和相对工作目录路径，所有文件合计上限为 35,000 个词元（估算）。已加载的正文会保存在本地会话历史中。"
 
 #. English: No memory files configured
 #. chrys-meta={"fingerprint":"46bbde694c685f3ec72e667bc0163f1cb9e67832d2ebc7a3a130b4e32d7a1c8f","multiline":false,"placeholders":[]}
@@ -5894,6 +5977,13 @@ msgstr "💛 {name} 慢慢眨了眨眼。这就是答应的意思。"
 msgid "tui.buddy.reply.hums"
 msgstr "💛 {name} 轻轻哼了两声，又继续盯着你的光标。"
 
+#. English: Buddy uses stock replies with plugin models. Set model.role.buddy
+#. to a non-plugin model for generated replies.
+#. chrys-meta={"fingerprint":"386ee02ae1c45cf3d98cf29e7eabf8cf3e24af65bec71fcfee8adcb31e009ae1","multiline":false,"placeholders":[]}
+#: src/chrys/app/features/buddy/replies.py
+msgid "tui.buddy.reply.native_model"
+msgstr "使用插件模型时，Buddy 只会给出预设回复。将 model.role.buddy 设为原生模型即可生成回复。"
+
 #. English: 💛 {name} scoots a little closer to the keyboard.
 #. chrys-meta={"fingerprint":"4582d0ebb006791a3b77458bacd467b504fbeb7baa9a7a5a2573755eb2c68f30","multiline":false,"placeholders":["name"]}
 #: src/chrys/app/features/buddy/replies.py
@@ -6418,6 +6508,12 @@ msgstr "配置模型提供商和设置"
 #: src/chrys/app/tui/screens/main/commands.py
 msgid "tui.commands.description.new"
 msgstr "开始新会话"
+
+#. English: Inspect plugins, preview changes and run confirmed tests
+#. chrys-meta={"fingerprint":"c00b9068e1c153156b635b28f26e604aee68def6e19df7a2fcf20b7bc1719947","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/commands.py
+msgid "tui.commands.description.plugins"
+msgstr "查看插件、预览变更并执行已确认的验证"
 
 #. English: Set or clear a custom session title
 #. chrys-meta={"fingerprint":"ce608ff632e8e9ccf20d24eb8c1f229e44e14e668a53fd4fa8f5e3619e937c61","multiline":false,"placeholders":[]}
@@ -7246,6 +7342,28 @@ msgstr "全部轮次"
 msgid "tui.diff_quote.source.turn"
 msgstr "第 {turn} 轮"
 
+#. English: Nothing was copied or cut because expanding the selected tags
+#. exceeds {editor_limit} characters. Select smaller sections instead.
+#. chrys-meta={"fingerprint":"86dc02aa3267a3f8b95fe2034bde53d1abe56e6cc46dbf45e24cbc1c399a75fd","multiline":false,"placeholders":["editor_limit"]}
+#: src/chrys/app/tui/widgets/chrome/draft_text_area.py
+msgid "tui.draft.copy_character_limit"
+msgstr "未执行复制或剪切，展开选中标签后超过 {editor_limit} 字符，请分小段选中后再操作。"
+
+#. English: Nothing was copied or cut because expanding the selected tags
+#. exceeds the 64 KiB terminal clipboard limit. Select smaller sections
+#. instead.
+#. chrys-meta={"fingerprint":"ae0a5c81d2ca2967f3f1131ab69df77530c61cf5d705a1f26bea11d6983a2a94","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chrome/draft_text_area.py
+msgid "tui.draft.copy_terminal_limit"
+msgstr "未执行复制或剪切，展开选中标签后超过 64 KiB 终端剪贴板上限，请分小段选中后再操作。"
+
+#. English: Nothing was cut because expanding the selected tags exceeds the
+#. {limit}-token paste limit. Cut smaller sections instead.
+#. chrys-meta={"fingerprint":"1a745556a620cfe140bae4651933454befc6b1dfcc490fc3580bfd53fef536a1","multiline":false,"placeholders":["limit"]}
+#: src/chrys/app/tui/widgets/chrome/draft_text_area.py
+msgid "tui.draft.cut_token_limit"
+msgstr "未执行剪切，展开选中标签后超过 {limit} token 粘贴上限，请分小段选中后再剪切。"
+
 #. English: Image #{number}
 #. chrys-meta={"fingerprint":"3ccbb7b3b7d5a3d2972da8c90ec05727248326e41d0ee0adaccd7b067e9a725a","multiline":false,"placeholders":["number"]}
 #: src/chrys/app/tui/widgets/chrome/draft_text_area.py
@@ -7276,6 +7394,13 @@ msgstr "引用 #{number}"
 #: src/chrys/app/tui/widgets/chrome/draft_text_area.py
 msgid "tui.draft.quote_truncated"
 msgstr "引用内容已截断：{original_tokens} 个词元超出 {limit} 个词元的限制。"
+
+#. English: Saved expanded text to the in-app clipboard. System clipboard
+#. updates over SSH cannot be confirmed.
+#. chrys-meta={"fingerprint":"d0611c10f0a6ae4f923aad17a5304a38969a3666eaa6ca19e1fb8a4cab100840","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chrome/draft_text_area.py
+msgid "tui.draft.ssh_copy_unconfirmed"
+msgstr "原文已存入应用剪贴板；SSH 下无法确认客户端系统剪贴板是否写入。"
 
 #. English: Quote truncated
 #. chrys-meta={"fingerprint":"9adcd7f5619aa9dc45e7b13ecb488579a469299c4ab4f9008fb94fdfb7c0e103","multiline":false,"placeholders":[]}
@@ -9286,6 +9411,16 @@ msgstr "此命令不接受其他选项。"
 #: src/chrys/app/tui/screens/main/commands.py
 msgid "tui.man.options.supports_subcommands"
 msgstr "此命令支持子命令。"
+
+#. English: Use /plugins to list plugins or /plugins show <id> for settings and
+#. bindings. Use /plugins install <source> --scope workdir for this folder or
+#. --scope user for all folders. Changes require confirmation. /plugins test
+#. <id> <component> asks separately before connecting to MCP or loading a
+#. workflow.
+#. chrys-meta={"fingerprint":"7fdbc6a555507858c13fb710b1dd07ca2acb88f772b7b50bc40a7c8ca7c2739f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/commands.py
+msgid "tui.man.plugins.body"
+msgstr "用 /plugins 列出插件，用 /plugins show <id> 查看设置和绑定。用 /plugins install <source> --scope workdir 为当前目录安装，或用 --scope user 全局安装。变更需确认。/plugins test <id> <component> 会在连接 MCP 或加载工作流前单独请求确认。"
 
 #. English: Read settings, agent profiles, model profiles, hooks, themes and
 #. prompt shortcuts from disk, reconnect MCP servers, then rebuild the current
@@ -11338,6 +11473,379 @@ msgstr "第 {page} 页，共 {pages} 页"
 msgid "tui.page_navigator.previous"
 msgstr "上一页"
 
+#. English: Active
+#. chrys-meta={"fingerprint":"de565b5530e089bbed4a7b0ae6e6a24401dce2d15f3110b69cc86bd39b5b97a6","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.active"
+msgstr "已启用"
+
+#. English: Apply plugin changes?
+#. chrys-meta={"fingerprint":"d3a6e52081c400ae32fba505cab52ac7f3ca113c56e08da8f1a127b09cf512b9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.plugins.apply"
+msgstr "应用插件变更？"
+
+#. English: Attachments
+#. chrys-meta={"fingerprint":"d330ed5f16e94560a45df8b6ae2167595d43d84529933114a3566af841d94e3e","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.attachments"
+msgstr "挂载"
+
+#. English: Blocked
+#. chrys-meta={"fingerprint":"9bfbf440a2a52b053cbb3d4154fb54a906344856fe36863889c1cbaaadb7ef76","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.blocked"
+msgstr "不可用"
+
+#. English: Bound components
+#. chrys-meta={"fingerprint":"82c668805e23ad681a5fec5bc9eb2ef59071a7c73e088f1adf09a07e45fd144a","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.bound"
+msgstr "绑定组件"
+
+#. English: Command
+#. chrys-meta={"fingerprint":"180cbf26608709f9462f7e642540ea644be7a0bb5a78f5cfcc24eaadd9ff1a62","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.command"
+msgstr "启动命令"
+
+#. English: Components
+#. chrys-meta={"fingerprint":"2f9b1c814fc83b2490c9cba1b7cd65d8042b5356f93c7194a68aab717a590d83","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.components"
+msgstr "组件"
+
+#. English: Configure
+#. chrys-meta={"fingerprint":"8795f73c2b355641c5fdc66bf3e7dce65fb638ff128a11d37c43cddd0a6715fc","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.configure"
+msgstr "配置"
+
+#. English: Used by
+#. chrys-meta={"fingerprint":"280c83570e417174a7c21219a18d67325c93fe7c6ed9a230c5d6730229ab9bfb","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.consumer"
+msgstr "使用方"
+
+#. English: Damaged
+#. chrys-meta={"fingerprint":"8416cc86697237f71da15909b6dff41f5a16e01ee4738106a281c98502f78989","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.corrupted"
+msgstr "已损坏"
+
+#. English: Credential variables
+#. chrys-meta={"fingerprint":"2fdd206b621452d477b2be155d5d183183d0edeeafc9d83102d63f87be81d95f","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.credentials"
+msgstr "凭据环境变量"
+
+#. English: Dependencies
+#. chrys-meta={"fingerprint":"26d568bbdf2e107744e5bbf3f479ab13b7dd6dedf08986ebabc94efd778cf812","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.depends"
+msgstr "依赖组件"
+
+#. English: Disable
+#. chrys-meta={"fingerprint":"b92f2788548850e57a25041b4c2164c5b78be0533a802e8e615569244ade8f30","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.disable"
+msgstr "停用"
+
+#. English: Changes saved
+#. chrys-meta={"fingerprint":"235f24b8c0f5461c72a250d95e5ebec12e62913972c6f4a97caa59bf3caf1ba7","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.done"
+msgstr "变更已保存"
+
+#. English: No plugins in this scope.
+#. chrys-meta={"fingerprint":"9baff80a3d21d322ca4a4f2e931f131d430ac9d909c9f7372c34decf50cd29ea","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.empty"
+msgstr "此范围内暂无插件。"
+
+#. English: Enable
+#. chrys-meta={"fingerprint":"a90a03b01e5e335effcdd4435035b638db7756a7a36489d8a5d87ed9ebbc82f4","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.enable"
+msgstr "启用"
+
+#. English: Enabled components
+#. chrys-meta={"fingerprint":"5df638ce0d7dbf4c6e6acf46bae50aab4cf8cfc8085705a4fbac428735ade37a","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.enabled"
+msgstr "启用的组件"
+
+#. English: Endpoint
+#. chrys-meta={"fingerprint":"5d0e919c276a8493510164f70a534ac5368b7c24ad10f912e380a26ada7a4fad","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.endpoint"
+msgstr "服务地址"
+
+#. English: Runs in the host process
+#. chrys-meta={"fingerprint":"8858e6642dad97269ee2d3c6ecc794d5ca775bf1dd42bb973f920cece3e7ad85","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.extension"
+msgstr "在宿主进程中运行"
+
+#. English: Current source
+#. chrys-meta={"fingerprint":"25361e447896c801870d1b59038c6fde69738c6161a1006ce89ff07b6dae3898","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.from"
+msgstr "当前来源"
+
+#. English: All working directories
+#. chrys-meta={"fingerprint":"2b3c1b0da130053a5af347ea79d20606d8aed82475a2399d26ad3dcf8a1449a3","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.global_scope"
+msgstr "全局"
+
+#. English: New authorizations
+#. chrys-meta={"fingerprint":"a082410c2c0699dcd3ef40ecb0f434304a6990cfcf926bcb94b03c8bbb41839c","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.grant"
+msgstr "授予权限（项）"
+
+#. English: Hidden attachments
+#. chrys-meta={"fingerprint":"de28db277728e25b72ecaf2c52df694db7a27d6f66dbadae235ebbaf70be9957","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.hidden"
+msgstr "隐藏的挂载"
+
+#. English: Hooks
+#. chrys-meta={"fingerprint":"bc590033958e925397df73037927d0966b3d6b872ec389277b25224deed0ebd3","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.hooks"
+msgstr "钩子"
+
+#. English: Inactive
+#. chrys-meta={"fingerprint":"152d9723cbfedde8c35d9d7e36ce2fcd14b06e6b30671cf881bfe667ca263fda","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.inactive"
+msgstr "未启用"
+
+#. English: This directory will use the global installation again.
+#. chrys-meta={"fingerprint":"48cedf6ec1f64100c97fcf59d183586b0e7d19180d28c7c4d49cd37540c33bb0","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.inherit"
+msgstr "此目录将恢复使用全局安装。"
+
+#. English: Inputs
+#. chrys-meta={"fingerprint":"fd3a3911500f301fd3ced50eceb776d1cdba80cb794015a06f2eb6cff49cb5bf","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.inputs"
+msgstr "输入"
+
+#. English: Install
+#. chrys-meta={"fingerprint":"f88f9b45265810fbddee9268fa9d017311e4021f3080eae331fa0fa4a9ec3d3d","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.install"
+msgstr "安装"
+
+#. English: Installed here
+#. chrys-meta={"fingerprint":"4ded89cce0e23b0a89b8af69a48186a8d70222c97c83e6cffeef35992dde0dcd","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.installed"
+msgstr "本目录安装"
+
+#. English: Interpreter
+#. chrys-meta={"fingerprint":"05c1940549f31b1e9a616991cb358138da7aa691ab889196fdafe379ff77645c","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.interpreter"
+msgstr "解释器"
+
+#. English: Takes effect on the next turn or reload.
+#. chrys-meta={"fingerprint":"8c0fb32fd1b410bf719c921e2c7bec8934eaa87803ae70eb0397a6f91118ef41","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.later"
+msgstr "下一轮对话或重新加载后生效。"
+
+#. English: Workflow loaded
+#. chrys-meta={"fingerprint":"403c7f8c128b61df3202b7528ae0ae6411a107495169c2f235194a0efc1c3039","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.loaded"
+msgstr "工作流已加载"
+
+#. English: This directory will block the global plugin.
+#. chrys-meta={"fingerprint":"9736eee0e0252b2570cbfc1a6189bede9d17b2a515d6e434995178cf0c22f644","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.mask"
+msgstr "此目录将屏蔽全局插件。"
+
+#. English: Hidden here
+#. chrys-meta={"fingerprint":"eb1655b4a3d76473cf01dc98a661559b915ed78ccc4be9e9c0114a693bc7baff","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.masked"
+msgstr "本目录已屏蔽"
+
+#. English: Model
+#. chrys-meta={"fingerprint":"c820b93516ff203603ed60a227ea14ad662f6ca472bb143e0987a574f55d0eba","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.model"
+msgstr "模型"
+
+#. English: No changes are needed.
+#. chrys-meta={"fingerprint":"bba3b8541b72b25d3cb2eafc2a20ebaef56b9d53787ec1af3f650754bfdeb4cd","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.no_changes"
+msgstr "无需变更。"
+
+#. English: Nodes
+#. chrys-meta={"fingerprint":"3bf9e0595c130fafb8dd6ed79db827e0a6c4ba00f77866f05831b48566870511","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.nodes"
+msgstr "节点"
+
+#. English: Settings take effect when the plugin is enabled.
+#. chrys-meta={"fingerprint":"5bc7e9bb56e218a404b6a18f8f11edae8ddf047c48845f9c9088b5a055a9aae7","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.pending"
+msgstr "设置将在启用插件后生效。"
+
+#. English: Preview only. Nothing has been installed.
+#. chrys-meta={"fingerprint":"ffde09ebf22dbbfd74bb0cfb93a2505dd61ad306f81c24aba719f5908dd16d89","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.preview_only"
+msgstr "仅供预览，未执行安装。"
+
+#. English: Available to other plugins
+#. chrys-meta={"fingerprint":"8ff314ba976a85dd21af60d52023ccd695d79827f4a3163d433035b9ccc35612","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.public"
+msgstr "可供其他插件使用"
+
+#. English: Read access
+#. chrys-meta={"fingerprint":"424cffb31806c8f93914d932c04f5a4239d94f73edaab8ec966e1abc2bb2778c","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.read"
+msgstr "可读目录"
+
+#. English: Remove
+#. chrys-meta={"fingerprint":"5ab83d83e77d1fd96ebcc0b0ecc9ce26afa1a54d844f2763f4d3e8f8a8903075","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.remove"
+msgstr "移除"
+
+#. English: Replaces the installation or overrides in this directory.
+#. chrys-meta={"fingerprint":"fa7ccd37f9b70e2ccf5451275d45e21e18a049d58fcd3c13596a4aea73ff4045","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.replace"
+msgstr "将替换此目录的安装或覆盖设置。"
+
+#. English: Revoked authorizations
+#. chrys-meta={"fingerprint":"ebdd8c321bed0bc22894fdb51afbc3cdb07adacb8c7c2a4648f4833d1ec4e656","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.revoke"
+msgstr "撤销权限（项）"
+
+#. English: Roll back
+#. chrys-meta={"fingerprint":"eb231f2fa58bd3043b09574cd323a88c5b05f2612335ad0dc0c588403ac99a32","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.rollback"
+msgstr "回滚"
+
+#. English: Applies to
+#. chrys-meta={"fingerprint":"7d20829560373fb3d1d89f2ef4eef3654c3f15b284b0c53a912602e57a36a248","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.scope"
+msgstr "生效范围"
+
+#. English: Share one instance in this chat
+#. chrys-meta={"fingerprint":"028b9596c5f09754b908ea92b318a1984b54299c70388180ba2f8f4a34b1a5a0","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.session_shared"
+msgstr "在同一聊天中共用一个实例"
+
+#. English: Settings
+#. chrys-meta={"fingerprint":"794bd89198036b3c90e32bf50e53ce88b6a35addcd9b6f537e1d1fb9a161d83e","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.settings"
+msgstr "设置"
+
+#. English: Source
+#. chrys-meta={"fingerprint":"8a23381b73255be7becb386ff5bf8b4846f3fcba4f6d5404413d16d72d5ed687","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.source"
+msgstr "来源"
+
+#. English: Run this plugin test once?
+#. chrys-meta={"fingerprint":"a87d20f8c3e48eb5a14b72cf4071dd64861585b148062e8252be16eaf8bd53e2","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.plugins.test"
+msgstr "执行一次插件验证？"
+
+#. English: Loads the module and runs its top-level code once. No nodes run and
+#. no trust decision is saved.
+#. chrys-meta={"fingerprint":"dcd398f2c50f94f98b73e35ac53a3db7db5d48bcf253fd6197d58837ae81fa81","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.test_load"
+msgstr "将加载模块并执行一次顶层代码，不运行节点，也不保存信任记录。"
+
+#. English: Connects once to list tools. No tools will be called.
+#. chrys-meta={"fingerprint":"b2690c4087efea384dacf802c3a968f434b32bf980ce6803be809caa678624ec","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.test_tools"
+msgstr "仅连接一次以获取工具列表，不调用工具。"
+
+#. English: Applied at
+#. chrys-meta={"fingerprint":"232133b72e7e2a01db0b3b814169dc0b7c88d5dad0b996f46cce9d0cbc6a26cb","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.time"
+msgstr "应用时间"
+
+#. English: Plugins
+#. chrys-meta={"fingerprint":"aa084dee0e997c4fdd32b398d9102b41f752c61b573484f93b61c740175b48a0","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.plugins.title"
+msgstr "插件"
+
+#. English: Available tools
+#. chrys-meta={"fingerprint":"bd3b1e30a85e56b17bcac900a32efe71dff7fe515d45c4f36f5f93316380e2c1","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.tools"
+msgstr "可用工具"
+
+#. English: Git ref
+#. chrys-meta={"fingerprint":"077e31b010d5be73be17ee368ed9b515eedaef5d3e00232743fc200a26aab21d","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.tracking"
+msgstr "跟踪分支或标签"
+
+#. English: Unavailable
+#. chrys-meta={"fingerprint":"02a7b5f1aa8359bc94a15b22d5a8919c8cbcdfd03bd97ad78c3f62d3190c8d0d","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.unavailable"
+msgstr "不可用"
+
+#. English: Uninstall
+#. chrys-meta={"fingerprint":"2b3022065d3761897b569909fdf3245b33405c1ff99401359f13e0e97eeb8997","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.uninstall"
+msgstr "卸载"
+
+#. English: Update
+#. chrys-meta={"fingerprint":"d292d89dbd8eb8346dcb4554a1f687882b79a8438a77d92885aa55b2cf969741","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.update"
+msgstr "更新"
+
+#. English: This extension can call the current model.
+#. chrys-meta={"fingerprint":"973b3037c29da91fbe89933368e8a84b27ad0192c13705e36a730543a7bae510","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.uses_model"
+msgstr "此扩展可调用当前模型。"
+
+#. English: Working directory
+#. chrys-meta={"fingerprint":"346d3f271ad750bbf4adb1c857d83e23c6d3deadb9759af7c530d0a5df1f4633","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.workdir"
+msgstr "工作目录"
+
+#. English: Write access
+#. chrys-meta={"fingerprint":"158e49db13e43939798596ba601a574d7ea1a0cafb2bd0215b347617859a8ce8","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.write"
+msgstr "可写目录"
+
 #. English: Add and Save
 #. chrys-meta={"fingerprint":"0e3c287cdfdcc38b1350911647fbf3c00f713b8864bb944c687ab90fcb78ecaa","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/prompt_cache.py
@@ -11390,12 +11898,12 @@ msgstr "没有找到配置的智能体 {name}，改用当前的智能体 {curren
 msgid "tui.prompt_card.busy"
 msgstr "请等当前任务结束后再发送，或点“✕ 不切换”，作为普通消息插入当前任务。"
 
-#. English: This prompt runs commands when sent: send it when the current task
+#. English: This shortcut starts a new turn. Send it when the current task
 #. ends.
-#. chrys-meta={"fingerprint":"07e0ae826c7e76fd10c897e05f307cda2da8e20868f68bac4802edb567cb58ac","multiline":false,"placeholders":[]}
+#. chrys-meta={"fingerprint":"e9fca8667820c4f1dc611b4c50e11b44f4ab55d2ede5c7681b5e9b04b49b3bb8","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/prompt_card.py
 msgid "tui.prompt_card.busy_commands"
-msgstr "这条提示词发送时会运行命令，请等当前任务结束后再发送。"
+msgstr "这条快捷指令会开启新一轮对话。请等当前任务结束后再发送。"
 
 #. English: {count} command in the input runs when sent
 #. English-plural: {count} commands in the input run when sent
@@ -11411,12 +11919,11 @@ msgstr[0] "发送时运行输入栏中的 {count} 条命令"
 msgid "tui.prompt_card.commands"
 msgstr "命令"
 
-#. English: Continue sends a note as typed. Press Enter to send this prompt as
-#. a new message.
-#. chrys-meta={"fingerprint":"f636537c02b3e25cae96bda995d9f18d8bf73eb2051e745ca710e61b16eb48e1","multiline":false,"placeholders":[]}
+#. English: Continue only sends notes. Press Enter to submit this draft.
+#. chrys-meta={"fingerprint":"f810d157f7886122b1cbd399d74422d44aa8e73513cfad6f5b7e3b9f1d9cb14f","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/prompt_card.py
 msgid "tui.prompt_card.continue_is_a_note"
-msgstr "“继续”会把输入内容作为备注原样发送。按 Enter 将这条提示词作为新消息发送。"
+msgstr "“继续”仅用于发送备注。请按 Enter 提交当前草稿。"
 
 #. English: Don't switch
 #. chrys-meta={"fingerprint":"847b06d0be60dcf8eb4116c16813b11069a7a0353c2de2f7f743e42709fe2c80","multiline":false,"placeholders":[]}
@@ -11473,6 +11980,12 @@ msgstr "参数{position}"
 msgid "tui.prompt_shortcuts.hint.arguments"
 msgstr "参数"
 
+#. English: Could not expand the shortcut safely. The draft was left unchanged.
+#. chrys-meta={"fingerprint":"fd3c9d84801ca6834f9ec14d7397035d33a6ddc5ec166a1dff0bf6dec68bd82d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/suggestions.py
+msgid "tui.prompt_shortcuts.invalid_references"
+msgstr "无法安全展开该快捷指令，草稿保持不变。"
+
 #. English: Prompt shortcuts are still being read; press Enter again in a
 #. moment.
 #. chrys-meta={"fingerprint":"ba10880757a86351d6a3d61fa3ee82b88ded7660b9aa1bba92dd129582a40a83","multiline":false,"placeholders":[]}
@@ -11485,6 +11998,13 @@ msgstr "快捷指令还在读取中，请稍后再按一次 Enter。"
 #: src/chrys/app/tui/screens/main/screen.py
 msgid "tui.prompt_shortcuts.loading_tab"
 msgstr "快捷指令还在读取中，请稍后再按一次 Tab。"
+
+#. English: The current agent is missing tools required by this shortcut:
+#. {tools}
+#. chrys-meta={"fingerprint":"c6a5f9e76e76e8701b3ab75dd3a65e60d297ae28e419deea0077a91fdf4c03d0","multiline":false,"placeholders":["tools"]}
+#: src/chrys/app/tui/screens/main/suggestions.py
+msgid "tui.prompt_shortcuts.missing_tools"
+msgstr "当前 Agent 缺少此快捷指令所需的工具：{tools}"
 
 #. English: Quote
 #. chrys-meta={"fingerprint":"b56f5707a79d26529841e989a546164a27d878233381ef580e3fffa074064d97","multiline":false,"placeholders":[]}
@@ -11559,11 +12079,11 @@ msgstr "备份不可用。丢弃对话会保留当前文件；之后无法再通
 msgid "tui.rollback.button.close"
 msgstr "取消"
 
-#. English: Discard conversation only
-#. chrys-meta={"fingerprint":"c034a547c2004f8b4d73fae023e9ef740395451997d45f4da829e78e351e6aa8","multiline":false,"placeholders":[]}
+#. English: Discard chat only
+#. chrys-meta={"fingerprint":"a9448977288e196ff540fe4332893d409291183f97ceb1dd7eef36649fb03666","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.button.conversation_only"
-msgstr "仅丢弃对话"
+msgstr "仅撤回对话"
 
 #. English: Discard turns {first}–{last}
 #. chrys-meta={"fingerprint":"ed35e3dd37b0af9f64a5b74842efa05ced25390fa470011031d9d0d93b0d7ed1","multiline":false,"placeholders":["first","last"]}
@@ -11571,17 +12091,29 @@ msgstr "仅丢弃对话"
 msgid "tui.rollback.button.discard_after_turn"
 msgstr "撤回第 {first}–{last} 轮"
 
-#. English: Discard all turns
-#. chrys-meta={"fingerprint":"a82b180139bb72a8e0c6ddfd07c1c8259ca354cfc3fb2f655b6f898019ec108d","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/diff/rollback_modal.py
-msgid "tui.rollback.button.discard_all"
-msgstr "撤回全部"
-
 #. English: Discard turn {turn}
 #. chrys-meta={"fingerprint":"1d700424b7ef1bad653f9215ec7cf0271502e0e3303be81b2d40bf540d4c81e5","multiline":false,"placeholders":["turn"]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.button.discard_turn"
 msgstr "撤回第 {turn} 轮"
+
+#. English: Discard & restore
+#. chrys-meta={"fingerprint":"6bc41746361a94396cc5755554d09d4cd0127440af261ddaf121d2e97203576c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.button.restore"
+msgstr "撤回并恢复文件"
+
+#. English: Discard & save copies
+#. chrys-meta={"fingerprint":"eabf853588c7aabfd4ac7cdbd431d652e1d534941a632b41204e0634511689d8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.button.save"
+msgstr "撤回并保存副本"
+
+#. English: To undo this change, also check {source}.
+#. chrys-meta={"fingerprint":"77a5e0d97e7643fc3430a6b3cbd23a64e0c54de5b75fd60d59eb0370b4fe23f0","multiline":false,"placeholders":["source"]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.check_source"
+msgstr "要撤回这次改动，请同时勾选 {source}。"
 
 #. English: Discard turn {turn}? It is the latest turn and has no files to
 #. restore. A discarded turn cannot be recovered.
@@ -11626,13 +12158,29 @@ msgstr "另有 {extra_count} 个"
 msgid "tui.rollback.failed"
 msgstr "丢弃失败：{error}"
 
-#. English: {count} file excluded from revert: {preview}
-#. English-plural: {count} files excluded from revert: {preview}
-#. chrys-meta={"fingerprint":"f7a39ea5909d61145aff180c557bee4bf77f6e55444453902aaac8dd6da6225e","multiline":false,"placeholders":["preview"]}
+#. English: Leaving {paths} unchanged ({reason})
+#. chrys-meta={"fingerprint":"39ed301cf556b547ace9b101f0caa171f27a006aacce4b5b0b143de4b9e23e07","multiline":false,"placeholders":["paths","reason"]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.files_excluded_note"
-msgid_plural "tui.rollback.files_excluded_note#plural"
-msgstr[0] "{count} 个文件已从还原中排除：{preview}"
+msgstr "{paths} 保持不变（{reason}）"
+
+#. English: {paths} will stay unchanged.
+#. chrys-meta={"fingerprint":"c5962a7dd9660eb3cb8d956e493ce7ed314105627e1953761a5ef21aa7da4325","multiline":false,"placeholders":["paths"]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.files_stay"
+msgstr "{paths} 保持不变。"
+
+#. English: Save file copies
+#. chrys-meta={"fingerprint":"a1286f6f7621f9243f0d0f504a796017d8ee57112ade509999616cd69778c359","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.keep_backups"
+msgstr "另存文件副本"
+
+#. English: Some related files aren't checked.
+#. chrys-meta={"fingerprint":"cda405322aaa4522e3cb14334f36c88e4fd1c19e56b38cac7fcc181f4324fe59","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.move_note"
+msgstr "部分关联文件尚未勾选。"
 
 #. English: No files to restore.
 #. chrys-meta={"fingerprint":"3f1c158faaa61962323492e471d1d8723aa5f4ec5acbb82c929fa2cb9de03c4c","multiline":false,"placeholders":[]}
@@ -11645,6 +12193,12 @@ msgstr "没有要恢复的文件。"
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.no_snapshots"
 msgstr "尚无可用的撤回快照。"
+
+#. English: Backup limit reached. Some files may be skipped in {paths}.
+#. chrys-meta={"fingerprint":"b15bdc4fa5826f81284def8dbbf5d5ea64c547688a17b9f1019f418c1c51df82","multiline":false,"placeholders":["paths"]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.partial_scan"
+msgstr "{paths} 超出备份限额，可能只能恢复部分文件。"
 
 #. English: Discard starting from
 #. chrys-meta={"fingerprint":"4fd4e9b22947b74f478071419fbe9bb32f31570a18e0bd4d354dbe821d1b7dcb","multiline":false,"placeholders":[]}
@@ -11688,17 +12242,25 @@ msgstr "错误：无法加载撤回预览 — {detail}"
 msgid "tui.rollback.preview.refresh_error"
 msgstr "错误：无法加载此撤回预览 — {detail}"
 
-#. English: {range}; files stay as they are
-#. chrys-meta={"fingerprint":"9b5ec21916b8c63e8b43f6f3d9d4f9577bc0c33c590ec1b29f4eb08ffd2874fe","multiline":false,"placeholders":["range"]}
+#. English: {range}, files stay as they are
+#. chrys-meta={"fingerprint":"d722c47dcc82d0bd9d7d9b63b08149fdc305d77ee59d643e8981cb4f04307131","multiline":false,"placeholders":["range"]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.range.keep_files"
-msgstr "{range}，文件保持不变"
+msgstr "{range}对话，文件保持不变"
 
-#. English: {range}; checked files go back to before turn {turn}
-#. chrys-meta={"fingerprint":"c42dbd68e2a99aa3308650f1593163e8dfd488481e8ad506e4704b7f8db36ef5","multiline":false,"placeholders":["range","turn"]}
+#. English: {range}, restore {count} file
+#. English-plural: {range}, restore {count} files
+#. chrys-meta={"fingerprint":"02ae43e2f15156bd8e159594d732a9a096d08fafbcde029fded7bbcedca754be","multiline":false,"placeholders":["range"]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.range.restore"
-msgstr "{range}，勾选的文件改回第 {turn} 轮之前的内容"
+msgid_plural "tui.rollback.range.restore#plural"
+msgstr[0] "{range}对话，恢复 {count} 个文件"
+
+#. English: Also restore all files
+#. chrys-meta={"fingerprint":"9175455cf0d1b688eadd032969c777e3ce9240269316f7a25fdaed3e19a08742","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/diff/rollback_modal.py
+msgid "tui.rollback.restore_all"
+msgstr "同时恢复所有文件"
 
 #. English: {count} file reverted
 #. English-plural: {count} files reverted
@@ -11734,13 +12296,13 @@ msgid "tui.rollback.result.warnings_count"
 msgid_plural "tui.rollback.result.warnings_count#plural"
 msgstr[0] "{count} 条警告"
 
-#. English: Also restore {count} checked file
-#. English-plural: Also restore {count} checked files
-#. chrys-meta={"fingerprint":"06a791ec9bdd52deefb4582e9d7cf95a83b6272c1daeb93162c90fa6a3225b4b","multiline":false,"placeholders":[]}
+#. English: Also restore {count} file
+#. English-plural: Also restore {count} files
+#. chrys-meta={"fingerprint":"55297799fbada4db250ec91e5dead60a2adffbc24b272b5ce53af3280b08047a","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/diff/rollback_modal.py
 msgid "tui.rollback.revert_file_changes"
 msgid_plural "tui.rollback.revert_file_changes#plural"
-msgstr[0] "同时恢复勾选的 {count} 个文件"
+msgstr[0] "同时恢复 {count} 个文件"
 
 #. English: The target turn must be zero or greater.
 #. chrys-meta={"fingerprint":"98174cb547c8245eb5eeff19f20d1ae6d5f3db9a2d1aae1f3157c85d724095f4","multiline":false,"placeholders":[]}
@@ -11874,11 +12436,23 @@ msgstr "工具调用后：{name}"
 msgid "tui.runtime_details.extension.before_tool"
 msgstr "工具调用前：{name}"
 
+#. English: Recreated when the agent reloads
+#. chrys-meta={"fingerprint":"ce545f11e52b63758e059d1cca75ed9feadd966caf574adc3bdb9b0b2add6bd7","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/runtime_details.py
+msgid "tui.runtime_details.extension.build"
+msgstr "重新加载智能体时重建实例"
+
 #. English: Context each turn: {name}
 #. chrys-meta={"fingerprint":"ac01b90dc082ae43b76af98a7fbc52e3295c09078d586a7696a215f6c270c70c","multiline":false,"placeholders":["name"]}
 #: src/chrys/app/tui/screens/dialogs/runtime_details.py
 msgid "tui.runtime_details.extension.context"
 msgstr "每轮上下文：{name}"
+
+#. English: Can stay open when switching agents
+#. chrys-meta={"fingerprint":"7e130aacef27b63c4d7e0559439a82206c6715d9626e04ef186b42bca311d023","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/runtime_details.py
+msgid "tui.runtime_details.extension.session"
+msgstr "切换智能体时可保留实例"
 
 #. English: Files
 #. chrys-meta={"fingerprint":"4b7adbbf83c89f58eee633676f53c80b5817f1051bde68a510ee8db1553136bc","multiline":false,"placeholders":[]}
@@ -12218,6 +12792,13 @@ msgstr "自定义此会话的标题。留空则使用自动生成的标题。"
 #: src/chrys/app/tui/screens/dialogs/session_title.py
 msgid "tui.session_title.id_copied"
 msgstr "会话 ID 已复制"
+
+#. English: Plugin models cannot generate session titles. Set
+#. model.role.session_title to a non-plugin model.
+#. chrys-meta={"fingerprint":"5cc4d9a7e26ea423f75284d17852fd0374498c7ed7a8499c266e4c8fe765ad23","multiline":false,"placeholders":[]}
+#: src/chrys/app/features/session_title/updater.py
+msgid "tui.session_title.native_model"
+msgstr "插件模型无法自动生成会话标题。请将 model.role.session_title 设为原生模型。"
 
 #. English: Could not open the session folder: {error}
 #. chrys-meta={"fingerprint":"41afc715fbd33121409322b36ea1604947e59ba04deebcd581eb7a3bf55110a3","multiline":false,"placeholders":["error"]}
@@ -14924,6 +15505,14 @@ msgid "tui.tool_card.group.action.commands"
 msgid_plural "tui.tool_card.group.action.commands#plural"
 msgstr[0] "运行 {count} 条命令"
 
+#. English: deleted {count} file
+#. English-plural: deleted {count} files
+#. chrys-meta={"fingerprint":"3dbb4b21e05a7c5d3a36369188b8a925d4fb28157db3f9dd019a266edf320911","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/fold_rows.py
+msgid "tui.tool_card.group.action.deletes"
+msgid_plural "tui.tool_card.group.action.deletes#plural"
+msgstr[0] "删除 {count} 个文件"
+
 #. English: edited {count} file
 #. English-plural: edited {count} files
 #. chrys-meta={"fingerprint":"f1576baeb747f15519a9d5120f4811fa8c1d1886465d3b2cdd5a8b994ecedbee","multiline":false,"placeholders":[]}
@@ -15015,6 +15604,12 @@ msgstr[0] "网页搜索 {count} 次"
 #: src/chrys/app/tui/widgets/chat/tool_call.py
 msgid "tui.tool_card.group.activity.agent_detail"
 msgstr "正在运行 {agent}：{activity}"
+
+#. English: Deleting {path}
+#. chrys-meta={"fingerprint":"c7aac4d95df7346df8557468dce43f2eaaf39e8116edf5dbe6e4e49fd4bd47ae","multiline":false,"placeholders":["path"]}
+#: src/chrys/app/tui/widgets/chat/tool_call.py
+msgid "tui.tool_card.group.activity.deleting"
+msgstr "正在删除 {path}"
 
 #. English: Editing {path}
 #. chrys-meta={"fingerprint":"98f3d0f358ea826fe72fd40abaae6cc44e3f95a25251b0cde114742b585f47e7","multiline":false,"placeholders":["path"]}
@@ -15154,6 +15749,12 @@ msgstr "运行子智能体 {agent}"
 msgid "tui.tool_card.group.single.command"
 msgstr "运行命令：{command}"
 
+#. English: Deleted {path}
+#. chrys-meta={"fingerprint":"f278ac151281765ef6fdfb63dce9b82175d493413e3779167d6e5cc32ed7d57c","multiline":false,"placeholders":["path"]}
+#: src/chrys/app/tui/widgets/chat/single_call_row.py
+msgid "tui.tool_card.group.single.delete"
+msgstr "删除 {path}"
+
 #. English: Edited {path}
 #. chrys-meta={"fingerprint":"bb9b228aa0f09749b0ad6d370e3f215b863a4fc91331441454addea935b69ca3","multiline":false,"placeholders":["path"]}
 #: src/chrys/app/tui/widgets/chat/single_call_row.py
@@ -15291,6 +15892,14 @@ msgstr[0] "{count} 个子智能体"
 msgid "tui.tool_card.group.summary.commands"
 msgid_plural "tui.tool_card.group.summary.commands#plural"
 msgstr[0] "{count} 条命令"
+
+#. English: {count} deletion
+#. English-plural: {count} deletions
+#. chrys-meta={"fingerprint":"8079c30589500e7bfba3bbfea643fdf8a5f2488ecc98bc7e558fcf7b5ef7d823","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/fold_rows.py
+msgid "tui.tool_card.group.summary.deletes"
+msgid_plural "tui.tool_card.group.summary.deletes#plural"
+msgstr[0] "{count} 次删除"
 
 #. English: {count} edit
 #. English-plural: {count} edits
@@ -17847,6 +18456,12 @@ msgstr "智能体"
 msgid "tui.workflow.confirm.button"
 msgstr "信任"
 
+#. English: Components
+#. chrys-meta={"fingerprint":"2f9b1c814fc83b2490c9cba1b7cd65d8042b5356f93c7194a68aab717a590d83","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/info.py
+msgid "tui.workflow.confirm.components"
+msgstr "组件"
+
 #. English: Configuration
 #. chrys-meta={"fingerprint":"6d3d3d4ff12b2fefdd9f79237c734864eff3d312d98da323b50d421dba1b26c9","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/info.py
@@ -17870,6 +18485,12 @@ msgstr "{app} 环境"
 #: src/chrys/app/tui/widgets/workflow/info.py
 msgid "tui.workflow.confirm.entry_digest"
 msgstr "源代码 SHA-256"
+
+#. English: Entry file
+#. chrys-meta={"fingerprint":"86e0ed5c316145ef9675f42a4dffffbcef60a4b5d258a5345278ed7c5c674838","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/info.py
+msgid "tui.workflow.confirm.entry_path"
+msgstr "入口文件"
 
 #. English: Execution Environment
 #. chrys-meta={"fingerprint":"4fef72b2d67b7bc7ead3b16cd3796b90ada02e810fc2735723e17aa6562fc8fe","multiline":false,"placeholders":[]}
@@ -17897,6 +18518,12 @@ msgstr "这些指纹用于识别本次信任的源代码与工作流定义。"
 #: src/chrys/app/tui/widgets/workflow/info.py
 msgid "tui.workflow.confirm.fingerprints"
 msgstr "校验详情"
+
+#. English: Hooks
+#. chrys-meta={"fingerprint":"bc590033958e925397df73037927d0966b3d6b872ec389277b25224deed0ebd3","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/info.py
+msgid "tui.workflow.confirm.hooks"
+msgstr "钩子"
 
 #. English: Info
 #. chrys-meta={"fingerprint":"df5ebb056342a34463828fb25a1094a22096131ec6789a5fa64a808476f04013","multiline":false,"placeholders":[]}
@@ -17976,6 +18603,12 @@ msgstr "信任后，此工作流文件夹及其指定的解释器将以你的权
 msgid "tui.workflow.confirm.python"
 msgstr "Python"
 
+#. English: Skills
+#. chrys-meta={"fingerprint":"668b020a24aa380b78a6dd8481470ccf4b24e5a7665d6f3e72725b1d180b3437","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/info.py
+msgid "tui.workflow.confirm.skills"
+msgstr "技能"
+
 #. English: Workflow SHA-256
 #. chrys-meta={"fingerprint":"fcd60c5d2b3824a84843237c51eff2cedf5f9fe2295143f5d698ad91c1697c33","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/info.py
@@ -17993,6 +18626,12 @@ msgstr "信任工作流"
 #: src/chrys/app/tui/widgets/workflow/info.py
 msgid "tui.workflow.confirm.warnings"
 msgstr "提醒"
+
+#. English: loop context
+#. chrys-meta={"fingerprint":"aeef2fb7f5540f6de23c68fba9fb6ed12c36ffc7be9e2d357371297a9ca7d280","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/text.py
+msgid "tui.workflow.context_mode.loop"
+msgstr "循环上下文"
 
 #. English: Copy raw run input
 #. chrys-meta={"fingerprint":"a9e650e3b6777b4f47a88e39cd2fadbc9486151237cd62aae2330a191083c1ba","multiline":false,"placeholders":[]}
@@ -18420,6 +19059,12 @@ msgstr "输出"
 msgid "tui.workflow.pick_hint"
 msgstr "请先选择工作流。"
 
+#. English: Plugin bindings
+#. chrys-meta={"fingerprint":"bbf76bc39d1aca4e3a50f55a984f510144806527634451dc4d4f2cadf123afa6","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/text.py
+msgid "tui.workflow.plugin_bindings"
+msgstr "插件绑定"
+
 #. English: Workflow preview timed out.
 #. chrys-meta={"fingerprint":"60c2a1ebdd9d519bd357eeae7053ee9937c8b1ad59471a17d1a751dc559257cf","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/workflow/text.py
@@ -18517,6 +19162,12 @@ msgstr "内置"
 #: src/chrys/app/tui/widgets/workflow/text.py
 msgid "tui.workflow.source.global"
 msgstr "全局"
+
+#. English: plugin
+#. chrys-meta={"fingerprint":"64446e3ca459154470f4b7c6917c9d94fa1e59466902cc7e141001010012c1d7","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/workflow/text.py
+msgid "tui.workflow.source.plugin"
+msgstr "插件"
 
 #. English: working directory
 #. chrys-meta={"fingerprint":"52de2ca9eb66810e1c971cca14b316524a472c3f8152deb88b2ab26f3d8141db","multiline":false,"placeholders":[]}
@@ -19697,6 +20348,14 @@ msgstr "此工作区列表由更高版本的 {app} 写入：{path}"
 msgid "workspaces.registry_unreadable"
 msgstr "工作区列表无法读取：{path}"
 
+#. English: Restoring the selected files would change or remove the primary
+#. working directory {path}. Deselect the affected link or roll back the
+#. conversation only.
+#. chrys-meta={"fingerprint":"a93a1f17214b4c3104d4b158f018dd4de84165216666bb76787b6d1f45510b06","multiline":false,"placeholders":["path"]}
+#: src/chrys/orchestration/engine/session_lifecycle.py
+msgid "workspaces.rollback_primary_changed"
+msgstr "恢复所选文件会改变主工作目录 {path} 的指向或使其消失。请取消勾选相关链接，或只回滚对话。"
+
 #. English: The primary folder of workspace “{name}”, {path}, no longer exists.
 #. Restore the folder at its original path before rolling back, or reopen the
 #. session in another folder to leave the workspace.
@@ -20053,6 +20712,9 @@ msgstr "工作区列表无法保存：{reason}"
 #~ msgid "tui.prompt_card.switch_failed"
 #~ msgstr "未发送：无法切换到 {target}"
 
+#~ msgid "tui.rollback.button.discard_all"
+#~ msgstr "撤回全部"
+
 #~ msgid "tui.rollback.picker.discard_all_suffix"
 #~ msgstr "  — 全部丢弃"
 
@@ -20070,6 +20732,9 @@ msgstr "工作区列表无法保存：{reason}"
 
 #~ msgid "tui.rollback.range.turns"
 #~ msgstr "撤回第 {first}–{last} 轮"
+
+#~ msgid "tui.rollback.recovery_note"
+#~ msgstr "回滚文件时按需保留备份与命令后版本，路径随后显示，只丢弃对话时不保留。"
 
 #~ msgid "tui.runtime_details.label.source"
 #~ msgstr "来源"

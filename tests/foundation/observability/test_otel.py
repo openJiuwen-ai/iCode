@@ -380,7 +380,7 @@ def test_setup_otel_partial_failure_revokes_freshly_installed_handler(monkeypatc
     def boom(*args: Any, **kwargs: Any) -> None:
         raise RuntimeError("post-handler step broke")
 
-    monkeypatch.setattr("opentelemetry._logs.set_logger_provider", boom)
+    monkeypatch.setattr("opentelemetry.logs.set_logger_provider", boom)
     try:
         assert setup_otel(_settings(otel_enabled=True)) is None
         assert otel_module._INSTALLED_ROOT_HANDLER is None

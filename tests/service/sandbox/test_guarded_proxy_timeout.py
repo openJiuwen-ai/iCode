@@ -27,10 +27,12 @@ import pytest
 from tests.support.waiting import wait_for
 
 _PIECE_COUNT = 14
-_PIECE_GAP_SECONDS = 1.0
+# Exercise the real socket deadlines on a shorter clock in just these two tests.
+_TEST_HANDSHAKE_SECONDS = 2
+_PIECE_GAP_SECONDS = 0.35
 _SLOW_BODY = b"p" * 4096 + b"END-OF-SLOW-BODY"
 # Past the handshake timeout and the relay's two-second join.
-_RELAY_FLOOR_SECONDS = guarded_proxy._HANDSHAKE_TIMEOUT_SECONDS + 2
+_RELAY_FLOOR_SECONDS = _TEST_HANDSHAKE_SECONDS + 2
 _READ_BUDGET_SECONDS = 45.0
 _HEADER_GRACE_SECONDS = 5.0
 # A public address the allow-list accepts. The TCP dial is rewritten to the
@@ -109,6 +111,7 @@ async def test_quiet_client_receives_a_body_past_the_handshake_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A client that sends nothing further still gets a long response body."""
+    monkeypatch.setattr(guarded_proxy, "_HANDSHAKE_TIMEOUT_SECONDS", _TEST_HANDSHAKE_SECONDS)
     parts = _split_body(_SLOW_BODY, _PIECE_COUNT)
     assert b"".join(parts) == _SLOW_BODY
 
@@ -188,8 +191,9 @@ async def test_quiet_client_receives_a_body_past_the_handshake_timeout(
     assert not worker.is_alive()
 
 
-async def test_unfinished_header_fails_within_the_handshake_timeout() -> None:
+async def test_unfinished_header_fails_within_the_handshake_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     """A client that never completes the header is cut off by the handshake timeout."""
+    monkeypatch.setattr(guarded_proxy, "_HANDSHAKE_TIMEOUT_SECONDS", _TEST_HANDSHAKE_SECONDS)
     client, accepted = _connected_pair()
     worker: threading.Thread | None = None
     try:
@@ -211,7 +215,7 @@ async def test_unfinished_header_fails_within_the_handshake_timeout() -> None:
             await asyncio.to_thread(worker.join, 5)
 
     limit = guarded_proxy._HANDSHAKE_TIMEOUT_SECONDS
-    assert limit - 1 <= elapsed < limit + _HEADER_GRACE_SECONDS, data
+    assert limit - 0.1 <= elapsed < limit + _HEADER_GRACE_SECONDS, data
     assert data.startswith(b"HTTP/1.1 502 "), (elapsed, data)
     assert worker is not None
     assert not worker.is_alive()

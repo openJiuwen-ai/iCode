@@ -170,6 +170,13 @@ class SubprocessScriptRunner:
         Returns:
             Captured output, or an error message string.
         """
+        if skill.plugin_pin is not None:
+            return tool_error(
+                "managed_skill_script_disabled",
+                f"Managed text skill '{skill.name}' cannot run scripts.",
+                details={"skill_name": skill.name, "script_name": script.name},
+            )
+
         if not skill.path or not str(skill.path).strip():
             return tool_error("skill_path_missing", f"Skill '{skill.name}' has no directory path.")
 

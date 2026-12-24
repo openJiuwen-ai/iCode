@@ -11,7 +11,7 @@ from chrys.foundation.trajectory.metadata import ensure_analytics_item_id, read_
 from chrys.kernel import Content, LoopRecorder, Message
 from chrys.service.agent_middleware.injection import ConsumedInjection, InjectionAnchor
 from chrys.service.agent_middleware.reminders.archive_pointer import CATALOG_POINTER_RECORD_COUNT_STATE_KEY
-from chrys.service.session.checkpoint import build_recovery_state
+from chrys.service.session.checkpoint import CompactionSnapshot, build_recovery_state
 from chrys.service.session.history import SessionHistoryManager
 from chrys.service.session.message_metadata import MESSAGE_CREATED_AT_KEY
 from chrys.service.session.runtime_metadata import SessionRuntimeMetadata
@@ -250,7 +250,7 @@ def test_checkpoint_embeds_last_words() -> None:
         user_text="hello",
         user_contents=None,
         user_created_at=None,
-        last_words="[LAST_WORDS] phase 4 progress note",
+        compaction=CompactionSnapshot(last_words="[LAST_WORDS] phase 4 progress note"),
     )
 
     assert recovered is not None
@@ -281,9 +281,7 @@ def test_checkpoint_embeds_manifest_and_breaker_without_mutating_live_state() ->
         user_text="hello",
         user_contents=None,
         user_created_at=None,
-        last_words_manifest=manifest,
-        last_words_breaker=breaker,
-        catalog_pointer_record_count=0,
+        compaction=CompactionSnapshot(manifest=manifest, breaker=breaker, catalog_pointer_record_count=0),
     )
 
     assert recovered is not None
@@ -372,7 +370,7 @@ def test_checkpoint_drops_stale_last_words_when_note_cleared() -> None:
         user_text="hello",
         user_contents=None,
         user_created_at=None,
-        last_words=None,
+        compaction=CompactionSnapshot(),
     )
 
     assert recovered is not None

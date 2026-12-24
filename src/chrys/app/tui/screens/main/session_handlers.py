@@ -52,9 +52,11 @@ from chrys.foundation.events.types import (
     AgentRuntimeDetails,
     Error,
     ProfileSwitched,
+    SessionClear,
     SessionDeleted,
     SessionFork,
     SessionForked,
+    SessionNew,
     SessionRestore,
     SessionRestored,
     SessionSaved,
@@ -84,7 +86,6 @@ if TYPE_CHECKING:
     from chrys.app.tui.screens.main.ports import StartWorker
     from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotKey, FileSnapshotPayload
     from chrys.foundation.events.bus import EventBus
-    from chrys.foundation.events.types import SessionNew
     from chrys.service.state.store import SessionMeta, SessionTranscript, StateStore
 
 
@@ -450,52 +451,27 @@ class SessionHandler:
 
     async def delete_current_and_new(self, session_id: str) -> None:
         """Delete and restart under one request, then consume its terminal result."""
-        s = self
-        source = self._session_action_owner()
-        if not await self._callbacks.confirm_stopping_background_tasks() or source != self._session_action_owner():
-            return
-        # Guard and claim the UI synchronously — no await between them — so
-        # the /clear preflight and "input blocked" are one step: a submit that
-        # is still being admitted (``submit.active``; ``agent_running`` flips
-        # only afterwards) vetoes the clear, and nothing can be admitted once
-        # ``agent_loading`` is set.
-        if (
-            self._state.transition_busy
-            or s.agent_running
-            or self._state.submit.active
-            or self._services.execution_busy()
-        ):
-            return
-        claim = self._state.session.try_claim_transition()
-        if claim is None:
-            return
-        with claim:
-            self._callbacks.reset_rollback_request()
-            s.set_agent_loading(True)
-            s.creating_new_session = True
-            from chrys.foundation.events.types import SessionClear
-
-            command = SessionClear(session_id=session_id)
-            try:
-                if source == self._session_action_owner():
-                    await s.bus.publish(command)
-            finally:
-                if command.result is not None:
-                    await self._callbacks.finish_transition(command.result)
-                elif source == self._session_action_owner():
-                    s.creating_new_session = False
-                    s.set_agent_loading(False)
+        await self._start_fresh_session(lambda: SessionClear(session_id=session_id))
 
     async def create_new_session(
         self, event: SessionNew | None = None, *, confirmation_is_current: Callable[[], bool] | None = None
     ) -> None:
-        s = self
+        await self._start_fresh_session(lambda: event or SessionNew(), confirmation_is_current=confirmation_is_current)
+
+    async def _start_fresh_session(
+        self,
+        make_command: Callable[[], SessionNew | SessionClear],
+        *,
+        confirmation_is_current: Callable[[], bool] | None = None,
+    ) -> None:
         source = self._session_action_owner()
         if not await self._callbacks.confirm_stopping_background_tasks() or source != self._session_action_owner():
             return
+        # A submit can be active before agent_running flips. Keep the checks,
+        # claim and input block synchronous so no submit can slip between them.
         if (
             self._state.transition_busy
-            or s.agent_running
+            or self.agent_running
             or self._state.submit.active
             or self._services.execution_busy()
             or (confirmation_is_current is not None and not confirmation_is_current())
@@ -505,20 +481,21 @@ class SessionHandler:
         if claim is None:
             return
         with claim:
-            from chrys.foundation.events.types import SessionNew
-
             self._callbacks.reset_rollback_request()
-            s.set_agent_loading(True)
-            s.creating_new_session = True
-            command = event or SessionNew()
+            self.set_agent_loading(True)
+            self.creating_new_session = True
+            command = make_command()
             try:
-                await s.bus.publish(command)
+                # Only /clear deletes the source session. Recheck it after the UI callbacks.
+                if isinstance(command, SessionClear) and source != self._session_action_owner():
+                    return
+                await self.bus.publish(command)
             finally:
                 if command.result is not None:
                     await self._callbacks.finish_transition(command.result)
                 elif source == self._session_action_owner():
-                    s.creating_new_session = False
-                    s.set_agent_loading(False)
+                    self.creating_new_session = False
+                    self.set_agent_loading(False)
 
     async def resume_session(self, selector: str = "") -> None:
         """Open a saved session by ID, or resume the latest chat when no ID is given.

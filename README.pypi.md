@@ -8,8 +8,8 @@ user guide and the source are on [GitHub](https://github.com/openJiuwen-ai/iCode
 
 ## Install
 
-iCode needs Python 3.14. The simplest way to install it is with
-[uv](https://docs.astral.sh/uv/), which downloads Python for you if needed:
+iCode supports Python 3.14 and 3.15. [uv](https://docs.astral.sh/uv/) downloads Python
+if needed. To select 3.15, use `uv tool install --python 3.15 iCode-TUI`.
 
 ```bash
 uv tool install iCode-TUI

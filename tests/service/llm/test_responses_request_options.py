@@ -15,18 +15,21 @@ from __future__ import annotations
 
 from copy import deepcopy
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails, ResponseUsage
 from pydantic import BaseModel
 
-from chrys.kernel import Message
+from chrys.foundation.errors import ProviderResponseError
+from chrys.kernel import ChatMiddlewareLayer, Message, ResponseStream, SupportsChatInner
+from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
 from chrys.service.llm.openai_responses import ResponsesApiClient
 from chrys.service.llm.openai_responses.client import OPENAI_RESPONSES
 from chrys.service.llm.openai_responses.decode import decode_usage
 from tests.service.llm._non_strict_schemas import non_strict_schema_cases
-from tests.service.llm._responses_wire import Script, blocking, respond
+from tests.service.llm._responses_wire import RESPONSE_ID, Script, blocking, respond, responses_client, snapshot
+from tests.support.wire_cases._kit import json_reply
 
 
 class _FakeAsyncOpenAI:
@@ -367,6 +370,92 @@ _ANSWER = {
     "status": "completed",
     "content": [{"type": "output_text", "text": "Sunny.", "annotations": []}],
 }
+
+
+def _reasoning_answer(mode: str | None = None) -> dict[str, Any]:
+    # The fixture reports 70 input and 9 output tokens, including 7 reasoning tokens.
+    answer = snapshot(_ANSWER)
+    answer["usage"]["output_tokens_details"] = {"reasoning_tokens": 7}
+    if mode is not None:
+        answer["reasoning"] = {"context": mode}
+    return answer
+
+
+async def _start_background(layer: ChatMiddlewareLayer, options: dict[str, Any]) -> dict[str, Any]:
+    pending = layer.get_response([_user()], options={**options, "background": True})
+    assert not isinstance(pending, ResponseStream)
+    created = await pending
+    assert created is not None and created.continuation_token
+    return {"store": True, "continuation_token": created.continuation_token}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("requested", "creation", "effective", "expected"),
+    [
+        ({"reasoning": {"context": "auto"}}, None, "all_turns", 79),
+        ({}, None, "all_turns", 79),
+        ({"reasoning": {"context": "all_turns"}}, None, "current_turn", 72),
+        ({"reasoning": {"context": "all_turns"}}, None, None, 79),
+        ({"reasoning": {"context": "all_turns"}, "extra_body": {"reasoning": None}}, None, None, 72),
+        ({}, {}, "all_turns", 79),
+        ({}, {"context": "all_turns"}, None, 79),
+        ({}, {"context": "all_turns"}, "current_turn", 72),
+        ({"reasoning": {"context": "all_turns"}}, {}, None, 79),
+    ],
+)
+async def test_stored_context_uses_the_reported_reasoning_mode(
+    stream: bool, requested: dict[str, Any], creation: dict[str, str] | None, effective: str | None, expected: int
+) -> None:
+    answer = _reasoning_answer(effective)
+    terminal = (
+        Script().started().text(0, "msg_1", "Sunny.").emit("response.completed", response=answer).reply()
+        if stream
+        else json_reply(answer)
+    )
+    replies = [terminal]
+    if creation is not None:
+        replies.insert(0, json_reply({**snapshot(status="in_progress"), "reasoning": creation}))
+    reminders = SystemReminderMiddleware(memory_text="remember")
+    async with responses_client(*replies) as (client, wire):
+        layer = ChatMiddlewareLayer(cast(SupportsChatInner, client), middleware=[reminders])
+        options: dict[str, Any] = {"store": True, **requested}
+        if creation is not None:
+            options = await _start_background(layer, options)
+        result = layer.get_response([_user()], stream=stream, options=options)
+        if isinstance(result, ResponseStream):
+            await result.get_final_response()
+        else:
+            await result
+        assert [r.method for r in wire.requests] == (["POST", "GET"] if creation is not None else ["POST"])
+    prefix = reminders.confirmed_prefix(RESPONSE_ID)
+    assert prefix is not None and prefix.tokens == expected
+    assert prefix.versions["memory"] == "remember"
+
+
+@pytest.mark.asyncio
+async def test_a_truncated_poll_preserves_the_mode_and_original_delivery() -> None:
+    running = {**snapshot(status="in_progress"), "usage": None, "reasoning": {"context": "all_turns"}}
+    truncated = Script().emit("response.in_progress", response=running).reply()
+    reminders = SystemReminderMiddleware(memory_text="remember")
+    replies = blocking(status="in_progress"), truncated, json_reply(_reasoning_answer())
+    async with responses_client(*replies) as (client, wire):
+        layer = ChatMiddlewareLayer(cast(SupportsChatInner, client), middleware=[reminders])
+        options = await _start_background(layer, {"store": True})
+        stream = layer.get_response([_user()], stream=True, options=options)
+        assert isinstance(stream, ResponseStream)
+        with pytest.raises(ProviderResponseError) as error:
+            await stream.get_final_response()
+        assert error.value.code == "stream_truncated"
+        assert reminders.confirmed_prefix(RESPONSE_ID) is None
+        result = layer.get_response([_user()], options=options)
+        assert not isinstance(result, ResponseStream)
+        await result
+        assert [r.method for r in wire.requests] == ["POST", "GET", "GET"]
+    prefix = reminders.confirmed_prefix(RESPONSE_ID)
+    assert prefix is not None and prefix.tokens == 79
+    assert prefix.versions["memory"] == "remember"
 
 
 @pytest.mark.asyncio

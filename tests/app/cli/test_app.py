@@ -19,6 +19,31 @@ from chrys.foundation.platform.files import atomic_write_owner_only_text
 from tests.support.paths import REPO_ROOT
 
 
+@pytest.mark.parametrize("command", ["run", "acp"])
+@pytest.mark.parametrize(("prefix", "flag"), [([], "-h"), ([], "--help"), (["--sandbox"], "--help")])
+def test_standalone_help_skips_runtime_imports(monkeypatch, capsys, command: str, prefix: list[str], flag: str) -> None:
+    monkeypatch.setitem(sys.modules, f"chrys.app.cli.{command}", None)
+    monkeypatch.setattr(sys, "argv", [APP_COMMAND, *prefix, command, flag])
+    with pytest.raises(SystemExit) as exit_info:
+        cli_app.main()
+    assert exit_info.value.code == 0
+    output = capsys.readouterr()
+    assert f"{APP_COMMAND} {command}" in output.out
+    assert "--agent" in output.out
+    assert not output.err
+
+
+@pytest.mark.parametrize(("command", "option"), [("run", "-a"), ("acp", "--approval")])
+def test_help_after_a_missing_option_value_still_reports_the_error(monkeypatch, capsys, command, option) -> None:
+    monkeypatch.setattr(sys, "argv", [APP_COMMAND, command, option, "--help"])
+    with pytest.raises(SystemExit) as exit_info:
+        cli_app.main()
+    assert exit_info.value.code == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert option in output.err
+
+
 def test_chrys_run_dispatches_to_run_subcommand(monkeypatch) -> None:
     calls: list[list[str]] = []
 
@@ -33,6 +58,10 @@ def test_chrys_run_dispatches_to_run_subcommand(monkeypatch) -> None:
 
     assert cli_app.main() == 7
     assert calls == [["hello", "--agent", "Code"]]
+
+    monkeypatch.setattr(sys, "argv", ["chrys", "run", "-a", "Code", "--", "--help"])
+    assert cli_app.main() == 7
+    assert calls[-1] == ["-a", "Code", "--", "--help"]
 
 
 def test_pyapp_main_exits_with_dispatcher_return_code(monkeypatch) -> None:
@@ -242,11 +271,14 @@ def test_chrys_help_shows_top_level_modes(monkeypatch, capsys) -> None:
     assert "  model       List available model profiles" in out.out
     assert "  approval    List, revoke or clear remembered approvals" in out.out
     assert "  hook        List hooks and check hook configuration files" in out.out
+    assert "  plugin      Validate, inspect, install, and manage plugins/bundles" in out.out
     assert "  workflow    List, validate and run workflows headlessly" in out.out
     assert "  rsi         Experimental RSI eval and profile optimize" in out.out
     assert "  workspace   List, create, edit or delete workspaces" in out.out
-    assert "agent, model, approval, hook, workflow, workspace and trajectory also work in the plural;" in out.out
-    assert "agent, model, approval, hook, workflow and workspace list when given no subcommand." in out.out
+    assert (
+        "agent, model, approval, hook, plugin, workflow, workspace and trajectory also work in the plural;" in out.out
+    )
+    assert "agent, model, approval, hook, plugin, workflow and workspace list when given no subcommand." in out.out
     assert "acp" in out.out
     assert "serve" in out.out
     assert f"Host the {APP_DISPLAY_NAME} TUI in a browser" in out.out
@@ -578,9 +610,10 @@ def test_offline_source_builds_use_the_build_requirements_pinned_by_hash() -> No
         match = re.fullmatch(r"([A-Za-z0-9._-]+)==(\S+) --hash=sha256:[0-9a-f]{64}", line)
         assert match is not None, line
         pins[match.group(1)] = match.group(2)
-    # setuptools 84 bypasses grpcio's filter of MSVC's C and C++ standard flags,
-    # so its Windows on Arm source build fails.
+    # Keep the Windows on Arm build on the existing MSVC spawn() path.
     assert int(pins["setuptools"].split(".")[0]) < 84
+    # grpcio 1.86.1 leaves the generator version open within Cython~=3.2.
+    assert "cython" in pins
     for script in ("build_offline_dist.sh", "build_offline_dist.ps1"):
         text = (scripts / script).read_text(encoding="utf-8")
         assert "--build-constraints" in text and "offline_build_constraints.txt" in text, script
@@ -589,23 +622,49 @@ def test_offline_source_builds_use_the_build_requirements_pinned_by_hash() -> No
 def test_released_wheels_are_installed_and_run_as_pypi_users_get_them() -> None:
     """CD's release wheel and CI's identical build pass scripts/check_wheel.py, CI's on Linux, macOS and Windows."""
     workflows = REPO_ROOT / ".github" / "workflows"
-    ci_jobs = yaml.safe_load((workflows / "ci.yml").read_text(encoding="utf-8"))["jobs"]
+    ci = yaml.safe_load((workflows / "ci.yml").read_text(encoding="utf-8"))
+    ci_jobs = ci["jobs"]
     cd_jobs = yaml.safe_load((workflows / "cd.yml").read_text(encoding="utf-8"))["jobs"]
 
     def commands(job: dict) -> list[str]:
         return [step["run"] for step in job["steps"] if "run" in step]
 
     check_all = "python scripts/check_wheel.py --all-ripgrep dist/icode_tui-*.whl"
+    assert re.fullmatch(r"3\.15\.\d+", ci["env"]["WHEEL_COMPAT_PYTHON"])
+    compat = 'python scripts/check_wheel.py --python "$WHEEL_COMPAT_PYTHON"'
+    # CD calls CI for arbitrary release refs, including ones without --python.
+    compat_all = f"{compat} --all-ripgrep dist/icode_tui-*.whl"
+    [compat_build] = [step for step in ci_jobs["build"]["steps"] if step.get("run") == compat_all]
+    assert compat_build["if"] == "${{ github.event_name == 'pull_request' }}"
+    assert not compat_build.get("continue-on-error", False)
+    assert not any(command.startswith(compat) for command in commands(cd_jobs["build-wheel"]))
     for job in (ci_jobs["build"], cd_jobs["build-wheel"]):
         steps = commands(job)
+        assert all("if" not in step for step in job["steps"] if step.get("run") == check_all)
         build = next(i for i, command in enumerate(steps) if command.startswith("uv build"))
         # Every platform's ripgrep goes into the wheel before it is built, and the check follows the build.
         assert steps.index("./scripts/fetch_rg.sh --all") < build < steps.index(check_all)
 
-    install = ci_jobs["wheel_install"]
-    assert install["needs"] == "build"
-    assert {row["os"] for row in install["strategy"]["matrix"]["include"]} == {"macos-latest", "windows-latest"}
-    assert "python scripts/check_wheel.py dist/icode_tui-*.whl" in commands(install)
+    for platform in ("macos", "windows"):
+        core = ci_jobs[f"test_{platform}_core"]
+        assert core["runs-on"] == f"{platform}-latest"
+        assert core["needs"] == "build"
+        [row] = core["strategy"]["matrix"]["include"]
+        assert row["label"] == f"{platform}/core"
+        download = next(step for step in core["steps"] if step.get("id") == "wheel")
+        assert download["uses"].startswith("actions/download-artifact@")
+        assert download["with"] == {"name": "dist", "path": "dist"}
+        assert f"matrix.label == '{platform}/core'" in download["if"]
+        install = next(step for step in core["steps"] if "check_wheel.py" in step.get("run", ""))
+        assert core["steps"].index(download) < core["steps"].index(install)
+        assert install["if"] == "${{ !cancelled() && steps.wheel.outcome == 'success' }}"
+        assert install["run"] == "python scripts/check_wheel.py dist/icode_tui-*.whl"
+        compat_install = next(step for step in core["steps"] if step.get("run") == f"{compat} dist/icode_tui-*.whl")
+        assert core["steps"].index(download) < core["steps"].index(compat_install)
+        assert compat_install["if"] == (
+            "${{ github.event_name == 'pull_request' && !cancelled() && steps.wheel.outcome == 'success' }}"
+        )
+        assert not compat_install.get("continue-on-error", False)
 
 
 def test_releases_upload_the_checked_wheel_to_pypi_without_a_stored_secret() -> None:

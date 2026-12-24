@@ -173,6 +173,8 @@ class RunState:
     # stops. Backend handlers clear ``agent_running`` before the screen sees
     # the stop, so that flag cannot tell the screen a run just ended.
     turn_end_check_pending: bool = False
+    pending_retry_note: tuple[str, ChatDraft] | None = field(default=None, repr=False)
+    """One reserved retry note, retained until the backend echoes its client id."""
 
     @property
     def final_reply_received(self) -> bool:
@@ -364,8 +366,7 @@ class SubmitCoordinator:
     message_id: str | None = None
     # Esc asked to withdraw it: a message not yet published is not published.
     withdrawn: bool = False
-    # Where the draft was taken (the engine's session generation, the working
-    # folder): a draft handed back to another session or folder is no longer its shortcut's.
+    # Where the draft was taken (the engine's session generation and working folder).
     session_generation: int = 0
     cwd: str = ""
 
@@ -392,17 +393,16 @@ class SubmitCoordinator:
         self.cwd = cwd
 
     def discard_shortcut_owner(self) -> None:
-        """The shortcut vanished. Keep the whole draft to return as plain text when admission ends."""
-        if self.draft is not None and self.draft.owner is not None:
+        """Detach a vanished native shortcut while keeping managed authorization on its draft."""
+        if self.draft is not None and self.draft.owner is not None and not self.draft.is_managed_shortcut:
             self.draft = replace(self.draft, owner=None)
 
     def take_draft_for(self, place: Callable[[], tuple[int, str]]) -> ChatDraft | str | None:
         """What to hand back to the composer now — the draft, or the text of a plain submit — once.
 
-        A second taker (a refusal handler, then the sender) gets None. A draft
-        goes back without its prompt-shortcut owner to another session or
-        working folder than it was taken in (*place*: the session generation
-        and folder now, read only for such a draft).
+        A second taker gets None. A native shortcut loses its owner when
+        returned to another session or folder. Managed drafts keep their pin
+        so the next submit can validate it against the current scope.
         """
         if self.returned:
             return None
@@ -410,7 +410,7 @@ class SubmitCoordinator:
         draft, self.draft = self.draft, None
         if draft is None:
             return self.text
-        if draft.owner is None:
+        if draft.owner is None or draft.is_managed_shortcut:
             return draft
         if place() != (self.session_generation, self.cwd):
             return replace(draft, owner=None)

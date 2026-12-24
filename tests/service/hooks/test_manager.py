@@ -637,8 +637,8 @@ async def test_an_unusable_result_file_follows_on_error_warn(hooks_dir: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_an_unusable_result_file_on_a_non_gating_event_is_no_decision(hooks_dir: Path) -> None:
-    """after_tool_call cannot stop anything: an invalid file there stays a logged warning."""
+async def test_invalid_blocking_review_is_failed_and_withholds_the_result(hooks_dir: Path) -> None:
+    """The action already ran, but the result failed its review."""
     script = textwrap.dedent(
         """
         import os
@@ -651,9 +651,13 @@ async def test_an_unusable_result_file_on_a_non_gating_event_is_no_decision(hook
         hooks_dir=hooks_dir,
     )
 
-    decision = await mgr.fire(HookEvent.AFTER_TOOL_CALL, {})
+    sink = FakeSink()
+    with trajectory_scope(make_context(sink)):
+        decision = await mgr.fire(HookEvent.AFTER_TOOL_CALL, {})
 
     assert decision.blocked is False
+    assert decision.withheld
+    assert sink.only(EventType.HOOK_OPERATION_FINISHED).payload["outcome"] == HookOutcome.FAILED
 
 
 @pytest.mark.asyncio

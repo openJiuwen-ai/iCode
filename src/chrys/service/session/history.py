@@ -18,11 +18,13 @@ import copy
 import json
 import logging
 from collections.abc import Hashable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from chrys.foundation.i18n.formatting import format_message
+from chrys.foundation.models.approval_evidence import read_message_source, stamp_message_source
 from chrys.foundation.models.history_markers import (
     ANSWER_SEGMENT_KEY,
     AWAITING_SUB_AGENTS_MESSAGE,
@@ -31,6 +33,7 @@ from chrys.foundation.models.history_markers import (
     HistoryMarkerKind,
     copy_reminder_record,
 )
+from chrys.foundation.models.plugins import MANAGED_SHORTCUT_RETRY_PIN_KEY, same_pin_data
 from chrys.foundation.models.turns import (
     UserMessageKind,
     current_turn_start,
@@ -63,6 +66,7 @@ from chrys.kernel.images import is_image_content
 from chrys.service import extension_state
 from chrys.service.agent_middleware.events.tool_events import ToolBatchRecord
 from chrys.service.agent_middleware.injection import ConsumedInjection
+from chrys.service.agent_middleware.reminders.hook_notices import plan_hook_cleanup
 from chrys.service.session.message_metadata import (
     TOOL_RESULT_METADATA_KEY,
     normalize_created_at,
@@ -94,6 +98,45 @@ class MergeableLoopRecorder(Protocol):
 
 
 _USER_APPROVAL_STATUSES = frozenset({"user_approved", "user_rejected"})
+
+
+def _shortcut_metadata(contents: Sequence[Any], properties: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """Keep the opener's typed text. Every copy of its pin must agree, including JSON types."""
+    key = MANAGED_SHORTCUT_RETRY_PIN_KEY
+    copies: list[Mapping[str, Any]] = [
+        content.additional_properties
+        for content in contents
+        if isinstance(content, Content) and key in content.additional_properties
+    ]
+    if properties is not None and key in properties:
+        copies.append(properties)
+    if not copies:
+        return {}
+    pin = copies[0][key]
+    if not isinstance(pin, dict) or any(not same_pin_data(pin, other[key]) for other in copies[1:]):
+        return {**copies[0], key: {}}  # Keep the typed text, but never treat an invalid pin as native.
+    return copies[0]
+
+
+def shortcut_pin_from_contents(contents: Sequence[Any], properties: Mapping[str, Any] | None = None) -> object:
+    return _shortcut_metadata(contents, properties).get(MANAGED_SHORTCUT_RETRY_PIN_KEY)
+
+
+def copy_user_input_metadata(source: Mapping[str, Any] | None, message: Message) -> None:
+    """Carry the same input identity through request creation, checkpoints and replay."""
+    target = message.additional_properties
+    copy_reminder_record(source, target)
+    shortcut = _shortcut_metadata(message.contents, source)
+    if shortcut:
+        target[MANAGED_SHORTCUT_RETRY_PIN_KEY] = shortcut[MANAGED_SHORTCUT_RETRY_PIN_KEY]
+        typed = shortcut.get(HistoryMarkerKind.TYPED_TEXT_KEY)
+        if isinstance(typed, str) and typed:
+            target[HistoryMarkerKind.TYPED_TEXT_KEY] = typed
+        stamp_message_source(target, "system_generated")
+    elif source and (origin := read_message_source(source)) is not None:
+        stamp_message_source(target, origin)
+    elif HistoryMarkerKind.TYPED_TEXT_KEY in target:
+        stamp_message_source(target, "system_generated")
 
 
 def _select_message_approval_from_contents(message: Message) -> dict[str, str] | None:
@@ -364,6 +407,7 @@ class FreshTurnCleanup:
     retired_previous_turn: bool = False
     removed_item_ids: tuple[str, ...] = ()
     retained_other_records: bool = False
+    removed_notices: tuple[str, ...] = ()
 
 
 def _trailing_marker_start(messages: Sequence[Message]) -> int:
@@ -447,6 +491,19 @@ class SessionHistoryManager:
     def messages(self) -> list:
         """The active message list (may be empty)."""
         return self.state.get("messages", [])
+
+    def retry_shortcut_pin(self) -> object:
+        """Follow the latest surviving opener, ignoring injections and guidance."""
+        if not self.is_bound:
+            return None
+        # A compressed turn can still be retried. The blocks keep its original
+        # messages in chronological order, including the opener's authorization.
+        folded = (block.messages for block in reversed(self.state.get("compressed_msgs", ())))
+        for messages in chain((self.messages,), folded):
+            for message in reversed(messages):
+                if opens_turn(message):
+                    return shortcut_pin_from_contents(message.contents, message.additional_properties)
+        return None
 
     def get_deep_copy(self) -> dict[str, Any] | None:
         """Return a deep copy of the current state, or ``None`` if empty."""
@@ -536,22 +593,28 @@ class SessionHistoryManager:
         """Check if history ends with error/interrupted markers."""
         return self.trailing_status_marker() is not None
 
-    def _trim_turn_tail(self, start: int, *, keep_turn_markers: bool = False) -> tuple[str, ...]:
+    def _trim_turn_tail(
+        self, start: int, *, abandon_pending: bool, keep_turn_markers: bool = False
+    ) -> FreshTurnCleanup:
         """Apply a fresh-turn or retry edit and keep its extension snapshot in sync."""
         state = self.state
         messages = self.messages
         tail = messages[start:]
         turns = [m for m in tail if m.additional_properties.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.TURN]
         retained = turns if keep_turn_markers else []
-        if len(tail) == len(retained):
-            return ()
+        hooks = plan_hook_cleanup(state, tail, abandon_pending=abandon_pending)
+        if len(tail) == len(retained) and not hooks.pending:
+            return FreshTurnCleanup()
 
         removed = _user_item_ids(tail)
-        extension_state.prepare_tail_edit(state, start, retained, removed_inputs=removed)
+        extension_state.prepare_history_edit(
+            state, hooks=hooks, tail_start=start, retained=retained, removed_inputs=removed
+        )
+        hooks.apply()
         messages[start:] = retained
         if turns and not keep_turn_markers:
             state["turn_counter"] = max(0, state.get("turn_counter", 0) - len(turns))
-        return removed
+        return FreshTurnCleanup(removed_item_ids=removed, removed_notices=hooks.removed)
 
     def remove_trailing_markers(self) -> None:
         """Remove interrupted/error/awaiting markers and turn markers from end of history.
@@ -577,7 +640,7 @@ class SessionHistoryManager:
         messages = state.get("messages")
         if not isinstance(messages, list):
             return
-        self._trim_turn_tail(_trailing_marker_start(messages))
+        self._trim_turn_tail(_trailing_marker_start(messages), abandon_pending=False)
 
     # ------------------------------------------------------------------
     # Sub-agent pause marker
@@ -664,6 +727,7 @@ class SessionHistoryManager:
         messages = state.get("messages")
         if not isinstance(messages, list) or not messages:
             return FreshTurnCleanup()
+
         end = _trailing_marker_start(messages)
         start = current_turn_start(messages[:end])
         region = messages[start:end]
@@ -677,7 +741,7 @@ class SessionHistoryManager:
             for message in region
         )
         if not has_work and not other_records_present and any(opens_turn(message) for message in region):
-            return FreshTurnCleanup(retired_previous_turn=True, removed_item_ids=self._trim_turn_tail(start))
+            return replace(self._trim_turn_tail(start, abandon_pending=True), retired_previous_turn=True)
 
         # A retry's unanswered guidance belongs to this turn, but is not work
         # for the next prompt to inherit. Keep the opener even when malformed
@@ -696,8 +760,8 @@ class SessionHistoryManager:
                 tail -= 1
             else:
                 break
-        return FreshTurnCleanup(
-            removed_item_ids=self._trim_turn_tail(end, keep_turn_markers=True),
+        return replace(
+            self._trim_turn_tail(end, abandon_pending=True, keep_turn_markers=True),
             retained_other_records=not has_work and other_records_present,
         )
 
@@ -735,8 +799,8 @@ class SessionHistoryManager:
             if m.additional_properties.get(HistoryMarkerKind.KEY) not in HistoryMarkerKind.STATUS_MARKERS
         ]
 
-    def keep_partial_answer(self, contents: Sequence[Content]) -> None:
-        """Append the answer a failed pass showed for a response history does not hold.
+    def keep_partial_answer(self, contents: Sequence[Content]) -> bool:
+        """Return whether this pass added a partial answer to history.
 
         The user saw it, so the saved turn keeps it, and the model reads it
         when the user's next message opens a new turn. A response that landed
@@ -746,10 +810,10 @@ class SessionHistoryManager:
         """
         state = self._state
         if state is None:
-            return
+            return False
         messages = state.get("messages")
         if not isinstance(messages, list):
-            return
+            return False
         held = {id(content) for message in messages for content in message.contents}
         segments: list[tuple[object, list[str]]] = []
         for content in contents:
@@ -765,10 +829,11 @@ class SessionHistoryManager:
             if (text := "".join(parts)).strip()
         ]
         if not kept:
-            return
+            return False
         message = Message("assistant", kept)
         ensure_analytics_item_id(message.additional_properties)
         messages.append(message)
+        return True
 
     def restore_unsent_input(self, inputs: Sequence[Message]) -> None:
         """Append the input messages of a pass that ended before history stored them.
@@ -909,7 +974,7 @@ class SessionHistoryManager:
         if created_at is not None:
             stamp_message_created_at(msg, created_at)
         ensure_analytics_item_id(msg.additional_properties, item_id=item_id)
-        copy_reminder_record(reminder_source, msg.additional_properties)
+        copy_user_input_metadata(reminder_source, msg)
         messages.append(msg)
 
     def tag_last_user_message(self, key: str, value: Any) -> None:
@@ -1737,7 +1802,7 @@ class SessionHistoryManager:
                     oversized.extend(
                         OversizedImage(message, item, item.uri)
                         for item in content.items or ()
-                        if _inline_image_over(item, max_bytes)
+                        if not item.additional_properties.get("extension_image") and _inline_image_over(item, max_bytes)
                     )
         return oversized
 
@@ -1857,8 +1922,9 @@ class SessionHistoryManager:
                 )
             if existing is None:
                 missing.append(injection)
-            else:
+            elif injection.consumption_id:
                 _stamp_consumption(existing, injection)
+            # A legacy text match can prevent duplication but cannot prove identity.
         _insert_consumed_injection_messages(messages, missing)
 
 
@@ -1867,7 +1933,7 @@ def _stamp_consumption(message: Message, injection: ConsumedInjection) -> None:
     ensure_analytics_item_id(message.additional_properties, item_id=injection.analytics_item_id)
     if injection.created_at is not None:
         stamp_message_created_at(message, injection.created_at)
-    copy_reminder_record(injection.wire_properties, message.additional_properties)
+    copy_user_input_metadata(injection.wire_properties, message)
 
 
 def _insert_consumed_injection_messages(messages: list[Message], injections: list[ConsumedInjection]) -> None:

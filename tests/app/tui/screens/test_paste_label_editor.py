@@ -15,7 +15,7 @@ from chrys.app.tui.widgets.chrome.draft_editor import DraftEditor
 from chrys.app.tui.widgets.chrome.input_bar import InputBar
 from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
 from chrys.foundation.events.bus import EventBus
-from chrys.foundation.text.draft_references import DraftReferences
+from chrys.foundation.text.draft_references import DraftReferences, iter_reference_labels
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.tui_helpers import click_when_settled
 from tests.support.waiting import wait_for
@@ -43,12 +43,19 @@ def _no_disk_or_observers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(GitBranchMonitor, "_start_observer", lambda _monitor, _target: None)
 
 
+def _positional(text: str, references: DraftReferences) -> DraftReferences:
+    """Bind the occurrences a non-SSH composer holds for *text*."""
+    if references.bound is None:
+        return references.at(tuple(iter_reference_labels(text, references)))
+    return references
+
+
 def _two_copies() -> ChatDraft:
     """The same paste twice and a field after both: ``[Pasted text #1 +5 lines] and [Pasted text #1 +5 lines] FIELD``."""
     references, entry = DraftReferences().with_new("paste", _SIX_LINES)
     text = f"{entry.label} and {entry.label} FIELD"
     start = text.index("FIELD")
-    return ChatDraft(text, ((start, start + 5),), references=references)
+    return ChatDraft(text, ((start, start + 5),), references=_positional(text, references))
 
 
 async def _click_label(app: _App, pilot, draft: ChatDraft, column: int) -> tuple[InputBar, TextArea, DraftEditor]:
@@ -165,12 +172,12 @@ async def test_saving_a_paste_whose_label_is_gone_changes_nothing() -> None:
         assert bar.draft().text == "no labels here"
 
 
-async def test_label_text_left_by_a_short_save_reads_as_that_label_as_a_paste_would() -> None:
-    # Accepted for now (backlog "标签按文字识别"): labels are known by their text, so a
-    # short save that leaves a live label's exact text behaves like pasting that text.
+async def test_label_text_left_by_a_short_save_stays_literal() -> None:
+    # A short save is ordinary text: a live label's spelling inside it stays literal.
     references, quote = DraftReferences().with_new("quote", "original quotation")
     references, paste = references.with_new("paste", _SIX_LINES)
-    draft = ChatDraft(f"{quote.label} and {paste.label}", references=references)
+    text = f"{quote.label} and {paste.label}"
+    draft = ChatDraft(text, references=_positional(text, references))
     app = _App()
     async with app.run_test(size=(120, 36)) as pilot:
         bar, _area, editor = await _click_label(app, pilot, draft, len(quote.label) + 7)
@@ -179,7 +186,7 @@ async def test_label_text_left_by_a_short_save_reads_as_that_label_as_a_paste_wo
         await _save(app, pilot)
 
         assert bar.draft().text == f"{quote.label} and See [Quote #1]"
-        assert bar.draft().sent_text() == "> original quotation\n\n and See \n> original quotation"
+        assert bar.draft().sent_text() == "> original quotation\n\n and See [Quote #1]"
 
 
 async def test_a_draft_changed_while_the_paste_editor_is_open_asks_for_a_second_commit() -> None:

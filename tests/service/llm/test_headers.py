@@ -84,6 +84,17 @@ def test_model_id_header_comes_from_profile():
     assert headers[MODEL_ID_HEADER] == "gpt-5.2"
 
 
+def test_model_id_header_percent_encodes_a_non_ascii_model_name():
+    """The body carries the name verbatim; only this metadata header needs ASCII."""
+    profile = _profile()
+    profile.model_id = "opus55-中文-012"
+
+    headers = _build_default_headers(None, profile)
+
+    assert headers[MODEL_ID_HEADER] == "opus55-%E4%B8%AD%E6%96%87-012"
+    assert headers[MODEL_ID_HEADER].isascii()
+
+
 def test_version_matches_package():
     from chrys import __version__
 

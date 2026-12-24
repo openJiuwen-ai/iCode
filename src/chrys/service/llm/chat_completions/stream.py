@@ -60,7 +60,15 @@ from .decode import (
     response_metadata,
     text_contents,
 )
-from .reasoning import REASONING_DETAILS_FIELD, REASONING_FORMAT_KEY, delta_reasoning, reasoning_fields
+from .reasoning import (
+    REASONING_DETAILS_FIELD,
+    REASONING_FORMAT_KEY,
+    delta_reasoning,
+    extract_tool_call_extra_content,
+    merge_tool_call_extra_content,
+    reasoning_fields,
+    tool_call_extra_content_props,
+)
 from .validation import raise_invalid_stream_event
 
 if TYPE_CHECKING:
@@ -86,12 +94,14 @@ class _PendingCall:
     name: str | None = None
     arguments: list[str] = field(default_factory=list)
     raws: list[Any] = field(default_factory=list)
+    extra_content: dict[str, Any] | None = None
 
-    def content(self) -> Content:
+    def content(self, *, origin: ReasoningOrigin | None = None, provider: str | None = None) -> Content:
         return Content.from_function_call(
             call_id=self.call_id or "",
             name=self.name or "",
             arguments="".join(self.arguments),
+            additional_properties=tool_call_extra_content_props(self.extra_content, origin=origin, provider=provider),
             raw_representation=self.raws[0] if len(self.raws) == 1 else self.raws,
         )
 
@@ -119,7 +129,7 @@ class StreamState:
 
     def __init__(self, variant: ChatCompletionsVariant, *, origin: ReasoningOrigin | None = None) -> None:
         self._variant = variant
-        # The endpoint that sends the stream, stamped on its reasoning_details.
+        # The endpoint that issued reasoning_details and tool-call extra_content.
         self._origin = origin
         self._choices: dict[int, _ChoiceState] = {}
         self._next_order = 0
@@ -387,6 +397,8 @@ class StreamState:
                         f"Non-string streamed tool-call arguments for choice {choice}, index {index!r}."
                     )
                 pending.arguments.append(arguments)
+            if (extra := extract_tool_call_extra_content(fragment)) is not None:
+                pending.extra_content = merge_tool_call_extra_content(pending.extra_content, extra)
             pending.raws.append(fragment if function is None else function)
 
     def _call_with_id(
@@ -474,7 +486,10 @@ class StreamState:
                     # starting a call the end of the stream would release.
                     self._choice(choice).finished = True
                 continue
-            contents.extend(_complete_calls(choice, state.calls, None if finished is None else finished.get(choice)))
+            reason = None if finished is None else finished.get(choice)
+            contents.extend(
+                _complete_calls(choice, state.calls, reason, origin=self._origin, provider=self._variant.provider)
+            )
             state.calls.clear()
             state.by_index.clear()
             state.by_id.clear()
@@ -486,7 +501,14 @@ class StreamState:
         return ChatResponseUpdate(contents=contents)
 
 
-def _complete_calls(choice: int, calls: list[_PendingCall], finish_reason: str | None) -> list[Content]:
+def _complete_calls(
+    choice: int,
+    calls: list[_PendingCall],
+    finish_reason: str | None,
+    *,
+    origin: ReasoningOrigin | None = None,
+    provider: str | None = None,
+) -> list[Content]:
     """The calls of one choice as contents, in index order.
 
     A call without an id keeps the kernel's id-less behavior. A call without a
@@ -515,7 +537,7 @@ def _complete_calls(choice: int, calls: list[_PendingCall], finish_reason: str |
                 choice,
                 call.index,
             )
-        contents.append(call.content())
+        contents.append(call.content(origin=origin, provider=provider))
     return contents
 
 

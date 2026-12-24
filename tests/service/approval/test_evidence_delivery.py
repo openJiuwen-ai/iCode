@@ -271,8 +271,10 @@ async def test_parallel_ask_user_live_registry_hook_extension_separation_and_spo
             call_id: str,
             arguments: Mapping[str, Any],
             result: Any,
+            target_binding_id: str | None = None,
         ) -> str | None:
             del name, kind, call_id, arguments, result
+            assert target_binding_id is None
             return "extension-rewritten-answer"
 
     ext_hooks = _FakeExtHooks()

@@ -24,6 +24,7 @@ def _original() -> ChatDraft:
     table, entry = EMPTY_REFERENCES.with_new("paste", "one\ntwo\nthree\nfour\nfive\nsix")
     text = f"before {entry.label} field after"
     start = text.index("field")
+    table = table.at(tuple(iter_reference_labels(text, table)))
     return ChatDraft(text, ((start, start + 5),), ShortcutIntent("fix", "Code", "model-a"), table)
 
 

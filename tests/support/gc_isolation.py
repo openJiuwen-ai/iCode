@@ -17,6 +17,8 @@ import gc
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+import pytest
+
 
 @contextmanager
 def earlier_tests_heap_frozen(*, collect_first: bool = False) -> Iterator[None]:
@@ -29,3 +31,14 @@ def earlier_tests_heap_frozen(*, collect_first: bool = False) -> Iterator[None]:
         yield
     finally:
         gc.unfreeze()
+
+
+@pytest.fixture(scope="module")
+def freeze_prior_modules() -> Iterator[None]:
+    """Collect once before a group of timed handshakes on a long-lived worker.
+
+    Only objects already alive at module setup are frozen. The collector can
+    still reclaim cycles created by each test, including during its waits.
+    """
+    with earlier_tests_heap_frozen(collect_first=True):
+        yield

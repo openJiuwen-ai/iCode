@@ -53,7 +53,7 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
-          version: "0.13.7"
+          version: "0.13.17"
           enable-cache: true
           prune-cache: true
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -188,7 +188,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
-          version: "0.13.7"
+          version: "0.13.17"
           enable-cache: true
           prune-cache: true
 
@@ -284,12 +284,9 @@ jobs:
         run: echo "filename=$(ls *.whl)" >> "$GITHUB_OUTPUT"
 
       - name: Prepare source builds (Windows on Arm)
-        # PyPI has no Windows Arm64 wheels for cryptography, grpcio,
-        # setproctitle and watchdog, so the offline distribution builds them
-        # from their locked sdists; all but cryptography need nothing beyond the
-        # image's MSVC. cryptography links OpenSSL statically, as its own wheels
-        # do, from a build vcpkg makes here out of a pinned vcpkg commit's port,
-        # not the image's vcpkg, whose ports move with every runner update.
+        # grpcio, setproctitle and watchdog still build from source on Windows
+        # Arm64. Only older refs that build cryptography from source need
+        # the pinned static OpenSSL build.
         # uv builds each sdist inside its cache, and cl.exe cannot write a path
         # longer than 260 characters: under setup-uv's cache in RUNNER_TEMP the
         # deepest grpcio object file takes 263, so the cache moves to the drive
@@ -299,6 +296,13 @@ jobs:
         env:
           VCPKG_COMMIT: e182cb4dd2df2ab02f66a1aabd5f35bbdc9522c7 # OpenSSL 3.6.5
         run: |
+          $uvCache = Join-Path (Split-Path $env:RUNNER_TEMP -Qualifier) "\uv"
+          "UV_CACHE_DIR=$uvCache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          # The cp311 stable ABI wheel also runs on the bundled CPython 3.14.
+          if (Select-String -LiteralPath repo/uv.lock -Pattern '/cryptography-[^/"]+-cp311-abi3-win_arm64\.whl"' -Quiet) {
+            exit 0
+          }
           $vcpkg = Join-Path $env:RUNNER_TEMP "vcpkg"
           git init --quiet $vcpkg
           git -C $vcpkg fetch --quiet --depth 1 https://github.com/microsoft/vcpkg.git $env:VCPKG_COMMIT
@@ -312,8 +316,6 @@ jobs:
           $openssl = Join-Path $vcpkg "installed\arm64-windows-static-md"
           "OPENSSL_DIR=$openssl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "OPENSSL_STATIC=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          $uvCache = Join-Path (Split-Path $env:RUNNER_TEMP -Qualifier) "\uv"
-          "UV_CACHE_DIR=$uvCache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Build offline distribution
         if: matrix.installer == 'offline'

@@ -149,3 +149,53 @@ def test_revert_workflow_runs_by_either_recorded_spelling(tmp_path: Path) -> Non
     assert len(results) == 1 and results[0].ok
     assert file.read_text() == "before"
     assert tracker.serialize() == before
+
+
+@pytest.mark.parametrize("edit_later", [False, True])
+def test_restored_move_source_after_workflow_reload(tmp_path: Path, edit_later: bool) -> None:
+    source, destination = tmp_path / "old", tmp_path / "new"
+    source.write_bytes(b"initial")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_workflow_run("first")
+    _write(tracker, source, "middle")
+    tracker.start_workflow_run("last")
+    tracker.pre_snapshot([str(source), str(destination)])
+    source.rename(destination)
+    tracker.record(str(destination), MutationOp.MOVE, MutationSource.SHELL, "mv", old_path=str(source))
+    last = WorkflowRunScope("last")
+    results = tracker.restore_files(tracker.get_rollback_plan_for_periods({last}))
+    assert results and all(result.ok for result in results)
+    assert source.read_bytes() == b"middle" and not destination.exists()
+    reopened = MutationTracker.deserialize(json.loads(json.dumps(tracker.serialize())), tracker.store)
+    if edit_later:
+        source.write_bytes(b"user")
+    plan = reopened.get_rollback_plan_for_periods({last, WorkflowRunScope("first")})
+    reopened.restore_files(plan)
+    assert source.read_bytes() == (b"user" if edit_later else b"initial")
+
+
+@pytest.mark.parametrize("edit_later", [False, True])
+def test_restored_file_edit_after_earlier_shell_write(tmp_path: Path, edit_later: bool) -> None:
+    target = tmp_path / "file"
+    target.write_bytes(b"initial")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_workflow_run("first")
+    tracker.pre_snapshot([str(target)])
+    target.write_bytes(b"middle")
+    tracker.record(str(target), MutationOp.MODIFY, MutationSource.SHELL, "shell")
+    tracker.start_workflow_run("last")
+    edit = tracker.record(str(target), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+    assert edit is not None
+    target.write_bytes(b"final")
+    tracker.record_after(edit, settled=True)
+
+    last = WorkflowRunScope("last")
+    (result,) = tracker.restore_files(tracker.get_rollback_plan_for_periods({last}))
+    assert result.changed and target.read_bytes() == b"middle"
+    reopened = MutationTracker.deserialize(json.loads(json.dumps(tracker.serialize())), tracker.store)
+    if edit_later:
+        target.write_bytes(b"user")
+    plan = reopened.get_rollback_plan_for_periods({last, WorkflowRunScope("first")})
+    (result,) = reopened.restore_files(plan)
+    assert result.ok is not edit_later
+    assert target.read_bytes() == (b"user" if edit_later else b"initial")

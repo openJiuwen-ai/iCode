@@ -107,6 +107,10 @@ Deletion permanently removes the conversation history, undo snapshots, and diagn
 
 To back up or move your setup, copy the entire configuration directory.
 
+### Session temporary files
+
+The agent can save verification scripts and intermediate results in the `tmp/` folder inside your session directory. These files are still available when you resume the session. Project rollback leaves them unchanged and `/fork` skips them. **Before deleting the session, copy any files you want to keep to your project or another folder.**
+
 ## Migrate session storage
 
 Changing **Session storage root** takes effect after a restart and does not move existing sessions automatically. Finish any active task and close other iCode instances before migrating:

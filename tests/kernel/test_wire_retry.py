@@ -1713,6 +1713,58 @@ async def test_mid_stream_token_update_reaches_retry_owner_before_disconnect() -
 
 
 @pytest.mark.asyncio
+async def test_resumed_stream_confirms_memory_before_posting_tool_results() -> None:
+    token = {"response_id": "resp_created"}
+    memory = "# Auto-loaded memory\n\n## File: AGENTS.md\n\nProject guidance\n"
+
+    async def interrupted() -> AsyncIterator[ChatResponseUpdate]:
+        yield _silent_update(continuation_token=token, response_id="resp_created", conversation_id="resp_created")
+        raise ConnectionError("stream dropped")
+
+    call = _call_update("c1", "echo", text="once")
+    call.response_id = "resp_created"
+    call.conversation_id = "resp_created"
+    wire = _ScriptedWire(
+        [
+            ResponseStream(interrupted(), finalizer=ChatResponse.from_updates),
+            [call],
+            [_text_update("done", conversation_id="resp_done")],
+            [_text_update("next answer", conversation_id="resp_next")],
+        ]
+    )
+    reminder = SystemReminderMiddleware(memory_text=memory)
+    layer = InvariantCheckedToolLoopLayer(
+        ChatMiddlewareLayer(wire, middleware=[reminder, ResponseValidationMiddleware()])
+    )
+    runs: list[str] = []
+    options = {"store": True, "tools": [_echo_tool(runs)]}
+    observed: list[Any] = []
+    first = layer.get_response(
+        [_user()], stream=True, options=options, client_kwargs={"continuation_token_observer": observed.append}
+    )
+    with pytest.raises(ConnectionError, match="stream dropped"):
+        async for _ in first:
+            pass
+
+    resumed = layer.get_response([_user()], stream=True, options={**options, "continuation_token": observed[-1]})
+    assert (await resumed.get_final_response()).text == "done"
+    assert runs == ["once"]
+    create, poll, followup = wire.calls
+    assert memory in create["messages"][0].text
+    assert poll["options"]["continuation_token"] == token
+    assert followup["options"]["conversation_id"] == "resp_created"
+    assert all(message.role != "user" for message in followup["messages"])
+
+    # Only a real user message could carry a duplicate after the tool-only request.
+    reminder.prepare_turn()
+    next_turn = layer.get_response([_user("next")], stream=True, options={**options, "conversation_id": "resp_done"})
+    assert (await next_turn.get_final_response()).text == "next answer"
+    [opener] = wire.calls[-1]["messages"]
+    assert opener.role == "user" and opener.text.startswith("next")
+    assert memory not in opener.text
+
+
+@pytest.mark.asyncio
 async def test_continuation_poll_does_not_consume_injections() -> None:
     injection = InjectionMiddleware()
     token = {"response_id": "bg-running"}

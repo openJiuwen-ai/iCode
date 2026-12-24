@@ -10,7 +10,10 @@ import pytest
 from textual.app import App, ComposeResult
 from textual.widgets import Button
 
-from chrys.app.tui.widgets.chrome.input_bar import InputBar, _ChatTextArea
+from chrys.app.tui.widgets.chrome.input_bar import ChatDraft, InputBar, _ChatTextArea
+from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionList
+from chrys.foundation.text.draft_references import iter_reference_labels
+from tests.app.tui.widgets._main_screen_input_app import _MainScreenInputBindingApp
 from tests.support.tui_helpers import WidgetApp
 from tests.support.waiting import wait_for
 
@@ -316,6 +319,149 @@ async def test_send_button_submit_resets_history_browse_state(monkeypatch: pytes
         await pilot.press("down")
         await pilot.pause()
         assert ib.value == ""
+
+
+async def test_history_navigation_keeps_differing_tables_through_undo_redo_and_new_edit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "chrys.app.tui.widgets.chrome.input_bar.append_history",
+        lambda text, *, session_id=None, instance_id=None, cwd=None: None,
+    )
+    paste_a = "A1\nA2\nA3\nA4\nA5\nA6"
+    app = _SubmitRecordingApp()
+    async with app.run_test() as pilot:
+        ib = app.query_one(InputBar)
+        chat = ib.query_one("#chat-input", _ChatTextArea)
+        ib.add_to_history("History")
+        chat.focus()
+        await wait_for(lambda: chat.has_focus, pilot=pilot, description="chat input focused")
+        assert ib.insert_reference("paste", paste_a) == "[Pasted text #1 +5 lines]"
+        chat.insert("tail")
+        original = chat.chat_draft()
+
+        await pilot.press("up")
+        await wait_for(lambda: chat.text == "History", pilot=pilot, description="history draft shown")
+        assert ib.insert_reference("paste", paste_a + " tail") == "[Pasted text #1 +5 lines]"
+        chat.insert("UNIQUE")
+        await wait_for(lambda: "UNIQUE" in chat.text, pilot=pilot, description="history draft edited")
+        history_draft = chat.chat_draft()
+
+        await pilot.press("down")
+        await wait_for(lambda: chat.text == original.text, pilot=pilot, description="original draft restored")
+        assert chat.references.same_identity(original.references)
+        chat.undo()
+        assert chat.text == ""
+        chat.undo()
+        assert chat.text == history_draft.text
+        assert chat.references.same_identity(history_draft.references)
+        chat.redo()
+        assert chat.text == ""
+        chat.redo()
+        assert chat.text == original.text
+        assert chat.references.same_identity(original.references)
+
+        chat.undo()
+        assert chat.text == ""
+        chat.insert("NEW")
+        assert chat.history.redo_stack == []
+        chat.undo()
+        assert chat.text == ""
+        chat.undo()
+        assert chat.text == history_draft.text
+        assert chat.references.same_identity(history_draft.references)
+
+        await pilot.press("enter")
+        expected = f"History {paste_a} tail UNIQUE"
+        await wait_for(lambda: app.submitted == [expected], pilot=pilot, description="history draft sent once")
+        assert chat.text == ""
+
+
+async def test_showing_an_empty_history_draft_keeps_a_dormant_table_and_undo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "chrys.app.tui.widgets.chrome.input_bar.append_history",
+        lambda text, *, session_id=None, instance_id=None, cwd=None: None,
+    )
+    async with WidgetApp(InputBar).run_test() as pilot:
+        ib = pilot.app.query_one(InputBar)
+        chat = ib.query_one("#chat-input", _ChatTextArea)
+        chat.focus()
+        await wait_for(lambda: chat.has_focus, pilot=pilot, description="chat input focused")
+        assert ib.insert_reference("paste", "A1\nA2\nA3\nA4\nA5\nA6") == "[Pasted text #1 +5 lines]"
+        chat.select_all()
+        await pilot.press("backspace")
+        assert chat.text == ""
+        assert chat.references.entries and chat.references.bound == ()
+        source = chat.chat_draft()
+        undo = list(chat.history.undo_stack)
+        redo = list(chat.history.redo_stack)
+
+        chat._show_history_draft(ChatDraft(""))
+
+        assert chat.text == ""
+        assert chat.chat_draft().same_identity(source)
+        assert list(chat.history.undo_stack) == undo
+        assert list(chat.history.redo_stack) == redo
+
+
+@pytest.mark.asyncio
+async def test_prompt_history_selection_undoes_through_dormant_references(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    history_text = "A1\nA2\nA3\nA4\nA5\nA6"
+
+    async def load_prompt_history(_input_bar: InputBar, *, max_entries: int) -> list[str]:
+        assert max_entries == 1000
+        return [history_text]
+
+    monkeypatch.setattr(InputBar, "load_prompt_history", load_prompt_history)
+    app = _MainScreenInputBindingApp()
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        input_bar = app.main_screen.query_one(InputBar)
+        chat = input_bar.query_one("#chat-input", _ChatTextArea)
+        input_bar.focus_input()
+        await wait_for(lambda: chat.has_focus, pilot=pilot, description="composer focus before history")
+        assert input_bar.insert_reference("paste", history_text) == "[Pasted text #1 +5 lines]"
+        chat.insert("UNIQUE")
+        entry = chat.references.entries[0]
+        source_text = chat.text
+        source_sent = chat.chat_draft().sent_text()
+        assert history_text in source_sent and "UNIQUE" in source_sent
+        chat.select_all()
+        await pilot.press("backspace")
+        assert chat.text == ""
+        assert chat.references.entries[0] is entry
+        assert chat.references.bound == ()
+
+        await pilot.press("ctrl+r")
+        suggestions = app.main_screen.query_one(SuggestionList)
+        await wait_for(
+            lambda: suggestions.mode == "history" and suggestions._values == [history_text],
+            pilot=pilot,
+            description="prompt history row loaded",
+        )
+        await pilot.press("enter")
+        await wait_for(lambda: chat.text == history_text, pilot=pilot, description="history text selected")
+        assert chat.references.entries == ()
+
+        chat.undo()
+        assert chat.text == ""
+        assert chat.references.entries[0] is entry
+        assert chat.references.bound == ()
+        chat.undo()
+        assert chat.text == source_text
+        live = list(iter_reference_labels(chat.text, chat.references))
+        assert [(label.start, label.end, label.reference is entry) for label in live] == [(0, len(entry.label), True)]
+        assert chat.chat_draft().sent_text() == source_sent
+        chat.redo()
+        assert chat.text == ""
+        chat.redo()
+        assert chat.text == history_text
+        assert chat.references.entries == ()
 
 
 async def test_input_bar_add_to_history_persists_session_and_instance_id(monkeypatch: pytest.MonkeyPatch) -> None:

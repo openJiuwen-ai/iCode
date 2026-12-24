@@ -76,9 +76,15 @@ from chrys.orchestration.engine.workspaces import (
 )
 from chrys.orchestration.session_hooks import read_hooks_strict
 from chrys.service.approval.policy import ApprovalMode
-from chrys.service.profiles.agents.registry import resolve_launch_profile
+from chrys.service.profiles.agents.registry import (
+    is_managed_agent_name,
+    is_managed_agent_selector,
+    resolve_launch_profile,
+)
 from chrys.service.profiles.models.resolver import (
     active_model_profile_fields,
+    is_managed_model_id,
+    is_private_model,
     model_for_agent,
     resolve_for_agent,
     resolve_selectable_profile,
@@ -396,12 +402,14 @@ class RuntimeControls:
     def _record_new_session_agent(self, event: AgentProfileSwitch, profile: AgentProfile) -> None:
         """Make the user's own pick the agent new sessions start on; a fallback only repairs a dead one."""
         if event.source == "user":
-            self._session.new_session_agent = profile.name
+            self._session.launch_agent = profile
+            return
+        launch = self._session.launch_agent
+        if isinstance(launch, str) or (launch is not None and is_managed_agent_name(launch.name)):
             return
         registry = self._agent_registry
-        kept = registry.get(self._session.new_session_agent) if registry is not None else None
-        if kept is None or kept.sub_agent_only:
-            self._session.new_session_agent = profile.name
+        kept = registry.get_native_profile(launch.name, launch.id) if registry and launch else None
+        self._session.launch_agent = kept if kept is not None and not kept.sub_agent_only else profile
 
     async def on_session_only_switch(self, event: SessionOnlySwitch) -> None:
         """Switch this session's own agent and/or model in one rebuild, or neither (a prompt shortcut's).
@@ -727,6 +735,7 @@ class RuntimeControls:
 
         report: list[MessageRef] = []
         profiles = None
+        selected = None
         resources: ReloadResources | None = None
         kept_model = False
         release_pin = False
@@ -776,7 +785,12 @@ class RuntimeControls:
                     profiles.check_versions()
                     report.extend(profiles.report)
                     own_model = self._settings_handle.session_model
-                    if own_model and resolve_selectable_profile(profiles.models, own_model) is None:
+                    # A bound agent can temporarily mask a session's original plugin source.
+                    if (
+                        own_model
+                        and not is_managed_model_id(own_model)
+                        and resolve_selectable_profile(profiles.models, own_model) is None
+                    ):
                         session = {}
                         report.append(_SESSION_MODEL_REMOVED.bind(model=own_model))
                     pinned = pins.get("model_profile_override") if self._session.model_profile_pinned else None
@@ -802,6 +816,7 @@ class RuntimeControls:
                     report.append(
                         (_RELOAD_DONE if self._session.agent_profile is not None else _RELOAD_SETTINGS_ONLY).bind()
                     )
+                    selected = await self._reload_agent_profile(candidate.settings, profiles, report)
                     candidate, kept_model = self._reload_model_default(candidate, profiles, report)
                 # Routed after the load, not excluded from it: the reload still has
                 # to report a RESTART value the user typed wrong, it just must not
@@ -855,16 +870,8 @@ class RuntimeControls:
                 # saved to user YAML (e.g. MCP enabled/disabled) take effect immediately.
                 profile_for_restart = self._session.agent_profile
                 if profile_for_restart is not None and profiles is not None and profiles.agents is not None:
-                    current = profile_for_restart
-                    view = profiles.agents
-                    selected = profiles.updated_agent(current)
-                    if selected is None or selected not in view.list_profiles():
-                        selected = resolve_launch_profile(view, loaded.settings.default_agent)
-                        if selected is None:
-                            raise ConfigValueError(_NO_AGENT.bind())
-                        report.append(_PROFILE_FALLBACK.bind(old=current.name, new=selected.name))
-                    elif selected.name != current.name:
-                        report.append(_PROFILE_RENAMED.bind(old=current.name, new=selected.name))
+                    if selected is None:
+                        raise ConfigValueError(_NO_AGENT.bind())
                     previous_model = self._current.manifest.active_profile
                     if previous_model and is_model_profile_selectable(previous_model):
                         effective = self._settings_handle.prepare(loaded, session=session).effective.settings
@@ -878,7 +885,9 @@ class RuntimeControls:
                             and not selected.model.profile_id
                             and resolve_selectable_profile(profiles.models, previous_model.id) is not None
                         )
-                        if not is_model_profile_selectable(resolved) and not cleared_default:
+                        # Private plugin models are resolved on the build-local registry.
+                        private_model = is_private_model(selected.model.profile_id)
+                        if not private_model and not is_model_profile_selectable(resolved) and not cleared_default:
                             raise ConfigValueError(_RELOAD_UNAVAILABLE.bind(model=previous_model.name))
                     profile_for_restart = selected
                 elif profile_for_restart is not None and self._agent_registry is not None:
@@ -989,8 +998,8 @@ class RuntimeControls:
                     )
                     raise
             if event.manual:
-                if profile_for_restart is not None:
-                    report.extend(self._profile_reference_report(profile_for_restart))
+                if self._session.agent_profile is not None:
+                    report.extend(self._profile_reference_report(self._session.agent_profile))
                 new = self._settings_handle.loaded
                 before = dataclasses.asdict(old_effective.settings) | self._launch_defaults | event.tui_projection
                 after = dataclasses.asdict(new.settings)
@@ -1040,11 +1049,19 @@ class RuntimeControls:
         report: list[MessageRef] = []
         models = self._model_registry
         bound = profile.model.profile_id
-        if bound and active is not None and models is not None and models.get(bound) is None:
+        if (
+            bound
+            and not is_private_model(bound)
+            and active is not None
+            and models is not None
+            and models.get(bound) is None
+        ):
             report.append(_MISSING_BOUND_MODEL.bind(agent=profile.name, missing=bound, actual=active.id))
         for ref in profile.sub_agents.agents:
             tool = ref.tool_name or ref.profile
             child = self._agent_registry.get(ref.profile) if self._agent_registry is not None else None
+            if ":agent/" in ref.profile and tool in manifest.runtime_details.sub_agent_tools:
+                continue
             if child is None or tool not in manifest.runtime_details.sub_agent_tools:
                 report.append(_UNAVAILABLE_CHILD.bind(parent=profile.name, child=ref.profile, tool=tool))
             elif (
@@ -1056,6 +1073,42 @@ class RuntimeControls:
                 actual = resolve_for_agent(models, self._settings_handle.settings, child, fallback=active)
                 report.append(_MISSING_BOUND_MODEL.bind(agent=child.name, missing=bound, actual=actual.id))
         return report
+
+    async def _reload_agent_profile(
+        self, settings: Settings, profiles: ProfileReload, report: list[MessageRef]
+    ) -> AgentProfile | None:
+        """Resolve the current identity before discovering newly enabled public profiles."""
+        current = self._session.agent_profile
+        agents = profiles.agents
+        selected = profiles.updated_agent(current) if current is not None else None
+        fallback = current is not None and agents is not None and selected not in agents.list_profiles()
+        if fallback:
+            selected = resolve_launch_profile(agents, settings.default_agent)
+
+        if self._session.surface in (SessionSurface.CLI, SessionSurface.TUI):
+            missing_agent = fallback and selected is None and is_managed_agent_selector(settings.default_agent)
+            bound = selected.model.profile_id if selected else ""
+            missing_model = profiles.models is not None and any(
+                ":model/" in selector.casefold()
+                and not is_private_model(selector)
+                and resolve_selectable_profile(profiles.models, selector) is None
+                for selector in (settings.model_profile, bound)
+            )
+            if missing_agent or missing_model:
+                from chrys.service.plugins.runtime import discover_profiles
+
+                await asyncio.to_thread(
+                    discover_profiles, self._session_workdir(), agents if missing_agent else None, profiles.models
+                )
+                profiles.check_versions()
+                if missing_agent and agents is not None:
+                    selected = resolve_launch_profile(agents, settings.default_agent)
+        if current and selected:
+            if fallback:
+                report.append(_PROFILE_FALLBACK.bind(old=current.name, new=selected.name))
+            elif selected.name != current.name:
+                report.append(_PROFILE_RENAMED.bind(old=current.name, new=selected.name))
+        return selected
 
     def _reload_model_default(
         self, candidate: LoadedSettings, profiles: ProfileReload, report: list[MessageRef]
@@ -1083,7 +1136,9 @@ class RuntimeControls:
                     model_edit=ModelFileChange(candidate.file_model, same_id.id, candidate.source_for(key), revision),
                     settings=dataclasses.replace(candidate.settings, model_profile=same_id.id),
                 ), False
-        if not requested or selected is not None:
+        # A source-pinned default may be masked by the current agent. Keep it
+        # until the user chooses again, even if its source is no longer installed.
+        if not requested or selected is not None or (not candidate.model_edit and is_managed_model_id(requested)):
             return candidate, False
         if candidate.model_edit and (not previous or resolve_selectable_profile(profiles.models, previous) is not None):
             if self._current.loaded is None:
@@ -1105,7 +1160,9 @@ class RuntimeControls:
             replacement = next(
                 (
                     p
-                    for p in sorted(profiles.models.list_profiles(), key=lambda p: (p.name.casefold(), p.id))
+                    for p in sorted(
+                        profiles.models.list_profiles(include_managed=False), key=lambda p: (p.name.casefold(), p.id)
+                    )
                     if is_model_profile_selectable(p)
                 ),
                 None,
@@ -1128,7 +1185,7 @@ class RuntimeControls:
         """The session's own choices a reload commits: without its model once the user chose one or it is gone."""
         session = self._settings_handle.session_values
         model_id = self._settings_handle.session_model
-        if model_id and (model_chosen or not self._model_selectable(model_id)):
+        if model_id and (model_chosen or (not is_managed_model_id(model_id) and not self._model_selectable(model_id))):
             return {}
         return session
 

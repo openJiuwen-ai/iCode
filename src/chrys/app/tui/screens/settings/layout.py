@@ -426,7 +426,6 @@ TABS: tuple[SettingsTab, ...] = (
                     SettingRowSpec("approval.default_mode", hint=_HINT_APPROVAL_DEFAULT_MODE),
                     SettingRowSpec("approval.allow_git_writes", hint=_HINT_APPROVAL_ALLOW_GIT_WRITES),
                     SettingRowSpec("approval.auto_review", hint=_HINT_APPROVAL_AUTO_REVIEW),
-                    SettingRowSpec("approval.baseline_learning_interval_replies"),
                     SettingRowSpec("approval.timeout_seconds", hint=_HINT_APPROVAL_TIMEOUT_SECONDS),
                     SettingRowSpec("ui.approval.defer_while_judging", hint=_HINT_APPROVAL_DEFER_WHILE_JUDGING),
                 ),
@@ -590,6 +589,7 @@ DEFERRED_KEYS: frozenset[str] = frozenset(
         "context.warn_threshold_pct",
         # Keep the backend/config surface while its product UX is undecided.
         "trajectory.verify_commands",
+        "approval.baseline_learning_interval_replies",
         # Web-tool tuning knobs settable via the user settings file; the panel
         # keeps only the common web controls (modes, results, proxy, search grants).
         "tools.web_search.timeout_seconds",

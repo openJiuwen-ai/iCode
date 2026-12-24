@@ -111,6 +111,30 @@ async def test_queue_injection_tracks_pending_id_and_publishes_it() -> None:
 
 
 @pytest.mark.asyncio
+async def test_queue_injection_does_not_own_same_value_new_identity_draft() -> None:
+    from chrys.foundation.text.draft_references import EMPTY_REFERENCES
+
+    state = MainScreenState()
+    bus = EventBus()
+    view = _FakeInputFlowView()
+    workers: list[Callable[[], Awaitable[object]]] = []
+    controller = _make_controller(state, bus, view, workers)
+    await _collect(bus, UserMessage)
+    draft_refs, _ = EMPTY_REFERENCES.with_new("quote", "said")
+    locked_refs, _ = EMPTY_REFERENCES.with_new("quote", "said")
+    draft = ChatDraft("ask", references=draft_refs)
+    locked = ChatDraft("ask", references=locked_refs)
+    assert locked == draft
+    assert not locked.same_identity(draft)
+    view.draft_on_lock = lambda: locked
+
+    await controller.queue_injection("ask", draft=draft)
+
+    assert "unlock_input_keep_if_locked" in view.calls
+    assert state.pending_injection.active is False
+
+
+@pytest.mark.asyncio
 async def test_cancel_pending_injection_unlocks_and_publishes_cancel() -> None:
     state = MainScreenState()
     bus = EventBus()

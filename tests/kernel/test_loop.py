@@ -39,7 +39,7 @@ from chrys.kernel.loop import (
     DEFAULT_MAX_CONSECUTIVE_ERRORS,
     DEFAULT_MAX_ITERATIONS,
     ToolLoopLayer,
-    _extract_function_calls,
+    unresolved_function_calls,
 )
 from chrys.kernel.middleware import (
     ChatMiddlewareLayer,
@@ -1400,6 +1400,6 @@ def test_extract_function_calls_dedups_within_the_whole_response() -> None:
         ]
     )
 
-    calls = _extract_function_calls(response)
+    calls = unresolved_function_calls(response)
 
     assert calls == [repeated_first.contents[0]]

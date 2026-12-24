@@ -38,7 +38,9 @@ async def refuse_while_working_dir_missing(bus: EventBus, session: ActiveSession
     return True
 
 
-async def publish_working_dir_missing(bus: EventBus, session_id: str | None, path: str) -> None:
+async def publish_working_dir_missing(
+    bus: EventBus, session_id: str | None, path: str, *, note_message_id: str | None = None
+) -> None:
     """Publish the :class:`Error` that tells frontends *path* is gone."""
     await bus.publish(
         Error(
@@ -46,5 +48,6 @@ async def publish_working_dir_missing(bus: EventBus, session_id: str | None, pat
             message=f"Working directory no longer exists: {surrogate_safe_text(path)}",
             display_message=_WORKING_DIR_MISSING.bind(path=DisplayPath(path)),
             session_id=session_id,
+            note_message_id=note_message_id,
         )
     )

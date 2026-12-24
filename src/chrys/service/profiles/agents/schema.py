@@ -5,10 +5,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE, KIND_SHELL, KIND_TODO
 from chrys.service.tools.builtins.web.config import WebFetchConfigPatch, WebSearchConfigPatch
+
+if TYPE_CHECKING:
+    from chrys.service.plugins.managed_extensions import ManagedExtension
 
 
 @dataclass
@@ -102,6 +105,18 @@ class MCPServerConfig:
     """Initial visible subset for progressive loading; must also be permitted by ``allowed_tools``."""
     request_timeout: int | None = None
     max_tool_result_tokens: int | None = None
+
+
+@dataclass(kw_only=True)
+class BoundMCPServer(MCPServerConfig):
+    """Build-local server. Only references, never resolved credentials, enter profiles."""
+
+    binding: str
+    optional: bool
+    credentials: dict[str, dict[str, str]]
+    authorization: str
+    grant: str = ""
+    activation: str = ""
 
 
 @dataclass
@@ -348,7 +363,7 @@ class CompactionConfig:
 
 @dataclass
 class MemoryConfig:
-    """Auto-loaded reference content injected into the agent's system prompt.
+    """Memory files and folders delivered to the agent in system reminders.
 
     Relative files and folders are resolved against the session workspace cwd.
     File and folder paths may also be absolute.  Only ``.md`` and ``.txt``
@@ -405,3 +420,12 @@ class AgentProfile:
     compaction: CompactionConfig = field(default_factory=CompactionConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(kw_only=True)
+class BoundAgentProfile(AgentProfile):
+    """Tool events use the stable binding. Context compatibility also includes the current grant."""
+
+    binding: str
+    grant: str = ""
+    managed_extensions: tuple[ManagedExtension, ...] = field(default=(), repr=False)

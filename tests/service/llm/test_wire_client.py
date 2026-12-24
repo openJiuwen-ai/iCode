@@ -22,7 +22,7 @@ from chrys.foundation.trajectory.envelope import ActorRole
 from chrys.foundation.trajectory.event_types import EventType, ExchangeOutcome
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory_timing import TRAJECTORY_TIMING_KEY, build_trajectory_timing
-from chrys.foundation.util.chrys_headers import PARENT_SESSION_ID_HEADER, SESSION_ID_HEADER
+from chrys.foundation.util.chrys_headers import MODEL_ID_HEADER, PARENT_SESSION_ID_HEADER, SESSION_ID_HEADER
 from chrys.kernel import (
     AgentResponse,
     AgentSession,
@@ -613,7 +613,8 @@ async def test_a_forwarded_exchange_is_left_to_the_loop_that_owns_it() -> None:
     assert not sink.of_type(EventType.MODEL_EXCHANGE_FINISHED)
 
 
-async def test_a_per_request_model_override_cannot_grow_past_the_line_budget() -> None:
+@pytest.mark.parametrize("nested", [False, True], ids=["model", "extra_body"])
+async def test_a_per_request_model_override_cannot_grow_past_the_line_budget(nested: bool) -> None:
     """A profile's chat options are unrestricted, and the per-request model
     override is the one request fact only the start marker carries: one long
     enough to make that line unwritable would leave the terminal closing a
@@ -621,10 +622,10 @@ async def test_a_per_request_model_override_cannot_grow_past_the_line_budget() -
     sink = FakeSink()
     client = _StreamWireClient(None)
     client.model = "client-model"
+    model = {"model": "m" * 200_000}
+    options = {"extra_body": model} if nested else model
     with trajectory_scope(make_context(sink)), internal_side_call_scope(), side_call_scope(ActorRole.COMPLETER):
-        stream = client._inner_get_response(
-            messages=[Message("user", ["hi"])], options={"model": "m" * 200_000}, stream=True
-        )
+        stream = client._inner_get_response(messages=[Message("user", ["hi"])], options=options, stream=True)
         await stream.get_final_response()
 
     # The sink applies the writer's own checks, so an unbounded override fails
@@ -633,13 +634,14 @@ async def test_a_per_request_model_override_cannot_grow_past_the_line_budget() -
     assert sink.only(EventType.MODEL_EXCHANGE_FINISHED).payload["outcome"] == ExchangeOutcome.SUCCESS
 
 
-async def test_a_request_without_a_model_override_reports_the_clients_model() -> None:
+@pytest.mark.parametrize("options", [{}, {"extra_body": {"top_k": 20}}], ids=["empty", "other-body-fields"])
+async def test_a_request_without_a_model_override_reports_the_clients_model(options: dict[str, Any]) -> None:
     """A side call names no model in its options, and a failed one has no response to name it."""
     sink = FakeSink()
     client = _StreamWireClient(None)
     client.model = "client-model"
     with trajectory_scope(make_context(sink)), internal_side_call_scope(), side_call_scope(ActorRole.COMPLETER):
-        stream = client._inner_get_response(messages=[Message("user", ["hi"])], options={}, stream=True)
+        stream = client._inner_get_response(messages=[Message("user", ["hi"])], options=options, stream=True)
         await stream.get_final_response()
 
     assert sink.only(EventType.MODEL_EXCHANGE_STARTED).payload["request_model"] == "client-model"
@@ -726,12 +728,38 @@ def test_a_client_with_request_headers_stamps_them() -> None:
     assert request["extra_headers"][SESSION_ID_HEADER] == "s"
 
 
+@pytest.mark.parametrize("model", [None, "", 42, "bad\x00id", "bad\udcff", "模型\u3000"])
+def test_invalid_extra_body_model_cannot_fall_back_to_the_top_level_header(model: object) -> None:
+    request: dict[str, Any] = {"model": "top-level", "extra_body": {"model": model}}
+
+    with pytest.raises(ValueError, match=r"extra_body\.model|Model ID"):
+        RequestHeaders().stamp(request)
+
+
+def test_extra_body_without_a_model_keeps_the_top_level_header() -> None:
+    request: dict[str, Any] = {"model": "top-level", "extra_body": {"top_k": 20}}
+
+    RequestHeaders().stamp(request)
+
+    assert request["extra_headers"][MODEL_ID_HEADER] == "top-level"
+
+
 def test_the_header_charset_gate_judges_a_model_id_before_the_body_is_repaired() -> None:
     request: dict[str, Any] = {"model": "m\udcff", "messages": [{"content": "bad \udcff byte"}]}
 
     # A model id is a choice, not display text: rewriting it would hide the local error and 404 later.
     with pytest.raises(ValueError, match="Model ID contains"):
         _ScriptedWireClient(request_headers=RequestHeaders(session_id="s"))._finalize_request(request)
+
+
+def test_a_non_ascii_model_id_stays_verbatim_in_the_body_and_is_encoded_in_the_header() -> None:
+    """The JSON body carries the gateway's model name as-is; only the metadata header is encoded."""
+    request: dict[str, Any] = {"model": "opus55-中文-012"}
+
+    _ScriptedWireClient(request_headers=RequestHeaders(session_id="s"))._finalize_request(request)
+
+    assert request["model"] == "opus55-中文-012"
+    assert request["extra_headers"][MODEL_ID_HEADER] == "opus55-%E4%B8%AD%E6%96%87-012"
 
 
 def test_the_header_charset_gate_judges_a_caller_header_before_the_body_is_repaired() -> None:

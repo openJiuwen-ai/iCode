@@ -167,6 +167,8 @@ async def input(event):
         if event.state == "awaiting_retry":
             assert event.node_id == "node" and event.attempt <= 2
             if fail_restart and event.attempt == 1:
+                reminder = observations[0][0]._require_kernel_parts().reminder
+                assert reminder.catalog_checkpoint("resp-0-done") is not None
                 sys.modules["_chrys_extension_generation"].fail_restart = True
             await host.event_bus.publish(
                 WorkflowNodeRetryRequest(
@@ -193,6 +195,8 @@ async def input(event):
             assert failed is not None and failed.status == "failed"
             assert "guard unavailable" in failed.error
             assert not failed.replay.messages
+            reminder = observations[0][0]._require_kernel_parts().reminder
+            assert reminder.catalog_checkpoint("resp-0-done") is None
             return
         assert result.outcome.value == "completed"
         assert len(starts) == 1 and starts[0].opening_prompt == "Review"

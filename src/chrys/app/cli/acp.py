@@ -20,8 +20,8 @@ from chrys.app.acp.server import ChrysAcpServer
 from chrys.app.acp.session_manager import AcpSessionManager
 from chrys.app.acp.transport import AbortableMessageSender
 from chrys.app.cli.launch_cwd import launch_cwd_missing_message
+from chrys.app.cli.runtime_parsers import build_acp_parser as build_parser
 from chrys.app.features.buddy.lifecycle import on_successful_turn as on_buddy_successful_turn
-from chrys.foundation.branding import APP_COMMAND, APP_DISPLAY_NAME
 from chrys.foundation.config.settings import Settings, resolve_sessions_dir
 from chrys.foundation.config.settings_store import LoadedSettings
 from chrys.foundation.config.spec import Source
@@ -39,41 +39,6 @@ from chrys.service.profiles.models.resolver import resolve_for_agent
 from chrys.service.tools.background.crash import find_left_behind, stop_left_behind
 
 logger = logging.getLogger(__name__)
-
-
-def build_parser() -> argparse.ArgumentParser:
-    """Build the ``chrys acp`` argument parser."""
-    parser = argparse.ArgumentParser(
-        prog=f"{APP_COMMAND} acp",
-        description=f"Run {APP_DISPLAY_NAME} as an Agent Client Protocol stdio server.",
-        add_help=False,
-    )
-    parser.add_argument(
-        "-h", "--help", action="help", default=argparse.SUPPRESS, help="Show this help message and exit"
-    )
-    parser.add_argument("-a", "--agent", default="Code", help="Agent profile id, name, or display name to expose")
-    parser.add_argument(
-        "--approval",
-        choices=["manual", "auto", "bypass"],
-        default="manual",
-        help="Initial approval mode for ACP sessions",
-    )
-    parser.add_argument(
-        "-C",
-        "--workdir",
-        metavar="DIR",
-        dest="cwd",
-        default=None,
-        help="Default working directory for ACP requests that omit cwd",
-    )
-    parser.add_argument(
-        "--ask-user-timeout",
-        metavar="SECONDS",
-        type=int,
-        default=None,
-        help="Seconds to wait for ask_user replies; omit or pass <=0 to wait indefinitely (client owns timing)",
-    )
-    return parser
 
 
 def _configure_logging() -> None:

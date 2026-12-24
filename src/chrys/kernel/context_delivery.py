@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -16,6 +16,7 @@ from chrys.foundation.trajectory.metadata import read_operation_id, stamp_operat
 from ._content import Content
 from ._types import Message
 from .compaction import _IMAGE_FALLBACK_TOKENS, estimate_message_image_tokens
+from .context_marks import InputMark
 from .context_plan import STATE_KEY as STATE_KEY
 from .context_plan import ContextPlan, Key, Ledger, Placement, Projection, RemotePrefix, Target
 
@@ -34,6 +35,7 @@ class ContextPrefix(ServicePrefixState):
 
     image_tokens: int
     pending_calls: tuple[tuple[str, str | None], ...] = ()
+    marks: tuple[InputMark, ...] = (InputMark("unknown_prefix"),)
 
     @classmethod
     def confirmed(
@@ -42,7 +44,9 @@ class ContextPrefix(ServicePrefixState):
         # Evidence omits image bytes and dimensions. Keep only the measured cost.
         images = projection.image_tokens + sum(map(estimate_message_image_tokens, response))
         identities = tuple((c.call_id or "", read_operation_id(c.additional_properties)) for c in calls)
-        return cls(prefix.handle, prefix.scope_fingerprint, prefix.confirmed_snapshot, images, identities)
+        return cls(
+            prefix.handle, prefix.scope_fingerprint, prefix.confirmed_snapshot, images, identities, projection.marks
+        )
 
     def pairing_calls(self) -> tuple[Content, ...]:
         # Recreate only what the exchange grammar consumes, never tool arguments.
@@ -105,7 +109,8 @@ class ContextDelivery:
             raise ValueError("Invalid context identity")
         self._updates.append((key, surrogate_safe_text(text) if text is not None else None))
 
-    def finish_interrupted(self, session: AgentSession, *, retained: bool) -> None:
+    def finish_interrupted(self, session: AgentSession, *, retained: bool, invalidated: Set[str] = frozenset()) -> bool:
+        """Return whether the retained answer committed its context without confirming delivery."""
         pending = self._receipt
         continuation = session.response_continuation
         resumable = (
@@ -114,13 +119,18 @@ class ContextDelivery:
             and continuation.request_snapshot.request_id == pending.request_id
             and self._current(session, pending)
         )
+        committed = False
         if retained and pending is not None and not pending.suspended:
-            self.commit(session, pending.request_id, partial=True)
+            committed = self.commit(session, pending.request_id, partial=True) is not None
         self.cancel()
         if resumable and pending is not None:
+            # A checkpoint must not change the baseline of a suspended poll.
+            if invalidated and not committed:
+                Ledger.withdraw(pending.history, invalidated)
             # Manual Continue may retrieve this exact response. Its create consumed
             # nothing staged after this pass, and cannot land until a matching poll.
             self._receipt = replace(pending, baseline=Ledger.load(pending.history), consumed=0, suspended=True)
+        return committed
 
     def resume_poll(self, session: AgentSession, request_id: str | None) -> None:
         pending = self._receipt
@@ -227,7 +237,7 @@ class ContextAttempt:
                 targets[key] = Target(*key, old.version + 1 if old else 1, text)
         result = Ledger(tuple(targets.values()), self.baseline.placements)
         handle = self._handle(options)
-        return ContextPlan(handle, self._remote(handle, count), result, count, self.budget)
+        return ContextPlan(handle, self._remote(handle, count), self.baseline.targets, result, count, self.budget)
 
     def _handle(self, options: Mapping[str, Any]) -> EffectiveConversationHandle:
         from .client import resolve_effective_conversation_handle
@@ -239,20 +249,23 @@ class ContextAttempt:
 
     def _remote(self, resolution: EffectiveConversationHandle, count: Callable[[str], int]) -> RemotePrefix:
         if not resolution.is_continuation:
-            return RemotePrefix()
+            return RemotePrefix(placements=(), placement_tokens=0)
         prefix = _complete_prefix(self.prefix, resolution.handle, self.scope)
         if prefix is None:
             raise ValueError("Unknown context prefix")
         snapshot = prefix.confirmed_snapshot
         placements = {p.occurrence: p for p in self.baseline.placements}
         remote = []
+        placement_tokens = 0
         native_tokens = 0
         image_tokens = 0
         for entry in snapshot.messages:
             if entry.source == "extension_context":
                 if entry.occurrence_id not in placements:
                     raise ValueError("Unknown context prefix")
-                remote.append(placements[entry.occurrence_id])
+                placement = placements[entry.occurrence_id]
+                remote.append(placement)
+                placement_tokens += placement.cost(count)
                 continue
             # A service delta omits prior native input and replies. Estimate the
             # confirmed prefix separately, without spending the extension budget.
@@ -271,7 +284,14 @@ class ContextAttempt:
         if isinstance(prefix, ContextPrefix):
             image_tokens = prefix.image_tokens
             calls = prefix.pairing_calls()
-        return RemotePrefix(tuple(remote), native_tokens + image_tokens, image_tokens, calls)
+        return RemotePrefix(
+            placements=tuple(remote),
+            native_tokens=native_tokens + image_tokens,
+            image_tokens=image_tokens,
+            calls=calls,
+            placement_tokens=placement_tokens,
+            marks=prefix.marks if isinstance(prefix, ContextPrefix) else (InputMark("unknown_prefix"),),
+        )
 
 
 class ContextSlot(dict[str, Any]):
@@ -318,9 +338,36 @@ class ContextMessages(list[Message]):
         for placement in (*projection.replay, *projection.additions):
             self.slots.setdefault(id(ends[placement.anchor]), []).append(ContextSlot(placement))
 
-    def observe_encoding(self) -> EncodedContext:
+    def observe_encoding(self) -> ProjectedContext:
         if self.observer is None:
             raise ValueError("Context projection requires a request observer")
         encoded = EncodedContext(self)
         self.observer(encoded, self.options)
         return encoded
+
+
+class ContextReplay(ContextMessages):
+    """A detached side-call prefix. No delivery receipt or conversation observer."""
+
+    @classmethod
+    def capture(cls, plan: ContextPlan, messages: tuple[Message, ...]) -> Sequence[Message] | None:
+        try:
+            projection, ends = plan.replay_only(messages)
+        except ValueError:
+            # An unsafe prefix must use the scoped summary path.
+            return None
+        if not projection.replay:
+            return messages
+        return cls(messages, ends, projection, plan.handle, {}, None)
+
+    def rebind(self, views: Sequence[Message], options: Mapping[str, Any]) -> ContextReplay:
+        """Bind slots to the new wire wrappers before the appended instruction."""
+        ends = {
+            slot.placement.anchor: view
+            for original, view in zip(self, views, strict=True)
+            for slot in self.slots.get(id(original), ())
+        }
+        return ContextReplay(views, ends, self.projection, self.handle, options, None)
+
+    def observe_encoding(self) -> ProjectedContext:
+        return ProjectedContext(self)

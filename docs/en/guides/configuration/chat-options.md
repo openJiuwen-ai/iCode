@@ -41,11 +41,11 @@ Use the dedicated form controls instead of Chat Options for these settings:
 
 - **Output length**: Use "Max Output Tokens". Keys like `max_tokens` are rejected on save.
 - **Streaming**: Use the "Streaming" checkbox instead of adding a `stream` row.
-- **Model**: Use the "Model" field.
+- **Model**: Use the "Model" field. If you set `extra_body.model`, the request body, `Chrys-Model-Id` header and both agent and chat traces use that model. The override must be a non-empty string and follows the same [model ID rules](./models.md) as the form field. A numeric or boolean model ID is rejected before a background task can start. Chat Completions and Responses also use it to decide whether to enable strict mode for a bare JSON Schema. Responses keeps the original model when polling, resuming a stream, submitting tool results or continuing the same live server-side conversation. Start a new conversation to use a different model.
 - **HTTP headers**: Use "HTTP Extra Headers" or an `extra_headers` JSON object. For Anthropic's `anthropic-beta` header, "HTTP Extra Headers" appends to iCode's default flags, while `extra_headers` replaces them (see [Anthropic](#anthropic)).
 - **Claude thinking settings**: Use `thinking_block_binding` and `auto_interleaved_thinking` in the profile file (see [Claude thinking settings](./models.md#claude-thinking-settings)).
 
-Messages, tools, and system prompts are managed by iCode, so reserved keys such as `messages` are rejected on save.
+Messages, tools, system prompts, and context truncation or compaction are managed by iCode, so reserved keys such as `messages`, `truncation`, and `context_management` are rejected on save in Model Configuration and ignored with a warning if present in profile files.
 
 ### Keep secrets out of the profile
 
@@ -120,6 +120,8 @@ On Responses, use `reasoning` rather than `reasoning_effort`; `verbosity` maps a
 GPT-5.6 and later use `prompt_cache_options` (keep `mode` set to `"implicit"`), while earlier models use `prompt_cache_retention` (`in_memory` or `24h`); do not mix them. On OpenAI's official Responses endpoint, iCode sends the session ID as `prompt_cache_key` by default (override it with your own value, or set it to `null` to omit).
 
 Leave `store` unset unless you need server-side continuation: iCode sends `false` by default (which still supports caching), and setting `true` disables local context compaction.
+
+If you turn off storage while a Responses background task is running, polling and tool results still use the model that created the task. New responses are no longer stored.
 
 Documentation: [Reasoning](https://developers.openai.com/api/docs/guides/reasoning), [Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching), [Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create), [Chat Completions API reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create).
 

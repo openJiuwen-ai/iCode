@@ -28,7 +28,10 @@ BROWSER_CLIPBOARD_META_TYPE = "chrys_browser_clipboard_copy"
 _TEXTUAL_WEB_DRIVER = "textual.drivers.web_driver:WebDriver"
 
 OSC52_COPY_MAX_BYTES = 64 * 1024
-"""Terminal-clipboard payload cap; larger copies skip OSC52 to avoid truncation."""
+"""Terminal-clipboard payload cap for callers that pass it as ``max_terminal_bytes`` (an expanded selection).
+
+Ordinary text and selections without live labels pass no cap and copy as-is.
+"""
 
 
 class ClipboardReadApp(Protocol):
@@ -118,9 +121,38 @@ def uses_native_windows_clipboard() -> bool:
 
 
 def uses_host_clipboard() -> bool:
-    """Whether this frontend can use the host's text and bitmap clipboard."""
+    """Whether this frontend can use the host's text and bitmap clipboard.
+
+    SSH terminals keep their in-app slot separate from the remote server's
+    clipboard on every OS, including bitmap and empty-paste probes.
+    """
     frontend = _clipboard_frontend()
-    return frontend == "native-windows" or (frontend == "terminal" and not platform_helpers.get_platform().is_windows)
+    if frontend == "native-windows":
+        return True
+    return frontend == "terminal" and not is_remote_ssh_session() and not platform_helpers.get_platform().is_windows
+
+
+def uses_ssh_terminal() -> bool:
+    """Whether this frontend is a terminal inside an SSH login session.
+
+    Browser sessions stay browser-first even when the host process carries SSH
+    markers, and WSL without SSH markers is a local terminal.
+    """
+    return _clipboard_frontend() == "terminal" and is_remote_ssh_session()
+
+
+_DRIVER_ABSENT = object()
+
+
+def _terminal_driver_available(app: ClipboardReadApp) -> bool:
+    """Whether the host can dispatch a terminal write; Textual returns silently without a driver."""
+    return getattr(app, "_driver", _DRIVER_ABSENT) is not None
+
+
+def _app_closing(app: ClipboardReadApp) -> bool:
+    with suppress(TypeError):
+        return app in _closing_apps
+    return False
 
 
 def _native_writer(app: ClipboardReadApp, *, create: bool = False) -> ClipboardWriter | None:
@@ -166,7 +198,7 @@ def clipboard_copy(text: str) -> None:
     if platform_helpers.get_platform().is_windows:
         copy_windows_text(text)
     else:
-        platform_helpers.clipboard_copy(text)
+        platform_helpers.clipboard_copy_checked(text)
 
 
 def notify_after_copy(
@@ -186,6 +218,9 @@ def notify_after_copy(
             widget.notify(message, title=title, timeout=timeout, markup=markup)
         return
     app = widget.app
+    if not dispatched:
+        widget.notify(render_str(widget_localizer(widget), COPY_FAILED.bind()), severity="error", markup=False)
+        return
     writer = _native_writer(app)
     if writer is None or app in _closing_apps:
         return
@@ -216,14 +251,14 @@ def notify_after_copy(
         show()
 
 
-def _clipboard_safe_text(text: str) -> str:
+def clipboard_safe_text(text: str) -> str:
     """Return text that can be encoded for terminal and OS clipboard paths."""
     return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
 
 def terminal_clipboard_size(text: str) -> int:
     """Return the UTF-8 byte size of text after clipboard sanitization."""
-    return len(_clipboard_safe_text(text).encode("utf-8"))
+    return len(clipboard_safe_text(text).encode("utf-8"))
 
 
 def native_clipboard_write_pending(app: ClipboardReadApp) -> bool:
@@ -236,9 +271,10 @@ def paste_text_from_clipboards(app: ClipboardReadApp) -> str:
     """Read the freshest paste text without crossing browser sessions.
 
     Native TUI sessions prefer the host OS clipboard because Textual's local
-    cache does not observe copies made outside Chrys. Browser sessions and
-    remote Windows terminals must not read the server's clipboard: it belongs
-    to the host process, not necessarily the client or even the same session.
+    cache does not observe copies made outside Chrys. Browser sessions and SSH
+    terminals must not read the server's clipboard: it belongs to the host
+    process, not necessarily the client or even the same session. They use the
+    app's single clipboard slot instead.
     """
     if not uses_host_clipboard():
         return app.clipboard
@@ -268,18 +304,29 @@ def _copy_text_to_browser_clipboard(app: ClipboardApp, text: str) -> bool:
     return True
 
 
-def copy_text_to_clipboards(app: ClipboardApp, text: str, *, max_terminal_bytes: int | None = None) -> bool:
-    """Dispatch a best-effort copy to the clipboard belonging to this frontend.
+def copy_text_to_clipboards(
+    app: ClipboardApp, text: str, *, max_terminal_bytes: int | None = None, accept_host_fallback: bool = False
+) -> bool:
+    """Return whether the frontend accepted dispatch, without waiting for OS acknowledgement.
+
+    Selection writes accept a successful host fallback when the terminal route fails, except in
+    an SSH terminal: it isolates the remote server's clipboard completely, updates the app's
+    single slot only after the terminal route accepts, and rejects known oversized payloads,
+    missing drivers, closing apps and synchronous driver errors before changing draft state.
+    The payload cap applies only when the caller passes an explicit *max_terminal_bytes* (an
+    expanded label selection); ordinary text passes none and is dispatched as-is.
+    Textual's ``copy_to_clipboard`` sets the app cache before its driver write. The return value
+    reports frontend acceptance; the cache is separate: it keeps the new value for an accepted
+    dispatch or a host write after an attempted terminal failure, while a proactive payload-cap
+    skip without accepted fallback, or a failure on every route, restores the previous cache.
 
     Native Windows writes only through Win32: sending OSC52 as well lets
     Windows Terminal compete for the same clipboard and deadlock against
     EmptyClipboard's notification to its previous owner. Browser sessions and
     remote Windows terminals write only to their client's clipboard. Other
     terminal frontends retain their host OS fallback.
-    True means dispatched to the native Windows or terminal copy path; it
-    is not an acknowledgement from the OS or terminal.
     """
-    text = _clipboard_safe_text(text)
+    text = clipboard_safe_text(text)
     frontend = _clipboard_frontend()
     if frontend == "native-windows":
         writer = _native_writer(app, create=True)
@@ -287,8 +334,24 @@ def copy_text_to_clipboards(app: ClipboardApp, text: str, *, max_terminal_bytes:
             return False
         app._clipboard = text
         return True
-    terminal_copied = max_terminal_bytes is None or len(text.encode("utf-8")) <= max_terminal_bytes
-    if terminal_copied:
+    ssh_terminal = frontend == "terminal" and is_remote_ssh_session()
+    previous = app._clipboard
+    if ssh_terminal:
+        if _app_closing(app) or not _terminal_driver_available(app):
+            return False
+        if max_terminal_bytes is not None and len(text.encode("utf-8")) > max_terminal_bytes:
+            return False
+        try:
+            app.copy_to_clipboard(text)
+        except Exception:
+            logger.debug("SSH terminal clipboard copy failed", exc_info=True)
+            app._clipboard = previous
+            return False
+        app._clipboard = text
+        return True
+    terminal_attempted = max_terminal_bytes is None or len(text.encode("utf-8")) <= max_terminal_bytes
+    terminal_copied = terminal_attempted
+    if terminal_attempted:
         try:
             app.copy_to_clipboard(text)
         except Exception:
@@ -296,15 +359,29 @@ def copy_text_to_clipboards(app: ClipboardApp, text: str, *, max_terminal_bytes:
             terminal_copied = False
     if frontend == "browser":
         browser_copied = _copy_text_to_browser_clipboard(app, text)
-        if browser_copied:
+        if terminal_copied or browser_copied:
             app._clipboard = text
+        else:
+            app._clipboard = previous
         return terminal_copied or browser_copied
     if platform_helpers.get_platform().is_windows:
         # This is a remote terminal: the server's Win32 clipboard is not the
         # client's, and touching it here would block the UI outside our queue.
+        if terminal_copied:
+            app._clipboard = text
+        else:
+            app._clipboard = previous
         return terminal_copied
+    os_copied = False
     try:
         clipboard_copy(text)
+        os_copied = True
     except Exception:
         logger.debug("Host OS clipboard copy failed", exc_info=True)
-    return terminal_copied
+    accepted = terminal_copied or (accept_host_fallback and os_copied)
+    if accepted or (terminal_attempted and os_copied):
+        # A later host read may fail; keep the in-app clipboard on the value it accepted.
+        app._clipboard = text
+    else:
+        app._clipboard = previous
+    return accepted

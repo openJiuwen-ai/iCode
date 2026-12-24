@@ -19,6 +19,11 @@ from chrys.foundation.tool_execution_stamp import (
     EXECUTION_STAMP_KEY,
     build_execution_stamp,
 )
+from chrys.foundation.tool_result_metadata import (
+    HOOK_RESULT_APPLIED_KEY,
+    HOOK_RESULT_PENDING_KEY,
+    TOOL_RESULT_METADATA_KEY,
+)
 from chrys.foundation.trajectory.context import trajectory_scope
 from chrys.foundation.trajectory.event_types import EventType, ToolOutcome
 from chrys.foundation.trajectory.fingerprint import DOMAIN_TOOL_CONTENT, fingerprint_text
@@ -29,6 +34,7 @@ from chrys.kernel._result_ceiling import apply_result_ceiling
 from chrys.kernel.exceptions import GENERIC_TOOL_ERROR_TEXT
 from chrys.service.agent_middleware import SubAgentEventMiddleware, ToolEventMiddleware
 from chrys.service.agent_middleware._metadata_keys import _APPROVAL_REJECTED_KEY
+from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
 from chrys.service.agent_middleware.events import sub_agent_events as sub_agent_events_module
 from chrys.service.agent_middleware.events import tool_events as tool_events_module
 from chrys.service.hooks.events import HookEvent
@@ -46,11 +52,13 @@ def _execution_stamp_middleware(
     tool_result_ceiling_tokens: int | None = None,
     mutation_tracker: MutationTracker | None = None,
     workspace_cwd: str = "",
+    hook_manager=None,
 ):
     if kind == "main":
         return ToolEventMiddleware(
             EventBus(),
             session_id="stamp-test",
+            hook_manager=hook_manager,
             tool_result_ceiling_tokens=tool_result_ceiling_tokens,
             mutation_tracker=mutation_tracker,
             workspace_cwd=workspace_cwd,
@@ -60,6 +68,7 @@ def _execution_stamp_middleware(
         EventBus(),
         agent_name="Explore",
         invocation_id="inv-stamp",
+        hook_manager=hook_manager,
         tool_result_ceiling_tokens=tool_result_ceiling_tokens,
         mutation_tracker=mutation_tracker,
         workspace_cwd=workspace_cwd,
@@ -383,6 +392,78 @@ async def test_event_middlewares_record_which_server_or_skill_served_the_call(ki
 
     served_by = [event.payload["tool_context"] for event in sink.of_type(EventType.TOOL_OPERATION_STARTED)]
     assert served_by == [{"server_name": "github", "remote_name": "search-issues"}, {"skill_name": "pdf-forms"}]
+
+
+@pytest.mark.parametrize("kind", ["main", "sub_agent"])
+async def test_cancel_during_result_review_keeps_the_write_but_not_an_execution_stamp(
+    kind: str, tmp_path: Path
+) -> None:
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    target = tmp_path / "created.txt"
+    context = _ctx("write_file", args={"path": str(target), "content": "created"})
+
+    class CancelReview:
+        def has_hooks_for(self, event: HookEvent, *, blocking_only: bool = False) -> bool:
+            return event == HookEvent.AFTER_TOOL_CALL
+
+        async def fire(self, event, payload, *, target_operation_id, origin, phase):
+            assert event == HookEvent.AFTER_TOOL_CALL
+            assert phase == "blocking"
+            assert EXECUTION_STAMP_KEY not in context.metadata
+            assert context.metadata[HOOK_RESULT_PENDING_KEY] is True
+            assert HOOK_RESULT_APPLIED_KEY not in context.metadata
+            (row,) = tracker.current_turn.mutations
+            assert row.settled and row.after_hash == tracker.store.content_hash(b"created")
+            raise asyncio.CancelledError
+
+    middleware = _execution_stamp_middleware(
+        kind, mutation_tracker=tracker, workspace_cwd=str(tmp_path), hook_manager=CancelReview()
+    )
+
+    async def write() -> None:
+        await asyncio.to_thread(target.write_bytes, b"created")
+        context.result = "pending review"
+
+    sink = FakeSink()
+    with trajectory_scope(make_context(sink)), pytest.raises(asyncio.CancelledError):
+        await middleware.process(context, lambda: HookCommitMiddleware().process(context, write))
+
+    assert EXECUTION_STAMP_KEY not in context.metadata
+    assert not sink.of_type(EventType.TOOL_PAYLOAD_OBSERVED)
+    assert sink.only(EventType.TOOL_OPERATION_FINISHED).payload["outcome"] == ToolOutcome.INTERRUPTED
+    sink.assert_operations_settled()
+    await asyncio.to_thread(tracker.rollback_turns, {1})
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("kind", ["main", "sub_agent"])
+@pytest.mark.parametrize("withheld", [False, True], ids=["rewritten", "withheld"])
+async def test_reviewed_failure_stamps_the_outcome_without_the_private_error_kind(kind: str, withheld: bool) -> None:
+    decision = HookDecision(withheld=True) if withheld else HookDecision(result_override="reviewed")
+    manager = RewriteArgsHookManager({HookEvent.AFTER_TOOL_CALL: decision})
+    middleware = _execution_stamp_middleware(kind, hook_manager=manager)
+    context = _ctx("example")
+
+    async def report_failure() -> None:
+        context.result = tool_error("private_kind", "private message")
+
+    sink = FakeSink()
+    with trajectory_scope(make_context(sink)):
+        await middleware.process(context, report_failure)
+
+    stamp = context.metadata[EXECUTION_STAMP_KEY]
+    assert stamp["outcome"] == "error"
+    assert "error_kind" not in stamp
+    assert "private" not in str(context.metadata[TOOL_RESULT_METADATA_KEY])
+    expected = (
+        "[Result withheld. The action may have run. Check its state before retrying.]" if withheld else "reviewed"
+    )
+    assert context.result == expected
+    assert sink.only(EventType.TOOL_OPERATION_FINISHED).payload["outcome"] == ToolOutcome.FAILED
+    assert sink.only(EventType.TOOL_PAYLOAD_OBSERVED).payload["content_fingerprint"] == fingerprint_text(
+        FINGERPRINT_KEY, DOMAIN_TOOL_CONTENT, expected
+    )
 
 
 @pytest.mark.parametrize("kind", ["main", "sub_agent"])

@@ -51,7 +51,13 @@ from chrys.foundation.observability.gate import TELEMETRY_GATE
 
 from ._content import add_usage_details
 from ._types import AgentResponse, ChatResponse, ResponseStream, merge_chat_options, normalize_messages
-from .client import PreparedRequestObserver, _PreparedRequestObserverClient
+from .client import (
+    PreparedRequestObserver,
+    _PreparedRequestObserverClient,
+    continuation_token_response_id,
+    resolve_effective_conversation_handle,
+    snapshot_request_fields,
+)
 from .tools import FunctionTool, normalize_tools
 
 if TYPE_CHECKING:
@@ -1095,6 +1101,28 @@ class _StreamingSpan:
         return wrapped_stream
 
 
+class _AgentRequestTrace:
+    """Bind the first chat request to its owning invocation, even across streaming tasks.
+
+    History preparation can discard a handle and middleware can rewrite the
+    options. Later tool turns and polls must not rename the invocation.
+    """
+
+    span: trace.Span | None = None
+
+    def record(self, model: str | None, options: Mapping[str, Any], *, stateless: bool) -> None:
+        span, self.span = self.span, None
+        if span is None or not span.is_recording():
+            return
+        span.set_attribute(OtelAttr.REQUEST_MODEL, model or "unknown")
+        if not stateless:
+            handle = continuation_token_response_id(options.get("continuation_token"))
+            if handle is None:
+                handle = resolve_effective_conversation_handle(options).handle
+            if handle:
+                span.set_attribute(OtelAttr.CONVERSATION_ID, handle)
+
+
 class ChatTelemetryLayer(_ChatTelemetryBase):
     """Trace chat calls through ``super().get_response()`` under ``TELEMETRY_GATE``.
 
@@ -1103,6 +1131,10 @@ class ChatTelemetryLayer(_ChatTelemetryBase):
     that hook, and request reporting rides on it.
     """
 
+    # Delegated by the middleware and tool loop. Other clients may expose
+    # their own model resolver without consuming our internal call metadata.
+    _agent_request_trace_type: ClassVar = _AgentRequestTrace
+
     def __init__(self, *args: Any, otel_provider_name: str | None = None, **kwargs: Any) -> None:
         """Initialize the client before constructing telemetry attributes and histograms."""
         super().__init__(*args, **kwargs)
@@ -1110,11 +1142,15 @@ class ChatTelemetryLayer(_ChatTelemetryBase):
         self.duration_histogram = _get_duration_histogram()
         self.otel_provider_name = otel_provider_name or getattr(self, "OTEL_PROVIDER_NAME", "unknown")
 
+    def _request_model(self, options: Mapping[str, Any], client_kwargs: Mapping[str, Any]) -> str | None:
+        """Name the requested model before dispatch. Wire clients can apply their SDK's precedence."""
+        return client_kwargs.get("model") or options.get("model") or getattr(self, "model", None)
+
     @staticmethod
     def _backfill_request_model(span: trace.Span, attributes: dict[str, Any]) -> None:
         """Backfill the request model and span name from the served response model."""
         response_model = attributes.get(OtelAttr.RESPONSE_MODEL)
-        if response_model and attributes.get(OtelAttr.REQUEST_MODEL, "unknown") == "unknown":
+        if response_model:
             attributes[OtelAttr.REQUEST_MODEL] = response_model
             operation = attributes.get(OtelAttr.OPERATION, "operation")
             span.update_name(f"{operation} {response_model}")
@@ -1180,6 +1216,7 @@ class ChatTelemetryLayer(_ChatTelemetryBase):
         """Trace chat responses with OpenTelemetry spans and metrics."""
         super_get_response = super().get_response  # type: ignore[misc]
         merged_client_kwargs = dict(client_kwargs) if client_kwargs is not None else {}
+        invocation = merged_client_kwargs.pop("_chrys_agent_request_trace", None)
         prepared_observer_kwargs: dict[str, Any] = {}
         if isinstance(self, _PreparedRequestObserverClient):
             if request_message_observer is not None:
@@ -1199,17 +1236,22 @@ class ChatTelemetryLayer(_ChatTelemetryBase):
                 **prepared_observer_kwargs,
             )
 
-        opts: Mapping[str, Any] = options or {}
+        # Blocking telemetry defers the base client's own admission until
+        # await. Bind both the span and that later call to the same inputs.
+        opts = snapshot_request_fields(options)
+        merged_client_kwargs = snapshot_request_fields(merged_client_kwargs)
         provider_name = str(self.otel_provider_name)
-        model = merged_client_kwargs.get("model") or opts.get("model") or getattr(self, "model", None) or "unknown"
+        # "unknown" is also a legal model name. Track absence before formatting the span.
+        request_model = self._request_model(opts, merged_client_kwargs)
+        if isinstance(invocation, _AgentRequestTrace):
+            invocation.record(request_model, opts, stateless=getattr(self, "FORCES_STATELESS", False))
         service_url_func = getattr(self, "service_url", None)
         service_url = str(service_url_func() if callable(service_url_func) else "unknown")
         attributes = _get_span_attributes(
             operation_name=OtelAttr.CHAT_COMPLETION_OPERATION,
             provider_name=provider_name,
-            model=model,
             service_url=service_url,
-            **merged_client_kwargs,
+            **{**merged_client_kwargs, "model": request_model or "unknown"},
         )
 
         if stream:
@@ -1256,7 +1298,8 @@ class ChatTelemetryLayer(_ChatTelemetryBase):
                     try:
                         duration = stream_span.duration
                         response_attributes = _get_response_attributes(attributes, response)
-                        self._backfill_request_model(span, response_attributes)
+                        if not request_model:
+                            self._backfill_request_model(span, response_attributes)
                         _capture_response(
                             span=span,
                             attributes=response_attributes,
@@ -1321,7 +1364,8 @@ class ChatTelemetryLayer(_ChatTelemetryBase):
                     raise
                 duration = perf_counter() - start_time_stamp
                 response_attributes = _get_response_attributes(attributes, response)
-                self._backfill_request_model(span, response_attributes)
+                if not request_model:
+                    self._backfill_request_model(span, response_attributes)
                 _capture_response(
                     span=span,
                     attributes=response_attributes,
@@ -1372,6 +1416,7 @@ class AgentTelemetryLayer(_AgentTelemetryBase):
         messages: AgentRunInputs | None,
         session: AgentSession | None,
         merged_options: Mapping[str, Any],
+        invocation: _AgentRequestTrace | None,
         client_kwargs: Mapping[str, Any] | None,
         stream: bool,
         execute: Callable[[], Awaitable[AgentResponse[Any]] | ResponseStream[AgentResponseUpdate, AgentResponse[Any]]],
@@ -1389,9 +1434,15 @@ class AgentTelemetryLayer(_AgentTelemetryBase):
             agent_name=getattr(self, "name", None) or getattr(self, "id", "unknown"),
             agent_description=getattr(self, "description", None),
             thread_id=session.service_session_id if session else None,
-            all_options=dict(merged_options),
+            all_options=merged_options,
             **merged_client_kwargs,
         )
+
+        if invocation is not None:
+            # Never export speculative, possibly invalid options on an
+            # unstarted or failed invocation. The chat layer owns these fields.
+            attributes.pop(OtelAttr.REQUEST_MODEL, None)
+            attributes.pop(OtelAttr.CONVERSATION_ID, None)
 
         if stream:
             # Set dedup ContextVars at stream creation; the inner chat layer
@@ -1405,6 +1456,8 @@ class AgentTelemetryLayer(_AgentTelemetryBase):
             accumulated_usage_token = INNER_ACCUMULATED_USAGE.set({})
 
             span = _start_streaming_span(attributes, OtelAttr.AGENT_NAME)
+            if invocation is not None:
+                invocation.span = span
 
             if TELEMETRY_GATE.sensitive_enabled and messages and span.is_recording():
                 _capture_messages(
@@ -1498,6 +1551,8 @@ class AgentTelemetryLayer(_AgentTelemetryBase):
             accumulated_usage_token = INNER_ACCUMULATED_USAGE.set({})
             try:
                 with _get_span(attributes=attributes, span_name_attribute=OtelAttr.AGENT_NAME) as span:
+                    if invocation is not None:
+                        invocation.span = span
                     if TELEMETRY_GATE.sensitive_enabled and messages and span.is_recording():
                         _capture_messages(
                             span=span,
@@ -1603,6 +1658,10 @@ class AgentTelemetryLayer(_AgentTelemetryBase):
             "Callable[..., Awaitable[AgentResponse[Any]] | ResponseStream[AgentResponseUpdate, AgentResponse[Any]]]",
             super().run,  # type: ignore[misc]
         )
+        if options is not None:
+            options = snapshot_request_fields(options)
+        if client_kwargs is not None:
+            client_kwargs = snapshot_request_fields(client_kwargs)
         super_run_kwargs: dict[str, Any] = {
             "messages": messages,
             "stream": stream,
@@ -1618,15 +1677,18 @@ class AgentTelemetryLayer(_AgentTelemetryBase):
             super_run_kwargs["middleware"] = middleware
 
         default_options = dict(getattr(self, "default_options", {}))
-        merged_client_kwargs = dict(client_kwargs) if client_kwargs is not None else {}
-        merged_options: dict[str, Any] = merge_chat_options(
-            default_options, dict(options) if options is not None else {}
-        )
+        invocation = None
+        client = getattr(self, "client", None)
+        if TELEMETRY_GATE.enabled and getattr(client, "_agent_request_trace_type", None) is _AgentRequestTrace:
+            invocation = _AgentRequestTrace()
+            super_run_kwargs["client_kwargs"] = {**(client_kwargs or {}), "_chrys_agent_request_trace": invocation}
+        merged_options = merge_chat_options(default_options, dict(options or {}))
         return self._trace_agent_invocation(
             messages=messages,
             session=session,
             merged_options=merged_options,
-            client_kwargs=merged_client_kwargs,
+            invocation=invocation,
+            client_kwargs=client_kwargs,
             stream=stream,
             execute=lambda: super_run(**super_run_kwargs),
         )

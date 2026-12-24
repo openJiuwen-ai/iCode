@@ -205,6 +205,23 @@ def _sole_config_name(tool: FunctionTool, catalog: list[FunctionTool]) -> str | 
     )
 
 
+def enabled_mcp_configs(configs: list[MCPServerConfig]) -> list[MCPServerConfig]:
+    """Apply the same server selection and name checks before rollback and connection."""
+    from chrys.service.profiles.agents.schema import BoundMCPServer
+
+    enabled = []
+    for config in configs:
+        if config.enabled:
+            enabled.append(config)
+        else:
+            logger.debug("Skipping disabled MCP server '%s'", config.name)
+    if any(isinstance(c, BoundMCPServer) for c in enabled):
+        for name, count in Counter(c.name for c in enabled).items():
+            if count > 1:
+                raise ValueError(f"Duplicate MCP server {name!r} in managed profile.")
+    return enabled
+
+
 def _fails_validation(config: MCPServerConfig) -> bool:
     """Whether *config* fails the checks every connect runs on the config alone."""
     try:
@@ -269,6 +286,18 @@ class MCPAdapter:
         # an orphaned subprocess.  Tool ``__aexit__`` calls are intentionally
         # performed outside the lock so parallel disconnect is preserved.
         self._lock = asyncio.Lock()
+
+    def for_invocation(self) -> MCPAdapter:
+        """Give a child its own leases and progressive tools against the same cache."""
+        return MCPAdapter(
+            bus=self._bus,
+            session_id=self._session_id,
+            cache=self._cache,
+            stdio_cwd=self._stdio_cwd,
+            workspace_roots=self._workspace_roots,
+            session_dir=self._session_dir,
+            reserved_tool_names=self._reserved_tool_names,
+        )
 
     def set_reserved_tool_names(self, reserved_tool_names: Collection[str]) -> None:
         """Replace names reserved from MCP namespace validation.
@@ -884,12 +913,16 @@ class MCPAdapter:
         propagate so structural cancellation / shutdown signals are never
         swallowed.
         """
-        enabled_configs: list[MCPServerConfig] = []
-        for config in configs:
-            if not config.enabled:
-                logger.debug("Skipping disabled MCP server '%s'", config.name)
-                continue
-            enabled_configs.append(config)
+        import secrets
+        from dataclasses import replace
+
+        from chrys.service.profiles.agents.schema import BoundMCPServer
+
+        enabled_configs = enabled_mcp_configs(configs)
+        for index, config in enumerate(enabled_configs):
+            if isinstance(config, BoundMCPServer):
+                # The acquisition nonce belongs to the connection, never to the profile fingerprint.
+                enabled_configs[index] = replace(config, activation=secrets.token_hex(16))
         self._tool_names_by_server = {}
 
         total = len(enabled_configs)
@@ -900,6 +933,7 @@ class MCPAdapter:
             nonlocal connected, failed
             if progress is not None:
                 await progress(config, "starting", connected, total, failed)
+            record_failure = self._cache.failure_recorder(config, acquisition_scope)
             try:
                 tools = (
                     await self.connect(config)
@@ -911,7 +945,6 @@ class MCPAdapter:
             except MCPToolConfigurationError:
                 raise
             except MCPConnectionError as exc:
-                self._cache.note_connect_failure(config, exc)
                 await self._publish_failure(exc, acquisition_scope=acquisition_scope)
                 failed += 1
                 if progress is not None:
@@ -923,7 +956,7 @@ class MCPAdapter:
                     # An invalid config fails the same way for every consumer of this build.
                     err = acquisition_scope.shared_config_failure(config, self._stdio_cwd, err)
                 self._failures[config.name] = err
-                self._cache.note_connect_failure(config, err)
+                record_failure(err)
                 await self._publish_failure(err, acquisition_scope=acquisition_scope)
                 failed += 1
                 if progress is not None:
@@ -941,6 +974,9 @@ class MCPAdapter:
             return tools
 
         results = await asyncio.gather(*(_connect_one(config) for config in enabled_configs))
+        for server in enabled_configs:
+            if isinstance(server, BoundMCPServer) and not server.optional and server.name in self._failures:
+                raise self._failures[server.name]
         self._tool_names_by_server = {
             config.name: self._tool_names_by_server[config.name]
             for config in enabled_configs
@@ -1083,8 +1119,7 @@ class MCPAdapter:
                 )
         else:
             logger.debug("MCP server '%s' is unavailable; reusing this build's failure", err.server_name)
-        # A refresh's own report names this failure, without the server's stderr.
-        if self._bus is None or self._cache.refreshing:
+        if self._bus is None or self._cache.reported_by_refresh(err):
             return
         if acquisition_scope is not None and not acquisition_scope.publish_failure_once(
             err, self._bus, self._session_id

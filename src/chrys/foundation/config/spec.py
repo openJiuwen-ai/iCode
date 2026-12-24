@@ -254,9 +254,7 @@ class SettingSpec:
     label: MessageDef | None = None
     """Localised panel label, declared with ``msg()`` so it is extractable.
 
-    The settings panel renders it, so every persisted field must declare one
-    (``__post_init__`` enforces it). Only a runtime-only field — ``persist``
-    false, which the panel never shows — may leave it ``None``.
+    Required for persisted fields unless explicitly marked config-only.
     """
 
     env: str | None = None
@@ -293,6 +291,9 @@ class SettingSpec:
     rather than the smallest. Comparing raw fields gets both backwards.
     """
 
+    config_only: bool = False
+    """A persisted field with no settings panel control or translated label."""
+
     def __post_init__(self) -> None:
         if self.kind is Kind.ENUM and self.choices is None:
             msg = f"{self.key}: Kind.ENUM requires choices"
@@ -306,7 +307,10 @@ class SettingSpec:
             # inherit a lower layer's value when a higher one is rejected.
             msg = f"{self.key}: Risk.DANGEROUS requires InvalidPolicy.SAFE_DEFAULT"
             raise ValueError(msg)
-        if self.persist and self.label is None:
+        if self.config_only and (not self.persist or self.label is not None):
+            msg = f"{self.key}: config-only settings must persist and have no panel label"
+            raise ValueError(msg)
+        if self.persist and not self.config_only and self.label is None:
             msg = f"{self.key}: persisted settings require a label"
             raise ValueError(msg)
 
@@ -325,6 +329,7 @@ def spec(
     invalid_policy: InvalidPolicy = InvalidPolicy.FALL_THROUGH,
     workdir_merge: WorkdirMerge = WorkdirMerge.DENY,
     persist: bool = True,
+    config_only: bool = False,
     choices: tuple[str, ...] | ChoiceProvider | None = None,
     semantic_value: Callable[[Any, EvalContext], Any] | None = None,
 ) -> Mapping[str, SettingSpec]:
@@ -343,6 +348,7 @@ def spec(
             invalid_policy=invalid_policy,
             workdir_merge=workdir_merge,
             persist=persist,
+            config_only=config_only,
             choices=choices,
             semantic_value=semantic_value,
         )

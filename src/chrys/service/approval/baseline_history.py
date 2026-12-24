@@ -14,6 +14,7 @@ from functools import cached_property
 from pathlib import Path
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.plugins import MANAGED_PLUGIN_HISTORY_KEY, MANAGED_SHORTCUT_RETRY_PIN_KEY
 from chrys.foundation.platform.files import secure_open_owner_verified_binary
 from chrys.foundation.trajectory.ids import is_valid_analytics_id
 from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY, read_analytics_item_id
@@ -140,6 +141,11 @@ def _original_user_text(message: dict) -> str:
     typed = props.get(HistoryMarkerKind.TYPED_TEXT_KEY)
     if isinstance(typed, str):
         return typed
+    for content in message.get("contents", ()):
+        metadata = content.get("additional_properties") or {}
+        if MANAGED_SHORTCUT_RETRY_PIN_KEY in metadata:
+            original = metadata.get(HistoryMarkerKind.TYPED_TEXT_KEY)
+            return original if isinstance(original, str) else ""
     return "\n".join(
         c["text"] for c in message.get("contents", ()) if c.get("type") == "text" and isinstance(c.get("text"), str)
     )
@@ -465,4 +471,8 @@ def read_examples(
             seen_operations.add(identity)
             result.append(observed.example)
             turn_calls.append(observed)
+    # Resolve references against the complete turn before discarding positive
+    # evidence. An explicit human withdrawal still applies to its original target.
+    if envelope["state"].get(MANAGED_PLUGIN_HISTORY_KEY):
+        return [example for example in result if example.can_withdraw]
     return result

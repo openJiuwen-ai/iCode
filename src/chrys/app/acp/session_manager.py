@@ -116,7 +116,7 @@ from chrys.service.mutations.types import RestoreOutcome, exclusion_reason_label
 from chrys.service.profiles.agents.loader import AgentProfileLoadError, is_filename_safe_profile_name
 from chrys.service.profiles.agents.loader import load_profile_from_yaml as load_agent_profile_from_yaml
 from chrys.service.profiles.agents.loader import read_profile_dir as read_agent_profile_dir
-from chrys.service.profiles.agents.registry import AgentProfileRegistry
+from chrys.service.profiles.agents.registry import AgentProfileRegistry, is_managed_agent_selector
 from chrys.service.profiles.agents.schema import AgentProfile, MCPServerConfig
 from chrys.service.profiles.agents.serializer import delete_profile as delete_agent_profile
 from chrys.service.profiles.agents.serializer import profile_directory_lock
@@ -626,7 +626,7 @@ class AcpSessionManager:
     def read_agent_profile(self, name: str) -> dict[str, JsonValue]:
         """Return one agent profile as JSON-like data with launch secrets masked."""
         self.load_registries()
-        profile = self._agent_registry.resolve_selector(name)
+        profile = self._agent_registry.get(name) or self._agent_registry.resolve_selector(name)
         if profile is None:
             raise _agent_profile_not_found(name, self._agent_registry)
         data = jsonable_dataclass(profile)
@@ -1088,7 +1088,7 @@ class AcpSessionManager:
             if warnings is not None:
                 warnings.extend(settings_warning_events(session_loaded))
             host, title_updater = self._build_host(
-                profile_name=profile.name,
+                profile_name=self._profile_name,
                 cwd=resolved_cwd,
                 loaded_settings=session_loaded,
                 workspace=workspace,
@@ -1523,10 +1523,14 @@ class AcpSessionManager:
                             if str(sync_error)
                             else type(sync_error).__name__
                         )
-                        raise RuntimeError(
+                        detail = (
                             f"Rolled back to turn {rollback.target_turn}, "
                             f"but failed to synchronize rollback state: {sync_detail}"
-                        ) from sync_error
+                        )
+                        # The rollback_result notification itself may have failed.
+                        if files := _rollback_file_details(rollback):
+                            detail += "\n\n" + files
+                        raise RuntimeError(detail) from sync_error
                     return rollback
             finally:
                 if reserved:
@@ -1583,6 +1587,9 @@ class AcpSessionManager:
         async with self._mutating_session(session):
             self.load_registries()
             profile = self._agent_registry.resolve_selector(profile_name)
+            if profile is None and is_managed_agent_selector(profile_name):
+                # ACP clients can pass a listed native name that looks like a plugin ID.
+                profile = self._agent_registry.get(profile_name)
             if profile is None:
                 # Invalid profiles publish an Error rather than ProfileSwitched, so reject
                 # here instead of waiting out the 60s timeout for an event that never comes.

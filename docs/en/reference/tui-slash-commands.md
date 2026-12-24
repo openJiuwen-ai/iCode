@@ -72,6 +72,26 @@ Notation:
 | `/help` | — | Open the "iCode User Guide" dialog. Also available via **F8** or `f8 Help` in the footer. | — |
 | `/man [command]` | — | Show help for built-in slash commands. | No argument: press **Space** or **Enter** to list commands.<br>`command`: command name or alias to display usage, description, aliases, and options. |
 
+> `/rollback` · When iCode cannot confirm the origin of file contents after a shell command, cannot restore a moved source file, or detects later edits before rolling back, it may keep the current file and save the available previous version under `rollback-recovery/` in your config directory. Use the original path mapping in `index.json` to recover it manually, and delete the saved copy once you no longer need it. When rolling back from an older session that lacks command-origin proof, current file content is preserved and any available prior versions can be recovered from `rollback-recovery/`.
+>
+> If an empty file appears while a shell command or Skill script runs, iCode may leave it in place when it cannot confirm which process created it.
+>
+> For files changed by `write_file` or `edit_file`, the picker compares the current file with the saved version when a preview is available. A checked file can lose later edits when restored. Uncheck it to keep your changes. If a selected file cannot be restored, check the recovery folder for its saved version.
+>
+> If you edit a file between commands or turns, check the recovery folder for that version too. When undoing a shell command or a file-tool write restores your edit, rolling back an older file-tool write may leave the edited file in place. If a command replaces a file with a link or writes through a link, including a copied one, look for the previous version in the recovery folder.
+>
+> The picker shows which turns will be discarded and how many files will be restored. Files marked `[!]` stay unchanged. Check the related files shown in the preview to undo those changes together. When only copies are available, **Save file copies** saves available versions in the recovery folder without changing your working files. Clear it to discard only the conversation turns. Files offered only as copies stay untouched even if a file changes again or its original directory returns while the picker is open.
+>
+> For `git rm` and recognized revision changes such as `git restore --source=HEAD~1` and `git reset --hard HEAD~1`, iCode uses captured working copies to preserve line endings. When recreating a deleted file, it can also restore the saved POSIX permissions. Existing files keep any stricter permissions. Expanded targets share a budget of 500 files and 64 MiB per command. Git queries for those targets have a combined two-second limit. If only the Git blob is available, the restored file can have different line endings or lose its executable bit. If the target revision adds a path, iCode can back up an ignored file at that path when `git restore` or `git checkout` names it explicitly. For a route such as `app/[id]/page.tsx`, use `git restore --source=HEAD~1 -- ':(literal)app/[id]/page.tsx'` to target just that file. Back up ignored files separately before switching revisions. Git can overwrite them without iCode having saved a copy.
+>
+> Git can hide local changes under `skip-worktree` and `assume-unchanged`. iCode checks those flags before running a command. If a file exceeds the backup budget, rollback may leave it untouched. In workspaces without Git, `rm *.txt` and simple chains such as `cd notes && rm *.txt` can capture matching files in the target directory. Recursive deletion can still leave deeper files without backups.
+>
+> Before file rollback, iCode exports recorded non-empty shell outputs that may be overwritten or deleted. It skips any output with another available copy. In `index.json`, `shell_output` set to `true` marks the post-command version. If export fails, iCode blocks file rollback.
+>
+> If a directory exceeds the backup limit for file count or byte size, iCode can only partially detect or restore it and lists it as excluded. When you select only some hard-linked files to restore, restoring them may break their hard links to other names, while unselected ones remain unchanged. If iCode cannot confirm all names of a hard-linked file (for example, across directories), it warns that detection is incomplete even if you select all, and may restore only the identified paths while breaking the link, leaving other names modified.
+>
+> On POSIX systems, missing parent directories recreated during rollback use `0700` permissions while existing directories keep their permissions. If a directory was previously shared, you may need to manually restore its shared permissions.
+
 ## Prompt shortcuts
 
 Prompt shortcuts are Markdown prompts stored in `~/.chrys/shortcuts` (Windows: `%APPDATA%\chrys\shortcuts`) or `.chrys/shortcuts` in the working directory. Typing `/` lists them under "Prompt Shortcuts"; selecting one, or typing `/name arguments` and pressing **Tab** or **Enter**, fills the prompt into the input field for editing before you send it. See [Write and use shortcuts](../guides/extensions/shortcuts.md).

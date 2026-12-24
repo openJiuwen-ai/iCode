@@ -16,8 +16,45 @@ from chrys.foundation.tool_result_metadata import (
     TOOL_FAILED_METADATA_KEY,
     canonical_tool_result_status,
     legacy_error_text_applies,
+    record_payload_truncation,
+    tool_output_flags,
+    tool_payload_observation,
     tool_result_metadata_failure_state,
 )
+
+
+@pytest.mark.parametrize("blocks", [[], [""], ["", "", ""], ["中", "\udcff", "🙂", ""], ["\ud800", "\udc00"]])
+def test_original_size_matches_newline_joined_bytes(blocks: list[str]) -> None:
+    observation: dict[str, object] = {}
+    with tool_payload_observation.set(observation):
+        record_payload_truncation(blocks)
+    assert observation == {
+        "original_bytes": len("\n".join(blocks).encode("utf-8", errors="backslashreplace")),
+        "truncated": True,
+    }
+
+
+def test_large_payload_preserves_bytes_at_encoding_boundaries() -> None:
+    text = "a" * 65_535 + "\ud800\udc00" + "中" * 65_534 + "🙂"
+    observation: dict[str, object] = {}
+    with tool_payload_observation.set(observation):
+        record_payload_truncation(text)
+    assert observation["original_bytes"] == len(text.encode("utf-8", errors="backslashreplace"))
+
+
+def test_later_spill_records_artifact_without_reencoding_output() -> None:
+    class AlreadyMeasured(str):
+        def encode(self, encoding: str = "utf-8", errors: str = "strict") -> bytes:
+            pytest.fail("A second truncation must preserve the first size without encoding the text again")
+
+    observation: dict[str, object] = {}
+    flags: set[str] = set()
+    with tool_payload_observation.set(observation):
+        record_payload_truncation("中\udc00")
+        with tool_output_flags.set(flags):
+            record_payload_truncation(AlreadyMeasured("partial中"), artifact_name="log.txt")
+    assert flags == {"truncated"}
+    assert observation == {"original_bytes": 9, "truncated": True, "artifact_id": "log.txt"}
 
 
 @pytest.mark.parametrize(

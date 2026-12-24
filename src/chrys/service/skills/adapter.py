@@ -24,10 +24,12 @@ from __future__ import annotations
 
 import logging
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from chrys.foundation import guard
+from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.models.workspace import path_identity
 from chrys.foundation.platform.paths import is_absolute_path, resolve_cross_platform_path
 from chrys.foundation.util.abandonable import run_abandonable
@@ -37,12 +39,19 @@ from chrys.service.skills.loader import (
     discover_file_skills,
     validate_skill_metadata,
 )
-from chrys.service.skills.model import Skill, SkillLoadFailure, SkillProviderWarning, SkillResource
-from chrys.service.skills.provider import ChrysSkillsProvider
+from chrys.service.skills.model import (
+    Skill,
+    SkillLoadFailure,
+    SkillLoadFailureCategory,
+    SkillProviderWarning,
+    SkillResource,
+)
+from chrys.service.skills.provider import ChrysSkillsProvider, StagedSkillRefresh
 from chrys.service.skills.runner import SubprocessScriptRunner
 
 if TYPE_CHECKING:
     from chrys.foundation.models.session_env import SessionEnvironment
+    from chrys.service.plugins.resolver import ManagedSkillEntry
     from chrys.service.profiles.agents.schema import SkillConfig, SkillsConfig
     from chrys.service.skills.discovery import SkillDiscoveryScope
 
@@ -51,10 +60,12 @@ logger = logging.getLogger(__name__)
 
 SKILLS_STATIC_PROMPT = """\
 ## Skills
-The runtime catalog in a system reminder lists available skills and revisions.
-Use a skill when requested or when its description fits; choose the most specific.
-Call `load_skill` before using its resources or scripts. Do not reload unchanged
-skills unless requested; check the current catalog for revisions.
+Use the skill the user requests. For automatic matching, choose the most specific
+description that fits from the latest skill catalog in system reminders.
+Use an unlisted skill only when the user explicitly requests it by name, via
+`/skill-name` or in prose. Call `load_skill` by that name even if the catalog is empty.
+Call `load_skill` before using a skill's resources or scripts. Check the catalog
+for revisions and do not reload unchanged skills unless requested.
 
 Use `read_skill_resource` for references and `run_skill_script` for scripts,
 not file or shell tools. Preserve names and directory prefixes exactly:
@@ -67,7 +78,7 @@ interpreters, timeouts, approval, and provenance. It is not a security sandbox:
 scripts retain the user's file/network/process privileges and most environment
 variables. Run executable skills only from trusted sources.
 Scripts default to the primary workspace. For package-relative paths, use the
-catalog's absolute skill_dir; an explicit cwd must be absolute.
+absolute skill_dir returned by `load_skill`. An explicit cwd must be absolute.
 """
 
 
@@ -138,33 +149,91 @@ def _build_inline_skill(config: SkillConfig) -> tuple[Skill, list[SkillProviderW
     return skill, warnings
 
 
-class _FileSkillLoadTracker:
-    """Accumulates file-skill load failures as chrys-shaped TUI warnings.
+_INVALID_SWITCH_WARNING_SUFFIX = (
+    "has an invalid disable-model-invocation value; treating as true "
+    "(hidden from automatic matching, still invocable by name)."
+)
+_INVALID_SWITCH_FILE_MESSAGE = msg(
+    "builder.skill_invalid_switch_file",
+    fallback=(
+        "Skill '{target}' ({source}) has an invalid disable-model-invocation value; "
+        "treating as true (hidden from automatic matching, still invocable by name)."
+    ),
+)
+_INVALID_SWITCH_MANAGED_MESSAGE = msg(
+    "builder.skill_invalid_switch_managed",
+    fallback=(
+        "Skill '{target}' has an invalid disable-model-invocation value; "
+        "treating as true (hidden from automatic matching, still invocable by name)."
+    ),
+)
+_INVALID_SWITCH_CONFLICT_MESSAGE = msg(
+    "builder.skill_invalid_switch_conflict",
+    fallback="Skill '{target}' has conflicting disable-model-invocation keys; skipping skill.",
+)
 
-    Each failing skill directory is reported once per provider lifetime so the
-    per-turn skill refresh does not re-publish the same warning every turn;
-    the expected directories are rediscovered on refresh so later-added
-    invalid skills still surface without an agent rebuild.
+
+def _invalid_switch_warning(target: str, source: str | None = None) -> str:
+    location = f" ({source})" if source else ""
+    return f"Skill '{target}'{location} {_INVALID_SWITCH_WARNING_SUFFIX}"
+
+
+def _invalid_switch_display(target: str, source: str | None = None) -> MessageRef:
+    if source is None:
+        return _INVALID_SWITCH_MANAGED_MESSAGE.bind(target=target)
+    return _INVALID_SWITCH_FILE_MESSAGE.bind(target=target, source=source)
+
+
+class _FileSkillLoadTracker:
+    """Accumulates committed per-provider file-skill diagnostics as TUI warnings.
+
+    Each failing directory is reported once per finite reason category for the
+    provider lifetime: switch-conflict and malformed-switch failures have
+    separate categories while all general load failures share the historical
+    category, so a committed failure followed by a different switch failure
+    warns again without keying on dynamic reason text. Fixing and later
+    repeating the same category stays deduped for that provider lifetime.
+    Invalid switches keep their independent per-path dedupe. Staged snapshots
+    carry their own failures, so a discarded refresh records nothing.
     """
 
     def __init__(self) -> None:
-        self._warned_skill_dirs: set[str] = set()
-        self._pending: list[SkillProviderWarning] = []
+        self._warned_skill_failures: set[tuple[str, SkillLoadFailureCategory]] = set()
+        self._warned_invalid_switches: set[str] = set()
 
-    def record(self, failures: list[SkillLoadFailure]) -> None:
-        for failure in failures:
-            if failure.skill_dir in self._warned_skill_dirs:
+    def record_committed(self, staged: StagedSkillRefresh) -> list[SkillProviderWarning]:
+        warnings: list[SkillProviderWarning] = []
+        for failure in staged.failures:
+            failure_key = (failure.skill_dir, failure.category)
+            if failure_key in self._warned_skill_failures:
                 continue
-            self._warned_skill_dirs.add(failure.skill_dir)
+            self._warned_skill_failures.add(failure_key)
             skill_dir = Path(failure.skill_dir)
-            msg = f"Skill '{skill_dir.name}' failed to load — {failure.reason} ({skill_dir / SKILL_FILE_NAME})."
-            logger.warning(msg)
-            self._pending.append(SkillProviderWarning(code="skill_load_error", message=msg))
-
-    def drain(self) -> list[SkillProviderWarning]:
-        """Return accumulated load warnings and clear the pending queue."""
-        warnings = list(self._pending)
-        self._pending.clear()
+            message = f"Skill '{skill_dir.name}' failed to load — {failure.reason} ({skill_dir / SKILL_FILE_NAME})."
+            logger.warning(message)
+            warnings.append(
+                SkillProviderWarning(
+                    code="skill_load_error",
+                    message=message,
+                    display_message=failure.display_message,
+                )
+            )
+        for skill in staged.skills:
+            if not skill.invalid_disable_model_invocation or skill.path is None:
+                continue
+            if skill.path in self._warned_invalid_switches:
+                continue
+            self._warned_invalid_switches.add(skill.path)
+            source = str(Path(skill.path) / SKILL_FILE_NAME)
+            message = _invalid_switch_warning(skill.name, source)
+            logger.warning(message)
+            warnings.append(
+                SkillProviderWarning(
+                    code="invalid_skill_switch",
+                    message=message,
+                    display_message=_invalid_switch_display(skill.name, source),
+                )
+            )
         return warnings
 
 
@@ -273,13 +342,14 @@ def _prepare_skill_paths(
     warnings: list[SkillProviderWarning] = []
     missing_seen: set[str] = set()
     for raw in config.paths:
+        # Optional relative paths must not suppress a warning for the same absolute path.
+        if not _is_absolute_config_path(raw):
+            continue
         resolved = _resolve_config_path(raw, runtime)
         if resolved in missing_seen:
             continue
         missing_seen.add(resolved)
-        # Relative skill paths are cwd-scoped and often optional across session
-        # restores or directory changes; warn only for stable absolute config.
-        if not Path(resolved).is_dir() and _is_absolute_config_path(raw):
+        if not Path(resolved).is_dir():
             warnings.append(
                 SkillProviderWarning(
                     code="skill_path_missing",
@@ -289,6 +359,76 @@ def _prepare_skill_paths(
     return paths, warnings
 
 
+def _load_managed_text_skills(
+    config_dir: Path,
+    primary_cwd: str | None,
+) -> tuple[tuple[ManagedSkillEntry, ...], list[SkillProviderWarning]]:
+    """Load authorized text skills without executable scripts."""
+    from chrys.service.plugins.errors import PluginError
+    from chrys.service.plugins.resolver import resolve_effective_view
+
+    warnings: list[SkillProviderWarning] = []
+    try:
+        view = resolve_effective_view(config_dir, primary_cwd=primary_cwd, kind="skill")
+    except PluginError as exc:
+        logger.warning("Managed plugin skills unavailable: %s", exc)
+        warnings.append(SkillProviderWarning(code=exc.code, message=str(exc)))
+        return (), warnings
+
+    warnings.extend(
+        SkillProviderWarning(code=diag.code, message=diag.message)
+        for diag in view.diagnostics
+        if diag.severity == "error"
+    )
+
+    warnings.extend(managed_skill_warnings(view.skills))
+    return view.skills, warnings
+
+
+def managed_skill_warnings(entries: tuple[ManagedSkillEntry, ...]) -> list[SkillProviderWarning]:
+    """Report invalid or conflicting switches from a complete authorized selection."""
+    warnings: list[SkillProviderWarning] = []
+    for entry in entries:
+        route = entry.pin.component_ref.qualified_route
+        if entry.disable_model_invocation == "invalid":
+            message = _invalid_switch_warning(route)
+            display_message = _invalid_switch_display(route)
+        elif entry.disable_model_invocation is None:
+            message = f"Skill '{route}' has conflicting disable-model-invocation keys; skipping skill."
+            display_message = _INVALID_SWITCH_CONFLICT_MESSAGE.bind(target=route)
+        else:
+            continue
+        warnings.append(
+            SkillProviderWarning(
+                code="invalid_skill_switch",
+                message=message,
+                display_message=display_message,
+            )
+        )
+    for warning in warnings:
+        logger.warning(warning.message)
+    return warnings
+
+
+def _managed_skills(entries: tuple[ManagedSkillEntry, ...]) -> list[Skill]:
+    loaded: list[Skill] = []
+    for entry in entries:
+        if entry.disable_model_invocation is None:
+            continue
+        resources = [SkillResource(name=name, content=data) for name, data in entry.resources]
+        loaded.append(
+            Skill(
+                name=entry.alias or entry.skill_name,
+                description=entry.description,
+                content=entry.content,
+                resources=resources,
+                plugin_pin=entry.pin,
+                disable_model_invocation=entry.disable_model_invocation is not False,
+            )
+        )
+    return loaded
+
+
 async def create_skills_provider(
     config: SkillsConfig,
     runtime: SessionEnvironment | None = None,
@@ -296,6 +436,8 @@ async def create_skills_provider(
     *,
     workdir_skills_enabled: bool = False,
     discovery_scope: SkillDiscoveryScope | None = None,
+    include_managed: bool = False,
+    managed_snapshot: tuple[ManagedSkillEntry, ...] = (),
 ) -> tuple[ChrysSkillsProvider | None, list[SkillProviderWarning]]:
     """Create a ChrysSkillsProvider from chrys SkillsConfig.
 
@@ -304,6 +446,7 @@ async def create_skills_provider(
         runtime: Optional ``SessionEnvironment`` used by the script runner as the
             default subprocess cwd when the agent does not supply ``cwd``.
         session_dir: Current session directory for recoverable script-output spills.
+        managed_snapshot: Fixed workflow skills, shared by its nodes and their children.
         workdir_skills_enabled: The user's ``workdir.skills_enabled`` setting;
             the working directory and workspace reference folders' ``.agents/skills`` load only when it is on.
         discovery_scope: Optional build-local initial file discovery. It is
@@ -328,23 +471,38 @@ async def create_skills_provider(
         try:
             skill, inline_warnings = _build_inline_skill(s)
         except Exception as exc:
-            msg = f"Skipping invalid inline skill '{s.name}': {exc}"
-            logger.warning(msg)
-            warnings.append(SkillProviderWarning(code="skill_load_error", message=msg))
+            message = f"Skipping invalid inline skill '{s.name}': {exc}"
+            logger.warning(message)
+            warnings.append(SkillProviderWarning(code="skill_load_error", message=message))
         else:
             inline_skills.append(skill)
             warnings.extend(inline_warnings)
 
+    if include_managed:
+        from chrys.foundation.platform import get_platform
+
+        managed_config_dir = (runtime.platform if runtime else get_platform()).config_dir
+        managed_snapshot, managed_warnings = await run_abandonable(
+            "icode-managed-skills", _load_managed_text_skills, managed_config_dir, runtime.cwd if runtime else None
+        )
+        warnings.extend(managed_warnings)
+
+    # Workflow admission reports invalid snapshot entries once per run with request_id.
+    managed_skills = _managed_skills(managed_snapshot)
     runner = SubprocessScriptRunner(timeout=config.script_timeout, runtime=runtime, session_dir=session_dir)
     script_ext = tuple(config.script_extensions)
     tracker = _FileSkillLoadTracker()
 
-    def _merge_skills(file_skills: list[Skill], failures: list[SkillLoadFailure]) -> list[Skill]:
-        tracker.record(failures)
+    def _merge_skills(file_skills: list[Skill]) -> list[Skill]:
         merged: list[Skill] = []
         seen: set[str] = set()
-        for skill in (*file_skills, *inline_skills):
+        # Native file skills may refresh across turns; the fixed managed text skills set is
+        # preserved for the build and re-checked for name collisions on every merge.
+        for skill in (*file_skills, *inline_skills, *managed_skills):
             key = skill.name.casefold()
+            if key in seen and skill.plugin_pin:
+                skill = replace(skill, name=skill.model_name)
+                key = skill.name.casefold()
             if key in seen:
                 logger.warning(
                     "Duplicate skill name '%s': skill skipped in favor of existing skill",
@@ -361,43 +519,45 @@ async def create_skills_provider(
         with guard.current().workspace_reads(workspace_roots):
             return discover_file_skills(paths, script_extensions=script_ext)
 
-    async def _load_all_skills() -> list[Skill]:
+    async def _load_all_skills() -> StagedSkillRefresh:
         # Runtime refreshes deliberately never capture the initial discovery scope.
         file_skills: list[Skill] = []
         failures: list[SkillLoadFailure] = []
         if paths:
             file_skills, failures = await run_abandonable("icode-skills", _scan_skills)
-        return _merge_skills(file_skills, failures)
+        return StagedSkillRefresh(skills=_merge_skills(file_skills), failures=failures)
 
     try:
         provider = ChrysSkillsProvider(
             _load_all_skills,
             instruction_template=SKILLS_STATIC_PROMPT,
             script_runner=runner,
-            warning_drain=tracker.drain,
+            warning_recorder=tracker.record_committed,
+            managed_pins=tuple(entry.pin for entry in managed_snapshot)
+            if include_managed or managed_snapshot
+            else None,
         )
     except Exception as exc:
-        msg = f"Failed to initialize skills provider: {exc}"
-        logger.warning(msg)
-        warnings.append(SkillProviderWarning(code="skill_load_error", message=msg))
+        message = f"Failed to initialize skills provider: {exc}"
+        logger.warning(message)
+        warnings.append(SkillProviderWarning(code="skill_load_error", message=message))
         return None, warnings
 
     # Eagerly trigger discovery so synchronous callers (TUI startup screen)
     # can read skill_names / skill_sources / skill_details without awaiting.
     try:
         if discovery_scope is None:
-            await provider.initialize()
+            warnings.extend(await provider.initialize())
         else:
             file_skills, failures = await discovery_scope.discover(
                 paths, script_extensions=script_ext, workspace_roots=workspace_roots
             )
-            await provider.initialize(initial_skills=_merge_skills(file_skills, failures))
+            initial = StagedSkillRefresh(skills=_merge_skills(file_skills), failures=failures)
+            warnings.extend(await provider.initialize(initial=initial))
     except Exception as exc:
-        msg = f"Failed to discover skills: {exc}"
-        logger.warning(msg)
-        warnings.append(SkillProviderWarning(code="skill_load_error", message=msg))
+        message = f"Failed to discover skills: {exc}"
+        logger.warning(message)
+        warnings.append(SkillProviderWarning(code="skill_load_error", message=message))
         return None, warnings
-
-    warnings.extend(tracker.drain())
 
     return provider, warnings

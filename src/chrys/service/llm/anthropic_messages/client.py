@@ -26,7 +26,14 @@ from chrys.foundation.errors import is_thinking_binding_rejection
 from chrys.foundation.models.history_markers import ANTHROPIC_THINKING_STRIPPED_KEY
 from chrys.foundation.reasoning_origin import ReasoningOrigin
 from chrys.foundation.util.once_close import OnceClose
-from chrys.kernel import ChatResponse, ChatResponseUpdate, Message, ResponseStream, report_wire_progress
+from chrys.kernel import (
+    ChatResponse,
+    ChatResponseUpdate,
+    Message,
+    ResponseStream,
+    in_internal_side_call,
+    report_wire_progress,
+)
 from chrys.service.llm.wire_client import RequestHeaders, WireClient
 
 from .decode import decode_message
@@ -111,6 +118,11 @@ class AnthropicMessagesClient(WireClient):
         """The endpoint this client's thinking comes from, and the only one it replays to."""
         return ReasoningOrigin.of(REASONING_PROTOCOL, self.sdk_client.base_url)
 
+    @override
+    def _request_model(self, options: Mapping[str, Any], client_kwargs: Mapping[str, Any]) -> str | None:
+        # Messages overlays call fields on the options before the SDK merges extra_body.
+        return super()._request_model({**options, **client_kwargs}, client_kwargs)
+
     def _build_request(
         self,
         messages: Sequence[Message],
@@ -156,8 +168,8 @@ class AnthropicMessagesClient(WireClient):
         is rebuilt without the thinking it replayed and sent again, unless
         it asked for the refusal (``prefix_mismatch_behavior: error``).
         Nothing was answered yet, so nothing is replayed twice. Once the
-        resend is accepted, that thinking is marked and never sent again,
-        which keeps later requests' history the same as the accepted one's.
+        main conversation's resend is accepted, its thinking is marked so
+        later requests share its prefix. A side call owns no history.
         A second failure is raised as it is.
         """
         try:
@@ -171,11 +183,14 @@ class AnthropicMessagesClient(WireClient):
         # The refusal is the service answering: the resend's wait for its first byte is timed afresh.
         report_wire_progress()
         result = await self._sdk_create(resend.request, stream=stream)
-        for content in built.thinking:
-            content.additional_properties[ANTHROPIC_THINKING_STRIPPED_KEY] = True
+        # A progress summary borrows the main conversation's Content objects.
+        # Its binding refusal concerns only that throwaway request.
+        if not in_internal_side_call():
+            for content in built.thinking:
+                content.additional_properties[ANTHROPIC_THINKING_STRIPPED_KEY] = True
         logger.warning(
             "Anthropic refused replayed thinking as bound to a different conversation; the request was resent "
-            "without the %d reasoning item(s) it replayed, which are not sent again.",
+            "without the %d reasoning item(s) it replayed.",
             len(built.thinking),
         )
         return result

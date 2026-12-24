@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import tempfile
 from contextvars import Token
@@ -35,7 +36,6 @@ from chrys.foundation.events.types import (
     InvocationContextPressure,
     InvocationRetryAttempt,
     InvocationStarted,
-    Warning,
 )
 from chrys.foundation.models.approval_evidence import (
     InheritedApprovalContext,
@@ -95,6 +95,7 @@ from chrys.orchestration.invoker.runtime import (
     create_validation,
     prepare_extensions,
 )
+from chrys.orchestration.skill_warnings import publish_skill_warnings
 from chrys.orchestration.sub_agents.kernel_policy import KernelSubAgentPolicy
 from chrys.service.agent_middleware import (
     ApprovalMiddleware,
@@ -116,7 +117,12 @@ from chrys.service.llm.clients import create_client, effective_model_base_url
 from chrys.service.llm.route_sessions import derive_llm_route_session_id, llm_parent_session_id, llm_route_session_id
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.mcp.thinking_warning import warn_if_tool_loading_unbinds_thinking
-from chrys.service.profiles.agents.schema import DEFAULT_SUB_AGENT_CONCURRENCY, MCPServerConfig
+from chrys.service.profiles.agents.schema import (
+    DEFAULT_SUB_AGENT_CONCURRENCY,
+    BoundAgentProfile,
+    BoundMCPServer,
+    MCPServerConfig,
+)
 from chrys.service.profiles.models.options import effective_chat_options, uses_responses_compact_continuation
 from chrys.service.profiles.models.schema import API_STYLE_RESPONSES
 from chrys.service.session.message_metadata import TOOL_RESULT_METADATA_KEY
@@ -131,7 +137,7 @@ from chrys.service.session.sub_agent_logs import (
 from chrys.service.state.serializers import serialized_message_payload
 from chrys.service.tools import packs as tool_packs
 from chrys.service.tools.background import TaskScope
-from chrys.service.tools.names import chrys_reserved_tool_names
+from chrys.service.tools.names import reserved_names_for_mcp, taken_names_for_extensions
 from chrys.service.tools.result_metadata import tool_error, tool_result_metadata
 from chrys.service.trajectory.sub_agents import SubAgentStatus as TrajectorySubAgentStatus
 from chrys.service.trajectory.sub_agents import SubAgentTrace
@@ -153,6 +159,7 @@ if TYPE_CHECKING:
     from chrys.service.mcp.cache import MCPConnectionCache
     from chrys.service.mutations.coordination import MutationCoordinator
     from chrys.service.mutations.tracker import MutationTracker
+    from chrys.service.plugins.resolver import ManagedSkillEntry
     from chrys.service.profiles.agents.schema import AgentProfile, ApprovalConfig, SubAgentRef
     from chrys.service.profiles.models.registry import ModelProfileRegistry
     from chrys.service.profiles.models.schema import ModelProfile
@@ -364,7 +371,9 @@ class SubAgentTools:
         shows_answer_text: bool = True,
         *,
         request_scope: RequestScope | None = None,
+        managed_skills: tuple[ManagedSkillEntry, ...] = (),
     ) -> None:
+        self._managed_skills = managed_skills
         self._max_total = max_total_concurrency
         self._request_scope = request_scope
         self._bus = event_bus
@@ -678,11 +687,6 @@ class SubAgentTools:
             # Load MCP tools from the sub-agent's profile
             mcp_adapter: MCPAdapter | None = None
             if profile.tools.mcp:
-                reserved_tool_names = chrys_reserved_tool_names()
-                reserved_tool_names.update(tool.name for tool in tools)
-                # A provider-hosted web tool owns its name too, so a clashing MCP tool fails
-                # the build with the guidance to rename or exclude it.
-                reserved_tool_names.update(web_tools.hosted)
                 mcp_adapter = MCPAdapter(
                     bus=self._bus,
                     session_id=self._session_id,
@@ -690,7 +694,7 @@ class SubAgentTools:
                     stdio_cwd=runtime_cwd,
                     workspace_roots=tuple(self._workspace_roots),
                     session_dir=self._session_dir,
-                    reserved_tool_names=reserved_tool_names,
+                    reserved_tool_names=reserved_names_for_mcp(tools, web_tools),
                 )
                 prepared.own(mcp_adapter.disconnect_all)
 
@@ -715,11 +719,8 @@ class SubAgentTools:
             extensions = await tool_packs.assemble_extensions(
                 tool_build,
                 profile.extensions,
-                taken=[
-                    *(tool.name for tool in tools),
-                    *web_tools.hosted,
-                    *(mcp_adapter.tool_namespace if mcp_adapter is not None else ()),
-                ],
+                managed=profile.managed_extensions if isinstance(profile, BoundAgentProfile) else (),
+                taken=taken_names_for_extensions(tools, web_tools, mcp_adapter),
             )
             if self._bus is not None:
                 for warning in extensions.warnings:
@@ -790,6 +791,7 @@ class SubAgentTools:
                 session_dir=self._session_dir,
                 workdir_skills_enabled=settings.workdir_skills_enabled,
                 discovery_scope=initialization.skills,
+                managed_snapshot=self._managed_skills,
             )
             if on_initialization_progress is not None:
                 await on_initialization_progress("skills", "", "done" if skills_provider is not None else "failed")
@@ -797,9 +799,7 @@ class SubAgentTools:
                 shared_providers.append(skills_provider)
             if progressive_resume_provider is not None:
                 shared_providers.append(progressive_resume_provider)
-            if self._bus is not None:
-                for warn in skill_warnings:
-                    await self._bus.publish(Warning(code=warn.code, message=warn.message))
+            await publish_skill_warnings(self._bus, skill_warnings, session_id=self._session_id)
 
             # Sub-agents get their own SystemReminderMiddleware for runtime
             # context injection (no usage/switch — single-turn agents).
@@ -898,7 +898,19 @@ class SubAgentTools:
             # approval rules (e.g. shell: require) as the main agent.
             approval_config = self._parent_approval if self._parent_approval is not None else profile.approval
 
-            def _make_invocation_runtime(
+            # Registration checks names and required dependencies once. Each invocation
+            # owns fresh managed connections, including progressive tools and instructions.
+            invocation_servers: list[MCPServerConfig] = []
+            registered_names: dict[str, list[str]] = {}
+            if mcp_adapter:
+                registered_names = mcp_adapter.tool_names_by_server
+                connected = [s for s in profile.tools.mcp if s.enabled and s.name in registered_names]
+                for server in connected:
+                    if isinstance(server, BoundMCPServer):
+                        invocation_servers = connected
+                        await mcp_adapter.disconnect(server.name)
+
+            async def _make_invocation_runtime(
                 owner: Conversation,
                 invocation_id: str,
             ) -> KernelRuntime:
@@ -909,6 +921,21 @@ class SubAgentTools:
                 keeps same-tool concurrent runs from sharing compaction calibration,
                 LAST_WORDS, or history-provider state.
                 """
+                active_tools = tools
+                providers = shared_providers
+                invocation_reminders = reminder_inputs.copy()
+                invocation_reminders["session_tmp_dir"] = tool_packs.session_tmp_dir(
+                    tool_build, "agents", invocation_id
+                )
+                if invocation_servers and mcp_adapter:
+                    sub_mcp = mcp_adapter.for_invocation()
+                    owner.own(sub_mcp.disconnect_all)
+                    fresh = await sub_mcp.connect_all(invocation_servers)
+                    if any(registered_names.get(name) != names for name, names in sub_mcp.tool_names_by_server.items()):
+                        raise ValueError("Sub-agent MCP tools changed. Reload the agent.")
+                    invocation_reminders["mcp_instructions_provider"] = sub_mcp.render_instructions_reminder
+                    active_tools = [*assembled_tools.tools, *fresh, *extensions.tools]
+                    providers = [p for p in (skills_provider, sub_mcp.create_resume_provider()) if p is not None]
                 emitter = self._emitter_for(invocation_id)
                 invocation_last_words_session_id = derive_llm_route_session_id(
                     self._session_id,
@@ -955,20 +982,6 @@ class SubAgentTools:
                     ),
                     service_context_default_options=chat_options,
                     tool_result_ceiling_tokens=self._tool_result_ceiling_tokens,
-                )
-                reminder_inputs = ReminderInputs(
-                    runtime=runtime,
-                    automatic_compaction=profile.compaction.enabled,
-                    shell_tool_enabled=shell_tool_enabled,
-                    session_root=self._session_dir,
-                    file_read_available=any(get_tool_kind(tool) == KIND_FILESYSTEM_READ for tool in tools),
-                    spill_quota=self._spill_quota,
-                    catalog_pointer_enabled=False,
-                    skill_catalog_provider=skills_provider.render_catalog_reminder if skills_provider else None,
-                    mcp_instructions_provider=sub_mcp.render_instructions_reminder
-                    if (sub_mcp := self._mcp_adapters.get(tool_name)) is not None
-                    else None,
-                    extension_contexts=extensions.contexts,
                 )
 
                 async def _publish_last_words_retry(
@@ -1021,16 +1034,16 @@ class SubAgentTools:
                     owner,
                     SharedRuntime(
                         client=client,
-                        tools=tools,
+                        tools=active_tools,
                         extensions=extensions,
-                        providers=shared_providers,
+                        providers=providers,
                         name=profile.display_name or profile.name,
                         instructions=profile.instructions,
                         vision=sub_active_profile.vision,
                     ),
                     ChildRecipe(
                         context=context_inputs,
-                        reminder=reminder_inputs,
+                        reminder=invocation_reminders,
                         last_words=last_words_inputs,
                         registration=False,
                     ),
@@ -1111,10 +1124,7 @@ class SubAgentTools:
         except Exception:
             logger.exception("Failed to refresh runtime skills for sub-agent '%s'", tool_name)
             return
-        if self._bus is None:
-            return
-        for warn in skill_warnings:
-            await self._bus.publish(Warning(code=warn.code, message=warn.message, session_id=self._session_id))
+        await publish_skill_warnings(self._bus, skill_warnings, session_id=self._session_id)
 
     async def register_acp(
         self,
@@ -1682,7 +1692,7 @@ class SubAgentTools:
         description: str,
         *,
         prepared: PreparedAgent,
-        runtime_factory: Callable[[Conversation, str], KernelRuntime],
+        runtime_factory: Callable[[Conversation, str], KernelRuntime | Awaitable[KernelRuntime]],
         stream: bool,
         stream_attempt_timeout: float,
         skills_provider: ChrysSkillsProvider | None = None,
@@ -1857,7 +1867,8 @@ class SubAgentTools:
                 if skills_provider is not None:
                     await self._refresh_skill_catalog(skills_provider, tool_name)
 
-                invocation_runtime = runtime_factory(conversation, invocation_id)
+                created = runtime_factory(conversation, invocation_id)
+                invocation_runtime = await created if inspect.isawaitable(created) else created
                 invocation_agent = invocation_runtime.agent
                 invocation_ctx = invocation_runtime.context
                 invocation_reminder = invocation_runtime.reminder
@@ -2133,6 +2144,7 @@ class SubAgentTools:
                     parent_event_call_id=parent_event_call_id,
                     sub_agent_log_file=log_writer.log_file_name if log_writer is not None and log_writer.active else "",
                     persist_dir=self._pending_dir(),
+                    reminder_middleware=invocation_reminder,
                     log_writer=log_writer,
                     log_stats=log_stats,
                     terminal_audit_callback=_record_terminal_audit,
@@ -2364,6 +2376,10 @@ class SubAgentTools:
             description=description,
         )
         set_tool_kind(sub_agent_tool, KIND_SUB_AGENT)
+        if isinstance(profile, BoundAgentProfile) and profile.binding:
+            from chrys.foundation.tool_call_context import set_tool_context
+
+            set_tool_context(sub_agent_tool, {"plugin_binding": profile.binding})
         return sub_agent_tool
 
     async def _fire_sub_agent_hook(

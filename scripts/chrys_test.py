@@ -179,6 +179,7 @@ ARCHITECTURE_RULES = (
         ("src/**", "docs/**", "locales/**", "tests/*.py"),
     ),
     TestRule("tests/architecture/test_quarantine.py"),
+    TestRule("tests/architecture/test_runtime_pins.py", ("pyproject.toml", "uv.lock")),
     TestRule("tests/architecture/test_test_file_size.py", ("tests/**",)),
     TestRule("tests/architecture/test_test_hygiene.py"),
     TestRule(

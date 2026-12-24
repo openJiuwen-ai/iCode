@@ -723,6 +723,79 @@ def test_a_deep_chain_builds_without_touching_the_recursion_limit() -> None:
     assert len(GraphSpec.from_manifest(manifest).node_order) == 1200
 
 
+def test_agent_context_mode_omits_default_and_serializes_loop() -> None:
+    wf = WorkflowBuilder("ctx")
+
+    def body(scope: BuilderScope) -> tuple[NodeHandle, NodeHandle]:
+        default_agent = scope.agent("default_a", profile="Code")
+        explicit_isolated = scope.agent("isolated_a", profile="Code", context_mode="isolated")
+        loop_agent = scope.agent("loop_a", profile="Code", context_mode="loop")
+        scope.chain(default_agent, explicit_isolated, loop_agent)
+        return default_agent, loop_agent
+
+    loop = wf.loop("L", body=body, until=yes, max_iterations=3)
+    wf.start(loop)
+    wf.output(loop)
+    manifest = wf.build().manifest()
+    assert "context_mode" not in _node(manifest, "default_a")["agent"]
+    assert "context_mode" not in _node(manifest, "isolated_a")["agent"]
+    assert _node(manifest, "loop_a")["agent"]["context_mode"] == "loop"
+    graph = GraphSpec.from_manifest(manifest)
+    assert graph.nodes["default_a"].agent is not None
+    assert graph.nodes["default_a"].agent.context_mode == "isolated"
+    assert graph.nodes["isolated_a"].agent is not None
+    assert graph.nodes["isolated_a"].agent.context_mode == "isolated"
+    assert graph.nodes["loop_a"].agent is not None
+    assert graph.nodes["loop_a"].agent.context_mode == "loop"
+
+
+@pytest.mark.parametrize("bad_mode", [True, False, None, 1, "", "LOOP", "run"])
+def test_agent_context_mode_rejects_invalid_values(bad_mode: Any) -> None:
+    wf = WorkflowBuilder("bad")
+
+    def body(scope: BuilderScope) -> tuple[NodeHandle, NodeHandle]:
+        node = scope.agent("coder", profile="Code", context_mode=bad_mode)
+        return node, node
+
+    with pytest.raises(WorkflowValidationError, match="context_mode=") as info:
+        wf.loop("L", body=body, until=yes, max_iterations=2)
+    assert info.value.location == "coder"
+
+
+def test_agent_context_mode_loop_rejected_outside_loop_body() -> None:
+    wf = WorkflowBuilder("top")
+    with pytest.raises(WorkflowValidationError, match="inside a loop body") as info:
+        wf.agent("coder", profile="Code", context_mode="loop")
+    assert info.value.location == "coder"
+
+
+def test_manifest_reader_rejects_invalid_and_top_level_loop_context_mode() -> None:
+    wf = WorkflowBuilder("top")
+    a = wf.agent("a", profile="Code")
+    wf.start(a)
+    wf.output(a)
+    built = wf.build()
+
+    top_loop = built.manifest()
+    _node(top_loop, "a")["agent"]["context_mode"] = "loop"
+    with pytest.raises(ManifestError, match="requires a parent loop"):
+        GraphSpec.from_manifest(top_loop)
+
+    for invalid_mode in ("invalid", None, 123):
+        bad_value = built.manifest()
+        _node(bad_value, "a")["agent"]["context_mode"] = invalid_mode
+        with pytest.raises(ManifestError, match="context_mode"):
+            GraphSpec.from_manifest(bad_value)
+
+    # Legacy manifests omitting context_mode keep defaulting to isolated.
+    legacy = built.manifest()
+    _node(legacy, "a")["agent"].pop("context_mode", None)
+    assert "context_mode" not in _node(legacy, "a")["agent"]
+    parsed = GraphSpec.from_manifest(legacy)
+    assert parsed.nodes["a"].agent is not None
+    assert parsed.nodes["a"].agent.context_mode == "isolated"
+
+
 @pytest.mark.parametrize("huge", [10**400, -(10**400)])
 def test_retry_and_timeout_reject_overflowing_integers_as_validation_errors(huge: int) -> None:
     with pytest.raises(WorkflowValidationError, match=r"Retry\.backoff"):

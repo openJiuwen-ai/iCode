@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.architecture._hygiene_core import _tree
+from tests.architecture._hygiene_core import _module_nodes, _tree
 from tests.support.ci import CI_LINUX_ONLY
 
 pytestmark = CI_LINUX_ONLY
@@ -19,7 +19,7 @@ def _assert_no_source_asserts(sources: dict[Path, str]) -> None:
     violations = [
         f"{path.as_posix()}:{node.lineno}: src forbids assert; use an explicit check or a typed lifecycle accessor"
         for path, source in sources.items()
-        for node in ast.walk(_tree(path, source))
+        for node in _module_nodes(_tree(path, source))
         if isinstance(node, ast.Assert)
     ]
     assert not violations, "\n".join(violations)

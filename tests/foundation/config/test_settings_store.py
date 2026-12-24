@@ -864,6 +864,7 @@ def test_auto_learning_interval_loads_from_user_settings_and_environment(config_
     freeze_process_env()
     assert load_settings(env={}).settings.approval_baseline_learning_interval_replies == 0
     assert persist({key: 3}).written == {key: 3}
+    assert persist({"approval.timeout_seconds": 60}).written == {"approval.timeout_seconds": 60}
     assert load_settings().settings.approval_baseline_learning_interval_replies == 3
     assert (
         load_settings(

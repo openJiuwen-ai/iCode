@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation import guard
-from chrys.foundation.events.types import Warning
 from chrys.foundation.models.approval_evidence import InheritedApprovalContext
 from chrys.foundation.models.execution_validity import ALWAYS_VALID, ExecutionValidity
 from chrys.foundation.models.session_env import SessionEnvironment
@@ -57,9 +56,11 @@ from chrys.orchestration.invoker.runtime import (
     SharedRuntime,
     create_approval,
     create_ask_user,
+    create_context,
     create_runtime,
     create_validation,
 )
+from chrys.orchestration.skill_warnings import publish_skill_warnings
 from chrys.orchestration.sub_agents.registration import (
     acp_sub_agent_depth,
     sub_agent_registration_state,
@@ -72,7 +73,12 @@ from chrys.service.agent_middleware.events.sub_agent_events import SubAgentEvent
 from chrys.service.approval.evidence import compute_scope_fingerprint
 from chrys.service.approval.policy import ApprovalPolicy
 from chrys.service.approval.turn_context import TurnContextHolder
-from chrys.service.context.compaction.spill import COMPACTIONS_DIR_NAME, sub_agent_dropped_turn_relative_path
+from chrys.service.context.compaction.spill import (
+    CATALOG_FILE_NAME,
+    COMPACTIONS_DIR_NAME,
+    sub_agent_dropped_turn_relative_path,
+    workflow_dropped_turn_relative_path,
+)
 from chrys.service.context.compaction.strategy import UnifiedContextStrategy
 from chrys.service.context.memory_loader import MemoryContent, load_memory_content, memory_truncated_warning
 from chrys.service.context.middleware.usage import UsageTrackingMiddleware
@@ -80,13 +86,14 @@ from chrys.service.llm.clients import create_client
 from chrys.service.llm.route_sessions import derive_llm_route_session_id
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.mcp.thinking_warning import warn_if_tool_loading_unbinds_thinking
+from chrys.service.profiles.agents.schema import BoundAgentProfile
 from chrys.service.profiles.models.options import effective_chat_options, uses_responses_compact_continuation
 from chrys.service.profiles.models.schema import API_STYLE_RESPONSES
 from chrys.service.session.sub_agent_logs import SubAgentLogStats
 from chrys.service.skills.adapter import create_skills_provider
 from chrys.service.state.serializers import serialized_message_payload
 from chrys.service.tools import packs as tool_packs
-from chrys.service.tools.names import chrys_reserved_tool_names
+from chrys.service.tools.names import reserved_names_for_mcp, taken_names_for_extensions
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -153,8 +160,8 @@ class AgentNodeResources:
 
 
 @dataclass(frozen=True, slots=True)
-class AgentNodeCallbacks:
-    """Lifecycle and accounting callbacks retained by the activation shell."""
+class KernelNodeCallbacks:
+    """Lifecycle and accounting callbacks for a kernel workflow agent node."""
 
     observer: KernelPassObserver
     content: Callable[[], ContentProjector | None]
@@ -168,9 +175,31 @@ class AgentNodeCallbacks:
     interruptible_sleep: Callable[[int], Awaitable[bool]]
     emitter: Callable[[], BoundEmitter]
     """The publisher of the attempt in flight; each scheduler attempt publishes under its own origin."""
+    recall_usage: Callable[[Mapping[str, Any]], None] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AcpNodeCallbacks:
+    """Lifecycle and accounting callbacks for an external ACP workflow agent node."""
+
+    emitter: Callable[[], BoundEmitter]
     acp_usage: Callable[..., None]
     adopt_translator: Callable[[AcpUpdateTranslator], Awaitable[None]]
     acp_counters: AcpInvocationCounters
+
+
+@dataclass(frozen=True, slots=True)
+class LoopScope:
+    """Identity scope for a loop-persistent kernel agent node."""
+
+    run_id: str
+    session_scope_id: str
+
+    def __post_init__(self) -> None:
+        if not self.run_id:
+            raise ValueError("LoopScope.run_id must be non-empty.")
+        if not self.session_scope_id:
+            raise ValueError("LoopScope.session_scope_id must be non-empty.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +221,7 @@ class KernelNodeParts:
     ask_user: AskUserMiddleware | None = None
     sleep: SleepMiddleware | None = None
     hook_commit: HookCommitMiddleware | None = None
+    spill_record_dir: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,9 +245,10 @@ async def build_kernel_node(
     node_id: str,
     invocation_id: str,
     res: AgentNodeResources,
-    archive: AgentNodeArchive,
-    callbacks: AgentNodeCallbacks,
+    archive_log_dir: Path | None,
+    callbacks: KernelNodeCallbacks,
     stats: SubAgentLogStats,
+    loop_scope: LoopScope | None = None,
 ) -> KernelNodeParts:
     async with initialize_dependencies(res.mcp_cache) as initialization:
         return await _build_kernel_node(
@@ -226,10 +257,11 @@ async def build_kernel_node(
             node_id=node_id,
             invocation_id=invocation_id,
             res=res,
-            archive=archive,
+            archive_log_dir=archive_log_dir,
             callbacks=callbacks,
             stats=stats,
             initialization=initialization,
+            loop_scope=loop_scope,
         )
 
 
@@ -240,10 +272,11 @@ async def _build_kernel_node(
     node_id: str,
     invocation_id: str,
     res: AgentNodeResources,
-    archive: AgentNodeArchive,
-    callbacks: AgentNodeCallbacks,
+    archive_log_dir: Path | None,
+    callbacks: KernelNodeCallbacks,
     stats: SubAgentLogStats,
     initialization: AgentInitialization,
+    loop_scope: LoopScope | None = None,
 ) -> KernelNodeParts:
     session_id = res.session_id
     display_name = binding.agent.display_name or binding.agent.name
@@ -251,6 +284,8 @@ async def _build_kernel_node(
     if model is None:
         raise RuntimeError("A kernel workflow node requires a model binding.")
     profile = binding.agent
+    is_loop = loop_scope is not None
+    scope_id = loop_scope.session_scope_id if loop_scope is not None else invocation_id
     chat_options = effective_chat_options(model)
     client = await create_client(
         model,
@@ -259,7 +294,7 @@ async def _build_kernel_node(
         session_id=derive_llm_route_session_id(
             session_id,
             route_kind="workflow-node",
-            route_parts=(node_id, profile.name, invocation_id),
+            route_parts=(node_id, profile.name, scope_id),
             model_profile=model,
         ),
         parent_session_id=session_id,
@@ -295,7 +330,7 @@ async def _build_kernel_node(
     # Same order as the chat builder: sub-agents, then MCP (which reserves every name so far), then skills.
     sub_agent_tools = await _register_sub_agents(
         conversation,
-        profile=profile,
+        binding=binding,
         model=model,
         res=res,
         environment=environment,
@@ -307,17 +342,12 @@ async def _build_kernel_node(
         tools.extend(sub_agent_tools.get_tools())
     mcp_adapter: MCPAdapter | None = None
     if profile.tools.mcp:
-        reserved_names = chrys_reserved_tool_names()
-        reserved_names.update(tool.name for tool in tools)
-        # A provider-hosted web tool owns its name too, so a clashing MCP tool fails
-        # the build with the guidance to rename or exclude it.
-        reserved_names.update(web_tools.hosted)
         mcp_adapter = MCPAdapter(
             cache=res.mcp_cache,
             stdio_cwd=environment.cwd,
             workspace_roots=tuple(workspace_roots),
             session_dir=res.session_dir,
-            reserved_tool_names=reserved_names,
+            reserved_tool_names=reserved_names_for_mcp(tools, web_tools),
         )
         conversation.own(mcp_adapter.disconnect_all)
         tools.extend(await mcp_adapter.connect_all(profile.tools.mcp, acquisition_scope=initialization.mcp))
@@ -326,11 +356,8 @@ async def _build_kernel_node(
     extensions = await tool_packs.assemble_extensions(
         tool_build,
         profile.extensions,
-        taken=[
-            *(tool.name for tool in tools),
-            *web_tools.hosted,
-            *(mcp_adapter.tool_namespace if mcp_adapter is not None else ()),
-        ],
+        managed=profile.managed_extensions if isinstance(profile, BoundAgentProfile) else (),
+        taken=taken_names_for_extensions(tools, web_tools, mcp_adapter),
     )
     for warning in extensions.warnings:
         await res.bus.publish(warning)
@@ -342,9 +369,9 @@ async def _build_kernel_node(
         session_dir=res.session_dir,
         workdir_skills_enabled=res.settings.workdir_skills_enabled,
         discovery_scope=initialization.skills,
+        managed_snapshot=binding.managed_skills,
     )
-    for warn in skill_warnings:
-        await res.bus.publish(Warning(code=warn.code, message=warn.message, session_id=session_id))
+    await publish_skill_warnings(res.bus, skill_warnings, session_id=session_id)
 
     def read_node_memory() -> MemoryContent:
         # The node's workspace can differ from the chat's. Open the reader
@@ -367,7 +394,12 @@ async def _build_kernel_node(
         workspace_cwd=res.workspace.primary_cwd,
         hook_manager=res.hook_manager,
     )
-    log_dir = archive.log_dir
+    log_dir = archive_log_dir
+    spill_record_dir = (
+        workflow_dropped_turn_relative_path(loop_scope.run_id, node_id, 0, scope_id=loop_scope.session_scope_id).parent
+        if loop_scope is not None
+        else sub_agent_dropped_turn_relative_path(node_id, invocation_id, 0).parent
+    )
     context_inputs = ContextInputs(
         profile=model,
         compaction_config=profile.compaction,
@@ -375,26 +407,46 @@ async def _build_kernel_node(
         on_context_pressure=reporting.context_pressure,
         debug_log_dir=log_dir,
         spill_quota=res.spill_quota,
-        spill_record_dir=sub_agent_dropped_turn_relative_path(node_id, invocation_id, 0).parent,
-        include_context_management=False,
+        spill_record_dir=spill_record_dir,
+        include_context_management=is_loop,
+        standalone_reminder_instructions=True,
+        session_id=(
+            derive_llm_route_session_id(
+                session_id,
+                route_kind="workflow-context-recall",
+                route_parts=(loop_scope.run_id, node_id, profile.name, loop_scope.session_scope_id),
+                model_profile=model,
+            )
+            if loop_scope is not None
+            else None
+        ),
+        warn_threshold_pct=res.settings.warn_threshold_pct,
         parent_session_id=session_id,
         session_dir=res.session_dir,
         skip_local_history_for_service_context=(model.provider == "openai" and model.api_style == API_STYLE_RESPONSES),
         service_context_default_options=chat_options,
         tool_result_ceiling_tokens=res.settings.tool_result_ceiling_tokens,
-        memory_text=memory_content.text,
+        request_scope=RequestScope.WORKFLOW,
+        on_side_call_usage=callbacks.recall_usage or callbacks.side_call_usage,
     )
+    ctx = create_context(context_inputs)
+    context_tool_names = ctx.context_mgmt_provider.tool_names if ctx.context_mgmt_provider is not None else []
     skill_tool_names = skills_provider.tool_names if skills_provider is not None else []
     reminder_inputs = ReminderInputs(
+        memory_text=memory_content.text,
         runtime=environment,
+        max_context_tokens=model.max_context_tokens,
+        warn_threshold_pct=res.settings.warn_threshold_pct,
         automatic_compaction=profile.compaction.enabled,
         sub_agent_names=[tool.name for tool in sub_agent_tools.get_tools()] if sub_agent_tools is not None else None,
         shell_tool_enabled=any(get_tool_kind(tool) == KIND_SHELL for tool in tools),
-        tool_names=[*(tool.name for tool in tools), *skill_tool_names],
+        tool_names=[*(tool.name for tool in tools), *context_tool_names, *skill_tool_names],
         session_root=res.session_dir,
+        session_tmp_dir=tool_packs.session_tmp_dir(tool_build, "workflows", scope_id),
         file_read_available=any(get_tool_kind(tool) == KIND_FILESYSTEM_READ for tool in tools),
         spill_quota=res.spill_quota,
-        catalog_pointer_enabled=False,
+        catalog_pointer_enabled=is_loop,
+        catalog_relative_path=spill_record_dir / CATALOG_FILE_NAME if is_loop else None,
         skill_catalog_provider=skills_provider.render_catalog_reminder if skills_provider is not None else None,
         mcp_instructions_provider=mcp_adapter.render_instructions_reminder if mcp_adapter is not None else None,
         extension_contexts=extensions.contexts,
@@ -407,7 +459,7 @@ async def _build_kernel_node(
         session_id=derive_llm_route_session_id(
             session_id,
             route_kind="last-words",
-            route_parts=(node_id, profile.name, invocation_id),
+            route_parts=(node_id, profile.name, scope_id),
             model_profile=model,
         ),
         parent_session_id=session_id,
@@ -441,12 +493,13 @@ async def _build_kernel_node(
             last_words=last_words_inputs,
             registration=False,
         ),
+        context=ctx,
     )
     agent = runtime.agent
     await agent.__aenter__()
     await conversation.own_or_release(lambda: agent.__aexit__(None, None, None))
-    runtime.reminder.prepare_turn()
-    ctx = runtime.context
+    if not is_loop:
+        runtime.reminder.prepare_turn()
 
     sub_event_mw = SubAgentEventMiddleware(
         res.bus,
@@ -457,6 +510,7 @@ async def _build_kernel_node(
         profile_name=profile.name,
         session_id=session_id,
         workspace_cwd=res.workspace.primary_cwd,
+        serialize_implicit_windows=not res.settings.parallel_implicit_tools,
         mutation_coordinator=res.mutation_coordinator,
         tool_result_ceiling_tokens=res.settings.tool_result_ceiling_tokens,
         stats=stats,
@@ -596,6 +650,7 @@ async def _build_kernel_node(
         history_state=recipe.history_state,
         snapshot_caller=compaction.snapshot,
         restore_caller=compaction.restore,
+        restore_caller_discarding_folds=lambda state: compaction.restore(state, discard_published_folds=True),
     )
     attempt_trace = ModelRunTrace(
         interrupted=lambda: callbacks.observer.abort_cause() is not None,
@@ -632,6 +687,7 @@ async def _build_kernel_node(
         stream=lambda: model.stream,
         service_side=lambda: service_storage,
         recorder=loop_recorder,
+        compaction_strategy=ctx.compaction_strategy,
         hosted_observed=validation.hosted_commits_observed,
         start_hooks=(
             web_tools.begin_pass,
@@ -656,13 +712,14 @@ async def _build_kernel_node(
         ask_user=ask_user,
         sleep=sleep,
         hook_commit=hook_commit,
+        spill_record_dir=spill_record_dir if is_loop else None,
     )
 
 
 async def _register_sub_agents(
     conversation: Conversation,
     *,
-    profile: AgentProfile,
+    binding: AgentBinding,
     model: ModelProfile,
     res: AgentNodeResources,
     environment: SessionEnvironment,
@@ -675,10 +732,13 @@ async def _register_sub_agents(
     The registry is owned by *conversation* from construction, so an activation that fails part-way
     through registration still releases the sub-agents it prepared.
     """
-    if not profile.sub_agents.agents or res.agent_registry is None:
+    profile = binding.agent
+    agents = binding.agent_registry or res.agent_registry
+    if not profile.sub_agents.agents or agents is None:
         return None
     sub_agent_tools = SubAgentTools(
         request_scope=RequestScope.WORKFLOW,
+        managed_skills=binding.managed_skills,
         max_total_concurrency=profile.sub_agents.max_total_concurrency,
         event_bus=res.bus,
         session_id=res.session_id,
@@ -715,7 +775,7 @@ async def _register_sub_agents(
     acp_depth = acp_sub_agent_depth()
     entries: list[tuple[SubAgentRef, AgentProfile]] = []
     for ref in profile.sub_agents.agents:
-        sub_profile = res.agent_registry.get(ref.profile)
+        sub_profile = agents.get(ref.profile)
         state = sub_agent_registration_state(sub_profile, acp_depth=acp_depth)
         if sub_profile is None or state != "registered":
             logger.warning(
@@ -729,7 +789,7 @@ async def _register_sub_agents(
         environment,
         settings=res.settings,
         fallback_profile=model,
-        model_registry=res.model_registry,
+        model_registry=binding.model_registry or res.model_registry,
         initialization=initialization,
     )
     return sub_agent_tools
@@ -743,7 +803,7 @@ def build_acp_node(
     invocation_id: str,
     res: AgentNodeResources,
     archive: AgentNodeArchive,
-    callbacks: AgentNodeCallbacks,
+    callbacks: AcpNodeCallbacks,
     parent_validity: ExecutionValidity | None = None,
 ) -> AcpNodeParts:
     session_id = res.session_id

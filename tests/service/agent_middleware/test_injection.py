@@ -1897,3 +1897,43 @@ async def test_consumed_injection_callback_flushes_sidecar_before_returning(
         assert notes[0].additional_properties.get(HistoryMarkerKind.INJECTED_KEY) is True
         tail_kinds = [m.additional_properties.get(HistoryMarkerKind.KEY) for m in recovered["messages"][-2:]]
         assert tail_kinds == [HistoryMarkerKind.INTERRUPTED, HistoryMarkerKind.TURN]
+
+
+@pytest.mark.parametrize("recover", [True, False])
+@pytest.mark.parametrize("existing", [True, False])
+def test_consumption_preserves_authoritative_source(recover, existing):
+    from chrys.foundation.models.approval_evidence import read_message_source, stamp_message_source
+    from chrys.service.session.history import SessionHistoryManager
+
+    opener = Message("user", ["opener"])
+    saved = Message(
+        "user",
+        ["note"],
+        additional_properties={HistoryMarkerKind.INJECTED_KEY: True, HistoryMarkerKind.INJECTION_ID_KEY: "id"},
+    )
+    messages = [opener, saved] if existing else [opener]
+    manager = SessionHistoryManager()
+    manager.bind({"messages": messages})
+    props = {}
+    stamp_message_source(props, "human_user")
+    injection = ConsumedInjection(text="note", anchor=InjectionAnchor(), consumption_id="id", wire_properties=props)
+    apply = manager.replay_consumed_injections if recover else manager.persist_consumed_injections
+    apply([injection])
+    assert len(messages) == 2
+    assert read_message_source(messages[-1].additional_properties) == "human_user"
+
+
+def test_legacy_text_match_is_not_input_identity():
+    from chrys.foundation.models.approval_evidence import read_message_source, stamp_message_source
+    from chrys.service.session.history import SessionHistoryManager
+
+    existing = Message("user", ["same"], additional_properties={HistoryMarkerKind.INJECTED_KEY: True})
+    messages = [Message("user", ["opener"]), existing]
+    manager = SessionHistoryManager()
+    manager.bind({"messages": messages})
+    props = {}
+    stamp_message_source(props, "human_user")
+    manager.replay_consumed_injections(
+        [ConsumedInjection(text="same", anchor=InjectionAnchor(), wire_properties=props)]
+    )
+    assert len(messages) == 2 and read_message_source(existing.additional_properties) is None

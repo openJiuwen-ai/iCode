@@ -246,9 +246,11 @@ class _HTTPMCPTool(_NoPrePagePingMixin, _StructuredContentFallbackMixin, MCPStre
         bypass_proxy: bool = False,
         headers: dict[str, str] | None = None,
         resolve_commands: bool = False,
+        managed: bool = False,
         **kwargs: Any,
     ) -> None:
         self._verify_ssl: bool = verify_ssl
+        self._managed = managed
         self._bypass_proxy: bool = bypass_proxy
         self._static_headers: dict[str, str] = dict(headers) if headers else {}
         self._headers_hold_commands: bool = resolve_commands and bool(command_handles_in(self._static_headers.values()))
@@ -332,7 +334,11 @@ class _HTTPMCPTool(_NoPrePagePingMixin, _StructuredContentFallbackMixin, MCPStre
 
     def _needs_prebuild(self) -> bool:
         return (
-            not self._verify_ssl or self._bypass_proxy or bool(self._static_headers) or self.request_timeout is not None
+            self._managed
+            or not self._verify_ssl
+            or self._bypass_proxy
+            or bool(self._static_headers)
+            or self.request_timeout is not None
         )
 
     def _build_httpx_client(self) -> Any:
@@ -373,6 +379,8 @@ class _HTTPMCPTool(_NoPrePagePingMixin, _StructuredContentFallbackMixin, MCPStre
             "timeout": Timeout(connect_timeout, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
             "verify": self._verify_ssl,
         }
+        if self._managed:
+            kwargs["trust_env"] = False
         if self._bypass_proxy:
             kwargs["mounts"] = dict(BYPASS_PROXY_MOUNTS)
         if self._headers_hold_commands:

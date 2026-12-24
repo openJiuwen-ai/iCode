@@ -337,19 +337,24 @@ def clipboard_copy(text: str) -> None:
     import contextlib
     import subprocess
 
+    with contextlib.suppress(subprocess.SubprocessError, OSError):
+        clipboard_copy_checked(text)
+
+
+def clipboard_copy_checked(text: str) -> None:
+    """Copy text or propagate backend failure to callers that depend on success."""
+    import subprocess
+
     info = get_platform()
-    with contextlib.suppress(subprocess.SubprocessError, FileNotFoundError, OSError):
-        if info.is_windows:
-            _clipboard_copy_windows(text)
-        elif info.is_macos:
-            subprocess.run(["pbcopy"], input=text.encode(), check=True, timeout=2)
-        else:
-            for cmd in (["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
-                try:
-                    subprocess.run(cmd, input=text.encode(), check=True, timeout=2)
-                    return
-                except FileNotFoundError:
-                    continue
+    if info.is_windows:
+        _clipboard_copy_windows(text)
+    elif info.is_macos:
+        subprocess.run(["pbcopy"], input=text.encode(), check=True, timeout=2)
+    else:
+        try:
+            subprocess.run(["xclip", "-selection", "clipboard"], input=text.encode(), check=True, timeout=2)
+        except FileNotFoundError:
+            subprocess.run(["xsel", "--clipboard", "--input"], input=text.encode(), check=True, timeout=2)
 
 
 def _clipboard_paste_windows() -> str:

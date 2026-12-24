@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from itertools import product
 
 import pytest
@@ -39,6 +40,9 @@ def _lines(text: str) -> list[str]:
     return text.split("\n")
 
 
+# The field oracles revisit the same positions for every Vim command.
+# Cache only immutable coordinate conversions, never editor or keymap state.
+@lru_cache(maxsize=1024)
 def _offset(text: str, location: Location) -> int:
     lines = _lines(text)
     row = min(max(location[0], 0), len(lines) - 1)
@@ -46,6 +50,7 @@ def _offset(text: str, location: Location) -> int:
     return sum(len(line) + 1 for line in lines[:row]) + column
 
 
+@lru_cache(maxsize=1024)
 def _location(text: str, offset: int) -> Location:
     remaining = min(max(offset, 0), len(text))
     lines = _lines(text)

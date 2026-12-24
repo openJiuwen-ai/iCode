@@ -161,10 +161,12 @@ class RunSpec:
     manifest: Mapping[str, Any]
     environment: Mapping[str, Any]
     resolved_nodes: Sequence[Mapping[str, Any]] = ()
+    plugin_bindings: Mapping[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "manifest": dict(self.manifest),
+            **({"plugin_bindings": self.plugin_bindings} if self.plugin_bindings else {}),
             "environment": dict(self.environment),
             "resolved_nodes": [dict(node) for node in self.resolved_nodes],
         }

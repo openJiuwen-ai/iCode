@@ -118,23 +118,21 @@ def test_bootstrap_runtime_sets_process_title_by_default(monkeypatch: pytest.Mon
 
 def test_bootstrap_runtime_returns_invalid_no_proxy_warning(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     _isolate_startup(monkeypatch, tmp_path)
-    monkeypatch.setenv("NO_PROXY", "[::1]")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,[::1],bad:port")
     monkeypatch.setattr("chrys.foundation.patches.apply_all", lambda: None)
     monkeypatch.setattr("chrys.foundation.observability.setup.setup_otel", lambda _settings: None)
 
     bootstrap = startup.bootstrap_runtime()
 
-    assert "NO_PROXY" not in os.environ
+    assert os.environ["NO_PROXY"] == "127.0.0.1,::1"
     assert len(bootstrap.warnings) == 1
     warning = bootstrap.warnings[0]
     assert isinstance(warning, WarningEvent)
     assert warning.code == "invalid_no_proxy"
-    assert warning.message == (
-        "NO_PROXY is invalid for httpx and was ignored ('[::1]'). Remove or fix this environment value."
-    )
+    assert warning.message == "Ignored invalid entries in NO_PROXY ('bad:port')."
     assert isinstance(warning.display_message, MessageRef)
     assert warning.display_message.definition is startup._INVALID_NO_PROXY_ENV
-    assert dict(warning.display_message.args) == {"var": "NO_PROXY", "value": "'[::1]'"}
+    assert dict(warning.display_message.args) == {"var": "NO_PROXY", "value": "'bad:port'"}
 
 
 def test_bootstrap_runtime_drops_a_proxy_address_httpx_cannot_use(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:

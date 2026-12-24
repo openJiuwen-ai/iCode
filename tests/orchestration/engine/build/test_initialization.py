@@ -5,17 +5,44 @@
 from __future__ import annotations
 
 import sys
+from contextlib import aclosing
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from chrys.service.mcp.cache import MCPConnectionCache
+from chrys.service.mcp.errors import MCPToolNameCollisionError
 from chrys.service.profiles.agents.schema import MCPServerConfig
 from chrys.service.skills import loader
+from tests.service.mcp.test_cache import _FakeMCPTool
 from tests.support.initialization_build import InitializationBuild, create_skills
 
 PROBE = Path(__file__).parents[3] / "support" / "mcp_reload_probe_server.py"
+
+
+async def test_delegation_name_blocks_mcp_only_for_the_build_that_registered_it(tmp_path, monkeypatch):
+    config = MCPServerConfig(name="srv", transport="stdio", command="unused")
+    original = InitializationBuild(tmp_path, 0, [config])
+    original.install(monkeypatch)
+    conflicting = InitializationBuild(tmp_path, 1, [config])
+    conflicting.profile.sub_agents.agents[0].tool_name = "remote"
+    server = _FakeMCPTool()
+    cache = MCPConnectionCache(idle_ttl_seconds=0)
+    try:
+        with patch("chrys.service.mcp._connection._create_mcp_tool", autospec=True, return_value=server):
+            active = await original.build(cache)
+            async with aclosing(active.prepared):
+                assert "remote" in active.tool_names
+                with pytest.raises(MCPToolNameCollisionError) as error:
+                    await conflicting.build(cache)
+                assert error.value.conflicting_names == ("remote",)
+                assert server.enter_count == 1
+                assert server.exit_count == 0
+            # No lease from the rejected build or its child should keep the connection alive.
+            assert server.exit_count == 1
+    finally:
+        await cache.close_all()
 
 
 @pytest.mark.parametrize("children", [0, 3])

@@ -106,9 +106,9 @@ do not use the outbox even when configured as ``durable``.
 HookErrorPolicy = Literal["block", "warn", "ignore"]
 """``block``: a non-zero exit (or timeout) on a ``blocking`` hook denies
 a gated event and surfaces the hook's stderr.  ``warn``: log a warning,
-allow the action.  ``ignore``: log at debug only.  For non-blocking
-hooks and non-gated events, ``block`` falls back to ``warn`` — there's
-nothing to gate.
+allow the action.  ``ignore``: log at debug only.  On blocking result hooks,
+``block`` withholds the result. On other events and non-blocking hooks it
+falls back to ``warn``.
 """
 
 
@@ -142,6 +142,9 @@ class HookRun:
 
     env: dict[str, str] = field(default_factory=dict)
     """Extra env vars; merged over Chrys's sanitized parent process env."""
+
+    bound: bool = field(default=False, kw_only=True)
+    """A host-resolved command with a literal environment and working directory."""
 
     cwd: str = ""
     """Working directory.  Supports template vars: ``${workspace_cwd}``,
@@ -342,7 +345,7 @@ class HookDecision:
     result_override: str | None = None
     """Replaces the text of a textual tool result (``after_tool_call``,
     ``tool_error``) before the model reads it.  ``None`` means no hook set an
-    override; ``""`` (empty string) means a hook explicitly withheld the result.
+    override. An empty string clears only the text.
     The last hook that sets it wins; a result with images keeps them, a
     non-text result is left as it is.
     """
@@ -355,6 +358,14 @@ class HookDecision:
     """The operation the hooks checked ended before they finished (its owner
     invalidated it, or the manager closed): drop it the way its owner drops a
     stale operation. Never set together with :attr:`blocked`."""
+
+    withheld: bool = False
+    """Discard text, attachments and context, including any later replacements."""
+
+    def withhold_result(self) -> None:
+        self.withheld = True
+        self.result_override = None
+        self.extra_context.clear()
 
 
 # ---------------------------------------------------------------------------

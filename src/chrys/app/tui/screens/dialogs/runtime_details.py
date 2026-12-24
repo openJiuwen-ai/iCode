@@ -87,6 +87,8 @@ _CONTEXT_TOOLS = msg("tui.runtime_details.section.context_tools", fallback="Cont
 _SUB_AGENT_TOOLS = msg("tui.runtime_details.section.sub_agent_tools", fallback="Sub-agent tools")
 _UNAVAILABLE_EXTENSIONS = msg("tui.runtime_details.section.unavailable_extensions", fallback="Unavailable extensions")
 _EXTENSION_CONTEXT = msg("tui.runtime_details.extension.context", fallback="Context each turn: {name}")
+_EXTENSION_SESSION = msg("tui.runtime_details.extension.session", fallback="Can stay open when switching agents")
+_EXTENSION_BUILD = msg("tui.runtime_details.extension.build", fallback="Recreated when the agent reloads")
 _EXTENSION_BEFORE_TOOL = msg("tui.runtime_details.extension.before_tool", fallback="Before tool calls: {name}")
 _EXTENSION_AFTER_TOOL = msg("tui.runtime_details.extension.after_tool", fallback="After tool calls: {name}")
 _NO_TOOLS = msg(
@@ -303,13 +305,19 @@ class RuntimeDetailsDialog(BaseDialog[None]):
         if web_providers and "web_search" not in self._details.builtin_tools:
             sections.append(self._section("web_search", web_providers))
         for extension_id, extension in self._details.extensions.items():
+            title = extension_id.partition("@")[0]
+            if extension.instance_id:
+                title += f"  ·  {extension.instance_id}"
+            lifetime = _EXTENSION_SESSION if extension.runtime == "session" else _EXTENSION_BUILD
             lines = [
                 *_unique(extension.tools),
+                *(f"@{name}" for name in extension.observers),
+                *([self._render_message(lifetime.bind())] if extension.runtime else []),
                 *(self._render_message(_EXTENSION_CONTEXT.bind(name=name)) for name in extension.contexts),
                 *(self._render_message(_EXTENSION_BEFORE_TOOL.bind(name=name)) for name in extension.before_tool_hooks),
                 *(self._render_message(_EXTENSION_AFTER_TOOL.bind(name=name)) for name in extension.after_tool_hooks),
             ]
-            sections.append(self._section(sanitize_legacy_scalar(extension_id), lines))
+            sections.append(self._section(sanitize_legacy_scalar(title), lines))
         if self._details.extension_failures:
             # An extension's import error is its own text: it may hold terminal control sequences,
             # and a reason may name a path whose undecodable bytes are lone surrogates.

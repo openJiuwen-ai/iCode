@@ -49,6 +49,7 @@ from chrys.foundation.tool_kinds import (
         ("view_image", KIND_FILESYSTEM_READ, {"path": "shot.png"}, ToolSummary("view", "shot.png")),
         ("write_file", KIND_FILESYSTEM_WRITE, {"path": "new.py"}, ToolSummary("write", "new.py")),
         ("edit_file", KIND_FILESYSTEM_WRITE, {"path": "old.py"}, ToolSummary("edit", "old.py")),
+        ("delete_session_tmp", KIND_FILESYSTEM_WRITE, {"path": "tmp/run.sh"}, ToolSummary("delete", "tmp/run.sh")),
         ("grep", KIND_SEARCH, {"pattern": "TODO", "path": "src"}, ToolSummary("grep", "TODO in src")),
         ("grep", KIND_SEARCH, {"pattern": "TODO", "path": "."}, ToolSummary("grep", "TODO")),
         ("glob", KIND_SEARCH, {"pattern": "**/*.py"}, ToolSummary("glob", "**/*.py")),

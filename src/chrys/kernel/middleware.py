@@ -258,6 +258,15 @@ class ChatContext:
         # middleware boundary.
         self.prepared_request_observers = list(prepared_request_observers or [])
 
+    def observe_final_messages(self, observer: Callable[[Sequence[Message]], None]) -> None:
+        """Observe the prepared messages, or the final handler input for clients without preparation."""
+        if isinstance(self.client, ChatMiddlewareLayer) and not isinstance(
+            self.client.inner, _PreparedRequestObserverClient
+        ):
+            self.request_message_observers.append(observer)
+        else:
+            self.prepared_request_observers.append(lambda messages, _options: observer(messages))
+
 
 class ChatMiddleware(ABC):
     """Intercepts one model call.

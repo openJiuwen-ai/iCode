@@ -10,7 +10,6 @@ import logging
 from contextvars import Context
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -23,6 +22,7 @@ from chrys.service.agent_middleware.reminders.archive_pointer import (
     CATALOG_POINTER_RECORD_COUNT_STATE_KEY,
     _catalog_pointer_text,
 )
+from chrys.service.agent_middleware.reminders.records import ReminderItem
 from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
 from chrys.service.agent_middleware.system_reminder import (
     wrap_system_reminder as _wrap,
@@ -35,7 +35,7 @@ from chrys.service.context.compaction.spill import (
     NOTE_RECORD_TOOL_NAME,
     SpillQuota,
 )
-from tests.support.reminder_calls import enrich_call
+from tests.support.reminder_calls import enrich_call, establish_request
 from tests.support.reminder_stack import reminder_pair
 
 
@@ -208,9 +208,10 @@ class TestRefreshLastWordsReminder:
     def test_replaces_stale_note_block_keeping_turn_reminders(self) -> None:
         mw, lw = reminder_pair()
         lw.set_last_words("[old note]")
+
         enriched = SystemReminderMiddleware._create_enriched(
             _user("please do X"),
-            ["[runtime]"],
+            [ReminderItem("turn", "[runtime]")],
             lw.render(),
         )
         messages: list[Message] = [enriched]
@@ -255,31 +256,29 @@ class TestRefreshLastWordsReminder:
         re-misses on it."""
         mw, lw = reminder_pair()
         mw.prepare_turn(usage={})
+        mw.queue_hook_reminders(["[LAST_WORDS] keep this hook"])
         original = _user("please do X")
         compacting = ChatContext(client=None, messages=[original], options=None)
 
-        async def _deliver_compact_and_send() -> None:
-            # The compacting call was enriched and delivered before the note
-            # existed; Phase 4 then sets it and refreshes the outgoing message
-            # before the provider request delivers it again.
-            for observer in compacting.request_message_observers:
-                observer(compacting.messages)
+        async def refresh(messages: list[Message]) -> list[Message]:
             lw.set_last_words("[phase4 note]")
-            assert mw.refresh_last_words_reminder(compacting.messages) == 0
-            for observer in compacting.request_message_observers:
-                observer(compacting.messages)
+            assert mw.refresh_last_words_reminder(messages) == 0
+            return messages
+
+        async def _deliver_compact_and_send() -> None:
+            await establish_request(compacting, prepare=refresh)
 
         await mw.process(compacting, _deliver_compact_and_send)
         next_call = ChatContext(client=None, messages=[original], options=None)
 
         async def _send() -> None:
-            for observer in next_call.request_message_observers:
-                observer(next_call.messages)
+            await establish_request(next_call)
 
         await mw.process(next_call, _send)
         refreshed = compacting.messages[0]
         sent_next = next_call.messages[0]
         assert "[phase4 note]" in (refreshed.contents[-1].text or "")
+        assert any("keep this hook" in (c.text or "") for c in refreshed.contents)
         assert [c.text for c in refreshed.contents] == [c.text for c in sent_next.contents]
 
 
@@ -633,12 +632,14 @@ class TestDroppedRecordCatalogPointer:
         mw.prepare_turn()
         context = ChatContext(client=None, messages=[_user("continue")], options=None)
 
-        async def _deliver_and_refresh() -> None:
-            for observer in context.request_message_observers:
-                observer(context.messages)
+        async def refresh(messages: list[Message]) -> list[Message]:
             lw.set_last_words("[turn two note]")
             lw.append_manifest([_manifest_entry(2)])
-            assert mw.refresh_last_words_reminder(cast("list[Message]", context.messages)) == 0
+            assert mw.refresh_last_words_reminder(messages) == 0
+            return messages
+
+        async def _deliver_and_refresh() -> None:
+            await establish_request(context, prepare=refresh)
 
         await mw.process(context, _deliver_and_refresh)
 

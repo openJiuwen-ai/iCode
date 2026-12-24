@@ -247,6 +247,7 @@ class Message(SerializationMixin):
         # update for this logical message had echoed content removed before
         # assembly; private attributes are excluded from serialization.
         self._chrys_echo_content_stripped = False
+        self._chrys_local_after: str | None = None
 
     @property
     def contents(self) -> ContentList:
@@ -517,8 +518,12 @@ def _process_update(
     raw_representation_list = cast(list[Any], raw_representation_value)
     raw_representation_list.append(update.raw_representation)
     if isinstance(response, ChatResponse) and isinstance(update, ChatResponseUpdate):
-        if update.conversation_id is not None:
+        if update.conversation_id is not None or update._chrys_tool_continuation_id is not None:
             response.conversation_id = update.conversation_id
+            response._chrys_tool_continuation_id = update._chrys_tool_continuation_id
+            response._chrys_conversation_model = update._chrys_conversation_model
+            if update._chrys_retains_reasoning is not None:
+                response._chrys_retains_reasoning = update._chrys_retains_reasoning
         if update.finish_reason is not None:
             response.finish_reason = update.finish_reason
         if update.model is not None:
@@ -845,6 +850,11 @@ class ChatResponse(SerializationMixin, Generic[ResponseModelT]):
             self.messages = processed_messages
         self.response_id = response_id
         self.conversation_id = conversation_id
+        # Live routing metadata for a stored handle. The served model can be a different alias.
+        self._chrys_conversation_model: str | None = None
+        self._chrys_tool_continuation_id: str | None = None
+        # None means the provider left the effective retention mode unspecified.
+        self._chrys_retains_reasoning: bool | None = None
         self.model = model
         self.created_at = created_at
         self.finish_reason = finish_reason
@@ -1177,6 +1187,9 @@ class ChatResponseUpdate(SerializationMixin):
         self.response_id = response_id
         self.message_id = message_id
         self.conversation_id = conversation_id
+        self._chrys_conversation_model: str | None = None
+        self._chrys_tool_continuation_id: str | None = None
+        self._chrys_retains_reasoning: bool | None = None
         self.model = model
         self.created_at = created_at
         self.finish_reason = finish_reason
@@ -1189,6 +1202,7 @@ class ChatResponseUpdate(SerializationMixin):
         # Runtime-only provenance copied through stream proxies and folded
         # into the corresponding Message by _process_update.
         self._chrys_echo_content_stripped = False
+        self._chrys_local_after: str | None = None
 
     @classmethod
     def transport_heartbeat(cls) -> ChatResponseUpdate:

@@ -350,10 +350,10 @@ class WorkflowPanel(Vertical):
 
     def show_preview(self, preview: WorkflowPreview, *, run_id: str = "") -> None:
         self.preview = preview
-        self._preview_models = []
+        self._preview_models = list(preview.resolved_nodes)
         self.definition = WorkflowDefinition(preview.source.workflow_id, preview.source.source_kind, preview.manifest)
         self.stale = False
-        self._show_run_view(preview.manifest, [], run_id=run_id)
+        self._show_run_view(preview.manifest, self._preview_models, run_id=run_id)
         if not run_id:
             self.info_data = WorkflowInfoData.from_preview(preview)
         elif self.info_data is not None and self.info_data.run_id != run_id:

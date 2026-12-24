@@ -103,7 +103,7 @@ class HookRunApplied:
     reminder: str = ""
     extra_context: str = ""
     result_override: str = ""
-    """Replacement text. A replaced_result effect with empty text withholds the result."""
+    """Replacement text. An empty replacement clears the text and keeps attachments."""
     not_applied: HookNotApplied | None = None
 
 

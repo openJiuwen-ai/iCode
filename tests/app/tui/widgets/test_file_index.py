@@ -48,6 +48,15 @@ class TestWorkdirPathScanResult:
 
 
 class TestWorkdirPathIndex:
+    def test_resident_index_shares_unchanged_paths_and_keeps_original_spelling(self) -> None:
+        unchanged = "src/测试/café.py"
+        mixed = "src/Straße/Cafe\u0301.py"
+        index = _index([WorkdirPathSuggestion(path, "file") for path in (unchanged, mixed)])
+
+        assert index._normalized[0] is unchanged
+        assert index._normalized[1] == "src/strasse/café.py"
+        assert _paths(index.query("STRASSE/CAFÉ")) == [mixed]
+
     def test_query_matches_fuzzy_filter_top_n_for_mixed_file_and_directory_paths(self) -> None:
         suggestions = [
             WorkdirPathSuggestion(path="src/chrys/app/tui/widgets/chrome/file_scanner.py", kind="file"),

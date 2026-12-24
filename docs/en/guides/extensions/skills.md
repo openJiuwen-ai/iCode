@@ -53,6 +53,8 @@ Verify that a skill is loaded in either of two ways:
 * Type `/` followed by the skill name prefix (for example, `/release-`) in the input field. If it appears under **Loaded Skills** in the autocomplete list, it is loaded.
 * Enter `/runtime`, or click the skill count at the right end of the status bar above the input field, and inspect the **Skills** tab in **Runtime Details**.
 
+If an absolute path in an agent or sub-agent profile points to a missing skill directory, iCode skips that directory. In text mode, `icode run` and `icode workflow run` show a warning with the missing path.
+
 If a skill does not appear, check in order:
 
 * The corresponding source is enabled (working directory skills also require “Load working directory skills”), or the custom directory is added to the current agent.
@@ -66,6 +68,8 @@ You usually do not need to invoke skills manually. When a task matches a skill's
 ```text
 Draft release notes based on the changes in the current repository since the previous release.
 ```
+
+When you set `disable-model-invocation: true` at the top of `SKILL.md`, iCode hides the skill from the catalog the agent uses for automatic matching and tells the agent to use it only when you request the skill by name. Autocomplete still includes the skill, and both methods below still work. This setting does not change tool permissions, so the agent can still invoke the skill if it already knows the name from conversation history.
 
 To invoke a loaded skill explicitly, start your message with `/skill-name` followed by whitespace and your request:
 
@@ -122,6 +126,7 @@ Use UTF-8 encoding for `SKILL.md`. The file begins with valid YAML frontmatter d
 | frontmatter | Required; valid YAML mapping |
 | `name` | Required; must match the skill directory name; 1–64 characters; lowercase letters, digits, and hyphens (`-`) only; cannot start or end with a hyphen or contain consecutive hyphens |
 | `description` | Required; text up to 1,024 characters. Describe both what the skill does and when to use it so the agent knows when to load it |
+| `disable-model-invocation` | Optional. Accepts a YAML boolean or the string `"true"`/`"false"`. Defaults to `false` when omitted or `null`. When the field appears once and parses to an invalid value, iCode warns and treats it as `true` (hidden from automatic matching, still invocable by name). |
 | `compatibility` | Optional; text up to 500 characters describing runtime environment requirements |
 | `license` | Optional; text naming the license or a license file in the skill directory |
 | `allowed-tools` | Optional; text declaring pre-approved tools per the Agent Skills spec (currently retained only; does not auto-grant permissions) |

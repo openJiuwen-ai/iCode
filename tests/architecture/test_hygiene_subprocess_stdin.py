@@ -10,7 +10,7 @@ from pathlib import Path, PurePath, PureWindowsPath
 
 import pytest
 
-from tests.architecture._hygiene_core import _qualified_name, _tree
+from tests.architecture._hygiene_core import _module_nodes, _qualified_name, _tree
 from tests.support.ci import CI_LINUX_ONLY
 
 # Platform-independent source analysis: the Linux CI job covers it.
@@ -32,7 +32,7 @@ _SUBPROCESS_FUNCTIONS = {
 def _subprocess_call_names(tree: ast.Module) -> set[str]:
     """Resolve supported subprocess functions through ordinary import aliases."""
     names = set(_SUBPROCESS_FUNCTIONS)
-    for node in ast.walk(tree):
+    for node in _module_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name not in {"asyncio", "subprocess"}:
@@ -232,7 +232,7 @@ _PARTIAL_FUNCTIONS = {"functools.partial"}
 def _thread_offload_names(tree: ast.Module) -> set[str]:
     """Resolve thread-offload helpers through ordinary import aliases."""
     names = set(_THREAD_OFFLOAD_FUNCTIONS)
-    for node in ast.walk(tree):
+    for node in _module_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "asyncio":
@@ -245,7 +245,7 @@ def _thread_offload_names(tree: ast.Module) -> set[str]:
 def _partial_names(tree: ast.Module) -> set[str]:
     """Resolve ``functools.partial`` through ordinary import aliases."""
     names = set(_PARTIAL_FUNCTIONS)
-    for node in ast.walk(tree):
+    for node in _module_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "functools":

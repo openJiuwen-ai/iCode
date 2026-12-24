@@ -127,11 +127,13 @@ class SuggestionList(Widget):
         marquee: OverflowMarquee | None = None,
         locale_controller: LocaleController | None = None,
         before_open: Callable[[], None] | None = None,
+        defer_command: Callable[[str, bool], bool] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self._locale_controller = locale_controller
         self._before_open = before_open
+        self._defer_command = defer_command
         self._mode: str = ""
         self._values: list[str | None] = []
         self._kinds: list[str] = []
@@ -139,6 +141,7 @@ class SuggestionList(Widget):
         self._disabled: list[bool] = []
         self._marquee_starts: list[int | None] = []
         self._highlighted: int | None = None
+        self._navigated = False
         self._hovered_row: int | None = None
         self._window_start = 0
         self._marquee = marquee or OverflowMarquee()
@@ -165,10 +168,12 @@ class SuggestionList(Widget):
 
     @property
     def chosen_value(self) -> str | None:
-        """Return the highlighted row's value once the highlight left the first selectable row, else None."""
+        """Return the user's choice, excluding the automatic first highlight."""
         highlighted = self._highlighted
         if highlighted is None or highlighted >= len(self._values):
             return None
+        if self._mode == "commands":
+            return self._values[highlighted] if self._navigated else None
         first = next((row for row, disabled in enumerate(self._disabled) if not disabled), None)
         return None if highlighted == first else self._values[highlighted]
 
@@ -237,8 +242,8 @@ class SuggestionList(Widget):
         """Replace displayed items with a new filtered set.
 
         Args:
-            initial: Value to highlight (instead of the first enabled item),
-                unless *keep_selection* keeps the one highlighted now.
+            initial: Exact match to highlight when there is no retained choice.
+                In command lists it also supersedes an automatic fuzzy match.
             title: When given, re-renders the border title so per-keystroke
                 rebuilds pick up the active locale (``""`` clears it; ``None``
                 keeps the current title).
@@ -252,10 +257,15 @@ class SuggestionList(Widget):
             # Plain Content: a path in the title must not be parsed as markup.
             self.border_title = Content(title) if title else None
         highlighted = self._highlighted
+        # A newly discovered exact command takes precedence over an automatic fuzzy highlight.
+        navigated = self._navigated
+        if self._mode == "commands" and initial is not None and not navigated:
+            keep_selection = False
         kept = self._values[highlighted] if keep_selection and highlighted is not None else None
         window_start = self._window_start
-        self._populate(items, disabled, kept if kept is not None else initial, empty_text=empty_text)
+        self._populate(items, disabled, initial, kept=kept, empty_text=empty_text)
         if kept is not None and self._highlighted is not None and self._values[self._highlighted] == kept:
+            self._navigated = navigated
             self._window_start = window_start
             self._ensure_highlight_visible()
         self._restart_marquee()
@@ -286,6 +296,7 @@ class SuggestionList(Widget):
         self._disabled.clear()
         self._marquee_starts.clear()
         self._highlighted = None
+        self._navigated = False
         self._hovered_row = None
         self._window_start = 0
 
@@ -301,6 +312,7 @@ class SuggestionList(Widget):
         disabled: set[str] | None = None,
         initial: str | None = None,
         *,
+        kept: str | None = None,
         empty_text: str | None = None,
     ) -> None:
         """Replace the fixed-height rendered suggestion rows."""
@@ -320,6 +332,7 @@ class SuggestionList(Widget):
         disabled = disabled or set()
         first_enabled: int | None = None
         initial_idx: int | None = None
+        kept_idx: int | None = None
         previous_section = ""
         normalized = self._normalize_items(items)
         match_style = self._match_style() if any(item.match_spans for item in normalized) else None
@@ -341,9 +354,13 @@ class SuggestionList(Widget):
             self._marquee_starts.append(item.marquee_start)
             if not is_disabled and first_enabled is None:
                 first_enabled = option_index
-            if initial is not None and item.value == initial and not is_disabled:
+            if item.value == initial and not is_disabled:
                 initial_idx = option_index
-        self._highlighted = initial_idx if initial_idx is not None else first_enabled
+            if item.value == kept and not is_disabled:
+                kept_idx = option_index
+        self._highlighted = kept_idx if kept_idx is not None else initial_idx
+        if self._highlighted is None:
+            self._highlighted = first_enabled
         self._ensure_highlight_visible()
         self._sync_height()
         self.refresh()
@@ -422,20 +439,22 @@ class SuggestionList(Widget):
             position = 0 if direction > 0 else len(selectable) - 1
         else:
             position = selectable.index(self._highlighted) + direction * _SUGGESTION_ROWS
-        self._highlighted = selectable[min(max(position, 0), len(selectable) - 1)]
-        self._ensure_highlight_visible()
-        self._restart_marquee()
-        self.refresh()
+        self._move_highlight(selectable[min(max(position, 0), len(selectable) - 1)])
 
     def _move_cursor(self, direction: int) -> None:
         selectable = [index for index, disabled in enumerate(self._disabled) if not disabled]
         if not selectable:
             return
         if self._highlighted not in selectable:
-            self._highlighted = selectable[0 if direction > 0 else -1]
+            target = selectable[0 if direction > 0 else -1]
         else:
             position = selectable.index(self._highlighted)
-            self._highlighted = selectable[(position + direction) % len(selectable)]
+            target = selectable[(position + direction) % len(selectable)]
+        self._move_highlight(target)
+
+    def _move_highlight(self, target: int) -> None:
+        self._navigated = True
+        self._highlighted = target
         self._ensure_highlight_visible()
         self._restart_marquee()
         self.refresh()
@@ -562,7 +581,7 @@ class SuggestionList(Widget):
     def select_highlighted(self, execute: bool = False) -> bool:
         """Post a Selected message for the currently highlighted item.
 
-        Returns True if a selection was made, False if nothing was highlighted.
+        Return True if the selection was handled, including a deferred command.
         """
         highlighted = self._highlighted
         if highlighted is not None and highlighted < len(self._values):
@@ -571,6 +590,9 @@ class SuggestionList(Widget):
             value = self._values[highlighted]
             if value is None:
                 return False
+            # Check before posting: a refresh can land before the screen handles Selected.
+            if self._mode == "commands" and self._defer_command and self._defer_command(value, execute):
+                return True
             self.post_message(
                 self.Selected(
                     text=value,
@@ -732,15 +754,12 @@ class SuggestionList(Widget):
         index = self._index_at_y(event.y - self.gutter.top)
         if index is None or self._disabled[index]:
             return
-        value = self._values[index]
-        if value is None:
+        if self._values[index] is None:
             return
         event.prevent_default()
         event.stop()
-        self._highlighted = index
-        self._restart_marquee()
-        self.refresh()
-        self.post_message(self.Selected(text=value, mode=self._mode, kind=self._kinds[index]))
+        self._move_highlight(index)
+        self.select_highlighted()
 
     def _scroll_window(self, direction: int) -> None:
         """Pan the visible window by one row, clamped at both edges.

@@ -310,6 +310,7 @@ async def test_post_run_backfills_interrupt_recovery_messages(*, engine_services
         was_interrupted = True
         last_error = ""
         partial_answer = ()
+        pending_continuation_token = None
 
         def finish_interrupted_context(self, *, retained: bool) -> None:
             pass

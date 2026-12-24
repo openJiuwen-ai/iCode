@@ -14,6 +14,7 @@ from textual.widgets import Button, OptionList, Static, TabbedContent, Tabs
 
 from chrys.app.tui.screens.dialogs.app_mode import AppModeDialog
 from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog, NoticeDialog
+from chrys.app.tui.screens.dialogs.workflow_confirm import WorkflowConfirmDialog
 from chrys.app.tui.widgets.markdown import VirtualizedMarkdown
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ExecutionChanged
@@ -101,17 +102,34 @@ async def open_workflow(main: MainScreen, pilot: Pilot, workflow_id: str) -> Wor
             pilot=pilot,
             timeout=ENGINE_TURN_TIMEOUT,
         )
-    preview = await main._workflow.browser.catalog.preview(workflow_id, trust=True)
-    main._workflow.browser.catalog.confirm(preview)
+    # Opening the preview already runs a fresh worker. Confirm the requested
+    # source in that flow instead of launching a second worker to preapprove it.
+    panel = main._workflow_panel
+    previous = panel.preview
     if main._workflow.session_id:
         main._workflow.browser.load_preview(workflow_id)
     else:
         main._workflow.browser.open(workflow_id)
+
+    def ready() -> bool:
+        return panel.preview is not None and panel.preview is not previous and not workflow_selecting(main)
+
     await wait_for(
-        lambda: main._workflow_panel.preview is not None and not workflow_selecting(main),
+        lambda: ready() or (isinstance(main.app.screen, WorkflowConfirmDialog) and main.app.screen.is_mounted),
         pilot=pilot,
         timeout=ENGINE_TURN_TIMEOUT,
+        description=f"preview or trust prompt for {workflow_id}",
     )
+    if not ready():
+        dialog = main.app.screen
+        assert isinstance(dialog, WorkflowConfirmDialog)
+        assert dialog.preview.source.workflow_id == workflow_id
+        await click_when_settled(pilot, "#workflow-confirm-yes")
+        await wait_for(
+            ready, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description=f"confirmed preview for {workflow_id}"
+        )
+    preview = panel.preview
+    assert preview is not None and preview.source.workflow_id == workflow_id
     rendered = asyncio.Event()
     main.call_after_refresh(rendered.set)
     await wait_for(rendered.is_set, pilot=pilot, description="preview tab geometry is rendered")

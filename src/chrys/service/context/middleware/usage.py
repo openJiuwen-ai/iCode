@@ -20,9 +20,11 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.errors import ProviderResponseError
+from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 from chrys.foundation.trajectory.context import forwarded_exchange_trace
-from chrys.kernel import ChatResponse, ResponseStream, normalize_stream_usage
+from chrys.kernel import ChatResponse, Message, ResponseStream, estimate_message_tokens, normalize_stream_usage
 from chrys.kernel.instrumentation import _stream_error_of
+from chrys.kernel.loop import unresolved_function_calls
 from chrys.kernel.middleware import ChatContext, ChatMiddleware
 from chrys.service.profiles.models.schema import DEFAULT_MAX_CONTEXT_TOKENS
 
@@ -30,7 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from chrys.foundation.trajectory.context import ExchangeTrace
-    from chrys.kernel import ChatResponseUpdate, Message
+    from chrys.kernel import ChatResponseUpdate
     from chrys.service.context.compaction import UnifiedContextStrategy
 
 
@@ -254,8 +256,6 @@ class UsageTrackingMiddleware(ChatMiddleware):
                 context_input_tokens
                 if use_local_context_estimate and context_input_tokens is not None
                 else s.estimated_context_input_tokens
-                if use_local_context_estimate
-                else int((s.last_included_tokens + system_overhead) * calibration_ratio)
             )
         self.on_usage(
             total,
@@ -272,10 +272,9 @@ class UsageTrackingMiddleware(ChatMiddleware):
     def _calibrate_strategy(self, usage: Mapping[str, Any], exchange: ExchangeTrace | None = None) -> None:
         """Let the compaction strategy learn overhead from the API response.
 
-        Uses ``_last_included_tokens`` (set by the strategy's ``__call__``
-        on the same iteration) as the local baseline.  This ensures the
-        calibration ratio scales the same value that ``_usage_pct`` uses,
-        preventing mismatch between different token counting methods.
+        The strategy compares this iteration's count with both its learned
+        baseline and its admission estimate. Only a full request can update
+        calibration, but a continuation can still report cache reads.
         """
         if not self._compaction_strategy:
             return
@@ -318,6 +317,70 @@ def resolve_hosted_context_input_tokens(usage: Mapping[str, Any], *, local_estim
     if isinstance(floor, int) and not isinstance(floor, bool) and floor > 0:
         return max(local_estimate, floor)
     return local_estimate
+
+
+def _estimate_reply_tokens(response: ChatResponse, reasoning: int | None) -> tuple[int, int]:
+    """Estimate an unmetered stored reply, keeping reasoning separable at the turn boundary."""
+    tokenizer = MixedLanguageTokenizer()
+    visible = 0
+    inferred_reasoning = 0
+    for message in response.messages:
+        parts = []
+        for item in message.contents:
+            if item.type == "text_reasoning":
+                if not reasoning and item.text:
+                    inferred_reasoning += tokenizer.count_tokens(item.text)
+            else:
+                parts.append(item)
+        if parts:
+            visible += estimate_message_tokens(Message(message.role, parts), tokenizer)
+    retained = reasoning or inferred_reasoning
+    return visible + retained, retained
+
+
+def stored_context_tokens(
+    response: ChatResponse,
+    *,
+    estimated_input: int,
+    previous_reasoning: int,
+    keep_reasoning: bool,
+) -> tuple[int, int]:
+    """Return stored Responses occupancy and the reasoning to release at the turn boundary.
+
+    Only a reply with a service handle reaches this path. Stateless hosted
+    tool aggregates are handled separately by the usage middleware.
+    """
+    usage = response.latest_usage_details or {}
+    inputs = usage.get("input_token_count")
+    outputs = usage.get("output_token_count")
+    reasoning = usage.get("reasoning_output_token_count")
+    total = usage.get("total_token_count")
+    # A counter may be zero-filled even for a nonempty reply. A synthesized
+    # total is useful only if it leaves room for the missing side.
+    if total and (
+        (not inputs and total > max(outputs or 0, reasoning or 0))
+        or (inputs and not outputs and total - inputs >= max(1, reasoning or 0))
+    ):
+        occupied = total
+    else:
+        inputs = inputs or estimated_input
+        if not inputs:
+            # Zero signals unknown occupancy. Output alone is not a prefix estimate.
+            return 0, 0
+        if not outputs:
+            outputs, reasoning = _estimate_reply_tokens(response, reasoning)
+        occupied = inputs + outputs
+        reasoning = min(reasoning or 0, outputs)
+
+    # Responses retains current-turn reasoning while the tool loop is active.
+    if response._chrys_retains_reasoning is not None:
+        keep_reasoning = response._chrys_retains_reasoning
+    if keep_reasoning:
+        return occupied, 0
+    turn_reasoning = previous_reasoning + (reasoning or 0)
+    if turn_reasoning and unresolved_function_calls(response):
+        return occupied, turn_reasoning
+    return max(0, occupied - turn_reasoning), 0
 
 
 # Provider-namespaced cache-read keys in Chrys UsageDetails, in priority

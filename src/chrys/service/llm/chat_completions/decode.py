@@ -22,7 +22,12 @@ from chrys.kernel import CONTEXT_WINDOW_FILLED_KEY, ChatResponse, Content, Finis
 from chrys.service.llm.openai_timestamps import openai_created_at_iso
 from chrys.service.llm.refusals import refused_calls_error
 
-from .reasoning import message_reasoning, message_reasoning_props
+from .reasoning import (
+    extract_tool_call_extra_content,
+    message_reasoning,
+    message_reasoning_props,
+    tool_call_extra_content_props,
+)
 from .validation import raise_invalid_response
 
 if TYPE_CHECKING:
@@ -200,7 +205,7 @@ def decode_completion(
     usage = decode_usage(response.usage, variant=variant) if response.usage else None
     reasons = [finish_reason(choice.finish_reason, answered=has_answer(choice.message)) for choice in response.choices]
     calls = [
-        _function_calls(choice.message, cut_off=reason == "length")
+        _function_calls(choice.message, cut_off=reason == "length", origin=origin, provider=variant.provider)
         for choice, reason in zip(response.choices, reasons, strict=True)
     ]
     refused = "content_filter" in reasons or any(has_refusal(choice.message) for choice in response.choices)
@@ -321,7 +326,13 @@ def choice_metadata(choice: Choice | ChunkChoice) -> dict[str, Any]:
     return {"logprobs": getattr(choice, "logprobs", None)}
 
 
-def _function_calls(message: ChatCompletionMessage | None, *, cut_off: bool) -> list[Content]:
+def _function_calls(
+    message: ChatCompletionMessage | None,
+    *,
+    cut_off: bool,
+    origin: ReasoningOrigin | None = None,
+    provider: str | None = None,
+) -> list[Content]:
     """The message's function calls; custom tool calls are skipped.
 
     A call without a name is kept for response validation to retry the
@@ -337,11 +348,14 @@ def _function_calls(message: ChatCompletionMessage | None, *, cut_off: bool) -> 
         if not call.function.name and cut_off:
             logger.warning("Discarding truncated tool call without a name")
             continue
+        extra = extract_tool_call_extra_content(call)
+        props = tool_call_extra_content_props(extra, origin=origin, provider=provider)
         contents.append(
             Content.from_function_call(
                 call_id=call.id or "",
                 name=call.function.name or "",
                 arguments=call.function.arguments or "",
+                additional_properties=props,
                 raw_representation=call.function,
             )
         )

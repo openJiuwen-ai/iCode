@@ -105,7 +105,8 @@ def summarize_tool(tool_name: str, tool_kind: str, args: object, *, hosted_famil
     if tool_kind == KIND_FILESYSTEM_READ:
         return ToolSummary("view" if tool_name == "view_image" else "read", display_line(arguments.get("path")))
     if tool_kind == KIND_FILESYSTEM_WRITE:
-        return ToolSummary("edit" if tool_name == "edit_file" else "write", display_line(arguments.get("path")))
+        verb = {"edit_file": "edit", "delete_session_tmp": "delete"}.get(tool_name, "write")
+        return ToolSummary(verb, display_line(arguments.get("path")))
     if tool_kind == KIND_SEARCH:
         return _summarize_search(tool_name, arguments)
     if tool_kind == KIND_WEB_SEARCH:

@@ -45,7 +45,7 @@ from chrys.orchestration.engine.trajectory import TrajectoryRecorder
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.context.providers.history import CompressibleHistoryProvider
 from chrys.service.llm.mock import MockChatClient, MockResponse
-from chrys.service.profiles.agents.schema import ToolsConfig
+from chrys.service.profiles.agents.schema import MemoryConfig, ModelConfig, ToolsConfig
 from chrys.service.state.store import JsonFileStateStore
 from chrys.service.tools.background import crash as background_crash
 from chrys.service.trajectory.session import trajectory_events_path
@@ -689,6 +689,65 @@ async def test_no_work_replacement_rewrites_its_start_snapshot(
     assert warnings == []
     assert ([transition_command.result.error] if isinstance(transition_command.result.error, Warning) else []) == []
     assert engine.session.turn_number == 1
+
+
+async def test_retiring_restored_failed_input_reoffers_archived_memory_withdrawal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_engine
+) -> None:
+    settings, models = make_mock_settings_and_registry(stream=True)
+    settings = replace(settings, workspace_change_notice=False, max_transient_retries=0)
+    client = _EndingClient("failed", tmp_path / "unused")
+    monkeypatch.setattr(
+        builder_module, "create_client", create_autospec(builder_module.create_client, return_value=client)
+    )
+    # Restore reloads settings. Keep the streaming model that raises on the second call.
+    profile = replace(
+        _PROFILE, model=ModelConfig(profile_id=settings.model_profile), memory=MemoryConfig(files=["AGENTS.md"])
+    )
+    registry = _make_registry()
+    registry.register(profile)
+    memory = tmp_path / "AGENTS.md"
+    memory.write_text("old project rules", encoding="utf-8")
+    engine = agent_engine(
+        EventBus(),
+        settings=settings,
+        agent_registry=registry,
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+        initial_workspace=Workspace.from_cwd(str(tmp_path)),
+    )
+    await engine.start(profile)
+    await _ask(engine, "completed input")
+    sid = engine.session_id
+    assert sid is not None
+    state = engine.current.require_loaded().bindings.backend.history_state
+    marker_id = state["messages"][-1].additional_properties["_turn_id"]
+    CompressibleHistoryProvider.compress(state, marker_id, "completed summary")
+    await engine.writer.save_current_session()
+    memory.unlink()
+
+    def withdrawal_carriers() -> list[str]:
+        messages = engine.current.require_loaded().bindings.backend.history_state["messages"]
+        return [
+            msg.text
+            for msg in messages
+            if any(
+                item.get("name") == "memory" and "no longer apply" in item["text"]
+                for item in msg.additional_properties.get(HistoryMarkerKind.SYSTEM_REMINDERS_KEY, [])
+            )
+        ]
+
+    await engine.on_session_restore(SessionRestore(session_id=sid))
+    await _ask(engine, "failed input")
+    assert engine.state is EngineState.FAILED
+    assert withdrawal_carriers() == ["failed input"]
+    previous = engine.current.require_loaded()
+    await engine.on_session_restore(SessionRestore(session_id=sid))
+    assert engine.current.require_loaded() is not previous
+    assert engine.state is EngineState.FAILED
+    await _ask(engine, "fresh input")
+    assert engine.state is EngineState.IDLE
+    assert withdrawal_carriers() == ["fresh input"]
 
 
 async def test_compacted_completed_turn_is_not_retired_with_the_empty_interrupted_turn(

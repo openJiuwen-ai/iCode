@@ -28,10 +28,13 @@ from typing import TYPE_CHECKING, Literal
 from chrys.app.tui.widgets.chrome.prompt_card import CardChoice, CardState
 from chrys.app.tui.widgets.chrome.prompt_draft import ShortcutIntent
 from chrys.foundation.i18n import MessageRef, msg
+from chrys.service.profiles.agents.registry import resolve_profile_selector
+from chrys.service.profiles.models.resolver import is_managed_model_id, is_managed_model_route
 from chrys.service.prompt_shortcuts.shell import shell_commands
 
 if TYPE_CHECKING:
     from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
+    from chrys.service.profiles.agents.schema import AgentProfile
 
 logger = logging.getLogger(__name__)
 
@@ -40,13 +43,13 @@ _BUSY = msg(
     "tui.prompt_card.busy",
     fallback="Send it when the current task ends, or press “✕ Don't switch” to add it to the task as is.",
 )
-_BUSY_COMMANDS = msg(
+_BUSY_NEW_TURN = msg(
     "tui.prompt_card.busy_commands",
-    fallback="This prompt runs commands when sent: send it when the current task ends.",
+    fallback="This shortcut starts a new turn. Send it when the current task ends.",
 )
 _CONTINUE_IS_A_NOTE = msg(
     "tui.prompt_card.continue_is_a_note",
-    fallback="Continue sends a note as typed. Press Enter to send this prompt as a new message.",
+    fallback="Continue only sends notes. Press Enter to submit this draft.",
 )
 _MODEL_LOCKED = msg(
     "tui.prompt_card.model_locked",
@@ -60,7 +63,7 @@ message. ``keep``: it stays in the composer (the agent is busy or loading, or Co
 
 @dataclass(frozen=True, slots=True)
 class Option:
-    """A pickable agent or model: what the user sees and what a switch takes."""
+    """A pickable model: what the user sees and what a switch takes."""
 
     label: str
     value: str
@@ -82,7 +85,7 @@ class PromptCardCallbacks:
 
     show: Callable[[CardState], None]
     hide: Callable[[], None]
-    agents: Callable[[], Sequence[Option]]
+    agents: Callable[[], Sequence[AgentProfile]]
     """Agents a chat can switch to."""
     models: Callable[[], Sequence[Option]]
     """Selectable model profiles."""
@@ -112,6 +115,12 @@ def match_model(spec: str, options: Sequence[Option]) -> Option | None:
     example the same model behind two gateways, names none of them: the
     request would go to whichever came first, so the user is told instead.
     """
+    if is_managed_model_id(spec):
+        # Only the exact profile ID pins the requested plugin source.
+        return next((option for option in options if option.value == spec), None)
+    if is_managed_model_route(spec):
+        matches = [option for option in options if option.label.casefold() == spec.casefold()]
+        return matches[0] if len(matches) == 1 and is_managed_model_id(matches[0].value) else None
     named = [option for option in options if spec in {option.value, option.label}]
     if len(named) == 1:
         return named[0]
@@ -195,7 +204,7 @@ class PromptCardController:
 
     def _view(self, intent: ShortcutIntent, text: str) -> CardState:
         """What the card says for *intent* and its draft *text*, measured against the session now."""
-        commands = len(shell_commands(text))
+        commands = 0 if intent.plugin_pin is not None else len(shell_commands(text))
         if intent.switch_dropped:
             return CardState(name=intent.name, commands=commands)
         agent = self._agent_choice(intent.agent)
@@ -207,16 +216,15 @@ class PromptCardController:
     def route(self, draft: ChatDraft, *, continue_button: bool) -> ShortcutRoute:
         """Where a submit gesture sends *draft*: as any text, now as a new message, or nowhere yet.
 
-        A shortcut's prompt with work to do (commands, a switch) opens a turn of
-        its own: never a note to the task being continued, nor text added to a
-        running one.
+        A shortcut that requires authorization, commands, or a target switch
+        opens a turn of its own.
         """
         owner = draft.owner
         if owner is None:
             return "plain"
         view = self._view(owner, draft.sent_text())
         switching = any(choice is not None and choice.value is not None for choice in (view.agent, view.model))
-        if not switching and not view.commands:
+        if owner.plugin_pin is None and not switching and not view.commands:
             return "plain"
         if self._callbacks.agent_loading():
             # Nothing happens until the agent is ready; the draft stays where it is.
@@ -225,7 +233,7 @@ class PromptCardController:
             self._callbacks.notify(_CONTINUE_IS_A_NOTE.bind(), PROMPT_SHORTCUT_TITLE.bind(), "warning")
             return "keep"
         if self._callbacks.agent_running():
-            busy = _BUSY_COMMANDS if view.commands else _BUSY
+            busy = _BUSY_NEW_TURN if owner.plugin_pin is not None or view.commands else _BUSY
             self._callbacks.notify(busy.bind(), PROMPT_SHORTCUT_TITLE.bind(), "warning")
             return "keep"
         return "send"
@@ -254,17 +262,13 @@ class PromptCardController:
     def _agent_choice(self, spec: str) -> CardChoice | None:
         if not spec:
             return None
-        options = list(self._callbacks.agents())
+        found = resolve_profile_selector(self._callbacks.agents(), spec)
         current_name, current = self._callbacks.current_agent()
-        # The profile name is the agent's identity; display names may repeat.
-        found = next((option for option in options if spec == option.value), None) or next(
-            (option for option in options if spec == option.label), None
-        )
-        if found is not None and found.value == current_name:
+        if found is not None and found.name == current_name:
             return None
         if found is None:
             return CardChoice(value=None, label=spec, current=current)
-        return CardChoice(value=found.value, label=found.label, current=current)
+        return CardChoice(value=found.name, label=found.display_name or found.name, current=current)
 
     def _model_choice(self, spec: str, agent: str) -> CardChoice | None:
         """*spec* against what runs on *agent* (the current agent when empty) with no model switch."""

@@ -101,8 +101,8 @@ class TurnFinalizer:
         partial_answer, loaded.bindings.state.partial_answer = loaded.bindings.state.partial_answer, ()
 
         if failed:
-            self._repair_ended_pass(approval_decisions, partial_answer, metadata_start_index)
-            loaded.bindings.backend.finish_interrupted_context(retained=bool(partial_answer))
+            retained = self._repair_ended_pass(approval_decisions, partial_answer, metadata_start_index)
+            loaded.bindings.backend.finish_interrupted_context(retained=retained)
             approval_decisions = []
 
         await self._drain_abandoned_injections()
@@ -211,6 +211,7 @@ class TurnFinalizer:
             self._fsm.try_transition(Trigger.SUB_AGENT_RESOLVED)
         # The provider state the pass left is incomplete: the next pass sends local history.
         loaded.bindings.backend.service_session_id = ""
+        loaded.reminder_middleware.clear_service_catalogs()
         # The next pass's recovered messages go after this one's settled work.
         self._turn_state.history_start_index = len(self._history.messages)
         if withdrawn:
@@ -224,8 +225,8 @@ class TurnFinalizer:
 
     def _repair_ended_pass(
         self, approval_decisions: list[Any], partial_answer: Sequence[Content], metadata_start_index: int
-    ) -> None:
-        """Keep what a pass that ended early committed, and the answer it showed."""
+    ) -> bool:
+        """Keep committed work and report whether history also retained a partial answer."""
         # The pass-start boundary keeps a retried/resumed pass's recovered
         # messages AFTER retained work from an earlier same-turn pass.
         # A failed pass can finalize only after construction installs its recorder.
@@ -239,7 +240,7 @@ class TurnFinalizer:
         )
         self._history.trim_to_last_complete_tool_results()
         # What the pass showed stays, also an answer cut off mid-stream.
-        self._history.keep_partial_answer(partial_answer)
+        return self._history.keep_partial_answer(partial_answer)
 
     async def _capture_workspace_baseline(self) -> tuple[bool, bool]:
         """Capture after the terminal transition and before the persisted save.
@@ -329,6 +330,9 @@ class TurnFinalizer:
         if loaded.consumed_injections:
             self._history.persist_consumed_injections(loaded.consumed_injections)
             loaded.consumed_injections.clear()
+        # A poll can confirm a rolled-back input before a later tool call
+        # fails. Restore its record even when the service handle is discarded.
+        loaded.reminder_middleware.reapply_confirmed_deliveries(self._history.messages)
         self._history.backfill_missing_created_at(start_index=metadata_start_index)
         _clear_post_compaction_history_start_index(self._current)
 
@@ -358,6 +362,10 @@ class TurnFinalizer:
             # holding a service id from an incomplete provider-side state. Drop it
             # so retry/resume replays local recovery history instead of skipping it.
             loaded.bindings.backend.service_session_id = ""
+            # A bare retry can still poll a pending response without replaying the input.
+            loaded.reminder_middleware.clear_service_catalogs(
+                pending_token=loaded.bindings.inputs.pending_continuation_token
+            )
         else:
             self._history.remove_all_status_markers()
             self._fsm.try_transition(Trigger.RUN_COMPLETED)

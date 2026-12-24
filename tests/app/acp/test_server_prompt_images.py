@@ -67,7 +67,7 @@ class _HeldPreparation:
         def held(blocks: Any, *, vision_enabled: bool, max_image_bytes: int) -> Any:
             self.started.set()
             # Bounded: on the event loop, a regression would block the release forever.
-            self.release.wait(timeout=10)
+            assert self.release.wait(timeout=10), "image preparation was never released"
             return convert(blocks, vision_enabled=vision_enabled, max_image_bytes=max_image_bytes)
 
         monkeypatch.setattr(server_module, "convert_prompt_blocks", held)
@@ -152,11 +152,18 @@ async def test_session_closed_while_images_are_prepared_starts_no_turn(monkeypat
     prompt = asyncio.create_task(
         server.prompt([image_block(_IMAGE, "image/png")], session_id="s1", message_id=_CLIENT_MESSAGE_ID)
     )
+    closing = None
     try:
         await wait_for(preparation.started.is_set, description="image preparation started")
-        await server.close_session("s1")
+        # Close takes the prompt lock after marking the session as closing.
+        # The worker must finish before that lock can be released.
+        closing = asyncio.create_task(server.close_session("s1"))
+        await wait_for(lambda: manager._session.closing, description="session closing during preparation")
+        assert not prompt.done()
     finally:
         preparation.release.set()
+        if closing is not None:
+            await closing
 
     with pytest.raises(RequestError):
         await prompt

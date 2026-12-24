@@ -8,6 +8,7 @@ import argparse
 import json
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 from rich.table import Table
 from rich.text import Text
@@ -19,10 +20,12 @@ from chrys.foundation.config.settings import DEFAULT_AGENT_PROFILE, Settings
 from chrys.foundation.config.warnings import settings_warning_events
 from chrys.foundation.events.types import Warning
 from chrys.orchestration.startup import bootstrap_runtime
-from chrys.service.profiles.agents.registry import AgentProfileRegistry
+from chrys.service.plugins.runtime import discover_profiles
+from chrys.service.profiles.agents.registry import AgentProfileRegistry, is_managed_agent_selector
 from chrys.service.profiles.agents.registry import resolve_profile_selector as resolve_agent_profile_selector
-from chrys.service.profiles.agents.schema import AgentProfile
+from chrys.service.profiles.agents.schema import AgentProfile, BoundAgentProfile
 from chrys.service.profiles.models.registry import ModelProfileRegistry
+from chrys.service.profiles.models.resolver import is_private_model
 from chrys.service.profiles.models.resolver import resolve_profile_selector as resolve_model_profile_selector
 from chrys.service.profiles.models.schema import API_STYLE_CHAT_COMPLETIONS, ModelProfile
 
@@ -87,6 +90,7 @@ def agents_main(argv: list[str] | None = None) -> int:
     model_registry = ModelProfileRegistry()
     agent_registry.load_all()
     model_registry.load_all()
+    discover_profiles(_profile_workdir(), agent_registry, model_registry)
 
     profiles = sorted(
         agent_registry.list_profiles(include_sub_agent_only=True),
@@ -97,7 +101,7 @@ def agents_main(argv: list[str] | None = None) -> int:
         _AgentRow(
             profile=profile,
             is_default=profile.name == default_name,
-            source="builtin" if agent_registry.is_builtin(profile.name) else "user",
+            source=_agent_source(profile, agent_registry),
             model=_agent_model_label(profile, model_registry),
         )
         for profile in profiles
@@ -120,6 +124,7 @@ def models_main(argv: list[str] | None = None) -> int:
     settings = _prepare_runtime()
     registry = ModelProfileRegistry()
     registry.load_all()
+    discover_profiles(_profile_workdir(), None, registry)
 
     active = resolve_model_profile_selector(registry, settings.model_profile) if settings.model_profile else None
     active_id = active.id if active is not None else ""
@@ -135,6 +140,14 @@ def models_main(argv: list[str] | None = None) -> int:
 
     _print_models(rows)
     return 0
+
+
+def _profile_workdir() -> Path | None:
+    """Limit discovery to user scope if the launch directory was deleted."""
+    try:
+        return Path.cwd()
+    except FileNotFoundError:
+        return None
 
 
 def _prepare_runtime() -> Settings:
@@ -154,17 +167,27 @@ def _default_agent_name(profiles: list[AgentProfile], settings: Settings) -> str
     profile = resolve_agent_profile_selector(profiles, requested)
     if profile is not None:
         return profile.name
+    if is_managed_agent_selector(requested):
+        return ""
     if requested != DEFAULT_AGENT_PROFILE:
         profile = resolve_agent_profile_selector(profiles, DEFAULT_AGENT_PROFILE)
         if profile is not None:
             return profile.name
-    return profiles[0].name if profiles else ""
+    return next((p.name for p in profiles if not isinstance(p, BoundAgentProfile)), "")
+
+
+def _agent_source(profile: AgentProfile, registry: AgentProfileRegistry) -> str:
+    if isinstance(profile, BoundAgentProfile):
+        return "plugin"
+    return "builtin" if registry.is_builtin(profile.name) else "user"
 
 
 def _agent_model_label(profile: AgentProfile, registry: ModelProfileRegistry) -> str:
     profile_id = profile.model.profile_id
     if not profile_id:
         return "active"
+    if isinstance(profile, BoundAgentProfile) and is_private_model(profile_id):
+        return "private"
     model = registry.get(profile_id)
     if model is None:
         return f"missing:{profile_id}"

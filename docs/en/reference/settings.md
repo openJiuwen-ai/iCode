@@ -40,15 +40,15 @@ In the tables below, "None" means no environment variable exists and "Unset" mea
 
 ### Agents, models, and requests
 
-Model role keys accept the ID or unique name of an existing model profile.
+The active model and model roles accept a profile ID or a unique profile name. For an enabled plugin model, you can set `model.profile.active` to a qualified name such as `acme/review-kit:model/review`. Saved sessions pin the original model ID, including its source digest.
 
 | YAML key | Environment variable | Default | Type, values, and effect |
 | --- | --- | --- | --- |
 | `agent.default_profile` | `CHRYS_DEFAULT_AGENT` | `Code` | String; default agent on next TUI launch (does not switch the active session); explicit `--agent` takes precedence |
 | `model.profile.active` | `CHRYS_MODEL_PROFILE` | Unset | String; fallback model profile when an agent specifies no valid `model.profile_id`. `--model` overrides this key as fallback; explicit model switching in ACP overrides the agent's model |
 | `model.role.approval_judge` | `CHRYS_MODEL_PROFILE_APPROVAL_JUDGE` | Unset | String; model profile for automatic approval review (defaults to current model) |
-| `model.role.session_title` | `CHRYS_MODEL_PROFILE_SESSION_TITLE` | Unset | String; model profile for automatic session title generation (defaults to current model) |
-| `model.role.buddy` | `CHRYS_MODEL_PROFILE_BUDDY` | Unset | String; model profile for Buddy (defaults to current model) |
+| `model.role.session_title` | `CHRYS_MODEL_PROFILE_SESSION_TITLE` | Unset | String. Automatic titles default to the current model. If you use a plugin model, choose a non-plugin profile here to generate titles. |
+| `model.role.buddy` | `CHRYS_MODEL_PROFILE_BUDDY` | Unset | String. Buddy uses the current model by default. If it is a plugin model, Buddy uses stock replies unless you select a non-plugin profile here. |
 | `llm.retry.max_transient` | `CHRYS_MAX_TRANSIENT_RETRIES` | `null` | Integer or `null`; `null` uses the launch command's default: `10` for TUI (including `icode serve`) and `icode acp`, `18` for `icode run` and `icode workflow run`. Backoff grows up to 10 minutes. `0` disables retries; negative values are invalid; cap `50` |
 | `llm.credential_command.ttl_seconds` | `CHRYS_CREDENTIAL_COMMAND_TTL_SECONDS` | `3600` | Integer; cache lifetime in seconds for `{{!command}}` credentials (minimum `60`). Re-runs immediately if rejected by the service. Takes effect after restart. See [Get an API key from a command](../guides/configuration/models.md#get-an-api-key-from-a-command) |
 
@@ -63,7 +63,7 @@ See [Configure approval modes](../guides/configuration/approval.md) for mode det
 | `approval.default_mode` | `CHRYS_DEFAULT_APPROVAL_MODE` | `manual` | String; `manual`, `auto`, or `bypass`. Does not switch the active session |
 | `approval.allow_git_writes` | `CHRYS_APPROVAL_ALLOW_GIT_WRITES` | `true` | Boolean; when `false`, file writes and edits inside Git repositories follow the current approval mode. Cannot be overridden by working directories |
 | `approval.auto_review` | `CHRYS_APPROVAL_AUTO_REVIEW` | `direct` | String; `direct` (Direct review) or `formal` (Individual risk checks); applies only in `auto` mode. Cannot be overridden by working directories; invalid values use `direct`. See [Choose how automatic review works](../guides/configuration/approval.md#choose-how-automatic-review-works) |
-| `approval.baseline_learning_interval_replies` | `CHRYS_APPROVAL_BASELINE_LEARNING_INTERVAL_REPLIES` | `0` | User settings only. Learn after every N successfully saved main-agent replies. Learning processes withdrawals and suggests rules for you to enable. `0` turns automatic learning off. If you edit the settings file, run `/reload` when idle. See [Turn on automatic learning](../guides/configuration/approval.md#turn-on-automatic-learning). |
+| `approval.baseline_learning_interval_replies` | `CHRYS_APPROVAL_BASELINE_LEARNING_INTERVAL_REPLIES` | `0` | User settings only. Set how many replies the main agent must save between learning runs. For example, `3` starts learning after every three saved replies. Learning processes withdrawals and suggests rules for you to enable. `0` turns automatic learning off. If you edit the settings file, run `/reload` when idle. See [Turn on automatic learning](../guides/configuration/approval.md#turn-on-automatic-learning). |
 | `approval.timeout_seconds` | `CHRYS_APPROVAL_TIMEOUT_SECONDS` | `0` | Integer; seconds to wait for human approval in TUI and ACP (`0` or negative clamped to `0` disables timeout). Timeout rejects the tool call. Takes effect after restart |
 | `ui.approval.defer_while_judging` | None | `true` | Boolean; in `auto` mode, open the TUI approval dialog only if the judge flags a call or fails (`false` opens immediately while judging). Ignored by `icode acp` and `icode run` |
 | `workdir.config_enabled` | None | `false` | Boolean; load `.chrys/settings.yaml` from each session's primary working directory (must be set in user settings) |
@@ -98,7 +98,7 @@ Changing `storage.session_root_dir` does not move existing sessions; if the path
 | `tools.result.ceiling_tokens` | `CHRYS_TOOL_RESULT_CEILING_TOKENS` | `64000` | Integer; maximum tokens for a single tool result passed to the model (`0` disables limit; positive minimum `2000`; negative invalid) |
 | `workspace.change_notice.enabled` | `CHRYS_WORKSPACE_CHANGE_NOTICE` | `true` | Boolean; give the agent a summary of working-directory file changes (agent and external) since the previous prompt |
 | `workspace.change_notice.max_entries` | `CHRYS_WORKSPACE_CHANGE_NOTICE_MAX_ENTRIES` | `50` | Integer, `1`–`100`; maximum entries in the change summary |
-| `mutations.parallel_implicit_tools` | `CHRYS_PARALLEL_IMPLICIT_TOOLS` | `true` | Boolean; allow tools that may modify files (shell commands, skill scripts) to run in parallel within a session; set `false` to attribute changes more easily |
+| `mutations.parallel_implicit_tools` | `CHRYS_PARALLEL_IMPLICIT_TOOLS` | `true` | Boolean. Allows parallel shell and skill script calls within a session, including in workflow agent nodes. Set to `false` to serialize these calls for easier attribution. Commands moved to the background can still run alongside later calls. |
 | `mutations.coordination.enabled` | `CHRYS_MUTATION_COORDINATION` | `true` | Boolean; help distinguish file changes made by separate iCode sessions sharing a working directory |
 
 Individual tools may enforce their own output caps (such as MCP results, skill resources, and the 32 MiB per-stream cap for shell commands and skill scripts); setting `tools.result.ceiling_tokens` to `0` does not override those limits.

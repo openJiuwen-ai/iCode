@@ -33,11 +33,12 @@ class WireImage:
     media_type: str
     uri: str
     """A data URI naming :attr:`media_type`, or the image's URL."""
+
     data: str | None
-    """The base64 payload of a data URI; None for a URL."""
+    """The bare base64 payload, omitted for URLs and URI-only protocols."""
 
 
-def wire_image(content: Content) -> WireImage | None:
+def wire_image(content: Content, *, include_data: bool = True) -> WireImage | None:
     """*content*'s image as model APIs accept it; None when they would reject it.
 
     The bytes of a data URI decide its type, whatever the content declares;
@@ -53,13 +54,19 @@ def wire_image(content: Content) -> WireImage | None:
             return None
         media_type = wire_image_media_type(None, content.media_type)
         return WireImage(media_type, uri, None) if media_type is not None else None
-    header, separator, payload = uri.partition(",")
-    if not separator or not header.endswith(";base64"):
+    separator = uri.find(",")
+    if separator < 0 or not uri.endswith(";base64", 0, separator):
         return None
+    start = separator + 1
     try:
-        leading = base64.b64decode(payload[:_SIGNATURE_CHARS], validate=True)
+        leading = base64.b64decode(uri[start : start + _SIGNATURE_CHARS], validate=True)
     except binascii.Error, ValueError:
         return None
     if (media_type := wire_image_media_type(leading, content.media_type)) is None:
         return None
-    return WireImage(media_type, f"data:{media_type};base64,{payload}", payload)
+    header = f"data:{media_type};base64,"
+    data = uri[start:] if include_data else None
+    if not uri.startswith(header):
+        # Replace only the header without slicing another copy of the payload.
+        uri = uri.replace(uri[:start], header, 1)
+    return WireImage(media_type, uri, data)

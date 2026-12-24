@@ -222,6 +222,22 @@ class TestTurnPromptPreviews:
             2: "second question",
         }
 
+    def test_managed_shortcut_is_previewed_but_never_restored_as_plain_text(
+        self, tmp_path: Path, *, engine_services
+    ) -> None:
+        from chrys.foundation.models.plugins import MANAGED_SHORTCUT_RETRY_PIN_KEY
+
+        engine = _make_engine(tmp_path, engine_services=engine_services)
+        prompt = Message("user", ["expanded plugin text"])
+        prompt.additional_properties[MANAGED_SHORTCUT_RETRY_PIN_KEY] = {"id": "shortcut/review"}
+        prompt.additional_properties[HistoryMarkerKind.TYPED_TEXT_KEY] = "/review changes"
+        engine_services(engine).history.bind(
+            {"messages": [prompt, _turn_marker(1), Message("user", ["later"]), _turn_marker(2)]}
+        )
+        assert engine.turn_prompt_previews()[1] == "/review changes"
+        assert engine.first_rolled_back_user_text(0) == ""
+        assert engine.first_rolled_back_user_text(1) == "later"
+
     def test_returns_empty_when_not_bound(self, tmp_path: Path, *, engine_services) -> None:
         engine = _make_engine(tmp_path, engine_services=engine_services)
         # Reset history to unbound state

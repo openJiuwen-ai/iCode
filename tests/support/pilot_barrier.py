@@ -126,6 +126,8 @@ async def settled_wait_for_screen(self: Pilot, timeout: float = 30.0) -> bool:
         pumps = [self.app, *screen.walk_children(with_self=True)]
         if not first_round:
             pumps = [pump for pump in pumps if holds_pending_work(pump)]
+            if pumps and _monotonic() >= deadline:
+                _raise_timeout(pumps)
         first_round = False
         processed = await _barrier(self.app, pumps, deadline)
         if processed is not None:
@@ -138,8 +140,6 @@ async def _barrier(app: App[object], pumps: list[MessagePump], deadline: float) 
     None when every callback ran, so another round may follow; True when no pump took one,
     so there is nothing left; False when the App reported an exception first.
     """
-    from textual.pilot import WaitForScreenTimeout
-
     pending: dict[int, MessagePump] = {}
     all_processed = asyncio.Event()
 
@@ -163,12 +163,23 @@ async def _barrier(app: App[object], pumps: list[MessagePump], deadline: float) 
     )
     for wait in unfinished:
         wait.cancel()
-    if len(waits) == len(unfinished):
-        raise WaitForScreenTimeout(
-            "Timed out while waiting for widgets to process pending messages. Still pending:\n"
-            + describe_pending_pumps(pending.values())
-        )
-    return False if pending else None
+    # The last callback can clear pending in the same loop iteration as
+    # the timeout, before the Event waiter has had a turn to resume. Check
+    # the actual queue, then recheck for follow-up work on the same deadline.
+    if app._exception_event.is_set():
+        return False
+    if pending:
+        _raise_timeout(pending.values())
+    return None
+
+
+def _raise_timeout(pumps: Iterable[MessagePump]) -> None:
+    from textual.pilot import WaitForScreenTimeout
+
+    raise WaitForScreenTimeout(
+        "Timed out while waiting for widgets to process pending messages. Still pending:\n"
+        + describe_pending_pumps(pumps)
+    )
 
 
 async def press_keys(self: App[object], keys: Iterable[str]) -> None:

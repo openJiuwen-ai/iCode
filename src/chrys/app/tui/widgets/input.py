@@ -9,8 +9,9 @@ from typing import TYPE_CHECKING, ClassVar
 from textual.actions import SkipAction
 from textual.widgets import Input
 
+from chrys.app.tui.behaviors.right_click_copy import copy_selection_to_clipboards
 from chrys.app.tui.binding_display import COPY_BINDING, PASTE_BINDING, localized_binding
-from chrys.app.tui.clipboard import copy_text_to_clipboards, paste_text_from_clipboards, uses_native_windows_clipboard
+from chrys.app.tui.clipboard import paste_text_from_clipboards
 
 if TYPE_CHECKING:
     from textual import events
@@ -44,14 +45,14 @@ class EnhancedInput(Input):
         selected = self.selected_text
         if not selected:
             raise SkipAction
-        copy_text_to_clipboards(self.app, selected)
+        copy_selection_to_clipboards(self.app, self, selected)
 
     def action_cut(self) -> None:
         """Cut only after the copy request has been accepted."""
         selected = self.selected_text
         if not selected:
             return
-        if not copy_text_to_clipboards(self.app, selected) and uses_native_windows_clipboard():
+        if copy_selection_to_clipboards(self.app, self, selected, cut=True) != "copied":
             return
         self.delete_selection()
 

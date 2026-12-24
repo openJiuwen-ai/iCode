@@ -351,7 +351,12 @@ class LiveTranscriptRenderer:
             return
         for message in reversed(self._query.mounted_user_messages()):
             if message.client_message_id == note_message_id:
-                message.history_item_id = opening_item_id
+                if opening_item_id is None:
+                    # The backend refused this queued note before creating a history item.
+                    self._toc.remove_failed_prompt(message.id)
+                    message.app.call_later(remove_shielded, message)
+                else:
+                    message.history_item_id = opening_item_id
                 return
 
     async def add_answer_delta(self, segment_id: str, text: str) -> None:

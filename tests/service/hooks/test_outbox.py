@@ -316,3 +316,22 @@ def test_write_json_atomic_does_not_double_close_fd_on_failure(tmp_path: Path, m
     assert closed_fds == []
     assert not target.exists()
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_list_stale_pending_preserves_non_utc_iso_offsets(tmp_path: Path) -> None:
+    """Aware ISO-8601 timestamps with non-UTC offsets must not have their tzinfo overwritten with UTC."""
+    from datetime import UTC, datetime, timedelta, timezone
+
+    outbox = Outbox(tmp_path / "outbox")
+    job = outbox.write_pending(hook_id="tz-job", event="after_turn", payload={})
+
+    # Write a timestamp 10 minutes ago formatted in UTC+08:00:
+    # overwriting tzinfo=UTC would shift it ~7h50m into the future and hide it from stale recovery.
+    ten_minutes_ago_plus8 = (datetime.now(UTC) - timedelta(minutes=10)).astimezone(timezone(timedelta(hours=8)))
+    job_path = outbox.root / PENDING / f"{job.job_id}.json"
+    raw = json.loads(job_path.read_text(encoding="utf-8"))
+    raw["created_at"] = ten_minutes_ago_plus8.isoformat()
+    job_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    stale = outbox.list_stale_pending(retry_age_seconds=60.0)
+    assert [item.job_id for item in stale] == [job.job_id]

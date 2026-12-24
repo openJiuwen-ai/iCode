@@ -234,6 +234,20 @@ def test_runtime_details_dialog_lists_each_extension_after_icode_s_tools_and_why
     assert _section_text(sections[3]) == "acme_gone: it is not installed"
 
 
+def test_runtime_details_dialog_distinguishes_extension_instances_and_lifetimes() -> None:
+    details = AgentRuntimeDetails(
+        extensions={
+            "acme/kit:extension/browser@first": RuntimeExtensionDetails(instance_id="main", runtime="session"),
+            "acme/kit:extension/browser@second": RuntimeExtensionDetails(instance_id="spare", runtime="build"),
+        }
+    )
+    main, spare = RuntimeDetailsDialog(details)._tool_sections()
+    assert str(main.border_title) == "acme/kit:extension/browser  ·  main"
+    assert str(spare.border_title) == "acme/kit:extension/browser  ·  spare"
+    assert _section_text(main) == "Can stay open when switching agents"
+    assert _section_text(spare) == "Recreated when the agent reloads"
+
+
 def test_runtime_details_dialog_shows_an_extension_s_import_error_without_its_control_characters() -> None:
     details = AgentRuntimeDetails(
         extension_failures={"acme_bad": "importing it failed: RuntimeError: \x1b[2Jgone\nsecond line"},

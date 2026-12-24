@@ -336,12 +336,19 @@ refresh the plan. If file restoration as a batch or the final save then failed,
 these updates still happen before the RPC returns an error: `data.details` says
 `Rolled back to turn N, but …` and includes readable English per-file results.
 Individual failed/no-op/excluded file results remain successful rollback results
-with advisory details. If client synchronization raises a non-disconnect error
+with advisory details.
+Clients should display `warnings` strings from `session/rollback` and
+`chrys/rollback_result` to the user. When available prior content cannot be restored in place (due to a failed swap, a move of uncertain origin, later edits, or a redirected parent directory), `warnings` reports the folder path of any recovery copies left behind or any failure to create them. Even a successful restore may report the recovery-copy directory for replaced non-empty outputs via `warnings`.
+
+Before rolling back files, `session/rollback` exports recorded non-empty shell outputs that may be overwritten or deleted. It skips any output with another available copy. In `index.json`, `shell_output` set to `true` marks the post-command version. If export fails, file rollback is blocked.
+
+If client synchronization raises a non-disconnect error
 after the rollback reached its target while the connection can still reply (for
 example, history replay fails to read the checkpoint with `PermissionError`),
 stale answer message IDs are cleared and the RPC returns `internal_error`
-(`-32603`) whose `data.details` reports the target turn, any rollback error
-details, and the synchronization failure; if no checkpoint is found or the
+(`-32603`). Its `data.details` reports the target turn, any rollback error,
+per-file outcomes, recovery warnings and the synchronization failure, even
+when the client missed the notification. If no checkpoint is found or the
 client disconnects (`ConnectionError`), stale answer message IDs are still
 cleared without failing the RPC. A failed reset that recovered the original
 conversation sends no rollback notification or replay and keeps the existing
@@ -376,7 +383,7 @@ All routed through `ext_method`.
 |---|---|---|
 | `session/delete` | `sessionId`, `cwd?` | Delete a saved session scoped to cwd. |
 | `session/inject` | `sessionId`, `text` | Inject a prompt into the active turn. Rejected when no turn is running (use `session/prompt` to start one). |
-| `session/rollback` | `sessionId`, `targetTurn`, `revertChanges?`, `selectedPaths?` | Roll back; replays history + emits `chrys/rollback_result`. When `revertChanges` is `true`, omitting `selectedPaths` (or `null`) reverts all eligible files, `[]` reverts no files, and a non-empty list restricts reversion to those paths. Response/notification carry `rolledBackUserText` (first discarded user prompt, for restoring the composer), `exclusions` (`[{path, reason}]`, reason = `RollbackExclusionReason` value like `"unrestorable"` / `"move_poisoned"`) for files the plan dropped, and advisory `warnings` (strings). If the rollback window encounters `backup_removed` and the request asks to revert files, the RPC rejects with an error before changing files or session state. |
+| `session/rollback` | `sessionId`, `targetTurn`, `revertChanges?`, `selectedPaths?` | Roll back; replays history + emits `chrys/rollback_result`. When `revertChanges` is `true`, omitting `selectedPaths` (or `null`) reverts all eligible files, `[]` reverts no files, and a non-empty list restricts reversion to those paths. Response/notification carry `rolledBackUserText` (first discarded user prompt, for restoring the composer), `exclusions` (`[{path, reason}]`, reason = `RollbackExclusionReason` value like `"unrestorable"` / `"move_poisoned"`) for files the plan dropped, and advisory `warnings` (strings). `unverified_content` leaves the current file untouched when rollback cannot confirm its content came from the recorded shell operation (or when an older session lacks proof), and exports any available prior version for recovery. If the rollback window encounters `backup_removed` and the request asks to revert files, the RPC rejects with an error before changing files or session state. |
 | `session/switch_agent` | `sessionId`, `agentProfile` | Switch active agent profile in-session. Unknown profile → immediate error; switching to the active profile is a no-op (no 60s wait) whose response still carries the live runtime (model/tools/skills), so it won't blank client state. |
 | `session/set_workspace` | `sessionId`, `primaryCwd` | Change primary workspace cwd. `primaryCwd` is validated strictly (must exist + be a directory, resolved absolutely) like `new`/`load`. Soft-restarts the agent and pushes `chrys/runtime_update` (skills/MCP/memory/context may change). A session in a workspace skips the restart when the directory is physically the same. |
 | `session/skip_sleep` | `sessionId`, `callId` | Finish an active `sleep` tool call early. |
@@ -418,6 +425,8 @@ Approval mode and model switching are **not** here — they use standard ACP
 
 **Rendering persisted history**
 
+`session/history` omits auto-loaded memory entries from message metadata in both top-level messages and compacted chunks. Original records stay in the local session file. Message bodies are not redacted.
+
 - `turns[]` lists all registered turns in start order as `{turnId, turnNumber, userMessageId, inheritedFrom?}`. The opening user message alone takes that turn's `userMessageId`, which may be `null`. `inheritedFrom` names the source session for a fork-inherited turn. Use `session/turns` for per-request timings and usage.
 - `compressedBlocks[]` is in replay order. Each entry has `{compressedContextId, summary, turnRange, freedMessages, markerId, createdAt, source, messages}`. For a stored block, `markerId` identifies its ending turn marker and `createdAt` is its compaction timestamp. A summary whose block is missing has `messages: []`, `freedMessages: 0`, `turnRange: [0, 0]`, and null `markerId` and `createdAt`; `session/history` also reports an unreadable block that way. `source` is null in persisted history.
 - The top-level `messages` list and each block's `messages` list contain entries of the form `{turnId, turnNumber, message}`, with null turn labels for unclaimed messages. All contain persisted message contents, with legacy plain-string contents converted to text blocks (or `{type: "legacy", raw}` for an old `Content(type=…)` repr). The top-level list omits messages flagged `_excluded`. Folded segments include their original `_excluded` messages and display them on replay.
@@ -454,6 +463,34 @@ A sub-agent pauses only for a client that declared `subAgentPause` (see
 | `providers/models/list` | `connection`, optional `profileId` | Fetch model IDs from an unsaved provider connection. See [Model discovery](#model-discovery). |
 | `settings/reload` | `sessionId`, optional `scope` | Reload registries + soft-restart. Awaits the rebuild: a failed reload returns an error, success pushes `chrys/runtime_update`. Without `scope` (also what `session/set_config_option` runs) it returns `{}`, and an MCP server whose configuration is unchanged keeps its connection. `scope: "full"` is described below; any other `scope` is an invalid-params error. |
 | `mcp/test` | `server` | One-shot HTTP MCP connection test. Client-supplied stdio is rejected. |
+
+### Plugin management
+
+Check `agentCapabilities._meta.chrys.plugins` for `{"version": 1, "method": "chrys/plugins", "test": true}`.
+All requests to `chrys/plugins` require an active `sessionId`. The session supplies
+the primary directory for local sources and execution.
+
+1. Send `{"sessionId":"…","action":"preview","argv":["install","./kit","--scope","workdir"]}`.
+   Pass each CLI argument separately, omitting the command prefix. Reads
+   (`list`, `show`, `inspect`, `plan`) return `{result}`. A `plan` previews
+   installation without issuing a confirmation handle. For changes (`install`,
+   `enable`, `disable`, `configure`, `update`, `rollback` or `uninstall`)
+   specify `--scope workdir` or `--scope user`. Leave out directory selectors,
+   `--out` and `--confirm`.
+2. Changes and tests return `{handle, purpose, digest, preview}`. Display the
+   preview, including the target, grants and diagnostics. After user confirmation
+   send `{sessionId, action: purpose, handle, digest}`. The `apply` response
+   contains `receipt`. Use `["show","--receipt","<digest>"]` to recover a receipt.
+   To discard a preview send `{sessionId, action: "cancel", handle}`.
+3. For a separate dynamic test preview `["test","acme/kit","mcp/git"]` or
+   `["test","acme/kit","workflow/review"]`. Confirming with action `test`
+   returns the probe result. It can connect to MCP and list tools or load
+   a workflow graph without running nodes.
+
+A handle is valid for five minutes on the same connection, session and directory.
+Confirmation consumes it once. A later change or test preview replaces it.
+Session cancellation and closure also invalidate it. Plugin errors include a
+machine-readable code and diagnostics in the JSON-RPC error data.
 
 ### Model discovery
 
@@ -633,13 +670,17 @@ default (TUI/CLI sessions are unpinned, so they pick up an edited
 In standard `session/request_permission`, `toolCall` is a `ToolCallUpdate` for
 the call that needs approval. For a main-agent tool call its `toolCallId` is the
 id of that call's `tool_call` and `tool_call_update` notifications, so the
-request applies to the card the client already shows (with status `pending`).
-Sub-agent tool calls get no standard card of their own (their activity is noted
-on the parent call's card); their permission's `toolCallId` matches `callId` in
-`chrys/sub_agent_tool_call_start` and `chrys/sub_agent_tool_call_result`. A
-permission forwarded from an ACP sub-agent names no local tool call and carries
-an id of its own. The client answers by the request's JSON-RPC `id`;
-`toolCallId` is not an approval handle.
+request applies to the card the client already shows (with status `pending`);
+once the user allows the request, the server emits a `tool_call_update` with
+status `in_progress` (carrying the active turn metadata) before resuming the
+tool. `toolCall._meta.chrys.approvalRequestId` carries the approval `requestId`
+so clients can pair a flagged `chrys/approval_reviewed` verdict with the
+permission dialog that follows. Sub-agent tool calls get no standard card of
+their own (their activity is noted on the parent call's card); their permission's
+`toolCallId` matches `callId` in `chrys/sub_agent_tool_call_start` and
+`chrys/sub_agent_tool_call_result`. A permission forwarded from an ACP sub-agent
+names no local tool call and carries an id of its own. The client answers by the
+request's JSON-RPC `id`; `toolCallId` is not an approval handle.
 
 A request may carry `toolCall._meta.chrys.humanOnly: true`. An approval host
 must preserve this requirement when forwarding the request and may only select
@@ -719,6 +760,10 @@ running turn (`session/inject`) that its hooks refuse is refused alone: the
 turn it was sent into ends as it would have, and the request that started that
 turn answers with that turn's own outcome. Any other failed turn is still a
 JSON-RPC error.
+
+An unavailable qualified plugin route (such as `/acme/review:skill/check`)
+uses the same refusal flow with code `plugin_route_unavailable`. A rejected
+`session/inject` leaves the active turn running.
 
 A sandbox grant request (`toolCall._meta.chrys.toolKind` is `sandbox.read` or
 `sandbox.write`: reading or changing a path outside the workspace) offers a third
@@ -828,7 +873,10 @@ One-way `ext_notification` pushes, bridged from `EventBus`:
 
 - Runtime / session: `chrys/runtime_update`, `chrys/session_restored`,
   `chrys/usage_update`, `chrys/profile_switched`, `chrys/workspace_updated`,
-  `chrys/approval_reviewed`, `chrys/sandbox_denied`. A sandbox refusal includes `path`, `tool`,
+  `chrys/approval_reviewed`, `chrys/sandbox_denied`. `chrys/approval_reviewed`
+  includes `requestId`, `approved`, `reason`, plus `toolCallId` when matched to
+  a pending approval request, `triggered` when rules matched, and `failureReason`
+  when the reviewer failed. A sandbox refusal includes `path`, `tool`,
   `outcome`, `access`, and `toolCallId` when the calling tool has an ID. An explicit rejection
   reports `declined`, an unanswered request reports `refused`, and failure to persist an
   approved grant reports `grant_failed`. In each case the tool does not run. This event covers file
@@ -1035,13 +1083,6 @@ Priority: P1 = high-value VS Code UX, P2 = can stay TUI-only for now.
 - **[P1] Richer CRUD validation.** Profile/MCP write/delete is functional, but
   field-level validation feedback and a config-dir MCP overlay beyond
   session-create are still thin.
-- **[P2] Tool status after an allowed permission.** The permission sets the
-  main-agent card to `pending`; after an allow the backend sends no
-  `in_progress` update, so unless the client restores the status itself the
-  card stays `pending` until the tool reports progress or finishes.
-- **[P2] Linking a judge verdict to its permission.** `chrys/approval_reviewed`
-  carries the approval `requestId`; the permission that follows a flagged
-  verdict carries only the tool's `toolCallId`, and no field links the two.
 - **[P2] Warnings outside a prompt.** `chrys/warning` is sent while a prompt runs,
   and for what a session's setup or a settings change rejected. When the first
   thing a session records comes before its first prompt (a session-start or

@@ -35,6 +35,7 @@ def test_every_persisted_key_is_rendered_or_deliberately_deferred() -> None:
 
     assert rendered_keys() & DEFERRED_KEYS == frozenset()
     assert rendered_keys() | DEFERRED_KEYS == persisted
+    assert {key for key, spec in specs_by_key(Settings).items() if spec.config_only} <= DEFERRED_KEYS
 
 
 def test_layout_lists_each_key_once_and_tab_ids_are_unique() -> None:

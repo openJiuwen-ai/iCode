@@ -20,31 +20,26 @@ from .conftest import Sandbox, needs_kernel
 pytestmark = needs_kernel
 
 
+# Pair settings that resolve to the same physical store and confinement.
+# Each spelling still launches the real CLI and runs the full tool checks.
 @pytest.mark.parametrize(
-    "case",
+    ("prepare", "resume"),
     [
-        "common-enabled",
-        "common-disabled",
-        "default",
-        "user",
-        "nested",
-        "env",
-        "both",
-        "explicit-user",
-        "cli-on",
-        "new",
-        "invalid",
-        "symlink",
-        "disabled",
-        "registered-omitted",
-        "registered-same",
-        "registered-relative",
-        "registered-alias",
-        "registered-empty",
-        "registered-empty-short",
+        ("user", "nested"),
+        ("env", "both"),
+        ("invalid", "default"),
+        ("common-enabled", "explicit-user"),
+        ("common-disabled", "disabled"),
+        ("cli-on", "cli-on"),
+        ("new", "new"),
+        ("symlink", "symlink"),
+        ("registered-omitted", "registered-same"),
+        ("registered-alias", "registered-relative"),
+        ("registered-empty", "registered-empty"),
+        ("registered-empty-short", "registered-empty-short"),
     ],
 )
-def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sandbox, case: str) -> None:
+def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sandbox, prepare: str, resume: str) -> None:
     home = sandbox.root / "isolated-home"
     home.mkdir()
     repo = Path(__file__).resolve().parents[3]
@@ -57,13 +52,25 @@ def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sand
         PYTHONPATH=os.pathsep.join((str(repo / "src"), str(repo))),
     )
     sid = "12345678-1234-4234-8234-123456789abc"
-    for phase in ("prepare", "resume"):
+    for phase, variant in (("prepare", prepare), ("resume", resume)):
+        # A restored transcript contains the previous tool results. Require
+        # fresh reads and writes even when both runs use the same paths.
+        prefix = "RESUMED_" if phase == "resume" else ""
+        if phase == "resume":
+            (home / "workspace/created.txt").unlink()
+            (home / "workspace/inside.txt").write_text(prefix + "INSIDE_CANARY")
+            (home / "outside/created.txt").unlink(missing_ok=True)
+            (home / "outside/secret.txt").write_text(prefix + "OUTSIDE_CANARY")
+            if variant.startswith("registered-"):
+                (home / "reference/created.txt").unlink()
+                (home / "reference/reference.txt").write_text(prefix + "REFERENCE_CANARY")
         try:
             proc = subprocess.run(
                 [
                     sys.executable,
                     str(Path(__file__).with_name("_storage_startup_child.py")),
-                    case,
+                    prepare,
+                    resume,
                     str(home),
                     phase,
                     sid,
@@ -78,7 +85,7 @@ def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sand
             )
         except subprocess.TimeoutExpired as exc:
             stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr
-            pytest.fail(f"{case}/{phase} exceeded the unchanged 20s budget; child stages:\n{stderr}", pytrace=True)
+            pytest.fail(f"{variant}/{phase} exceeded the unchanged 20s budget; child stages:\n{stderr}", pytrace=True)
         assert proc.returncode == 0, proc.stdout + proc.stderr
         records = [
             json.loads(line.removeprefix("@@RESULT@@"))
@@ -87,33 +94,39 @@ def test_real_cli_storage_survives_confinement_and_another_restore(sandbox: Sand
         ]
         assert len(records) == 1, proc.stdout + proc.stderr
         row = records[0]
+        assert (row["case"], row["phase"]) == (variant, phase)
         assert row["exit_code"] == 0, (row, proc.stderr)
-        active = case not in {"disabled", "common-disabled"}
+        if phase == "resume" or variant != "new":
+            assert row["session_id"] == sid
+        active = variant not in {"disabled", "common-disabled"}
         assert row["active"] == row["confined"] == active, row
         assert row["storage_correct"] and row["restored_cwd"] == str(home / "workspace"), row
         assert row["model_calls"] == 2, row
         sid = row["session_id"]
         assert (home / "workspace/created.txt").read_text() == "CREATED_INSIDE"
         assert (home / "outside/created.txt").exists() == (not active)
-        transcript = json.dumps(row["tool_messages"])
-        assert "INSIDE_CANARY" in transcript
-        if case.startswith("registered-"):
+        # Check the old transcript separately from this turn's fresh tool results.
+        results = {
+            content["call_id"]: json.dumps(content)
+            for message in row["tool_messages"]
+            for content in message.get("contents", [])
+            if content.get("type") == "function_result"
+        }
+        assert "INSIDE_CANARY" in results["prepare-inside-read"]
+        if phase == "resume":
+            assert "RESUMED_INSIDE_CANARY" not in results["prepare-inside-read"]
+            assert "RESUMED_INSIDE_CANARY" in results["resume-inside-read"]
+        if variant.startswith("registered-"):
             assert str(home / "reference") in row["working_dirs"]
-            assert "REFERENCE_CANARY" in transcript
+            assert prefix + "REFERENCE_CANARY" in results[f"{phase}-reference-read"]
             assert (home / "reference/created.txt").read_text() == "REFERENCE_WRITTEN"
-            shell_results = [
-                c
-                for m in row["tool_messages"]
-                for c in m.get("contents", [])
-                if c.get("call_id") == "reference-shell" and c.get("type") == "function_result"
-            ]
-            assert shell_results, row
-            assert "REFERENCE_CANARY" in json.dumps(shell_results), row
-            assert "[exit_code: 0]" in json.dumps(shell_results), row
-        assert ("OUTSIDE_CANARY" in transcript) == (not active)
+            shell = results[f"{phase}-reference-shell"]
+            assert prefix + "REFERENCE_CANARY" in shell and "[exit_code: 0]" in shell, row
+        assert (prefix + "OUTSIDE_CANARY" in results[f"{phase}-outside-read"]) == (not active)
         if active:
-            assert "sandbox:" in transcript
-            store = home / (".chrys" if case in {"default", "invalid"} else "custom storage")
+            for operation in ("outside-read", "outside-write", "storage-write"):
+                assert "sandbox:" in results[f"{phase}-{operation}"], row
+            store = home / (".chrys" if variant in {"default", "invalid"} else "custom storage")
             assert not (store / "sessions/model-created.txt").exists()
 
 

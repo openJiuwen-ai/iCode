@@ -149,7 +149,7 @@ async def test_unspecified_session_parity(
                 startup_session_id=SAVED if restore else "",
             )
             pilot = await stack.enter_async_context(app.run_test())
-            await await_engine_startup(app)
+            await await_engine_startup(app, pilot)
             await pilot.pause()  # Deliver notifications posted by startup before checking their count.
             notices = [str(notice.message) for notice in shown_toasts(app)]
             assert sum("workspace list" in notice.lower() for notice in notices) == int(restore)

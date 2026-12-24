@@ -16,15 +16,9 @@ from chrys.app.cli import headless
 from chrys.app.cli.headless import PreparedRuntime
 from chrys.app.cli.launch_cwd import LAUNCH_CWD_MISSING_CODE, launch_cwd_missing_message, open_launch_workspace
 from chrys.app.cli.progress import ProgressWriter, RunContext, TurnProgress, guarded, progress_console
+from chrys.app.cli.runtime_parsers import build_run_parser as build_parser
 from chrys.app.features.buddy.lifecycle import on_successful_turn as on_buddy_successful_turn
-from chrys.app.parsing import (
-    WORKDIR_OPTIONS,
-    SanitizingArgumentParser,
-    WorkspaceHelpFormatter,
-    add_startup_session_option,
-)
 from chrys.foundation import guard
-from chrys.foundation.branding import APP_COMMAND, APP_DISPLAY_NAME
 from chrys.foundation.config.settings_store import LoadedSettings
 from chrys.foundation.config.spec import Source
 from chrys.foundation.errors.display import with_display_hint
@@ -102,53 +96,6 @@ class PreparedRuntimeHolder:
     runtime: PreparedRuntime | None = None
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Build the ``chrys run`` argument parser."""
-    parser = SanitizingArgumentParser(
-        formatter_class=WorkspaceHelpFormatter,
-        prog=f"{APP_COMMAND} run",
-        description=f"Run an {APP_DISPLAY_NAME} agent headlessly until the final response.",
-        add_help=False,
-    )
-    parser.add_argument(
-        "-h", "--help", action="help", default=argparse.SUPPRESS, help="Show this help message and exit"
-    )
-    parser.add_argument("prompt", nargs="?", help="Prompt to send to the agent")
-    parser.add_argument(
-        "-t",
-        "--task",
-        metavar="FILE",
-        default=None,
-        help="Read a text prompt relative to --workdir or the --workspace primary folder (encoding auto-detected)",
-    )
-    parser.add_argument("-a", "--agent", required=True, help="Agent profile id, name, or display name to run")
-    parser.add_argument(
-        "-m",
-        "--model",
-        metavar="MODEL",
-        default=None,
-        help="Active model profile id or name to use as the fallback model for this run",
-    )
-    add_startup_session_option(parser)
-    workspace_flags = parser.add_mutually_exclusive_group()
-    workspace_flags.add_argument("--workspace", metavar="WORKSPACE", help="Open a workspace by name or ID prefix")
-    workspace_flags.add_argument(
-        *WORKDIR_OPTIONS,
-        metavar="DIR",
-        dest="cwd",
-        default=None,
-        help="Working directory for the run",
-    )
-    parser.add_argument("--json", action="store_true", help="Emit JSON output")
-    parser.add_argument(
-        "-q",
-        "--quiet",
-        action="store_true",
-        help="Do not show progress on stderr; only warnings, errors and the final response are printed",
-    )
-    return parser
-
-
 class TaskFileError(Exception):
     """Raised when a ``chrys run --task`` file cannot be loaded."""
 
@@ -168,6 +115,7 @@ class ModelProfileNotFoundError(KeyError):
 def _apply_active_model_selection(
     loaded: LoadedSettings,
     model_profile: str | None,
+    cwd: str | Path | None = None,
 ) -> tuple[LoadedSettings, ModelProfileRegistry | None]:
     model = (model_profile or "").strip()
     if not model:
@@ -175,8 +123,13 @@ def _apply_active_model_selection(
     registry = ModelProfileRegistry()
     target, scan = registry.read_profiles()
     registry.install_profiles(target, scan)
+    managed = ":model/" in model.casefold()
+    if managed:
+        from chrys.service.plugins.runtime import discover_profiles
+
+        discover_profiles(cwd or Path.cwd(), None, registry)
     profile = resolve_profile_selector(registry, model)
-    if profile is None:
+    if profile is None or (managed and registry.managed.get(profile.id) is not profile):
         raise _model_profile_not_found(model, registry, scan)
     return loaded_with_active_model_profile(loaded, profile, Source.CLI), registry
 
@@ -316,7 +269,12 @@ async def run_command(args: argparse.Namespace, holder: PreparedRuntimeHolder) -
         prepared = headless.prepare_runtime(restoring_session=bool(session_id))
     holder.runtime = prepared
     headless.write_pending_warnings(prepared, as_json=args.json)
-    loaded, model_registry = _apply_active_model_selection(prepared.loaded, args.model)
+    model_cwd = cwd
+    if session_id and not cwd and args.model and ":model/" in args.model.casefold():
+        from chrys.foundation.guard import startup_session_workdir
+
+        model_cwd = startup_session_workdir()
+    loaded, model_registry = _apply_active_model_selection(prepared.loaded, args.model, model_cwd)
     host = ChrysSessionHost(
         profile_name=args.agent,
         session_id=session_id or None,

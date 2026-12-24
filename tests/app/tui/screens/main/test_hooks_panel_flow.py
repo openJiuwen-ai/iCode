@@ -147,7 +147,9 @@ async def _show_hooks_tab(pilot: Pilot, main: MainScreen) -> HookRunList:
     # a spy armed before it stops would count that.
     strip = sidebar.query_one("#tabs-scroll")
     await wait_for(
-        lambda: not main.app.animator.is_being_animated(strip, "scroll_x"), pilot=pilot, description="tab strip still"
+        lambda: screen_is_settled(main.app, main) and not main.app.animator.is_being_animated(strip, "scroll_x"),
+        pilot=pilot,
+        description="tab activation has settled and the strip has stopped scrolling",
     )
     return hooks
 

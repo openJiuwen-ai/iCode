@@ -79,6 +79,8 @@ topics:
       zh-Hans: 扩展 iCode
       en: Extensions
     children:
+      - id: plugins
+        path: guides/extensions/plugins.md
       - id: skills
         path: guides/extensions/skills.md
       - id: mcp

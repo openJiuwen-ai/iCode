@@ -178,8 +178,6 @@ class TestLastWordsReminderWording:
         reminders = lw.render()
         assert len(reminders) == 1
         text = reminders[0]
-        # The prefix is load-bearing: refresh strips reminder contents by
-        # byte-prefix match (_is_last_words_reminder_content).
         assert text.startswith("[LAST_WORDS] ")
         assert "progress on the current task" in text
         assert "follow-up messages" in text

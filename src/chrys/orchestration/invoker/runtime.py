@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from chrys.foundation.models.session_env import SessionEnvironment
     from chrys.foundation.retry import RetryAttemptInfo
     from chrys.foundation.util.chrys_headers import RequestScope
+    from chrys.kernel import ContextProvider
     from chrys.kernel.client import BaseChatClient
     from chrys.kernel.middleware import ChatMiddleware
     from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolHooks
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
     from chrys.service.context.compaction.last_words import CompactionStatus
     from chrys.service.context.compaction.last_words_state import DropRoundBreakerState
     from chrys.service.context.compaction.spill import SpillQuota
+    from chrys.service.extension_state import HistoryEdit
     from chrys.service.extensions import BoundContext
     from chrys.service.hooks.manager import HookManager
     from chrys.service.profiles.agents.schema import CompactionConfig
@@ -76,7 +78,7 @@ class ContextInputs(TypedDict):
     debug_log_dir: NotRequired[Path | None]
     compaction_config: NotRequired[CompactionConfig | None]
     include_context_management: NotRequired[bool]
-    memory_text: NotRequired[str]
+    standalone_reminder_instructions: NotRequired[bool]
     warn_threshold_pct: NotRequired[float]
     session_id: NotRequired[str | None]
     parent_session_id: NotRequired[str | None]
@@ -84,6 +86,8 @@ class ContextInputs(TypedDict):
     skip_local_history_for_service_context: NotRequired[bool]
     service_context_default_options: NotRequired[Mapping[str, Any] | None]
     tool_result_ceiling_tokens: NotRequired[int | None]
+    request_scope: NotRequired[RequestScope | None]
+    on_side_call_usage: NotRequired[Callable[[Mapping[str, Any]], None] | None]
 
 
 class ReminderInputs(TypedDict):
@@ -96,11 +100,14 @@ class ReminderInputs(TypedDict):
     sub_agent_names: NotRequired[list[str] | None]
     shell_tool_enabled: NotRequired[bool]
     workspace_section: NotRequired[bool]
+    memory_text: NotRequired[str]
     tool_names: NotRequired[list[str] | None]
     session_root: NotRequired[Path | None]
+    session_tmp_dir: NotRequired[str | None]
     file_read_available: NotRequired[bool]
     spill_quota: NotRequired[SpillQuota | None]
     catalog_pointer_enabled: NotRequired[bool]
+    catalog_relative_path: NotRequired[Path | None]
     skill_catalog_provider: NotRequired[Callable[[], str | None] | None]
     todo_state_provider: NotRequired[Callable[[], str | None] | None]
     background_tasks_provider: NotRequired[Callable[[], str | None] | None]
@@ -215,6 +222,16 @@ class KernelRuntime:
 
     def create_session(self, *, scope_fingerprint: str | None = None) -> AgentSession:
         return self.agent.create_session(scope_fingerprint=scope_fingerprint)
+
+
+def assembled_system_prompt(
+    instructions: str | None,
+    providers: Sequence[ContextProvider],
+    model_instructions: object = None,
+) -> str:
+    """Project the system prompt in the agent's provider order for manifests and hooks."""
+    parts = (instructions, *(provider.contributed_instructions() for provider in providers), model_instructions)
+    return "\n".join(part for part in parts if isinstance(part, str) and part)
 
 
 def create_context(inputs: ContextInputs) -> ContextManager:
@@ -340,13 +357,14 @@ async def prepare_extensions(
     *,
     keep: bool = False,
     history: dict[str, Any] | None = None,
+    history_edit: HistoryEdit | None = None,
 ) -> tuple[Warning, ...]:
     """Open resources independently of reminder caching, with the same bindings as the upcoming pass."""
     scope = owner.extension_scope
     with current_invocation_origin.set(origin), current_extension_scope.set(scope):
         if scope is None:
             return await reminder.refresh_extension_context(prompt, keep=keep)
-        warnings = await scope.activate(origin, history)
+        warnings = await scope.activate(origin, history, history_edit=history_edit)
         scope.running = True
         try:
             return warnings + await reminder.refresh_extension_context(prompt, keep=keep)
