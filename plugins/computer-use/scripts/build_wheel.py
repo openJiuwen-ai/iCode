@@ -15,6 +15,7 @@ import base64
 import csv
 import hashlib
 import io
+import json
 import os
 import platform
 import shutil
@@ -121,6 +122,31 @@ def repack_wheel_with_helper(
     return out_wheel
 
 
+def _parse_cargo_executable(stdout: str, *, bin_name: str = "icode-cua-helper") -> Path | None:
+    """Extract the built binary path from ``cargo build --message-format=json-render-diagnostics``."""
+    found: Path | None = None
+    for line in stdout.splitlines():
+        raw = line.strip()
+        if not raw or not raw.startswith("{"):
+            continue
+        try:
+            msg = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(msg, dict) or msg.get("reason") != "compiler-artifact":
+            continue
+        exe = msg.get("executable")
+        target = msg.get("target")
+        if not isinstance(exe, str) or not exe or not isinstance(target, dict):
+            continue
+        kind = target.get("kind")
+        if not isinstance(kind, list) or "bin" not in kind:
+            continue
+        if target.get("name") == bin_name:
+            found = Path(exe)
+    return found
+
+
 def _resolve_helper_path(explicit: str, build_rust: bool) -> Path:
     if explicit:
         path = Path(explicit).expanduser().resolve()
@@ -128,16 +154,39 @@ def _resolve_helper_path(explicit: str, build_rust: bool) -> Path:
             raise FileNotFoundError(f"Helper binary not found: {path}")
         return path
     manifest = PKG_ROOT / "native" / "cua-helper" / "Cargo.toml"
-    env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
-    target_dir = Path(env_target).expanduser().resolve() if env_target else manifest.parent / "target"
-    release_bin = target_dir / "release" / DEFAULT_HELPER_NAME
     if build_rust:
-        cmd = ["cargo", "build", "--release", "--locked", "--manifest-path", str(manifest)]
-        subprocess.run(
+        cmd = [
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            str(manifest),
+            "--message-format=json-render-diagnostics",
+        ]
+        res = subprocess.run(
             cmd,
             stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
+        built = _parse_cargo_executable(res.stdout or "")
+        if built is None or not built.is_file():
+            raise FileNotFoundError(
+                f"Cargo build succeeded but did not report an existing 'icode-cua-helper' binary (got: {built})."
+            )
+        return built
+    env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    target_dir = Path(env_target).expanduser().resolve() if env_target else manifest.parent / "target"
+    build_target = os.environ.get("CARGO_BUILD_TARGET", "").strip()
+    if build_target:
+        helper_name = "icode-cua-helper.exe" if "windows" in build_target.lower() else "icode-cua-helper"
+        release_bin = target_dir / build_target / "release" / helper_name
+    else:
+        release_bin = target_dir / "release" / DEFAULT_HELPER_NAME
     if not release_bin.is_file():
         raise FileNotFoundError(f"Compiled helper not found at {release_bin}; pass --build-rust or --helper <path>.")
     return release_bin

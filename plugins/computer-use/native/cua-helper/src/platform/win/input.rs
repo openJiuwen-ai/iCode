@@ -451,6 +451,7 @@ impl InputController {
         from: (i32, i32),
         to: (i32, i32),
         cancel: &AtomicBool,
+        verify_start: impl FnMut() -> Result<(), HelperError>,
         verify_point: impl FnMut((i32, i32)) -> Result<(), HelperError>,
     ) -> Result<(), HelperError> {
         struct LiveDragOps<'a> {
@@ -502,7 +503,7 @@ impl InputController {
             hwnd,
             cancel,
         };
-        run_verified_drag(&mut ops, from, to, cancel, verify_point)
+        run_verified_drag(&mut ops, from, to, cancel, verify_start, verify_point)
     }
 
     pub fn scroll(
@@ -809,6 +810,7 @@ fn run_verified_drag(
     from: (i32, i32),
     to: (i32, i32),
     cancel: &AtomicBool,
+    mut verify_start: impl FnMut() -> Result<(), HelperError>,
     mut verify_point: impl FnMut((i32, i32)) -> Result<(), HelperError>,
 ) -> Result<(), HelperError> {
     let (x, y) = from;
@@ -817,6 +819,7 @@ fn run_verified_drag(
     ops.guarded_check(|| {
         verify_point(from)?;
         verify_point(to)?;
+        verify_start()?;
         ops.check_destination(from)
     })?;
     before_input(cancel)?;
@@ -2198,9 +2201,14 @@ fn coordinate_drag_verifies_frame_geometry_across_moves_and_before_release() {
             moved_after_press: Vec::new(),
             sleeps: 0,
         };
-        let res = run_verified_drag(&mut ops, (200, 150), (280, 150), &cancel, |_pt| {
-            super::target::verify(Some(&frame_window), "w:100:2a:17", &live.borrow())
-        });
+        let res = run_verified_drag(
+            &mut ops,
+            (200, 150),
+            (280, 150),
+            &cancel,
+            || Ok(()),
+            |_pt| super::target::verify(Some(&frame_window), "w:100:2a:17", &live.borrow()),
+        );
         (res, ops)
     };
 
@@ -2242,4 +2250,96 @@ fn coordinate_drag_verifies_frame_geometry_across_moves_and_before_release() {
     assert_eq!(ops.releases, 1);
     assert_eq!(ops.moved_after_press.len(), 8);
     assert_eq!(ops.moved_after_press.last(), Some(&(280, 150)));
+
+    // 6. Start-region re-check runs once after move_cursor(from) and before press_left, never on mid/end points.
+    let hovered = Rc::new(std::cell::Cell::new(false));
+    let start_checks = Rc::new(std::cell::Cell::new(0usize));
+    struct StartRecheckOps {
+        hovered: Rc<std::cell::Cell<bool>>,
+        presses: usize,
+        releases: usize,
+    }
+    impl DragOps for StartRecheckOps {
+        fn move_cursor(&mut self, _point: (i32, i32)) -> Result<(), HelperError> {
+            self.hovered.set(true);
+            Ok(())
+        }
+        fn check_interrupted(&self) -> Result<(), HelperError> {
+            Ok(())
+        }
+        fn guarded_check(
+            &self,
+            check: impl FnOnce() -> Result<(), HelperError>,
+        ) -> Result<(), HelperError> {
+            check()
+        }
+        fn check_destination(&self, _point: (i32, i32)) -> Result<(), HelperError> {
+            Ok(())
+        }
+        fn press_left(&mut self) -> Result<(), HelperError> {
+            self.presses += 1;
+            Ok(())
+        }
+        fn release_held_inputs(&mut self) -> Result<(), HelperError> {
+            self.releases += 1;
+            Ok(())
+        }
+        fn latched_activity(&self) -> Result<(), HelperError> {
+            Ok(())
+        }
+        fn sleep_step(&mut self) -> bool {
+            false
+        }
+    }
+
+    // Hover turns start point into window chrome: rejected before press_left with 0 presses.
+    let mut ops_chrome = StartRecheckOps {
+        hovered: Rc::clone(&hovered),
+        presses: 0,
+        releases: 0,
+    };
+    let err = run_verified_drag(
+        &mut ops_chrome,
+        (200, 150),
+        (280, 150),
+        &cancel,
+        || {
+            start_checks.set(start_checks.get() + 1);
+            if hovered.get() {
+                Err(HelperError::new("blocked", "title bar after hover"))
+            } else {
+                Ok(())
+            }
+        },
+        |_pt| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "blocked");
+    assert_eq!(start_checks.get(), 1);
+    assert_eq!(ops_chrome.presses, 0);
+    assert_eq!(ops_chrome.releases, 0);
+
+    // Non-interference: start check runs exactly once (only for start, never for end or intermediate steps).
+    hovered.set(false);
+    start_checks.set(0);
+    let mut ops_ok = StartRecheckOps {
+        hovered: Rc::clone(&hovered),
+        presses: 0,
+        releases: 0,
+    };
+    run_verified_drag(
+        &mut ops_ok,
+        (200, 150),
+        (280, 150),
+        &cancel,
+        || {
+            start_checks.set(start_checks.get() + 1);
+            Ok(())
+        },
+        |_pt| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(start_checks.get(), 1);
+    assert_eq!(ops_ok.presses, 1);
+    assert_eq!(ops_ok.releases, 1);
 }

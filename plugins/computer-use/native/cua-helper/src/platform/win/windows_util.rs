@@ -462,10 +462,29 @@ fn is_window_chrome_drag_hit(hit: isize) -> bool {
     )
 }
 
-/// Reject drags starting on identifiable window chrome (title bar or resize borders) before pressing.
+const CHROME_HITTEST_TIMEOUT_MS: u32 = 200;
+
+fn evaluate_chrome_drag_hit(hit: Option<isize>) -> Result<(), HelperError> {
+    match hit {
+        None => Err(HelperError::new(
+            "blocked",
+            "Cannot verify drag start region (window chrome hit-test failed or timed out; fail-closed).",
+        )),
+        Some(code) if is_window_chrome_drag_hit(code) => Err(HelperError::new(
+            "blocked",
+            "Drag supports in-window content only; moving or resizing windows by title bar or border is not supported. Use computer_app for window state.",
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Reject drags starting on identifiable Win32 window chrome (title bar or resize borders)
+/// before pressing, failing closed on coordinate overflow or unresponsive hit-test.
+/// Scope boundary: covers standard Win32 non-client chrome on the target top-level window;
+/// client-drawn custom title bars and post-press races remain guarded by mid-drag frame geometry checks.
 pub fn reject_window_chrome_drag(hwnd: HWND, x: i32, y: i32) -> Result<(), HelperError> {
     let (Ok(xi), Ok(yi)) = (i16::try_from(x), i16::try_from(y)) else {
-        return Ok(());
+        return evaluate_chrome_drag_hit(None);
     };
     let lparam = ((yi as u16 as usize) << 16) | (xi as u16 as usize);
     let mut hit: usize = 0;
@@ -476,17 +495,11 @@ pub fn reject_window_chrome_drag(hwnd: HWND, x: i32, y: i32) -> Result<(), Helpe
             WPARAM(0),
             LPARAM(lparam as isize),
             SMTO_ABORTIFHUNG | SMTO_NORMAL,
-            50,
+            CHROME_HITTEST_TIMEOUT_MS,
             Some(&mut hit),
         )
     };
-    if ok.0 != 0 && is_window_chrome_drag_hit(hit as isize) {
-        return Err(HelperError::new(
-            "blocked",
-            "Drag supports in-window content only; moving or resizing windows by title bar or border is not supported. Use computer_app for window state.",
-        ));
-    }
-    Ok(())
+    evaluate_chrome_drag_hit((ok.0 != 0).then_some(hit as isize))
 }
 
 /// Verify that the current foreground window belongs to the same root top-level window as *hwnd*.
@@ -1163,6 +1176,27 @@ pub fn read_clipboard_text() -> Result<(String, bool), HelperError> {
     }
 }
 
+const MAX_CLIPBOARD_UTF16_UNITS: usize = 65536;
+
+fn decode_clipboard_utf16(units: &[u16], max_units: usize) -> (String, bool) {
+    let cap = max_units.min(units.len());
+    let mut len = 0usize;
+    while len < cap && units[len] != 0 {
+        len += 1;
+    }
+    let truncated = len == max_units && units.get(len).is_some_and(|&u| u != 0);
+    if truncated
+        && len > 0
+        && (0xD800..=0xDBFF).contains(&units[len - 1])
+        && units
+            .get(len)
+            .is_some_and(|&u| (0xDC00..=0xDFFF).contains(&u))
+    {
+        len -= 1;
+    }
+    (String::from_utf16_lossy(&units[..len]), truncated)
+}
+
 fn read_unicode(hglobal: HGLOBAL) -> Result<(String, bool), HelperError> {
     unsafe {
         let max_units = GlobalSize(hglobal) / std::mem::size_of::<u16>();
@@ -1176,16 +1210,13 @@ fn read_unicode(hglobal: HGLOBAL) -> Result<(String, bool), HelperError> {
                 "GlobalLock failed while reading clipboard.",
             ));
         }
-        let cap = 65536usize.min(max_units);
-        let mut len = 0usize;
-        while len < cap && *ptr.add(len) != 0 {
-            len += 1;
-        }
-        let truncated = len >= 65536usize;
-        let slice = std::slice::from_raw_parts(ptr, len);
-        let text = String::from_utf16_lossy(slice);
+        // Peek one code unit past the cap to distinguish an exact-limit NUL-terminated buffer
+        // from true truncation and avoid splitting a trailing UTF-16 surrogate pair.
+        let view_len = (MAX_CLIPBOARD_UTF16_UNITS + 1).min(max_units);
+        let slice = std::slice::from_raw_parts(ptr, view_len);
+        let result = decode_clipboard_utf16(slice, MAX_CLIPBOARD_UTF16_UNITS);
         let _ = GlobalUnlock(hglobal);
-        Ok((text, truncated))
+        Ok(result)
     }
 }
 
@@ -2047,7 +2078,71 @@ mod tests {
             reject_window_chrome_drag(hwnd, rect.left + 300, rect.top + 200)
                 .expect("client interior drag must be allowed");
 
+            // Coordinates exceeding i16 LPARAM range fail closed.
+            let overflow_err =
+                reject_window_chrome_drag(hwnd, i32::from(i16::MAX) + 1, rect.top + 200)
+                    .expect_err("out-of-range i16 coordinate must fail closed");
+            assert_eq!(overflow_err.code, "blocked");
+
             let _ = DestroyWindow(hwnd);
+
+            // Destroyed/unresponsive HWND fails closed on SendMessageTimeoutW error.
+            let dead_err = reject_window_chrome_drag(hwnd, 100, 100)
+                .expect_err("destroyed HWND hit-test must fail closed");
+            assert_eq!(dead_err.code, "blocked");
         }
+
+        // Pure helper coverage for timeout/failure vs client vs chrome.
+        assert_eq!(evaluate_chrome_drag_hit(None).unwrap_err().code, "blocked");
+        assert_eq!(
+            evaluate_chrome_drag_hit(Some(HTCAPTION as isize))
+                .unwrap_err()
+                .code,
+            "blocked"
+        );
+        evaluate_chrome_drag_hit(Some(HTCLIENT as isize)).unwrap();
+    }
+
+    #[test]
+    fn decode_clipboard_utf16_handles_exact_limit_truncation_and_surrogate_boundary() {
+        // Exact limit followed by NUL terminator: NOT truncated.
+        let mut exact_nul = vec![b'a' as u16; 8];
+        exact_nul.push(0);
+        assert_eq!(
+            decode_clipboard_utf16(&exact_nul, 8),
+            ("aaaaaaaa".into(), false)
+        );
+
+        // Exact limit with no trailing unit in buffer: NOT truncated.
+        let exact_no_nul = vec![b'b' as u16; 8];
+        assert_eq!(
+            decode_clipboard_utf16(&exact_no_nul, 8),
+            ("bbbbbbbb".into(), false)
+        );
+
+        // More than limit before NUL: truncated.
+        let mut over = vec![b'c' as u16; 9];
+        over.push(0);
+        assert_eq!(decode_clipboard_utf16(&over, 8), ("cccccccc".into(), true));
+
+        // Surrogate pair straddling the boundary (index 7 = high, index 8 = low): back off 1 unit, no U+FFFD.
+        let mut split_surrogate = vec![b'x' as u16; 7];
+        split_surrogate.push(0xD83D); // high surrogate for 😀 (U+1F600)
+        split_surrogate.push(0xDE00); // low surrogate
+        split_surrogate.push(0);
+        let (text, truncated) = decode_clipboard_utf16(&split_surrogate, 8);
+        assert!(truncated);
+        assert_eq!(text, "xxxxxxx");
+        assert!(!text.contains('\u{FFFD}'));
+
+        // Complete surrogate pair fitting within the limit followed by NUL: intact, not truncated.
+        let mut fit_surrogate = vec![b'x' as u16; 6];
+        fit_surrogate.push(0xD83D);
+        fit_surrogate.push(0xDE00);
+        fit_surrogate.push(0);
+        assert_eq!(
+            decode_clipboard_utf16(&fit_surrogate, 8),
+            ("xxxxxx😀".into(), false)
+        );
     }
 }

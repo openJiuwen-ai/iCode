@@ -407,6 +407,7 @@ def test_build_wheel_repacks_self_contained_platform_wheel(tmp_path: Path, monke
     custom_bin = custom_target / "release" / mod.DEFAULT_HELPER_NAME
     custom_bin.parent.mkdir(parents=True)
     custom_bin.write_bytes(b"bin")
+    monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
     monkeypatch.setenv("CARGO_TARGET_DIR", str(custom_target))
     assert mod._resolve_helper_path("", build_rust=False) == custom_bin
 
@@ -418,6 +419,36 @@ def test_build_wheel_repacks_self_contained_platform_wheel(tmp_path: Path, monke
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("CARGO_TARGET_DIR", "rel-target")
     assert mod._resolve_helper_path("", build_rust=False) == rel_bin
+
+    # CARGO_BUILD_TARGET resolves <target_dir>/<triple>/release/<helper> even when build_rust=False.
+    triple = "x86_64-pc-windows-msvc"
+    triple_bin = rel_target / triple / "release" / "icode-cua-helper.exe"
+    triple_bin.parent.mkdir(parents=True)
+    triple_bin.write_bytes(b"triple-bin")
+    monkeypatch.setenv("CARGO_BUILD_TARGET", triple)
+    assert mod._resolve_helper_path("", build_rust=False) == triple_bin
+
+    # When build_rust=True, Cargo JSON artifact path wins over any stale target/release binary.
+    fresh_bin = tmp_path / "cargo-out" / triple / "release" / "icode-cua-helper.exe"
+    fresh_bin.parent.mkdir(parents=True)
+    fresh_bin.write_bytes(b"fresh-cargo-bin")
+    seen_cmd: list[str] = []
+
+    def fake_cargo_run(cmd, **kwargs):
+        seen_cmd[:] = list(cmd)
+        assert kwargs.get("stdout") == mod.subprocess.PIPE
+        artifact = json.dumps(
+            {
+                "reason": "compiler-artifact",
+                "target": {"kind": ["bin"], "name": "icode-cua-helper"},
+                "executable": str(fresh_bin),
+            }
+        )
+        return mod.subprocess.CompletedProcess(cmd, 0, stdout=f"{artifact}\n", stderr="")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_cargo_run)
+    assert mod._resolve_helper_path("", build_rust=True) == fresh_bin
+    assert "--message-format=json-render-diagnostics" in seen_cmd
 
 
 def test_setup_cli_run_handshake_preserves_crash_stderr_and_kills_on_truncated_line(
@@ -503,3 +534,56 @@ def test_setup_cli_run_handshake_drains_large_stderr_without_deadlock(tmp_path: 
     assert '"id": 1' in stdout_text and '"id": 2' in stdout_text
     assert "[stderr truncated]" in stderr_text
     assert len(stderr_text.encode("utf-8")) <= setup_cli._MAX_STDERR_BYTES + 64
+
+
+def test_setup_cli_build_uses_cargo_json_executable_and_honors_no_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src_dir = tmp_path / "cua-helper"
+    src_dir.mkdir()
+    (src_dir / "Cargo.toml").write_text('[package]\nname = "icode-cua-helper"\n', encoding="utf-8")
+    # Place a stale binary at default target/release to prove Cargo JSON artifact overrides it.
+    stale = src_dir / "target" / "release" / setup_cli._exe_name()
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"STALE-BINARY")
+
+    target_bin = src_dir / "target" / "x86_64-pc-windows-msvc" / "release" / setup_cli._exe_name()
+    target_bin.parent.mkdir(parents=True)
+    target_bin.write_bytes(b"FRESH-TARGET-BINARY")
+
+    install_dir = tmp_path / "install"
+    captured_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        captured_cmds.append(list(cmd))
+        lines = [
+            json.dumps(
+                {"reason": "compiler-artifact", "target": {"kind": ["lib"], "name": "serde"}, "executable": None}
+            ),
+            json.dumps(
+                {
+                    "reason": "compiler-artifact",
+                    "target": {"kind": ["bin"], "name": "icode-cua-helper"},
+                    "executable": str(target_bin),
+                }
+            ),
+        ]
+        return setup_cli.subprocess.CompletedProcess(cmd, 0, stdout="\n".join(lines) + "\n", stderr="")
+
+    probed: list[Path] = []
+    monkeypatch.setattr(setup_cli, "which_trusted", lambda name: "cargo" if name == "cargo" else None)
+    monkeypatch.setattr(setup_cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(setup_cli, "_probe_helper", lambda path: (probed.append(path) is None, "ok"))
+
+    # 1. --build --no-probe skips handshake probe AND installs fresh target binary (not stale default).
+    rc = setup_cli.main(["--build", "--source-dir", str(src_dir), "--install-dir", str(install_dir), "--no-probe"])
+    assert rc == 0
+    assert probed == []
+    assert "--message-format=json-render-diagnostics" in captured_cmds[0]
+    installed = install_dir / setup_cli._exe_name()
+    assert installed.read_bytes() == b"FRESH-TARGET-BINARY"
+
+    # 2. --build without --no-probe runs the handshake probe.
+    rc2 = setup_cli.main(["--build", "--source-dir", str(src_dir), "--install-dir", str(install_dir)])
+    assert rc2 == 0
+    assert len(probed) == 1

@@ -1617,9 +1617,14 @@ impl PlatformBackend {
                     .guarded(cancel, || reject_window_chrome_drag(hwnd, x, y))
                     .map_err(map_err)?;
                 self.input
-                    .drag(hwnd, (x, y), (tx, ty), cancel, |pt| {
-                        verify_point_target(pt.0, pt.1)
-                    })
+                    .drag(
+                        hwnd,
+                        (x, y),
+                        (tx, ty),
+                        cancel,
+                        || reject_window_chrome_drag(hwnd, x, y),
+                        |pt| verify_point_target(pt.0, pt.1),
+                    )
                     .map_err(map_err)?;
             }
             "scroll" => {

@@ -347,7 +347,32 @@ def _find_manifest(source_dir: str) -> Path | None:
     return None
 
 
-def _cmd_build(source_dir: str, install_dir: Path) -> int:
+def _parse_cargo_executable(stdout: str, *, bin_name: str = "icode-cua-helper") -> Path | None:
+    """Extract the built binary path from ``cargo build --message-format=json-render-diagnostics``."""
+    found: Path | None = None
+    for line in stdout.splitlines():
+        raw = line.strip()
+        if not raw or not raw.startswith("{"):
+            continue
+        try:
+            msg = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(msg, dict) or msg.get("reason") != "compiler-artifact":
+            continue
+        exe = msg.get("executable")
+        target = msg.get("target")
+        if not isinstance(exe, str) or not exe or not isinstance(target, dict):
+            continue
+        kind = target.get("kind")
+        if not isinstance(kind, list) or "bin" not in kind:
+            continue
+        if target.get("name") == bin_name:
+            found = Path(exe)
+    return found
+
+
+def _cmd_build(source_dir: str, install_dir: Path, *, skip_probe: bool = False) -> int:
     manifest = _find_manifest(source_dir)
     if manifest is None:
         print(
@@ -361,26 +386,39 @@ def _cmd_build(source_dir: str, install_dir: Path) -> int:
     if cargo is None:
         print("FAIL: Rust toolchain ('cargo') not found on PATH. Install from https://rustup.rs/.", file=sys.stderr)
         return 2
-    cmd = [cargo, "build", "--release", "--manifest-path", str(manifest)]
+    cmd = [
+        cargo,
+        "build",
+        "--release",
+        "--manifest-path",
+        str(manifest),
+        "--message-format=json-render-diagnostics",
+    ]
     if (manifest.parent / "Cargo.lock").is_file():
         cmd.append("--locked")
     print(f"Building native helper from {manifest} ...")
-    res = subprocess.run(cmd, cwd=str(manifest.parent), stdin=subprocess.DEVNULL, check=False)
+    res = subprocess.run(
+        cmd,
+        cwd=str(manifest.parent),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     if res.returncode != 0:
         return res.returncode
-    env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
-    if env_target:
-        raw_target = Path(env_target).expanduser()
-        target_dir = raw_target if raw_target.is_absolute() else (manifest.parent / raw_target).resolve()
-    else:
-        target_dir = manifest.parent / "target"
-    built = target_dir / "release" / _exe_name()
-    if not built.is_file():
-        print(f"FAIL: Build succeeded but expected binary not found at {built}", file=sys.stderr)
+    built = _parse_cargo_executable(res.stdout or "")
+    if built is None or not built.is_file():
+        print(
+            f"FAIL: Build succeeded but cargo did not report an existing 'icode-cua-helper' binary (got: {built})",
+            file=sys.stderr,
+        )
         return 1
     with open(built, "rb") as src:
         staged, digest = _stage_stream_and_hash(src, install_dir)
-    return _install_from_staged(staged, digest, "", install_dir, skip_probe=False)
+    return _install_from_staged(staged, digest, "", install_dir, skip_probe=skip_probe)
 
 
 def _cmd_install_from(source: str, expected_sha256: str, install_dir: Path, *, skip_probe: bool = False) -> int:
@@ -452,7 +490,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     install_dir = Path(args.install_dir).expanduser() if args.install_dir else default_user_helper_dir()
 
     if args.build:
-        return _cmd_build(args.source_dir, install_dir)
+        return _cmd_build(args.source_dir, install_dir, skip_probe=args.no_probe)
     if args.install_from:
         return _cmd_install_from(args.install_from, args.sha256, install_dir, skip_probe=args.no_probe)
     if args.uninstall:

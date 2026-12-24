@@ -236,7 +236,8 @@ async def test_action_follow_up_never_replays_or_discards_input(tmp_path: Path, 
         with pytest.raises(ToolError, match="Image expired"):
             await computer_act(ctx, [click], frame_id="frame1")
     elif capture == "takeover":
-        assert "human_takeover" in result and "[SCREENSHOT]" not in result
+        assert "human_takeover" in result and "End this turn now" in result and "[SCREENSHOT]" not in result
+        assert "Follow-up screenshot unavailable" not in result and "Inspect the target" not in result
         with pytest.raises(ToolError) as wait:
             await computer_wait(ctx, until="text", text="ready")
         assert wait.value.code == "human_takeover"

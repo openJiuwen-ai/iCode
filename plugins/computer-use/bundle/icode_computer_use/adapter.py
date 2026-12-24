@@ -296,7 +296,7 @@ async def _action_tool(
             return replace(result, state=observation.state)
         except p.ComputerError as exc:
             if exc.code == "human_takeover":
-                return replace(dispatched, capture_takeover=True)
+                return replace(dispatched, capture_takeover=True, capture_warning="")
             return dispatched
         except OSError:
             return dispatched

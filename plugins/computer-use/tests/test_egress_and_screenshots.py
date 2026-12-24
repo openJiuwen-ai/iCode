@@ -351,3 +351,154 @@ async def test_screenshot_clock_rollback_never_deletes_newly_published_file(
     if keep > 1:
         assert created[0].name not in remaining
         assert created[-1].name in remaining
+
+
+async def test_save_screenshot_post_publish_cancel_preserves_old_shot_and_never_leaves_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shot_old = ScreenshotOutcome(data=b"\x89PNG\r\n\x1a\nold", mime_type="image/png", width=1, height=1)
+    shot_new = ScreenshotOutcome(data=b"\x89PNG\r\n\x1a\nnew", mime_type="image/png", width=1, height=1)
+
+    # 1. Cancel after os.replace publishes new file (before event loop resumes from publish job):
+    #    with keep=1, rollback removes the unpublished-to-caller new file WITHOUT deleting the prior shot.
+    dir_a = tmp_path / "cancel-after-publish"
+    first = await save_screenshot(dir_a, shot_old, keep=1)
+    assert first.is_file()
+
+    orig_publish = screenshots_mod._write_and_publish
+    published_gate = threading.Event()
+    release_publish = threading.Event()
+
+    def pause_after_publish(*args, **kwargs):
+        res = orig_publish(*args, **kwargs)
+        published_gate.set()
+        release_publish.wait(timeout=5.0)
+        return res
+
+    monkeypatch.setattr(screenshots_mod, "_write_and_publish", pause_after_publish)
+    task = asyncio.create_task(save_screenshot(dir_a, shot_new, keep=1))
+    for _ in range(100):
+        if published_gate.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert published_gate.is_set()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    release_publish.set()
+    for _ in range(50):
+        if len(list(dir_a.glob("cua-shot-*.png"))) == 1:
+            break
+        await asyncio.sleep(0.02)
+    remaining_a = list(dir_a.glob("cua-shot-*.png"))
+    assert remaining_a == [first]
+    assert first.read_bytes() == shot_old.data
+
+    # 2. Cancel after pruning has already started under entry.lock: rollback is skipped so keep=1 never drops to 0.
+    monkeypatch.setattr(screenshots_mod, "_write_and_publish", orig_publish)
+    dir_b = tmp_path / "cancel-during-prune"
+    await save_screenshot(dir_b, shot_old, keep=1)
+    orig_prune = screenshots_mod._prune_locked
+    orig_rollback = screenshots_mod._rollback_if_published
+    pruning_gate = threading.Event()
+    release_prune = threading.Event()
+    rollback_done = threading.Event()
+
+    def pause_during_prune(*args, **kwargs):
+        orig_prune(*args, **kwargs)
+        pruning_gate.set()
+        release_prune.wait(timeout=5.0)
+
+    def trace_rollback(*args, **kwargs):
+        try:
+            return orig_rollback(*args, **kwargs)
+        finally:
+            rollback_done.set()
+
+    monkeypatch.setattr(screenshots_mod, "_prune_locked", pause_during_prune)
+    monkeypatch.setattr(screenshots_mod, "_rollback_if_published", trace_rollback)
+    task_b = asyncio.create_task(save_screenshot(dir_b, shot_new, keep=1))
+    for _ in range(100):
+        if pruning_gate.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert pruning_gate.is_set()
+    task_b.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task_b
+    release_prune.set()
+    for _ in range(100):
+        if rollback_done.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert rollback_done.is_set(), "background rollback must have run after prune settled"
+    remaining_b = list(dir_b.glob("cua-shot-*.png"))
+    assert len(remaining_b) == 1
+    assert remaining_b[0].read_bytes() == shot_new.data
+
+
+def test_prune_locked_survives_vanishing_part_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    vanishing = tmp_path / ".tmp-race.part"
+    vanishing.write_bytes(b"partial")
+    shots = []
+    for i in range(4):
+        p = tmp_path / f"cua-shot-{i:020d}-abc123.png"
+        p.write_bytes(b"png")
+        shots.append(p)
+
+    # Force iterdir() to yield the vanishing .part before remaining screenshots and raise FileNotFoundError on stat().
+    ordered = [vanishing, *shots]
+    orig_stat = Path.stat
+
+    def racing_stat(self: Path, *args, **kwargs):
+        if self == vanishing:
+            raise FileNotFoundError(self)
+        return orig_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "iterdir", lambda self: iter(ordered) if self == tmp_path else iter(()))
+    monkeypatch.setattr(Path, "stat", racing_stat)
+
+    screenshots_mod._prune_locked(tmp_path, keep=2, protect=shots[-1])
+    remaining = sorted(p.name for p in shots if p.exists())
+    assert remaining == [shots[-2].name, shots[-1].name]
+
+
+def test_clipboard_budget_truncation_marks_truncated_and_preserves_short_and_warning() -> None:
+    # Positive: short CJK clipboard fits without [truncated].
+    short = render_clipboard_outcome(ClipboardOutcome(action="read", text="中文剪贴板内容"), max_tokens=500)
+    assert "[CLIPBOARD] action=read chars=7\n中文剪贴板内容" == short
+    assert "[truncated]" not in short
+
+    # Negative: long CJK clipboard truncated by token budget MUST carry [truncated] and fit budget.
+    long_cjk = "汉" * 3000
+    clipped = render_clipboard_outcome(ClipboardOutcome(action="read", text=long_cjk), max_tokens=200)
+    assert "[CLIPBOARD] action=read chars=3000 [truncated]" in clipped
+    assert clipped.endswith("…")
+    assert token_units(clipped) <= 200 * 100
+
+    # Non-interference: tight budget with warning still preserves full [WARNING] AND marks [truncated].
+    warn = "Native CUA helper disconnected; re-observe before acting."
+    tight_warn = render_clipboard_outcome(
+        ClipboardOutcome(action="read", text=long_cjk, cleanup_warning=warn),
+        max_tokens=30,
+    )
+    assert "[truncated]" in tight_warn
+    assert f"[WARNING] {warn}" in tight_warn
+
+
+def test_render_action_outcome_suppresses_contradictory_capture_warning_on_takeover() -> None:
+    state = DesktopState(platform="windows")
+    out = render_action_outcome(
+        ActionOutcome(
+            state=state,
+            steps=(StepReport(1, "click", "ok", target="e1"),),
+            total_steps=1,
+            capture_takeover=True,
+            capture_warning="Follow-up screenshot unavailable. Inspect the target. Do not replay.",
+        ),
+        max_tokens=1000,
+    )
+    assert "End this turn now" in out
+    assert "[WARNING] human_takeover during capture." in out
+    assert "Follow-up screenshot unavailable" not in out
+    assert "Inspect the target" not in out

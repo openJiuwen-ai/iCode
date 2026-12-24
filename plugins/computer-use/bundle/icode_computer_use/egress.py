@@ -395,7 +395,7 @@ def render_action_outcome(
         sections.append(screenshot)
     if outcome.capture_takeover:
         sections.append("[WARNING] human_takeover during capture.")
-    if outcome.capture_warning:
+    if outcome.capture_warning and not outcome.capture_takeover:
         sections.append(f"[WARNING] {_one(outcome.capture_warning, 200)}")
     if outcome.cleanup_warning:
         sections.append(f"[WARNING] {_one(outcome.cleanup_warning, 200)}")
@@ -417,19 +417,24 @@ def render_clipboard_outcome(outcome: p.ClipboardOutcome, max_tokens: int) -> st
     if outcome.action == "write":
         return f"[CLIPBOARD] action=write chars={len(outcome.text)}{warn}"
     clean = sanitize_text(outcome.text, redact_secrets=True)
-    suffix = " [truncated]" if outcome.truncated else ""
-    hdr = f"[CLIPBOARD] action=read chars={len(clean)}{suffix}"
+    base_hdr = f"[CLIPBOARD] action=read chars={len(clean)}"
+    trunc_hdr = f"{base_hdr} [truncated]"
+    hdr = trunc_hdr if outcome.truncated else base_hdr
     if not clean:
         return f"{hdr}{warn}\n(empty)"
     prefix = f"{hdr}{warn}"
+    trunc_prefix = f"{trunc_hdr}{warn}"
 
     def _render_clip(chars: int) -> str:
         budget = chars - len(prefix) - 1
-        if budget <= 0:
-            return prefix if warn else _clip(hdr, chars)
-        return f"{prefix}\n{_clip(clean, budget)}"
+        if not outcome.truncated and budget >= len(clean):
+            return f"{prefix}\n{clean}"
+        t_budget = chars - len(trunc_prefix) - 1
+        if t_budget <= 0:
+            return trunc_prefix if warn else _clip(trunc_hdr, chars)
+        return f"{trunc_prefix}\n{_clip(clean, t_budget)}"
 
-    return _fit(_render_clip, 4000, max_tokens, floor=len(prefix) if warn else 64)
+    return _fit(_render_clip, 4000, max_tokens, floor=len(trunc_prefix) if warn else 64)
 
 
 def render_timing(text: str, operation_ms: int, elapsed_ms: int, wall_time: str) -> str:
