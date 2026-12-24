@@ -122,6 +122,7 @@ class BrowserStateCache:
     cleanup_warning: str = ""
     running: bool = False
     close_unconfirmed: bool = False
+    browser_open: bool = False
 
 
 class BrowserDriver(Protocol):

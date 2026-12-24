@@ -125,17 +125,62 @@
     return Math.max(minVal, Math.min(maxVal, Math.trunc(n)));
   }
 
-  function isVisibleHint(el) {
+  function isVisibleBox(el) {
     if (!el || el.nodeType !== 1) return false;
-    if (el.hidden) return false;
     const tag = el.tagName ? el.tagName.toLowerCase() : "";
     if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") return false;
     try {
-      if (typeof el.checkVisibility === "function" && !el.checkVisibility()) return false;
       const st = getComputedStyle(el);
       if (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse") return false;
-    } catch (_) {}
-    return true;
+      if (typeof el.checkVisibility === "function") return Boolean(el.checkVisibility());
+      return !el.hidden;
+    } catch (_) {
+      return !el.hidden;
+    }
+  }
+
+  function isVisibleForSnapshot(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName ? el.tagName.toLowerCase() : "";
+    if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") return false;
+    try {
+      const st = getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse") return false;
+      if (st.display !== "contents") {
+        if (typeof el.checkVisibility === "function") return Boolean(el.checkVisibility());
+        return !el.hidden;
+      }
+      if (st.contentVisibility === "hidden") return false;
+      let anc = el.parentElement;
+      while (anc && anc.nodeType === 1) {
+        const ast = getComputedStyle(anc);
+        if (ast.display === "none" || ast.contentVisibility === "hidden") return false;
+        if (ast.display !== "contents" && typeof anc.checkVisibility === "function" && !anc.checkVisibility()) return false;
+        anc = anc.parentElement;
+      }
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+      let node = walker.nextNode();
+      while (node) {
+        if (node.nodeType === 1) {
+          if (isVisibleBox(node)) return true;
+        } else if (node.nodeType === 3 && node.nodeValue && node.nodeValue.trim()) {
+          const parent = node.parentElement;
+          if (parent) {
+            const pst = getComputedStyle(parent);
+            if (pst.display !== "none" && pst.visibility !== "hidden" && pst.visibility !== "collapse") {
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              const rect = range.getBoundingClientRect();
+              if (rect.width > 0 || rect.height > 0) return true;
+            }
+          }
+        }
+        node = walker.nextNode();
+      }
+      return false;
+    } catch (_) {
+      return !el.hidden;
+    }
   }
 
   function snapshot(opts) {
@@ -163,7 +208,7 @@
     let eligible = 0;
     for (let i = 0; i < all.length; i += 1) {
       const el = all[i];
-      if (!isVisibleHint(el)) continue;
+      if (!isVisibleForSnapshot(el)) continue;
       eligible += 1;
       if (items.length >= limit) continue;
       const tag = el.tagName.toLowerCase();
@@ -369,7 +414,7 @@
     for (let i = 0; i < nodes.length; i += 1) {
       const el = nodes[i];
       if (state === "attached") return { ok: true, value: { ready: true } };
-      if (!isVisibleHint(el)) continue;
+      if (!isVisibleBox(el)) continue;
       const r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) continue;
       if (state === "visible") return { ok: true, value: { ready: true } };

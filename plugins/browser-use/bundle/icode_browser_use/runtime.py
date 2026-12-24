@@ -106,7 +106,15 @@ class BrowserRegistry:
         self.config = config if config is not None else BrowserConfig.from_env()
         self._slots: dict[OwnerKey, _Slot] = {}
         self._quota: set[_Instance] = set()
-        atexit.register(self.terminate_all_sync)
+        self._atexit_registered = False
+
+    def _sync_atexit(self) -> None:
+        if self._quota and not self._atexit_registered:
+            atexit.register(self.terminate_all_sync)
+            self._atexit_registered = True
+        elif not self._quota and self._atexit_registered:
+            atexit.unregister(self.terminate_all_sync)
+            self._atexit_registered = False
 
     def configure(self, *, factory: DriverFactory | None = None, config: BrowserConfig | None = None) -> None:
         if factory is not None:
@@ -136,6 +144,7 @@ class BrowserRegistry:
                     cleanup_warning=slot.cleanup_warning,
                     running=False,
                     close_unconfirmed=slot.blocked_unclosed,
+                    browser_open=False,
                 )
             return None
         cache = inst.driver.peek_state()
@@ -148,6 +157,7 @@ class BrowserRegistry:
             cleanup_warning=warning,
             running=slot.running,
             close_unconfirmed=slot.blocked_unclosed,
+            browser_open=True,
         )
 
     async def run[T](
@@ -202,6 +212,7 @@ class BrowserRegistry:
         inst = _Instance(owner=owner, driver=driver, instance_gen=gen, state="STARTING")
         slot.current = inst
         self._quota.add(inst)
+        self._sync_atexit()
         try:
             await asyncio.wait_for(driver.start(), timeout=self.config.start_timeout)
         except BaseException:
@@ -226,12 +237,14 @@ class BrowserRegistry:
         except Exception:  # noqa: BLE001 — fall through to sync kill and confirmed-exit quota check
             inst.driver.terminate_sync()
         if not inst.driver.is_open:
+            driver_warning = inst.driver.peek_state().cleanup_warning
             inst.state = "CLOSED"
             self._quota.discard(inst)
+            self._sync_atexit()
             if slot.current is inst:
                 slot.current = None
             slot.blocked_unclosed = False
-            slot.cleanup_warning = ""
+            slot.cleanup_warning = driver_warning
         else:
             slot.blocked_unclosed = True
             slot.cleanup_warning = f"Unconfirmed browser exit (gen={inst.instance_gen}); quota retained."
@@ -264,3 +277,4 @@ class BrowserRegistry:
                 self._quota.discard(inst)
                 slot.current = None
                 slot.blocked_unclosed = False
+        self._sync_atexit()

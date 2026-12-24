@@ -294,7 +294,7 @@ async def test_i06_i07_dialog_interruption_vs_completed_dialog(tmp_path: Path) -
             (
                 "keyDownDlg",
                 '<input id="go" type="text" onkeydown=\'alert(2)\'>',
-                "return await (await tab.one('#go')).press('a');",
+                "return await (await tab.one('#go')).press('Escape');",
             ),
         ]:
             path = _set_page(

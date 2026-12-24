@@ -212,7 +212,7 @@ icode plugin show icode/browser-use --scope workdir
 
 在此目录重新加载 iCode。该插件导出四个工具（`browser_open`、`browser_query`、`browser_run`、`browser_close`）、纯缓存上下文 `browser_state` 以及 `skill/browser`；其中 `browser_open` 和 `browser_run` 需要审批。启动前设置 `ICODE_BROWSER_ALLOWED_ORIGINS`（写操作需显式设置 `ICODE_BROWSER_WRITE_ORIGINS`）；默认限制私网及回环地址，导航检查不隔离页面子资源流量。
 
-驱动仅负责单次动作的原生激活对象、编辑字段归属/名称及必要接收上下文核对、最多一次释放，并在按下后冲突或弹窗中断时隔离销毁实例。v0.3 不支持原生 `Enter` 按键、SVG `<a>` 链接点击和直接点击 `<option>`（多行文本请用 `fill()`，选项选择请用 `selectValue()`，按钮请显式 `click()`）。驱动不模拟跨步骤表单事务，也不替模型判断业务意图；提交后请通过 `browser_query` 核对应用回执，遇到 `unknown` 禁止自动重放，结束后调用 `browser_close`。
+驱动仅负责单次动作的原生激活对象、编辑字段归属/名称及必要接收上下文核对、最多一次释放，并在按下后冲突或弹窗中断时隔离销毁实例。v0.3 中 `press()` 仅支持 `Tab`/`Shift+Tab`/`Escape`（文本编辑请用 `fill()`，按钮请显式 `click()`），不支持 SVG `<a>` 链接点击与 `<option>` 点击（`selectValue()` 直接设置未禁用 `<select>` 的选项值，不模拟 HTML `inert`/模态弹窗遮蔽）。驱动不模拟跨步骤表单事务，也不替模型判断业务意图；提交后请通过 `browser_query` 核对应用回执，遇到 `unknown` 禁止自动重放，结束后调用 `browser_close`。
 
 ### 切换 Agent 时保留浏览器
 

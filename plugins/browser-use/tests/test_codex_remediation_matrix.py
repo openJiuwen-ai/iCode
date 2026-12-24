@@ -488,7 +488,7 @@ async def test_b2_keyboard_and_mouse_cancel_release_and_quarantine(tmp_path: Pat
                 reg.run(
                     owner,
                     lambda d: run_write_script(
-                        d, owner, cfg, tab_id=t.tab_id, code="return await (await tab.one('#key')).press('A')"
+                        d, owner, cfg, tab_id=t.tab_id, code="return await (await tab.one('#key')).press('Escape')"
                     ),
                 )
             )
@@ -529,7 +529,7 @@ async def test_b2_keyboard_and_mouse_cancel_release_and_quarantine(tmp_path: Pat
             z2 = await reg.run(
                 owner,
                 lambda d: run_write_script(
-                    d, owner, cfg, tab_id=t2.tab_id, code="return await (await tab.one('#key')).press('A')"
+                    d, owner, cfg, tab_id=t2.tab_id, code="return await (await tab.one('#key')).press('Escape')"
                 ),
             )
         finally:

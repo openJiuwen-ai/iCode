@@ -99,6 +99,7 @@ class ChromeDriver:
             pending_dialog=dlg_summary,
             unknown_actions=tuple(self._unknown_actions),
             cleanup_warning=self._last_warning,
+            browser_open=self.is_open,
         )
 
     def _require_client(self) -> CDPClient:
@@ -290,11 +291,11 @@ class ChromeDriver:
         return TabSummary(tab_id=tab.tab_id, url=tab.url, title=tab.title, active=True, doc_epoch=tab.doc_epoch)
 
     async def list_tabs(self) -> list[TabSummary]:
-        for t in self._tabs.values():
+        for t in list(self._tabs.values()):
             await refresh_tab_url_if_blank(self._client, t)
         return [
             TabSummary(t.tab_id, t.url, t.title, t.tab_id == self._active_tab_id, t.doc_epoch)
-            for t in self._tabs.values()
+            for t in list(self._tabs.values())
         ]
 
     async def tab_info(self, tab_id: str) -> TabSummary:

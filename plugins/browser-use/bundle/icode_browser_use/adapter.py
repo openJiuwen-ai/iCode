@@ -30,9 +30,15 @@ class BrowserSessionRuntime:
         self.owners: set[OwnerKey] = set()
 
     async def aclose(self) -> None:
+        failures: list[str] = []
         for key in list(self.owners):
-            await self.registry.close(key)
-        self.owners.clear()
+            closed, warning = await self.registry.close(key)
+            if closed:
+                self.owners.discard(key)
+            else:
+                failures.append(warning or f"Unconfirmed browser exit for {key}")
+        if failures:
+            raise BrowserError("unavailable", "; ".join(failures))
 
 
 _fallback_registry = BrowserRegistry()
@@ -179,6 +185,8 @@ async def browser_close(ctx: ToolContext) -> str:
         payload: dict[str, object] = {"closed": closed, "quota_active": reg.active_quota_count}
         if not closed:
             payload["cleanup_warning"] = warning or "Unconfirmed browser exit; quota retained."
+        elif warning:
+            payload["cleanup_warning"] = warning
         return json.dumps(payload, ensure_ascii=False)
     except BrowserError as exc:
         raise ToolError(

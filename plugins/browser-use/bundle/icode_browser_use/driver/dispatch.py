@@ -476,14 +476,10 @@ class InputDispatcher:
                 )
                 p_val = post_chk.get("value")
                 if isinstance(p_val, dict) and p_val.get("intact") is True:
-                    fp = (
-                        await verify_focus_same_document(
-                            client, tab, expected_doc_epoch=doc_epoch, timeout_s=min(2.0, timeout_s)
-                        )
-                        if canonical_key in {"Tab", "Shift+Tab", "Escape"}
-                        else None
+                    fp = await verify_focus_same_document(
+                        client, tab, expected_doc_epoch=doc_epoch, timeout_s=min(2.0, timeout_s)
                     )
-                    intact, post_reason = (True, "") if fp is None else (fp.ok, "" if fp.ok else fp.reason)
+                    intact, post_reason = (fp.ok, "" if fp.ok else fp.reason)
                 elif isinstance(p_val, dict) and p_val.get("intact") is False:
                     post_reason = str(p_val.get("reason") or "focus_or_target_changed")
                 else:

@@ -269,7 +269,7 @@ async def test_a05_a06_a09_positive_press_allowlist_and_catch_halt(tmp_path: Pat
         path = _set_page(pages, "allowlist", html)
         t = await reg.run(owner, lambda d, p=path: d.open_tab(origin + p), lazy_start=True)
 
-        # Positive text editing + multiline fill (L01 blank & pre-filled) + Tab navigation + explicit click.
+        # Positive text editing via fill() (multiline L01 blank & pre-filled) + Tab/Shift+Tab/Escape navigation + click.
         z_ok = await reg.run(
             owner,
             lambda d, tid=t.tab_id: run_write_script(
@@ -280,9 +280,7 @@ async def test_a05_a06_a09_positive_press_allowlist_and_catch_halt(tmp_path: Pat
                 code=(
                     "await (await tab.one('#ta')).fill('line1\\nline2\\n中文');"
                     "await (await tab.one('#ta_empty')).fill('a\\nb\\n第二行');"
-                    "await (await tab.one('#txt')).press('Space');"
-                    "await (await tab.one('#txt')).press('Spacebar');"
-                    "await (await tab.one('#txt')).press(' ');"
+                    "await (await tab.one('#txt')).fill('   a');"
                     "await (await tab.one('#txt')).press('Tab');"
                     "await (await tab.one('#chk')).press('Shift+Tab');"
                     "await (await tab.one('#txt')).press('Escape');"
@@ -302,7 +300,7 @@ async def test_a05_a06_a09_positive_press_allowlist_and_catch_halt(tmp_path: Pat
         }, repr(z_ok.script_result)
         assert posts == []
 
-        # Negative matrix: ALL restricted keys (incl. all Enter aliases on <textarea> & control chars)
+        # Negative matrix: ALL restricted keys (Enter aliases, Space, editing/char keys, control chars)
         # rejected pre-focus AND try/catch cannot fire #next (A09).
         for sel, key in [
             ("#ta", "Enter"),
@@ -310,7 +308,14 @@ async def test_a05_a06_a09_positive_press_allowlist_and_catch_halt(tmp_path: Pat
             ("#ta", "NumpadEnter"),
             ("#ta", "\r"),
             ("#ta", "\n"),
+            ("#ta", "Backspace"),
             ("#txt", "Enter"),
+            ("#txt", " "),
+            ("#txt", "Space"),
+            ("#txt", "Spacebar"),
+            ("#txt", "a"),
+            ("#txt", "Backspace"),
+            ("#txt", "ArrowLeft"),
             ("#txt", "\x00"),
             ("#txt", "\x7f"),
             ("#btn", "Enter"),
@@ -549,7 +554,7 @@ async def test_a07_edit_key_focus_hijack_and_tab_progression(tmp_path: Path) -> 
     owner = resolve_owner("tm2-a07-key", "turn", "inv-a07-key", cfg)
     reg = BrowserRegistry(config=cfg)
     try:
-        # 1. Editing key triggers focus hijack inside keydown -> verifyKeyAfterDown denies keyUp (0 keyUp, 0 /other, quarantined!).
+        # 1. Editing/character keys rejected pre-focus (0 keyDown, 0 keyUp, 0 /other, not_sent).
         hijack_html = (
             '<input id="a" type="text" value="x">'
             '<input id="b" type="text" value="y">'
@@ -565,7 +570,7 @@ async def test_a07_edit_key_focus_hijack_and_tab_progression(tmp_path: Path) -> 
             "</script>"
         )
         p_h = _set_page(pages, "key_hijack", hijack_html)
-        for key in ("a", "Space"):
+        for key in ("a", "Space", "Backspace"):
             t = await reg.run(owner, lambda d, p=p_h: d.open_tab(origin + p), lazy_start=True)
             client = await reg.run(owner, lambda d: asyncio.sleep(0, result=d._client))
             old_send = client.send
@@ -590,10 +595,9 @@ async def test_a07_edit_key_focus_hijack_and_tab_progression(tmp_path: Path) -> 
             finally:
                 client.send = old_send  # type: ignore[method-assign]
             await _wait_for_posts(posts, 1, timeout_s=0.15)
-            assert z.status == "error" and z.actions and z.actions[0].dispatch == "unknown", f"{key}: {z}"
-            assert "keyUp" not in wire_keys, f"{key}: leaked keyUp! wire={wire_keys}"
+            assert z.status == "error" and z.actions and z.actions[0].dispatch == "not_sent", f"{key}: {z}"
+            assert wire_keys == [], f"{key}: leaked key wire event! wire={wire_keys}"
             assert posts == [], f"{key}: leaked /other POST! posts={posts}"
-            assert reg.active_quota_count == 0
 
         # 2. Positive control: Tab & Shift+Tab normal same-document focus progression succeeds.
         tab_html = '<input id="i1" type="text"><input id="i2" type="text">'
@@ -1451,7 +1455,7 @@ async def test_v2_x1_x2_x3_action_split_and_cdp_context_proof(monkeypatch: pytes
         monkeypatch.setattr(ctx_proof_mod, "resolve_named_target_context", _forbid_resolve)
         for name, control, op, expect_posts in [
             ("x3_fill", '<input id="go" value="draft">', "fill('Hello')", []),
-            ("x3_press", '<input id="go">', "press('a')", []),
+            ("x3_press", '<input id="go">', "press('Escape')", []),
             (
                 "x3_btn",
                 '<button type="button" id="go" onclick="fetch(\'/js\',{method:\'POST\'})">Local</button>',

@@ -17,15 +17,16 @@
   const FORM_CONTROL_TAGS = new Set(["button", "input", "select", "textarea"]);
 
   // Ephemeral single-gesture state (never persisted across tool calls or click()/press() invocations).
-  let activeGesture = null, activeKeyGesture = null, activeFillGesture = null;
+  let activeGesture = null, activeKeyGesture = null, activeFillGesture = null, activeKeyObserver = null;
 
   const HTML_NS = "http://www.w3.org/1999/xhtml";
   const SVG_NS = "http://www.w3.org/2000/svg";
   const XLINK_NS = "http://www.w3.org/1999/xlink";
-  const PLAIN_TEXT_INPUT_TYPES = new Set(["text", "search", "url", "tel", "email", "password"]);
+  const NAV_PRESS_KEYS = new Set(["Tab", "Shift+Tab", "Escape"]);
   const EDIT_NAV_KEYS = new Set([
     "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown",
   ]);
+  const DISCRETE_LABEL_INPUT_TYPES = new Set(["checkbox", "radio", "button", "submit", "reset", "image"]);
   const NATIVE_ACTIVATOR_TAGS = new Set(["button", "input", "select", "textarea", "summary", "label"]);
 
   const pg = (proto, prop) => { const d = proto ? Object.getOwnPropertyDescriptor(proto, prop) : null; return d && typeof d.get === "function" ? d.get : null; };
@@ -56,6 +57,12 @@
   const safeMatches = (el, sel) => Boolean(el && el.nodeType === 1 && elMatches && elMatches.call(el, sel));
   const isHtmlLink = (el) => safeNs(el) === HTML_NS && (safeTag(el) === "a" || safeTag(el) === "area") && safeHasAttr(el, "href");
   const isHtmlOption = (el) => Boolean(el && el.nodeType === 1 && safeNs(el) === HTML_NS && (safeTag(el) === "option" || safeTag(el) === "optgroup"));
+  const hitsHtmlOption = (el) => Boolean(el && (isHtmlOption(el) || (elClosest && isHtmlOption(elClosest.call(el, "option, optgroup")))));
+  const isDiscreteLabelControl = (el) => {
+    const t = safeTag(el);
+    return safeNs(el) === HTML_NS && (t === "button" || (t === "input" && DISCRETE_LABEL_INPUT_TYPES.has(String(inpTypeGet ? inpTypeGet.call(el) : "text").toLowerCase())));
+  };
+  const clearKeyObserver = () => { if (!activeKeyObserver) return; try { window.removeEventListener("keydown", activeKeyObserver.fn, true); } catch (_) {} activeKeyObserver = null; };
   const isSvgAnchor = (el) => el && el.nodeType === 1 && safeNs(el) === SVG_NS && safeTag(el) === "a" && (safeHasAttr(el, "href") || Boolean(elGetAttrNS && elGetAttrNS.call(el, XLINK_NS, "href") !== null));
   const controlGetter = (tag, b, i, s, t) => (tag === "button" ? b : tag === "input" ? i : tag === "select" ? s : tag === "textarea" ? t : null);
 
@@ -83,36 +90,19 @@
     return Boolean(el.isContentEditable);
   }
 
-  function targetClassOf(el) {
-    if (!el || el.nodeType !== 1 || isDisabledEl(el) || safeNs(el) !== HTML_NS) return "other";
-    const tag = safeTag(el);
-    if (tag === "textarea") return taReadOnlyGet && taReadOnlyGet.call(el) ? "other" : "textarea";
-    if (tag === "input") {
-      if (inpReadOnlyGet && inpReadOnlyGet.call(el)) return "other";
-      const t = String(inpTypeGet ? inpTypeGet.call(el) : "").toLowerCase();
-      return PLAIN_TEXT_INPUT_TYPES.has(t) ? "plain_text_input" : "other";
-    }
-    return "other";
-  }
-
   const SUBMIT_VALUE_INPUT_TYPES = new Set(["submit", "image", "reset", "button", "checkbox", "radio"]);
 
   function checkPressAllowlist(el, key) {
-    if (key === "Tab" || key === "Shift+Tab" || key === "Escape") return { ok: true };
+    void el;
+    if (NAV_PRESS_KEYS.has(key)) return { ok: true };
     if (key === "Enter") {
       return { ok: false, error: "unsupported_capability", message: "Enter key is disabled in v0.3 press(); use fill() for multiline text or explicit click() on the target button." };
     }
     if (key.length === 1 && (key.charCodeAt(0) < 0x20 || key.charCodeAt(0) === 0x7f)) {
       return { ok: false, error: "invalid_input", message: "Control character is not supported in press()." };
     }
-    const cls = targetClassOf(el);
-    if (key === " ") {
-      if (cls === "textarea" || cls === "plain_text_input") return { ok: true };
-      return { ok: false, error: "unsupported_capability", message: "Space key is restricted to plain text inputs and <textarea> in v0.3; use explicit click() instead." };
-    }
-    if (EDIT_NAV_KEYS.has(key) || (key.length === 1 && key !== " ")) {
-      if (cls === "textarea" || cls === "plain_text_input") return { ok: true };
-      return { ok: false, error: "unsupported_capability", message: "Editing key is restricted to plain text inputs and <textarea> in v0.3." };
+    if (key === " " || EDIT_NAV_KEYS.has(key) || key.length === 1) {
+      return { ok: false, error: "unsupported_capability", message: "v0.3 press() supports only Tab, Shift+Tab, and Escape; use fill() for text editing or explicit click() on the target control." };
     }
     return { ok: false, error: "invalid_input", message: "Unsupported press key: " + key };
   }
@@ -135,10 +125,11 @@
   function hitsTarget(hit, target) {
     if (!hit || !target) return false;
     if (hit === target) return true;
-    const labelCtrl =
+    const rawLabelCtrl =
       safeNs(target) === HTML_NS && safeTag(target) === "label"
         ? (lblControlGet ? lblControlGet.call(target) : target.control)
         : null;
+    const labelCtrl = isDiscreteLabelControl(rawLabelCtrl) ? rawLabelCtrl : null;
     if (target.contains(hit)) {
       let cur = hit;
       while (cur && cur !== target) {
@@ -191,7 +182,7 @@
     if (!el || el.nodeType !== 1 || !el.isConnected) {
       return { ok: false, error: "unavailable", reason: "disconnected" };
     }
-    if (isHtmlOption(el) || (elClosest && isHtmlOption(elClosest.call(el, "option, optgroup")))) {
+    if (hitsHtmlOption(el) || hitsHtmlOption(hitEl)) {
       return { ok: false, error: "unsupported_capability", reason: "option_click_unsupported_use_selectValue" };
     }
     const start = hitEl && hitEl.nodeType === 1 && el.contains(hitEl) ? hitEl : el;
@@ -328,23 +319,10 @@
       return { ok: false, mutated: false, error: "unavailable", message: "Target element center is outside the viewport." };
     }
     const hit = document.elementFromPoint(x, y);
-    if (!hitsTarget(hit, el)) {
-      return {
-        ok: false,
-        mutated: false,
-        error: "unavailable",
-        message: "Target element is obscured or shadowed by another control at its click center.",
-      };
-    }
+    if (hitsHtmlOption(hit)) return { ok: false, mutated: false, error: "unsupported_capability", message: "Click center hit an HTML <option>/<optgroup>; use select.selectValue(value) instead." };
+    if (!hitsTarget(hit, el)) return { ok: false, mutated: false, error: "unavailable", message: "Target element is obscured or shadowed by another control at its click center." };
     const afterScroll = resolveNativeActivation(el, hit);
-    if (!afterScroll.ok || !fingerprintsEqual(before.fp, afterScroll.fp)) {
-      return {
-        ok: false,
-        mutated: false,
-        error: (!afterScroll.ok && afterScroll.error) || "unavailable",
-        message: "Target native activation changed during scroll.",
-      };
-    }
+    if (!afterScroll.ok || !fingerprintsEqual(before.fp, afterScroll.fp)) return { ok: false, mutated: false, error: (!afterScroll.ok && afterScroll.error) || "unavailable", message: "Target native activation changed during scroll." };
     activeGesture = { handle: payload.handle, el, fp: afterScroll.fp, x, y };
     return { ok: true, value: { x, y, actionKind: afterScroll.fp.actionKind, namedTargets: afterScroll.fp.namedTargets } };
   }
@@ -366,25 +344,10 @@
     }
     // Check hit at the ORIGINAL prepared coordinates (never chase a moving target!).
     const hit = document.elementFromPoint(activeGesture.x, activeGesture.y);
-    if (!hitsTarget(hit, el)) {
-      activeGesture = null;
-      return {
-        ok: false,
-        mutated: false,
-        error: "unavailable",
-        message: "Target element moved, obscured, or shadowed after hover.",
-      };
-    }
+    if (hitsHtmlOption(hit)) { activeGesture = null; return { ok: false, mutated: false, error: "unsupported_capability", message: "Click center hit an HTML <option>/<optgroup> after hover; use select.selectValue(value) instead." }; }
+    if (!hitsTarget(hit, el)) { activeGesture = null; return { ok: false, mutated: false, error: "unavailable", message: "Target element moved, obscured, or shadowed after hover." }; }
     const cur = resolveNativeActivation(el, hit);
-    if (!cur.ok || !fingerprintsEqual(activeGesture.fp, cur.fp)) {
-      activeGesture = null;
-      return {
-        ok: false,
-        mutated: false,
-        error: (!cur.ok && cur.error) || "unavailable",
-        message: "Target native activator or effective destination changed after hover.",
-      };
-    }
+    if (!cur.ok || !fingerprintsEqual(activeGesture.fp, cur.fp)) { activeGesture = null; return { ok: false, mutated: false, error: (!cur.ok && cur.error) || "unavailable", message: "Target native activator or effective destination changed after hover." }; }
     return { ok: true, value: { x: activeGesture.x, y: activeGesture.y, actionKind: cur.fp.actionKind, namedTargets: cur.fp.namedTargets } };
   }
 
@@ -406,9 +369,8 @@
       return { ok: true, value: { intact: false, reason: "invalid_coords" } };
     }
     const hit = document.elementFromPoint(x, y);
-    if (!hitsTarget(hit, el)) {
-      return { ok: true, value: { intact: false, reason: "covered_after_press" } };
-    }
+    if (hitsHtmlOption(hit)) return { ok: true, value: { intact: false, reason: "option_hit_after_press" } };
+    if (!hitsTarget(hit, el)) return { ok: true, value: { intact: false, reason: "covered_after_press" } };
     const cur = resolveNativeActivation(el, hit, "click");
     if (!cur.ok || !fingerprintsEqual(gesture.fp, cur.fp)) {
       return { ok: true, value: { intact: false, reason: "activator_changed_after_press" } };
@@ -417,6 +379,7 @@
   }
 
   async function prepareFocus(payload) {
+    clearKeyObserver();
     activeKeyGesture = null; activeFillGesture = null;
     const scope = resolveScope(payload && payload.handle);
     if (!scope.ok) return scope;
@@ -430,43 +393,49 @@
     } else if (!isEditableEl(el)) {
       return { ok: false, mutated: false, error: "invalid_input", message: "Target element is not editable." };
     }
-    const clsBefore = targetClassOf(el), before = resolveNativeActivation(el, null, mode);
+    const before = resolveNativeActivation(el, null, mode);
     if (!before.ok) return { ok: false, mutated: false, error: before.error || "unavailable", message: "Unresolved native activation: " + before.reason };
-    const keyCategory = mode === "press" ? ((key === "Tab" || key === "Shift+Tab" || key === "Escape") ? "nav" : "edit") : "";
-    const checkVal = mode === "fill" || keyCategory === "edit";
-    const preFocusVal = checkVal ? readEditableValue(el) : null;
+    const preFocusVal = mode === "fill" ? readEditableValue(el) : null;
     try { el.focus({ preventScroll: false }); } catch (_) { try { el.focus(); } catch (_) {} }
     await drainMicrotasks();
     if (!el.isConnected || isDisabledEl(el)) return { ok: false, mutated: false, error: "unavailable", message: "Target element changed after focus." };
     if (document.activeElement !== el) return { ok: false, mutated: false, error: "unavailable", message: "Focus did not land on target element." };
-    if (checkVal && readEditableValue(el) !== preFocusVal) return { ok: false, mutated: false, error: "unavailable", message: "Target editable value changed during focus." };
-    if (mode === "press") {
-      if (targetClassOf(el) !== clsBefore) return { ok: false, mutated: false, error: "unavailable", message: "Target control class changed after focus." };
-      const allowedAfter = checkPressAllowlist(el, key);
-      if (!allowedAfter.ok) return { ok: false, mutated: false, error: allowedAfter.error, message: allowedAfter.message };
-    }
+    if (mode === "fill" && readEditableValue(el) !== preFocusVal) return { ok: false, mutated: false, error: "unavailable", message: "Target editable value changed during focus." };
     const after = resolveNativeActivation(el, null, mode);
     if (!after.ok || !fingerprintsEqual(before.fp, after.fp)) return { ok: false, mutated: false, error: (!after.ok && after.error) || "unavailable", message: "Target native activation changed after focus." };
-    if (mode === "press") activeKeyGesture = { handle: payload.handle, el, targetClass: clsBefore, keyCategory, fp: after.fp };
-    else activeFillGesture = { handle: payload.handle, el, preValue: preFocusVal, fp: after.fp };
+    if (mode === "press") {
+      const expectedKey = key === "Shift+Tab" ? "Tab" : key;
+      const expectedShift = key === "Shift+Tab";
+      const obs = {
+        matched: false,
+        wrongTarget: false,
+        fn: (ev) => {
+          if (!ev || !ev.isTrusted || ev.key !== expectedKey || Boolean(ev.shiftKey) !== expectedShift) return;
+          const actual = (typeof ev.composedPath === "function" && ev.composedPath()[0]) || ev.target;
+          if (actual === el) obs.matched = true;
+          else obs.wrongTarget = true;
+        },
+      };
+      window.addEventListener("keydown", obs.fn, true);
+      activeKeyObserver = obs;
+      activeKeyGesture = { handle: payload.handle, el, obs };
+    } else {
+      activeFillGesture = { handle: payload.handle, el, preValue: preFocusVal, fp: after.fp };
+    }
     return { ok: true, value: true };
   }
 
   function verifyKeyAfterDown(payload) {
     const g = activeKeyGesture; activeKeyGesture = null;
+    clearKeyObserver();
     const scope = resolveScope(payload && payload.handle);
     if (!scope.ok) return { ok: true, value: { intact: false, reason: "disconnected" } };
     if (!g || g.handle !== payload.handle || g.el !== scope.node) return { ok: true, value: { intact: false, reason: "key_gesture_lost" } };
     if (!g.el.isConnected) return { ok: true, value: { intact: false, reason: "detached_after_keydown" } };
-    if (g.keyCategory === "nav") {
-      // Browser-side CDP proof (verify_focus_same_document) authoritatively checks cross-frame focus.
-      return { ok: true, value: { intact: true, reason: "", needsDocFocusProof: true } };
-    }
-    if (isDisabledEl(g.el) || document.activeElement !== g.el) return { ok: true, value: { intact: false, reason: "focus_changed_after_keydown" } };
-    if (!isEditableEl(g.el) || targetClassOf(g.el) !== g.targetClass) return { ok: true, value: { intact: false, reason: "editor_changed_after_keydown" } };
-    const cur = resolveNativeActivation(g.el, null, "press");
-    if (!cur.ok || !fingerprintsEqual(g.fp, cur.fp)) return { ok: true, value: { intact: false, reason: "activator_changed_after_keydown" } };
-    return { ok: true, value: { intact: true, reason: "" } };
+    if (!g.obs || g.obs.wrongTarget) return { ok: true, value: { intact: false, reason: "keydown_target_mismatch" } };
+    if (!g.obs.matched) return { ok: true, value: { intact: false, reason: "keydown_target_unverified" } };
+    // Browser-side CDP proof (verify_focus_same_document) authoritatively checks cross-frame focus.
+    return { ok: true, value: { intact: true, reason: "", needsDocFocusProof: true } };
   }
 
   function scrollNode(payload) {
@@ -563,7 +532,7 @@
     if (op === "verifyClick") return verifyClick(payload);
     if (op === "verifyClickAfterPress") return verifyClickAfterPress(payload);
     if (op === "verifyKeyAfterDown") return verifyKeyAfterDown(payload);
-    if (op === "clearGesture") { activeGesture = null; activeKeyGesture = null; activeFillGesture = null; return { ok: true, value: null }; }
+    if (op === "clearGesture") { clearKeyObserver(); activeGesture = null; activeKeyGesture = null; activeFillGesture = null; return { ok: true, value: null }; }
     if (op === "scrollNode") return scrollNode(payload);
     return { ok: false, mutated: false, error: "invalid_input", message: "Unknown DOM runtime op: " + op };
   };

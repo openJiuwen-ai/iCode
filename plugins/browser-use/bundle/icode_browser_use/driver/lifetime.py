@@ -58,6 +58,8 @@ async def shutdown_browser_gracefully(
             cleanup_profile(profile)
         except OSError as exc:
             warnings.append(f"profile_cleanup_failed: {exc}")
+        if Path(profile).exists():
+            warnings.append(f"profile_cleanup_pending: {Path(profile).name}")
     return True, "; ".join(warnings)
 
 
