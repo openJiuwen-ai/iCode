@@ -1,0 +1,44 @@
+plugin_api: 1
+id: icode/brief
+version: 0.2.15-preview.3+0092
+name: Brief
+description: Requirements, evidence, claims and progressive inspection for coding sessions.
+components:
+  extension/brief:
+    path: __init__.py
+    runtime: host
+    uses_model: true
+    exports:
+      tools: [inspect_brief, update_brief_requirements, update_brief, review_brief]
+      contexts: [brief_tools]
+      after_tool_hooks: [stage]
+      observers: [on_user_input, on_tool_result, before_model, after_model]
+      runtime: build
+  shortcut/brief:
+    path: shortcuts/brief.md
+    alias: brief
+    uses:
+      - ref: extension/brief
+        tools: [inspect_brief, update_brief_requirements, update_brief, review_brief]
+  agent/brief-eval:
+    path: agents/brief-eval.yaml
+    default_enabled: false
+bindings:
+  agent/brief-eval:
+    extensions: [{ref: extension/brief}]
+    model: {input: eval_model}
+inputs:
+  eval_model:
+    type: host_ref
+    kind: model
+    description: Existing host model profile for the optional evaluation agent.
+# Brief's internal adapter registry. The host only loads the component above.
+x-brief-integration:
+  extension_points:
+    tools: tools/brief.yaml
+    hooks: hooks/brief.yaml
+    contexts: contexts/brief.yaml
+    runtime: runtime/brief.yaml
+    model: model/brief.yaml
+    ui: ui/brief.yaml
+  requires_host_wiring: [runtime, ui]

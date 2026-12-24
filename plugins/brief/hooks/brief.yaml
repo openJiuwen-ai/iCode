@@ -1,0 +1,14 @@
+# Read by the manifest-driven entry (scripts/brief). The released iCode loads the plugin root
+# __init__.py, which registers its own hooks (stage, offer, reply, capture) around these functions.
+# Tool hooks. Stage identity and digests only. Optional delivery uses an already queued Brief.
+after_tool:
+  - call: adapters.hooks.tool_calls:observe_execution
+  - call: adapters.hooks.tool_calls:deliver_after_execution
+# Commit verified results once. Maintenance runs before the next model request.
+on_tool_result:
+  call: adapters.hooks.tool_calls:confirm_tool_result
+# Model hooks. Offer the queued Brief before each request; read the finished reply after it.
+before_model:
+  call: adapters.hooks.delivery:before_model
+after_model:
+  call: adapters.hooks.capture:after_model

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="299" viewBox="0 0 880 299" role="img" aria-labelledby="anat-t anat-d" lang="zh-CN">
+<title id="anat-t">简报示例与字段含义</title>
+<desc id="anat-d">左侧为一份简报的节选，右侧逐行说明字段。绿色为目标，包括任务目标、要求和约束。蓝色为依据，包括结论和证据。</desc>
+<style>
+.anat text{font-family:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#171210}.anat .cap{font-size:13px;font-weight:600;fill:#5C534E}.anat .m{font-family:ui-monospace,"SF Mono",Menlo,Consolas,"PingFang SC","Microsoft YaHei",monospace;font-size:13px}.anat .b{font-size:15px;font-weight:700;fill:#fff}.anat .n{font-size:14px;font-weight:700}.anat .s{font-size:13px;fill:#4A423E}
+</style>
+<g class="anat">
+<rect width="880" height="299" fill="#fff"/><text x="66" y="22" class="cap">简报示例（节选）</text><text x="548" y="22" class="cap">字段含义</text>
+<rect x="0" y="34" width="880" height="168" rx="6" fill="#EEF6F1"/><path d="M6 34H50V202H6A6 6 0 0 1 0 196V40A6 6 0 0 1 6 34Z" fill="#1F7A5C"/>
+<text x="25" y="123" class="b" text-anchor="middle">目标</text>
+<text x="66" y="56" class="m">Goal: 将分页改为每页 20 条。</text>
+<text x="548" y="56" class="n" style="fill:#1F7A5C">任务目标</text>
+<text x="618" y="56" class="s">概括整个任务</text>
+<path d="M66 69H866" stroke="#1F7A5C" stroke-opacity=".28"/>
+<text x="66" y="91" class="m">Requirements:</text>
+<text x="82" y="112" class="m">R1: 每页返回 20 条。</text>
+<text x="82" y="133" class="m">R2: 原有测试全部通过。 (C-001)</text>
+<text x="548" y="91" class="n" style="fill:#1F7A5C">要求 R</text>
+<text x="618" y="91" class="s">应达到的结果</text>
+<text x="618" y="133" class="s">括号内为关联的结论编号</text>
+<path d="M66 146H866" stroke="#1F7A5C" stroke-opacity=".28"/>
+<text x="66" y="168" class="m">Constraints:</text>
+<text x="82" y="189" class="m">K1: 不改变公开接口。</text>
+<text x="548" y="168" class="n" style="fill:#1F7A5C">约束 K</text>
+<text x="618" y="168" class="s">执行过程中必须遵守的条件</text>
+<rect x="0" y="208" width="880" height="91" rx="6" fill="#EDF4F8"/><path d="M6 208H50V299H6A6 6 0 0 1 0 293V214A6 6 0 0 1 6 208Z" fill="#0C6F97"/>
+<text x="25" y="258" class="b" text-anchor="middle">依据</text>
+<text x="66" y="230" class="m">Claims (1 total, 1 active, 1 shown):</text>
+<text x="66" y="251" class="m">- C-001 [grounding=repo-test] 原有分页测试全部通过。 (E-003)</text>
+<text x="548" y="230" class="n" style="fill:#0C6F97">结论 C</text>
+<text x="618" y="230" class="s">后续步骤所依据的事实与决定</text>
+<text x="618" y="251" class="s">方括号内为依据类型，括号内为证据</text>
+<path d="M66 264H866" stroke="#0C6F97" stroke-opacity=".28"/>
+<text x="66" y="286" class="m">Evidence recorded: E-003</text>
+<text x="548" y="286" class="n" style="fill:#0C6F97">证据 E</text>
+<text x="618" y="286" class="s">操作及其结果，此处为最新编号</text>
+</g></svg>

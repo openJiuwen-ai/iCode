@@ -1,0 +1,20 @@
+# Tool point: the tools the main-session model can call, in this order.
+# Both entries register exactly these: the plugin root __init__.py takes them from the manifest-driven entry.
+# call: module:function under extensions/brief/ (the second layer, adapters/).
+tools:
+  inspect_brief:
+    call: adapters.tools:inspect_brief
+    requires_approval: false
+    max_result_tokens: 0
+  update_brief_requirements:
+    call: adapters.tools:update_brief_requirements
+    requires_approval: false
+    max_result_tokens: 0
+  update_brief:
+    call: adapters.tools:update_brief
+    requires_approval: false
+    max_result_tokens: 0
+  review_brief:
+    call: adapters.tools:review_brief
+    requires_approval: false
+    max_result_tokens: 0

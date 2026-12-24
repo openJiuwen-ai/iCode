@@ -1,0 +1,6 @@
+# Read by the manifest-driven entry (scripts/brief). The released iCode loads the plugin root
+# __init__.py, which registers its own brief_tools context around these functions.
+# Context point: text iCode asks for at the start of each turn.
+contexts:
+  brief_tools:
+    call: adapters.context:brief_tools

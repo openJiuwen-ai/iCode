@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="520" viewBox="0 0 1000 520" role="img" aria-labelledby="wf-t wf-d" lang="zh-CN">
+<title id="wf-t">Brief 的工作流程</title>
+<desc id="wf-d">用户原话提取为要求，工具结果记录为证据，智能体回复单独保存。证据和回复整理为结论，要求和结论生成简报，简报在下一次请求模型前投递给智能体。</desc>
+<style>
+.wf text{font-family:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#15202f}.wf .l{font-size:14px;font-weight:600;fill:#586577}.wf .a{fill:#1d4cd0}.wf .h{font-size:16.5px;font-weight:600}.wf .i{font-size:14px}.wf .s{font-size:13px;fill:#586577}.wf .c{font-family:ui-monospace,"SF Mono",Menlo,Consolas,"PingFang SC","Microsoft YaHei",monospace;font-size:12px;fill:#586577}.wf .id{font-family:ui-monospace,"SF Mono",Menlo,Consolas,"PingFang SC","Microsoft YaHei",monospace;font-size:13px;font-weight:700}.wf .g{fill:#17713f}.wf .w{fill:#fff;font-size:13px;font-weight:700}.wf .node{fill:#fff;stroke:#8995a5;stroke-width:1.2}.wf .main{fill:#fff;stroke:#1d4cd0;stroke-width:2}.wf .in{fill:#fff;stroke:#c9d3ea}.wf .int{fill:#fffaf0;stroke:#a86a00;stroke-width:1.4;stroke-dasharray:6 4}.wf .ln{fill:none;stroke:#15202f;stroke-width:1.4}.wf .fl{fill:none;stroke:#1d4cd0;stroke-width:2}.wf .dl{fill:none;stroke:#a86a00;stroke-width:1.6;stroke-dasharray:6 4}
+</style>
+<g class="wf">
+<defs><marker id="wfb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1d4cd0"/></marker><marker id="wfk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#15202f"/></marker><marker id="wfo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#a86a00"/></marker></defs>
+<rect x="0" y="0" width="1000" height="520" fill="#f4f6f9" rx="12"/>
+<rect x="10" y="10" width="980" height="138" rx="10" fill="#fff" stroke="#d6dce5"/>
+<text x="28" y="36" class="l">iCode：智能体执行任务</text>
+<rect x="10" y="192" width="980" height="318" rx="10" fill="#e5ebfb"/>
+<text x="130" y="221" class="l a">Brief：同步记录</text>
+<rect class="node" x="28" y="50" width="172" height="76" rx="8"/>
+<text x="114" y="82" class="h" text-anchor="middle">用户</text>
+<text x="114" y="106" class="s" text-anchor="middle">提出任务和要求</text>
+<rect class="node" x="290" y="50" width="250" height="76" rx="8"/>
+<text x="415" y="82" class="h" text-anchor="middle">智能体</text>
+<text x="415" y="106" class="s" text-anchor="middle">决定后续操作</text>
+<rect class="node" x="690" y="50" width="282" height="76" rx="8"/>
+<text x="831" y="82" class="h" text-anchor="middle">工具</text>
+<text x="831" y="106" class="s" text-anchor="middle">读取文件 · 修改代码 · 运行测试</text>
+<path class="ln" d="M200 88H287" marker-end="url(#wfk)"/>
+<text x="244" y="80" class="s" text-anchor="middle">任务</text>
+<path class="ln" d="M540 76H687" marker-end="url(#wfk)"/>
+<text x="614" y="68" class="s" text-anchor="middle">调用</text>
+<path class="ln" d="M690 100H543" marker-end="url(#wfk)"/>
+<text x="616" y="119" class="s" text-anchor="middle">结果</text>
+<rect class="node" x="28" y="238" width="162" height="196" rx="8"/>
+<text x="44" y="266" class="h">要求</text>
+<text x="44" y="298" class="i"><tspan class="id">R1</tspan> 每页 20 条</text>
+<text x="44" y="324" class="i"><tspan class="id">R2</tspan> 原有测试通过</text>
+<rect class="main" x="230" y="238" width="176" height="196" rx="8"/>
+<text x="246" y="266" class="h">简报</text>
+<text x="246" y="298" class="i"><tspan class="id">R1</tspan> 每页 20 条</text>
+<text x="246" y="324" class="i"><tspan class="id">R2</tspan> 原有测试通过</text>
+<text x="270" y="345" class="s">关联 C-001</text>
+<text x="246" y="376" class="i"><tspan class="id">C-001</tspan> 原有测试</text>
+<text x="246" y="398" class="i">全部通过</text>
+<text x="246" y="420" class="s">依据 E-003</text>
+<rect class="node" x="436" y="238" width="146" height="196" rx="8"/>
+<text x="452" y="266" class="h">智能体回复</text>
+<text x="452" y="298" class="i">“分页已改好，</text>
+<text x="452" y="320" class="i">测试会通过”</text>
+<text x="452" y="356" class="s">智能体的陈述，</text>
+<text x="452" y="378" class="s">与证据分开保存</text>
+<rect class="node" x="616" y="238" width="162" height="196" rx="8"/>
+<text x="632" y="266" class="h">结论</text>
+<text x="632" y="298" class="i"><tspan class="id">C-001</tspan> 原有测试</text>
+<text x="632" y="320" class="i">全部通过</text>
+<text x="632" y="350" class="s">依据 E-003</text>
+<text x="632" y="371" class="s">关联 R2</text>
+<rect class="node" x="812" y="238" width="160" height="196" rx="8"/>
+<text x="828" y="266" class="h">证据</text>
+<text x="828" y="298" class="i"><tspan class="id">E-001</tspan> 读取代码</text>
+<text x="828" y="324" class="i"><tspan class="id">E-002</tspan> 修改代码</text>
+<text x="828" y="350" class="i"><tspan class="id">E-003</tspan> 测试通过</text>
+<path class="fl" d="M110 126V235" marker-end="url(#wfb)"/><path class="fl" d="M892 126V235" marker-end="url(#wfb)"/><path class="fl" d="M509 126V235" marker-end="url(#wfb)"/><path class="fl" d="M330 238V129" marker-end="url(#wfb)"/>
+<path class="fl" d="M582 412H613" marker-end="url(#wfb)"/><path class="fl" d="M812 412H781" marker-end="url(#wfb)"/><path class="fl" d="M190 412H227" marker-end="url(#wfb)"/><path class="fl" d="M697 434V476H318V437" marker-end="url(#wfb)"/>
+<circle cx="110" cy="170" r="13" fill="#1d4cd0"/><text x="110" y="175" class="w" text-anchor="middle">1</text>
+<text x="132" y="175" class="s">提取要求</text>
+<circle cx="892" cy="170" r="13" fill="#1d4cd0"/><text x="892" y="175" class="w" text-anchor="middle">2</text>
+<text x="870" y="175" class="s" text-anchor="end">记录证据</text>
+<circle cx="509" cy="170" r="13" fill="#1d4cd0"/><text x="509" y="175" class="w" text-anchor="middle">3</text>
+<text x="531" y="175" class="s">保存回复</text>
+<circle cx="330" cy="170" r="13" fill="#1d4cd0"/><text x="330" y="175" class="w" text-anchor="middle">6</text>
+<text x="352" y="175" class="s">请求模型前投递</text>
+<circle cx="599" cy="386" r="13" fill="#1d4cd0"/><text x="599" y="391" class="w" text-anchor="middle">4</text>
+<circle cx="796" cy="386" r="13" fill="#1d4cd0"/><text x="796" y="391" class="w" text-anchor="middle">4</text>
+<circle cx="209" cy="386" r="13" fill="#1d4cd0"/><text x="209" y="391" class="w" text-anchor="middle">5</text>
+<circle cx="509" cy="476" r="13" fill="#1d4cd0"/><text x="509" y="481" class="w" text-anchor="middle">5</text>
+<text x="531" y="498" class="s">生成简报</text>
+</g></svg>
