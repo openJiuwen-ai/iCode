@@ -13,6 +13,7 @@ import threading
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import create_autospec
 
@@ -640,6 +641,52 @@ async def test_cancelled_launch_checks_hold_capacity_until_reads_finish(bash_too
     assert retry is not None and retry.claim(shell, source)
     await retry.require_launch(shell, source)
     assert retry.issued
+
+
+@pytest.mark.parametrize("action", ["release", "changed", "busy", "cancel"])
+async def test_launch_recheck_final_interval(bash_tool, monkeypatch, action):
+    shell, source = bash_tool.shell, "echo fixture"
+    binding = await prepare_shell(shell, source, ("echo",), ())
+    assert binding is not None and binding.claim(shell, source)
+    slots = threading.BoundedSemaphore(4)
+    for _ in range(4):
+        assert slots.acquire(blocking=False)
+    monkeypatch.setattr(execution, "_LAUNCH_CHECK_SLOTS", slots)
+    snapshot = create_autospec(
+        execution._launch_snapshot, return_value=None if action == "changed" else binding.snapshot
+    )
+    monkeypatch.setattr(execution, "_launch_snapshot", snapshot)
+    now = 0.0
+
+    async def sleep(delay):
+        nonlocal now
+        wake = now + delay
+        assert delay > 0 and wake <= 0.25
+        if now < 0.2475 <= wake:
+            assert now == pytest.approx(0.245)
+            if action == "cancel":
+                raise asyncio.CancelledError
+            if action != "busy":
+                slots.release()
+        now = wake
+
+    clock = SimpleNamespace(time=lambda: now)
+    fake_asyncio = ModuleType("asyncio")
+    fake_asyncio.__dict__.update(vars(asyncio), get_running_loop=lambda: clock, sleep=sleep)
+    monkeypatch.setattr(execution, "asyncio", fake_asyncio)
+    if action == "release":
+        await binding.require_launch(shell, source)
+    else:
+        errors = {
+            "changed": ApprovalInvalidatedError,
+            "busy": execution.LaunchCheckBusyError,
+            "cancel": asyncio.CancelledError,
+        }
+        with pytest.raises(errors[action]):
+            await binding.require_launch(shell, source)
+    assert now == pytest.approx(0.245 if action == "cancel" else 0.25)
+    assert snapshot.call_count == (1 if action in {"release", "changed"} else 0)
+    assert binding.issued == (action == "release")
 
 
 @pytest.mark.parametrize("action", ["release", "changed", "cancel"])
