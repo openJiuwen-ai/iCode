@@ -446,6 +446,8 @@ class RunBroker:
         h_state, h_val = classify_result_field(val, "handle")
         if h_state != "present" or type(h_val) is not int or h_val <= 0:
             raise BrowserError("protocol_error", "DOM 'one' returned invalid handle.")
+        if h_val in self._issued_handles:
+            raise BrowserError("protocol_error", f"DOM 'one' reused previously issued handle {h_val}.")
         self._issued_handles.add(h_val)
         return {"handle": h_val}
 
@@ -469,6 +471,8 @@ class RunBroker:
         handles = val["handles"]
         if not isinstance(handles, list) or not all(type(h) is int and h > 0 for h in handles):
             raise BrowserError("protocol_error", "DOM 'queryAll' returned invalid handles list.")
+        if len(set(handles)) != len(handles) or any(h in self._issued_handles for h in handles):
+            raise BrowserError("protocol_error", "DOM 'queryAll' returned duplicate or reused handle.")
         self._issued_handles.update(handles)
         return {"handles": handles, "total": val["total"], "complete": bool(val["complete"])}
 

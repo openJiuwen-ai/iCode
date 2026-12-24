@@ -24,11 +24,12 @@
     handles: new Map(),
   });
 
+  const STATELESS_OPS = new Set(["tabTitle", "snapshot", "waitCheck"]);
+
   function resetIfNeeded(runId, docEpoch) {
     if (store.runId !== runId || store.docEpoch !== docEpoch) {
       store.runId = runId;
       store.docEpoch = docEpoch;
-      store.nextId = 1;
       store.handles.clear();
     }
   }
@@ -97,25 +98,25 @@
   function detectBoundaries(root) {
     const hasFrames = Boolean(root.querySelector && root.querySelector("iframe, frame"));
     let hasShadowRoots = false;
+    let scanComplete = true;
     try {
       const walker = document.createTreeWalker(
         root === document ? document.documentElement || document : root,
         NodeFilter.SHOW_ELEMENT
       );
-      let visited = 0;
       let cur = walker.currentNode;
-      while (cur && visited < 2000) {
+      while (cur) {
         if (cur.shadowRoot) {
           hasShadowRoots = true;
           break;
         }
         cur = walker.nextNode();
-        visited += 1;
       }
     } catch (_) {
       hasShadowRoots = false;
+      scanComplete = false;
     }
-    return { hasFrames, hasShadowRoots };
+    return { hasFrames, hasShadowRoots, scanComplete };
   }
 
   function clampInt(raw, defaultVal, minVal, maxVal) {
@@ -130,8 +131,9 @@
     const tag = el.tagName ? el.tagName.toLowerCase() : "";
     if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") return false;
     try {
+      if (typeof el.checkVisibility === "function" && !el.checkVisibility()) return false;
       const st = getComputedStyle(el);
-      if (st.display === "none" || st.visibility === "hidden") return false;
+      if (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse") return false;
     } catch (_) {}
     return true;
   }
@@ -187,7 +189,7 @@
       } else {
         rawText = String(el.textContent || "").trim().slice(0, MAX_TEXT_LEN);
       }
-      const disabled = Boolean(el.disabled || el.getAttribute("aria-disabled") === "true");
+      const disabled = globalThis.__icodeV3Internal.isDisabledEl(el);
       const type = (el.getAttribute("type") || "").toLowerCase();
       const checked = (tag === "input" && (type === "checkbox" || type === "radio")) ? Boolean(el.checked) : null;
       items.push({
@@ -207,7 +209,7 @@
       value: {
         url: String(location.href || ""),
         title: String(document.title || ""),
-        complete: eligible <= limit,
+        complete: bounds.scanComplete && eligible <= limit,
         hasFrames: bounds.hasFrames,
         hasShadowRoots: bounds.hasShadowRoots,
         items,
@@ -383,7 +385,11 @@
     resolveScope,
     isSensitiveInput,
     isOptionEffectivelyDisabled,
-    isDisabledEl: () => true,
+    isDisabledEl: (el) => {
+      if (!el || el.nodeType !== 1) return true;
+      if (el.disabled === true || String(el.getAttribute("aria-disabled") || "").toLowerCase() === "true") return true;
+      return Boolean(el.matches && el.matches(":disabled"));
+    },
     isEditableEl: () => false,
   };
 
@@ -391,8 +397,10 @@
     if (!req || typeof req !== "object") {
       return { ok: false, error: "protocol_error", message: "Invalid DOM runtime request." };
     }
-    resetIfNeeded(String(req.runId || ""), Number(req.docEpoch || 0));
     const op = String(req.op || "");
+    if (!STATELESS_OPS.has(op)) {
+      resetIfNeeded(String(req.runId || ""), Number(req.docEpoch || 0));
+    }
     const payload = req.payload || {};
     if (op === "tabTitle") return { ok: true, value: String(document.title || "") };
     if (op === "snapshot") return snapshot(payload);

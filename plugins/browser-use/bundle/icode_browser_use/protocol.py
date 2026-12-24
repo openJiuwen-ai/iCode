@@ -121,6 +121,7 @@ class BrowserStateCache:
     unknown_actions: tuple[ActionRecord, ...] = ()
     cleanup_warning: str = ""
     running: bool = False
+    close_unconfirmed: bool = False
 
 
 class BrowserDriver(Protocol):

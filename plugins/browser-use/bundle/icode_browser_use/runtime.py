@@ -129,12 +129,13 @@ class BrowserRegistry:
         unresolved = slot.ledger.unresolved()
         inst = slot.current
         if inst is None or inst.state not in {"STARTING", "READY"} or not inst.driver.is_open:
-            if unresolved or slot.cleanup_warning:
+            if unresolved or slot.cleanup_warning or slot.blocked_unclosed:
                 return BrowserStateCache(
                     open_tabs=(),
                     unknown_actions=unresolved,
                     cleanup_warning=slot.cleanup_warning,
                     running=False,
+                    close_unconfirmed=slot.blocked_unclosed,
                 )
             return None
         cache = inst.driver.peek_state()
@@ -146,6 +147,7 @@ class BrowserRegistry:
             unknown_actions=merged_unknowns,
             cleanup_warning=warning,
             running=slot.running,
+            close_unconfirmed=slot.blocked_unclosed,
         )
 
     async def run[T](
@@ -237,17 +239,18 @@ class BrowserRegistry:
         if cancelled is not None:
             raise cancelled
 
-    async def close(self, key: OwnerKey) -> None:
+    async def close(self, key: OwnerKey) -> tuple[bool, str]:
         slot = self._slots.get(key)
         if slot is None:
-            return
+            return True, ""
         slot.close_epoch += 1
         async with slot.lock:
             inst = slot.current
             if inst is None:
-                return
+                return not slot.blocked_unclosed, slot.cleanup_warning
             inst.state = "CLOSING"
             await self._force_close(slot, inst)
+            return not slot.blocked_unclosed, slot.cleanup_warning
 
     def terminate_all_sync(self) -> None:
         for slot in list(self._slots.values()):

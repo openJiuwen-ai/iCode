@@ -74,7 +74,7 @@ async def test_browser_bundle_round_trip(tmp_path: Path) -> None:
         try:
             with current_extension_scope.set(scope):
                 context = parts.contexts[0].turn_context("check")
-                assert context.settings == {"inline_screenshots": False}
+                assert context.settings == {}
                 assert context.binding_id == item.binding
                 assert context.inputs["helper"] == str(helper.resolve())
                 closed = json.loads(await tools["browser_close"].invoke(arguments={}, skip_parsing=True))

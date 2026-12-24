@@ -199,6 +199,8 @@ def render_state_cache(cache: BrowserStateCache | None) -> str:
         ]
         for tab in cache.open_tabs[:12]:
             lines.append(f"- {tab.tab_id}: {sanitize_url(tab.url)} — {redact_text(tab.title, max_chars=80)}")
+    elif cache.close_unconfirmed:
+        lines = ["Browser state (cached): close unconfirmed (previous browser exit pending confirmation)."]
     else:
         lines = ["Browser state (cached): idle (no open browser)."]
     if cache.pending_dialog:

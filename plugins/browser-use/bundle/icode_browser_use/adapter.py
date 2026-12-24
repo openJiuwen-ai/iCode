@@ -175,8 +175,11 @@ async def browser_close(ctx: ToolContext) -> str:
     reg = _active_registry(ctx)
     try:
         owner = _resolve_owner(ctx, reg)
-        await reg.close(owner.key)
-        return json.dumps({"closed": True, "quota_active": reg.active_quota_count}, ensure_ascii=False)
+        closed, warning = await reg.close(owner.key)
+        payload: dict[str, object] = {"closed": closed, "quota_active": reg.active_quota_count}
+        if not closed:
+            payload["cleanup_warning"] = warning or "Unconfirmed browser exit; quota retained."
+        return json.dumps(payload, ensure_ascii=False)
     except BrowserError as exc:
         raise ToolError(
             sanitize_error(exc.code, exc.message, cleanup_warning=exc.cleanup_warning), code=exc.code

@@ -480,7 +480,7 @@ class InputDispatcher:
                         await verify_focus_same_document(
                             client, tab, expected_doc_epoch=doc_epoch, timeout_s=min(2.0, timeout_s)
                         )
-                        if canonical_key in {"Tab", "Shift+Tab"}
+                        if canonical_key in {"Tab", "Shift+Tab", "Escape"}
                         else None
                     )
                     intact, post_reason = (True, "") if fp is None else (fp.ok, "" if fp.ok else fp.reason)

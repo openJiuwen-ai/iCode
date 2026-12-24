@@ -4,7 +4,7 @@
 
 Invoked ONLY when the classified native action genuinely depends on a non-reserved
 named target (native submitter or HTML link) or same-document focus progression
-(``Tab`` / ``Shift+Tab``). Never exposes cross-frame reads or raw CDP to model JS.
+(``Tab`` / ``Shift+Tab`` / ``Escape``). Never exposes cross-frame reads or raw CDP to model JS.
 """
 
 from __future__ import annotations
