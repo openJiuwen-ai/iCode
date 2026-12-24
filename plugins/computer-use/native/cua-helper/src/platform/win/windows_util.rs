@@ -41,9 +41,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTGROWBOX, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HTCLIENT, HTHSCROLL, HTVSCROLL,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
     SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
     SMTO_NORMAL, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow,
     ShowWindowAsync, WM_CLOSE, WM_NCHITTEST, WindowFromPoint,
@@ -446,41 +445,31 @@ pub fn window_info_at_point(x: i32, y: i32) -> Option<WindowInfo> {
     }
 }
 
-fn is_window_chrome_drag_hit(hit: isize) -> bool {
-    matches!(
-        hit as u32,
-        HTCAPTION
-            | HTGROWBOX
-            | HTLEFT
-            | HTRIGHT
-            | HTTOP
-            | HTTOPLEFT
-            | HTTOPRIGHT
-            | HTBOTTOM
-            | HTBOTTOMLEFT
-            | HTBOTTOMRIGHT
-    )
+/// Only client content and standard in-window scrollbars may start a drag.
+fn is_allowed_drag_start_hit(hit: isize) -> bool {
+    hit == HTCLIENT as isize || hit == HTHSCROLL as isize || hit == HTVSCROLL as isize
 }
 
 const CHROME_HITTEST_TIMEOUT_MS: u32 = 200;
 
-fn evaluate_chrome_drag_hit(hit: Option<isize>) -> Result<(), HelperError> {
+pub(super) fn evaluate_chrome_drag_hit(hit: Option<isize>) -> Result<(), HelperError> {
     match hit {
         None => Err(HelperError::new(
             "blocked",
             "Cannot verify drag start region (window chrome hit-test failed or timed out; fail-closed).",
         )),
-        Some(code) if is_window_chrome_drag_hit(code) => Err(HelperError::new(
+        Some(code) if is_allowed_drag_start_hit(code) => Ok(()),
+        Some(_) => Err(HelperError::new(
             "blocked",
-            "Drag supports in-window content only; moving or resizing windows by title bar or border is not supported. Use computer_app for window state.",
+            "Drag supports in-window content only (client area or scrollbars); window chrome, buttons, and non-client regions are not supported. Use computer_app for window state.",
         )),
-        Some(_) => Ok(()),
     }
 }
 
-/// Reject drags starting on identifiable Win32 window chrome (title bar or resize borders)
-/// before pressing, failing closed on coordinate overflow or unresponsive hit-test.
-/// Scope boundary: covers standard Win32 non-client chrome on the target top-level window;
+/// Allow drags only when Win32 `WM_NCHITTEST` explicitly confirms client content (`HTCLIENT`)
+/// or standard in-window scrollbars (`HTHSCROLL`/`HTVSCROLL`), failing closed on coordinate
+/// overflow, unresponsive hit-test, or any non-client/chrome/button hit.
+/// Scope boundary: covers standard Win32 non-client hit-testing on the target top-level window;
 /// client-drawn custom title bars and post-press races remain guarded by mid-drag frame geometry checks.
 pub fn reject_window_chrome_drag(hwnd: HWND, x: i32, y: i32) -> Result<(), HelperError> {
     let (Ok(xi), Ok(yi)) = (i16::try_from(x), i16::try_from(y)) else {
@@ -2033,17 +2022,36 @@ mod tests {
     #[test]
     fn reject_window_chrome_drag_blocks_titlebar_and_borders_and_allows_client() {
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, HTCLIENT, HTCLOSE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+            CreateWindowExW, DestroyWindow, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTGROWBOX,
+            HTHSCROLL, HTMAXBUTTON, HTMINBUTTON, HTNOWHERE, HTRIGHT, HTVSCROLL, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
         };
         use windows::core::w;
 
-        assert!(is_window_chrome_drag_hit(HTCAPTION as isize));
-        assert!(is_window_chrome_drag_hit(HTRIGHT as isize));
-        assert!(is_window_chrome_drag_hit(HTBOTTOMRIGHT as isize));
-        assert!(is_window_chrome_drag_hit(HTGROWBOX as isize));
-        assert!(!is_window_chrome_drag_hit(HTCLIENT as isize));
-        assert!(!is_window_chrome_drag_hit(HTCLOSE as isize));
+        // Explicit allowlist: only client content and standard in-window scrollbars pass.
+        assert!(is_allowed_drag_start_hit(HTCLIENT as isize));
+        assert!(is_allowed_drag_start_hit(HTHSCROLL as isize));
+        assert!(is_allowed_drag_start_hit(HTVSCROLL as isize));
+
+        // Window chrome, caption buttons, outside/nowhere, and error codes are all rejected.
+        for rejected in [
+            HTCAPTION as isize,
+            HTRIGHT as isize,
+            HTBOTTOMRIGHT as isize,
+            HTGROWBOX as isize,
+            HTCLOSE as isize,
+            HTMAXBUTTON as isize,
+            HTMINBUTTON as isize,
+            HTNOWHERE as isize,
+            -1,
+            -2,
+        ] {
+            assert!(!is_allowed_drag_start_hit(rejected));
+            assert_eq!(
+                evaluate_chrome_drag_hit(Some(rejected)).unwrap_err().code,
+                "blocked"
+            );
+        }
 
         unsafe {
             let hwnd = CreateWindowExW(
@@ -2092,15 +2100,11 @@ mod tests {
             assert_eq!(dead_err.code, "blocked");
         }
 
-        // Pure helper coverage for timeout/failure vs client vs chrome.
+        // Pure helper coverage for timeout/failure vs allowed client/scrollbars vs chrome/buttons.
         assert_eq!(evaluate_chrome_drag_hit(None).unwrap_err().code, "blocked");
-        assert_eq!(
-            evaluate_chrome_drag_hit(Some(HTCAPTION as isize))
-                .unwrap_err()
-                .code,
-            "blocked"
-        );
         evaluate_chrome_drag_hit(Some(HTCLIENT as isize)).unwrap();
+        evaluate_chrome_drag_hit(Some(HTHSCROLL as isize)).unwrap();
+        evaluate_chrome_drag_hit(Some(HTVSCROLL as isize)).unwrap();
     }
 
     #[test]

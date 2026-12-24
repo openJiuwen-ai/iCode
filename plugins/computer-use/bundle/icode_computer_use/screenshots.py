@@ -22,13 +22,15 @@ _STALE_PART_SECONDS = 600.0
 
 
 class _DirLockEntry:
-    """Weak-referenceable per-directory lock + monotonic timestamp; guarantees lock uniqueness while in use."""
+    """Weak-referenceable per-directory lock + monotonic counter + pending publish set."""
 
-    __slots__ = ("__weakref__", "last_commit_ns", "lock")
+    __slots__ = ("__weakref__", "last_commit_ns", "lock", "pending", "seeded")
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.last_commit_ns = 0
+        self.pending: set[str] = set()
+        self.seeded = False
 
 
 _LOCKS_GUARD = threading.Lock()
@@ -58,22 +60,47 @@ def _fill(staged: Path, data: bytes) -> None:
 class _SaveState:
     """Coordinates publish rollback and post-commit pruning under ``_DirLockEntry.lock``."""
 
-    __slots__ = ("commit_ns", "prune_started", "published")
+    __slots__ = ("committed", "published")
 
     def __init__(self) -> None:
         self.published: Path | None = None
-        self.commit_ns = 0
-        self.prune_started = False
+        self.committed = False
 
 
-def _prune_locked(directory: Path, keep: int, *, protect: Path | None = None) -> None:
+def _seed_commit_ns_locked(directory: Path, entry: _DirLockEntry) -> None:
+    """Recover the highest existing screenshot sequence on first use so clock rollbacks stay monotonic."""
+    if entry.seeded:
+        return
+    max_ns = entry.last_commit_ns
+    with contextlib.suppress(OSError):
+        for item in directory.iterdir():
+            name = item.name
+            if not name.startswith("cua-shot-"):
+                continue
+            parts = name.split("-", 3)
+            if len(parts) >= 3 and parts[2].isdigit():
+                max_ns = max(max_ns, int(parts[2]))
+    entry.last_commit_ns = max_ns
+    entry.seeded = True
+
+
+def _prune_locked(
+    directory: Path,
+    keep: int,
+    *,
+    protect: Path | None = None,
+    ignore: set[str] | None = None,
+) -> None:
     now = time.time()
     shots: list[Path] = []
     protected_name = protect.name if protect is not None else None
+    ignored = ignore or set()
     protected_present = False
     with contextlib.suppress(OSError):
         for entry in directory.iterdir():
             if entry.name.startswith("cua-shot-"):
+                if entry.name in ignored:
+                    continue
                 if entry.name == protected_name:
                     protected_present = True
                 else:
@@ -106,19 +133,20 @@ def _write_and_publish(
         with entry.lock:
             if abandoned.is_set():
                 return None
+            _seed_commit_ns_locked(directory, entry)
             commit_ns = max(time.time_ns(), entry.last_commit_ns + 1)
             entry.last_commit_ns = commit_ns
             final = directory / f"cua-shot-{commit_ns:020d}-{secrets.token_hex(3)}.{ext}"
             os.replace(staged, final)
             state.published = final
-            state.commit_ns = commit_ns
+            entry.pending.add(final.name)
             return final.resolve()
     finally:
         with contextlib.suppress(OSError):
             staged.unlink(missing_ok=True)
 
 
-def _prune_if_committed(
+def _commit_and_prune(
     directory: Path,
     keep: int,
     abandoned: threading.Event,
@@ -126,22 +154,26 @@ def _prune_if_committed(
     entry: _DirLockEntry,
 ) -> None:
     with entry.lock:
-        if abandoned.is_set() or state.published is None or entry.last_commit_ns != state.commit_ns:
+        if abandoned.is_set() or state.published is None:
             return
-        # Once pruning begins under entry.lock, rollback must no longer remove state.published.
-        state.prune_started = True
-        _prune_locked(directory, keep, protect=state.published)
+        # Transition from pending to committed under entry.lock: rollback will no longer remove this file,
+        # and retention counts only committed screenshots (ignoring any concurrent pending publishes).
+        entry.pending.discard(state.published.name)
+        state.committed = True
+        if keep > 0:
+            _prune_locked(directory, keep, protect=state.published, ignore=entry.pending)
 
 
 def _rollback_if_published(state: _SaveState, entry: _DirLockEntry) -> None:
     with entry.lock:
-        if state.prune_started:
+        if state.committed:
             return
         target = state.published
         state.published = None
-    if target is not None:
-        with contextlib.suppress(OSError):
-            target.unlink(missing_ok=True)
+        if target is not None:
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)
+            entry.pending.discard(target.name)
 
 
 async def save_screenshot(directory: Path, shot: ScreenshotOutcome, *, keep: int = 0) -> Path:
@@ -167,18 +199,15 @@ async def save_screenshot(directory: Path, shot: ScreenshotOutcome, *, keep: int
         raise
     if final is None:
         raise RuntimeError("Screenshot write ended without publishing a file.")
-    if keep > 0:
-        prune_job = asyncio.ensure_future(
-            asyncio.to_thread(_prune_if_committed, directory, keep, abandoned, state, entry)
-        )
-        prune_job.add_done_callback(_consume_task_exception)
-        try:
-            await asyncio.shield(prune_job)
-        except asyncio.CancelledError:
-            abandoned.set()
-            cleanup = asyncio.ensure_future(_wait_and_rollback(prune_job, state, entry))
-            cleanup.add_done_callback(_consume_task_exception)
-            raise
+    commit_job = asyncio.ensure_future(asyncio.to_thread(_commit_and_prune, directory, keep, abandoned, state, entry))
+    commit_job.add_done_callback(_consume_task_exception)
+    try:
+        await asyncio.shield(commit_job)
+    except asyncio.CancelledError:
+        abandoned.set()
+        cleanup = asyncio.ensure_future(_wait_and_rollback(commit_job, state, entry))
+        cleanup.add_done_callback(_consume_task_exception)
+        raise
     return final
 
 

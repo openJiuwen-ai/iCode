@@ -587,3 +587,84 @@ def test_setup_cli_build_uses_cargo_json_executable_and_honors_no_probe(
     rc2 = setup_cli.main(["--build", "--source-dir", str(src_dir), "--install-dir", str(install_dir)])
     assert rc2 == 0
     assert len(probed) == 1
+
+
+def test_build_wheel_derives_and_validates_cross_compiled_platform_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+    import struct
+    import zipfile
+
+    builder_path = Path(__file__).resolve().parents[1] / "scripts" / "build_wheel.py"
+    spec = importlib.util.spec_from_file_location("_test_build_wheel_cross_mod", builder_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    pure_whl = tmp_path / "icode_computer_use-0.1.0-py3-none-any.whl"
+    with zipfile.ZipFile(pure_whl, "w") as zf:
+        zf.writestr("icode_computer_use/__init__.py", "# stub\n")
+        zf.writestr(
+            "icode_computer_use-0.1.0.dist-info/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        zf.writestr("icode_computer_use-0.1.0.dist-info/RECORD", "")
+
+    # Simulate an arm64 macOS host cross-compiling an x86_64-apple-darwin Mach-O helper.
+    monkeypatch.setattr(mod.sys, "platform", "darwin")
+    monkeypatch.setattr(mod.platform, "machine", lambda: "arm64")
+    monkeypatch.setenv("CARGO_BUILD_TARGET", "x86_64-apple-darwin")
+
+    macho_x86_64 = struct.pack("<II", 0xFEEDFACF, 0x01000007) + b"\x00" * 56
+    helper_x86 = tmp_path / "target" / "x86_64-apple-darwin" / "release" / "icode-cua-helper"
+    helper_x86.parent.mkdir(parents=True)
+    helper_x86.write_bytes(macho_x86_64)
+
+    bundled = mod.repack_wheel_with_helper(pure_whl, helper_x86, tmp_path / "out-mac")
+    assert bundled.name == "icode_computer_use-0.1.0-py3-none-macosx_11_0_x86_64.whl"
+    with zipfile.ZipFile(bundled, "r") as zf:
+        wheel_meta = zf.read("icode_computer_use-0.1.0.dist-info/WHEEL").decode("utf-8")
+        assert "Tag: py3-none-macosx_11_0_x86_64" in wheel_meta
+        embedded = zf.read("icode_computer_use/bin/icode-cua-helper")
+        assert embedded == macho_x86_64
+        assert struct.unpack_from("<II", embedded, 0) == (0xFEEDFACF, 0x01000007)
+
+    # Explicit mismatched --platform-tag MUST fail closed.
+    with pytest.raises(ValueError, match="does not match"):
+        mod.repack_wheel_with_helper(pure_whl, helper_x86, tmp_path / "out-bad", platform_tag="macosx_11_0_arm64")
+
+    # Explicit --helper binaries must not be rejected by an unrelated CARGO_BUILD_TARGET env var.
+    monkeypatch.setenv("CARGO_BUILD_TARGET", "x86_64-apple-darwin")
+    pe_hdr = bytearray(128)
+    pe_hdr[0:2] = b"MZ"
+    struct.pack_into("<I", pe_hdr, 0x3C, 0x40)
+    pe_hdr[0x40:0x44] = b"PE\x00\x00"
+    struct.pack_into("<H", pe_hdr, 0x44, 0x8664)
+    pe_bin = tmp_path / "helper-win.exe"
+    pe_bin.write_bytes(bytes(pe_hdr))
+    assert mod.resolve_wheel_platform_tag(pe_bin) == "win_amd64"
+    with pytest.raises(ValueError, match="does not match"):
+        mod.resolve_wheel_platform_tag(pe_bin, platform_tag="win_arm64")
+
+    # Unknown target triple passed via target_triple with no recognizable binary header demands --platform-tag.
+    opaque_bin = tmp_path / "opaque-bin"
+    opaque_bin.write_bytes(b"custom-format-bytes")
+    with pytest.raises(ValueError, match="--platform-tag"):
+        mod.resolve_wheel_platform_tag(opaque_bin, target_triple="riscv64gc-unknown-linux-gnu")
+
+    elf_hdr = bytearray(64)
+    elf_hdr[0:4] = b"\x7fELF"
+    elf_hdr[5] = 1  # little-endian
+    struct.pack_into("<H", elf_hdr, 18, 183)  # EM_AARCH64
+    elf_bin = tmp_path / "helper-linux"
+    elf_bin.write_bytes(bytes(elf_hdr))
+    assert mod.resolve_wheel_platform_tag(elf_bin) == "linux_aarch64"
+
+    # Unmappable target / universal Mach-O without --platform-tag must fail and demand explicit tag.
+    fat_macho = struct.pack(">II", 0xCAFEBABE, 2) + b"\x00" * 56
+    fat_bin = tmp_path / "helper-universal"
+    fat_bin.write_bytes(fat_macho)
+    with pytest.raises(ValueError, match="--platform-tag"):
+        mod.resolve_wheel_platform_tag(fat_bin)
+    assert mod.resolve_wheel_platform_tag(fat_bin, platform_tag="macosx_11_0_universal2") == "macosx_11_0_universal2"

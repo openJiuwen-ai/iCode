@@ -332,5 +332,5 @@ Select the iCode model with `--model PROFILE`. Use the same prompt and settings 
 
 - **Windows-only native backend**: macOS and Linux desktop helpers are not implemented in v1.
 - **Non-atomic full-desktop GDI capture**: Windows GDI `BitBlt` cannot atomically freeze window movement between window enumeration and capture; target-window `PrintWindow` capture is preferred whenever working with a specific window.
-- **Rolling screenshot retention**: once a screenshot commit prunes older files beyond `ICODE_CUA_SCREENSHOT_KEEP`, post-publish cancellation deletes the cancelled screenshot without restoring previously pruned history.
+- **Rolling screenshot retention**: cancellations before the commit point roll back the unpublished screenshot without pruning prior history; once a save commits and begins retention pruning under `ICODE_CUA_SCREENSHOT_KEEP`, a late cancellation keeps the newly committed screenshot so retention never drops below the kept newest file.
 - **Vision prerequisite**: until host `ImageResult` lands, multimodal models inspect screenshots via `filesystem.read` (`view_image`).

@@ -820,6 +820,8 @@ fn run_verified_drag(
         verify_point(from)?;
         verify_point(to)?;
         verify_start()?;
+        verify_point(from)?;
+        verify_point(to)?;
         ops.check_destination(from)
     })?;
     before_input(cancel)?;
@@ -2342,4 +2344,79 @@ fn coordinate_drag_verifies_frame_geometry_across_moves_and_before_release() {
     assert_eq!(start_checks.get(), 1);
     assert_eq!(ops_ok.presses, 1);
     assert_eq!(ops_ok.releases, 1);
+
+    // 7. Window shifts right 50 px DURING verify_start() (returning HTCLIENT): re-check before press
+    //    returns stale_ref with 0 presses and 0 releases.
+    let live_during_start = Rc::new(RefCell::new(frame_window.clone()));
+    let mut ops_shift_during_start = StartRecheckOps {
+        hovered: Rc::clone(&hovered),
+        presses: 0,
+        releases: 0,
+    };
+    let err = run_verified_drag(
+        &mut ops_shift_during_start,
+        (200, 150),
+        (280, 150),
+        &cancel,
+        || {
+            *live_during_start.borrow_mut() = make_window(150, 96);
+            super::windows_util::evaluate_chrome_drag_hit(Some(
+                windows::Win32::UI::WindowsAndMessaging::HTCLIENT as isize,
+            ))
+        },
+        |_pt| {
+            super::target::verify(
+                Some(&frame_window),
+                "w:100:2a:17",
+                &live_during_start.borrow(),
+            )
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "stale_ref");
+    assert_eq!(ops_shift_during_start.presses, 0);
+    assert_eq!(ops_shift_during_start.releases, 0);
+
+    // 8. Non-client caption buttons & HTNOWHERE all abort before press with 0 presses;
+    //    HTCLIENT / HTHSCROLL / HTVSCROLL still drag cleanly.
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HTCLIENT, HTCLOSE, HTHSCROLL, HTMAXBUTTON, HTMINBUTTON, HTNOWHERE, HTVSCROLL,
+    };
+    for hit in [HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTNOWHERE] {
+        let mut ops_btn = StartRecheckOps {
+            hovered: Rc::clone(&hovered),
+            presses: 0,
+            releases: 0,
+        };
+        let err = run_verified_drag(
+            &mut ops_btn,
+            (200, 150),
+            (280, 150),
+            &cancel,
+            || super::windows_util::evaluate_chrome_drag_hit(Some(hit as isize)),
+            |_pt| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "blocked");
+        assert_eq!(ops_btn.presses, 0);
+        assert_eq!(ops_btn.releases, 0);
+    }
+    for hit in [HTCLIENT, HTHSCROLL, HTVSCROLL] {
+        let mut ops_allowed = StartRecheckOps {
+            hovered: Rc::clone(&hovered),
+            presses: 0,
+            releases: 0,
+        };
+        run_verified_drag(
+            &mut ops_allowed,
+            (200, 150),
+            (280, 150),
+            &cancel,
+            || super::windows_util::evaluate_chrome_drag_hit(Some(hit as isize)),
+            |_pt| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(ops_allowed.presses, 1);
+        assert_eq!(ops_allowed.releases, 1);
+    }
 }

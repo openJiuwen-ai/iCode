@@ -502,3 +502,161 @@ def test_render_action_outcome_suppresses_contradictory_capture_warning_on_takeo
     assert "[WARNING] human_takeover during capture." in out
     assert "Follow-up screenshot unavailable" not in out
     assert "Inspect the target" not in out
+
+
+async def test_save_screenshot_pending_cancel_and_concurrent_rollback_keep_exact_quota(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shot_a = ScreenshotOutcome(data=b"\x89PNG\r\n\x1a\nA", mime_type="image/png", width=1, height=1)
+    shot_b = ScreenshotOutcome(data=b"\x89PNG\r\n\x1a\nB", mime_type="image/png", width=1, height=1)
+    shot_init = ScreenshotOutcome(data=b"\x89PNG\r\n\x1a\n0", mime_type="image/png", width=1, height=1)
+
+    # Case A: A publishes then cancels, but its background rollback has not yet run when B commits.
+    # B MUST NOT count A toward keep=2, so after A's rollback finishes exactly 2 committed shots remain.
+    dir_a = tmp_path / "pending-rollback-quota"
+    await save_screenshot(dir_a, shot_init, keep=2)
+    await save_screenshot(dir_a, shot_init, keep=2)
+
+    orig_publish = screenshots_mod._write_and_publish
+    orig_rollback = screenshots_mod._rollback_if_published
+    a_published = threading.Event()
+    release_a_publish = threading.Event()
+    a_rollback_entered = threading.Event()
+    release_a_rollback = threading.Event()
+    a_rollback_done = threading.Event()
+
+    def hook_publish(staged, directory, ext, data, abandoned, state, entry):
+        res = orig_publish(staged, directory, ext, data, abandoned, state, entry)
+        if data == shot_a.data:
+            a_published.set()
+            release_a_publish.wait(timeout=5.0)
+        return res
+
+    def hook_rollback(state, entry):
+        a_rollback_entered.set()
+        release_a_rollback.wait(timeout=5.0)
+        try:
+            return orig_rollback(state, entry)
+        finally:
+            a_rollback_done.set()
+
+    monkeypatch.setattr(screenshots_mod, "_write_and_publish", hook_publish)
+    monkeypatch.setattr(screenshots_mod, "_rollback_if_published", hook_rollback)
+
+    task_a = asyncio.create_task(save_screenshot(dir_a, shot_a, keep=2))
+    for _ in range(100):
+        if a_published.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert a_published.is_set()
+    task_a.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task_a
+    release_a_publish.set()
+    for _ in range(100):
+        if a_rollback_entered.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert a_rollback_entered.is_set()
+
+    # While A's rollback is paused (A still on disk in entry.pending), B saves and commits with keep=2.
+    saved_b = await save_screenshot(dir_a, shot_b, keep=2)
+    release_a_rollback.set()
+    for _ in range(100):
+        if a_rollback_done.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert a_rollback_done.is_set()
+    remaining_a = sorted(dir_a.glob("cua-shot-*.png"))
+    assert len(remaining_a) == 2
+    assert saved_b in remaining_a
+
+    # Case B: Concurrent A and B publish with keep=1; A commits while B is pending, then B cancels & rolls back.
+    # A MUST still prune the old shot (ignoring pending B) so exactly 1 shot (A) remains after B rolls back.
+    monkeypatch.setattr(screenshots_mod, "_write_and_publish", orig_publish)
+    monkeypatch.setattr(screenshots_mod, "_rollback_if_published", orig_rollback)
+    dir_b = tmp_path / "concurrent-b-cancels"
+    await save_screenshot(dir_b, shot_init, keep=1)
+
+    b_published = threading.Event()
+    release_b_publish = threading.Event()
+    b_rollback_done = threading.Event()
+    a_published_b = threading.Event()
+    release_a_publish_b = threading.Event()
+
+    def hook_publish_b(staged, directory, ext, data, abandoned, state, entry):
+        res = orig_publish(staged, directory, ext, data, abandoned, state, entry)
+        if data == shot_a.data:
+            a_published_b.set()
+            release_a_publish_b.wait(timeout=5.0)
+        elif data == shot_b.data:
+            b_published.set()
+            release_b_publish.wait(timeout=5.0)
+        return res
+
+    def hook_rollback_b(state, entry):
+        try:
+            return orig_rollback(state, entry)
+        finally:
+            b_rollback_done.set()
+
+    monkeypatch.setattr(screenshots_mod, "_write_and_publish", hook_publish_b)
+    monkeypatch.setattr(screenshots_mod, "_rollback_if_published", hook_rollback_b)
+
+    t_a = asyncio.create_task(save_screenshot(dir_b, shot_a, keep=1))
+    for _ in range(100):
+        if a_published_b.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert a_published_b.is_set()
+
+    t_b = asyncio.create_task(save_screenshot(dir_b, shot_b, keep=1))
+    for _ in range(100):
+        if b_published.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert b_published.is_set()
+
+    # Let A commit while B is still pending, then cancel B.
+    release_a_publish_b.set()
+    saved_a = await t_a
+    t_b.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_b
+    release_b_publish.set()
+    for _ in range(100):
+        if b_rollback_done.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert b_rollback_done.is_set()
+    remaining_b = list(dir_b.glob("cua-shot-*.png"))
+    assert remaining_b == [saved_a]
+    assert saved_a.read_bytes() == shot_a.data
+
+
+async def test_screenshot_clock_rollback_preserves_last_two_delivered_shots_across_gc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+
+    shot_dir = tmp_path / "clock-rollback-seq"
+    times_ns = [
+        10_000_000_000,
+        11_000_000_000,
+        9_000_000_000,
+        9_500_000_000,
+    ]
+    idx = [0]
+    monkeypatch.setattr(screenshots_mod.time, "time_ns", lambda: times_ns[idx[0]])
+
+    delivered: list[Path] = []
+    for i in range(4):
+        idx[0] = i
+        shot = ScreenshotOutcome(data=f"\x89PNG-shot-{i}".encode(), mime_type="image/png", width=1, height=1)
+        delivered.append(await save_screenshot(shot_dir, shot, keep=2))
+        gc.collect()  # Natural weakref eviction between sequential calls (no manual cache clear).
+
+    assert delivered[2].is_file(), "3rd delivered shot after clock rollback must survive 4th save"
+    assert delivered[3].is_file(), "4th delivered shot must survive"
+    remaining = sorted(shot_dir.glob("cua-shot-*.png"))
+    assert set(remaining) == {delivered[2], delivered[3]}

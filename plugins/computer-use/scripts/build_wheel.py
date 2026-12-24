@@ -20,6 +20,7 @@ import os
 import platform
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -52,12 +53,166 @@ def _sha256_b64(data: bytes) -> str:
     return "sha256=" + base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
+_DEFAULT_TAGS: dict[tuple[str, str], str] = {
+    ("win", "x86_64"): "win_amd64",
+    ("win", "arm64"): "win_arm64",
+    ("win", "x86"): "win32",
+    ("macosx", "x86_64"): "macosx_11_0_x86_64",
+    ("macosx", "arm64"): "macosx_11_0_arm64",
+    ("linux", "x86_64"): "linux_x86_64",
+    ("linux", "arm64"): "linux_aarch64",
+    ("linux", "x86"): "linux_i686",
+}
+
+
+def detect_binary_platform(helper_path: Path) -> tuple[str, str] | None:
+    """Inspect PE, Mach-O, or ELF headers to identify ``(os_family, arch)`` of *helper_path*."""
+    try:
+        with helper_path.open("rb") as fh:
+            data = fh.read(4096)
+    except OSError:
+        return None
+    if len(data) >= 64 and data[:2] == b"MZ":
+        pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+        if pe_off + 6 <= len(data) and data[pe_off : pe_off + 4] == b"PE\x00\x00":
+            machine = struct.unpack_from("<H", data, pe_off + 4)[0]
+            arch = {0x8664: "x86_64", 0xAA64: "arm64", 0x014C: "x86"}.get(machine, f"unknown_{machine:#x}")
+            return ("win", arch)
+    if len(data) >= 8:
+        magic = struct.unpack_from("<I", data, 0)[0]
+        if magic in {0xFEEDFACF, 0xFEEDFACE, 0xCFFAEDFE, 0xCEFAEDFE}:
+            endian = "<" if magic in {0xFEEDFACF, 0xFEEDFACE} else ">"
+            cputype = struct.unpack_from(f"{endian}I", data, 4)[0]
+            arch = {0x01000007: "x86_64", 0x0100000C: "arm64", 0x00000007: "x86"}.get(cputype, f"unknown_{cputype:#x}")
+            return ("macosx", arch)
+        if magic in {0xBEBAFECA, 0xCAFEBABE, 0xBFBAFECA, 0xCAFEBABF}:
+            return ("macosx", "universal2")
+    if len(data) >= 20 and data[:4] == b"\x7fELF" and data[5] in (1, 2):
+        endian = "<" if data[5] == 1 else ">"
+        e_machine = struct.unpack_from(f"{endian}H", data, 18)[0]
+        arch = {62: "x86_64", 183: "arm64", 3: "x86"}.get(e_machine, f"unknown_{e_machine}")
+        return ("linux", arch)
+    return None
+
+
+def platform_tag_from_target_triple(triple: str) -> str | None:
+    """Map a standard Rust target triple to its default PEP 425 wheel platform tag."""
+    norm = triple.strip().lower()
+    if not norm:
+        return None
+    parts = norm.split("-")
+    if len(parts) < 3:
+        return None
+    arch_raw = parts[0]
+    arch = {
+        "x86_64": "x86_64",
+        "amd64": "x86_64",
+        "aarch64": "arm64",
+        "arm64": "arm64",
+        "i686": "x86",
+        "i586": "x86",
+    }.get(arch_raw)
+    if arch is None:
+        return None
+    os_part = parts[2]
+    if os_part == "windows":
+        return _DEFAULT_TAGS.get(("win", arch))
+    if os_part == "darwin":
+        return _DEFAULT_TAGS.get(("macosx", arch))
+    if os_part == "linux":
+        return _DEFAULT_TAGS.get(("linux", arch))
+    return None
+
+
+def _parse_platform_tag(tag: str) -> tuple[str, str] | None:
+    norm = tag.strip().lower()
+    if norm == "win_amd64":
+        return ("win", "x86_64")
+    if norm == "win_arm64":
+        return ("win", "arm64")
+    if norm == "win32":
+        return ("win", "x86")
+    if norm.startswith("macosx_"):
+        for suffix, arch in (("_universal2", "universal2"), ("_x86_64", "x86_64"), ("_arm64", "arm64")):
+            if norm.endswith(suffix):
+                return ("macosx", arch)
+        return None
+    if norm.startswith(("linux_", "manylinux", "musllinux")):
+        for suffix, arch in (("_x86_64", "x86_64"), ("_aarch64", "arm64"), ("_i686", "x86")):
+            if norm.endswith(suffix):
+                return ("linux", arch)
+        return None
+    return None
+
+
+def _infer_target_triple_from_path(helper_path: Path) -> str:
+    # Cargo places cross-compiled artifacts at <target_dir>/<triple>/release/<bin>.
+    if helper_path.parent.name == "release" and len(helper_path.parents) >= 2:
+        candidate = helper_path.parents[1].name
+        if platform_tag_from_target_triple(candidate) is not None:
+            return candidate
+    return ""
+
+
+def resolve_wheel_platform_tag(
+    helper_path: Path,
+    *,
+    platform_tag: str = "",
+    target_triple: str = "",
+) -> str:
+    """Derive and validate the PEP 425 platform tag against the actual helper binary and target triple."""
+    bin_plat = detect_binary_platform(helper_path)
+    triple = target_triple.strip() or _infer_target_triple_from_path(helper_path)
+    triple_tag = platform_tag_from_target_triple(triple) if triple else None
+    triple_plat = _parse_platform_tag(triple_tag) if triple_tag else None
+
+    explicit = platform_tag.strip()
+    if explicit:
+        tag_plat = _parse_platform_tag(explicit)
+        if bin_plat is not None and tag_plat is not None and tag_plat != bin_plat:
+            raise ValueError(
+                f"Platform tag {explicit!r} ({tag_plat[0]}/{tag_plat[1]}) does not match helper binary "
+                f"{helper_path.name} ({bin_plat[0]}/{bin_plat[1]})."
+            )
+        if bin_plat is None and triple_plat is not None and tag_plat is not None and tag_plat != triple_plat:
+            raise ValueError(
+                f"Platform tag {explicit!r} ({tag_plat[0]}/{tag_plat[1]}) does not match target triple "
+                f"{triple!r} ({triple_plat[0]}/{triple_plat[1]})."
+            )
+        return explicit
+
+    if bin_plat is not None:
+        if triple_plat is not None and triple_plat != bin_plat:
+            raise ValueError(
+                f"Helper binary {helper_path.name} ({bin_plat[0]}/{bin_plat[1]}) does not match target triple "
+                f"{triple!r} ({triple_plat[0]}/{triple_plat[1]})."
+            )
+        derived = _DEFAULT_TAGS.get(bin_plat)
+        if derived is None:
+            raise ValueError(
+                f"Cannot automatically infer a PEP 425 platform tag for helper binary {helper_path.name} "
+                f"({bin_plat[0]}/{bin_plat[1]}); pass an explicit --platform-tag."
+            )
+        return derived
+
+    if triple:
+        if triple_tag is not None:
+            return triple_tag
+        raise ValueError(
+            f"Cannot automatically infer a PEP 425 platform tag from target {triple!r}; "
+            "pass an explicit --platform-tag."
+        )
+
+    return detect_wheel_platform_tag()
+
+
 def repack_wheel_with_helper(
     pure_wheel: Path,
     helper_path: Path,
     out_dir: Path,
     *,
     platform_tag: str = "",
+    target_triple: str = "",
 ) -> Path:
     """Repack *pure_wheel* into a platform-tagged wheel embedding *helper_path* in ``icode_computer_use/bin/``."""
     if not pure_wheel.is_file():
@@ -65,7 +220,7 @@ def repack_wheel_with_helper(
     if not helper_path.is_file():
         raise FileNotFoundError(f"Helper binary not found: {helper_path}")
 
-    tag = platform_tag.strip() or detect_wheel_platform_tag()
+    tag = resolve_wheel_platform_tag(helper_path, platform_tag=platform_tag, target_triple=target_triple)
     stem = pure_wheel.name.removesuffix(".whl")
     parts = stem.split("-")
     if len(parts) < 5:
@@ -227,7 +382,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         helper = _resolve_helper_path(args.helper, args.build_rust)
-        bundled = repack_wheel_with_helper(pure_wheel, helper, out_dir, platform_tag=args.platform_tag)
+        target_triple = "" if args.helper else os.environ.get("CARGO_BUILD_TARGET", "").strip()
+        bundled = repack_wheel_with_helper(
+            pure_wheel,
+            helper,
+            out_dir,
+            platform_tag=args.platform_tag,
+            target_triple=target_triple,
+        )
         print(f"Built self-contained platform wheel: {bundled} (helper={helper.name})")
         return 0
 
