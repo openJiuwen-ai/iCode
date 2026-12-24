@@ -1,0 +1,14 @@
+# Read by the manifest-driven entry (scripts/brief). The released iCode loads the plugin root
+# __init__.py, which registers its own runtime (start) around these functions.
+# iCode's @extension.runtime opens one runtime per conversation and closes it with the session.
+runtime:
+  call: adapters.session.tool_session:open_runtime
+# Legacy prepare path, for hosts that wire it into their source: main-turn model, Brief delivery and reply capture.
+call: adapters.session:prepare
+delivery:
+  call: adapters.hooks.delivery:BriefDeliveryMiddleware
+capture:
+  call: adapters.hooks.capture:BriefTurnProvider
+host_wiring:
+  proposed_feature: extension.prepare.v1
+  host: Supply the selected model, usage callback and legacy middleware for main turns only; keep the reading guide, optional tool transport and end-of-turn maintenance on the main turn.

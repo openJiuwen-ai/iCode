@@ -1,0 +1,354 @@
+diff --git a/docs/en/reference/tui-slash-commands.md b/docs/en/reference/tui-slash-commands.md
+index 787994fd..fed8cc75 100644
+--- a/docs/en/reference/tui-slash-commands.md
++++ b/docs/en/reference/tui-slash-commands.md
+@@ -28,7 +28,7 @@ ## Command reference
+ 
+ The table below lists all built-in slash commands in iCode.
+ 
+-While the agent is running, most commands appear dimmed in the `/` list and show a warning if you press **Enter**. Only `/btw`, `/copy`, `/diff`, `/approval`, `/models`, `/agents`, `/runtime`, `/usage`, `/help`, and `/man` remain available.
++While the agent is running, most commands appear dimmed in the `/` list and show a warning if you press **Enter**. Only `/btw`, `/copy`, `/diff`, `/approval`, `/models`, `/agents`, `/brief-status`, `/runtime`, `/usage`, `/help`, and `/man` remain available.
+ 
+ Notation:
+ 
+@@ -65,6 +65,7 @@ ## Command reference
+ | `/buddy [command]` | — | Manage your Buddy companion. Only `hatch` is available before hatching. | No argument: press **Space** or **Enter** to list commands.<br>`hatch`: hatch a new companion.<br>`info`: show companion info.<br>`pet`: interact and generate a reply.<br>`mute`: toggle notifications.<br>`name <new-name>`: rename to `new-name`. |
+ | `/agents [target]` | `/agent`<br>`/config` | Open the agent configuration dialog. See [Open the agent configuration window](../guides/configuration/agents.md#open-the-agent-configuration-window). | No argument: press **Space** or **Enter** to list tabs.<br>`target`: open a specific tab (`basic`, `instructions`, `tools`, `sub-agents`, `skills`, `mcp`, `memory`, `compaction`).<br>Aliases: `subagents` -> `sub-agents`, `skill` -> `skills`. |
+ | `/reload` | — | When idle with the theme editor closed, reload settings, agent and model profiles, [hooks](../guides/extensions/hooks.md#apply-edits-with-reload), memory files, skills, [themes](themes.md), and [shortcuts](../guides/extensions/shortcuts.md), and [reconnect MCP servers](../guides/extensions/mcp.md#reconnect-with-reload). | — |
++| `/brief-status` | `/brief status` | Open the read-only Brief dialog for this session. Press **Esc** to return to chat. No message is sent. | — |
+ | `/runtime` | `/details` | Open the "Runtime Details" dialog to inspect the current model profile and model ID, built-in tools by kind, context tools, sub-agent tools, MCP tools by server, prompt shortcuts and skills by source, loaded hooks, and preconfigured memory files. | — |
+ | `/usage` | — | Open the token usage window showing totals, trends, and speed across sessions. See [Check token usage and speed](../guides/daily-use/sessions.md#check-token-usage-and-speed). | — |
+ | `/settings [tab]` | — | Open the settings dialog. See [Configure iCode settings](../guides/configuration/settings.md#settings-dialog). | `tab`: open a specific tab (`general`, `models`, `safety`, `sessions`, `tools`, `notifications`). Omit and press **Space** or **Enter** to list tabs. |
+diff --git a/docs/zh-Hans/reference/tui-slash-commands.md b/docs/zh-Hans/reference/tui-slash-commands.md
+index a9b69d11..679dd7cf 100644
+--- a/docs/zh-Hans/reference/tui-slash-commands.md
++++ b/docs/zh-Hans/reference/tui-slash-commands.md
+@@ -28,7 +28,7 @@ ## 命令参考
+ 
+ 下表列出 iCode 的内置斜杠命令。
+ 
+-智能体运行期间，多数命令在 `/` 列表中呈灰色不可用，按 **Enter** 只会提示无法执行。运行期间仍可用的命令为 `/btw`、`/copy`、`/diff`、`/approval`、`/models`、`/agents`、`/runtime`、`/usage`、`/help` 和 `/man`。
++智能体运行期间，多数命令在 `/` 列表中呈灰色不可用，按 **Enter** 只会提示无法执行。运行期间仍可用的命令为 `/btw`、`/copy`、`/diff`、`/approval`、`/models`、`/agents`、`/brief-status`、`/runtime`、`/usage`、`/help` 和 `/man`。
+ 
+ 表中符号约定：
+ 
+@@ -65,6 +65,7 @@ ## 命令参考
+ | `/buddy [command]` | — | 管理 Buddy 伙伴。孵化前仅可用 `hatch`，孵化后可使用其余子命令。 | 省略参数：按空格键或 **Enter** 显示可用命令。<br>`hatch`：孵化新伙伴。<br>`info`：查看伙伴信息。<br>`pet`：与伙伴互动并生成回复。<br>`mute`：开启或关闭伙伴通知。<br>`name <new-name>`：将伙伴重命名为 `new-name`。 |
+ | `/agents [target]` | `/agent`<br>`/config` | 打开智能体配置窗口。详见[配置智能体](../guides/configuration/agents.md#打开智能体配置窗口)。 | 省略参数：按空格键或 **Enter** 显示可用标签页。<br>`target`：直接打开指定标签页，可选 `basic`、`instructions`、`tools`、`sub-agents`、`skills`、`mcp`、`memory`、`compaction`。<br>参数别名：`subagents` 等同于 `sub-agents`，`skill` 等同于 `skills`。 |
+ | `/reload` | — | 空闲且主题编辑器关闭时，重新读取设置、智能体与模型配置、[钩子](../guides/extensions/hooks.md#用-reload-应用修改)、记忆文件、Skills、[主题](themes.md)及[快捷指令](../guides/extensions/shortcuts.md)，并[重新连接 MCP 服务器](../guides/extensions/mcp.md#用-reload-重新连接)。 | — |
++| `/brief-status` | `/brief status` | 打开当前会话的只读 Brief 状态与历史弹窗。按 **Esc** 返回聊天，不发送消息。 | — |
+ | `/runtime` | `/details` | 打开“运行时详情”窗口，查看当前模型配置与模型 ID、按类别分组的内置工具、上下文管理工具、子智能体工具、按服务器分组的 MCP 工具、按来源分组的快捷指令与 Skills、已加载的钩子及预配置记忆文件。 | — |
+ | `/usage` | — | 打开 token 用量窗口，查看所有会话的合计、趋势与速度。详见[查看 token 用量和速度](../guides/daily-use/sessions.md#查看-token-用量和速度)。 | — |
+ | `/settings [tab]` | — | 打开设置窗口。详见[配置 iCode 设置](../guides/configuration/settings.md#设置窗口)。 | `tab`：直接打开指定标签页，可选 `general`、`models`、`safety`、`sessions`、`tools`、`notifications`；省略时按空格键或 **Enter** 显示列表。 |
+diff --git a/locales/chrys.pot b/locales/chrys.pot
+index 4bfcc75e..fa1d19cf 100644
+--- a/locales/chrys.pot
++++ b/locales/chrys.pot
+@@ -5627,6 +5627,25 @@ msgstr ""
+ msgid "tui.binding.trajectory"
+ msgstr ""
+ 
++#. English: Could not read the Brief for this session.
++#. chrys-meta={"fingerprint":"09715eb5fedab8a6fe991342537de0b633a449dd49cae5a321e3c19f0233ab5f","multiline":false,"placeholders":[]}
++#: src/chrys/app/tui/screens/main/screen.py
++msgid "tui.brief.error"
++msgstr ""
++
++#. English: No Brief is available for this session. Enable Brief and send a
++#. task first.
++#. chrys-meta={"fingerprint":"503a3e426a376c6a962044ad60683809b966c440f244788d3162f3c813a9ad33","multiline":false,"placeholders":[]}
++#: src/chrys/app/tui/screens/main/screen.py
++msgid "tui.brief.unavailable"
++msgstr ""
++
++#. English: Use /brief-status or /brief status.
++#. chrys-meta={"fingerprint":"1fab00624bf71e6c89409dc01f2f34fd4a9de898148dedc5edcaada6bb561965","multiline":false,"placeholders":[]}
++#: src/chrys/app/tui/screens/main/screen.py
++msgid "tui.brief.usage"
++msgstr ""
++
+ #. English: Answer
+ #. chrys-meta={"fingerprint":"4a0af57df1047a39b77bfcd4c6c440fd72a7bd4fe7633d6b27867ce1a315e7dc","multiline":false,"placeholders":[]}
+ #: src/chrys/app/tui/widgets/btw.py
+@@ -6374,6 +6393,12 @@ msgstr ""
+ msgid "tui.commands.description.approval"
+ msgstr ""
+ 
++#. English: View Brief status and history (/brief status)
++#. chrys-meta={"fingerprint":"ce5d9a9a32732e80866048efee39237502f739db569d4c08a44d7459eddd0773","multiline":false,"placeholders":[]}
++#: src/chrys/app/tui/screens/main/commands.py
++msgid "tui.commands.description.brief_status"
++msgstr ""
++
+ #. English: Ask a side question without changing the main task
+ #. chrys-meta={"fingerprint":"a4bd6b9c446277437e73faadd25d474ce39e9efc76e2d7fe80c58d5decb4141e","multiline":false,"placeholders":[]}
+ #: src/chrys/app/tui/screens/main/commands.py
+diff --git a/locales/zh-Hans/LC_MESSAGES/chrys.po b/locales/zh-Hans/LC_MESSAGES/chrys.po
+index e427e578..6e5837d0 100644
+--- a/locales/zh-Hans/LC_MESSAGES/chrys.po
++++ b/locales/zh-Hans/LC_MESSAGES/chrys.po
+@@ -5663,6 +5663,25 @@ msgstr "切换视图"
+ msgid "tui.binding.trajectory"
+ msgstr "轨迹"
+ 
++#. English: Could not read the Brief for this session.
++#. chrys-meta={"fingerprint":"09715eb5fedab8a6fe991342537de0b633a449dd49cae5a321e3c19f0233ab5f","multiline":false,"placeholders":[]}
++#: src/chrys/app/tui/screens/main/screen.py
++msgid "tui.brief.error"
++msgstr "无法读取当前会话的 Brief。"
++
++#. English: No Brief is available for this session. Enable Brief and send a
++#. task first.
++#. chrys-meta={"fingerprint":"503a3e426a376c6a962044ad60683809b966c440f244788d3162f3c813a9ad33","multiline":false,"placeholders":[]}
++#: src/chrys/app/tui/screens/main/screen.py
++msgid "tui.brief.unavailable"
++msgstr "当前会话没有可查看的 Brief，请启用 Brief 并先发送一个任务。"
++
++#. English: Use /brief-status or /brief status.
++#. chrys-meta={"fingerprint":"1fab00624bf71e6c89409dc01f2f34fd4a9de898148dedc5edcaada6bb561965","multiline":false,"placeholders":[]}
++#: src/chrys/app/tui/screens/main/screen.py
++msgid "tui.brief.usage"
++msgstr "请使用 /brief-status 或 /brief status。"
++
+ #. English: Answer
+ #. chrys-meta={"fingerprint":"4a0af57df1047a39b77bfcd4c6c440fd72a7bd4fe7633d6b27867ce1a315e7dc","multiline":false,"placeholders":[]}
+ #: src/chrys/app/tui/widgets/btw.py
+@@ -6425,6 +6444,12 @@ msgstr "管理智能体配置"
+ msgid "tui.commands.description.approval"
+ msgstr "切换审批模式：manual → auto → bypass"
+ 
++#. English: View Brief status and history (/brief status)
++#. chrys-meta={"fingerprint":"ce5d9a9a32732e80866048efee39237502f739db569d4c08a44d7459eddd0773","multiline":false,"placeholders":[]}
++#: src/chrys/app/tui/screens/main/commands.py
++msgid "tui.commands.description.brief_status"
++msgstr "查看 Brief 状态和历史（/brief status）"
++
+ #. English: Ask a side question without changing the main task
+ #. chrys-meta={"fingerprint":"a4bd6b9c446277437e73faadd25d474ce39e9efc76e2d7fe80c58d5decb4141e","multiline":false,"placeholders":[]}
+ #: src/chrys/app/tui/screens/main/commands.py
+diff --git a/src/chrys/app/tui/screens/main/commands.py b/src/chrys/app/tui/screens/main/commands.py
+index a899d16e..f7b859ed 100644
+--- a/src/chrys/app/tui/screens/main/commands.py
++++ b/src/chrys/app/tui/screens/main/commands.py
+@@ -156,6 +156,9 @@ def workspace_folder_argument_matches(arguments: str, selected: str) -> bool:
+     "tui.commands.description.runtime",
+     fallback="Show active model, tools, skills, and files",
+ )
++_DESCRIPTION_BRIEF_STATUS = msg(
++    "tui.commands.description.brief_status", fallback="View Brief status and history (/brief status)"
++)
+ _DESCRIPTION_USAGE = msg(
+     "tui.commands.description.usage",
+     fallback="Show token usage and speed across all sessions",
+@@ -581,6 +584,7 @@ def open_agent_config_tab(self, tab: str) -> None: ...
+     def reload_settings(self) -> None: ...
+     def runtime_details(self) -> None: ...
+     def usage(self) -> None: ...
++    def brief_status(self, arg: str) -> None: ...
+     def open_settings(self, tab: str) -> None: ...
+     def show_man_pages(self, pages: list[ManPageSpec], *, start_index: int = 0) -> None: ...
+     def notify_warning(
+@@ -635,6 +639,7 @@ class SlashCommandActions:
+     warn: Callable[[MessageRef | str, MessageRef | str, float | None], None]
+     run_plugin_command: Callable[[str], None] = lambda _arg: None
+     run_workspace_command: Callable[[str], None] = lambda _arg: None
++    open_brief_status: Callable[[str], None] = lambda _arg: None
+     is_workspace_assigned: Callable[[], bool] = lambda: False
+     list_workspace_choices: Callable[[str], list[tuple[str, str]]] = lambda _action: []
+     refresh_workspace_choices: Callable[[str], None] = lambda _action: None
+@@ -752,6 +757,9 @@ def runtime_details(self) -> None:
+     def usage(self) -> None:
+         self.show_usage()
+ 
++    def brief_status(self, arg: str) -> None:
++        self.open_brief_status(arg)
++
+     def open_settings(self, tab: str) -> None:
+         self.configure_settings(tab)
+ 
+@@ -1236,6 +1244,13 @@ def _man_subcommands() -> list[tuple[str, str]]:
+                 allow_while_running=True,
+                 man_page=_MAN_RUNTIME_BODY.bind(),
+             ),
++            SlashCommandDef(
++                "brief-status",
++                _DESCRIPTION_BRIEF_STATUS.bind(),
++                action=actions.brief_status,
++                allow_while_running=True,
++                synopsis="/brief-status",
++            ),
+             SlashCommandDef(
+                 "usage",
+                 _DESCRIPTION_USAGE.bind(),
+diff --git a/src/chrys/app/tui/screens/main/screen.py b/src/chrys/app/tui/screens/main/screen.py
+index f4c67819..0365ea4b 100644
+--- a/src/chrys/app/tui/screens/main/screen.py
++++ b/src/chrys/app/tui/screens/main/screen.py
+@@ -224,6 +224,11 @@
+ _PLUGIN_TITLE = msg("tui.plugins.title", fallback="Plugins")
+ _PLUGIN_APPLY = msg("tui.plugins.apply", fallback="Apply plugin changes?")
+ _PLUGIN_TEST = msg("tui.plugins.test", fallback="Run this plugin test once?")
++_BRIEF_UNAVAILABLE = msg(
++    "tui.brief.unavailable", fallback="No Brief is available for this session. Enable Brief and send a task first."
++)
++_BRIEF_USAGE = msg("tui.brief.usage", fallback="Use /brief-status or /brief status.")
++_BRIEF_ERROR = msg("tui.brief.error", fallback="Could not read the Brief for this session.")
+ _BYPASS_STARTUP_WARNING = msg(
+     "tui.startup.approval.bypass",
+     fallback="Approval mode is bypass. Tool calls will run without asking for approval.",
+@@ -1092,8 +1097,54 @@ def _new_slash_command_actions(self) -> SlashCommandActions:
+                 start_index=start_index,
+             ),
+             warn=self._warn_slash_command,
++            open_brief_status=self.action_brief_status,
+         )
+ 
++    def action_brief_status(self, arg: str) -> None:
++        """Open the loaded extension's read-only dialog for this session only."""
++        import sys
++        from importlib import import_module
++
++        if arg.strip():
++            self._warn_slash_command(_BRIEF_USAGE.bind())
++            return
++        provider = self._services.engine_provider
++        engine = provider() if provider is not None else None
++        plugin = sys.modules.get("_chrys_extension_brief")
++        if (
++            engine is None
++            or plugin is None
++            or not engine.session_dir
++            or not engine.agent_profile
++            or "brief" not in engine.agent_profile.extensions
++            or (self.chat_session_id and self.chat_session_id != engine.session_id)
++        ):
++            self._warn_slash_command(_BRIEF_UNAVAILABLE.bind())
++            return
++        directory = engine.session_dir / "extension-data" / "brief"
++        try:
++            sessions = import_module(f"{plugin.__name__}.scripts.brief.adapters.session.tool_session")
++            runtime = sessions.command_session(directory, engine.session_id)
++            if runtime is None:
++                # A restored chat may have no attached turn. Read only its checkpoint.
++                if not (directory / "session.json").is_file():
++                    self._warn_slash_command(_BRIEF_UNAVAILABLE.bind())
++                    return
++                runtime = sessions.ToolBrief(directory, directory, session_id=engine.session_id)
++                runtime.artifacts = sessions.Artifacts()
++                runtime.gate = sessions.BriefGate(
++                    model=None,
++                    artifacts=runtime.artifacts,
++                    directory=directory,
++                    cwd=directory,
++                    session_id=engine.session_id,
++                    phase="icode",
++                )
++                runtime.gate.bind()
++            plugin._show_status(runtime)
++        except ImportError, AttributeError, OSError, ValueError, RuntimeError, KeyError, TypeError:
++            self._warn_slash_command(_BRIEF_ERROR.bind())
++
+     def action_btw(self, question: str) -> None:
+         """Ask a side question, or reopen this session's completed questions."""
+         if self._workflow.workflow_mode or self._state.transition_busy:
+diff --git a/src/chrys/app/tui/screens/main/suggestions.py b/src/chrys/app/tui/screens/main/suggestions.py
+index da13b5fa..5fd4b8e3 100644
+--- a/src/chrys/app/tui/screens/main/suggestions.py
++++ b/src/chrys/app/tui/screens/main/suggestions.py
+@@ -174,6 +174,11 @@ def _prompt_row_value(shortcut: PromptShortcut) -> str:
+     return f"/{shortcut.name}"
+ 
+ 
++def _local_command_text(text: str) -> str:
++    """Resolve only the status request locally, before the /brief shortcut expands."""
++    return "/brief-status" if text.split() == ["/brief", "status"] else text
++
++
+ class SuggestionHandler:
+     """Manages the suggestion list popup lifecycle for /, @, #, and $ triggers.
+ 
+@@ -273,7 +278,7 @@ def abort_gc_freeze(self) -> None:
+ 
+     def dispatch_slash_command(self, text: str, *, draft: ChatDraft | None = None) -> bool:
+         """Try to match and execute a slash command. Returns True if handled."""
+-        slash = parse_slash_draft(text)
++        slash = parse_slash_draft(_local_command_text(text))
+         if slash is None or not slash.name:
+             return False
+         name = slash.name
+@@ -827,7 +832,7 @@ def resolve_typed_name(self, text: str) -> TypedName:
+         name that is no command or skill is ``pending``: acted on now, a
+         shortcut would go to the model as plain text, unexpanded.
+         """
+-        slash = parse_slash_draft(text.strip())
++        slash = parse_slash_draft(_local_command_text(text.strip()))
+         if slash is None or not slash.name:
+             return TypedName("none")
+         name, arguments = slash.name, slash.arguments
+diff --git a/tests/app/tui/i18n/test_command_suggestions_i18n.py b/tests/app/tui/i18n/test_command_suggestions_i18n.py
+index 905c404c..f7690881 100644
+--- a/tests/app/tui/i18n/test_command_suggestions_i18n.py
++++ b/tests/app/tui/i18n/test_command_suggestions_i18n.py
+@@ -221,6 +221,7 @@ def capture_pages(pages: list[ManPageSpec], *, start_index: int = 0) -> None:
+         "  /agents       - Manage agent configs\n"
+         "  /reload       - Reload settings, profiles, memory, skills, hooks, MCP servers, themes and prompt shortcuts\n"
+         "  /runtime      - Show active model, tools, skills, and files\n"
++        "  /brief-status - View Brief status and history (/brief status)\n"
+         "  /usage        - Show token usage and speed across all sessions\n"
+         "  /settings     - Open the Settings panel\n"
+         "  /plugins      - Inspect plugins, preview changes and run confirmed tests\n"
+@@ -264,6 +265,7 @@ def capture_pages(pages: list[ManPageSpec], *, start_index: int = 0) -> None:
+     localized_new = ManPageDialog(pages, start_index=start_index)._render_page(new_page)
+     assert "可用命令" in localized_index
+     assert "  /new          - 开始新会话" in localized_index
++    assert "  /brief-status - 查看 Brief 状态和历史" in localized_index
+     assert "开始一个全新的 iCode 会话。" in localized_new
+ 
+ 
+diff --git a/tests/app/tui/screens/test_prompt_shortcuts.py b/tests/app/tui/screens/test_prompt_shortcuts.py
+index 098412cc..189401e3 100644
+--- a/tests/app/tui/screens/test_prompt_shortcuts.py
++++ b/tests/app/tui/screens/test_prompt_shortcuts.py
+@@ -885,3 +885,27 @@ async def test_a_quote_label_among_shortcut_arguments_stays_one_argument(
+         )
+         assert chat.chat_draft().sent_text() == "Use a formal tone for:\n> the meeting moved to noon"
+         assert sent.texts == []
++
++
++@pytest.mark.parametrize("command", ["/brief-status", "/brief status"])
++async def test_brief_status_dispatches_before_the_brief_shortcut(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
++) -> None:
++    """One Enter reaches the local action even when the Brief shortcut is installed."""
++    _global_shortcut("brief", "Inspect $1")
++    opened: list[str] = []
++
++    def record_status(_screen: MainScreen, arg: str) -> None:
++        opened.append(arg)
++
++    monkeypatch.setattr(MainScreen, "action_brief_status", record_status)
++    app = make_chrys_app(tmp_path / "state")
++    async with app.run_test(size=(120, 40)) as pilot:
++        main, chat, sent = await _ready(pilot, monkeypatch)
++        for other in ("/brief check R10", "/brief update brief", "/brief status extra"):
++            assert main._suggestions.resolve_typed_name(other).kind == "shortcut"
++        await _type(pilot, command)
++        await pilot.press("enter")
++        assert opened == [""]
++        assert chat.text == ""
++        assert sent.texts == []
+diff --git a/tests/foundation/i18n/_catalog_oracle_ids.py b/tests/foundation/i18n/_catalog_oracle_ids.py
+index b32674ec..806dbaff 100644
+--- a/tests/foundation/i18n/_catalog_oracle_ids.py
++++ b/tests/foundation/i18n/_catalog_oracle_ids.py
+@@ -495,6 +495,10 @@
+     "tui.commands.description.rename",
+     "tui.commands.description.resume",
+     "tui.commands.description.rollback",
++    "tui.brief.unavailable",
++    "tui.brief.usage",
++    "tui.brief.error",
++    "tui.commands.description.brief_status",
+     "tui.commands.description.runtime",
+     "tui.commands.description.sessions",
+     "tui.commands.description.theme",
