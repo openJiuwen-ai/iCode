@@ -23,7 +23,6 @@ from chrys.service.agent_middleware import ResponseBatchCounter
 from chrys.service.agent_middleware.control.approval import _is_workspace_git_path
 from chrys.service.agent_middleware.injection import InjectionMiddleware
 from chrys.service.agent_middleware.reminders.runtime_env import RuntimeEnvSource
-from chrys.service.context.providers.memory import MemoryProvider
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.profiles.agents.schema import MemoryConfig, ToolsConfig
 from chrys.service.tools import packs
@@ -174,10 +173,8 @@ async def test_real_main_and_child_share_access_roots_but_only_main_gets_workspa
         ]
         assert f"    - {related_path}" not in reminder
         assert " [Selected]" not in reminder
-        assert not any(
-            isinstance(provider, MemoryProvider)
-            for provider in result.sub_agent_tools._context_managers["Child0"].providers
-        )
+        child_context = result.sub_agent_tools._context_managers["Child0"]
+        assert child_context.reminder_instructions_provider is None
         for name in ("Parent", "Child0"):
             extension = next(tool for tool in extensions_by_agent[name] if tool.name == "declared_roots")
             assert json.loads(await extension.invoke(arguments={}, skip_parsing=True)) == expected

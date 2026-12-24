@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 from weakref import WeakKeyDictionary
 
@@ -68,46 +68,85 @@ class _Guide:
 
 
 @dataclass
-class _Lit:
-    border: tuple[str, Color] | None
-    holders: set[int]
+class _BorderOverride:
+    original: tuple[str, Color] | None
+    guide_color: Color | None = None
+    guide_holders: set[int] = field(default_factory=set)
+    preview_color: Color | None = None
 
 
-_LIT: WeakKeyDictionary[Widget, _Lit] = WeakKeyDictionary()
+_BORDER_OVERRIDES: WeakKeyDictionary[Widget, _BorderOverride] = WeakKeyDictionary()
 _GAP_LIT: WeakKeyDictionary[FoldGap, set[int]] = WeakKeyDictionary()
 
 
-def _light(painter: Widget, holder: object, color: Color, *, resample: bool) -> None:
+def _get_border_override(painter: Widget) -> _BorderOverride:
+    state = _BORDER_OVERRIDES.get(painter)
+    if state is None:
+        inline = painter.styles.inline
+        original = inline.border_left if inline.has_rule("border_left") else None
+        state = _BORDER_OVERRIDES[painter] = _BorderOverride(original)
+    return state
+
+
+def _apply_border_override(painter: Widget, state: _BorderOverride, *, refresh: bool = True) -> None:
     from chrys.app.tui.widgets.chat.fold_gap import FoldGap
 
     styles = painter.styles
-    lit = _LIT.get(painter)
-    if lit is None:
-        inline = styles.inline
-        lit = _LIT[painter] = _Lit(inline.border_left if inline.has_rule("border_left") else None, set())
-        resample = True
-    if resample:
-        edge, original = lit.border or styles.base.border_left
-        if isinstance(painter, FoldGap):
-            painter.gap_base_color = original
-        styles.set_rule("border_left", (edge, color))
+    target_border: tuple[str, Color] | None
+    target_gap_base: Color | None
+    if (guide_color := state.guide_color) is not None:
+        edge, base_color = state.original or styles.base.border_left
+        target_border = (edge, guide_color)
+        target_gap_base = state.preview_color or base_color
+    elif (preview_color := state.preview_color) is not None:
+        edge, _ = state.original or styles.base.border_left
+        target_border = (edge, preview_color)
+        target_gap_base = None
+    else:
+        _BORDER_OVERRIDES.pop(painter, None)
+        target_border = state.original
+        target_gap_base = None
+
+    gap_changed = isinstance(painter, FoldGap) and painter.gap_base_color != target_gap_base
+    if isinstance(painter, FoldGap):
+        painter.gap_base_color = target_gap_base
+    border_changed = styles.set_rule("border_left", target_border)
+    if refresh and (border_changed or gap_changed):
         painter.refresh(layout=False)
-    lit.holders.add(id(holder))
+
+
+def set_rollback_border_preview(painter: Widget, color: Color) -> None:
+    """Layer a rollback preview border color over *painter* without losing its original rule."""
+    state = _get_border_override(painter)
+    state.preview_color = color
+    _apply_border_override(painter, state)
+
+
+def clear_rollback_border_preview(painter: Widget, *, refresh: bool = True) -> None:
+    """Release *painter*'s rollback preview border color, keeping any active guide hover."""
+    state = _BORDER_OVERRIDES.get(painter)
+    if state is None or state.preview_color is None:
+        return
+    state.preview_color = None
+    _apply_border_override(painter, state, refresh=refresh)
+
+
+def _light(painter: Widget, holder: object, color: Color, *, resample: bool) -> None:
+    state = _get_border_override(painter)
+    if state.guide_color is None or resample:
+        state.guide_color = color
+        _apply_border_override(painter, state)
+    state.guide_holders.add(id(holder))
 
 
 def _unlight(painter: Widget, holder: object) -> None:
-    from chrys.app.tui.widgets.chat.fold_gap import FoldGap
-
-    lit = _LIT.get(painter)
-    if lit is None:
+    state = _BORDER_OVERRIDES.get(painter)
+    if state is None:
         return
-    lit.holders.discard(id(holder))
-    if not lit.holders:
-        del _LIT[painter]
-        if isinstance(painter, FoldGap):
-            painter.gap_base_color = None
-        if painter.styles.set_rule("border_left", lit.border):
-            painter.refresh(layout=False)
+    state.guide_holders.discard(id(holder))
+    if not state.guide_holders and state.guide_color is not None:
+        state.guide_color = None
+        _apply_border_override(painter, state)
 
 
 def _light_guide(guide: _Guide, holder: object, *, resample: bool = False) -> None:

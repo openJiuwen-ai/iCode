@@ -41,6 +41,7 @@ class _Decoder:
     strict = True
     object_hook = None
     object_pairs_hook = None
+    array_hook = None  # CPython 3.15's scanner also reads this JSONDecoder default.
     parse_float = float
     parse_int = int
     parse_constant = float

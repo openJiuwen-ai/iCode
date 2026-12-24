@@ -66,7 +66,7 @@ async def ask_after_reload(session: Session, prompt: str) -> None:
     assert not session.seen.of(ev.UserRetry)
 
 
-async def reload_report(session: Session) -> dict[str, str]:
+async def reload_report(session: Session, *, via_composer: bool = True) -> dict[str, str]:
     """Run ``/reload`` from a ready screen; return its report lines by message key."""
     from chrys.foundation.i18n.formatting import format_message
 
@@ -76,13 +76,18 @@ async def reload_report(session: Session) -> dict[str, str]:
         pilot=session.pilot,
         description="ready for /reload",
     )
-    session.bar.focus_input()
-    await wait_for(lambda: session.chat.has_focus, pilot=session.pilot, description="chat focused")
-    await slash_reload(session)
+    if via_composer:
+        session.bar.focus_input()
+        await wait_for(lambda: session.chat.has_focus, pilot=session.pilot, description="chat focused")
+        await slash_reload(session)
+    else:
+        # Repeated hand edits exercise the same command handler without
+        # opening and filtering the suggestion popup on each iteration.
+        session.main._start_manual_reload()
     await wait_for(
-        lambda: len(session.seen.of(ev.SettingsReloaded)) > before,
+        lambda: len(session.seen.of(ev.SettingsReloaded)) > before and not session.main._manual_reloads_running,
         pilot=session.pilot,
-        description="manual report",
+        description="manual report and settings projection complete",
     )
     return {ref.definition.key: format_message(ref) for ref in session.seen.of(ev.SettingsReloaded)[-1].report}
 

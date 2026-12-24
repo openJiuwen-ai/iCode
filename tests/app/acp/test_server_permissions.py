@@ -101,6 +101,25 @@ async def blocked_permission_prompt(
 
 
 @pytest.mark.anyio
+async def test_session_tmp_cleanup_permission_identifies_deletion() -> None:
+    host = _FakeHost(event_bus=EventBus())
+    client = _FakeClient()
+    server = ChrysAcpServer(_FakeManager(host), initial_vision=False)  # type: ignore[arg-type]
+    server.on_connect(client)
+    event = ApprovalRequest(
+        request_id="r1",
+        tool_name="delete_session_tmp",
+        tool_kind="filesystem.write",
+        args={"path": "/session/tmp/example.py"},
+        session_id="s1",
+    )
+    await server._handle_event("s1", event, AcpEventBridge(), {})
+    card = client.permission_requests[0].tool_call
+    assert card.kind == "delete"
+    assert card.title == "Delete /session/tmp/example.py"
+
+
+@pytest.mark.anyio
 async def test_manual_approval_request_bridges_to_acp_permission() -> None:
     host = _FakeHost(event_bus=EventBus())
     client = _FakeClient()
@@ -132,7 +151,7 @@ async def test_manual_approval_request_bridges_to_acp_permission() -> None:
     assert tool_call.tool_call_id == "r1"
     assert tool_call.title == "Run shell command"
     assert tool_call.kind == "execute"
-    assert tool_call.field_meta == {"chrys": {"toolName": "bash", "toolKind": "shell"}}
+    assert tool_call.field_meta == {"chrys": {"toolName": "bash", "toolKind": "shell", "approvalRequestId": "r1"}}
     assert len(responses) == 1
     assert responses[0].request_id == "r1"
     assert responses[0].approved is True
@@ -982,7 +1001,13 @@ async def test_permission_and_tool_updates_share_call_id_without_reusing_approva
     )
     assert len(client.permission_requests) == 1
     assert client.permission_requests[0].tool_call.tool_call_id == "tool-123"
-    assert [notification.update.tool_call_id for notification in client.updates] == ["tool-123", "tool-123"]
+    expected_statuses = (
+        ["in_progress", "in_progress", "completed"] if option_id == "allow" else ["in_progress", "failed"]
+    )
+    assert [notification.update.tool_call_id for notification in client.updates] == ["tool-123"] * len(
+        expected_statuses
+    )
+    assert [notification.update.status for notification in client.updates] == expected_statuses
     assert client.updates[-1].update.status == ("completed" if option_id == "allow" else "failed")
     assert len(responses) == 1
     assert responses[0].request_id == "approval-456"
@@ -1056,3 +1081,359 @@ async def test_folder_permission_requires_a_reuse_offer(kind: str, has_offer: bo
     assert responses[0].approved is (answer == "allow" or (answer == "allow_session" and can_remember))
     assert responses[0].remember_choice == ("EXACT_SESSION" if answer == "allow_session" and can_remember else "")
     assert responses[0].outcome == ("error" if answer == "allow_session" and not can_remember else "user")
+
+
+@pytest.mark.anyio
+async def test_approval_reviewed_links_tool_call_and_permission_request() -> None:
+    host = _FakeHost(event_bus=EventBus())
+    client = _FakeClient(option_id="reject")
+    server = ChrysAcpServer(_FakeManager(host), initial_vision=False)  # type: ignore[arg-type]
+    server.on_connect(client)
+    bridge = AcpEventBridge()
+    pending: dict[str, ApprovalRequest] = {}
+
+    request = ApprovalRequest(
+        request_id="req-judge-1",
+        call_id="call-write-1",
+        tool_name="write_file",
+        tool_kind="filesystem.write",
+        args={"path": "a.py"},
+        session_id="s1",
+        judging=True,
+    )
+    await server._handle_event("s1", request, bridge, pending)
+    await server._handle_event(
+        "s1",
+        ApprovalReviewed(
+            request_id="req-judge-1",
+            approved=False,
+            reason="Writes outside project",
+            triggered=("external_write",),
+            failure_reason="judge_flagged",
+            session_id="s1",
+        ),
+        bridge,
+        pending,
+    )
+
+    assert client.ext_notifications == [
+        (
+            "chrys/approval_reviewed",
+            {
+                "sessionId": "s1",
+                "requestId": "req-judge-1",
+                "approved": False,
+                "reason": "Writes outside project",
+                "toolCallId": "call-write-1",
+                "triggered": ["external_write"],
+                "failureReason": "judge_flagged",
+            },
+        )
+    ]
+    assert len(client.permission_requests) == 1
+    tool_call = client.permission_requests[0].tool_call
+    assert tool_call.tool_call_id == "call-write-1"
+    assert tool_call.field_meta == {
+        "chrys": {
+            "toolName": "write_file",
+            "toolKind": "filesystem.write",
+            "approvalRequestId": "req-judge-1",
+        }
+    }
+
+
+@pytest.mark.anyio
+async def test_auto_approved_review_carries_tool_call_id_without_prompting() -> None:
+    host = _FakeHost(event_bus=EventBus())
+    client = _FakeClient()
+    server = ChrysAcpServer(_FakeManager(host), initial_vision=False)  # type: ignore[arg-type]
+    server.on_connect(client)
+    bridge = AcpEventBridge()
+    pending: dict[str, ApprovalRequest] = {}
+
+    await server._handle_event(
+        "s1",
+        ApprovalRequest(
+            request_id="req-auto-1",
+            call_id="call-read-1",
+            tool_name="read_file",
+            args={"path": "README.md"},
+            session_id="s1",
+            judging=True,
+        ),
+        bridge,
+        pending,
+    )
+    await server._handle_event(
+        "s1",
+        ApprovalReviewed(request_id="req-auto-1", approved=True, reason="Safe read", session_id="s1"),
+        bridge,
+        pending,
+    )
+
+    assert client.permission_requests == []
+    assert client.ext_notifications == [
+        (
+            "chrys/approval_reviewed",
+            {
+                "sessionId": "s1",
+                "requestId": "req-auto-1",
+                "approved": True,
+                "reason": "Safe read",
+                "toolCallId": "call-read-1",
+            },
+        )
+    ]
+
+
+@pytest.mark.anyio
+async def test_allowed_permission_restores_open_main_tool_card_to_in_progress_before_response() -> None:
+    host = _FakeHost(event_bus=EventBus())
+    client = _FakeClient(option_id="allow")
+    server = ChrysAcpServer(_FakeManager(host), initial_vision=False)  # type: ignore[arg-type]
+    server.on_connect(client)
+    bridge = AcpEventBridge()
+    bridge.begin_turn("turn-1", 1)
+    pending: dict[str, ApprovalRequest] = {}
+    updates_seen_at_response: list[int] = []
+
+    async def _collect(_event: ApprovalResponse) -> None:
+        updates_seen_at_response.append(len(client.updates))
+
+    await host.event_bus.subscribe(ApprovalResponse, _collect)
+
+    # Open the main-agent tool card first.
+    await server._handle_event(
+        "s1",
+        InvocationToolCallStart(
+            origin=InvocationOrigin("turn", "s1", "inv-1", None),
+            call_id="call-bash-1",
+            tool_name="bash",
+            tool_kind="shell",
+            args={"command": "sleep 5"},
+            session_id="s1",
+        ),
+        bridge,
+        pending,
+    )
+    assert len(client.updates) == 1
+
+    await server._handle_event(
+        "s1",
+        ApprovalRequest(
+            request_id="req-bash-1",
+            call_id="call-bash-1",
+            tool_name="bash",
+            tool_kind="shell",
+            args={"command": "sleep 5"},
+            session_id="s1",
+        ),
+        bridge,
+        pending,
+    )
+
+    assert len(client.updates) == 2
+    assert updates_seen_at_response == [2]
+    resumed = client.updates[1].update
+    assert isinstance(resumed, acp_schema.ToolCallProgress)
+    assert resumed.tool_call_id == "call-bash-1"
+    assert resumed.status == "in_progress"
+    assert resumed.field_meta == {"chrys": {"turnId": "turn-1", "turnNumber": 1}}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("option_id", "open_main_card"),
+    [
+        ("reject", True),
+        ("allow", False),
+    ],
+)
+async def test_permission_does_not_restore_in_progress_on_reject_or_non_main_card(
+    option_id: str,
+    open_main_card: bool,
+) -> None:
+    host = _FakeHost(event_bus=EventBus())
+    client = _FakeClient(option_id=option_id)
+    server = ChrysAcpServer(_FakeManager(host), initial_vision=False)  # type: ignore[arg-type]
+    server.on_connect(client)
+    bridge = AcpEventBridge()
+    pending: dict[str, ApprovalRequest] = {}
+
+    if open_main_card:
+        await server._handle_event(
+            "s1",
+            InvocationToolCallStart(
+                origin=InvocationOrigin("turn", "s1", "inv-1", None),
+                call_id="call-1",
+                tool_name="bash",
+                tool_kind="shell",
+                args={"command": "rm -rf /tmp/x"},
+                session_id="s1",
+            ),
+            bridge,
+            pending,
+        )
+
+    before_count = len(client.updates)
+    await server._handle_event(
+        "s1",
+        ApprovalRequest(
+            request_id="req-1",
+            call_id="call-1",
+            tool_name="bash",
+            tool_kind="shell",
+            args={"command": "rm -rf /tmp/x"},
+            session_id="s1",
+        ),
+        bridge,
+        pending,
+    )
+
+    assert len(client.updates) == before_count
+
+
+@pytest.mark.anyio
+async def test_allowed_permission_resume_update_timeout_does_not_block_response(monkeypatch) -> None:
+    import chrys.app.acp.server as acp_server_module
+
+    monkeypatch.setattr(acp_server_module, "_RESUME_TOOL_CARD_TIMEOUT_SECONDS", 0.02)
+
+    host = _FakeHost(event_bus=EventBus())
+    client = _FakeClient(option_id="allow")
+    server = ChrysAcpServer(_FakeManager(host), initial_vision=False)  # type: ignore[arg-type]
+    server.on_connect(client)
+    bridge = AcpEventBridge()
+    pending: dict[str, ApprovalRequest] = {}
+    responses: list[ApprovalResponse] = []
+
+    async def _collect(event: ApprovalResponse) -> None:
+        responses.append(event)
+
+    await host.event_bus.subscribe(ApprovalResponse, _collect)
+    await server._handle_event(
+        "s1",
+        InvocationToolCallStart(
+            origin=InvocationOrigin("turn", "s1", "inv-1", None),
+            call_id="call-slow-1",
+            tool_name="bash",
+            tool_kind="shell",
+            args={"command": "echo hi"},
+            session_id="s1",
+        ),
+        bridge,
+        pending,
+    )
+
+    async def _stalled_update(*_args: Any, **_kwargs: Any) -> None:
+        await asyncio.Future()
+
+    monkeypatch.setattr(client, "session_update", _stalled_update)
+    await server._handle_event(
+        "s1",
+        ApprovalRequest(
+            request_id="req-slow-1",
+            call_id="call-slow-1",
+            tool_name="bash",
+            tool_kind="shell",
+            args={"command": "echo hi"},
+            session_id="s1",
+        ),
+        bridge,
+        pending,
+    )
+
+    assert len(responses) == 1
+    assert responses[0].approved is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("trigger", ["cancel", "close_session", "approval_cancelled"])
+async def test_cancel_during_resume_tool_card_update_exits_turn_immediately(
+    monkeypatch: pytest.MonkeyPatch, trigger: str
+) -> None:
+    """Cancelling while restoring a tool card to in_progress stops waiting immediately and finalizes as cancelled."""
+    from chrys.foundation.models.approval_reuse import ApprovalReuseOffer
+
+    resume_entered = asyncio.Event()
+    release_resume = asyncio.Event()
+
+    host = _FakeHost(
+        event_bus=EventBus(),
+        events=[
+            InvocationToolCallStart(
+                origin=InvocationOrigin("turn", "s1", "inv-1", None),
+                call_id="call-resume-cancel",
+                tool_name="read_file",
+                tool_kind="filesystem.read",
+                args={"path": "/folder/a.txt"},
+                session_id="s1",
+            ),
+            ApprovalRequest(
+                request_id="req-resume-cancel",
+                call_id="call-resume-cancel",
+                tool_name="read_file",
+                presentation_kind="sandbox.read",
+                args={"path": "/folder/a.txt"},
+                session_id="s1",
+                reuse_offer=ApprovalReuseOffer(kind="read_folder", targets=("/folder",)),
+            ),
+        ],
+        outcome=Cancelled(),
+    )
+    manager = _FakeManager(host)
+    client = _FakeClient(option_id="allow_session")
+    real_session_update = client.session_update
+
+    async def _blocking_resume_update(session_id: str, update: Any, **kwargs: Any) -> None:
+        if isinstance(update, acp_schema.ToolCallProgress) and update.status == "in_progress":
+            resume_entered.set()
+            await release_resume.wait()
+        await real_session_update(session_id=session_id, update=update, **kwargs)
+
+    monkeypatch.setattr(client, "session_update", _blocking_resume_update)
+
+    server = ChrysAcpServer(manager, initial_vision=False)  # type: ignore[arg-type]
+    server.on_connect(client)
+    await server._watch_nested_wait_cancellations(manager._session)  # type: ignore[arg-type]
+    responses: list[ApprovalResponse] = []
+
+    async def _collect(event: ApprovalResponse) -> None:
+        responses.append(event)
+
+    await host.event_bus.subscribe(ApprovalResponse, _collect)
+
+    async with running_task(server.prompt([text_block("turn 1")], session_id="s1")) as prompt_task:
+        await wait_for_started(resume_entered, prompt_task, description="resume tool card update started")
+
+        # Keep the 5s timeout intact and never release the blocked update event; cancellation must wake immediately.
+        if trigger == "cancel":
+            await asyncio.wait_for(server.cancel("s1"), timeout=1.0)
+        elif trigger == "close_session":
+            await asyncio.wait_for(server.close_session("s1"), timeout=1.0)
+        else:
+            await host.event_bus.publish(ApprovalCancelled(request_id="req-resume-cancel", session_id="s1"))
+
+        response = await asyncio.wait_for(prompt_task, timeout=1.0)
+
+    assert response.stop_reason == "cancelled"
+    assert len(responses) == 1
+    assert responses[0].approved is False
+    assert responses[0].outcome == "cancelled"
+    assert responses[0].remember_choice == ""
+    assert server._pending_permission_cancels == {}
+    assert server._pending_permission_tasks == {}
+    if trigger == "close_session":
+        assert manager.lifecycle_calls == ["begin_close:s1", "cancel:s1", "close:s1"]
+
+    # Even if the blocked update event later unblocks, no late allow response may be published.
+    release_resume.set()
+    await asyncio.sleep(0)
+    assert len(responses) == 1
+
+    # When the session remains open, a subsequent turn on the same session must succeed immediately.
+    if trigger != "close_session":
+        host.events = []
+        host.outcome = EndTurn()
+        next_response = await asyncio.wait_for(server.prompt([text_block("turn 2")], session_id="s1"), timeout=1.0)
+        assert next_response.stop_reason == "end_turn"

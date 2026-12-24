@@ -1,10 +1,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Crash-recovery checkpoint shaping for in-flight session turns."""
+"""Compaction state for session saves and crash-recovery checkpoints."""
 
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +23,34 @@ if TYPE_CHECKING:
     from chrys.service.agent_middleware.injection import ConsumedInjection
     from chrys.service.mutations.tracker import MutationTracker
     from chrys.service.session.runtime_metadata import SessionRuntimeMetadata
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CompactionSnapshot:
+    """The dropped history's replacement and the logical turn's failure budget."""
+
+    last_words: str | None = None
+    manifest: list[dict[str, Any]] | None = None
+    breaker: dict[str, Any] | None = None
+    catalog_pointer_record_count: int | None = None
+
+    def apply_to(self, state: dict[str, Any], *, detach: bool) -> None:
+        """Replace stale fields, isolating a recovery writer from mutable inputs."""
+        # A failed attempt can consume budget without leaving a note or manifest.
+        # Zero records is a captured count and must survive a round trip.
+        for key, value in (
+            ("last_words", self.last_words or None),
+            ("last_words_manifest", self.manifest or None),
+            ("last_words_breaker", self.breaker or None),
+            (CATALOG_POINTER_RECORD_COUNT_STATE_KEY, self.catalog_pointer_record_count),
+        ):
+            if value is None:
+                state.pop(key, None)
+            else:
+                state[key] = copy.deepcopy(value) if detach else value
+
+
+_EMPTY_COMPACTION = CompactionSnapshot()
 
 
 class _DetachedLoopRecorder:
@@ -74,10 +103,7 @@ def build_recovery_state(
     user_reminder_source: Mapping[str, Any] | None = None,
     consumed_injections: list[ConsumedInjection] | None = None,
     insert_index: int | None = None,
-    last_words: str | None = None,
-    last_words_manifest: list[dict[str, Any]] | None = None,
-    last_words_breaker: dict[str, Any] | None = None,
-    catalog_pointer_record_count: int | None = None,
+    compaction: CompactionSnapshot = _EMPTY_COMPACTION,
     todos: list[dict[str, str]] | None = None,
 ) -> dict[str, Any] | None:
     """Return an interrupted-shaped recovery state for the current turn.
@@ -98,27 +124,7 @@ def build_recovery_state(
     if mutation_tracker is not None:
         copied["chrys_mutations"] = copy.deepcopy(mutation_tracker.serialize())
     copied.update(copy.deepcopy(runtime_meta.to_state_dict()))
-    # The Phase 4 LAST_WORDS note replaces the dropped tool-call history of
-    # the in-flight turn — recovering without it would resume from an
-    # amputated transcript.
-    if last_words:
-        copied["last_words"] = last_words
-    else:
-        copied.pop("last_words", None)
-    if last_words_manifest:
-        copied["last_words_manifest"] = copy.deepcopy(last_words_manifest)
-    else:
-        copied.pop("last_words_manifest", None)
-    # Breaker truth is unconditional: failed attempts commonly have no note
-    # or manifest, and must still survive a crash/retry boundary.
-    if last_words_breaker:
-        copied["last_words_breaker"] = copy.deepcopy(last_words_breaker)
-    else:
-        copied.pop("last_words_breaker", None)
-    if catalog_pointer_record_count is not None:
-        copied[CATALOG_POINTER_RECORD_COUNT_STATE_KEY] = catalog_pointer_record_count
-    else:
-        copied.pop(CATALOG_POINTER_RECORD_COUNT_STATE_KEY, None)
+    compaction.apply_to(copied, detach=True)
     if todos:
         copied["chrys_todos"] = copy.deepcopy(todos)
     else:

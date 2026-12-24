@@ -192,6 +192,26 @@ async def test_read_file_explicit_limit_can_exceed_default(tmp_path: Path, bound
     assert "[Truncated" not in result
 
 
+def test_read_file_bounds_single_line_before_counting_tokens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
+
+    source = tmp_path / "giant.txt"
+    line = "中x" * 50_000
+    source.write_text(f"first\n{line}\nlast", encoding="utf-8")
+    lengths: list[int] = []
+    count = MixedLanguageTokenizer.count_token_units
+
+    def measure(self: MixedLanguageTokenizer, text: str) -> int:
+        lengths.append(len(text))
+        return count(self, text)
+
+    monkeypatch.setattr(MixedLanguageTokenizer, "count_token_units", measure)
+    result = read_file(str(source), offset=2, limit=1, max_tokens=500)
+    assert "\n2|中x" in result and "[Truncated at line 2" in result
+    assert "Source line 2 has 100000 chars." in result
+    assert max(lengths) < 2100
+
+
 def test_read_file_token_budget_hint_preserves_single_line_read(tmp_path: Path) -> None:
     f = tmp_path / "long-line.txt"
     line = "x" * 5000

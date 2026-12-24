@@ -247,6 +247,31 @@ def test_index_turns_pairs_only_a_registered_opener() -> None:
     ]
 
 
+def test_history_omits_configured_memory_from_live_and_folded_metadata() -> None:
+    from chrys.foundation.models.history_markers import HistoryMarkerKind
+    from chrys.service.state.folds import FoldItem
+
+    key = HistoryMarkerKind.SYSTEM_REMINDERS_KEY
+    other = {"kind": "catalog", "name": "skills", "text": "available"}
+    records = [
+        other,
+        {"kind": "memory", "name": "memory", "text": "current"},
+        {"kind": "catalog", "name": "memory", "text": "legacy"},
+        {"kind": "retired_memory", "name": "memory", "text": "old"},
+    ]
+    message = {
+        "role": "user",
+        "contents": [{"type": "text", "text": "question"}],
+        "additional_properties": {key: records},
+    }
+    fold = FoldItem("c1", "summary", raw_block={"messages": [message]})
+    result = session_history_payload("s1", SessionTranscript([message], [], [fold]))
+    for rows in (result["messages"], result["compressedBlocks"][0]["messages"]):
+        assert rows[0]["message"]["additional_properties"][key] == [other]
+    assert message["additional_properties"][key] == records
+    assert len(records) == 4
+
+
 def test_history_payload_names_each_message_turn_and_reports_inherited_origin() -> None:
     messages = [
         {

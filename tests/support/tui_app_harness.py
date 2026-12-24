@@ -18,11 +18,13 @@ from chrys.foundation.models.execution import ExecutionSnapshot
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.state.store import JsonFileStateStore
 from tests.support.notifications import RecordingNotificationDriver
-from tests.support.waiting import ENGINE_TURN_TIMEOUT
+from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from pathlib import Path
+
+    from textual.pilot import Pilot
 
 
 class ShutdownOnlyEngine:
@@ -75,12 +77,21 @@ class EmptyAgentRegistry:
         return None
 
 
-async def await_engine_startup(app: ChrysApp) -> None:
+async def await_engine_startup(app: ChrysApp, pilot: Pilot) -> None:
     """Join the startup task scheduled by on_mount, including session restore and startup hooks."""
     task = app._startup_task
     assert task is not None, "expected on_mount to schedule engine startup"
-    async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
-        await task
+    # Startup itself awaits call_after_refresh. Keep driving the headless
+    # screen until that paint and the subsequent engine work have finished.
+    try:
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+            await wait_for(
+                task.done, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="engine startup after paint"
+            )
+    except TimeoutError as exc:
+        exc.add_note(f"Waiting for engine startup after paint: {task!r}")
+        raise
+    await task
 
 
 def make_chrys_app(

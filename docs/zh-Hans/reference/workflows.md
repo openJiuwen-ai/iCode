@@ -30,7 +30,7 @@ workflow = wf.build()          # 校验并构建，赋给模块顶层的 workflo
 
 ### 文件发现
 
-工作流可以是单个 `.py` 文件，也可以是工作流文件夹（文件夹内包含同名入口文件，如 `code-review/code-review.py`）。工作流 ID 为文件名去掉 `.py` 后的名称或文件夹名，与 `WorkflowBuilder` 标题无关。
+原生工作流可以是单个 `.py` 文件，也可以是工作流文件夹（文件夹内包含同名入口文件，如 `code-review/code-review.py`）。工作流 ID 为文件名去掉 `.py` 后的名称或文件夹名，与 `WorkflowBuilder` 标题无关。
 
 iCode 在以下位置查找工作流：
 
@@ -39,6 +39,9 @@ iCode 在以下位置查找工作流：
 | 当前工作目录的 `.chrys/workflows/` | `workdir` |
 | iCode 配置目录：Windows 为 `%APPDATA%\chrys\workflows\`；Linux / macOS 为 `~/.chrys/workflows/` | `global` |
 | 随 iCode 提供的内置示例 | `builtin` |
+| 主工作目录中启用的插件 | `plugin` |
+
+运行[插件工作流](../guides/extensions/plugins.md#分发工作流)时，使用 `icode workflow list` 列出的完整 ID，例如 `acme/review-kit:workflow/check`。它可以与名为 `check` 的原生工作流共存。
 
 存在同名 ID 时，按以下优先级取第一个可读取的工作流：
 
@@ -216,6 +219,7 @@ agent(
     instructions_suffix=None,
     timeout=None,
     retry=None,
+    context_mode="isolated",
 ) -> NodeHandle
 ```
 
@@ -227,19 +231,29 @@ agent(
 | `instructions_suffix` | 可选字符串，补充当前节点指令 |
 | `timeout` | 单次尝试超时秒数（默认不限制，正数或 `None`） |
 | `retry` | [`Retry`](#retry) 实例；省略时最多尝试 3 次且间隔为 0 |
+| `context_mode` | 循环迭代中的上下文模式：`"isolated"`（默认，每轮独立新上下文）或 `"loop"`（在所属 `loop()` 内跨轮续接对话上下文，仅支持普通 iCode 智能体） |
 
 ##### 智能体与模型解析
 
 - `profile` 按以下顺序匹配：ID → 精确名称 → 精确显示名称 → 忽略大小写名称 → 忽略大小写显示名称；未匹配或匹配到多个配置时报错。
 - `model` 按以下顺序匹配：ID → 精确名称 → 忽略大小写名称；未匹配或匹配到多个配置时报错。
+- 包内工作流优先解析声明的智能体和模型别名。其他节点可通过限定名使用已授权的插件配置。工作流使用其主工作目录中启用的插件。
+- 在“运行设置”中选择工作流默认模型。聊天中的工具挂载不会自动带入工作流。运行前请核对工作流绑定。审批裁判解析为插件模型时，工作流会转为人工审批。
 - 普通 iCode 智能体的模型优先级为：
   1. `agent()` 的 `model` 参数（指定但不可用时直接报错）。
   2. 智能体配置中绑定的模型（不存在时回退至下一级）。
   3. 工作流默认模型（TUI 在“运行设置”中指定；CLI 使用 `--session` 时沿用会话保存的模型），未设置时回退到 [iCode 默认模型](settings.md#智能体模型与请求)。
 
-##### 输入与输出
+##### 输入、输出与循环上下文续接
 
-智能体节点以传入的 `WorkflowValue.text` 作为用户输入，不会自动附带 `WorkflowValue.data`。输出为 `WorkflowValue(text=回复文本, data=None)`；若最终回复无正文，则按顺序拼接本次执行中输出的过程文本。各智能体节点拥有独立上下文，连线不传递对话历史或工具调用记录。
+智能体节点以传入的 `WorkflowValue.text` 作为用户输入，不会自动附带 `WorkflowValue.data`。输出为 `WorkflowValue(text=回复文本, data=None)`；若最终回复无正文，则按顺序拼接本次执行中输出的过程文本。连线不会在不同节点之间传递对话历史或工具调用记录。
+
+默认情况下（`context_mode="isolated"`），节点的每次执行（包括 `loop()` 中的每一轮迭代）都会开启全新独立上下文。在 `loop()` 循环体内的普通 iCode 智能体节点上显式设置 `context_mode="loop"` 后，该节点会在同一次循环内跨轮续接自身对话上下文：
+
+- 仅允许在 `loop()` 循环体内使用（顶层 `wf.agent(..., context_mode="loop")` 会在构建阶段报错），且仅支持普通 iCode 智能体（外部 ACP 智能体配置设置 `context_mode="loop"` 会在 `icode workflow validate` 与运行准入阶段被拒绝）。
+- 同一循环内的不同节点彼此隔离，不共享历史；某一轮因分支跳过该节点时，其既有历史保持不变供后续轮次继续续接。
+- 启用 `context_mode="loop"` 的节点具备独立完整的跨轮上下文管理能力（`compress_context`、`recall_context`、`list_compressed_contexts`、自动压缩与隔离的归档目录索引）；与其它工作流节点一致，不支持 `todo_write`。
+- 每一轮仍按本轮增量切片保存独立的记录归档与用量统计；所属循环结束或运行取消时立即释放该节点的会话资源。
 
 ##### 智能体配置生效范围
 
@@ -270,6 +284,7 @@ ACP 节点的差异如下：
 - `instructions_suffix` 追加到发往外部智能体的用户提示末尾。
 - 节点输出由 [`acp.result_mode`](agent-profile.md#acp) 控制（最后一个消息片段或完整记录）。
 - 工具由外部智能体自行执行，仅当其通过 ACP 发起权限请求时进入 iCode 审批流程。
+- 不支持 `context_mode="loop"`；ACP 节点必须省略 `context_mode` 或保持 `"isolated"`。
 
 #### `BuilderScope.edge`
 
@@ -612,7 +627,7 @@ icode trajectory export --session <session-id> --format perfetto --out workflow.
 icode workflow list [--json]
 ```
 
-文本模式输出 `ID`、`Source`、`Title` 和 `Path`（未知标题显示为 `-`，标题取自已保存的信任记录）。`--json` 模式输出包含 `workflows` 数组的对象，每项含 `id`、`source`（`builtin`/`global`/`workdir`）、`layout`（`file`/`package`）、`title` 与 `path`。跳过文件的告警写入 stderr。
+文本模式输出 `ID`、`Source`、`Title` 和 `Path`（未知标题显示为 `-`，标题取自已保存的信任记录）。`--json` 模式输出包含 `workflows` 数组的对象，每项含 `id`、`source`（`builtin`/`global`/`workdir`/`plugin`）、`layout`（`file`/`package`）、`title` 与 `path`。跳过文件的告警写入 stderr。
 
 ### `icode workflow validate`
 
@@ -682,7 +697,7 @@ FAIL code-review (package): 1 error
 #### 参数
 
 ```shell
-icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--timeout SECONDS] [--json] [-q]
+icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--confirm-bindings DIGEST] [--timeout SECONDS] [--json] [-q]
 ```
 
 | 参数 | 说明 |
@@ -691,6 +706,7 @@ icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--timeou
 | `--input TEXT` | 传给起点的 `WorkflowValue.text`，默认为空字符串（见[多行输入](#多行输入)） |
 | `-s` / `--session` | 在已有工作流会话中发起新运行（不续跑旧运行）；`<workflow-id>` 须与会话绑定的工作流一致 |
 | `--trust` | 信任当前自定义源码与环境（内置工作流无需传入） |
+| `--confirm-bindings DIGEST` | 确认此次工作流使用的插件绑定。先用 `--trust` 查看组件和摘要。插件仍需启用并获授权 |
 | `--timeout SECONDS` | 运行总超时秒数（有限正数），默认不限；超时后取消运行 |
 | `--json` | 以单行 JSON 输出运行结果 |
 | `-q` / `--quiet` | 隐藏 stderr 进度日志，保留警告、错误、加载期输出、节点外输出和最终结果 |

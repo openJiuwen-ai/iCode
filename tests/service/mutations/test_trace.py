@@ -10,6 +10,7 @@ realpath'd, and ``<unknown>`` stands in for unresolvable paths.
 
 from __future__ import annotations
 
+import asyncio
 import stat
 import subprocess
 import sys
@@ -654,16 +655,21 @@ class TestAbortReleasesTrace:
         # that write vanishes from the next workspace notice entirely.
         assert tracker.get_turn_mutations(1).detection_truncated is True
 
-    async def test_cancel_during_finalize_releases_trace_and_window(self, tmp_path, monkeypatch):
-        """An interrupt landing DURING finalize (its executor hops) bypasses
-        the ``cancelled`` flag (which only covers call_next) — the middleware
-        must still abort synchronously on the way out."""
-        import asyncio
+    @pytest.mark.parametrize("child", [False, True], ids=["main", "sub_agent"])
+    @pytest.mark.parametrize("failure", [asyncio.CancelledError, RuntimeError])
+    async def test_finalize_failure_releases_trace_and_window(
+        self, tmp_path, monkeypatch, child: bool, failure: type[BaseException]
+    ):
+        """Failures during finalize bypass call_next's cancellation handling.
+        The middleware must still abort synchronously on the way out."""
         from types import SimpleNamespace
+        from unittest.mock import create_autospec
 
         from chrys.foundation.events.bus import EventBus
         from chrys.foundation.tool_kinds import KIND_SHELL
         from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
+        from chrys.service.agent_middleware.events import tool_settlement
+        from chrys.service.agent_middleware.events.sub_agent_events import SubAgentEventMiddleware
         from chrys.service.agent_middleware.events.tool_events import ToolEventMiddleware
 
         trace_file = _arm_fake_allocation(monkeypatch, tmp_path)
@@ -671,22 +677,31 @@ class TestAbortReleasesTrace:
         tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
         tracker.start_turn(1)
         coord = _make_coordinator(tmp_path, session_id="s1")
-        mw = ToolEventMiddleware(
-            EventBus(),
-            session_id="s1",
-            mutation_tracker=tracker,
-            workspace_cwd=str(root),
-            mutation_coordinator=coord,
-            origin=InvocationOrigin("turn", "s1", "turn-test", None),
-        )
+        turn = InvocationOrigin("turn", "s1", "turn-test", None)
+        if child:
+            mw = SubAgentEventMiddleware(
+                EventBus(),
+                agent_name="Child",
+                invocation_id="child",
+                session_id="s1",
+                mutation_tracker=tracker,
+                workspace_cwd=str(root),
+                mutation_coordinator=coord,
+                origin=InvocationOrigin("sub_agent", "s1", "child", turn),
+            )
+        else:
+            mw = ToolEventMiddleware(
+                EventBus(),
+                session_id="s1",
+                mutation_tracker=tracker,
+                workspace_cwd=str(root),
+                mutation_coordinator=coord,
+                origin=turn,
+            )
 
-        async def cancelled_finalize(*_args, **_kwargs):
-            raise asyncio.CancelledError
-
-        monkeypatch.setattr(
-            "chrys.service.agent_middleware.events.tool_events.finalize_mutation_tracking",
-            cancelled_finalize,
-        )
+        error = failure("during finalize")
+        finalize = create_autospec(tool_settlement.finalize_mutation_tracking, side_effect=error)
+        monkeypatch.setattr(tool_settlement, "finalize_mutation_tracking", finalize)
         ctx = SimpleNamespace(
             function=SimpleNamespace(name="shell", chrys_kind=KIND_SHELL),
             arguments={"command": "true"},
@@ -700,9 +715,11 @@ class TestAbortReleasesTrace:
         async def ok_next() -> None:
             await HookCommitMiddleware().process(ctx, tool)
 
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(failure) as raised:
             await mw.process(ctx, ok_next)
 
+        assert raised.value is error
+        finalize.assert_awaited_once()
         assert shell_trace_argv.get() is None
         assert not trace_file.exists()
         own = _read_own_registry(tmp_path, root, session_id="s1")

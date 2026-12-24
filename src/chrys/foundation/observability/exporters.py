@@ -25,9 +25,9 @@ from __future__ import annotations
 import json
 import logging
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Never
 
-from opentelemetry.sdk._logs.export import LogRecordExporter, LogRecordExportResult
+from opentelemetry.sdk.logs.export import LogRecordExporter, LogRecordExportResult
 from opentelemetry.sdk.trace import SpanProcessor
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from opentelemetry.context import Context
-    from opentelemetry.sdk._logs import ReadableLogRecord
+    from opentelemetry.sdk.logs import ReadableLogRecord
     from opentelemetry.sdk.trace import ReadableSpan, Span
 
     from chrys.foundation.observability.sink import OtelSessionSink
@@ -83,8 +83,8 @@ class SessionJsonlLogExporter(LogRecordExporter):
             return LogRecordExportResult.FAILURE
         return LogRecordExportResult.SUCCESS
 
-    def shutdown(self) -> None:
-        """No-op."""
+    def shutdown(self, timeout_millis: float = 30_000, **_kwargs: Never) -> None:
+        """No-op — the sink closes the log file after each write."""
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         return True

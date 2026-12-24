@@ -311,6 +311,10 @@ async def test_idle_shows_hooks_where_the_quit_hint_was(tmp_path: Path) -> None:
         last_row = _frame(app).splitlines()[-1]
         assert last_row.rstrip().endswith("Hooks"), last_row
         assert "Quit" not in last_row
+        assert _body(app) == "⠿ Hooks"
+        cells = "".join(char for char, _style in _cells(app))
+        assert not any(char in cells for char in "▏│┃|"), cells
+        assert _glyph_color(app) == _word_color(app, "Hooks"), "glyph and word share the muted color"
 
 
 async def test_a_run_shows_after_a_second_and_goes_back_to_hooks_when_it_ends(
@@ -1002,20 +1006,8 @@ def _glyph_color(app: ChrysApp) -> object:
     return cells[match.start()][1].color  # type: ignore[attr-defined]
 
 
-async def test_idle_reads_exactly_dot_grid_hooks_with_no_divider(tmp_path: Path) -> None:
-    bus = EventBus()
-    app = _make_app(tmp_path, bus)
-    async with app.run_test(size=(160, 40)) as pilot:
-        await _ready(pilot)
-        await _shows(pilot, "Hooks")
-        assert _body(app) == "⠿ Hooks"
-        cells = "".join(char for char, _style in _cells(app))
-        assert not any(char in cells for char in "▏│┃|"), cells
-        assert _glyph_color(app) == _word_color(app, "Hooks"), "glyph and word share the muted color"
-
-
 @pytest.mark.parametrize("level", ["full", "none"])
-async def test_running_reads_spinner_space_id(tmp_path: Path, level: str) -> None:
+async def test_running_indicator_shows_the_id_and_respects_animation_level(tmp_path: Path, level: str) -> None:
     from chrys.app.tui.util.spinner import SPINNER_FRAMES
 
     bus = EventBus()
@@ -1029,18 +1021,9 @@ async def test_running_reads_spinner_space_id(tmp_path: Path, level: str) -> Non
         glyphs = SPINNER_FRAMES if level == "full" else "⠿"
         assert re.fullmatch(rf"[{glyphs}] slow-shell", _body(app)), _body(app)
         assert _glyph_color(app) == _word_color(app, "slow-shell")
+        if level != "full":
+            return
 
-
-async def test_the_spinner_turns_while_a_run_is_shown(tmp_path: Path) -> None:
-    from chrys.app.tui.util.spinner import SPINNER_FRAMES
-
-    bus = EventBus()
-    app = _make_app(tmp_path, bus)
-    async with app.run_test(size=(160, 40)) as pilot:
-        await _ready(pilot)
-        app.animation_level = "full"
-        await _snapshot(bus, _view("turning", age=2))
-        await _shows(pilot, "turning")
         frames: set[str] = set()
 
         def collect() -> bool:

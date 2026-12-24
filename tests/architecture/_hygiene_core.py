@@ -147,6 +147,12 @@ def _tree(path: PurePath, source: str) -> ast.Module:
     return ast.parse(source, filename=path.as_posix())
 
 
+@functools.lru_cache(maxsize=1)
+def _module_nodes(tree: ast.Module) -> tuple[ast.AST, ...]:
+    """Share the breadth-first walk across read-only rules checking the same file."""
+    return tuple(ast.walk(tree))
+
+
 def _qualified_name(node: ast.expr) -> str:
     if isinstance(node, ast.Name):
         return node.id

@@ -4,18 +4,24 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from types import ModuleType
+
 import pytest
 from markdown_it.token import Token
 from textual.app import ComposeResult
 from textual.content import Content
 from textual.selection import SELECT_ALL
 
+from chrys.app.tui import clipboard
+from chrys.app.tui.clipboard import paste_text_from_clipboards
 from chrys.app.tui.widgets.markdown.blocks import MarkdownBlock
 from chrys.app.tui.widgets.markdown.copyable import CopyableMarkdown
 from chrys.app.tui.widgets.markdown.parser import _parse_tokens
 from chrys.app.tui.widgets.markdown.widget import VirtualizedMarkdown
 from tests.app.tui.widgets.test_markdown_diagram import _DiagramMarkdownApp
 from tests.app.tui.widgets.test_markdown_render_golden import _MdApp, _render_all_rows, _row_text
+from tests.support.toasts import shown_toasts
 from tests.support.tui_helpers import click_when_settled, delay_resize_dispatch, resize_when_settled
 from tests.support.waiting import wait_for
 
@@ -204,6 +210,45 @@ async def test_final_code_copy_button_stays_visible_inside_containers(
         )
         assert next(iter(md._copy_button_lines)) == line
         assert _row_text(md.render_line(line)).index("Copy") == row.index("Copy") - 6
+
+
+async def test_code_copy_button_keeps_new_cache_for_paste_after_driver_and_host_read_fail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    platform = clipboard.platform_helpers
+    shadow = ModuleType(platform.__name__)
+    shadow.__dict__.update(platform.__dict__)
+    info = replace(platform.get_platform(), os_name="macos")
+    shadow.get_platform = lambda: info
+    monkeypatch.setattr(clipboard, "platform_helpers", shadow)
+    monkeypatch.delenv("TEXTUAL_DRIVER", raising=False)
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    host_writes: list[str] = []
+    monkeypatch.setattr(clipboard, "clipboard_copy", host_writes.append)
+
+    def reject_read() -> str:
+        raise OSError("host clipboard read failed")
+
+    monkeypatch.setattr(shadow, "clipboard_paste", reject_read)
+    app = _CopyApp("> ```text\n> hello\n> ```")
+    async with app.run_test(size=(30, 15)) as pilot:
+        await pilot.pause()
+
+        def cache_then_fail(text: str) -> None:
+            app._clipboard = text
+            raise RuntimeError("terminal clipboard write failed")
+
+        monkeypatch.setattr(app, "copy_to_clipboard", cache_then_fail)
+        app._clipboard = "previous"
+        md = app.query_one(CopyableMarkdown)
+        line = next(iter(md._copy_button_lines))
+        row = _row_text(md.render_line(line))
+        await click_when_settled(pilot, md, offset=(row.index("Copy"), line))
+
+        assert host_writes == ["hello"]
+        assert app.clipboard == "hello"
+        assert paste_text_from_clipboards(app) == "hello"
+        assert [str(toast.message) for toast in shown_toasts(app)] == ["Code block copied to clipboard"]
 
 
 async def test_copy_button_hit_testing_accounts_for_padding_and_border() -> None:

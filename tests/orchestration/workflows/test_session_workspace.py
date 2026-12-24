@@ -350,7 +350,7 @@ async def test_agent_build_uses_only_the_confirmed_workflow_scope(registry, tmp_
             "agent",
             (primary / ".chrys" / "workflows" / "agent.py").read_bytes(),
         )
-    host = make_host(tmp_path, project=primary, profiles=[make_profile(), external])
+    host = make_host(tmp_path, project=primary, profiles=[make_profile(builtins=["filesystem.write"]), external])
     tool_dirs = []
     approval_roots = []
     acp_dirs = []
@@ -403,6 +403,8 @@ async def test_agent_build_uses_only_the_confirmed_workflow_scope(registry, tmp_
             messages, _ = client.call_history[0]
             prompt = "\n".join(message.text or "" for message in messages)
             assert f"Working directory: {json.dumps(str(workflow_cwd), ensure_ascii=False)}" in prompt
+            assert "Session temporary directory:" in prompt
+            assert json.dumps(str(host.workflow_session_dir / "tmp" / "workflows"), ensure_ascii=False)[:-1] in prompt
             assert all(json.dumps(path, ensure_ascii=False) in prompt for path in confirmed_dirs)
             assert json.dumps(str(latest), ensure_ascii=False) not in prompt
             if own_cwd:

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, ClassVar, Protocol
 from rich.text import Text
 from textual import events, on
 from textual.binding import Binding
-from textual.containers import HorizontalGroup, VerticalGroup
+from textual.containers import HorizontalGroup, VerticalGroup, VerticalScroll
 from textual.content import Content
 from textual.strip import Strip
 from textual.visual import Visual
@@ -30,16 +30,18 @@ from chrys.app.tui.util.diff_labels import filter_and_dedupe_entries
 from chrys.app.tui.util.mutation_sources import merge_mutation_source as _merge_source
 from chrys.app.tui.util.removal import remove_children_shielded, remove_shielded
 from chrys.app.tui.widgets import Checkbox, ChrysLoadingIndicator, Select
-from chrys.foundation.i18n import DisplayBlock, DisplayPath, MessageRef, msg
+from chrys.foundation.i18n import DisplayBlock, DisplayPath, DisplaySequence, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.platform.paths import display_relpath
 from chrys.service.mutations.types import (
-    EXCLUSION_PREVIEW_ITEM,
+    ROLLBACK_DETECTION_INCOMPLETE,
     ROLLBACK_WARNING_NOTE,
+    EntryTypeChange,
     FileHashDiff,
     MutationOp,
     MutationProvenance,
     RollbackExclusionReason,
+    RollbackFileWarning,
     exclusion_reason_label,
 )
 
@@ -64,31 +66,37 @@ _NO_ROLLBACK_SNAPSHOTS = msg(
     "tui.rollback.no_snapshots",
     fallback="No saved turns are available to discard yet.",
 )
-_FILES_EXCLUDED_NOTE = msg(
-    "tui.rollback.files_excluded_note",
-    fallback="{count} file excluded from revert: {preview}",
-    plural_fallback="{count} files excluded from revert: {preview}",
-)
+_FILES_EXCLUDED_NOTE = msg("tui.rollback.files_excluded_note", fallback="Leaving {paths} unchanged ({reason})")
+_KEEP_BACKUPS = msg("tui.rollback.keep_backups", fallback="Save file copies")
+_FILES_STAY = msg("tui.rollback.files_stay", fallback="{paths} will stay unchanged.")
+_MOVE_NOTE = msg("tui.rollback.move_note", fallback="Some related files aren't checked.")
+_CHECK_SOURCE = msg("tui.rollback.check_source", fallback="To undo this change, also check {source}.")
 _REVERT_FILE_CHANGES = msg(
     "tui.rollback.revert_file_changes",
-    fallback="Also restore {count} checked file",
-    plural_fallback="Also restore {count} checked files",
+    fallback="Also restore {count} file",
+    plural_fallback="Also restore {count} files",
 )
+_RESTORE_ALL = msg("tui.rollback.restore_all", fallback="Also restore all files")
 _ROLLBACK_TO = msg("tui.rollback.picker.prompt", fallback="Discard starting from")
 _ROLLBACK_CLOSE = msg("tui.rollback.button.close", fallback="Cancel")
 _NO_FILE_CHANGES = msg("tui.rollback.no_file_changes", fallback="No files to restore.")
-_DISCARD_CONVERSATION_ONLY = msg("tui.rollback.button.conversation_only", fallback="Discard conversation only")
+_DISCARD_CONVERSATION_ONLY = msg("tui.rollback.button.conversation_only", fallback="Discard chat only")
 _BACKUP_REMOVED_NOTE = msg(
     "tui.rollback.backup_removed_note",
     fallback=("Backups unavailable. Discarding keeps files unchanged; these turns can no longer restore files."),
 )
-_DISCARD_ALL = msg("tui.rollback.button.discard_all", fallback="Discard all turns")
+_DISCARD_RESTORE = msg("tui.rollback.button.restore", fallback="Discard & restore")
+_DISCARD_SAVE = msg("tui.rollback.button.save", fallback="Discard & save copies")
 _DISCARD_AFTER_TURN = msg("tui.rollback.button.discard_after_turn", fallback="Discard turns {first}–{last}")  # noqa: RUF001
 _DISCARD_TURN = msg("tui.rollback.button.discard_turn", fallback="Discard turn {turn}")
 _TURN = msg("tui.rollback.picker.turn", fallback="Turn {turn}")
 _TURN_PREVIEW = msg("tui.rollback.picker.turn_preview", fallback="Turn {turn} — ")
-_RANGE_RESTORE = msg("tui.rollback.range.restore", fallback="{range}; checked files go back to before turn {turn}")
-_RANGE_KEEP_FILES = msg("tui.rollback.range.keep_files", fallback="{range}; files stay as they are")
+_RANGE_RESTORE = msg(
+    "tui.rollback.range.restore",
+    fallback="{range}, restore {count} file",
+    plural_fallback="{range}, restore {count} files",
+)
+_RANGE_KEEP_FILES = msg("tui.rollback.range.keep_files", fallback="{range}, files stay as they are")
 _RANGE_NOTE_GLYPH = "└─"
 """Hangs the range note from the turn picker, as settings hang a hint from its control."""
 _NOW = msg("tui.rollback.diff.now", fallback="Now")
@@ -103,6 +111,7 @@ _REFRESH_PREVIEW_ERROR = msg(
     fallback="Error: unable to load this discard preview — {detail}",
     multiline=True,
 )
+_PARTIAL_SCAN = msg("tui.rollback.partial_scan", fallback="Backup limit reached. Some files may be skipped in {paths}.")
 _MORE_EXCLUSIONS = msg("tui.rollback.exclusions.more", fallback="+{extra_count} more")
 
 
@@ -112,7 +121,9 @@ _MORE_EXCLUSIONS = msg("tui.rollback.exclusions.more", fallback="+{extra_count} 
 # list of absolute paths when they pressed "& Revert Changes".  An empty
 # list means the user un-checked everything before confirming — still a
 # valid outcome (turns are still popped) and treated as "revert nothing".
-RollbackChoice = tuple[int, bool, list[str] | None]
+# A fourth item pins backups offered for excluded files. They
+# remain recovery-only even if the file becomes eligible before confirm.
+RollbackChoice = tuple[int, bool, list[str] | None] | tuple[int, bool, list[str], tuple[str, ...]]
 
 
 class RollbackModalState(Protocol):
@@ -249,7 +260,7 @@ def _build_cumulative_entries(
 
     for turn in sorted(turns, key=lambda t: t.turn_id):
         for m in turn.mutations:
-            if m.provenance is MutationProvenance.FOREIGN:
+            if m.provenance is MutationProvenance.FOREIGN or m.proves_no_change:
                 continue
             path = plan.path_for(m.path)
             old = plan.path_for(m.old_path) if m.old_path else None
@@ -264,11 +275,25 @@ def _build_cumulative_entries(
                 if m.provenance is MutationProvenance.ASSUMED:
                     inferred_paths.add(entry)
                 sources[entry] = _merge_source(sources.get(entry, ""), m.source.value)
-                result[entry] = FileHashDiff(
+                # A later interrupted file tool may have observed another
+                # version. Use the same shell endpoint the plan will verify.
+                endpoint = plan.endpoints.get(entry)
+                if endpoint is not None:
+                    after, skip, link = endpoint.digest, endpoint.skip, endpoint.is_symlink
+                elif entry in result and m.endpoints_match:
+                    # An interrupted edit may have only observed a temporary
+                    # version. Keep the prior change for the live comparison.
+                    continue
+                elif entry == path:
+                    after, skip, link = m.after_hash, m.after_skip, m.after_symlink
+                else:
+                    after, skip, link = None, None, False
+                diff_type = EntryTypeChange if link is not None and snap.is_symlink != link else FileHashDiff
+                result[entry] = diff_type(
                     before=snap.content_hash if snap.existed else None,
                     before_skip=snap.skip_reason,
-                    after=m.after_hash if entry == path else None,
-                    after_skip=m.after_skip if entry == path else None,
+                    after=after,
+                    after_skip=skip,
                 )
 
     filtered = {path: diff for path, diff in result.items() if not diff.is_net_zero}
@@ -279,8 +304,20 @@ def _build_cumulative_entries(
     store = tracker.store
     entries: list[DiffFileEntry] = []
     for file_path, diff in filtered.items():
+        if file_path in plan.endpoints or plan.blocked_by_missing_backup:
+            after_bytes = store.read_blob(diff.after) if diff.after else None
+        else:
+            # File tools restore the selected snapshot even if the user
+            # edited the file afterwards. Show what would be overwritten.
+            snap = plan_snaps[file_path]
+            live, after_bytes = store.preview_file(snap)
+            kind = EntryTypeChange if live.is_symlink != snap.is_symlink else FileHashDiff
+            diff = kind(
+                before=diff.before, before_skip=diff.before_skip, after=live.content_hash, after_skip=live.skip_reason
+            )
+            if diff.is_net_zero:
+                continue
         before_bytes = store.read_blob(diff.before) if diff.before else None
-        after_bytes = store.read_blob(diff.after) if diff.after else None
         missing_blob = (diff.before is not None and before_bytes is None) or (
             diff.after is not None and after_bytes is None
         )
@@ -357,37 +394,29 @@ def _exclusion_note_text(
     cwd: str,
     locale_controller: LocaleController | None = None,
 ) -> str:
-    """One-line summary of plan exclusions for the modal note section."""
-    parts: list[str] = []
+    """Group skipped names by reason. A partial scan is not a promise to leave every child untouched."""
+
+    def render(reference: MessageRef) -> str:
+        return (
+            format_message(reference)
+            if locale_controller is None
+            else render_str(locale_controller.localizer, reference)
+        )
+
+    groups: dict[RollbackExclusionReason, list[DisplayPath]] = {}
     for path, reason in exclusions[:_EXCLUSION_NOTE_MAX_PATHS]:
-        rel = display_relpath(path, cwd)
+        groups.setdefault(reason, []).append(DisplayPath(display_relpath(path, cwd)))
+    lines = []
+    for reason, paths in groups.items():
         label = exclusion_reason_label(reason)
-        rendered_label = (
-            label
-            if isinstance(label, str)
-            else format_message(label)
-            if locale_controller is None
-            else render_str(locale_controller.localizer, label)
-        )
-        item_reference = EXCLUSION_PREVIEW_ITEM.bind(path=DisplayPath(rel), reason=rendered_label)
-        parts.append(
-            format_message(item_reference)
-            if locale_controller is None
-            else render_str(locale_controller.localizer, item_reference)
-        )
-    more = len(exclusions) - _EXCLUSION_NOTE_MAX_PATHS
-    if more > 0:
-        more_reference = _MORE_EXCLUSIONS.bind(extra_count=more)
-        parts.append(
-            format_message(more_reference)
-            if locale_controller is None
-            else render_str(locale_controller.localizer, more_reference)
-        )
-    count = len(exclusions)
-    reference = _FILES_EXCLUDED_NOTE.bind(count=count, preview=", ".join(parts))
-    return (
-        format_message(reference) if locale_controller is None else render_str(locale_controller.localizer, reference)
-    )
+        names = DisplaySequence(paths)
+        if reason is RollbackExclusionReason.BACKUP_LIMIT:
+            lines.append(render(_PARTIAL_SCAN.bind(paths=names)))
+        else:
+            lines.append(render(_FILES_EXCLUDED_NOTE.bind(paths=names, reason=label)))
+    if len(exclusions) > _EXCLUSION_NOTE_MAX_PATHS:
+        lines.append(render(_MORE_EXCLUSIONS.bind(extra_count=len(exclusions) - _EXCLUSION_NOTE_MAX_PATHS)))
+    return "\n".join(lines)
 
 
 def _warning_note_text(
@@ -400,7 +429,12 @@ def _warning_note_text(
     active peers yield two identical strings — one line suffices.
     """
     unique = dict.fromkeys(w.message for w in warnings)
-    references = (ROLLBACK_WARNING_NOTE.bind(message=message) for message in unique)
+    references = (
+        ROLLBACK_DETECTION_INCOMPLETE.bind()
+        if message is RollbackFileWarning.DETECTION_INCOMPLETE
+        else ROLLBACK_WARNING_NOTE.bind(message=str(message))
+        for message in unique
+    )
     if locale_controller is None:
         return "\n".join(format_message(reference) for reference in references)
     return "\n".join(render_str(locale_controller.localizer, reference) for reference in references)
@@ -489,11 +523,20 @@ def _build_preview_state(
     tracker: MutationTracker,
     target_turn: int,
     cwd: str,
+    plan_augment: Callable[[RollbackPlan, str], RollbackPlan] | None = None,
 ) -> tuple[list[DiffFileEntry], RollbackPlan | None]:
     """Build the expensive rollback entry and plan projection off-loop."""
     plan = plan_for_target(tracker, target_turn)
     if plan is None:
         return [], None
+    # As in the engine, resolve peer claims before deciding which
+    # remaining files need a recovery copy instead of a workspace write.
+    if plan_augment is not None:
+        try:
+            plan = plan_augment(plan, cwd)
+        except Exception:
+            logger.debug("Rollback preview peer augmentation failed", exc_info=True)
+    plan = tracker.preview_rollback(plan, hide_matched=True)
     entries = _entries_for_target(tracker, target_turn, cwd, plan=plan)
     return filter_and_dedupe_entries(entries), plan
 
@@ -706,6 +749,10 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         """
         super().__init__()
         self._tracker = tracker
+        self._has_recovery = False
+        self._move_plan: RollbackPlan | None = None
+        self._backup_only = False
+        self._recovery_only: tuple[str, ...] = ()
         self._blocked_by_missing_backup = False
         self._available_turns = sorted(available_turns)
         self._cwd = cwd
@@ -748,14 +795,14 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
             return
         self._fit_small_window()
         if self._load_state is None:
-            self._refresh_button_labels()
+            self._refresh_button_label()
         self.call_after_refresh(self._start_initial_load)
 
     def on_resize(self, _event: events.Resize) -> None:
         self._fit_small_window()
 
     def _fit_small_window(self) -> None:
-        self.set_class(self.size.width < 80 or self.size.height < 20, "compact")
+        self.set_class(self.size.width < 90 or self.size.height < 20, "compact")
 
     def _start_initial_load(self) -> None:
         self.run_worker(self._load_and_mount_content(), exclusive=True, group="rollback-modal-content")
@@ -785,7 +832,7 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
                 )
                 deferred_content.display = False
                 await self.query_one("#rollback-container", VerticalGroup).mount(deferred_content)
-                self._refresh_button_labels()
+                self._refresh_button_label()
 
             entries, plan = await self._load_preview_state_guarded()
             await self._render_diff_pane(entries, plan)
@@ -892,16 +939,15 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         latest = self._current_turn if self._current_turn is not None else max(self._available_turns, default=0) + 1
         return self._selected_turn + 1, latest
 
-    def _refresh_range_note(self) -> None:
+    def _refresh_range_note(self, effective: int) -> None:
         first, last = self._undo_range()
         label = self._render_message(
             _DISCARD_TURN.bind(turn=first) if first == last else _DISCARD_AFTER_TURN.bind(first=first, last=last)
         )
         full = label
-        if self._pane is not None:
-            checkbox = self.query_one("#revert-checkbox", Checkbox)
+        if self._pane is not None or self._has_recovery:
             reference = (
-                _RANGE_RESTORE.bind(range=label, turn=first) if checkbox.value else _RANGE_KEEP_FILES.bind(range=label)
+                _RANGE_RESTORE.bind(range=label, count=effective) if effective else _RANGE_KEEP_FILES.bind(range=label)
             )
             full = self._render_message(reference)
         self.query_one("#rollback-range-note", _RangeNote).show_note(full, short=label)
@@ -931,28 +977,9 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         tracker = self._tracker
         if tracker is None:
             raise RuntimeError("rollback state was not loaded")
-        entries, plan = await asyncio.to_thread(_build_preview_state, tracker, self._selected_turn, self._cwd)
-        # Paths the plan dropped (non-restorable, move-poisoned, foreign,
-        # …) are surfaced as a non-checkable note, never silently.
-        if plan is not None and self._plan_augment is not None:
-            # Same peer check the engine runs at execution time
-            # (PEER_MODIFIED_SINCE) — the preview must not offer files
-            # the backend will then exclude.  Registry I/O failures
-            # leave the un-augmented plan; the engine re-checks anyway.
-            # Executor hop: augmentation scans and reads peer registry
-            # files — like every engine-side call of the same method,
-            # that I/O must not run on the UI event loop.
-            try:
-                plan = await asyncio.to_thread(self._plan_augment, plan, self._cwd)
-            except Exception:
-                logger.debug("Rollback preview peer augmentation failed", exc_info=True)
-            else:
-                # ``entries`` intersected the UN-augmented plan (inside
-                # ``_entries_for_target``); drop what the peer check just
-                # excluded so the tree matches the plan.
-                excluded_paths = {path for path, _reason in plan.exclusions}
-                entries = [e for e in entries if e.path not in excluded_paths]
-        return entries, plan
+        return await asyncio.to_thread(
+            _build_preview_state, tracker, self._selected_turn, self._cwd, self._plan_augment
+        )
 
     async def _load_preview_state_guarded(self) -> tuple[list[DiffFileEntry], RollbackPlan | None]:
         """Build one preview while backend prompt admission remains fenced."""
@@ -1012,11 +1039,14 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
     async def _show_preview_error(self, exc: Exception) -> None:
         """Replace any prior projection with a non-destructive error state."""
         self._pane = None
+        self._has_recovery = False
+        self._move_plan = None
         self._blocked_by_missing_backup = False
+        self._backup_only = False
         self._set_revert_checkbox_visible(False)
         self._set_empty_layout(True)
         try:
-            self._refresh_button_labels()
+            self._refresh_button_label()
             wrapper = self.query_one("#rollback-diff-wrapper", VerticalGroup)
             await remove_children_shielded(wrapper)
             await wrapper.mount(
@@ -1038,14 +1068,15 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         self._pane = None
         await remove_children_shielded(wrapper)
         self._blocked_by_missing_backup = plan is not None and plan.blocked_by_missing_backup
-        self._refresh_button_labels()
         has_changes = bool(entries) and not self._blocked_by_missing_backup
         exclusions = plan.exclusions if plan is not None else []
         warnings = plan.warnings if plan is not None else []
-        # The revert checkbox has nothing to gate when there are no
-        # file changes at all.  Hide it (rather than disable it) so
-        # the footer collapses to a "Discard / Cancel" pair.
-        self._set_revert_checkbox_visible(has_changes)
+        recovery = bool(plan and plan.recovery_snapshots and not self._blocked_by_missing_backup)
+        self._move_plan = plan if plan and plan.move_sources and has_changes else None
+        self._backup_only = False
+        self._has_recovery = recovery
+        self._recovery_only = plan.recovery_only_paths() if recovery and plan is not None else ()
+        self._set_revert_checkbox_visible(has_changes or recovery)
         # Collapse the modal to content height when there is no diff
         # to show — the big 90% overlay feels empty otherwise.  A CSS
         # class on the container drives the layout swap (see
@@ -1054,11 +1085,15 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         # its full 90%.
         self._set_empty_layout(not has_changes)
         if not has_changes:
-            widgets: list[Static] = [
-                Static(Text(self._render_message(_BACKUP_REMOVED_NOTE.bind())), id="rollback-backup-removed-note")
-                if self._blocked_by_missing_backup
-                else Static(Text(self._render_message(_NO_FILE_CHANGES.bind())), id="rollback-diff-placeholder")
-            ]
+            widgets: list[Static] = []
+            if self._blocked_by_missing_backup:
+                widgets.append(
+                    Static(Text(self._render_message(_BACKUP_REMOVED_NOTE.bind())), id="rollback-backup-removed-note")
+                )
+            elif not recovery and not exclusions:
+                widgets.append(
+                    Static(Text(self._render_message(_NO_FILE_CHANGES.bind())), id="rollback-diff-placeholder")
+                )
             if warnings:
                 widgets.append(
                     Static(Text(_warning_note_text(warnings, self._locale_controller)), id="rollback-warnings-note")
@@ -1072,7 +1107,8 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
                         id="rollback-exclusions-note",
                     )
                 )
-            await wrapper.mount(*widgets)
+            if widgets:
+                await wrapper.mount(*widgets)
             # Reset checkbox state so the next turn (which may have
             # changes) starts in a known state.
             self._sync_revert_checkbox(selected=0, total=0)
@@ -1088,6 +1124,10 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
             column_titles=(self._render_message(_NOW.bind()), self._render_message(_AFTER_UNDO.bind())),
         )
         widgets_with_pane: list[Static | DiffPeriodPane] = [pane]
+        if self._move_plan:
+            summary = Static(id="rollback-move-summary", markup=False)
+            summary.display = False
+            widgets_with_pane.append(summary)
         if warnings:
             # The destructive confirm must not be the first place the
             # user learns a peer is mid-command — surface the advisory
@@ -1102,7 +1142,14 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
                     id="rollback-exclusions-note",
                 )
             )
-        await wrapper.mount(*widgets_with_pane)
+        if len(widgets_with_pane) > 1:
+            await wrapper.mount(pane, VerticalScroll(*widgets_with_pane[1:], id="rollback-notices"))
+        else:
+            await wrapper.mount(pane)
+        if self._move_plan:
+            note = Static(id="rollback-move-note", markup=False)
+            note.display = False
+            await pane.query_one(".diff-body").mount(note)
         await pane.ensure_initialized()
         self._pane = pane
         # Fresh pane → every entry starts checked.
@@ -1147,8 +1194,8 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         Also auto-flips ``value`` at the edges so the visible state
         matches what the confirmation button will actually do:
 
-        - ``selected == 0`` → uncheck (nothing to revert, revert=False).
-        - ``selected == total`` → check (every file included).
+        With no files selected, the footer controls backup export if
+        recovery copies are available. Otherwise it is unchecked.
 
         Programmatic value changes suppress ``Checkbox.Changed`` at the
         source so they cannot cascade back onto the tree after this method
@@ -1158,29 +1205,65 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
             cb = self.query_one("#revert-checkbox", Checkbox)
         except Exception:
             return
-        cb.label = self._render_message(_REVERT_FILE_CHANGES.bind(count=selected))
-        with cb.prevent(Checkbox.Changed):
-            if selected == 0 and cb.value:
-                cb.value = False
-            # On turn change (total changed) force-reset value to True so
-            # the user doesn't inherit the previous turn's toggle state.
-            # Heuristic: a new turn always starts with selected == total.
-            if selected == total and total > 0 and not cb.value:
-                cb.value = True
-        self._refresh_range_note()
-
-    def _refresh_button_labels(self) -> None:
-        first, last = self._undo_range()
-        reference = (
-            _DISCARD_CONVERSATION_ONLY.bind()
-            if self._blocked_by_missing_backup
-            else _DISCARD_ALL.bind()
-            if self._selected_turn == 0
-            else _DISCARD_TURN.bind(turn=first)
-            if first == last
-            else _DISCARD_AFTER_TURN.bind(first=first, last=last)
+        blocked: set[str] = set()
+        if self._move_plan and self._pane:
+            checked = set(self._pane.selected_paths())
+            blocked = self._move_plan.blocked_selection(checked)
+            # Replace a misleading diff when the entire selection is blocked.
+            # With other changes still active, keep their preview and use a short note below.
+            panel = self._pane.query_one("#rollback-move-note", Static)
+            summary = self.query_one("#rollback-move-summary", Static)
+            panel.display = bool(blocked) and len(blocked) == selected
+            summary.display = bool(blocked) and not panel.display
+            if blocked:
+                text = self._blocked_message(self._move_plan, checked, blocked, multiline=panel.display)
+                (panel if panel.display else summary).update(text)
+        effective = selected - len(blocked)
+        if self._pane:
+            self._pane.set_blocked_previews(blocked, hide_all=not effective)
+        has_backup = self._has_recovery or bool(
+            self._move_plan and any(s.content_hash for p, s in self._move_plan.entries if p in blocked)
         )
-        self.query_one("#btn-rollback", Button).label = self._render_message(reference)
+        self._backup_only = not effective and has_backup
+        label = (
+            _KEEP_BACKUPS.bind()
+            if self._backup_only
+            else _REVERT_FILE_CHANGES.bind(count=effective)
+            if effective
+            else _RESTORE_ALL.bind()
+        )
+        cb.label = self._render_message(label)
+        with cb.prevent(Checkbox.Changed):
+            cb.value = bool(effective or (has_backup and (selected or not total or cb.value)))
+        self._refresh_range_note(effective)
+        self._refresh_button_label(effective, save=self._backup_only and cb.value)
+
+    def _blocked_message(self, plan: RollbackPlan, checked: set[str], blocked: set[str], *, multiline: bool) -> Text:
+        """Suggest a single visible prerequisite only when checking it is sufficient."""
+        hint = _MOVE_NOTE.bind()
+        if len(blocked) == 1 and self._pane:
+            path = next(iter(blocked))
+            sources = plan.move_sources.get(path, ())
+            if len(sources) == 1:
+                source = sources[0]
+                if (
+                    source not in checked
+                    and self._pane.has_entry(source)
+                    and not plan.blocked_selection(checked | {source})
+                ):
+                    hint = _CHECK_SOURCE.bind(source=DisplayPath(display_relpath(source, self._cwd)))
+        paths = sorted(blocked)
+        preview = [DisplayPath(display_relpath(p, self._cwd)) for p in paths[:_EXCLUSION_NOTE_MAX_PATHS]]
+        more = len(paths) - len(preview)
+        names = DisplaySequence(
+            [*preview, self._render_message(_MORE_EXCLUSIONS.bind(extra_count=more))] if more else preview
+        )
+        result = self._render_message(_FILES_STAY.bind(paths=names))
+        return Text.assemble((result, "bold"), "\n" if multiline else " ", self._render_message(hint))
+
+    def _refresh_button_label(self, effective: int = 0, *, save: bool = False) -> None:
+        action = _DISCARD_RESTORE if effective else _DISCARD_SAVE if save else _DISCARD_CONVERSATION_ONLY
+        self.query_one("#btn-rollback", Button).label = self._render_message(action.bind())
 
     @on(Select.Changed, "#rollback-turn-select")
     async def _on_turn_changed(self, event: Select.Changed) -> None:
@@ -1202,7 +1285,7 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
                 event.select.value = self._selected_turn
             return
         self._selected_turn = new_turn
-        self._refresh_button_labels()
+        self._refresh_button_label()
         await self._refresh_diff_pane()
 
     @on(Button.Pressed, "#btn-rollback")
@@ -1210,11 +1293,8 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         """Confirm handler — decide whether to revert files based on
         the footer checkbox **and** the tree selection.
 
-        The rule the user asked for: revert iff the checkbox is
-        checked *and* at least one file is selected in the tree.
-        Otherwise fall through to a history-only rollback with no
-        file restoration — matches what the user sees in the
-        checkbox state.
+        With no actionable tree, the checkbox can still request
+        recovery copies without writing any workspace files.
         """
         if not self._content_ready or self._preview_refreshing or self._preview_failed:
             return
@@ -1224,8 +1304,17 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
             want_revert = bool(cb.value)
         except Exception:
             want_revert = False
-        if want_revert and paths and not self._blocked_by_missing_backup:
-            self.dismiss((self._selected_turn, True, paths))
+        if want_revert and (paths or self._has_recovery) and not self._blocked_by_missing_backup:
+            # A source may return before the engine rebuilds the plan. Honor
+            # the picker's promise to leave blocked destinations untouched.
+            recovery_only = self._recovery_only
+            if self._move_plan and (blocked := self._move_plan.blocked_selection(set(paths))):
+                recovery_only += tuple(path for path in paths if path in blocked)
+                paths = [path for path in paths if path not in blocked]
+            if recovery_only:
+                self.dismiss((self._selected_turn, True, paths, recovery_only))
+            else:
+                self.dismiss((self._selected_turn, True, paths))
         else:
             # No revert — selected_paths is moot, pass ``None`` so the
             # backend takes the plain-rollback path unambiguously.
@@ -1239,7 +1328,9 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
     def _on_selection_changed(self, event: DiffPeriodPane.SelectionChanged) -> None:
         """Keep the revert-checkbox label in sync with the tree."""
         event.stop()
-        self._sync_revert_checkbox(selected=event.selected_count, total=event.total_count)
+        if self._pane is not None and not self._preview_refreshing:
+            selected, total = self._pane.selection_counts()
+            self._sync_revert_checkbox(selected=selected, total=total)
 
     @on(Checkbox.Changed, "#revert-checkbox")
     def _on_revert_checkbox_changed(self, event: Checkbox.Changed) -> None:
@@ -1247,11 +1338,16 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
 
         Clicking the "Revert N file changes" checkbox off should clear
         the tree selection; clicking it back on should re-select
-        everything. Programmatic writes from ``_sync_revert_checkbox``
+        everything unless the label has switched to keeping backups.
+        In that state only the tree can select files for restoration.
+        Programmatic writes from ``_sync_revert_checkbox``
         prevent this message at the source because they already reflect the
         tree state.
         """
         event.stop()
+        if self._backup_only:
+            self._refresh_button_label(save=bool(event.value))
+            return
         if self._pane is None:
             return
         self._pane.set_all_checked(bool(event.value))

@@ -284,6 +284,22 @@ def test_a_request_list_built_before_the_merge_is_brought_in_line() -> None:
     assert sum(is_archive_index(message) for message in wire) == 1
 
 
+def test_archive_preview_excludes_old_summaries_without_mutating_the_request() -> None:
+    from copy import deepcopy
+
+    state = _state_with_folds(6)
+    wire = deepcopy(_wire(state))
+    merge = _merge(state)
+    assert merge is not None
+    preview = list(wire)
+    assert project_archive(state, preview, preview=True)
+    assert preview[0] is merge.index
+    assert sum(is_archived_summary(m) for m in preview) == len(merge.merged_summaries)
+    assert not any(is_archived_summary(m) or is_archive_index(m) for m in wire)
+    assert project_archive(state, wire)
+    assert _visible(wire) == _visible(preview)
+
+
 def test_a_request_list_drops_the_index_a_later_merge_replaced() -> None:
     state = _state_with_folds(6, unfolded_turns=7)
     first = _merge(state)

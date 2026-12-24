@@ -43,6 +43,7 @@ from chrys.service.workspaces.registry import WorkspaceRegistry
 from tests.support import workspace_engine
 from tests.support.background_tasks import HeldProcess
 from tests.support.event_capture import capture_event_sequence, capture_events
+from tests.support.gc_isolation import freeze_prior_modules as freeze_prior_modules
 from tests.support.rollback_spec import PROFILE, ask
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 from tests.support.workspace_engine import (
@@ -64,6 +65,8 @@ from tests.support.workspace_registry import (
 )
 from tests.support.workspace_registry import default_workspace_registry as default_workspace_registry
 from tests.support.workspace_registry import workspace_store as workspace_store
+
+pytestmark = pytest.mark.usefixtures("freeze_prior_modules")
 
 
 @pytest.mark.parametrize("supply_preflight", [False, True], ids=["engine", "tui"])

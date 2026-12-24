@@ -35,7 +35,7 @@ from tests.app.tui.screens.test_prompt_shortcut_send import hold_next, notices, 
 from tests.support.event_capture import capture_events
 from tests.support.rollback_spec import drain
 from tests.support.tui_helpers import ChatPanelApp, click_when_settled
-from tests.support.waiting import wait_for
+from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT, wait_for, with_wait_deadline
 
 pytestmark = pytest.mark.usefixtures("frozen_earlier_heap")
 
@@ -319,14 +319,17 @@ async def test_running_click_is_refused_and_link_remains_visible(agent_engine, t
 
 
 @pytest.mark.parametrize("settle", [False, True], ids=["timeout", "finishes-in-time"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_interrupted_final_save_wait_is_bounded_and_preserves_turn(agent_engine, tmp_path, monkeypatch, settle):
-    """Keep the real final SessionSaved handler busy beyond the allowed wait."""
+    """Hold the real final SessionSaved handler until rollback waits for it or times out."""
     from chrys.app.tui.screens.main import rollback_controller
 
     assert rollback_controller.ROLLBACK_WAIT_SECONDS == 10
-    # Exercise the bound with a short window; its length is the constant above.
+    # Only the timeout case needs a short clock. A successful save still
+    # has real work to finish after its SessionSaved handler is released.
     wait_seconds = 0.5
-    monkeypatch.setattr(rollback_controller, "ROLLBACK_WAIT_SECONDS", wait_seconds)
+    if not settle:
+        monkeypatch.setattr(rollback_controller, "ROLLBACK_WAIT_SECONDS", wait_seconds)
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         await submit(session, "baseline")
         hold = session.hold()
@@ -344,16 +347,40 @@ async def test_interrupted_final_save_wait_is_bounded_and_preserves_turn(agent_e
         button = next(b for b in card.query(Button) if str(b.label) == "Discard This Turn")
         button.scroll_visible(animate=False, immediate=True)
         results = await capture_events(session.bus, ev.RollbackResult)
-        started = asyncio.get_running_loop().time()
+        assert lifecycle is not None and not lifecycle.done()
+        quiesce = rollback_controller.await_task_quiescence
+        loop = asyncio.get_running_loop()
+        disabled_at_wait = []
+        elapsed = None
+
+        async def observe_wait(task):
+            nonlocal elapsed
+            if task is not lifecycle or task.done():
+                return await quiesce(task)
+            # Pilot may finish draining the click after the short deadline.
+            # Measure only the real wait, including the cancellation on timeout.
+            disabled_at_wait.append(button.disabled)
+            started = loop.time()
+            try:
+                await quiesce(task)
+            finally:
+                elapsed = loop.time() - started
+
+        monkeypatch.setattr(rollback_controller, "await_task_quiescence", observe_wait)
         await click_when_settled(session.pilot, button)
-        assert button.disabled
+        await wait_for(
+            lambda: bool(disabled_at_wait), pilot=session.pilot, description="rollback waiting for final save"
+        )
+        assert disabled_at_wait == [True]
         assert not results
         if settle:
+            # The click must return while the final save is still held.
+            assert button.disabled and elapsed is None
             save.release()
-            # The click waits for the save, then asks before it discards.
             await wait_for(
                 lambda: isinstance(session.app.screen, ConfirmDialog) and session.app.screen.is_mounted,
                 pilot=session.pilot,
+                timeout=ENGINE_TURN_TIMEOUT,
             )
             assert not results
             await click_when_settled(session.pilot, "#confirm-yes")
@@ -368,7 +395,7 @@ async def test_interrupted_final_save_wait_is_bounded_and_preserves_turn(agent_e
             timeout=wait_seconds + 5,
             description="bounded rollback wait limit",
         )
-        elapsed = asyncio.get_running_loop().time() - started
+        assert elapsed is not None
         assert wait_seconds * 0.8 <= elapsed <= wait_seconds + 5
         assert lifecycle is not None and not lifecycle.done() and not lifecycle.cancelled()
         assert not button.disabled

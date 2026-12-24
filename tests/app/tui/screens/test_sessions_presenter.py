@@ -11,6 +11,7 @@ from pathlib import Path
 
 from rich.cells import cell_len
 
+from chrys.app.tui.screens.sessions import presenter
 from chrys.app.tui.screens.sessions.presenter import (
     COLUMNS,
     DEFAULT_SORT_COLUMN,
@@ -140,6 +141,14 @@ class TestElideMiddle:
         cells = row_cells(_meta("abc", cwd=f"/repos/{long_dir}"), now=_BASE)
         assert cells["directory"] == "Lazy-Theta-w…ding-master"
 
+    def test_an_emoji_directory_does_not_overflow_the_column(self) -> None:
+        """The column is 24 cells wide whatever the name is made of; the emoji must not spill."""
+        family = "👨\u200d👩\u200d👧\u200d👦"
+        long_dir = family * 13
+        cells = row_cells(_meta("abc", cwd=f"/repos/{long_dir}"), now=_BASE)
+        assert cells["directory"] == f"{family * 6}…{family * 5}"
+        assert cell_len(cells["directory"]) <= 24
+
 
 class TestFormatTokens:
     def test_below_thousand_is_verbatim(self) -> None:
@@ -250,12 +259,14 @@ class TestForkTree:
             _meta("kid-a", minutes_old=8, parent="root"),
             _meta("kid-b", minutes_old=6, parent="root"),
             _meta("grand", minutes_old=4, parent="kid-b"),
+            _meta("cousin", minutes_old=2, parent="kid-a"),
         ]
         rows = build_session_rows(sessions, sort_column="last_active", sort_reverse=False)
-        assert _ids(rows) == ["root", "kid-a", "kid-b", "grand"]
+        assert _ids(rows) == ["root", "kid-a", "cousin", "kid-b", "grand"]
         by_id = {row.meta.session_id: row for row in rows}
         assert by_id["kid-a"].tree_prefix == "├ "
         assert by_id["kid-b"].tree_prefix == "└ "
+        assert by_id["cousin"].tree_prefix == "│ └ "
         assert by_id["grand"].tree_prefix == "  └ "
         assert by_id["grand"].depth == 2
 
@@ -369,6 +380,23 @@ class TestFilter:
         assert by_id["fork"].matched is True
         assert by_id["fork"].depth == 1
 
+    def test_forks_do_not_force_formatting_unmatched_leaves(self) -> None:
+        sessions = [
+            _meta("parent"),
+            _meta("hit", parent="parent", title="needle"),
+            _meta("sibling", parent="parent"),
+            _meta("other"),
+        ]
+        rendered = []
+
+        def render(message):
+            rendered.append(message)
+            return "now"
+
+        rows = build_session_rows(sessions, query="needle", now=_BASE, render_message=render)
+        assert _ids(rows) == ["parent", "hit"]
+        assert len(rendered) == 2
+
     def test_no_match_returns_empty(self) -> None:
         assert build_session_rows([_meta("aaa")], query="zzz-no-match") == []
 
@@ -479,6 +507,14 @@ class TestHiddenPromptTier:
         assert rows[0].prompt_only is True
         assert "heisenbug" in rows[0].prompt_snippet
 
+    def test_snippet_matches_part_of_an_expanding_lowercase_character(self) -> None:
+        prompt = "x" * 40 + "İ" + "y" * 40
+        sessions = [_meta("aaa", prompts=prompt)]
+        for query in ("i", "\u0307", "i\u0307"):
+            (row,) = build_session_rows(sessions, query=query)
+            assert row.prompt_only
+            assert row.prompt_snippet == "…" + "x" * 24 + "İ" + "y" * 24 + "…"
+
     def test_snippet_uses_whole_string_lowercase_match_position(self) -> None:
         """The snippet must anchor on the SAME lowered string the row
         filter searched.  Whole-string lower() gives a word-final capital
@@ -511,6 +547,42 @@ class TestRankSearchMatches:
         ]
         assert _ranked(sessions, "  KERNEL ") == ["c-newer", "c-oldest", "p-newest", "p-older"]
         assert _ranked(sessions, "nothing like it") == []
+
+    def test_ranking_and_rows_skip_prompt_search_after_a_visible_match(self) -> None:
+        searched: list[str] = []
+
+        class Prompt(str):
+            def lower(self) -> str:
+                searched.append(str(self))
+                return super().lower()
+
+        chat = _meta("c1", title="Search", prompts=Prompt("chat search"))
+        workflow = _workflow("w1", title="Search", input_text=Prompt("workflow search"))
+        sessions = [
+            _meta("c2", prompts=Prompt("chat prompt search")),
+            chat,
+            _workflow("w2", input_text=Prompt("workflow prompt search")),
+            workflow,
+        ]
+
+        assert _ranked(sessions, "SEARCH") == ["c1", "w1", "c2", "w2"]
+        assert searched == ["chat prompt search", "workflow prompt search"]
+
+        searched.clear()
+        for build_rows, prompt in (
+            (build_session_rows, "chat prompt search"),
+            (build_workflow_rows, "workflow prompt search"),
+        ):
+            rows = build_rows(sessions, query="SEARCH")
+            assert [row.prompt_only for row in rows] == [False, True]
+            assert [row.prompt_snippet for row in rows] == ["", prompt]
+        assert searched == ["chat prompt search", "workflow prompt search"]
+
+        # A caller asking how a row matches still sees both hits.
+        assert isinstance(chat, ChatSessionMeta)
+        both = presenter.SearchMatch(cells=True, prompt=True)
+        assert presenter.chat_match(chat, "search") == both
+        assert presenter.workflow_match(workflow, "search", workflow_status_labels()) == both
 
     def test_ranking_selects_exactly_the_rows_the_page_shows(self) -> None:
         """The page re-filters its fresh metas by the same rule, so a result never vanishes from its page."""
@@ -569,6 +641,7 @@ class TestRankSearchMatches:
         third = sessions[2]
         assert isinstance(third, WorkflowSessionMeta)
         third.latest_run = None
+        assert _ranked(sessions, "  ") == ["wf-1", "wf-2"]
         assert _ranked(sessions, "review") == ["wf-1"]
         assert _ranked(sessions, "error") == ["wf-2"]  # the label the Status column shows
         assert _ranked(sessions, "failed") == []  # the internal status name shows nowhere
@@ -577,3 +650,61 @@ class TestRankSearchMatches:
         rows = build_workflow_rows(sessions, query="parser")
         assert [(row.meta.session_id, row.prompt_only) for row in rows] == [("wf-1", True)]
         assert set(rows[0].cells) == {column.key for column in WORKFLOW_COLUMNS}
+
+    def test_shared_directory_is_elided_once_per_ranking(self, monkeypatch) -> None:
+        sessions = [
+            _meta("aaa", title="project first", cwd="/work/shared-directory-name-that-is-very-long"),
+            _meta("bbb", minutes_old=1, title="project second", cwd="/work/shared-directory-name-that-is-very-long"),
+            _meta("ccc", minutes_old=2, title="project third", cwd="/work/shared-directory-name-that-is-very-long"),
+            _meta("ddd", minutes_old=3, title="project fourth", cwd="/work/another-long-directory-name-here"),
+        ]
+        calls = 0
+        real_elide = presenter.elide_middle
+
+        def counting(text: str, width: int) -> str:
+            nonlocal calls
+            calls += 1
+            return real_elide(text, width)
+
+        monkeypatch.setattr(presenter, "elide_middle", counting)
+        assert _ranked(sessions, "project") == ["aaa", "bbb", "ccc", "ddd"]
+        assert calls == 2
+        assert _ranked(sessions, "project") == ["aaa", "bbb", "ccc", "ddd"]
+        assert calls == 4
+
+    def test_the_directory_cache_does_not_change_the_ranking(self, monkeypatch) -> None:
+        sessions = [
+            _meta("aaa", title="alpha 项目", cwd="/work/一个非常非常长的中文目录名称用来测试截断"),
+            _meta("bbb", minutes_old=1, title="alpha 🇨🇳", cwd="/work/🇨🇳🇨🇳🇨🇳🇨🇳🇨🇳🇨🇳🇨🇳"),
+            _meta("ccc", minutes_old=2, title="alpha other", cwd="/other/一个非常非常长的中文目录名称用来测试截断"),
+        ]
+        direct = _ranked(sessions, "alpha")
+        calls = 0
+        real_elide = presenter.elide_middle
+
+        def counting(text: str, width: int) -> str:
+            nonlocal calls
+            calls += 1
+            return real_elide(text, width)
+
+        monkeypatch.setattr(presenter, "elide_middle", counting)
+        assert _ranked(sessions, "alpha") == direct == ["aaa", "bbb", "ccc"]
+        # The same directory name under a different parent reuses the same cut.
+        assert calls == 2
+
+    def test_shared_directory_is_elided_once_across_chat_and_workflow(self, monkeypatch) -> None:
+        chat = _meta("chat-a", title="alpha chat", cwd="/work/a-directory-name-longer-than-the-cap")
+        workflow = _workflow("wf-a", title="alpha wf", input_text="alpha")
+        workflow.primary_cwd = "/other/a-directory-name-longer-than-the-cap"
+        calls = 0
+        real_elide = presenter.elide_middle
+
+        def counting(text: str, width: int) -> str:
+            nonlocal calls
+            calls += 1
+            return real_elide(text, width)
+
+        monkeypatch.setattr(presenter, "elide_middle", counting)
+        sessions: list[SessionMeta] = [chat, workflow]
+        assert _ranked(sessions, "alpha") == ["chat-a", "wf-a"]
+        assert calls == 1

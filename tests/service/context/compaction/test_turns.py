@@ -11,6 +11,7 @@ from chrys.kernel import (
     project_included_messages,
 )
 from chrys.kernel.loop import _wire_message_view
+from chrys.service.agent_middleware.reminders.records import ReminderItem
 from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
 from chrys.service.context.compaction import (
     _REASON_CURRENT_TURN_DROP,
@@ -366,7 +367,7 @@ class TestResolveTurnsWithState:
         work = [*_build_tool_group("c0", "read_file", "x" * 200), *_build_tool_group("c1", "grep", "x" * 200)]
         state = {"messages": [opener, *work]}
         wire = [_wire_message_view(m) for m in _wire_view(state)]
-        wire[0] = SystemReminderMiddleware._create_enriched(wire[0], ["runtime reminder"], [])
+        wire[0] = SystemReminderMiddleware._create_enriched(wire[0], [ReminderItem("turn", "runtime reminder")], [])
         assert all(a is not b for a, b in zip(wire[0].contents, opener.contents, strict=False))
 
         resolved = _resolve_turns(wire, state)
@@ -584,7 +585,7 @@ async def test_phase4_runs_when_reminder_rebuilds_the_stored_opener():
     for i in range(6):
         state["messages"].extend(_build_tool_group(f"c{i}", "read_file", "x" * 3000))
     wire = [_wire_message_view(m) for m in _wire_view(state)]
-    wire[0] = SystemReminderMiddleware._create_enriched(wire[0], ["runtime reminder"], [])
+    wire[0] = SystemReminderMiddleware._create_enriched(wire[0], [ReminderItem("turn", "runtime reminder")], [])
 
     generator = StubLastWordsGenerator()
     received: list[CompactionInfo] = []

@@ -10,8 +10,9 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
+from chrys.foundation.models.plugins import MANAGED_PLUGIN_BINDINGS_KEY
 from chrys.foundation.recovery import RecoveryPersistOutcome
-from chrys.service.agent_middleware.reminders.archive_pointer import CATALOG_POINTER_RECORD_COUNT_STATE_KEY
+from chrys.service.agent_middleware.system_reminder import SERVICE_CATALOGS_KEY
 from chrys.service.profiles.models.schema import API_STYLE_RESPONSES
 from chrys.service.session import checkpoint as session_checkpoint
 from chrys.service.session.persistence import has_real_messages
@@ -20,6 +21,7 @@ from chrys.service.trajectory.items import ensure_history_item_ids
 if TYPE_CHECKING:
     from chrys.foundation.models.session_surface import SessionSurface
     from chrys.foundation.models.workspace import Workspace
+    from chrys.orchestration.engine.build.loaded import LoadedAgent
     from chrys.orchestration.engine.run.turn_state import TurnRuntimeState
     from chrys.orchestration.engine.state.active_session import ActiveSession
     from chrys.orchestration.engine.state.current_agent import CurrentAgent
@@ -58,6 +60,17 @@ class RecoveryCheckpoints(Protocol):
     async def persist_now(self) -> bool: ...
     async def persist_barrier(self) -> RecoveryPersistOutcome: ...
     async def flush(self) -> None: ...
+
+
+def _capture_compaction(loaded: LoadedAgent) -> session_checkpoint.CompactionSnapshot:
+    """Read the note, dropped calls, budget and catalog count from one build without yielding."""
+    last_words = loaded.last_words
+    return session_checkpoint.CompactionSnapshot(
+        last_words=last_words.get_last_words(),
+        manifest=last_words.get_last_words_manifest(),
+        breaker=last_words.get_last_words_breaker_state(),
+        catalog_pointer_record_count=loaded.reminder_middleware.sources.archive_pointer.record_count_state(),
+    )
 
 
 class SessionWriter:
@@ -139,6 +152,13 @@ class SessionWriter:
             ),
         )
 
+    def _record_plugin_bindings(self, state: dict[str, Any]) -> None:
+        # Historical influence survives disable. Only the last build needs a readable catalog on restore.
+        if self._current.has_plugin_bindings():
+            state[MANAGED_PLUGIN_BINDINGS_KEY] = True
+        else:
+            state.pop(MANAGED_PLUGIN_BINDINGS_KEY, None)
+
     async def save_current_session(self, *, raise_on_error: bool = False) -> bool:
         """Auto-save the current chat session state to disk."""
         save = object()
@@ -151,6 +171,7 @@ class SessionWriter:
         await self.flush()
         if self._current.loaded is None or self._session.suppress_save:
             return False
+        self._record_plugin_bindings(self._current.loaded.bindings.backend.history_state)
         # Serialize mutation tracker into session state
         if self._session.mutation_tracker is not None:
             self._current.loaded.bindings.backend.history_state["chrys_mutations"] = (
@@ -169,39 +190,8 @@ class SessionWriter:
         else:
             self._current.loaded.bindings.backend.history_state.pop("chrys_todos", None)
         self._current.loaded.bindings.backend.history_state.update(self._session.runtime_meta.to_state_dict())
-        # Persist the Phase 4 LAST_WORDS note so a post-restart resume can
-        # re-inject it — the compacted turn's tool-call history is already
-        # dropped from ``messages``, and the note is its only replacement.
-        if self._current.loaded is not None:
-            last_words = self._current.loaded.last_words.get_last_words()
-            if last_words:
-                self._current.loaded.bindings.backend.history_state["last_words"] = last_words
-            else:
-                self._current.loaded.bindings.backend.history_state.pop("last_words", None)
-            manifest = self._current.loaded.last_words.get_last_words_manifest()
-            if manifest:
-                self._current.loaded.bindings.backend.history_state["last_words_manifest"] = manifest
-            else:
-                self._current.loaded.bindings.backend.history_state.pop("last_words_manifest", None)
-            breaker = self._current.loaded.last_words.get_last_words_breaker_state()
-            if breaker:
-                self._current.loaded.bindings.backend.history_state["last_words_breaker"] = breaker
-            else:
-                self._current.loaded.bindings.backend.history_state.pop("last_words_breaker", None)
-            catalog_pointer_record_count = (
-                self._current.loaded.reminder_middleware.sources.archive_pointer.record_count_state()
-            )
-            if catalog_pointer_record_count is not None:
-                self._current.loaded.bindings.backend.history_state[CATALOG_POINTER_RECORD_COUNT_STATE_KEY] = (
-                    catalog_pointer_record_count
-                )
-            else:
-                self._current.loaded.bindings.backend.history_state.pop(CATALOG_POINTER_RECORD_COUNT_STATE_KEY, None)
-        else:
-            # Note + manifest are erasure-protected while middleware is
-            # temporarily unavailable. The breaker is deliberately not:
-            # failed-attempt truth must be written unconditionally.
-            self._current.loaded.bindings.backend.history_state.pop("last_words_breaker", None)
+        compaction = _capture_compaction(self._current.loaded)
+        compaction.apply_to(self._current.loaded.bindings.backend.history_state, detach=False)
         if self._current.manifest.active_profile is None:
             service_session_id = None
         elif (
@@ -224,9 +214,16 @@ class SessionWriter:
         if scope is not None:
             scope.checkpoint(self._current.loaded.bindings.backend.history_state)
         identity = self.session_identity()
+        history = self._current.loaded.bindings.backend.history_state
+        if service_session_id:
+            checkpoint = self._current.loaded.reminder_middleware.catalog_checkpoint(
+                service_session_id, messages=history.get("messages")
+            )
+            if checkpoint:
+                history = {**history, SERVICE_CATALOGS_KEY: checkpoint}
         saved = await self._persistence.save_session(
             identity.session_id,
-            self._current.loaded.bindings.backend.history_state,
+            history,
             **identity.metadata,
             service_session_id=service_session_id,
             raise_on_error=raise_on_error,
@@ -284,7 +281,8 @@ class SessionWriter:
         # between recovers the input without one: the retry rebuilds the turn's
         # reminders (one prompt-cache miss at the tail), while an injection's
         # hook reminders, which lived only in the lost process, are not re-sent.
-        return session_checkpoint.build_recovery_state(
+        self._record_plugin_bindings(self._current.loaded.bindings.backend.history_state)
+        snapshot = session_checkpoint.build_recovery_state(
             self._current.loaded.bindings.backend.history_state,
             self._current.loaded.loop_recorder,
             mutation_tracker=self._session.mutation_tracker,
@@ -296,22 +294,16 @@ class SessionWriter:
             user_reminder_source=self._current.loaded.bindings.inputs.input_properties,
             consumed_injections=list(self._current.loaded.consumed_injections),
             insert_index=self._turn_state.history_start_index,
-            last_words=self._current.loaded.last_words.get_last_words() if self._current.loaded is not None else None,
-            last_words_manifest=(
-                self._current.loaded.last_words.get_last_words_manifest() if self._current.loaded is not None else None
-            ),
-            last_words_breaker=(
-                self._current.loaded.last_words.get_last_words_breaker_state()
-                if self._current.loaded is not None
-                else None
-            ),
-            catalog_pointer_record_count=(
-                self._current.loaded.reminder_middleware.sources.archive_pointer.record_count_state()
-                if self._current.loaded is not None
-                else None
-            ),
+            compaction=_capture_compaction(self._current.loaded),
             todos=self._session.todo_tracker.serialize() if self._session.todo_tracker is not None else None,
         )
+        if snapshot is not None:
+            # An empty-input poll can confirm a rolled-back request before
+            # the next tool checkpoint. Finalization still needs the same records.
+            self._current.loaded.reminder_middleware.reapply_confirmed_deliveries(
+                snapshot.get("messages", []), snapshot=True
+            )
+        return snapshot
 
     async def persist_now(self) -> bool:
         """Strictly persist the newest recovery snapshot after draining older writes."""

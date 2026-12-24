@@ -44,13 +44,20 @@ from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionItem
 from chrys.app.workspace_commands import COMMAND_UNAVAILABLE_RUNNING
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar, sanitize_terminal_block
+from chrys.foundation.models.plugins import looks_like_qualified_plugin_route
 from chrys.foundation.platform import safe_getcwd
-from chrys.foundation.text.draft_references import labels_as_words, labels_from_words
+from chrys.foundation.text.draft_references import (
+    DraftReference,
+    DraftReferences,
+    ReferenceLabel,
+    expand_references,
+)
 from chrys.foundation.text.mentions import format_file_mention
 from chrys.foundation.text.slash import parse_slash_draft
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.service.profiles.models.schema import is_model_profile_selectable
 from chrys.service.prompt_shortcuts import (
+    PromptExpansion,
     PromptShortcut,
     expand_template,
     load_prompt_shortcuts,
@@ -82,9 +89,21 @@ class TypedName:
     command or skill, so it may yet be a shortcut.
     """
 
-    kind: Literal["none", "command", "skill", "shortcut", "pending"]
+    kind: Literal["none", "command", "skill", "shortcut", "pending", "unavailable"]
     shortcut: PromptShortcut | None = None
     arguments: str = ""
+    missing_tools: tuple[str, ...] = ()
+    arguments_start: int | None = None
+    """The arguments' absolute start in the source draft; None when the command has no original source."""
+
+
+@dataclass(frozen=True, slots=True)
+class _ArgumentReference:
+    """One live label occurrence inside a shortcut's arguments, local to the argument string."""
+
+    start: int
+    end: int
+    reference: DraftReference
 
 
 _SUGGESTIONS_FILES_TITLE = msg("tui.suggestions.files_title", fallback="Files under {root}")
@@ -114,6 +133,14 @@ _SUGGESTIONS_PROMPT_HISTORY_NO_MATCH = msg(
 _SUGGESTIONS_SYSTEM_COMMANDS = msg("tui.suggestions.system_commands", fallback="System Commands")
 _SUGGESTIONS_LOADED_SKILLS = msg("tui.suggestions.loaded_skills", fallback="Loaded Skills")
 _SUGGESTIONS_PROMPT_SHORTCUTS = msg("tui.suggestions.prompt_shortcuts", fallback="Prompt Shortcuts")
+_PROMPT_MISSING_TOOLS = msg(
+    "tui.prompt_shortcuts.missing_tools",
+    fallback="The current agent is missing tools required by this shortcut: {tools}",
+)
+_PROMPT_INVALID_REFERENCES = msg(
+    "tui.prompt_shortcuts.invalid_references",
+    fallback="Could not expand the shortcut safely. The draft was left unchanged.",
+)
 _PROMPT_HINT_ARGUMENT = msg("tui.prompt_shortcuts.hint.argument", fallback="argument {position}")
 _PROMPT_HINT_ARGUMENTS = msg("tui.prompt_shortcuts.hint.arguments", fallback="arguments")
 _SUGGESTIONS_SHADOWED = msg("tui.suggestions.shadowed", fallback="shadowed by /{name}")
@@ -649,7 +676,7 @@ class SuggestionHandler:
         # Opening filters by the live draft.
         self.on_slash_triggered()
 
-    def _exact_command_value(self, query: str) -> str | None:
+    def _exact_command_value(self, query: str, typed: TypedName) -> str | None:
         """The row a fully typed name would run: the one :meth:`resolve_typed_name` names.
 
         The groups are listed in another order, so without this the first
@@ -657,7 +684,6 @@ class SuggestionHandler:
         """
         if not query:
             return None
-        typed = self.resolve_typed_name(f"/{query}")
         if typed.kind == "command":
             command = self._command_for_token(query)
             return command.name if command is not None else None
@@ -696,19 +722,26 @@ class SuggestionHandler:
             )
         return items
 
+    def _skill_routes(self, skills: list[RuntimeSkillDetails] | None = None) -> dict[str, RuntimeSkillDetails]:
+        source = self._state.runtime.details.skill_details if skills is None else skills
+        return {name: skill for skill in source for name in (skill.name, skill.qualified_route) if name}
+
     def _runtime_skill_suggestion_items(
-        self,
-        skills: list[RuntimeSkillDetails] | None = None,
+        self, skills: list[RuntimeSkillDetails] | None = None, *, query: str = ""
     ) -> list[SuggestionItem]:
-        """Build grouped runtime-skill suggestion items."""
+        """Offer the qualified route even when a command shadows the short name."""
+        from chrys.app.tui.widgets.chrome.file_scanner import fuzzy_filter
+
         items: list[SuggestionItem] = []
-        source_skills = skills if skills is not None else self._state.runtime.details.skill_details
-        for skill in source_skills:
-            shadowing_command = self._command_for_token(skill.name)
+        routes = self._skill_routes(skills)
+        names = fuzzy_filter(query, list(routes), max_results=20) if query else list(routes)
+        for name in names:
+            skill = routes[name]
+            shadowing_command = self._command_for_token(name)
             items.append(
                 SuggestionItem(
-                    value=skill.name,
-                    label=self._runtime_skill_label(skill.name, skill.description),
+                    value=name,
+                    label=self._runtime_skill_label(name, skill.description),
                     section=self._render_message(_SUGGESTIONS_LOADED_SKILLS.bind()),
                     kind="skill",
                     disabled=shadowing_command is not None,
@@ -717,7 +750,7 @@ class SuggestionHandler:
                         if shadowing_command is not None
                         else ""
                     ),
-                    marquee_start=len(f"/{skill.name}  ") if skill.description.strip() else None,
+                    marquee_start=len(f"/{name}  ") if skill.description.strip() else None,
                 )
             )
         return items
@@ -794,9 +827,16 @@ class SuggestionHandler:
 
     def _known_shortcuts(self) -> list[PromptShortcut]:
         """The shortcuts to show or match now: none while they are still being read."""
-        return self._shortcuts() or []
+        return [command for command in self._shortcuts() or [] if not self._missing_tools(command)]
 
-    def resolve_typed_name(self, text: str) -> TypedName:
+    def _missing_tools(self, command: PromptShortcut) -> tuple[str, ...]:
+        if not command.uses:
+            return ()
+        from chrys.service.plugins.resolver import missing_shortcut_tools
+
+        return missing_shortcut_tools(command.uses, self._state.runtime.details.extensions)
+
+    def resolve_typed_name(self, text: str, *, source_start: int | None = None) -> TypedName:
         """What a typed ``/name arguments`` names: the one answer every way of sending or expanding acts on.
 
         A typed name resolves to the first of: system command (or alias),
@@ -807,21 +847,34 @@ class SuggestionHandler:
         While the shortcuts for the folders in force are still being read, a
         name that is no command or skill is ``pending``: acted on now, a
         shortcut would go to the model as plain text, unexpanded.
+
+        *source_start* is the text's left trim in the source draft, when this
+        text still has one; only then does the resolved shortcut keep the
+        argument slice's absolute start.
         """
-        slash = parse_slash_draft(text.strip())
+        parsed = text.strip()
+        slash = parse_slash_draft(parsed)
         if slash is None or not slash.name:
             return TypedName("none")
         name, arguments = slash.name, slash.arguments
         if self._command_for_token(name) is not None:
             return TypedName("command")
-        if any(skill.name == name for skill in self._state.runtime.details.skill_details):
+        if name in self._skill_routes():
             return TypedName("skill")
         shortcuts = self._shortcuts()
         if shortcuts is None:
             return TypedName("pending")
         key = name.casefold()
         shortcut = next((c for c in shortcuts if c.name.casefold() == key), None)
-        return TypedName("none") if shortcut is None else TypedName("shortcut", shortcut, arguments)
+        if shortcut is None:
+            return TypedName("none")
+        if missing := self._missing_tools(shortcut):
+            return TypedName("unavailable", missing_tools=missing)
+        arguments_start = None
+        if source_start is not None:
+            leading = len(text) - len(text.lstrip())
+            arguments_start = source_start + leading + slash.arguments_start
+        return TypedName("shortcut", shortcut, arguments, arguments_start=arguments_start)
 
     def prompt_shortcut_sources_loader(self) -> Callable[[], list[tuple[Path, list[PromptShortcut]]]]:
         """A blocking read of the shortcuts by source folder for the current workspace, as the / list reads them."""
@@ -830,10 +883,13 @@ class SuggestionHandler:
     def _prompt_shortcut_folders(self) -> dict[str, Any]:
         """Where the loader reads shortcuts from for the current workspace."""
         workspace = self._state.workspace.membership
-        return prompt_shortcut_folders(
+        folders = prompt_shortcut_folders(
             self._current_file_root(),
             [directory.path for directory in workspace.working_dirs] if workspace is not None else (),
+            include_managed=True,
         )
+        folders["extensions"] = self._state.runtime.details.extensions
+        return folders
 
     async def _load_prompt_shortcuts(
         self, generation: int, folders: dict[str, Any], load: Callable[[], list[PromptShortcut]]
@@ -908,36 +964,147 @@ class SuggestionHandler:
             return False
         from chrys.app.tui.widgets.chrome.file_scanner import fuzzy_filter
 
-        names = [skill.name for skill in self._state.runtime.details.skill_details]
+        names = list(self._skill_routes())
         return bool(fuzzy_filter(slash.name, names) or self._prompt_shortcuts_matching(slash.name))
 
     def _prompt_shortcut_for_value(self, value: str) -> PromptShortcut | None:
         """Return the shortcut a row stands for (:func:`_prompt_row_value`)."""
         return next((c for c in self._known_shortcuts() if _prompt_row_value(c) == value), None)
 
-    def _expand_prompt_shortcut(self, command: PromptShortcut, arguments: str) -> None:
+    def _expand_prompt_shortcut(
+        self,
+        command: PromptShortcut,
+        arguments: str,
+        *,
+        draft: ChatDraft | None = None,
+        arguments_start: int | None = None,
+    ) -> bool:
         # The file's text reaches the terminal through the input bar: no escape or control codes, tabs kept.
         # A label in the arguments is one argument, as it is one unit in the draft;
         # the expansion keeps every offset, so its fields still line up.
-        expansion = expand_template(
-            sanitize_terminal_block(command.template),
-            labels_as_words(arguments, self._view.input_references()),
-            default_hint=self._default_prompt_hint,
+        template = sanitize_terminal_block(command.template)
+        snapshot = draft if draft is not None else self._view.input_draft()
+        try:
+            expansion, carried, typed_arguments = self._expand_sourced_prompt_shortcut(
+                command, template, arguments, snapshot, arguments_start
+            )
+        except ValueError:
+            self._callbacks.notify_warning(
+                _PROMPT_INVALID_REFERENCES.bind(),
+                _SUGGESTIONS_PROMPT_SHORTCUTS.bind(),
+                5,
+            )
+            return False
+        typed_text = ""
+        if command.plugin_pin is not None:
+            typed_text = f"/{command.name} {typed_arguments}".rstrip()
+        owner = ShortcutIntent(
+            command.name,
+            command.agent,
+            command.model,
+            path=command.path,
+            plugin_pin=command.plugin_pin,
+            typed_text=typed_text,
         )
-        owner = ShortcutIntent(command.name, command.agent, command.model, path=command.path)
-        self._view.expand_prompt_in_input(ChatDraft(labels_from_words(expansion.text), tuple(expansion.fields), owner))
+        self._view.expand_prompt_in_input(ChatDraft(expansion.text, tuple(expansion.fields), owner, carried))
+        return True
+
+    def _expand_sourced_prompt_shortcut(
+        self,
+        command: PromptShortcut,
+        template: str,
+        arguments: str,
+        snapshot: ChatDraft,
+        arguments_start: int | None,
+    ) -> tuple[PromptExpansion, DraftReferences, str]:
+        active = self._argument_references(snapshot, arguments, arguments_start)
+        expansion = expand_template(
+            template,
+            arguments,
+            default_hint=self._default_prompt_hint,
+            references=tuple((item.start, item.end, index) for index, item in enumerate(active)),
+        )
+        output_labels: list[ReferenceLabel] = []
+        previous_end = 0
+        for start, end, occurrence in expansion.references:
+            if occurrence < 0 or occurrence >= len(active):
+                raise ValueError("output reference occurrence index is unknown")
+            entry = active[occurrence].reference
+            if start < previous_end or start < 0 or end <= start or end > len(expansion.text):
+                raise ValueError("output reference spans are out of order or bounds")
+            if expansion.text[start:end] != entry.label:
+                raise ValueError("output reference span does not match its entry label")
+            output_labels.append(ReferenceLabel(entry, start, end))
+            previous_end = end
+        carried = snapshot.references.at(tuple(output_labels))
+        typed_arguments = arguments
+        if command.plugin_pin is not None and active:
+            local_references = snapshot.references.at(
+                tuple(ReferenceLabel(item.reference, item.start, item.end) for item in active)
+            )
+            typed_arguments = expand_references(arguments, local_references)
+        return expansion, carried, typed_arguments
+
+    @staticmethod
+    def _argument_references(
+        snapshot: ChatDraft, arguments: str, arguments_start: int | None
+    ) -> tuple[_ArgumentReference, ...]:
+        if arguments_start is not None and (
+            arguments_start < 0
+            or arguments_start + len(arguments) > len(snapshot.text)
+            or snapshot.text[arguments_start : arguments_start + len(arguments)] != arguments
+        ):
+            raise ValueError("shortcut arguments do not match the draft source")
+        if arguments_start is None or not snapshot.references:
+            return ()
+        bound = snapshot.references.bound
+        if bound is None:
+            return ()
+        previous_end = 0
+        for item in bound:
+            if item.start < 0 or item.end <= item.start or item.end > len(snapshot.text):
+                raise ValueError("reference span out of draft bounds")
+            if item.start < previous_end:
+                raise ValueError("reference spans are unsorted or overlapping")
+            previous_end = item.end
+        current_by_identity = {id(entry.identity): entry for entry in snapshot.references.entries}
+        arguments_end = arguments_start + len(arguments)
+        active: list[_ArgumentReference] = []
+        for item in bound:
+            if item.end <= arguments_start or item.start >= arguments_end:
+                continue
+            if item.start < arguments_start or item.end > arguments_end:
+                raise ValueError("reference span crosses the argument slice")
+            text = snapshot.text[item.start : item.end]
+            if text != item.reference.label:
+                continue
+            current = current_by_identity.get(id(item.reference.identity))
+            if current is None or current.label != text:
+                continue
+            active.append(_ArgumentReference(item.start - arguments_start, item.end - arguments_start, current))
+        return tuple(active)
 
     def _default_prompt_hint(self, position: int | None) -> str:
         if position is None:
             return self._render_message(_PROMPT_HINT_ARGUMENTS.bind())
         return self._render_message(_PROMPT_HINT_ARGUMENT.bind(position=position))
 
-    def expand_typed_name(self, typed: TypedName) -> bool:
-        """Expand *typed* into the draft when it names a prompt shortcut; returns whether it expanded."""
+    def expand_typed_name(self, typed: TypedName, draft: ChatDraft | None = None) -> bool:
+        """Handle a typed shortcut, keeping the draft intact if its tools are missing."""
+        if typed.kind == "unavailable":
+            self.dismiss_suggestions()
+            self._callbacks.notify_warning(
+                _PROMPT_MISSING_TOOLS.bind(tools=", ".join(typed.missing_tools)),
+                _SUGGESTIONS_PROMPT_SHORTCUTS.bind(),
+                5,
+            )
+            return True
         if typed.shortcut is None:
             return False
         self.dismiss_suggestions()
-        self._expand_prompt_shortcut(typed.shortcut, typed.arguments)
+        self._expand_prompt_shortcut(
+            typed.shortcut, typed.arguments, draft=draft, arguments_start=typed.arguments_start
+        )
         return True
 
     def on_file_triggered(self) -> None:
@@ -1401,6 +1568,11 @@ class SuggestionHandler:
                 return
             from chrys.app.tui.widgets.chrome.file_scanner import fuzzy_filter
 
+            typed = self.resolve_typed_name(f"/{query}", source_start=None)
+            if typed.kind == "unavailable":
+                # Enter must not accept a fuzzy match for an exact but unavailable name.
+                self.dismiss_suggestions()
+                return
             visible = self._visible_slash_commands()
             all_names: list[str] = []
             name_to_cmd: dict[str, SlashCommandDef] = {}
@@ -1420,21 +1592,16 @@ class SuggestionHandler:
             disabled = self._disabled_commands()
             items = self._command_suggestion_items(ordered_cmds, disabled)
             items.extend(self._prompt_shortcut_suggestion_items(self._prompt_shortcuts_matching(query)))
-            skills = self._state.runtime.details.skill_details
-            if query:
-                skill_names = [skill.name for skill in skills]
-                skill_matches = fuzzy_filter(query, skill_names, max_results=20)
-                skill_by_name = {skill.name: skill for skill in skills}
-                ordered_skills = [skill_by_name[name] for name in skill_matches if name in skill_by_name]
-            else:
-                ordered_skills = skills
-            items.extend(self._runtime_skill_suggestion_items(list(ordered_skills)))
+            items.extend(self._runtime_skill_suggestion_items(query=query))
+            if typed.kind == "pending":
+                # Show fuzzy matches without accepting /clear while an exact /cle may still load.
+                disabled = {item.value for item in items}
             self._view.update_suggestions(
                 items,
-                disabled=self._disabled_commands(),
+                disabled=disabled,
                 title=self._suggestion_title("commands"),
                 keep_selection=keep_selection,
-                initial=self._exact_command_value(query),
+                initial=self._exact_command_value(query, typed),
             )
 
         elif self._suggestion_mode == "subcommands":
@@ -1509,10 +1676,34 @@ class SuggestionHandler:
             return
         self._view.move_suggestion_cursor(direction)
 
+    def waiting_for_exact_shortcut(self, value: str) -> bool:
+        """Keep a fuzzy choice in the list until the refresh confirms which rows still exist."""
+        if self._prompt_shortcuts_loading is None:
+            return False
+        text = self._view.input_value()
+        slash = parse_slash_draft(text)
+        if not slash or not slash.name or not slash.bare:
+            return False
+        return value != self._exact_command_value(slash.name, self.resolve_typed_name(text))
+
     def on_suggestion_select(self, execute: bool) -> bool:
         """Handle Tab/Enter on suggestion list. Returns True if handled."""
         if self._defer_prompt_history_key("select", "execute" if execute else "insert"):
             return True
+        if execute and self._suggestion_mode == "commands" and self._prompt_shortcuts_loading is None:
+            text = self._view.input_value()
+            slash = parse_slash_draft(text)
+            if (
+                slash
+                and slash.bare
+                and looks_like_qualified_plugin_route(slash.name)
+                and self.resolve_typed_name(text).kind == "none"
+                and self._view.chosen_suggestion() is None
+            ):
+                # Let admission check the typed route instead of executing a similar command.
+                self.dismiss_suggestions()
+                self._view.submit_from_input()
+                return True
         selected = self._view.select_highlighted_suggestion(execute=execute)
         if not selected and execute:
             mode = self._suggestion_mode
@@ -1538,14 +1729,14 @@ class SuggestionHandler:
                 self.dismiss_suggestions()
                 command = self._prompt_shortcut_for_value(text)
                 if command is not None:
-                    self._expand_prompt_shortcut(command, "")
+                    self._expand_prompt_shortcut(command, "", draft=self._view.input_draft(), arguments_start=None)
                 return
             if kind == "skill":
                 self.dismiss_suggestions()
                 if execute:
                     if self._state.transition_busy:
                         return
-                    self._view.set_input_value("")
+                    self._view.consume_suggestion_input()
                     self._callbacks.submit_user_text(f"/{text}")
                 else:
                     self._view.replace_input_trigger_text("/", f"/{text} ")
@@ -1567,7 +1758,7 @@ class SuggestionHandler:
                 return
             if execute:
                 self.dismiss_suggestions()
-                self._view.set_input_value("")
+                self._view.consume_suggestion_input()
                 cmd.action("")
             else:
                 self._view.replace_input_trigger_text("/", f"/{text} ")
@@ -1592,7 +1783,7 @@ class SuggestionHandler:
                 if not execute:
                     self._view.replace_input_trigger_text("/", f"/{cmd.name} {action} {text}")
                     return
-                self._view.set_input_value("")
+                self._view.consume_suggestion_input()
                 cmd.action(f"{action} {text}")
             elif (spec := cmd.subcommand_arguments.get(text)) is not None and spec.choices is not None:
                 self._view.replace_input_trigger_text("/", f"/{cmd.name} {text} ")
@@ -1603,7 +1794,7 @@ class SuggestionHandler:
             else:
                 # Execute immediately for parameterless subcommands
                 self.dismiss_suggestions()
-                self._view.set_input_value("")
+                self._view.consume_suggestion_input()
                 cmd.action(text)
 
         elif mode == "files":
@@ -1620,19 +1811,19 @@ class SuggestionHandler:
             self.dismiss_suggestions()
             if self._state.transition_busy:
                 return
-            self._view.set_input_value("")
+            self._view.consume_suggestion_input()
             self._callbacks.start_agent_profile_switch(text)
 
         elif mode == "models":
             self.dismiss_suggestions()
             if self._state.transition_busy:
                 return
-            self._view.set_input_value("")
+            self._view.consume_suggestion_input()
             self._callbacks.start_model_profile_switch(text)
 
         elif mode == "history":
             self.dismiss_suggestions()
-            self._view.set_input_value(text)
+            self._view.select_input_history(text)
 
     @property
     def suggestion_mode(self) -> str | None:

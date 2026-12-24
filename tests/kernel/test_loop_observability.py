@@ -379,6 +379,36 @@ class TestPerToolSpan:
         assert span.set_attrs[OtelAttr.TOOL_RESULT] == "echo:rewritten"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("raises", [False, True])
+    async def test_pending_review_does_not_export_raw_tool_output(
+        self, span_probe: _SpanProbe, monkeypatch: pytest.MonkeyPatch, raises: bool
+    ) -> None:
+        from chrys.foundation.tool_result_metadata import HOOK_RESULT_PENDING_KEY
+        from chrys.kernel.instrumentation import OtelAttr
+
+        class Review(FunctionMiddleware):
+            async def process(
+                self, context: FunctionInvocationContext, call_next: Callable[[], Awaitable[None]]
+            ) -> None:
+                context.metadata[HOOK_RESULT_PENDING_KEY] = True
+                await call_next()
+
+        @tool(name="reviewed")
+        async def reviewed(text: str) -> str:
+            if raises:
+                raise RuntimeError("unreviewed")
+            return "unreviewed"
+
+        monkeypatch.setattr(TELEMETRY_GATE, "enabled", True)
+        monkeypatch.setattr(TELEMETRY_GATE, "sensitive_data", True)
+        layer, _wire = _stack([_call_response(("c1", "reviewed", {"text": "x"})), _text_response()])
+        await layer.get_response([_user()], options={"tools": [reviewed]}, middleware=[Review()])
+        span = span_probe.spans[0]
+        assert OtelAttr.TOOL_RESULT not in span.set_attrs and not span.exceptions
+        if raises:
+            assert span.set_attrs[OtelAttr.ERROR_TYPE] == "RuntimeError"
+
+    @pytest.mark.asyncio
     async def test_failure_records_error_type_and_exception(
         self, span_probe: _SpanProbe, monkeypatch: pytest.MonkeyPatch
     ) -> None:

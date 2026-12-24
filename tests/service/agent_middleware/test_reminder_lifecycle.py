@@ -182,7 +182,7 @@ async def test_repeated_request_observers_record_once_and_deliver_once() -> None
     await _call(stack, [u1], requests=2)
 
     assert u1.additional_properties[_RECORD] == [
-        {"kind": "event", "text": "src/a.py changed"},
+        {"kind": "event", "text": "src/a.py changed", "source": "host"},
         {"kind": "catalog", "text": TODO_A, "name": "todo"},
     ]
     assert stack.middleware.take_undelivered_file_change() is None
@@ -415,7 +415,8 @@ async def test_held_catalogs_clear_for_the_call_and_survive_only_a_poll() -> Non
         seen.append(held_catalogs(stack))
 
     await _call(stack, [u1], answer="resp_1")
-    assert held_catalogs(stack) == ("resp_1", {"skills": SKILLS})
+    confirmed = require(held_catalogs(stack))
+    assert (confirmed.handle, confirmed.versions) == ("resp_1", {"skills": SKILLS})
 
     await _call(stack, [u1], options={"conversation_id": "resp_1"}, fail=True, during=_see)
     assert seen == [None]

@@ -32,12 +32,15 @@ import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from chrys.foundation.events.types import SessionTitleUpdated
+from chrys.foundation.events.types import SessionTitleUpdated, Warning
+from chrys.foundation.i18n import msg
+from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.turns import is_continuation_message
 from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 from chrys.foundation.util.once_close import OnceClose, finish_close
 from chrys.kernel.compaction import EXCLUDED_KEY
+from chrys.service.profiles.models.schema import BoundModelProfile
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
@@ -50,6 +53,11 @@ if TYPE_CHECKING:
     from chrys.service.state.store import StateStore
 
 logger = logging.getLogger(__name__)
+
+_TITLE_NATIVE_MODEL = msg(
+    "tui.session_title.native_model",
+    fallback="Plugin models cannot generate session titles. Set model.role.session_title to a non-plugin model.",
+)
 
 _SYSTEM_PROMPT = """You create concise, stable titles for chat conversations.
 
@@ -205,29 +213,29 @@ def _conversation_text(engine: AgentEngine, *, max_tokens: int | None = None) ->
         return ""
     lines: list[str] = []
     has_user_line = False
-    for msg in messages:
-        marker_kind = msg.additional_properties.get(HistoryMarkerKind.KEY)
+    for message in messages:
+        marker_kind = message.additional_properties.get(HistoryMarkerKind.KEY)
         if marker_kind in HistoryMarkerKind.SESSION_COUNT_EXCLUDED:
             continue
         # Compaction flags summarized-away messages instead of deleting
         # them; mirror the model-prompt view rather than resending them.
-        if msg.additional_properties.get(EXCLUDED_KEY):
+        if message.additional_properties.get(EXCLUDED_KEY):
             continue
-        if msg.role not in ("user", "assistant"):
+        if message.role not in ("user", "assistant"):
             continue
         # A synthetic ``continue`` nudge is neither a "User:" line nor
         # grounds for the has_user_line gate — a nudge alone must not
         # authorize a title side call.
-        if msg.role == "user" and is_continuation_message(msg):
+        if message.role == "user" and is_continuation_message(message):
             continue
-        text = (msg.text or "").strip()
+        text = (message.text or "").strip()
         if not text:
             continue
         if len(text) > _MESSAGE_SNIPPET_MAX_CHARS:
             text = text[:_MESSAGE_SNIPPET_MAX_CHARS] + "..."
-        label = "User" if msg.role == "user" else "Assistant"
+        label = "User" if message.role == "user" else "Assistant"
         lines.append(f"{label}: {text}")
-        has_user_line = has_user_line or msg.role == "user"
+        has_user_line = has_user_line or message.role == "user"
     if not has_user_line:
         return ""
     if max_tokens is not None:
@@ -479,6 +487,17 @@ class SessionTitleUpdater:
             return
         existing_title = meta.generated_title
         profile = _resolve_title_profile(engine)
+        if isinstance(profile, BoundModelProfile):
+            notice = _TITLE_NATIVE_MODEL.bind()
+            await self._bus.publish(
+                Warning(
+                    session_id=session_id,
+                    code="session_title_plugin_model",
+                    message=format_message(notice),
+                    display_message=notice,
+                )
+            )
+            return
         token_budget = max(1, int(profile.max_context_tokens * _TRANSCRIPT_CONTEXT_FRACTION))
         transcript = _conversation_text(engine, max_tokens=token_budget)
         if not transcript:

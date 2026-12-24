@@ -1439,6 +1439,7 @@ async def test_sub_agent_event_middleware_hook_denial_metadata_split():
     assert manager.after_payloads[0]["result"] == {
         "text": "Error: blocked by inner policy",
         "duration_ms": 0,
+        "image_count": 0,
         "error": False,
         "failed": True,
         "approval_rejected": True,
@@ -1756,6 +1757,75 @@ async def test_empty_text_response_returns_error_string():
     assert result.startswith("Error: sub-agent '")
     assert "returned no output" in result
     assert ctrl.status == SubAgentStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["paused", "completed", "cancelled"])
+@pytest.mark.parametrize("logging_enabled", [True, False])
+async def test_sub_agent_restores_catalog_confirmed_by_empty_poll(
+    tmp_path: Path, status: str, logging_enabled: bool
+) -> None:
+    from chrys.foundation.retry import restore_message_properties, snapshot_message_properties
+    from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
+    from chrys.kernel import ChatResponse
+    from chrys.kernel.middleware import ChatContext
+    from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
+    from chrys.service.llm.openai_responses.decode import OpenAIContinuationToken
+    from chrys.service.state.serializers import serialize_state
+    from tests.support.reminder_calls import establish_request
+
+    carrier = Message("user", ["original input"])
+    ensure_analytics_item_id(carrier.additional_properties)
+    session = AgentSession()
+    session.state["chrys_history"] = {"messages": [carrier]}
+    reminder = SystemReminderMiddleware(skill_catalog_provider=lambda: "updated skills")
+    reminder.prepare_turn()
+    snapshot = snapshot_message_properties([carrier])
+    token = OpenAIContinuationToken(response_id="resp_bg")
+    create = ChatContext(client=None, messages=[carrier], options={})
+
+    async def start() -> None:
+        await establish_request(create)
+        create.result = ChatResponse(messages=[], continuation_token=token)
+
+    await reminder.process(create, start)
+    restore_message_properties([carrier], snapshot)
+    poll = ChatContext(client=None, messages=[], options={"continuation_token": token})
+
+    async def retrieve() -> None:
+        poll.result = ChatResponse(messages=[], response_id="resp_bg", conversation_id="resp_bg")
+
+    await reminder.process(poll, retrieve)
+    saved = []
+
+    class Writer:
+        active = True
+        path = tmp_path / "log.json"
+
+        async def write(self, *, state, **kwargs):
+            saved.append(serialize_state(state))
+            return True
+
+    ctrl = kernel_shell(
+        invocation_id="audit-poll",
+        conversation=Conversation(),
+        parent_origin=None,
+        tool_name="Explore",
+        agent_name="Explore",
+        event_bus=None,
+        agent=_ScriptedAgent(),
+        session=session,
+        loop_recorder=LoopRecorder(),
+        prompt="original input",
+        run_kwargs={},
+        reminder_middleware=reminder,
+        log_writer=Writer() if logging_enabled else None,
+    )
+    assert await ctrl.policy._write_log(status=status, ended=status != "paused") is logging_enabled
+    records = carrier.additional_properties[HistoryMarkerKind.SYSTEM_REMINDERS_KEY]
+    assert [item["text"] for item in records if item.get("name") == "skills"] == ["updated skills"]
+    if logging_enabled:
+        assert saved[0]["messages"][0]["additional_properties"][HistoryMarkerKind.SYSTEM_REMINDERS_KEY] == records
 
 
 @pytest.mark.asyncio

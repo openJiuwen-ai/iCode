@@ -30,7 +30,7 @@ Syntax errors, top-level exceptions, build validation failures, or a missing `wo
 
 ### File discovery
 
-A workflow is either a single `.py` file or a workflow folder containing an entry file of the same name (e.g., `code-review/code-review.py`). The workflow ID is the filename without `.py`, or the folder name—independent of the `WorkflowBuilder` title.
+A native workflow is either a single `.py` file or a workflow folder containing an entry file of the same name (e.g., `code-review/code-review.py`). The workflow ID is the filename without `.py`, or the folder name—independent of the `WorkflowBuilder` title.
 
 iCode searches these locations:
 
@@ -39,6 +39,9 @@ iCode searches these locations:
 | `.chrys/workflows/` in the current working directory | `workdir` |
 | Under the iCode config directory: `%APPDATA%\chrys\workflows\` (Windows); `~/.chrys/workflows/` (Linux/macOS) | `global` |
 | Built-in examples shipped with iCode | `builtin` |
+| Plugins enabled in the primary working directory | `plugin` |
+
+Use the full ID from `icode workflow list` for a [packaged workflow](../guides/extensions/plugins.md#package-a-workflow), such as `acme/review-kit:workflow/check`. It can coexist with a native workflow named `check`.
 
 When multiple workflows share an ID, the first readable one wins in this order:
 
@@ -216,6 +219,7 @@ agent(
     instructions_suffix=None,
     timeout=None,
     retry=None,
+    context_mode="isolated",
 ) -> NodeHandle
 ```
 
@@ -227,19 +231,29 @@ agent(
 | `instructions_suffix` | Optional extra instructions for this node |
 | `timeout` | Seconds per attempt (unlimited by default; positive number or `None`) |
 | `retry` | [`Retry`](#retry) instance; omitted defaults to 3 attempts with 0 backoff |
+| `context_mode` | Context lifecycle across loop iterations: `"isolated"` (default, fresh context every iteration) or `"loop"` (continue conversation across iterations of the enclosing `loop()`, regular iCode agents only) |
 
 ##### Profile and model resolution
 
 - `profile` matches in this order: ID → exact name → exact display name → case-insensitive name → case-insensitive display name; missing or ambiguous matches raise an error.
 - `model` matches in this order: ID → exact name → case-insensitive name; missing or ambiguous matches raise an error.
+- A packaged workflow resolves its declared agent and model aliases first. Other nodes can use authorized plugin profiles by qualified name. Each workflow uses the plugins enabled in its primary working directory.
+- Select the workflow default in **Run Settings**. Chat attachments do not carry over. Review the workflow bindings before running. If the approval judge resolves to a plugin model, the workflow requests manual approval.
 - Regular iCode agents resolve models in priority order:
   1. Explicit `model` argument to `agent()` (errors if unavailable).
   2. Model bound to the agent profile (falls back if missing).
   3. Workflow default model (from “Run Settings” in TUI, or saved session model with CLI `--session`), falling back to the [iCode default model](settings.md#agents-models-and-requests).
 
-##### Input and output
+##### Input, output, and loop context continuation
 
-Agent nodes receive upstream `WorkflowValue.text` as the user message (`WorkflowValue.data` is not automatically included) and return `WorkflowValue(text=reply, data=None)`. If the final response contains no text, intermediate text emitted during execution is concatenated in order. Each agent node has an isolated context; edges do not pass conversation history or tool logs.
+Agent nodes receive upstream `WorkflowValue.text` as the user message (`WorkflowValue.data` is not automatically included) and return `WorkflowValue(text=reply, data=None)`. If the final response contains no text, intermediate text emitted during execution is concatenated in order. Edges never pass conversation history or tool logs between different nodes.
+
+By default (`context_mode="isolated"`), every activation—including each iteration of a `loop()`—starts with an isolated context. Setting `context_mode="loop"` on a regular iCode agent inside a `loop()` body keeps that node's own conversation history across iterations of the same loop activation:
+
+- Only valid inside a `loop()` body (`wf.agent(..., context_mode="loop")` fails at build time) and only supported for regular iCode agents (external ACP agent profiles with `context_mode="loop"` are rejected by `icode workflow validate` and at run admission).
+- Different nodes inside the same loop never share history; skipped iterations leave the node's prior history intact for later iterations.
+- Loop-continuing nodes gain full independent context management across iterations (`compress_context`, `recall_context`, `list_compressed_contexts`, automatic compaction, and an isolated compaction archive catalog). Like other workflow nodes, `todo_write` remains unavailable.
+- Each iteration still saves its own sliced transcript archive and incremental usage, and the node's session is closed when the enclosing loop finishes or the run is cancelled.
 
 ##### Agent profile support
 
@@ -270,6 +284,7 @@ Differences for ACP nodes:
 - `instructions_suffix` is appended to the user prompt sent to the remote agent.
 - Output follows [`acp.result_mode`](agent-profile.md#acp) (last message segment or full transcript).
 - The external agent runs its own tools; only ACP permission requests enter iCode's approval flow.
+- `context_mode="loop"` is not supported; ACP nodes must omit `context_mode` or use `"isolated"`.
 
 #### `BuilderScope.edge`
 
@@ -612,7 +627,7 @@ List available workflows using [file discovery](#file-discovery) rules without e
 icode workflow list [--json]
 ```
 
-Text mode displays `ID`, `Source`, `Title`, and `Path` (`-` for unknown titles; custom titles come from saved trust records). `--json` outputs an object with a `workflows` array containing `id`, `source` (`builtin`/`global`/`workdir`), `layout` (`file`/`package`), `title`, and `path`. Warnings for skipped files go to stderr.
+Text mode displays `ID`, `Source`, `Title`, and `Path` (`-` for unknown titles; custom titles come from saved trust records). `--json` outputs an object with a `workflows` array containing `id`, `source` (`builtin`/`global`/`workdir`/`plugin`), `layout` (`file`/`package`), `title`, and `path`. Warnings for skipped files go to stderr.
 
 ### `icode workflow validate`
 
@@ -682,7 +697,7 @@ Run a workflow and print its outputs.
 #### Arguments
 
 ```shell
-icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--timeout SECONDS] [--json] [-q]
+icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--confirm-bindings DIGEST] [--timeout SECONDS] [--json] [-q]
 ```
 
 | Argument | Description |
@@ -691,6 +706,7 @@ icode workflow run <workflow-id> [--input TEXT] [-s SESSION] [--trust] [--timeou
 | `--input TEXT` | Input `WorkflowValue.text` for the start node, default `""` (see [Multi-line input](#multi-line-input)) |
 | `-s` / `--session` | Start a new run in an existing workflow session (does not resume prior runs); `<workflow-id>` must match the session's workflow |
 | `--trust` | Confirm trust for custom source and environment (not needed for built-ins) |
+| `--confirm-bindings DIGEST` | Confirm the plugin bindings shown by `--trust`. Plugins must also be enabled and authorized |
 | `--timeout SECONDS` | Overall run timeout in seconds (finite positive number); unlimited by default |
 | `--json` | Emit single-line JSON output |
 | `-q` / `--quiet` | Suppress progress logs on stderr while keeping warnings, errors, load output, output outside nodes, and final output |

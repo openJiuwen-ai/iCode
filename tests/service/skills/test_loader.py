@@ -27,11 +27,13 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def _write_skill(root: Path, name: str, *, description: str = "A test skill", body: str = "Body.") -> Path:
+def _write_skill(
+    root: Path, name: str, *, description: str = "A test skill", body: str = "Body.", extra_fields: str = ""
+) -> Path:
     skill_dir = root / name
     skill_dir.mkdir(parents=True, exist_ok=True)
     (skill_dir / "SKILL.md").write_text(
-        f"---\nname: {name}\ndescription: {description}\n---\n\n{body}\n",
+        f"---\nname: {name}\ndescription: {description}\n{extra_fields}---\n\n{body}\n",
         encoding="utf-8",
     )
     return skill_dir
@@ -106,9 +108,313 @@ def test_load_file_skill_parses_all_frontmatter_fields(tmp_path: Path) -> None:
     assert skill.license == "MIT"
     assert skill.compatibility == "chrys >= 0.9"
     assert skill.allowed_tools == "shell search"
+    assert skill.disable_model_invocation is False
     assert skill.metadata == {"author": "someone", "version": "2"}
     assert skill.path == str(skill_dir)
     assert "Body text." in skill.content
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("true", True),
+        ("\n  true", True),
+        ("# comment\n  true", True),
+        ("", False),
+        ("\nmetadata: {}", False),
+        ('true\n"a: b": value', True),
+        ("true\nauthor.name: someone", True),
+        ("false", False),
+        ("null", False),
+        ('"true"', True),
+        ('"false"', False),
+        ("yes", True),
+        ("True # manual", True),
+    ],
+)
+@pytest.mark.parametrize("description", ["Check code", "Check code: find issues"], ids=["yaml", "fallback"])
+def test_disable_model_invocation(tmp_path: Path, description: str, value: str, expected: bool) -> None:
+    skill_dir = _write_skill(
+        tmp_path, "review", description=description, extra_fields=f"license:\nDisable-Model-Invocation: {value}\n"
+    )
+    skill = _load(skill_dir)
+    assert isinstance(skill, Skill)
+    assert skill.disable_model_invocation is expected
+    assert skill.invalid_disable_model_invocation is False
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "1",
+        "0",
+        "maybe",
+        pytest.param("not-a-bool " * 1400, id="long-invalid"),
+        "\n  - true",
+        "\n- true",
+        '""',
+        '"null"',
+        "[true]",
+        "{enabled: true}",
+    ],
+)
+@pytest.mark.parametrize("description", ["Check code", "Check code: find issues"], ids=["yaml", "fallback"])
+def test_invalid_disable_model_invocation_value_degrades_to_hidden(
+    tmp_path: Path, description: str, value: str
+) -> None:
+    skill_dir = _write_skill(
+        tmp_path, "review", description=description, extra_fields=f"disable-model-invocation: {value}\n"
+    )
+    skill = _load(skill_dir)
+    assert isinstance(skill, Skill)
+    assert skill.disable_model_invocation is True
+    assert skill.invalid_disable_model_invocation is True
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["\ntrue", "\n{enabled: true}", "\n[a: b]", '\n"a: b"', "\nhttps://example.com", "[broken"],
+)
+@pytest.mark.parametrize("description", ["Check code", "Check code: find issues"], ids=["yaml", "fallback"])
+def test_malformed_disable_model_invocation_fails(tmp_path: Path, description: str, value: str) -> None:
+    skill_dir = _write_skill(
+        tmp_path, "review", description=description, extra_fields=f"disable-model-invocation: {value}\n"
+    )
+    failure = _load(skill_dir)
+    assert isinstance(failure, SkillLoadFailure)
+    assert failure.reason == "malformed disable-model-invocation value"
+    assert failure.display_message is not None
+
+
+@pytest.mark.parametrize(("value", "expected"), [("true", True), ("false", False), ("", False), ("\n  true", True)])
+def test_switch_before_legacy_fields(tmp_path: Path, value: str, expected: bool) -> None:
+    folder = tmp_path / "review"
+    folder.mkdir()
+    (folder / "SKILL.md").write_text(
+        f"---\nname: review\ndisable-model-invocation: {value}\ndescription:Check code\nlicense:MIT\n---\nBody",
+        encoding="utf-8",
+    )
+    skill = _load(folder)
+    assert isinstance(skill, Skill)
+    assert (skill.description, skill.license) == ("Check code", "MIT")
+    assert skill.disable_model_invocation is expected
+
+
+@pytest.mark.parametrize("value", ["true", "false", ""])
+@pytest.mark.parametrize("extension_first", [True, False])
+@pytest.mark.parametrize(
+    "extension",
+    [
+        "author:Alice\nlicense:MIT\n",
+        "key/sub: value\nlicense:MIT\n",
+        "description://server/share\ncompatibility://host\n",
+    ],
+)
+def test_legacy_extension_order_does_not_change_invocation(
+    tmp_path: Path, value: str, extension_first: bool, extension: str
+) -> None:
+    switch = f"disable-model-invocation: {value}\n"
+    fields = extension + switch if extension_first else switch + extension
+    folder = tmp_path / "review"
+    folder.mkdir()
+    description = "" if extension.startswith("description") else "description:Review code\n"
+    (folder / "SKILL.md").write_text(f"---\nname: review\n{description}{fields}---\nBody", encoding="utf-8")
+    skills, failures = discover_file_skills([str(tmp_path)], script_extensions=())
+    assert not failures
+    [skill] = skills
+    assert skill.name == "review"
+    if not extension.startswith("description"):
+        assert (skill.description, skill.license) == ("Review code", "MIT")
+    else:
+        assert skill.description == "//server/share"
+        assert skill.compatibility == "//host"
+    assert skill.disable_model_invocation is (value == "true")
+
+
+def _fallback_compact_skill(tmp_path: Path, switch: str, *, description: str, extension_first: bool) -> Path:
+    extension = "display name: Review\n"
+    switch += "\n"
+    fields = extension + switch if extension_first else switch + extension
+    folder = _write_skill(tmp_path, "review", description=description, extra_fields=fields)
+    _write_skill(tmp_path, "good")
+    return folder
+
+
+@pytest.mark.parametrize(
+    ("switch", "expected", "extension_first", "description"),
+    [
+        *(
+            (f"disable-model-invocation:{separator}{value}", expected, extension_first, "Review: code")
+            for value, expected in (("true", True), ("false", False), ('"true"', True))
+            for separator in ("", " ")
+            for extension_first in (True, False)
+        ),
+        ("disable-model-invocation:\ttrue", True, True, "Review code"),
+        ("disable-model-invocation\t:true", True, False, "Review code"),
+        ("disable-model-invocation \t : \t true", True, False, "Review code"),
+        ("disable-model-invocation:\t", False, True, "Review code"),
+        ("disable-model-invocation:\t\n  true", True, False, "Review code"),
+        ('disable-model-invocation:\t"true"', True, False, "Review code"),
+        ("disable-model-invocation:\tfalse", False, False, "Review code"),
+    ],
+)
+def test_fallback_compact_switch_and_spaced_key_accepts_valid_values(
+    tmp_path: Path, switch: str, expected: bool, extension_first: bool, description: str
+) -> None:
+    _fallback_compact_skill(tmp_path, switch, description=description, extension_first=extension_first)
+    skills, failures = discover_file_skills([str(tmp_path)], script_extensions=())
+    assert not failures
+    skill = next(s for s in skills if s.name == "review")
+    assert skill.description == description
+    assert skill.disable_model_invocation is expected
+    assert skill.invalid_disable_model_invocation is False
+    assert "Body" in skill.content
+
+
+@pytest.mark.parametrize(
+    ("switch", "extension_first", "description"),
+    [
+        *(
+            (f"disable-model-invocation:{separator}{value}", extension_first, "Review: code")
+            for value in ("invalid", '" true "')
+            for separator in ("", " ")
+            for extension_first in (True, False)
+        ),
+        ('disable-model-invocation:\t" true "', False, "Review code"),
+        ("disable-model-invocation:\tinvalid", True, "Review code"),
+        ("disable-model-invocation:\t[true]", False, "Review code"),
+    ],
+)
+def test_fallback_compact_switch_invalid_value_stays_hidden(
+    tmp_path: Path, switch: str, extension_first: bool, description: str
+) -> None:
+    _fallback_compact_skill(tmp_path, switch, description=description, extension_first=extension_first)
+    skills, failures = discover_file_skills([str(tmp_path)], script_extensions=())
+    assert not failures
+    skill = next(s for s in skills if s.name == "review")
+    assert skill.description == description
+    assert skill.disable_model_invocation is True
+    assert skill.invalid_disable_model_invocation is True
+
+
+def test_fallback_compact_switch_unparseable_value_fails(tmp_path: Path) -> None:
+    folder = _fallback_compact_skill(
+        tmp_path, "disable-model-invocation:\t\ntrue", description="Review code", extension_first=True
+    )
+    skills, failures = discover_file_skills([str(tmp_path)], script_extensions=())
+    assert [s.name for s in skills] == ["good"]
+    assert [failure.skill_dir for failure in failures] == [str(folder)]
+    assert failures[0].reason == "malformed disable-model-invocation value"
+
+
+@pytest.mark.parametrize("value", ["true\n- a: b", "\nhttps://example.com"])
+def test_fallback_switch_does_not_split_non_fields(tmp_path: Path, value: str) -> None:
+    folder = _write_skill(
+        tmp_path, "review", description="Review: code", extra_fields=f"disable-model-invocation:{value}\n"
+    )
+    failure = _load(folder)
+    assert isinstance(failure, SkillLoadFailure)
+    assert failure.reason == "malformed disable-model-invocation value"
+
+
+def test_fallback_switch_list_value_degrades_without_splitting(tmp_path: Path) -> None:
+    folder = _write_skill(
+        tmp_path, "review", description="Review: code", extra_fields="disable-model-invocation:\n- a: b\n"
+    )
+    skill = _load(folder)
+    assert isinstance(skill, Skill)
+    assert skill.description == "Review: code"
+    assert skill.disable_model_invocation is True
+    assert skill.invalid_disable_model_invocation is True
+
+
+def test_compact_root_scalar_stays_rejected() -> None:
+    fields, error = parse_frontmatter("---\nname:review\ndescription:Review\ndisable-model-invocation:true\n---")
+    assert fields is None and error == "YAML frontmatter must be a key-value mapping"
+
+
+def test_fallback_keeps_an_indentless_sequence_with_windows_line_endings() -> None:
+    fields, error = parse_frontmatter(
+        "---\r\ndescription: Test: code\r\ndisable-model-invocation:\r\n-\r\n  true\r\n---"
+    )
+    assert error is None and fields is not None
+    assert fields["disable-model-invocation"] == [True]
+
+
+@pytest.mark.parametrize("value", ["2026-13-40", "!!bool maybe", "!!timestamp 'nope'"])
+@pytest.mark.parametrize("description", ["Check code", "Check code: find issues"], ids=["yaml", "fallback"])
+def test_unconstructable_switch_skips_only_its_skill(tmp_path: Path, description: str, value: str) -> None:
+    bad = _write_skill(tmp_path, "bad", description=description, extra_fields=f"disable-model-invocation: {value}\n")
+    _write_skill(tmp_path, "good")
+    skills, failures = discover_file_skills([str(tmp_path)], script_extensions=())
+    assert [skill.name for skill in skills] == ["good"]
+    assert [failure.skill_dir for failure in failures] == [str(bad)]
+    assert failures[0].reason.startswith("failed to load SKILL.md:")
+    assert failures[0].display_message is None
+
+
+@pytest.mark.parametrize(
+    "key", ['"disable-model-invocation"', "'disable-model-invocation'", "disable-model-invocation"]
+)
+def test_fallback_preserves_multiline_description_and_switch(tmp_path: Path, key: str) -> None:
+    folder = _write_skill(
+        tmp_path,
+        "review",
+        description="\n  Check code: find issues",
+        extra_fields=f"note: bad: yaml\nmetadata:\n{key}:\n  true\nlicense: MIT\n",
+    )
+    skill = _load(folder)
+    assert isinstance(skill, Skill)
+    assert skill.description == "Check code: find issues"
+    assert skill.disable_model_invocation is True
+    assert skill.license == "MIT"
+
+
+@pytest.mark.parametrize("value", ["&flag true", "*flag", "[" * 70 + "]" * 70])
+def test_fallback_switch_respects_yaml_limits(tmp_path: Path, value: str) -> None:
+    folder = _write_skill(
+        tmp_path, "review", description="Check: code", extra_fields=f"disable-model-invocation: {value}\n"
+    )
+    failure = _load(folder)
+    assert isinstance(failure, SkillLoadFailure)
+    assert "anchors or aliases" in failure.reason or "nest more than" in failure.reason
+    assert failure.display_message is None
+
+
+@pytest.mark.parametrize("description", ["Review", "Review: code"], ids=["yaml", "fallback"])
+@pytest.mark.parametrize("key", ["disable-model-invocation", '"Disable-Model-Invocation"'])
+def test_duplicate_invocation_keys_cannot_reenable_matching(tmp_path: Path, description: str, key: str) -> None:
+    folder = _write_skill(
+        tmp_path,
+        "review",
+        description=description,
+        extra_fields=f"disable-model-invocation: true\n{key}: false\n",
+    )
+    failure = _load(folder)
+    assert isinstance(failure, SkillLoadFailure)
+    assert failure.reason == "conflicting disable-model-invocation keys"
+    assert failure.display_message is not None
+
+
+def test_invalid_switch_does_not_swallow_later_validation_failure(tmp_path: Path) -> None:
+    folder = tmp_path / "review"
+    folder.mkdir()
+    (folder / "SKILL.md").write_text(
+        "---\nname: other\ndescription: Check code\ndisable-model-invocation: typo\n---\nBody",
+        encoding="utf-8",
+    )
+    failure = _load(folder)
+    assert isinstance(failure, SkillLoadFailure)
+    assert "does not match" in failure.reason
+    assert failure.display_message is None
+
+
+def test_legacy_skill_keeps_multiline_description_in_fallback(tmp_path: Path) -> None:
+    folder = _write_skill(tmp_path, "review", description="\n  Check code", extra_fields="note: bad: yaml\n")
+    skill = _load(folder)
+    assert isinstance(skill, Skill)
+    assert skill.description == "Check code"
+    assert skill.disable_model_invocation is False
 
 
 def test_load_file_skill_without_frontmatter_fails(tmp_path: Path) -> None:
@@ -138,7 +444,7 @@ def test_load_file_skill_tolerant_fallback_for_sloppy_plain_scalars(tmp_path: Pa
     skill_dir = tmp_path / "sloppy"
     skill_dir.mkdir()
     (skill_dir / "SKILL.md").write_text(
-        "---\nname: sloppy\ndescription: use this: that\n---\nBody.\n",
+        "---\nname: sloppy\ndescription: use this: that\ndisable-model-invocation: true\n---\nBody.\n",
         encoding="utf-8",
     )
 
@@ -146,6 +452,7 @@ def test_load_file_skill_tolerant_fallback_for_sloppy_plain_scalars(tmp_path: Pa
 
     assert isinstance(skill, Skill)
     assert skill.description == "use this: that"
+    assert skill.disable_model_invocation is True
 
 
 def test_load_file_skill_tolerant_fallback_for_a_character_yaml_does_not_allow(tmp_path: Path) -> None:

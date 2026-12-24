@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import unquote
+
 import pytest
 
 from chrys.foundation.util.header_charset import (
@@ -12,6 +14,7 @@ from chrys.foundation.util.header_charset import (
     header_name_charset_error,
     header_value_charset_error,
     model_id_charset_error,
+    model_id_header_value,
 )
 
 # ───────────────────────── find_non_printable_ascii ───────────────────
@@ -90,47 +93,108 @@ def test_api_key_error_rejects_outer_spaces_without_echo() -> None:
         "azure/my deployment",
         "org:model@rev#tag?x=1",
         "/models/local.gguf",
+        # Gateways name models with non-ASCII text; the body carries it verbatim.
+        "gpt▼4o",
+        "opus55-中文-012",
+        "azure/中文部署",
+        "모델-2026",
     ],
 )
 def test_model_id_accepts_provider_and_gateway_shapes(value: str) -> None:
     assert model_id_charset_error(value) is None
 
 
-def test_model_id_error_echoes_offending_character() -> None:
-    message = model_id_charset_error("gpt▼4o")
-
-    assert message is not None
-    assert "'▼'" in message
-    assert "U+25BC" in message
-    assert "position 4" in message
-
-
 def test_model_id_rejects_empty() -> None:
     assert model_id_charset_error("") == "Model ID is empty."
-
-
-def test_model_id_error_describes_control_character_without_echo() -> None:
-    message = model_id_charset_error("gpt\x004o")
-
-    assert message is not None
-    assert "control character" in message
-    assert "U+0000" in message
-    assert "position 4" in message
 
 
 @pytest.mark.parametrize(
     ("value", "fragment"),
     [
-        (" gpt-4o", "starts with a space"),
-        ("gpt-4o ", "ends with a space"),
-        (" ", "starts with a space"),
+        ("gpt\x004o", "U+0000"),
+        ("gpt\n4o", "U+000A"),
+        ("gpt\t4o", "U+0009"),
+        ("gpt\x7f4o", "U+007F"),
+        # C1 controls are as unusable as C0 ones and must not ride a header.
+        ("gpt\x9b4o", "U+009B"),
+        ("gpt\x854o", "U+0085"),
     ],
 )
-def test_model_id_rejects_outer_spaces(value: str, fragment: str) -> None:
+def test_model_id_rejects_control_characters(value: str, fragment: str) -> None:
+    """CR/LF and other controls must never reach a header value."""
     message = model_id_charset_error(value)
 
     assert message is not None
     assert fragment in message
+    assert "control character" in message
+    assert "position 4" in message
+
+
+def test_model_id_rejects_a_lone_surrogate() -> None:
+    """A lone surrogate is not encodable as UTF-8, so no representation carries it."""
+    message = model_id_charset_error("m\udcff")
+
+    assert message is not None
+    assert "lone surrogate" in message
+    assert "U+DCFF" in message
+    assert "position 2" in message
+
+
+@pytest.mark.parametrize(
+    ("value", "fragment"),
+    [
+        (" gpt-4o", "starts with whitespace"),
+        ("gpt-4o ", "ends with whitespace"),
+        (" ", "starts with whitespace"),
+        # The form strips on save, so a Unicode space at either edge would
+        # silently turn the id into a different model.
+        ("模型A\u3000", "ends with whitespace"),
+        ("\u3000模型A", "starts with whitespace"),
+        ("gpt-4o\u00a0", "ends with whitespace"),
+    ],
+)
+def test_model_id_rejects_outer_whitespace(value: str, fragment: str) -> None:
+    message = model_id_charset_error(value)
+
+    assert message is not None
+    assert fragment in message
+
+
+# ───────────────────────── model_id_header_value ──────────────────────
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "gpt-4o",
+        "claude-sonnet-4-5",
+        "azure/my deployment",
+        "org:model@rev#tag?x=1",
+        "/models/local.gguf",
+        "key=value;flag",
+        # A literal percent sign in an ASCII id is sent as-is: encoding is
+        # reserved for ids that cannot ride the header otherwise, so a
+        # gateway that always decodes would change this name.
+        "org%2Fmodel",
+        "100%-model",
+    ],
+)
+def test_model_id_header_value_keeps_printable_ascii_byte_identical(value: str) -> None:
+    assert model_id_header_value(value) == value
+
+
+@pytest.mark.parametrize("value", ["gpt▼4o", "opus55-中文-012", "azure/中文部署"])
+def test_model_id_header_value_percent_encodes_non_ascii(value: str) -> None:
+    header = model_id_header_value(value)
+
+    assert header.isascii()
+    assert header != value
+    assert unquote(header) == value
+
+
+def test_model_id_header_value_leaves_a_rejected_value_to_the_charset_gate() -> None:
+    """An unencodable id is returned as it came, so the gate names the character."""
+    assert model_id_header_value("m\udcff") == "m\udcff"
 
 
 # ───────────────────────── header_name_charset_error ──────────────────

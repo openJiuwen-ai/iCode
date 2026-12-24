@@ -1250,6 +1250,14 @@ class DismissInputBarStub:
     def submit_from_input(self) -> None:
         self.submitted_drafts.append(self.value)
 
+    def draft(self):
+        from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
+
+        return ChatDraft(self.value)
+
+    def rewrite_draft(self, draft, *, select_field: bool = False, cursor_location=None) -> None:
+        self.value = draft.text
+
     def set_suggestions_active(self, active: bool, *, mode: str | None = None) -> None:
         self.suggestions_active = active
         self.suggestion_mode = mode if active else None

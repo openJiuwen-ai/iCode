@@ -15,14 +15,19 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
+from chrys.foundation.i18n import MessageRef
 from chrys.foundation.text.encoding import decode_bytes
 
+if TYPE_CHECKING:
+    from chrys.foundation.models.plugins import ManagedComponentPin
 
-def _read_resource_text(path: Path) -> str:
+
+def _read_resource_text(source: Path | bytes) -> str:
     """Keep disk IO and encoding detection off the event loop."""
-    return decode_bytes(path.read_bytes(), errors="strict").replace("\r\n", "\n").replace("\r", "\n")
+    data = source.read_bytes() if isinstance(source, Path) else source
+    return decode_bytes(data, errors="strict").replace("\r\n", "\n").replace("\r", "\n")
 
 
 @dataclass
@@ -30,16 +35,18 @@ class SkillResource:
     """Supplementary content attached to a skill.
 
     Exactly one of ``full_path`` (file-backed, read from disk on demand) or
-    ``content`` (inline, served directly) is expected to be set.
+    ``content`` (inline text or verified package bytes) is expected to be set.
     """
 
     name: str
     description: str | None = None
     full_path: str | None = None
-    content: str | None = None
+    content: str | bytes | None = None
 
     async def read(self) -> str:
         """Return the resource content, reading file-backed resources from disk."""
+        if isinstance(self.content, bytes):
+            return await asyncio.to_thread(_read_resource_text, self.content)
         if self.content is not None:
             return self.content
         if not self.full_path:
@@ -97,6 +104,20 @@ class Skill:
     compatibility: str | None = None
     allowed_tools: str | None = None
     metadata: dict[str, str] | None = None
+    plugin_pin: ManagedComponentPin | None = None
+
+    disable_model_invocation: bool = False
+    """Omit this skill from automatic matching while keeping lookup by name available."""
+    invalid_disable_model_invocation: bool = False
+    """True when a single invalid switch value was degraded to ``disable_model_invocation``."""
+
+    @property
+    def model_name(self) -> str:
+        """Keep model requests stable when a short alias is shadowed."""
+        return self.plugin_pin.component_ref.qualified_route if self.plugin_pin else self.name
+
+
+SkillLoadFailureCategory = Literal["general", "invocation_conflict", "invocation_malformed"]
 
 
 @dataclass(frozen=True)
@@ -105,6 +126,8 @@ class SkillLoadFailure:
 
     skill_dir: str
     reason: str
+    display_message: MessageRef | None = None
+    category: SkillLoadFailureCategory = "general"
 
 
 @dataclass(frozen=True)
@@ -113,6 +136,7 @@ class SkillProviderWarning:
 
     code: str
     message: str
+    display_message: MessageRef | None = None
 
 
 @runtime_checkable

@@ -405,6 +405,7 @@ async def tolerant_stdio_client(
     dropped_banner_lines: list[str] | None = None,
     process_diagnostics: _StdioProcessDiagnostics | None = None,
     inherit_env: bool = True,
+    literal_env: bool = False,
     sandbox_read_paths: list[str] | None = None,
     sandbox_write_paths: list[str] | None = None,
     workspace_roots: tuple[str, ...] = (),
@@ -483,7 +484,7 @@ async def tolerant_stdio_client(
         server = server.model_copy(update={"command": anchored_command})
 
     # A child keeps the environment it starts with, so each launch gets a token just fetched.
-    if server.env and command_handles_in(server.env.values()):
+    if not literal_env and server.env and command_handles_in(server.env.values()):
         from chrys.service.command_credentials import refresh, substitute
 
         await refresh(server.env.values())
@@ -515,6 +516,8 @@ async def tolerant_stdio_client(
         )
         from mcp.shared.message import SessionMessage
     except ImportError:
+        if literal_env:
+            raise RuntimeError("The installed MCP transport cannot preserve a managed child environment.") from None
         logger.warning(
             "Tolerant stdio MCP reader is disabled because MCP SDK stdio internals changed; "
             "falling back to the stock stdio client (stdout banner and process diagnostics lost).",
@@ -540,7 +543,11 @@ async def tolerant_stdio_client(
 
     try:
         env = _inherited_stdio_environment(server.env) if inherit_env else dict(server.env or {})
-        command = _past_store_python_stub(server.command, _get_executable_command(server.command), env, server.cwd)
+        command = (
+            server.command
+            if literal_env
+            else _past_store_python_stub(server.command, _get_executable_command(server.command), env, server.cwd)
+        )
         diagnostics.record_spawn(resolved_executable=_resolve_spawn_executable(command, env), cwd=server.cwd)
         with launch(command, env):
             # The SDK annotates errlog as TextIO, but passes it to the subprocess
@@ -755,6 +762,7 @@ class _SafeStdioTool(_NoPrePagePingMixin, _StructuredContentFallbackMixin, MCPSt
         self,
         *args: Any,
         env_is_complete: bool = False,
+        literal_env: bool = False,
         sandbox_read_paths: list[str] | None = None,
         sandbox_write_paths: list[str] | None = None,
         workspace_roots: tuple[str, ...] = (),
@@ -764,6 +772,7 @@ class _SafeStdioTool(_NoPrePagePingMixin, _StructuredContentFallbackMixin, MCPSt
         self.dropped_banner_lines: list[str] = []
         self._process_diagnostics = _StdioProcessDiagnostics()
         self._env_is_complete = env_is_complete
+        self._literal_env = literal_env
         self._sandbox_read_paths = sandbox_read_paths
         self._sandbox_write_paths = sandbox_write_paths
         self._workspace_roots = workspace_roots
@@ -791,6 +800,7 @@ class _SafeStdioTool(_NoPrePagePingMixin, _StructuredContentFallbackMixin, MCPSt
             dropped_banner_lines=self.dropped_banner_lines,
             process_diagnostics=self._process_diagnostics,
             inherit_env=not self._env_is_complete,
+            literal_env=self._literal_env,
             sandbox_read_paths=self._sandbox_read_paths,
             sandbox_write_paths=self._sandbox_write_paths,
             workspace_roots=self._workspace_roots,

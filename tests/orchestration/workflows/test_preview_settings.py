@@ -57,7 +57,7 @@ async def test_preview_resolves_target_project_fallback_without_chat_overrides(
     selected = WorkflowModelSelection("chosen", "chosen", "model-chosen") if explicit else None
     admit = create_autospec(workflow_settings.admit_manifest, side_effect=workflow_settings.admit_manifest)
     monkeypatch.setattr(workflow_settings, "admit_manifest", admit)
-    nodes = await preview_bindings(
+    admission = await preview_bindings(
         builder.build().manifest(),
         workspace=WorkspaceSnapshot.capture(Workspace.from_cwd(tmp_path / "target")),
         selected=selected,
@@ -66,7 +66,7 @@ async def test_preview_resolves_target_project_fallback_without_chat_overrides(
         settings_handle=handle,
         startup=startup,
     )
-    assert nodes[0]["model_id"] == ("model-chosen" if explicit else "model-target")
+    assert admission.resolved_nodes()[0]["model_id"] == ("model-chosen" if explicit else "model-target")
     assert admit.call_args.kwargs["settings"].max_transient_retries == 0
     assert handle.settings.max_transient_retries == 2
     assert handle.settings.model_profile == "chat"

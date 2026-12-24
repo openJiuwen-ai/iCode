@@ -721,9 +721,8 @@ def configured_sessions_dir(raw: str) -> Path | None:
 
 
 # ── Panel labels ─────────────────────────────────────────────────────
-# One per persisted field, keyed ``settings.<dotted key>.label``. Declared at
-# module level so extraction sees them; ``SettingSpec`` refuses a persisted
-# field without one.
+# Declare panel labels at module level for extraction. Settings reserved
+# for configuration files and environment variables have no panel copy.
 
 _LABEL_MODEL_PROFILE_ACTIVE = msg("settings.model.profile.active.label", fallback="Active model profile")
 _LABEL_AGENT_DEFAULT_PROFILE = msg("settings.agent.default_profile.label", fallback="Default agent")
@@ -751,10 +750,6 @@ _LABEL_UI_CHAT_IMAGE_GRAPHICS = msg("settings.ui.chat.image_graphics.label", fal
 _LABEL_UI_EDITOR_KEYMAP = msg("settings.ui.editor.keymap.label", fallback="Editor keymap")
 _LABEL_WORKSPACE_MRU_MAX_ENTRIES = msg(
     "settings.workspace.mru_max_entries.label", fallback="Recent working directories to keep"
-)
-_LABEL_BASELINE_LEARNING_INTERVAL_REPLIES = msg(
-    "settings.approval.baseline_learning_interval_replies.label",
-    fallback="Suggest rules every N saved main replies (0 = off, activate manually)",
 )
 _LABEL_APPROVAL_TIMEOUT_SECONDS = msg(
     "settings.approval.timeout_seconds.label", fallback="Human approval timeout (seconds)"
@@ -1284,7 +1279,7 @@ class Settings:
         default=0,
         metadata=spec(
             key="approval.baseline_learning_interval_replies",
-            label=_LABEL_BASELINE_LEARNING_INTERVAL_REPLIES,
+            config_only=True,
             env="CHRYS_APPROVAL_BASELINE_LEARNING_INTERVAL_REPLIES",
             coerce=int_coercer(minimum=0),
             apply=Apply.LIVE,

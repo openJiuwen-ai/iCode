@@ -716,6 +716,33 @@ class TestRollbackAugmentation:
         snapshot = FileSnapshot(path=str(path), period_index=1, existed=True, content_hash="aaa", size=3)
         return RollbackPlan(entries=[(str(path), snapshot)])
 
+    async def test_peer_write_at_move_source_also_excludes_deleting_destination(self, tmp_path):
+        from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
+
+        root = make_tree(tmp_path)
+        source, destination = root / "a", root / "b"
+        source.write_bytes(b"local")
+        tracker = MutationTracker(SnapshotStore(tmp_path / "ours"))
+        tracker.start_turn(1)
+        ctx = await prepare_mutation_tracking(tracker, "shell", {"command": "mv a b"}, "move", True, str(root))
+        source.rename(destination)
+        await finalize_mutation_tracking(tracker, ctx, "move")
+        source.write_bytes(b"peer")
+        now = time.time() + 1
+        write_peer_file(
+            tmp_path / ATTRIBUTION_DIR_NAME,
+            root,
+            "sess-peer",
+            claims=[peer_claim(source, t0=now, t1=now + 1, after_hash="peer")],
+        )
+        plan = make_coordinator(tmp_path).augment_rollback_plan(tracker, tracker.get_rollback_plan())
+        assert dict(plan.exclusions) == {
+            str(source): RollbackExclusionReason.PEER_MODIFIED_SINCE,
+            str(destination): RollbackExclusionReason.MOVE_POISONED,
+        }
+        assert tracker.rollback_turns({1}, plan=plan) == []
+        assert source.read_bytes() == b"peer" and destination.read_bytes() == b"local"
+
     def test_peer_claim_newer_than_our_last_write_excludes(self, tmp_path):
         root = make_tree(tmp_path)
         target = root / "f.py"

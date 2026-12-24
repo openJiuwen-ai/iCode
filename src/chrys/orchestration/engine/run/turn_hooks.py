@@ -13,6 +13,7 @@ from chrys.foundation.events.types import Error
 from chrys.foundation.i18n import msg
 from chrys.foundation.models.hook_confirmations import RefusedInput
 from chrys.foundation.platform import safe_getcwd
+from chrys.orchestration.invoker.runtime import assembled_system_prompt
 from chrys.service.hooks.events import HookEvent
 from chrys.service.hooks.manager import check_operation
 from chrys.service.hooks.operation import HookOperation
@@ -220,30 +221,21 @@ class PromptSubmitGate:
         )
 
     def system_prompt(self) -> str:
-        """The text the installed build puts at the top of every model call.
-
-        A prompt-injection guard checks what the model will read as its own instructions.
-        The order matches the model's actual call: the profile's own instructions, then
-        every context provider on the live agent (memory files, skills, context management,
-        documentation) in the order they run, then any ``instructions`` set in the active
-        model profile's ``chat_options`` (merged in by the kernel before every request).
-
-        Using ``manifest.instructions`` as the base would duplicate memory and skills because
-        that string is already assembled from them; using ``profile.instructions`` alone would
-        miss invoker-added providers. The live agent's list is the authoritative one.
-        """
+        """Legacy inspection view. Guards must still see memory even though it now travels in a reminder."""
         loaded = self._current.loaded
         if loaded is None:
             return ""
-        profile_instructions = self._current.manifest.profile_instructions
-        appended = [text for p in loaded.agent.context_providers for text in [p.contributed_instructions()] if text]
-        active_profile = self._current.manifest.active_profile
-        chat_opts = effective_chat_options(active_profile) if active_profile is not None else None
-        model_instructions = (chat_opts or {}).get("instructions") if chat_opts is not None else None
-        parts = [text for text in (profile_instructions, *appended) if text]
-        if isinstance(model_instructions, str) and model_instructions:
-            parts.append(model_instructions)
-        return "\n".join(parts)
+        manifest = self._current.manifest
+        options = effective_chat_options(manifest.active_profile) if manifest.active_profile is not None else {}
+        prompt = assembled_system_prompt(
+            manifest.profile_instructions,
+            loaded.agent.context_providers,
+            options.get("instructions") if options is not None else None,
+        )
+
+        reminders = loaded.reminder_middleware
+        text = reminders.memory_for_review if reminders is not None else None
+        return f"{prompt}\n{text}" if text and prompt else text or prompt
 
     async def handle_decision(
         self,

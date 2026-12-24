@@ -56,12 +56,14 @@ class ArchivePointerSource:
         file_read_available: bool,
         spill_quota: SpillQuota | None,
         enabled: bool,
+        catalog_relative_path: Path | None = None,
     ) -> None:
         self._session_root = session_root
         self._session_catalog: str | None = None
         self._file_read_available = file_read_available
         self._spill_quota = spill_quota
         self._enabled = enabled
+        self._catalog_relative_path = catalog_relative_path
         self._record_count = 0
         self._path: str | None = None
         self._snapshot_valid = False
@@ -102,9 +104,15 @@ class ArchivePointerSource:
         if not self._enabled or self._session_root is None or self._spill_quota is None:
             self.capture(0)
             return
-        record_count = self._spill_quota.live_record_count(
-            excluded_relative_paths=excluded_relative_paths or (),
-        )
+        if self._catalog_relative_path is not None:
+            record_count = self._spill_quota.live_record_count(
+                excluded_relative_paths=excluded_relative_paths or (),
+                directory_prefix=self._catalog_relative_path.parent,
+            )
+        else:
+            record_count = self._spill_quota.live_record_count(
+                excluded_relative_paths=excluded_relative_paths or (),
+            )
         self.capture(record_count)
 
     def capture(self, record_count: int) -> None:
@@ -120,9 +128,10 @@ class ArchivePointerSource:
             and self._spill_quota is not None
             and self._spill_quota.storage_available
         ):
-            from chrys.service.context.compaction.spill import catalog_path_for_read
+            from chrys.service.context.compaction.spill import CATALOG_RELATIVE_PATH, catalog_path_for_read
 
-            if catalog_path_for_read(self._session_root) is not None:
+            relative_path = self._catalog_relative_path or CATALOG_RELATIVE_PATH
+            if catalog_path_for_read(self._session_root, relative_path=relative_path) is not None:
                 self._path = self._session_catalog_path()
 
     def retarget(self, text: str) -> str | None:
@@ -150,5 +159,6 @@ class ArchivePointerSource:
         if self._session_catalog is None:
             from chrys.service.context.compaction.spill import CATALOG_RELATIVE_PATH
 
-            self._session_catalog = (self._session_root.resolve(strict=False) / CATALOG_RELATIVE_PATH).as_posix()
+            relative_path = self._catalog_relative_path or CATALOG_RELATIVE_PATH
+            self._session_catalog = (self._session_root.resolve(strict=False) / relative_path).as_posix()
         return self._session_catalog

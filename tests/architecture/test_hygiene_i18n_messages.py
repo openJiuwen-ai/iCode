@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.architecture._hygiene_core import _qualified_name, _resolved_import_module, _tree
+from tests.architecture._hygiene_core import _module_nodes, _qualified_name, _resolved_import_module, _tree
 from tests.support.ci import CI_LINUX_ONLY
 
 # Platform-independent source analysis: the Linux CI job covers it.
@@ -30,7 +30,7 @@ def _assert_i18n_message_construction_is_canonical(sources: Mapping[Path, str]) 
         if path == _I18N_MESSAGES_PATH:
             continue
         tree = _tree(path, source)
-        parents = {id(child): parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        parents = {id(child): parent for parent in _module_nodes(tree) for child in ast.iter_child_nodes(parent)}
         # Ordinals, not line numbers: semicolon-joined statements share a
         # line while still executing strictly in statement order.
         top_level_ordinal = {
@@ -44,7 +44,7 @@ def _assert_i18n_message_construction_is_canonical(sources: Mapping[Path, str]) 
         dataclasses_module_names = {"dataclasses"}
         replace_function_names = {"replace"}
 
-        for node in ast.walk(tree):
+        for node in _module_nodes(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     # An unaliased plain import binds its ROOT component, so
@@ -130,7 +130,7 @@ def _assert_i18n_message_construction_is_canonical(sources: Mapping[Path, str]) 
             ):
                 local_message_definitions.add(targets[0].id)
 
-        for node in ast.walk(tree):
+        for node in _module_nodes(tree):
             if (
                 (
                     isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.MatchAs, ast.MatchStar))
@@ -225,7 +225,7 @@ def _assert_i18n_message_construction_is_canonical(sources: Mapping[Path, str]) 
                     f"{path}:{node.lineno}: dataclasses.replace must not construct MessageDef or MessageRef variants"
                 )
 
-        for node in ast.walk(tree):
+        for node in _module_nodes(tree):
             if not i18n_msg_import or not isinstance(node, ast.Name) or node.id != "msg":
                 continue
             parent = parents.get(id(node))

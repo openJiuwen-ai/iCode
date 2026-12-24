@@ -40,15 +40,15 @@ llm:
 
 ### 智能体、模型与请求
 
-模型用途键填写已有模型配置的 ID 或唯一名称。
+当前模型和各用途模型都可填写模型配置的 ID 或唯一名称。已启用的插件模型可在 `model.profile.active` 中填写限定名称，例如 `acme/review-kit:model/review`。会话保存的模型 ID 包含来源摘要，恢复时会核对原始来源。
 
 | YAML 键 | 环境变量 | 默认值 | 类型、取值与效果 |
 | --- | --- | --- | --- |
 | `agent.default_profile` | `CHRYS_DEFAULT_AGENT` | `Code` | 字符串；下次启动 TUI 的默认智能体（不切换当前会话）；显式 `--agent` 优先 |
 | `model.profile.active` | `CHRYS_MODEL_PROFILE` | 未指定 | 字符串；智能体未指定有效 `model.profile_id` 时的后备模型配置。`--model` 优先于此键但仍作后备；ACP 会话中显式切换的模型优先于智能体配置 |
 | `model.role.approval_judge` | `CHRYS_MODEL_PROFILE_APPROVAL_JUDGE` | 未指定 | 字符串；自动审批裁判使用的模型配置，未指定时使用当前模型 |
-| `model.role.session_title` | `CHRYS_MODEL_PROFILE_SESSION_TITLE` | 未指定 | 字符串；自动生成会话标题的模型配置，未指定时使用当前模型 |
-| `model.role.buddy` | `CHRYS_MODEL_PROFILE_BUDDY` | 未指定 | 字符串；Buddy 伙伴使用的模型配置，未指定时使用当前模型 |
+| `model.role.session_title` | `CHRYS_MODEL_PROFILE_SESSION_TITLE` | 未指定 | 字符串。自动标题默认使用当前模型。若当前为插件模型，请在此指定原生模型，否则不会自动生成标题。 |
+| `model.role.buddy` | `CHRYS_MODEL_PROFILE_BUDDY` | 未指定 | 字符串。Buddy 默认使用当前模型。若当前为插件模型，请在此指定原生模型，否则 Buddy 只使用预设回复。 |
 | `llm.retry.max_transient` | `CHRYS_MAX_TRANSIENT_RETRIES` | `null` | 整数或 `null`；`null` 使用各入口默认值：TUI（含 `icode serve`）和 `icode acp` 为 `10`，`icode run` 和 `icode workflow run` 为 `18`。每次重试退避等待最长 10 分钟。`0` 禁用重试，负数无效，上限 `50` |
 | `llm.credential_command.ttl_seconds` | `CHRYS_CREDENTIAL_COMMAND_TTL_SECONDS` | `3600` | 整数；`{{!command}}` 获取凭据的缓存秒数（最小 `60`），过期后在下次请求前重新执行；服务端拒绝该凭据时立即刷新。重启后生效。见[通过命令获取 API 密钥](../guides/configuration/models.md#通过命令获取-api-密钥) |
 
@@ -63,7 +63,7 @@ llm:
 | `approval.default_mode` | `CHRYS_DEFAULT_APPROVAL_MODE` | `manual` | 字符串；`manual`（手动）、`auto`（自动）或 `bypass`（跳过）。修改默认模式不影响当前会话 |
 | `approval.allow_git_writes` | `CHRYS_APPROVAL_ALLOW_GIT_WRITES` | `true` | 布尔值；关闭后，Git 仓库内的文件写入和编辑也按当前审批模式处理。工作目录不可覆盖 |
 | `approval.auto_review` | `CHRYS_APPROVAL_AUTO_REVIEW` | `direct` | 字符串；`direct`（直接审查）或 `formal`（逐项风险检查），仅在 `auto` 模式下生效。工作目录不可覆盖，无效值回退 `direct`。见[选择自动审查方式](../guides/configuration/approval.md#选择自动审查方式) |
-| `approval.baseline_learning_interval_replies` | `CHRYS_APPROVAL_BASELINE_LEARNING_INTERVAL_REPLIES` | `0` | 仅用户设置。每成功保存 N 次主智能体回复后自动学习，处理撤销并提出建议。新规则须手动启用。`0` 关闭自动学习。手动编辑设置文件后，在空闲时执行 `/reload`。见[开启自动学习](../guides/configuration/approval.md#开启自动学习) |
+| `approval.baseline_learning_interval_replies` | `CHRYS_APPROVAL_BASELINE_LEARNING_INTERVAL_REPLIES` | `0` | 仅用户设置。设置自动学习的间隔。例如，设为 `3` 时，主智能体每成功保存 3 条回复，iCode 就会学习一次，处理撤销并提出建议。新规则须手动启用。`0` 关闭自动学习。手动编辑设置文件后，在空闲时执行 `/reload`。见[开启自动学习](../guides/configuration/approval.md#开启自动学习) |
 | `approval.timeout_seconds` | `CHRYS_APPROVAL_TIMEOUT_SECONDS` | `0` | 整数；TUI 和 ACP 等待人工审批的秒数，`0`（或负数调整为 `0`）表示不超时；超时则拒绝该工具调用。重启后生效 |
 | `ui.approval.defer_while_judging` | 无 | `true` | 布尔值；自动审批模式下，TUI 仅在裁判标记风险或评估失败时弹出审批窗口；`false` 表示评估期间立即弹出。`icode acp` 和 `icode run` 忽略此键 |
 | `workdir.config_enabled` | 无 | `false` | 布尔值；是否加载会话主工作目录的 `.chrys/settings.yaml`（须在用户设置中开启） |
@@ -98,7 +98,7 @@ llm:
 | `tools.result.ceiling_tokens` | `CHRYS_TOOL_RESULT_CEILING_TOKENS` | `64000` | 整数；单条工具结果传给模型前的最大 token 数。`0` 关闭限制，正数最小 `2000`，负数无效 |
 | `workspace.change_notice.enabled` | `CHRYS_WORKSPACE_CHANGE_NOTICE` | `true` | 布尔值；提交新提示词时，向智能体提供自上次提交以来的工作目录文件变更摘要（含外部改动） |
 | `workspace.change_notice.max_entries` | `CHRYS_WORKSPACE_CHANGE_NOTICE_MAX_ENTRIES` | `50` | 整数；变更摘要的最大条目数，范围 `1`–`100` |
-| `mutations.parallel_implicit_tools` | `CHRYS_PARALLEL_IMPLICIT_TOOLS` | `true` | 布尔值；允许 Shell、Skill 脚本等可能改写文件的工具并行执行；设为 `false` 便于追踪改动来源 |
+| `mutations.parallel_implicit_tools` | `CHRYS_PARALLEL_IMPLICIT_TOOLS` | `true` | 布尔值。允许同一会话并行调用 Shell 和 Skill 脚本，也适用于工作流中的智能体节点。设为 `false` 会串行处理这些调用，便于追踪文件改动来源。已转入后台的命令仍可与后续调用并行执行。 |
 | `mutations.coordination.enabled` | `CHRYS_MUTATION_COORDINATION` | `true` | 布尔值；协助区分共享工作目录的多个 iCode 会话各自造成的文件改动 |
 
 各工具可能还有自身输出上限（如 MCP 结果、Skill 资源，以及 Shell/Skill 脚本单路输出 32 MiB 上限）；将 `tools.result.ceiling_tokens` 设为 `0` 不会解除工具自身限制。

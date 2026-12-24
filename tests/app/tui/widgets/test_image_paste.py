@@ -8,12 +8,13 @@ import errno
 import json
 import os
 import re
+import shlex
 import stat
 import struct
 import subprocess
 import tempfile
 import zlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from io import BytesIO
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -25,7 +26,10 @@ from textual.app import App, ComposeResult
 from textual.events import Paste
 from textual.widgets.text_area import Selection
 
+from chrys.app.tui.clipboard import wait_for_clipboard
 from chrys.app.tui.screens.main.screen import MainScreen
+from chrys.app.tui.widgets.chat.messages import AgentMessage, UserMessage
+from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chrome import image_paste
 from chrys.app.tui.widgets.chrome.image_paste import (
     pasted_image_paths,
@@ -34,11 +38,14 @@ from chrys.app.tui.widgets.chrome.image_paste import (
 from chrys.app.tui.widgets.chrome.input_bar import InputBar, _ChatTextArea
 from chrys.foundation.config.settings import SESSION_ROOT_DIR_ENV_VAR
 from chrys.foundation.events.bus import EventBus
+from chrys.foundation.text.draft_references import bracketed_label_spellings, iter_reference_labels
 from chrys.foundation.text.mentions import format_file_mention
 from chrys.foundation.util.session_ids import session_short_id
 from chrys.orchestration.engine.run.attachments import parse_image_mentions
 from chrys.service.state.store import JsonFileStateStore
+from tests.app.tui.widgets._input_reference_helpers import _LabelApp, _parts
 from tests.support.images import image_bytes
+from tests.support.tui_app_harness import make_chrys_app
 from tests.support.tui_helpers import png_bytes
 from tests.support.waiting import wait_for
 
@@ -214,6 +221,7 @@ def test_pasted_relative_image_path_uses_active_cwd(tmp_path: Path) -> None:
     image = _write_image(workspace / "shot.png")
 
     assert pasted_image_paths("shot.png", cwd=workspace) == [image.resolve()]
+    assert pasted_image_paths("shot.png//.", cwd=workspace) == [image.resolve()]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows backslash paths require Windows path semantics")
@@ -237,6 +245,130 @@ def test_pasted_file_uri_image_path_is_recognized(tmp_path: Path) -> None:
     assert pasted_image_paths(image.as_uri(), cwd=tmp_path) == [image.resolve()]
 
 
+def test_pasted_file_uri_can_encode_the_extension_dot(tmp_path: Path) -> None:
+    image = _write_image(tmp_path / "shot.png")
+    assert pasted_image_paths("file:shot%2Epng", cwd=tmp_path) == [image.resolve()]
+    assert pasted_image_paths("file:shot.p%6Eg", cwd=tmp_path) == [image.resolve()]
+    assert pasted_image_paths("\x01F\tILE:shot%2Epng", cwd=tmp_path) == [image.resolve()]
+    assert pasted_image_paths("FILE:shot%\t2epng", cwd=tmp_path) == [image.resolve()]
+    assert pasted_image_paths("file:shot.p\tng", cwd=tmp_path) == [image.resolve()]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows drops do not use POSIX shell parsing")
+def test_shell_quotes_can_split_an_image_extension(tmp_path: Path) -> None:
+    image = _write_image(tmp_path / "shot.PNG")
+    assert pasted_image_paths(r'shot.P"N"\G', cwd=tmp_path) == [image.resolve()]
+    assert pasted_image_paths(r'file:shot%"2"EPNG', cwd=tmp_path) == [image.resolve()]
+    assert pasted_image_paths(r"file:shot%\2EPNG", cwd=tmp_path) == [image.resolve()]
+
+
+def test_pasted_progress_log_skips_path_parsing(tmp_path: Path) -> None:
+    with patch.object(image_paste, "_image_path_text") as parse:
+        assert pasted_image_paths("build: 100% complete\ncost: %d ms\n100%\nDone\n" * 1000, cwd=tmp_path) == []
+        parse.assert_not_called()
+
+
+def test_log_mentioning_an_image_avoids_url_and_path_parsing(tmp_path: Path) -> None:
+    with patch.object(image_paste, "urlparse") as parse, patch.object(image_paste, "Path") as path:
+        assert pasted_image_paths("Build 100% foo/bar.png:42/3/2\n" * 1000, cwd=tmp_path) == []
+        assert pasted_image_paths("Build 100% foo/bar.png:42.\n" * 1000, cwd=tmp_path) == []
+        parse.assert_not_called()
+        path.assert_not_called()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows drops do not use POSIX shell parsing")
+def test_shell_group_stops_at_known_missing_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def words(_text: str) -> Iterator[str]:
+        yield "missing.png"
+        pytest.fail("the first path was already missing in the whitespace-separated group")
+
+    monkeypatch.setattr(image_paste, "_shell_words", words)
+    assert pasted_image_paths("'missing.png' 'other.png'", cwd=tmp_path) == []
+
+
+def test_partial_plain_path_list_does_not_repeat_as_shell_words(tmp_path: Path) -> None:
+    _write_image(tmp_path / "one.png")
+    with patch.object(image_paste, "_shell_words") as lexer:
+        assert pasted_image_paths("one.png one.png missing.png", cwd=tmp_path) == []
+        lexer.assert_not_called()
+
+
+def test_quoted_non_image_payload_skips_shell_lexing(tmp_path: Path) -> None:
+    with patch.object(image_paste, "_shell_words") as lexer:
+        assert pasted_image_paths("'" + "x" * 64000 + ".txt'", cwd=tmp_path) == []
+        lexer.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        r"""one.png 'two three.jpg' a\ b.png #four.webp""",
+        r""""a\\b\"c\d.png" 'a\b.png' "" '' pre"fix"''post""",
+        r'"a\\\"b.png" "a\\" "a\\\d.png"',
+        "a\u202fb.png\t'x\ny'\nend.jpg",
+        "one\\\ntwo.jpg",
+        '"a.png" "bad',
+        "bad\\",
+    ],
+)
+def test_shell_words_match_posix_path_drops(text: str) -> None:
+    try:
+        expected = shlex.split(text)
+    except ValueError:
+        with pytest.raises(ValueError):
+            list(image_paste._shell_words(text))
+    else:
+        assert list(image_paste._shell_words(text)) == expected
+
+
+def test_long_quoted_paste_containing_an_image_suffix_stays_text(tmp_path: Path) -> None:
+    text = '{"name":"shot.png","contents":"' + "x" * 200_000 + '"}'
+    assert pasted_image_paths(text, cwd=tmp_path) == []
+    assert pasted_image_paths("Don't " + "x " * 100_000 + "100%", cwd=tmp_path) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows drops do not use POSIX shell parsing")
+def test_missing_screenshot_does_not_repeat_path_lookups(tmp_path: Path) -> None:
+    first = _write_image(tmp_path / "Screenshot\u202fAM.png")
+    missing = tmp_path / "missing\u202fPM.png"
+    with patch.object(Path, "resolve", autospec=True, side_effect=Path.resolve) as resolve:
+        assert pasted_image_paths(f"{first}\n{missing}", cwd=tmp_path) == []
+    assert [call.args[0] for call in resolve.call_args_list].count(first) == 1
+
+
+def test_paste_reuses_lookups_across_groups_but_not_between_pastes(tmp_path: Path) -> None:
+    first = _write_image(tmp_path / "one.png")
+    second = tmp_path / "two.png"
+    text = "'one.png'\n'one.png'\n'two.png'"
+    with patch.object(Path, "resolve", autospec=True, side_effect=Path.resolve) as resolve:
+        assert pasted_image_paths(text, cwd=tmp_path) == []
+    # The whole payload is also tried as one potentially valid filename.
+    lookups = [call.args[0] for call in resolve.call_args_list]
+    assert lookups.count(first) == lookups.count(second) == 1
+    _write_image(second)
+    assert pasted_image_paths(text, cwd=tmp_path) == [first.resolve(), first.resolve(), second.resolve()]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell escaping is not used for Windows file drops")
+def test_shell_image_group_rejects_a_malformed_tail(tmp_path: Path) -> None:
+    first = _write_image(tmp_path / "screen shot.png")
+    second = _write_image(tmp_path / "#other.png")
+    escaped = str(first).replace(" ", "\\ ")
+    assert pasted_image_paths(f"{escaped} #other.png", cwd=tmp_path) == [first.resolve(), second.resolve()]
+    assert pasted_image_paths(f"{escaped} file:%23other%2Epng", cwd=tmp_path) == [first.resolve(), second.resolve()]
+    with patch.object(Path, "resolve", autospec=True, side_effect=Path.resolve) as resolve:
+        assert pasted_image_paths(f"{escaped} 'unfinished", cwd=tmp_path) == []
+        assert pasted_image_paths(f"{escaped} #other.png\\", cwd=tmp_path) == []
+        resolve.assert_not_called()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows drops do not use POSIX shell parsing")
+def test_posix_drop_keeps_narrow_spaces_in_screenshot_names(tmp_path: Path) -> None:
+    images = [_write_image(tmp_path / f"Screenshot{i}\u202fPM.png") for i in (1, 2)]
+    text = " ".join(str(image).replace(" ", "\\ ") for image in images)
+    assert pasted_image_paths(text, cwd=tmp_path) == [image.resolve() for image in images]
+
+
 def test_pasted_unsupported_file_uri_is_not_an_image_paste(tmp_path: Path) -> None:
     text = "file://server/share/shot.png"
 
@@ -257,9 +389,8 @@ def test_pasted_prose_is_not_an_image_paste(tmp_path: Path) -> None:
     assert pasted_image_paths(text, cwd=tmp_path) == []
 
 
-def test_pasted_malformed_path_is_not_an_image_paste(tmp_path: Path) -> None:
-    text = "a\0.png"
-
+@pytest.mark.parametrize("text", ["a\0.png", "~\0user/shot.png", "file:~%00user/shot.png"])
+def test_pasted_malformed_path_is_not_an_image_paste(tmp_path: Path, text: str) -> None:
     assert pasted_image_paths(text, cwd=tmp_path) == []
 
 
@@ -734,6 +865,35 @@ def test_clipboard_image_save_prunes_old_saved_images(tmp_path: Path, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_chat_paste_stops_shell_lexing_after_the_first_non_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = make_chrys_app(tmp_path)
+    async with app.run_test(size=(120, 36)) as pilot:
+        panel = app.screen.query_one(ChatPanel)
+        await panel.mount(*(msg for i in range(12) for msg in (UserMessage(f"Q{i}"), AgentMessage(f"A{i}"))))
+        bar = app.screen.query_one(InputBar)
+        bar.focus_input()
+        area = bar.query_one("#chat-input", _ChatTextArea)
+        await pilot.pause()
+        tokens: list[str] = []
+        shell_words = image_paste._shell_words
+
+        def record(text: str) -> Iterator[str]:
+            for token in shell_words(text):
+                tokens.append(token)
+                yield token
+
+        monkeypatch.setattr(image_paste, "_shell_words", record)
+        text = 'log.py "unneeded.png" ' * 1000
+        area.post_message(Paste(text))
+        await pilot.pause()
+
+        assert bar.draft().sent_text() == text
+        assert tokens == ([] if os.name == "nt" else ["log.py"])
+
+
+@pytest.mark.asyncio
 async def test_chat_input_paste_turns_image_path_into_label(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -751,6 +911,45 @@ async def test_chat_input_paste_turns_image_path_into_label(
         await pilot.pause()
 
         _assert_labelled(input_bar, image)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ssh", [False, True], ids=["local", "ssh"])
+async def test_multi_image_paste_extracts_occupied_labels_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ssh: bool
+) -> None:
+    first = _write_image(tmp_path / "first.png")
+    second = _write_image(tmp_path / "second.png")
+    calls: list[str] = []
+
+    def record(text: str) -> frozenset[str]:
+        calls.append(text)
+        return bracketed_label_spellings(text)
+
+    monkeypatch.setattr("chrys.app.tui.widgets.chrome.draft_text_area.bracketed_label_spellings", record)
+    if ssh:
+        monkeypatch.setenv("SSH_CONNECTION", "client 123 server 22")
+    async with _InputBarApp().run_test() as pilot:
+        input_bar = pilot.app.query_one(InputBar)
+        input_bar.set_paste_cwd(str(tmp_path))
+        input_bar.value = "keep [Image #1] [Image #3]"
+        text_area = input_bar.query_one("#chat-input", _ChatTextArea)
+        text_area.focus()
+        await pilot.pause()
+        await text_area._on_paste(Paste(f"{first}\n{second}"))
+        await pilot.pause()
+
+        draft = input_bar.draft()
+        assert calls == ["keep [Image #1] [Image #3]"]
+        assert input_bar.value == "keep [Image #1] [Image #3] [Image #2] [Image #4] "
+        assert [item.reference.label for item in iter_reference_labels(draft.text, draft.references)] == [
+            "[Image #2]",
+            "[Image #4]",
+        ]
+        mentions = " ".join(format_file_mention(str(path)) for path in (first, second))
+        sent = draft.sent_text()
+        assert sent.endswith(mentions)
+        assert "[Image #1] [Image #3] " in sent
 
 
 @pytest.mark.asyncio
@@ -1168,3 +1367,56 @@ async def test_an_empty_paste_with_no_clipboard_image_leaves_the_selection(
         await text_area._on_paste(Paste(""))
 
         assert input_bar.value == "hello world"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["action_paste", "input_bar"], ids=["ctrl-v-action", "input-bar-method"])
+async def test_copying_an_image_label_expands_its_path_and_later_bitmaps_remain_independent(
+    entry: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    copied_clipboard: list[str],
+) -> None:
+    first = _write_image(tmp_path / "first.png")
+    second = _write_image(tmp_path / "second.png")
+    images = iter((first, second))
+    monkeypatch.setattr(
+        "chrys.app.tui.widgets.chrome.draft_text_area.save_clipboard_image_to_file",
+        lambda _dir: next(images),
+    )
+
+    app = _LabelApp()
+    async with app.run_test(size=(100, 30)) as pilot:
+        input_bar, text_area = _parts(app)
+        text_area.focus()
+        await pilot.pause()
+
+        def paste_bitmap() -> None:
+            if entry == "action_paste":
+                text_area.action_paste()
+            else:
+                assert input_bar.insert_clipboard_image_paste() is True
+
+        paste_bitmap()
+        await pilot.pause()
+        _assert_labelled(input_bar, first)
+        text_area.select_all()
+        await pilot.press("ctrl+c")
+        await wait_for_clipboard(app)
+        assert copied_clipboard == [format_file_mention(str(first)) + " "]
+        await pilot.press("enter")
+        await wait_for(lambda: len(app.submitted) == 1, pilot=pilot, description="first bitmap submitted")
+        assert [event.text for event in app.submitted] == [format_file_mention(str(first))]
+        assert input_bar.value == ""
+
+        text_area.focus()
+        await pilot.pause()
+        paste_bitmap()
+        await pilot.pause()
+        _assert_labelled(input_bar, second)
+        await pilot.press("enter")
+        await wait_for(lambda: len(app.submitted) == 2, pilot=pilot, description="second bitmap submitted")
+        assert [event.text for event in app.submitted] == [
+            format_file_mention(str(first)),
+            format_file_mention(str(second)),
+        ]

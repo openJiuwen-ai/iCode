@@ -115,6 +115,7 @@ if TYPE_CHECKING:
     from chrys.kernel import AgentResponse, ChatResponse, LoopRecorder, Message
     from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolHooks
     from chrys.service.agent_middleware.injection import InjectionMiddleware, QueuedInjection
+    from chrys.service.agent_middleware.reminders.skills import SkillReferenceReminder
     from chrys.service.context.compaction import UnifiedContextStrategy
     from chrys.service.context.compaction.strategy import CompactionRetrySnapshot
     from chrys.service.hooks.manager import HookManager
@@ -336,6 +337,7 @@ class TurnBindings:
         )
 
         self.inputs = TurnResumePolicy(self.backend, session_id, self.state)
+        self.pending_retry_note_id: Callable[[], str | None] = lambda: None
         self._invocation_publishers = invocation_publishers or InvocationPublishers(event_bus)
         self._bound_emitter: BoundEmitter | None = None
         self.tool_events = ToolEventMiddleware(
@@ -721,6 +723,8 @@ class TurnBindings:
         await self._emitter.publish(
             Error(
                 code="executor_error",
+                # RUN_FAILED drops a queued retry without a TurnStarted to settle its note.
+                note_message_id=self.pending_retry_note_id(),
                 message=err_msg,
                 recoverable=True,
                 session_id=self._session_id,
@@ -999,7 +1003,7 @@ class TurnBindings:
         text: str,
         created_at: datetime | str | None = None,
         injection_id: str | None = None,
-        reminders: tuple[str, ...] = (),
+        reminders: tuple[str | SkillReferenceReminder, ...] = (),
         preparation: PreparationTrace | None = None,
         target_turn_id: str | None = None,
     ) -> QueuedInjection:

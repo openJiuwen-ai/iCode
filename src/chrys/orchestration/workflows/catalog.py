@@ -48,6 +48,7 @@ from chrys.service.workflows.discovery import (
     is_global_workflows_dir,
     is_link_stat,
     package_signature,
+    plugin_source_is_current,
     precedence,
     read_builtin_manifest,
     read_entry_bytes,
@@ -90,6 +91,12 @@ class WorkflowCatalog:
     def discover(self) -> Discovery:
         return discover_workflows(config_dir=self.config_dir, workdir=self.workdir)
 
+    def has_plugins(self) -> bool:
+        from chrys.service.plugins.state import state_file_path
+
+        with guard.host_storage():
+            return state_file_path(self.config_dir).exists()
+
     def ledger(self) -> ConfirmationLedger:
         return ConfirmationLedger(ledger_path(self.config_dir))
 
@@ -100,9 +107,14 @@ class WorkflowCatalog:
             title = manifest.get("title") if manifest is not None else None
             return title if isinstance(title, str) else None
         observed = self._previews.get(source.canonical_path)
-        if observed is not None and observed.preview.source.source_digest == source.source_digest:
+        if observed is not None and observed.preview.source == source:
             return observed.preview.title
-        entry = (ledger if ledger is not None else self.ledger()).recorded(source.canonical_path, source.source_kind)
+        entry = (ledger if ledger is not None else self.ledger()).recorded(
+            source.canonical_path,
+            source.source_kind,
+            source.confirmation_scope(self.workdir),
+            workflow_id=source.workflow_id,
+        )
         return entry.title if entry is not None else None
 
     async def preview(
@@ -158,7 +170,12 @@ class WorkflowCatalog:
 
             if not approved:
                 ledger = await asyncio.to_thread(self.ledger)
-                recorded = ledger.recorded(source.canonical_path, source.source_kind)
+                recorded = ledger.recorded(
+                    source.canonical_path,
+                    source.source_kind,
+                    source.confirmation_scope(self.workdir),
+                    workflow_id=source.workflow_id,
+                )
                 if recorded is None or recorded.entry_digest != source.source_digest:
                     await authorize_source()
 
@@ -210,6 +227,11 @@ class WorkflowCatalog:
         """The selected entry (and its folder), followed by every path whose change could shadow it."""
         entry = Path(source.canonical_path)
         own = (entry, entry.parent) if source.package is not None else (entry,)
+        if source.plugin:
+            from chrys.service.plugins.state import state_file_path
+
+            # Updating or disabling the plugin can leave its old package untouched.
+            return (*own, state_file_path(self.config_dir))
         return (*own, *self._shadowing_paths(source))
 
     def is_current(self, preview: WorkflowPreview) -> bool:
@@ -222,6 +244,8 @@ class WorkflowCatalog:
         confirmed digest, so a change this misses can't run unconfirmed.
         """
         source = preview.source
+        if source.plugin:
+            return plugin_source_is_current(source, self.config_dir, self.workdir)
         try:
             with guard.current().workspace_reads((str(self.workdir),)):
                 if read_entry_bytes(Path(source.canonical_path), source.source_kind) != source.source:
@@ -233,7 +257,7 @@ class WorkflowCatalog:
             return False
         shadowing = _path_states(self._shadowing_paths(source))
         observed = self._previews.get(source.canonical_path)
-        if observed is None or observed.preview is not preview:
+        if observed is None or observed.preview.source != source:
             return all(state is None for state in shadowing)
         return shadowing == observed.shadowing
 
@@ -301,6 +325,8 @@ class WorkflowCatalog:
 
     def _shadowing_paths(self, source: WorkflowSource) -> tuple[Path, ...]:
         """Every place above *source* in ``PRECEDENCE`` where the same id could appear (a folder and its entry)."""
+        if source.plugin:
+            return ()
         roots = {
             SOURCE_KIND_GLOBAL: global_workflows_dir(self.config_dir),
             SOURCE_KIND_WORKDIR: workdir_workflows_dir(self.workdir),

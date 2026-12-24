@@ -287,8 +287,9 @@ async def test_restore_service_session_needs_a_local_transcript_to_drop_the_hand
 
     backend = executor.backend
     backend.history_state = {"messages": [Message("user", ["first"])]}
-    backend.restore_service_session("resp_stored")
+    backend.restore_service_session("resp_stored", model="original")
     assert backend.service_session_id == "resp_stored"
+    assert backend.service_session_model == "original"
 
     from chrys.service.context.providers.history import CompressibleHistoryProvider
 
@@ -298,6 +299,7 @@ async def test_restore_service_session_needs_a_local_transcript_to_drop_the_hand
     assert delivery.needs_local_replay(backend.session, [provider])
     backend.history_state = {"messages": []}
     backend.restore_service_session("resp_unknown")
+    assert backend.service_session_model is None
     assert not delivery.needs_local_replay(backend.session, [provider])
     provider.insert_marker(backend.history_state, 1)
     assert not delivery.needs_local_replay(backend.session, [provider])

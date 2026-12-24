@@ -16,6 +16,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, cast
 
+from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.trajectory.ids import is_valid_analytics_id
 from chrys.kernel.client import _prepare_provider_request_messages
 from chrys.kernel.middleware import ChatContext
 
@@ -31,6 +33,14 @@ if TYPE_CHECKING:
 type PrepareStep = Callable[[list[Message]], Awaitable[list[Message]]]
 
 
+def expected_hook_record(carrier: Message, text: str) -> dict[str, str]:
+    """Require a single, well-formed hook identity for this rendered text."""
+    records = carrier.additional_properties[HistoryMarkerKind.SYSTEM_REMINDERS_KEY]
+    (record,) = [item for item in records if item["text"] == text]
+    assert is_valid_analytics_id(record["notice_id"])
+    return {"kind": "event", "text": text, "notice_id": record["notice_id"]}
+
+
 async def establish_request(context: ChatContext, *, prepare: PrepareStep | None = None) -> list[Message]:
     """Run *context*'s request observers at both delivery points and return the provider-request views."""
     for observer in context.request_message_observers:
@@ -42,7 +52,10 @@ async def establish_request(context: ChatContext, *, prepare: PrepareStep | None
         for observer in context.request_message_observers:
             observer(views)
 
-    return _prepare_provider_request_messages(prepared, _observe_prepared)
+    views = _prepare_provider_request_messages(prepared, _observe_prepared)
+    for final_observer in context.prepared_request_observers:
+        final_observer(views, context.options or {})
+    return views
 
 
 async def _run_call(

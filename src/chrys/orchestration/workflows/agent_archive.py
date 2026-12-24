@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -23,8 +23,12 @@ from chrys.service.workflows.store import (
     NODE_RECORD_USAGE,
     WorkflowRunStore,
     WorkflowStorageFailed,
+    node_record_limit,
     node_stderr_path,
+    node_value_path,
+    read_json_object,
 )
+from chrys.service.workflows.transcript import NodeUsage, parse_node_usage_payload
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +61,7 @@ class AgentNodeArchive:
         state: dict[str, Any] | None,
         acp_state: dict[str, Any] | None,
         stats: SubAgentLogStats,
+        extra_meta: Mapping[str, Any] | None = None,
     ) -> None:
         """Snapshot state before handing it to the atomic, owner-only writer.
 
@@ -77,6 +82,7 @@ class AgentNodeArchive:
                 "agent_display_name": self._profile_name,
                 "status": status,
                 "last_error": error,
+                **(dict(extra_meta) if extra_meta is not None else {}),
                 **asdict(stats),
             }
             try:
@@ -99,6 +105,42 @@ class AgentNodeArchive:
                     attempt,
                     exc_info=True,
                 )
+
+    async def add_usage_tokens(self, attempt: int, delta_tokens: int) -> NodeUsage | None:
+        """Fold post-attempt side-call tokens into the bounded usage summary record."""
+        if delta_tokens <= 0:
+            return None
+        async with self._lock:
+            try:
+                return await finish_close(asyncio.create_task(self._add_usage_tokens_record(attempt, delta_tokens)))
+            except (WorkflowStorageFailed, OSError, KeyError, TypeError, ValueError) as exc:
+                raise WorkflowStorageFailed(
+                    f"Agent archive for {self._activation_id} attempt {attempt} could not be updated: {exc}"
+                ) from exc
+
+    async def _add_usage_tokens_record(self, attempt: int, delta_tokens: int) -> NodeUsage:
+        return await asyncio.to_thread(self._add_usage_tokens_sync, attempt, delta_tokens)
+
+    def _add_usage_tokens_sync(self, attempt: int, delta_tokens: int) -> NodeUsage:
+        path = node_value_path(self._store.run_dir, self._activation_id, attempt, NODE_RECORD_USAGE)
+        payload = read_json_object(path, node_record_limit(NODE_RECORD_USAGE))
+        current = parse_node_usage_payload(payload)
+        updated = NodeUsage(
+            tool_calls=current.tool_calls,
+            usage_tokens=current.usage_tokens + delta_tokens,
+            unreported_attempts=current.unreported_attempts,
+        )
+        self._store.write_node_value(
+            self._activation_id,
+            attempt,
+            NODE_RECORD_USAGE,
+            {
+                "tool_call_count": updated.tool_calls,
+                "total_usage_tokens": updated.usage_tokens,
+                "usage_unreported_attempts": updated.unreported_attempts,
+            },
+        )
+        return updated
 
     async def _write_record(self, attempt: int, envelope: dict[str, Any]) -> None:
         await asyncio.to_thread(self._write_snapshot, attempt, envelope)

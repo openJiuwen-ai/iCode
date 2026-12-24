@@ -172,6 +172,24 @@ class _StuckApp(App[None]):
         yield _Stuck()
 
 
+async def test_last_callback_at_the_deadline_does_not_report_an_empty_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = _StuckApp()
+    async with app.run_test() as pilot:
+        assert await pilot._wait_for_screen()
+        pump = app.query_one("#free")
+        loop = asyncio.get_running_loop()
+
+        def at_deadline(callback) -> bool:
+            # Run in the same loop iteration as the timeout, after the
+            # waiter has been scheduled but before its task can wake up.
+            loop.call_soon(loop.call_soon, callback)
+            return True
+
+        with monkeypatch.context() as patch:
+            patch.setattr(pump, "call_later", at_deadline)
+            assert await pilot_barrier._barrier(app, [pump], pilot_barrier._monotonic()) is None
+
+
 async def test_a_pilot_timeout_names_the_widget_whose_pump_is_blocked() -> None:
     app = _StuckApp()
     async with app.run_test() as pilot:

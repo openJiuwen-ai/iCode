@@ -18,7 +18,9 @@ Which tool calls require approval is determined by the agent profile's `approval
 >
 > **Manual mode does not prompt on every tool call.** Only calls that require approval open a dialog; safe read-only or auto-approved operations still run directly (see [Understand automatic approval and safety protections](#understand-automatic-approval-and-safety-protections)).
 
-In MANUAL and AUTO modes, built-in file writes or edits targeting paths outside the session's working directories always ask for human confirmation and display the resolved destination (BYPASS skips this check).
+In MANUAL and AUTO, you must confirm each write or edit that built-in file tools make outside your working directories, except in [the current session’s temporary folder](../daily-use/sessions.md#session-temporary-files). The dialog shows the resolved path. BYPASS skips this check.
+
+In that folder, the agent can create, edit or overwrite ordinary files without approval, even if you set file writes to `require`. Clearing or deleting a file still requires review. So do reads and writes involving sensitive data or existing files larger than 1 MiB. The usual rules apply to Shell commands and system temporary folders.
 
 ## Switch approval modes in the TUI
 
@@ -139,13 +141,7 @@ After you revoke a rule, other rules, [remembered approvals](#manage-remembered-
 
 Automatic learning is off by default. To learn without running `learn` manually, set a learning interval. For example, with an interval of `3`, iCode starts learning after every three successfully saved replies from the main agent in each session. It uses the current model in the background while you continue chatting.
 
-**Use the Settings dialog**
-
-1. When the agent is idle, enter `/settings safety`, or press **F10** and select **Safety**.
-2. Under **Approval**, find **Suggest rules every N saved main replies**.
-3. Enter a positive integer such as `3`. Press **Enter** to save and **Esc** to return to chat. No restart is needed.
-
-**Alternatively, edit your user settings file**
+**Edit your user settings file**
 
 Use `~/.chrys/settings.yaml` on macOS and Linux or `%APPDATA%\chrys\settings.yaml` on Windows. If the file already has an `approval` section, add or update the interval there.
 

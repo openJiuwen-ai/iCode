@@ -174,6 +174,23 @@ def test_protected_chat_option_warning_is_pure_and_explains_migration() -> None:
     assert protected_chat_option_keys_warning(_profile("not json")) is None
 
 
+def test_truncation_and_context_management_are_stripped_as_protected_chat_options() -> None:
+    profile = _profile(
+        '{"truncation": "auto", "context_management": [{"type": "compaction"}], '
+        '"extra_body": {"truncation": "auto", "context_management": [{"type": "compaction"}], "keep": 1}, '
+        '"temperature": 0.2}'
+    )
+    structured = protected_chat_option_keys_warning_structured(profile)
+    assert structured is not None
+    assert structured.keys == (
+        "context_management",
+        "truncation",
+        "extra_body.context_management",
+        "extra_body.truncation",
+    )
+    assert parse_chat_options(profile) == {"extra_body": {"keep": 1}, "temperature": 0.2}
+
+
 def test_effective_chat_options_defaults_responses_to_store_false() -> None:
     """Store defaults compose with the default output cap injection."""
     assert effective_chat_options(

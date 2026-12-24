@@ -41,11 +41,11 @@ iCode 会尽量按 JSON 解析填入的值：
 
 - **输出长度**：使用“最大输出词元数”，保存时会拒绝 `max_tokens` 等字段。
 - **流式输出**：使用“流式输出”复选框，不要添加 `stream`。
-- **模型**：使用“模型”字段。
+- **模型**：使用“模型”字段。若设置了 `extra_body.model`，请求体、`Chrys-Model-Id` 请求头以及智能体和对话两层的追踪记录都会使用该模型。该值必须是非空字符串，并遵守与表单相同的[模型 ID 规则](./models.md)。如果模型 ID 是数字或布尔值，客户端会在创建后台任务前报错。直接传入 JSON Schema 时，Chat Completions 和 Responses 也会根据该模型判断是否启用严格模式。Responses 轮询后台任务、恢复中断的流、回传工具结果或继续同一服务端会话时，都会沿用原模型。如需切换模型，请新建会话。
 - **HTTP 请求头**：使用“HTTP 附加请求头”或 JSON 对象形式的 `extra_headers`。对于 Anthropic 的 `anthropic-beta` 请求头，“HTTP 附加请求头”会追加在默认标志之后，而 `extra_headers` 会替换默认标志（详见 [Anthropic](#anthropic)）。
 - **Claude 思考设置**：在配置文件中设置 `thinking_block_binding` 和 `auto_interleaved_thinking`（详见 [Claude 思考设置](./models.md#claude-思考设置)）。
 
-消息、工具和系统提示词由 iCode 自动构建，保存时会拒绝 `messages` 等保留字段。
+消息、工具、系统提示词以及上下文截断与压缩由 iCode 自动管理，在“模型配置”窗口保存时会拒绝 `messages`、`truncation`、`context_management` 等保留字段；若配置文件中已包含这些字段，加载时会忽略并发出警告。
 
 ### 不在配置中保存密钥
 
@@ -120,6 +120,8 @@ OpenAI、DeepSeek、GLM、Kimi 的 Chat Completions 接口和通义千问在支�
 GPT-5.6 及之后模型使用 `prompt_cache_options`（保持 `mode: "implicit"`），更早模型使用 `prompt_cache_retention`（`in_memory` 或 `24h`），两者不可混用。使用 OpenAI 官方 Responses 接口时，iCode 默认以会话 ID 作为 `prompt_cache_key`（可自行设置，或设为 `null` 关闭）。
 
 除非需要服务端续接，请勿设置 `store: true`：iCode 默认发送 `false`（仍支持缓存），开启 `store: true` 会禁用本地上下文压缩。
+
+在 Responses 后台任务运行期间关闭存储，轮询和回传工具结果仍会使用创建任务时的模型。之后新生成的响应不再存储。
 
 官方文档：[Reasoning](https://developers.openai.com/api/docs/guides/reasoning)、[Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)、[Responses API 参考](https://developers.openai.com/api/reference/resources/responses/methods/create)、[Chat Completions API 参考](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)。
 

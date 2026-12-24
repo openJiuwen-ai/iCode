@@ -34,12 +34,14 @@ from chrys.foundation.platform.files import (
 )
 from chrys.foundation.platform.paths import resolve_existing_path, resolve_workspace_path
 from chrys.foundation.text.images import MAX_IMAGE_BYTES, ImageProcessingError, load_image_file
-from chrys.foundation.text.lines import normalize_line_endings, split_lines
+from chrys.foundation.text.lines import iter_line_spans, normalize_line_endings, split_lines
 from chrys.kernel import Content, FunctionTool
+from chrys.service.mutations.coordination import landing_key
 from chrys.service.mutations.pipeline import observe_publication
 from chrys.service.tools.approval_targets import (
     ApprovedTargets,
     approved_create_only,
+    approved_tmp_file,
     approved_write_path,
     file_write_target,
 )
@@ -51,10 +53,12 @@ from chrys.service.tools.session_artifacts import (
     resolve_document_markdown_artifact_handle,
     resolve_tool_session_dir,
 )
+from chrys.service.tools.session_tmp import SessionTmpFile, session_tmp_candidate, session_tmp_root
 from chrys.service.tools.workspace_paths import missing_base_cwd_error
 
 if TYPE_CHECKING:
     from chrys.foundation.models.session_env import SessionEnvironment
+    from chrys.foundation.text.encoding import DetectionResult
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +194,9 @@ def _atomic_write(path: str, content: str, encoding: str = "utf-8", errors: str 
     preserve_existing_mode = False
     if not platform.is_windows:
         target_mode, preserve_existing_mode = _posix_write_mode(path, content)
+    if tmp := approved_tmp_file():
+        tmp.write(content.encode(encoding, errors), executable=bool(target_mode and target_mode & stat.S_IXUSR))
+        return
     fd = None
     tmp_path = ""
     try:
@@ -278,7 +285,7 @@ def _default_eol_for_new_file(path: str) -> str:
     return os.linesep
 
 
-def _decode_write_preview_before(raw: bytes) -> tuple[str, str]:
+def decode_write_preview_before(raw: bytes) -> tuple[str, str]:
     """Return display-safe existing content for overwrite approval previews."""
     from chrys.foundation.text.encoding import EncodingDetector
 
@@ -349,10 +356,14 @@ def plan_write_file(
         overwrites_existing = overwrite and os.path.isfile(source)
         # Determine line ending: preserve existing file's style, or pick a smart default.
         if overwrites_existing:
-            with open(source, "rb") as f:
-                raw = f.read()
+            if tmp := approved_tmp_file():
+                with tmp.open() as source_file:
+                    raw = source_file.read()
+            else:
+                with open(source, "rb") as f:
+                    raw = f.read()
             eol = _detect_line_ending(raw, resolved)
-            before_display_content, content_only_reason = _decode_write_preview_before(raw)
+            before_display_content, content_only_reason = decode_write_preview_before(raw)
         else:
             eol = _default_eol_for_new_file(resolved)
 
@@ -374,6 +385,23 @@ def plan_write_file(
         )
 
 
+def _detect_source(path: str) -> tuple[DetectionResult, bytes | None]:
+    """Read approved temporary files through the same verified handle used for detection."""
+    from chrys.foundation.text.encoding import EncodingDetector
+
+    detector = EncodingDetector()
+    if tmp := approved_tmp_file():
+        if str(tmp.path) != path and str(tmp.path) != file_write_target(path).path:
+            raise ValueError("Session temporary file changed after approval.")
+        with tmp.open() as source:
+            detection = detector.detect_stream(source)
+            if detection.is_binary:
+                return detection, None
+            source.seek(0)
+            return detection, source.read()
+    return detector.detect_file(Path(path)), None
+
+
 def _read_file_impl(
     path: str,
     max_tokens: int = _DEFAULT_MAX_TOKENS,
@@ -384,8 +412,7 @@ def _read_file_impl(
     session_dir: Path | None = None,
 ) -> str:
 
-    from chrys.foundation.text.encoding import EncodingDetector
-    from chrys.foundation.text.tokenizer import TOKEN_UNITS_PER_TOKEN, MixedLanguageTokenizer
+    from chrys.foundation.text.tokenizer import MIN_UNITS_PER_CHAR, TOKEN_UNITS_PER_TOKEN, MixedLanguageTokenizer
 
     if type(offset) is not int or offset < 1:
         return tool_error("invalid_offset", "offset must be an integer >= 1 (the first line is 1).")
@@ -399,7 +426,6 @@ def _read_file_impl(
         return missing_base
 
     tokenizer = MixedLanguageTokenizer()
-    detector = EncodingDetector()
     effective_path = path
 
     try:
@@ -427,7 +453,7 @@ def _read_file_impl(
                 details={"path": path, "resolved_path": resolved},
             )
         display_resolved = surrogate_safe_text(resolved)
-        detection = detector.detect_file(Path(resolved))
+        detection, raw = _detect_source(resolved)
         if detection.is_binary:
             return tool_error(
                 "binary_file",
@@ -435,11 +461,13 @@ def _read_file_impl(
                 details={"path": path, "resolved_path": resolved},
             )
         encoding = detection.encoding or "utf-8"
-        with open(resolved, encoding=encoding, errors="replace") as f:
-            content = f.read()
+        if raw is None:
+            with open(resolved, encoding=encoding, errors="replace") as f:
+                content = f.read()
+        else:
+            content = normalize_line_endings(raw.decode(encoding, errors="replace"))
 
-        lines = split_lines(content)
-        total_lines = len(lines)
+        lines, total_lines = iter_line_spans(content, offset - 1, limit)
         total_chars = len(content)
 
         # The default offset also admits an empty file.
@@ -449,8 +477,6 @@ def _read_file_impl(
                 f"offset ({offset}) is beyond the end of the file ({total_lines} lines).",
                 details={"offset": offset, "total_lines": total_lines},
             )
-        lines = lines[offset - 1 : offset - 1 + limit]
-
         header = f"File: {display_resolved} ({total_lines} lines, {total_chars} chars)\n"
         # Keep fractional estimates across lines instead of rounding each line.
         remaining_units = max_tokens * TOKEN_UNITS_PER_TOKEN - tokenizer.count_token_units(header)
@@ -463,13 +489,20 @@ def _read_file_impl(
         next_line = offset
         long_lines: list[tuple[int, int]] = []
 
-        for i, line in enumerate(lines):
+        for i, (start, end) in enumerate(lines):
             line_num = offset + i
-            original_length = len(line)
+            original_length = end - start
             # A single-line read can recover a long line, within the token budget.
             char_truncated = limit != 1 and original_length > _MAX_LINE_DISPLAY_CHARS
             if char_truncated:
-                line = line[:_MAX_LINE_DISPLAY_CHARS] + "... [truncated]"
+                line = content[start : start + _MAX_LINE_DISPLAY_CHARS] + "... [truncated]"
+            elif limit == 1:
+                # Keep one character past the largest possible fit so an
+                # oversized line still takes the normal partial-line path.
+                cap = max(0, remaining_units // MIN_UNITS_PER_CHAR + 1)
+                line = content[start : min(end, start + cap)]
+            else:
+                line = content[start:end]
             formatted = f"{line_num}|{line}\n"
             line_units = tokenizer.count_token_units(formatted)
             if line_units > remaining_units:
@@ -503,6 +536,7 @@ def _read_file_impl(
             last_line_num = line_num
             next_line = line_num + 1
 
+        del lines, content  # A partially consumed iterator still holds the file text.
         result = header + "".join(output_lines)
 
         if long_lines:
@@ -644,7 +678,7 @@ _FS_WRITE_LOCKS_GUARD = threading.Lock()
 
 
 def _fs_write_lock(path: str, base_cwd: str | None) -> threading.Lock:
-    """Return the lock that serializes write/edit operations on *path*.
+    """Return the lock that serializes mutations of *path*.
 
     Chrys runs sync ``FunctionTool``s through ``asyncio.to_thread``, so two
     write/edit calls in one tool batch can run concurrently in worker threads.
@@ -654,10 +688,8 @@ def _fs_write_lock(path: str, base_cwd: str | None) -> threading.Lock:
     still proceed in parallel; reads remain lock-free.
     """
     try:
-        # realpath (not just normpath) so symlink aliases to the same physical
-        # file share one lock — matching chrys's path-identity convention
-        # (runtime_paths.paths_equal, approval middleware).
-        key = os.path.normcase(os.path.realpath(resolve_workspace_path(path, base_cwd=base_cwd)))
+        # Potential aliases share a lock. Approval checks actual directory identity.
+        key = landing_key(os.path.realpath(resolve_workspace_path(path, base_cwd=base_cwd)))
     except Exception:
         key = "\x00unresolved"
     with _FS_WRITE_LOCKS_GUARD:
@@ -693,7 +725,7 @@ def _write_file_impl(
             # Ensure parent directory exists
             destination = approved_write_path(plan.resolved_path)
             parent = os.path.dirname(destination)
-            if parent:
+            if parent and approved_tmp_file() is None:
                 os.makedirs(parent, exist_ok=True)
 
             _atomic_write(destination, plan.write_content)
@@ -787,10 +819,6 @@ def plan_edit_file(
 ) -> EditFilePlan | FileToolPreviewError:
     """Prepare an ``edit_file`` operation in memory without writing the file."""
 
-    from chrys.foundation.text.encoding import EncodingDetector
-
-    detector = EncodingDetector()
-
     if is_document_artifact_handle(path):
         return FileToolPreviewError(
             kind="read_only_handle",
@@ -841,7 +869,7 @@ def plan_edit_file(
                 resolved_path=resolved,
             )
 
-        detection = detector.detect_file(Path(source))
+        detection, raw = _detect_source(source)
         if detection.is_binary:
             return FileToolPreviewError(
                 kind="binary",
@@ -855,8 +883,9 @@ def plan_edit_file(
         encoding = detection.encoding or "utf-8"
 
         # Read once in binary — detect EOL from raw bytes, then decode.
-        with open(source, "rb") as f:
-            raw = f.read()
+        if raw is None:
+            with open(source, "rb") as f:
+                raw = f.read()
         original_eol = _detect_line_ending(raw, resolved)
         decode_errors = "replace" if encoding.startswith(("utf-16", "utf-32")) else "surrogateescape"
         content = normalize_line_endings(raw.decode(encoding, errors=decode_errors))
@@ -1004,6 +1033,9 @@ class FilesystemTools:
         max_image_bytes: int = MAX_IMAGE_BYTES,
     ) -> None:
         self._runtime = runtime
+        self.session_id = session_id
+        self.tmp_root = session_tmp_root(session_dir) if session_id and session_dir else None
+        self._session_alias = session_dir if self.tmp_root and str(self.tmp_root.parent) != str(session_dir) else None
         self._session_dir = resolve_tool_session_dir(
             runtime.platform.config_dir,
             session_id=session_id,
@@ -1013,16 +1045,65 @@ class FilesystemTools:
 
     def tools(self) -> list:
         """Return filesystem tools for this runtime context."""
-        return [self.read_file, self.view_image, self.write_file, self.edit_file]
+        return [self.read_file, self.view_image, *self.write_tools()]
+
+    def write_tools(self) -> list[FunctionTool]:
+        tools = [self.write_file, self.edit_file]
+        if self.tmp_root is not None:
+            for writer in tools:
+                writer.description += (
+                    "\n\nThe session temporary path has its own POSIX permission rules. "
+                    "Writes and edits set owner-only access (0600, or 0700 for executable files)."
+                )
+            tools.append(self.delete_session_tmp)
+        return tools
 
     @classmethod
     def writer_of(cls, function: object) -> FilesystemTools | None:
-        """The instance *function* writes with, when it is a built-in write or edit tool."""
+        """The instance *function* writes with, only for built-in file mutations."""
         if not isinstance(function, FunctionTool):
             return None
         owner = function.bound_instance
-        own = isinstance(owner, cls) and function.func in (cls.write_file.func, cls.edit_file.func)
+        own = isinstance(owner, cls) and function.func in (
+            cls.write_file.func,
+            cls.edit_file.func,
+            cls.delete_session_tmp.func,
+        )
         return owner if own else None
+
+    @classmethod
+    def reader_of(cls, function: object) -> FilesystemTools | None:
+        if not isinstance(function, FunctionTool) or function.func is not cls.read_file.func:
+            return None
+        owner = function.bound_instance
+        return owner if isinstance(owner, cls) else None
+
+    def is_temporary_path(self, path: object) -> bool:
+        """A cheap candidate check. Only temporary_file verifies directory identity."""
+        if self.tmp_root is None or not isinstance(path, str):
+            return False
+        absolute = resolve_workspace_path(path, base_cwd=self.working_directory)
+        return session_tmp_candidate(self.tmp_root, absolute, session_alias=self._session_alias)
+
+    def temporary_file(self, path: str) -> SessionTmpFile | None:
+        if self.tmp_root is None:
+            return None
+        return SessionTmpFile.capture(self.tmp_root, path, self.working_directory, session_alias=self._session_alias)
+
+    @tool(kind=KIND_FILESYSTEM_WRITE)
+    def delete_session_tmp(self, path: Annotated[str, "Absolute path of one temporary file."]) -> str:
+        """Remove one no-longer-needed file in this session's temporary directory. No directories or patterns."""
+        try:
+            with _fs_write_lock(path, self.working_directory):
+                checked = approved_write_path(path, base_cwd=self.working_directory)
+                target = self.temporary_file(checked)
+                approved = approved_tmp_file()
+                if target is None or (approved is not None and target != approved):
+                    raise ValueError("Expected a file in the current session's temporary directory.")
+                target.delete()
+        except (OSError, ValueError) as exc:
+            return tool_error("delete_failed", str(exc))
+        return f"Removed {surrogate_safe_text(checked)}."
 
     def failure_without_writing(self, function: FunctionTool, arguments: dict[str, Any]) -> str:
         """The error a write or edit call would end in right now; empty when it would succeed.

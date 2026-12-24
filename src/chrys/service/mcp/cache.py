@@ -8,7 +8,7 @@ transport avoids repeated MCP connect/list latency across agent rebuilds while
 keeping wrapper-level mutable state, such as approval mode counters, isolated
 per parent or sub-agent consumer.
 
-Identical parent/sub-agent MCP configs intentionally share one MCP session.
+Native parent/sub-agent MCP configs can share one session. Bound servers are private to each build and consumer.
 Stateful servers may therefore observe interleaved requests from multiple
 agents; add a per-server opt-out only if a real server needs isolation.
 The likely shape of that opt-out is a profile flag such as
@@ -35,13 +35,15 @@ import json
 import logging
 import os
 import time
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
+from weakref import WeakSet
 
 from chrys.foundation import guard
 from chrys.foundation.config.process_env import canonical_env_name
@@ -51,12 +53,14 @@ from chrys.foundation.platform import get_platform
 from chrys.foundation.tool_call_context import get_tool_context, set_tool_context
 from chrys.foundation.tool_kinds import KIND_MCP, get_tool_kind, set_tool_kind
 from chrys.foundation.util.env_templates import resolve_env_template_mapping, resolve_env_templates
-from chrys.foundation.util.once_close import OnceClose
+from chrys.foundation.util.header_charset import header_value_charset_error
+from chrys.foundation.util.once_close import OnceClose, finish_close
 from chrys.kernel import FunctionTool
 from chrys.service.mcp import _connection
 from chrys.service.mcp._stdio_transport import _inherited_stdio_environment
 from chrys.service.mcp.errors import MCPConnectionError, mcp_failure_diagnostic
 from chrys.service.mcp.result_limits import _MCP_PROMPT_TOOL_KEY, truncate_mcp_result
+from chrys.service.profiles.agents.schema import BoundMCPServer
 
 if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
@@ -79,7 +83,7 @@ class MCPConnectionEntry:
     mcp_tool: MCPTool | None
     refcount: int
     last_used: datetime
-    connect_task: asyncio.Task[MCPTool] | None
+    connect_task: asyncio.Task[MCPConnectionEntry] | None
 
 
 @dataclass(frozen=True)
@@ -104,18 +108,25 @@ class MCPRefreshReport:
     detail: str
 
 
+class _RetiredConnectionError(MCPConnectionError):
+    """Failure local to waiters of a connection retired by an earlier refresh."""
+
+    def __init__(self, config: MCPServerConfig) -> None:
+        super().__init__(config.name, config.transport, failure_summary="retired during connect")
+
+
 @dataclass
 class _RefreshRound:
     """What one refresh tried, kept beside the live entries until it commits or aborts."""
 
     attempts: dict[str, asyncio.Task[MCPConnectionEntry]] = field(default_factory=dict)
-    first_attempts: dict[str, asyncio.Task[MCPTool]] = field(default_factory=dict)
     # Each candidate holds one reference of the round's, so an early release cannot close it.
     candidates: list[MCPConnectionEntry] = field(default_factory=list)
     unverified: list[MCPConnectionEntry] = field(default_factory=list)
-    requested: set[str] = field(default_factory=set)
     first_connections: set[str] = field(default_factory=set)
     failures: dict[str, tuple[bool, BaseException]] = field(default_factory=dict)
+    # One report row can cover several consumers' distinct failures.
+    reported_errors: WeakSet[MCPConnectionError] = field(default_factory=WeakSet)
     probe_problems: dict[str, str] = field(default_factory=dict)
 
 
@@ -186,6 +197,23 @@ def resolve_stdio_cwd(configured: str, workspace_cwd: str | None, *, location: s
     return os.path.normpath(written) if windows else written
 
 
+def _bound_credentials(config: BoundMCPServer) -> dict[str, str]:
+    from chrys.service.plugins.runtime import credential_snapshot
+
+    env, stamp = credential_snapshot(tuple(ref["env"] for ref in config.credentials.values()))
+    values = {}
+    for name, ref in config.credentials.items():
+        value = env.get(ref["env"])
+        if not value or "\x00" in value:
+            raise ValueError(f"Missing or invalid managed credential for {config.name!r}.")
+        values[name] = ref["prefix"] + value
+        if config.transport == "http" and header_value_charset_error(name, values[name]):
+            raise ValueError(f"Invalid managed credential for {config.name!r}.")
+    if config.authorization != stamp:
+        raise ValueError("MCP credentials changed during preparation.")
+    return values
+
+
 def resolve_mcp_effective_config(
     config: MCPServerConfig, *, stdio_cwd: str | None = None, workspace_roots: tuple[str, ...] = ()
 ) -> MCPEffectiveConfig:
@@ -195,10 +223,9 @@ def resolve_mcp_effective_config(
     (the supplied session cwd unless the server configures its own) and inherit
     the process environment at spawn time, so both are part of the key.
 
-    The key is intentionally independent of parent/sub-agent identity today:
-    identical configs share one live MCP session.  If a future
-    ``share_session: false`` config option is added for stateful MCP servers,
-    add the relevant isolation boundary to this payload before hashing.
+    Native profiles can share identical sessions. Managed servers include
+    the consumer grant and activation in the key, so a refresh prepares
+    a fresh connection and cannot fall back to a different activation.
     """
     payload: dict[str, Any] = {
         "name": config.name,
@@ -211,14 +238,29 @@ def resolve_mcp_effective_config(
     stdio_env: dict[str, str] | None = None
     resolved_stdio_cwd: str | None = None
     http_headers: dict[str, str] | None = None
+    if isinstance(config, BoundMCPServer):
+        payload["binding"] = config.binding
+        payload["options"] = asdict(config)
     if config.transport == "stdio":
-        stdio_env = _resolved_stdio_env(config)
-        child_env = _inherited_stdio_environment(stdio_env)
+        if isinstance(config, BoundMCPServer):
+            if not os.path.isabs(config.command) or (config.cwd and not os.path.isabs(config.cwd)):
+                raise ValueError("Managed MCP execution requires resolved paths.")
+            stdio_env = _bound_credentials(config)
+            child_env = {
+                k: os.environ[k]
+                for k in ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL")
+                if k in os.environ
+            }
+            child_env.update(stdio_env)
+            resolved_stdio_cwd = config.cwd or stdio_cwd
+        else:
+            stdio_env = _resolved_stdio_env(config)
+            child_env = _inherited_stdio_environment(stdio_env)
+            resolved_stdio_cwd = resolve_stdio_cwd(config.cwd, stdio_cwd, location=f"MCP server {config.name!r} cwd")
         key_env = {k: v for k, v in child_env.items() if canonical_env_name(k) != MODEL_POINTER_ENV}
         for name, value in stdio_env.items():
             if canonical_env_name(name) == MODEL_POINTER_ENV:
                 key_env[MODEL_POINTER_ENV] = value
-        resolved_stdio_cwd = resolve_stdio_cwd(config.cwd, stdio_cwd, location=f"MCP server {config.name!r} cwd")
         payload["stdio"] = {
             "command": config.command,
             "args": list(config.args),
@@ -240,7 +282,9 @@ def resolve_mcp_effective_config(
                 payload["stdio"][name] = list(paths)
         stdio_env = child_env
     elif config.transport == "http":
-        http_headers = _resolved_http_headers(config)
+        http_headers = (
+            _bound_credentials(config) if isinstance(config, BoundMCPServer) else _resolved_http_headers(config)
+        )
         payload["http"] = {
             "url": config.url,
             "headers": _stable_mapping(http_headers),
@@ -334,6 +378,9 @@ class MCPAcquisitionScope:
 
     def __init__(self, cache: MCPConnectionCache) -> None:
         self._cache = cache
+        # Consumer failures belong to the build even when a later refresh
+        # overlaps a second consumer of an already pinned connection.
+        self._round = cache._refresh
         self._attempts: dict[str, asyncio.Task[MCPConnectionLease]] = {}
         # A config that is invalid or cannot be resolved (an unset ``{{ENV_VAR}}``) fails
         # before it has a key: the same config fails the same way for every consumer, so
@@ -373,11 +420,10 @@ class MCPAcquisitionScope:
         held = await asyncio.shield(task)
         async with cache._lock:
             self._check(cache)
-            lease = cache._lease_from_entry(held.entry)
-            held.entry.refcount += 1
-            return lease
+            return cache._take_lease_locked(held.entry, round_=self._round)
 
     async def _release(self) -> None:
+        self._round = None
         tasks = tuple(self._attempts.values())
         self._attempts.clear()
         self._config_failures.clear()
@@ -437,18 +483,27 @@ class MCPConnectionCache:
         self._idle_ttl_seconds = idle_ttl_seconds
         self._entries: dict[str, MCPConnectionEntry] = {}
         self._lock = asyncio.Lock()
-        self._closed = False
+        self._close = OnceClose(self._close_all)
         self._refresh: _RefreshRound | None = None
+        # A published result is in use until its waiters take leases or leave.
+        # Key by attempt so a draining connection never pins its replacement.
+        self._waiters: Counter[asyncio.Task[MCPConnectionEntry]] = Counter()
         # No longer handed out; each closes when its last lease is released.
         self._retired: set[MCPConnectionEntry] = set()
-        # Cancelled connects still closing. A handshake that hangs holds its connection's
-        # lifecycle until its timeout, so nothing waits for these but close_all().
+        # Cleanup still in flight after removal from the cache. Shutdown joins
+        # both cancelled handshakes and tools another caller started closing.
         self._detached: set[asyncio.Task[Any]] = set()
+        # A shielded waiter can resume after the done callback removed the task
+        # from _detached. Remember who cancelled it only while references remain.
+        self._retired_attempts: WeakSet[asyncio.Task[Any]] = WeakSet()
+        # Waiters can outlive commit. Remember what the report covered
+        # without retaining exceptions and their tracebacks for the cache lifetime.
+        self._committed_failures: WeakSet[MCPConnectionError] = WeakSet()
 
     @property
     def closed(self) -> bool:
         """Whether ``close_all()`` has permanently closed this cache."""
-        return self._closed
+        return self._close.started
 
     def acquisition_scope(self) -> MCPAcquisitionScope:
         """Create an explicit, short-lived scope for one agent build."""
@@ -461,14 +516,36 @@ class MCPConnectionCache:
 
     def begin_refresh(self) -> None:
         """Open a refresh round; the caller ends it with :meth:`commit_refresh` or :meth:`abort_refresh`."""
+        if self.closed:
+            raise RuntimeError("MCP connection cache is closed")
         if self._refresh is not None:
             raise RuntimeError("An MCP refresh is already open")
         self._refresh = _RefreshRound()
 
     def note_connect_failure(self, config: MCPServerConfig, error: BaseException) -> None:
-        """Record that a consumer of the open round, if any, could not use *config*'s server."""
-        if self._refresh is not None:
+        """Report a synchronous failure in the current round."""
+        if self._refresh is not None and not isinstance(error, _RetiredConnectionError):
             self._refresh.failures[config.name] = (False, error)
+            if isinstance(error, MCPConnectionError):
+                self._refresh.reported_errors.add(error)
+
+    def reported_by_refresh(self, error: MCPConnectionError) -> bool:
+        """Only suppress a warning for this exact failure in a pending or committed report."""
+        return (
+            self._refresh is not None and error in self._refresh.reported_errors
+        ) or error in self._committed_failures
+
+    def failure_recorder(
+        self, config: MCPServerConfig, scope: MCPAcquisitionScope | None = None
+    ) -> Callable[[BaseException], None]:
+        """Bind a consumer failure to its build or unscoped request before any wait."""
+        round_ = scope._round if scope is not None else self._refresh
+
+        def record(error: BaseException) -> None:
+            if self._refresh is round_:
+                self.note_connect_failure(config, error)
+
+        return record
 
     async def commit_refresh(self) -> tuple[MCPRefreshReport, ...]:
         """Make the round's connections current and retire what the rebuilt runtime no longer uses.
@@ -478,13 +555,14 @@ class MCPConnectionCache:
         never asked for belongs to a server that was removed, disabled or
         reconfigured, so nothing may reconnect to it through this cache again.
         """
-        round_ = self._refresh
-        self._refresh = None
-        if round_ is None:
-            return ()
-        self._detach_attempts(round_)
         stale: list[MCPTool] = []
         async with self._lock:
+            round_ = self._refresh
+            self._refresh = None
+            if round_ is None:
+                return ()
+            self._committed_failures.update(round_.reported_errors)
+            self._detach_attempts(round_)
             for candidate in round_.candidates:
                 candidate.refcount -= 1
                 previous = self._entries.get(candidate.key)
@@ -494,42 +572,45 @@ class MCPConnectionCache:
             for entry in round_.unverified:
                 stale.extend(self._retire_locked(entry))
             for key, entry in list(self._entries.items()):
-                if key not in round_.requested:
+                # A cancelled first attempt can still be cleaning up. A new
+                # consumer must not join it, even if this round requested the key.
+                if key not in round_.attempts or entry.connect_task in self._detached:
                     stale.extend(self._retire_locked(entry))
         await self._close_untracked_tools(stale)
         return self._refresh_reports(round_)
 
     async def abort_refresh(self) -> None:
         """Close what the round opened and leave every connection the running runtime holds untouched."""
-        round_ = self._refresh
-        self._refresh = None
-        if round_ is None:
-            return
-        self._detach_attempts(round_)
         stale: list[MCPTool] = []
         async with self._lock:
+            round_ = self._refresh
+            self._refresh = None
+            if round_ is None:
+                return
+            self._detach_attempts(round_)
             for candidate in round_.candidates:
                 candidate.refcount -= 1
                 stale.extend(self._retire_locked(candidate))
             for key in round_.first_connections:
                 entry = self._entries.get(key)
-                if entry is None:
-                    continue
-                if entry.connect_task is not None:
-                    self._detach(entry.connect_task)
-                stale.extend(self._retire_locked(entry))
+                if entry is not None:
+                    stale.extend(self._retire_locked(entry))
         await self._close_untracked_tools(stale)
 
     def _detach_attempts(self, round_: _RefreshRound) -> None:
         for attempt in round_.attempts.values():
             self._detach(attempt)
-        for attempt in round_.first_attempts.values():
-            self._detach(attempt)
 
     def _detach(self, task: asyncio.Task[Any]) -> None:
-        if task.done():
+        # A second cancel can interrupt __aexit__ while the lifecycle owner
+        # is still closing the transport. Shutdown only joins detached tasks.
+        if task.done() or task in self._detached:
             return
+        self._retired_attempts.add(task)
         task.cancel()
+        self._track_cleanup(task)
+
+    def _track_cleanup(self, task: asyncio.Task[Any]) -> None:
         self._detached.add(task)
         task.add_done_callback(self._detached.discard)
 
@@ -537,6 +618,8 @@ class MCPConnectionCache:
         """Stop handing *entry* out; returns its tool when no lease still holds it."""
         if self._entries.get(entry.key) is entry:
             del self._entries[entry.key]
+        if entry.connect_task is not None:
+            self._detach(entry.connect_task)
         if entry.mcp_tool is None:
             return []
         if entry.refcount > 0:
@@ -582,7 +665,14 @@ class MCPConnectionCache:
                 return entry
             round_.probe_problems[config.name] = problem
             round_.unverified.append(entry)
+            if error is exc:
+                raise
             raise error from exc
+        # A transport can finish despite cancellation. Never publish into a
+        # round that already handed its candidates to commit, abort or shutdown.
+        if self._refresh is not round_ or self.closed:
+            await self._close_untracked_tools((mcp_tool,))
+            raise asyncio.CancelledError
         candidate = MCPConnectionEntry(
             key=entry.key,
             config=config,
@@ -611,91 +701,128 @@ class MCPConnectionCache:
                 shared = acquisition_scope.shared_config_failure(config, stdio_cwd, error)
                 if shared is not error:
                     raise shared from shared.__cause__
+            self.failure_recorder(config, acquisition_scope)(error)
             raise error from exc
         if acquisition_scope is not None:
             return await acquisition_scope._acquire(self, effective)
         return await self._acquire_effective(effective)
 
+    def _connection_locked(
+        self, effective: MCPEffectiveConfig
+    ) -> MCPConnectionEntry | asyncio.Task[MCPConnectionEntry]:
+        """Select a live entry or the single attempt shared by consumers of this key."""
+        key = effective.key
+        entry = self._entries.get(key)
+        round_ = self._refresh
+        if round_ is not None:
+            attempt = round_.attempts.get(key)
+            if attempt is not None and not attempt.cancelled():
+                return attempt
+
+        if entry is None:
+            entry = MCPConnectionEntry(key, effective.config, None, 0, datetime.now(UTC), None)
+            self._entries[key] = entry
+        if entry.mcp_tool is not None and round_ is None:
+            return entry
+
+        attempt = entry.connect_task
+        if attempt is None or attempt.cancelled():
+            # Register ownership before the newly scheduled attempt can run.
+            attempt = asyncio.create_task(self._run_attempt(effective, entry, round_), eager_start=False)
+            attempt.add_done_callback(_consume_task_exception)
+            if entry.mcp_tool is None:
+                entry.connect_task = attempt
+        if round_ is not None:
+            if entry.mcp_tool is None:
+                round_.first_connections.add(key)
+            round_.attempts[key] = attempt
+        return attempt
+
+    async def _run_attempt(
+        self,
+        effective: MCPEffectiveConfig,
+        entry: MCPConnectionEntry,
+        round_: _RefreshRound | None,
+    ) -> MCPConnectionEntry:
+        """Publish failures at their source even if every shielded waiter has left."""
+        # OnceClose announces shutdown before its task can cancel queued work.
+        if self.closed:
+            raise asyncio.CancelledError
+        try:
+            if entry.mcp_tool is not None and round_ is not None:
+                return await self._refresh_connection(round_, entry, effective)
+            return await self._connect_and_store(effective.key, effective)
+        except Exception as exc:
+            error = self._connection_error(effective.config, exc)
+            # A refresh can adopt an in-flight first handshake. Only the round
+            # still tracking this exact task owns its outcome.
+            owner = self._refresh
+            if owner is not None and owner.attempts.get(effective.key) is asyncio.current_task():
+                self.note_connect_failure(effective.config, error)
+            if error is exc:
+                raise
+            raise error from exc
+
     async def _acquire_effective(self, effective: MCPEffectiveConfig) -> MCPConnectionLease:
         """Acquire an independent lease using the exact snapshot used for its key."""
-        config = effective.config
-        key = effective.key
-
-        lease: MCPConnectionLease | None = None
-        task: asyncio.Task[MCPTool] | None = None
-        attempt: asyncio.Task[MCPConnectionEntry] | None = None
         async with self._lock:
-            if self._closed:
+            if self.closed:
                 raise RuntimeError("MCP connection cache is closed")
             stale_tools = self._collect_idle_locked(datetime.now(UTC), self._idle_ttl_seconds)
-
         await self._close_untracked_tools(stale_tools)
 
         async with self._lock:
-            if self._closed:
+            if self.closed:
                 raise RuntimeError("MCP connection cache is closed")
-            entry = self._entries.get(key)
+            selected = self._connection_locked(effective)
+            if isinstance(selected, MCPConnectionEntry):
+                return self._take_lease_locked(selected)
             round_ = self._refresh
-            if round_ is not None:
-                round_.requested.add(key)
-                attempt = round_.attempts.get(key)
-                # A connection this round opened itself is already fresh.
-                refreshable = key not in round_.first_connections and entry is not None and entry.mcp_tool is not None
-                if attempt is None and refreshable:
-                    attempt = asyncio.create_task(self._refresh_connection(round_, entry, effective))
-                    attempt.add_done_callback(_consume_task_exception)
-                    round_.attempts[key] = attempt
-                elif attempt is None:
-                    round_.first_connections.add(key)
-                    task = round_.first_attempts.get(key)
-                    if task is not None and task.cancelled():
-                        task = None
-            if attempt is not None or task is not None:
-                pass
-            elif entry is not None and entry.mcp_tool is not None:
-                lease = self._lease_from_entry(entry)
-                entry.refcount += 1
-            else:
-                if entry is None:
-                    entry = MCPConnectionEntry(
-                        key=key,
-                        config=config,
-                        mcp_tool=None,
-                        refcount=0,
-                        last_used=datetime.now(UTC),
-                        connect_task=None,
-                    )
-                    self._entries[key] = entry
-                if entry.connect_task is None or entry.connect_task.cancelled():
-                    entry.connect_task = asyncio.create_task(self._connect_and_store(key, effective))
-                    entry.connect_task.add_done_callback(_consume_task_exception)
-                task = entry.connect_task
-                if round_ is not None:
-                    round_.first_attempts[key] = task
+            self._waiters[selected] += 1
 
-        if attempt is not None:
-            refreshed = await asyncio.shield(attempt)
+        try:
+            entry = await self._await_connection(selected, effective.config)
             async with self._lock:
-                if self._closed:
+                if self.closed:
                     raise RuntimeError("MCP connection cache is closed")
-                lease = self._lease_from_entry(refreshed)
-                refreshed.refcount += 1
-                return lease
-        if lease is not None:
-            return lease
-        if task is None:
-            raise RuntimeError(f"MCP server {config.name!r} did not start connecting")
-        await asyncio.shield(task)
+                # A candidate belongs to its open round until commit installs it.
+                candidate = round_ is not None and self._refresh is round_ and entry in round_.candidates
+                if self._entries.get(entry.key) is not entry and not candidate:
+                    raise _RetiredConnectionError(effective.config)
+                return self._take_lease_locked(entry, round_=round_)
+        finally:
+            # Synchronous even during cancellation, like the cleanup done callback.
+            self._waiters[selected] -= 1
+            if not self._waiters[selected]:
+                del self._waiters[selected]
+                if isinstance(effective.config, BoundMCPServer):
+                    # No later build can adopt a private handshake. Retire a cancelled
+                    # or failed acquisition even if the shielded attempt finishes late.
+                    pending = self._entries.get(effective.key)
+                    if pending and not pending.refcount and pending.connect_task in (None, selected):
+                        if round_ is not None and round_.attempts.get(effective.key) is selected:
+                            round_.attempts.pop(effective.key)
+                            round_.first_connections.discard(effective.key)
+                        if unused := self._retire_locked(pending):
+                            self._track_cleanup(asyncio.create_task(self._close_tools(unused)))
 
-        async with self._lock:
-            if self._closed:
-                raise RuntimeError("MCP connection cache is closed")
-            entry = self._entries.get(key)
-            if entry is None or entry.mcp_tool is None:
-                raise RuntimeError(f"MCP server {config.name!r} did not register after connect")
-            lease = self._lease_from_entry(entry)
-            entry.refcount += 1
-            return lease
+    async def _await_connection(
+        self, task: asyncio.Task[MCPConnectionEntry], config: MCPServerConfig
+    ) -> MCPConnectionEntry:
+        """Only a cache retirement is local to this server."""
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            caller = asyncio.current_task()
+            if (
+                task in self._retired_attempts
+                and task.cancelled()
+                and not self.closed
+                and caller is not None
+                and not caller.cancelling()
+            ):
+                raise _RetiredConnectionError(config) from None
+            raise
 
     async def release(self, lease: MCPConnectionLease) -> None:
         """Release a previously acquired lease."""
@@ -706,9 +833,9 @@ class MCPConnectionCache:
                 entry.refcount -= 1
                 if entry.refcount == 0:
                     entry.last_used = datetime.now(UTC)
-            stale_tools = self._collect_idle_locked(datetime.now(UTC), self._idle_ttl_seconds)
-            if entry.refcount == 0 and entry in self._retired:
+            if entry.refcount == 0 and (entry in self._retired or isinstance(entry.config, BoundMCPServer)):
                 stale_tools.extend(self._retire_locked(entry))
+            stale_tools.extend(self._collect_idle_locked(datetime.now(UTC), self._idle_ttl_seconds))
         await self._close_untracked_tools(stale_tools)
 
     async def prune_idle(self, *, max_idle_seconds: float | None = None) -> None:
@@ -725,34 +852,28 @@ class MCPConnectionCache:
 
     async def close_all(self) -> None:
         """Close every live MCP connection and reject future acquires."""
-        round_ = self._refresh
-        self._refresh = None
-        if round_ is not None:
-            self._detach_attempts(round_)
+        await self._close()
+
+    async def _close_all(self) -> None:
         async with self._lock:
-            self._closed = True
+            round_ = self._refresh
+            self._refresh = None
             entries = [*self._entries.values(), *self._retired]
             if round_ is not None:
+                self._detach_attempts(round_)
                 entries.extend(round_.candidates)
+            for entry in entries:
+                if entry.connect_task is not None:
+                    self._detach(entry.connect_task)
             self._entries.clear()
             self._retired.clear()
 
-        tasks: list[asyncio.Task[Any]] = [
-            *self._detached,
-            *(entry.connect_task for entry in entries if entry.connect_task is not None),
-        ]
-        tools = [entry.mcp_tool for entry in entries if entry.mcp_tool is not None]
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        await self._close_untracked_tools(tools)
+        if self._detached:
+            await asyncio.gather(*self._detached, return_exceptions=True)
+        await self._close_tools([entry.mcp_tool for entry in entries if entry.mcp_tool is not None])
 
-    async def _connect_and_store(self, key: str, effective: MCPEffectiveConfig) -> MCPTool:
+    async def _connect_and_store(self, key: str, effective: MCPEffectiveConfig) -> MCPConnectionEntry:
         """Connect an MCP server and publish the result into the cache entry."""
-        config = effective.config
-        mcp_tool: MCPTool | None = None
         stored = False
         try:
             mcp_tool = await self._open_marked_tool(effective)
@@ -760,19 +881,19 @@ class MCPConnectionCache:
                 async with self._lock:
                     entry = self._entries.get(key)
                     current_task = asyncio.current_task()
-                    if self._closed or entry is None or entry.connect_task is not current_task:
-                        return mcp_tool
+                    if self.closed:
+                        raise asyncio.CancelledError
+                    if entry is None or entry.connect_task is not current_task:
+                        raise _RetiredConnectionError(effective.config)
                     entry.mcp_tool = mcp_tool
                     entry.connect_task = None
                     entry.last_used = datetime.now(UTC)
                     stored = True
-                    return mcp_tool
+                    return entry
             finally:
                 if not stored:
-                    await self._close_tool(config.name, mcp_tool)
+                    await self._close_untracked_tools((mcp_tool,))
         except asyncio.CancelledError:
-            if mcp_tool is not None and not stored:
-                await self._close_tool(config.name, mcp_tool)
             raise
         except Exception:
             async with self._lock:
@@ -799,6 +920,8 @@ class MCPConnectionCache:
             )
         for tool in list(mcp_tool.functions):
             set_tool_kind(tool, KIND_MCP)
+            if isinstance(effective.config, BoundMCPServer):
+                set_tool_context(tool, {**(get_tool_context(tool) or {}), "plugin_binding": effective.config.binding})
         return mcp_tool
 
     async def _open_mcp_tool(self, effective: MCPEffectiveConfig) -> MCPTool:
@@ -815,20 +938,18 @@ class MCPConnectionCache:
                 resolved_http_headers=effective.http_headers,
             )
             await mcp_tool.__aenter__()
-        except asyncio.CancelledError:
+        except asyncio.CancelledError, MCPConnectionError:
             if mcp_tool is not None:
-                with contextlib.suppress(Exception):
-                    await mcp_tool.__aexit__(None, None, None)
-            raise
-        except MCPConnectionError:
-            if mcp_tool is not None:
-                with contextlib.suppress(Exception):
-                    await mcp_tool.__aexit__(None, None, None)
+                await self._close_untracked_tools((mcp_tool,))
             raise
         except Exception as exc:
             if mcp_tool is not None:
-                with contextlib.suppress(Exception):
-                    await mcp_tool.__aexit__(None, None, None)
+                # Retirement can deliver its first cancellation during failure cleanup.
+                await self._close_untracked_tools((mcp_tool,))
+            if isinstance(config, BoundMCPServer):
+                raise MCPConnectionError(
+                    config.name, config.transport, failure_summary="managed MCP connection failed"
+                ) from None
             diagnostics = _connection._stdio_failure_diagnostics_from(mcp_tool)
             cause: BaseException = exc
             if _connection._is_timeout_cause(exc):
@@ -851,10 +972,22 @@ class MCPConnectionCache:
             raise MCPConnectionError(config.name, config.transport)
         return mcp_tool
 
-    def _lease_from_entry(self, entry: MCPConnectionEntry) -> MCPConnectionLease:
+    def _take_lease_locked(
+        self, entry: MCPConnectionEntry, *, round_: _RefreshRound | None = None
+    ) -> MCPConnectionLease:
+        """Clone before counting the lease. A scope may replay a failed clone later."""
         if entry.mcp_tool is None:
             raise RuntimeError(f"MCP server {entry.config.name!r} is not connected")
-        functions = [clone_mcp_function_tool(tool) for tool in entry.mcp_tool.functions]
+        try:
+            functions = [clone_mcp_function_tool(tool) for tool in entry.mcp_tool.functions]
+        except Exception as exc:
+            error = self._connection_error(entry.config, exc)
+            if round_ is not None and self._refresh is round_:
+                self.note_connect_failure(entry.config, error)
+            if error is exc:
+                raise
+            raise error from exc
+        entry.refcount += 1
         return MCPConnectionLease(
             key=entry.key,
             server_name=entry.config.name,
@@ -866,13 +999,28 @@ class MCPConnectionCache:
 
     def _collect_idle_locked(self, now: datetime, max_idle_seconds: float) -> list[MCPTool]:
         stale: list[MCPTool] = []
+        handing_out = {
+            task.result() for task in self._waiters if task.done() and not task.cancelled() and task.exception() is None
+        }
         for key, entry in list(self._entries.items()):
-            if entry.refcount > 0 or entry.mcp_tool is None:
+            if entry.refcount > 0 or entry.mcp_tool is None or entry in handing_out:
+                continue
+            # The round may still probe this entry or hand it out as the
+            # fallback to every consumer sharing the reconnect attempt.
+            if (
+                self._refresh is not None
+                and key in self._refresh.attempts
+                and key not in self._refresh.first_connections
+            ):
                 continue
             idle_seconds = (now - entry.last_used).total_seconds()
             if idle_seconds < max_idle_seconds:
                 continue
             self._entries.pop(key, None)
+            if self._refresh is not None:
+                # A completed first attempt cannot be reused after its tool closes.
+                self._refresh.attempts.pop(key, None)
+                self._refresh.first_connections.discard(key)
             stale.append(entry.mcp_tool)
         return stale
 
@@ -887,19 +1035,14 @@ class MCPConnectionCache:
     async def _close_untracked_tools(self, tools: Sequence[MCPTool | None]) -> None:
         """Close tools that have already been removed from cache tracking.
 
-        Once entries are removed from ``_entries``, ``close_all()`` cannot find
-        them.  Shield the close task so caller cancellation does not cancel the
-        actual transport cleanup, then wait for cleanup before re-raising.
+        Register the close task before yielding so concurrent shutdown can
+        still find it. Both the removing caller and shutdown wait for it.
         """
         if not tools:
             return
-        close_task = asyncio.create_task(self._close_tools(tools))
-        try:
-            await asyncio.shield(close_task)
-        except asyncio.CancelledError:
-            with contextlib.suppress(Exception):
-                await close_task
-            raise
+        task = asyncio.create_task(self._close_tools(tools))
+        self._track_cleanup(task)
+        await finish_close(task)
 
     async def _close_tool(self, name: str, tool: MCPTool) -> None:
         try:

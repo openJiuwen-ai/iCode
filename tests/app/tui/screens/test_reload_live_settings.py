@@ -113,11 +113,10 @@ class LiveKey:
     first: Any = None
     second: Any = None
 
-    def values(self) -> tuple[Any, Any]:
+    def values(self, default: Any) -> tuple[Any, Any]:
         """A choice that is not the default, then a hand edit that differs from it."""
         if self.first is not None:
             return self.first, self.second
-        default = getattr(Settings(), FIELDS[self.key])
         return (not default), default
 
 
@@ -191,24 +190,26 @@ async def test_a_saved_choice_gives_way_to_a_hand_edit(agent_engine, tmp_path, m
     activate_model_profile(MAIN_MODEL)
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         handle = session.app.settings_handle
+        defaults = Settings()
         for live in LIVE_KEYS:
             key, field_name = live.key, FIELDS[live.key]
-            first, second = live.values()
-            assert getattr(handle.settings, field_name) == getattr(Settings(), field_name), key
+            default = getattr(defaults, field_name)
+            first, second = live.values(default)
+            assert getattr(handle.settings, field_name) == default, key
             live.choose(session, first)
             await on_disk(session, path, key, first)
             assert live.shown(session) == first, key
             assert handle.loaded.source_for(key).layer is Source.RUNTIME, key
 
             edited = edit_key(path, key, second)
-            lines = await reload_report(session)
+            lines = await reload_report(session, via_composer=live is LIVE_KEYS[0])
 
             assert getattr(handle.settings, field_name) == second, key
             assert handle.loaded.source_for(key).layer is Source.USER, key
             assert live.shown(session) == second, key
             assert key in lines["controls.reload_applied"], key
             assert "controls.reload_shadowed" not in lines, key
-            await session.pilot.pause()
+            await session.pilot.pause(0)
             assert path.read_bytes() == edited, key
             assert not session.main._settings_persistence()._pending_values, key
 

@@ -56,13 +56,14 @@ from chrys.orchestration.engine.run.bindings import TurnBindings
 from chrys.orchestration.engine.session_lifecycle import _reset_restore_history_state
 from chrys.orchestration.invoker.attempts import HistoryRollback
 from chrys.service.agent_middleware.injection import ConsumedInjection, InjectionAnchor
+from chrys.service.agent_middleware.reminders.records import ReminderItem
 from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
 from chrys.service.context.compaction.last_words_state import LastWordsState
 from chrys.service.context.compaction.scoped import clone_for_slice
 from chrys.service.context.compaction.strategy import UnifiedContextStrategy
 from chrys.service.context.providers.history import _TURN_ID_KEY, _compress_state
 from chrys.service.session import checkpoint as session_checkpoint
-from chrys.service.session.checkpoint import _DetachedLoopRecorder, build_recovery_state
+from chrys.service.session.checkpoint import CompactionSnapshot, _DetachedLoopRecorder, build_recovery_state
 from chrys.service.session.history import SessionHistoryManager
 from chrys.service.session.runtime_metadata import SessionRuntimeMetadata
 from tests.support.ci import CI_LINUX_ONLY
@@ -411,10 +412,12 @@ class _RecoveryInputs:
             user_created_at="2026-01-01T00:00:00+00:00",
             user_reminder_source=self.user_reminder_source,
             consumed_injections=self.consumed_injections,
-            last_words="note",
-            last_words_manifest=self.last_words_manifest,
-            last_words_breaker=self.last_words_breaker,
-            catalog_pointer_record_count=3,
+            compaction=CompactionSnapshot(
+                last_words="note",
+                manifest=self.last_words_manifest,
+                breaker=self.last_words_breaker,
+                catalog_pointer_record_count=3,
+            ),
             todos=self.todos,
         )
         assert recovered is not None
@@ -899,7 +902,7 @@ class TestSystemReminderRebuilds:
         message = Message("user", [text, image], message_id="msg_1")
         message.additional_properties["marker"] = True
 
-        enriched = SystemReminderMiddleware._create_enriched(message, ["turn reminder"], [])
+        enriched = SystemReminderMiddleware._create_enriched(message, [ReminderItem("turn", "turn reminder")], [])
 
         assert enriched is not message
         assert type(enriched.contents) is ContentList

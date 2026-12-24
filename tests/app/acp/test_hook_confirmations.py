@@ -37,7 +37,10 @@ from tests.app.acp._server_fakes import (
     _FakeSession,
     _LoadedSession,
 )
+from tests.support.gc_isolation import freeze_prior_modules as freeze_prior_modules
 from tests.support.waiting import wait_for, wait_until
+
+pytestmark = pytest.mark.usefixtures("freeze_prior_modules")
 
 _SESSION = "s1"
 

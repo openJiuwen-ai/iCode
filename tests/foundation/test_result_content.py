@@ -254,7 +254,7 @@ def test_extract_result_debug_log_truncates_large_strings(caplog: pytest.LogCapt
         extract_result_text(items)
 
     log_text = "\n".join(rec.getMessage() for rec in caplog.records)
-    assert big not in log_text, "Full URI must not appear in DEBUG log"
+    assert "data:image/png;base64," not in log_text
     assert "<str len=" in log_text, "Long string fields should be summarized as <str len=…>"
 
 
@@ -268,10 +268,10 @@ def test_extract_result_debug_log_truncates_plain_string_items(caplog: pytest.Lo
 
     big = "X" * 10_000
     with caplog.at_level(logging.DEBUG, logger="chrys.foundation.io.result_content"):
-        extract_result_text([big])
+        extract_result_text([big, "pending review"])
 
     log_text = "\n".join(rec.getMessage() for rec in caplog.records)
-    assert big not in log_text, "Full plain-string item must not appear in DEBUG log"
+    assert "pending review" not in log_text and big[:10] not in log_text
     assert "<str len=" in log_text, "Long plain-string items should be summarized as <str len=…>"
 
 

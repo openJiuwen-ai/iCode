@@ -4,11 +4,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import replace
+
+import pytest
+
 from chrys.foundation.text.draft_references import (
     EMPTY_REFERENCES,
     DraftReference,
     DraftReferences,
     ReferenceKind,
+    ReferenceLabel,
     english_label,
     expand_references,
     expand_with_quote_spans,
@@ -177,6 +183,48 @@ def test_a_label_keeps_the_text_it_was_written_with() -> None:
     assert expand_references("[引用 #1]", references) == "> said"
 
 
+def test_new_paste_skips_literal_labels_even_inside_brackets() -> None:
+    draft = "[[Pasted text #1]] [Pasted text #2] [Pasted text #3 +5 lines]"
+    references, paste = EMPTY_REFERENCES.with_new("paste", "original", avoid_text=draft)
+
+    assert paste.label == "[Pasted text #3]"
+    assert expand_references(draft, references) == draft
+    assert expand_references(paste.label, references) == "original"
+
+
+def test_consecutive_collisions_render_the_paste_label_once() -> None:
+    calls = 0
+
+    def make_label(kind: ReferenceKind, number: str, content: str) -> str:
+        nonlocal calls
+        calls += 1
+        return english_label(kind, number, content)
+
+    draft = " ".join(f"[Pasted text #{n} +1 lines]" for n in range(1, 1001))
+    _, entry = EMPTY_REFERENCES.with_new("paste", "a\nb", label=make_label, avoid_text=draft)
+
+    assert entry.label == "[Pasted text #1001 +1 lines]"
+    assert calls == 1
+
+
+def test_a_label_maker_that_repeats_an_occupied_label_is_rejected() -> None:
+    def constant_label(kind: ReferenceKind, number: str, content: str) -> str:
+        return "[same]"
+
+    with pytest.raises(ValueError, match="distinct bracketed labels"):
+        EMPTY_REFERENCES.with_new("paste", "original", label=constant_label, avoid_text="[same]")
+
+
+def test_only_the_bound_occurrence_of_a_label_is_live() -> None:
+    references, quote = EMPTY_REFERENCES.with_new("quote", "said")
+    text = f"{quote.label} / {quote.label}"
+    bound = references.at((ReferenceLabel(quote, 0, len(quote.label)),))
+
+    assert _live(text, bound) == [quote.label]
+    assert expand_references(text, bound) == "> said\n\n / [Quote #1]"
+    assert expand_references(text[len(quote.label) + 3 :], bound, offset=len(quote.label) + 3) == "[Quote #1]"
+
+
 def test_label_shaped_text_with_a_huge_number_is_plain_text() -> None:
     references, _labels = _with(("quote", "q"))
     huge = f"[Quote #{'9' * 5000}] [Quote #1234567890] [Quote #1]"
@@ -296,3 +344,58 @@ def test_following_text_belongs_to_the_entry_object_and_survives_other_table_cha
     replaced = table.with_replaced(DraftReference("quote", quote.number, "other code"))
     assert replaced.following_text(quote) is None
     assert replaced.following == ()
+
+
+def test_iter_reference_labels_binary_searches_multi_line_bound_spans() -> None:
+    class _CountingSpans(Sequence[ReferenceLabel]):
+        def __init__(self, items: tuple[ReferenceLabel, ...]) -> None:
+            self.items = items
+            self.reads = 0
+
+        def __getitem__(self, index: int) -> ReferenceLabel:
+            self.reads += 1
+            return self.items[index]
+
+        def __len__(self) -> int:
+            return len(self.items)
+
+    table = EMPTY_REFERENCES
+    parts: list[str] = []
+    spans: list[ReferenceLabel] = []
+    lines: list[tuple[str, int, ReferenceLabel, ReferenceLabel]] = []
+    offset = 0
+    for index in range(1, 257):
+        table, quote = table.with_new("quote", f"quote {index}")
+        table, paste = table.with_new("paste", f"paste {index}\nsecond line")
+        line = f"{index} {quote.label} middle {paste.label} end\n"
+        quote_at = offset + line.index(quote.label)
+        paste_at = offset + line.index(paste.label)
+        spans.extend(
+            (
+                ReferenceLabel(quote, quote_at, quote_at + len(quote.label)),
+                ReferenceLabel(paste, paste_at, paste_at + len(paste.label)),
+            )
+        )
+        lines.append((line, offset, quote, paste))
+        parts.append(line)
+        offset += len(line)
+    text = "".join(parts)
+    references = table.at(tuple(spans))
+    counting = _CountingSpans(references.bound or ())
+    references = replace(references, bound=counting)
+
+    for line, line_offset, quote, paste in lines:
+        counting.reads = 0
+        labels = iter_reference_labels(line, references, offset=line_offset)
+        assert [line[label.start : label.end] for label in labels] == [quote.label, paste.label]
+        assert [label.reference for label in labels] == [quote, paste]
+        assert counting.reads <= 24
+
+    counting.reads = 0
+    plain_offset = lines[128][1]
+    assert iter_reference_labels("plain line without labels\n", references, offset=plain_offset) == []
+    assert counting.reads <= 24
+
+    full = iter_reference_labels(text, references, offset=0)
+    assert len(full) == 512
+    assert all(label is span for label, span in zip(full, spans, strict=True))

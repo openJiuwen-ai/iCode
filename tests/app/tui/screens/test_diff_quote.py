@@ -1157,7 +1157,6 @@ async def test_all_tab_comment_title_names_the_file_and_line(locale) -> None:
 _LONG_FILE = "\n" * 10_000 + "".join(f"line {i}\n" for i in range(10_001, 10_010))
 
 
-@pytest.mark.parametrize("width", [60, 80, 100, 120])
 @pytest.mark.parametrize(
     ("locale", "path", "kind", "suffix"),
     [
@@ -1167,7 +1166,7 @@ _LONG_FILE = "\n" * 10_000 + "".join(f"line {i}\n" for i in range(10_001, 10_010
         ("zh-Hans", "/repo/sub/services/authentication/session_store.py", RowKind.CONTEXT, " · 修改后 · 第 10004 行"),
     ],
 )
-async def test_title_keeps_the_version_and_line_and_elides_only_the_path(width, locale, path, kind, suffix) -> None:
+async def test_title_keeps_the_version_and_line_and_elides_only_the_path(locale, path, kind, suffix, subtests) -> None:
     from rich.cells import cell_len
 
     from chrys.app.tui.i18n import LocaleController
@@ -1178,7 +1177,10 @@ async def test_title_keeps_the_version_and_line_and_elides_only_the_path(width, 
     )
     app = _App(entries={1: [entry]})
     app.locale_controller = LocaleController(localizer=Localizer(locale))
-    async with app.run_test(size=(width, 30)) as pilot:
+    # Open both short and long paths at the narrowest and widest sizes.
+    # Reuse the parsed diff for the other sizes, then restore the initial width.
+    widths = (60, 80, 100, 120, 60) if locale == "en" else (120, 100, 80, 60, 120)
+    async with app.run_test(size=(widths[0], 30)) as pilot:
         left, right = await _ready(app, pilot)
         column = left if kind is RowKind.REMOVED else right
         y = next(
@@ -1188,14 +1190,19 @@ async def test_title_keeps_the_version_and_line_and_elides_only_the_path(width, 
         )
         dialog = await _open(app, pilot, column, y)
         bar = dialog.query_one("#diff-comment-bar")
-        title = str(bar.border_title)
         name = path.removeprefix("/repo/sub/")
-        assert title.endswith(suffix)
-        shown = title.removesuffix(suffix)
-        assert shown == name or ("…" in shown and shown[0] == name[0] and shown[-1] == name[-1])
-        assert cell_len(title) <= bar.outer_size.width - 6
         view = next(ancestor for ancestor in column.ancestors if isinstance(ancestor, DiffView))
-        assert view.region.contains_region(bar.region)
+        for width in widths:
+            with subtests.test(width=width):
+                if app.size.width != width:
+                    await resize_when_settled(pilot, width, 30)
+                assert app.size.width == width
+                title = str(bar.border_title)
+                assert title.endswith(suffix)
+                shown = title.removesuffix(suffix)
+                assert shown == name or ("…" in shown and shown[0] == name[0] and shown[-1] == name[-1])
+                assert cell_len(title) <= bar.outer_size.width - 6
+                assert view.region.contains_region(bar.region)
 
 
 @pytest.mark.parametrize("repository", [False, True])

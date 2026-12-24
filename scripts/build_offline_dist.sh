@@ -343,9 +343,8 @@ import PIL.Image  # noqa: F401
 import chrys.app.tui.app  # noqa: F401  — heaviest import subtree
 import lxml.etree  # noqa: F401
 import opentelemetry.sdk  # noqa: F401
-# The C extensions some platforms build from source because PyPI has no
-# wheel for them: cryptography (static OpenSSL), grpc and setproctitle on
-# Windows on Arm, watchdog's on macOS.
+# Check native extensions, including those built from source on Intel Macs
+# (cryptography) and Windows on Arm (grpcio and setproctitle).
 import cryptography.hazmat.bindings._rust, grpc, setproctitle, watchdog.observers  # noqa: F401,E401
 
 print(f"    chrys {__version__}")

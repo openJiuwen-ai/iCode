@@ -121,6 +121,34 @@ async def test_a_failed_reconnect_keeps_a_session_that_answers(cache, tmp_path, 
     await cache.release(old)
 
 
+@pytest.mark.parametrize("abort", [False, True])
+async def test_refresh_keeps_the_fallback_live_until_the_round_ends(cache, tmp_path, abort) -> None:
+    state = _state(tmp_path)
+    config = _config(state)
+    await cache.release(await cache.acquire(config))
+    (pid,) = _starts(state)
+    process = psutil.Process(pid)
+    _flag(state, "refuse")
+    cache.begin_refresh()
+    await cache.release(await cache.acquire(config))
+    await cache.prune_idle(max_idle_seconds=0)
+    adapter = MCPAdapter(cache=cache)
+    try:
+        (tool,) = await adapter.connect_all([config])
+        (answer,) = await tool.invoke(label="after prune")
+        assert answer.text == f"answered by {pid}"
+        assert len(_starts(state)) == 2
+    finally:
+        await adapter.disconnect_all()
+    if abort:
+        await cache.abort_refresh()
+    else:
+        (report,) = await cache.commit_refresh()
+        assert report.kept_existing
+    await cache.prune_idle(max_idle_seconds=0)
+    await _gone(pid, process)
+
+
 async def test_a_failed_reconnect_drops_a_session_that_is_gone(cache, tmp_path) -> None:
     state = _state(tmp_path)
     config = _config(state)
@@ -435,9 +463,8 @@ async def test_a_report_holds_no_value_the_server_was_configured_with(cache, tmp
     monkeypatch.setattr(cache, "_open_mcp_tool", refused)
     cache.begin_refresh()
     await cache.acquire(kept)
-    with pytest.raises(MCPConnectionError) as failure:
+    with pytest.raises(MCPConnectionError):
         await cache.acquire(gone)
-    cache.note_connect_failure(gone, failure.value)
     reports = {report.server_name: report for report in await cache.commit_refresh()}
 
     assert reports["kept"].kept_existing and not reports["gone"].kept_existing

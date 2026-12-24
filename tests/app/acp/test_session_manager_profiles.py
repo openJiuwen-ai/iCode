@@ -103,6 +103,36 @@ def test_acp_write_backs_up_legacy_prompts_before_replacing_user_settings(tmp_pa
     assert registry.get("Code").description == "updated description"
 
 
+def test_acp_reads_listed_native_name_even_when_it_looks_like_a_plugin_id() -> None:
+    registry = AgentProfileRegistry()
+    profile = AgentProfile(name="agent_0123456789abcdef01234567", id="native-reviewer")
+    registry.register(profile)
+    manager = _acp_manager(registry)
+    (listed,) = manager.list_agent_profiles()
+    assert manager.read_agent_profile(str(listed["name"]))["id"] == profile.id
+    assert manager.read_agent_profile(profile.id)["name"] == profile.name
+
+
+async def test_acp_starts_native_agent_by_id_when_name_looks_like_a_plugin_id(tmp_path, monkeypatch) -> None:
+    from chrys.service.state.store import JsonFileStateStore
+
+    profile = AgentProfile(name="agent_0123456789abcdef01234567", id="native-reviewer")
+    manager = _manager(str(tmp_path), JsonFileStateStore(tmp_path / "sessions"), profile_name=profile.id)
+    manager._agent_registry.register(profile)
+    manager._model_registry.register(ModelProfile(id="local", name="Local", provider="mock", model_id="local"))
+    monkeypatch.setenv("CHRYS_MODEL_PROFILE", "local")
+    try:
+        session = await manager.new_session(cwd=str(tmp_path), mcp_servers=None)
+        assert session.profile_name == profile.name
+        assert session.host.engine.agent_profile.id == profile.id
+        assert (await manager.switch_agent(session.session_id, profile.name)).to_profile == profile.name
+        await manager.switch_agent(session.session_id, "Code")
+        assert (await manager.switch_agent(session.session_id, profile.name)).to_profile == profile.name
+        assert session.host.engine.agent_profile.id == profile.id
+    finally:
+        await manager.shutdown()
+
+
 def test_read_agent_profile_masks_mcp_secrets() -> None:
     agent_registry = AgentProfileRegistry()
     agent_registry.register(_mcp_profile())

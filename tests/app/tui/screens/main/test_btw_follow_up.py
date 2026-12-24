@@ -1528,6 +1528,22 @@ async def test_thread_switching_and_session_reset_manage_quote_references(tmp_pa
         assert composer.text == "[Quote #1] check"
         assert panel.draft().references.get("quote", 1) == DraftReference("quote", 1, "from thread 1")
 
+        first_entry = panel.draft().references.entries[0]
+        await panel.show_thread("open-2b", (t2,), "t-2")
+        await _settle(app, pilot)
+        panel.clear_composer_text()
+        assert panel.insert_quote("from thread 1") == "[Quote #1]"
+        await pilot.press(*"check")
+        second_entry = panel.draft().references.entries[0]
+        assert second_entry == first_entry and second_entry.identity is not first_entry.identity
+        await panel.show_thread("open-1c", (t1,), "t-1")
+        await _settle(app, pilot)
+        assert composer.text == "[Quote #1] check"
+        assert panel.draft().references.entries[0].identity is first_entry.identity
+        await panel.show_thread("open-2c", (t2,), "t-2")
+        await _settle(app, pilot)
+        assert panel.draft().references.entries[0].identity is second_entry.identity
+
         # Session reset clears drafts and undo history so Ctrl+Z cannot revive a prior session's quote.
         panel.clear_drafts()
         await _settle(app, pilot)

@@ -37,15 +37,17 @@ import re
 from datetime import date
 from html import escape as xml_escape
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import yaml
+from yaml.resolver import Resolver
 
+from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.text.encoding import decode_bytes
-from chrys.service.skills.model import Skill, SkillLoadFailure, SkillResource, SkillScript
+from chrys.service.skills.model import Skill, SkillLoadFailure, SkillLoadFailureCategory, SkillResource, SkillScript
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -163,6 +165,42 @@ def _coerce_scalar(value: object) -> str | None:
     return value if isinstance(value, str) else str(value)
 
 
+def load_skill_yaml(loader: yaml.SafeLoader, *, managed: bool) -> object:
+    """Resolve only the top-level invocation switch before mapping construction loses duplicates and quoting."""
+    node = loader.get_single_node()
+    if node is None:
+        return None
+    if isinstance(node, yaml.MappingNode):
+        seen = False
+        resolver: Resolver | None = None
+        for key, value in node.value:
+            if not isinstance(key, yaml.ScalarNode) or key.value.lower() != "disable-model-invocation":
+                continue
+            # Preserve original keys for the package loader. Exact duplicates are
+            # malformed YAML there, but distinct spellings invalidate only the skill.
+            if seen and not managed:
+                raise _FrontmatterRefused(_CONFLICTING_INVOCATION_ERROR)
+            seen = True
+            if managed and isinstance(value, yaml.ScalarNode) and value.style is None:
+                # The package loader normally resolves JSON scalars only. Preserve its
+                # strictness everywhere except YAML boolean/null spellings on this field.
+                if resolver is None:
+                    resolver = Resolver()
+                tag = resolver.resolve(yaml.ScalarNode, value.value, (True, False))
+                if tag in ("tag:yaml.org,2002:bool", "tag:yaml.org,2002:null"):
+                    value.tag = tag
+    return loader.construct_document(node)
+
+
+def _load_yaml(text: str, *, skill: bool = True) -> object:
+    """Apply the same limits to the full mapping and individual fallback fields."""
+    loader = _FrontmatterLoader(text)
+    try:
+        return load_skill_yaml(loader, managed=False) if skill else loader.get_single_data()
+    finally:
+        loader.dispose()
+
+
 def _fallback_line_parse(yaml_block: str) -> dict[str, object]:
     """Parse top-level ``key: value`` lines from frontmatter that is not valid YAML."""
     fields: dict[str, object] = {}
@@ -172,6 +210,89 @@ def _fallback_line_parse(yaml_block: str) -> dict[str, object]:
             value = value[1:-1]
         fields.setdefault(match.group(1).lower(), value)
     return fields
+
+
+# The legacy scalar parser can consume a following key as an empty field's
+# value. Extract the entire top-level switch first, including indented values
+# and indentless YAML sequences. Leave shortcut parsing untouched.
+_INVOCATION_KEY = re.compile(r"""^(["']?)disable-model-invocation\1[ \t]*:[ \t]*""", re.MULTILINE | re.IGNORECASE)
+# A colon followed by // is ambiguous with a standalone URL. Only existing
+# skill fields disambiguate that legacy spelling.
+_LEGACY_FIELD = re.compile(
+    r"""^((?!-[ \t])[^\s:#"'\[\]{},]+(?:[ \t]+[^\s:#"'\[\]{},]+)*|"[^"\r\n]+"|'[^'\r\n]+')[ \t]*:(.*)$""",
+    re.MULTILINE,
+)
+_SKILL_FIELDS = {"name", "description", "license", "compatibility", "allowed-tools", "metadata"}
+_CONFLICTING_INVOCATION_ERROR = "conflicting disable-model-invocation keys"
+_MALFORMED_INVOCATION_ERROR = "malformed disable-model-invocation value"
+_INVOCATION_CONFLICT_MESSAGE = msg(
+    "builder.skill_invalid_switch_file_conflict",
+    fallback="Skill '{target}' failed to load — conflicting disable-model-invocation keys ({source}).",
+)
+_INVOCATION_MALFORMED_MESSAGE = msg(
+    "builder.skill_invalid_switch_file_malformed",
+    fallback="Skill '{target}' failed to load — malformed disable-model-invocation value ({source}).",
+)
+
+
+def _load_failure(skill_dir: str, reason: str) -> SkillLoadFailure:
+    path = Path(skill_dir)
+    category: SkillLoadFailureCategory = "general"
+    if reason == _CONFLICTING_INVOCATION_ERROR:
+        display_message: MessageRef | None = _INVOCATION_CONFLICT_MESSAGE.bind(
+            target=path.name, source=str(path / SKILL_FILE_NAME)
+        )
+        category = "invocation_conflict"
+    elif reason == _MALFORMED_INVOCATION_ERROR:
+        display_message = _INVOCATION_MALFORMED_MESSAGE.bind(target=path.name, source=str(path / SKILL_FILE_NAME))
+        category = "invocation_malformed"
+    else:
+        display_message = None
+    return SkillLoadFailure(skill_dir=skill_dir, reason=reason, display_message=display_message, category=category)
+
+
+def _fallback_skill_fields(block: str) -> tuple[dict[str, object] | None, str | None]:
+    key = _INVOCATION_KEY.search(block)
+    if key is None:
+        return _fallback_line_parse(block), None
+    if _INVOCATION_KEY.search(block, key.end()):
+        return None, _CONFLICTING_INVOCATION_ERROR
+    end = len(block)
+    for field in _LEGACY_FIELD.finditer(block, key.end()):
+        if not field[2].startswith("//") or field[1].strip(_QUOTES).lower() in _SKILL_FIELDS:
+            end = field.start()
+            break
+    try:
+        field = _load_yaml("k: " + block[key.end() : end])
+    except _FrontmatterRefused as exc:
+        return None, str(exc)
+    except yaml.YAMLError:
+        return None, _MALFORMED_INVOCATION_ERROR
+    if not isinstance(field, dict) or len(field) != 1:
+        return None, _MALFORMED_INVOCATION_ERROR
+    # Keep the two sides separate so an empty preceding key cannot steal the next field.
+    fields = _fallback_line_parse(block[: key.start()])
+    for name, value in _fallback_line_parse(block[end:]).items():
+        fields.setdefault(name, value)
+    fields["disable-model-invocation"] = next(iter(field.values()))
+    return fields, None
+
+
+DisableModelInvocation = bool | Literal["invalid"] | None
+"""False when absent/null/disabled, True when enabled, "invalid" for a single invalid value, None for conflicting keys."""
+
+
+def parse_disable_model_invocation(fields: Mapping[str, object]) -> DisableModelInvocation:
+    """Return False for missing/null/disabled, True for enabled, "invalid" for one bad value, None for conflicts."""
+    match [value for key, value in fields.items() if key.lower() == "disable-model-invocation"]:
+        case [] | [None] | [False] | ["false"]:
+            return False
+        case [True] | ["true"]:
+            return True
+        case [_]:
+            return "invalid"
+        case _:
+            return None
 
 
 def parse_frontmatter(
@@ -192,23 +313,23 @@ def parse_frontmatter(
     yaml_block = match.group(1)
     if len(yaml_block) > MAX_FRONTMATTER_LENGTH:
         return None, f"YAML frontmatter must be {MAX_FRONTMATTER_LENGTH} characters or fewer"
-    loader: _FrontmatterLoader | None = None
     try:
-        loader = _FrontmatterLoader(yaml_block)  # Raises at once on a character YAML does not allow.
-        data = loader.get_single_data()
+        data = _load_yaml(yaml_block, skill=file_name == SKILL_FILE_NAME)
     except _FrontmatterRefused as exc:
         return None, str(exc)
     except yaml.YAMLError as exc:
-        fields = _fallback_line_parse(yaml_block)
+        if file_name == SKILL_FILE_NAME:
+            fields, error = _fallback_skill_fields(yaml_block)
+            if error:
+                return None, error
+        else:
+            fields = _fallback_line_parse(yaml_block)
         if fields:
             logger.log(
                 fallback_log_level, "%s frontmatter is not valid YAML (%s); using tolerant line parsing", file_name, exc
             )
             return fields, None
         return None, f"invalid YAML frontmatter: {exc}"
-    finally:
-        if loader is not None:
-            loader.dispose()
 
     if data is None:
         return {}, None
@@ -427,7 +548,7 @@ def load_file_skill(
 
     fields, parse_error = parse_frontmatter(content)
     if fields is None:
-        return SkillLoadFailure(skill_dir=skill_dir, reason=parse_error or "invalid frontmatter")
+        return _load_failure(skill_dir, parse_error or "invalid frontmatter")
 
     for key in ("name", "description"):
         value = fields.get(key)
@@ -442,6 +563,12 @@ def load_file_skill(
     error = validate_skill_metadata(name, description, compatibility)
     if error or name is None or description is None:
         return SkillLoadFailure(skill_dir=skill_dir, reason=error or "invalid frontmatter")
+
+    switch = parse_disable_model_invocation(fields)
+    if switch is None:
+        return _load_failure(skill_dir, _CONFLICTING_INVOCATION_ERROR)
+    disable_model_invocation = switch is not False
+    invalid_disable_model_invocation = switch == "invalid"
 
     dir_name = Path(skill_dir).name
     if name != dir_name:
@@ -487,6 +614,8 @@ def load_file_skill(
         compatibility=compatibility,
         allowed_tools=_coerce_scalar(fields.get("allowed-tools")),
         metadata=_parse_metadata(fields.get("metadata")),
+        disable_model_invocation=disable_model_invocation,
+        invalid_disable_model_invocation=invalid_disable_model_invocation,
     )
 
 

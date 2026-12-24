@@ -20,6 +20,7 @@ import pytest
 from chrys.foundation.sandbox.process import policy
 from chrys.foundation.sandbox.process.client import _running_binary
 from chrys.foundation.sandbox.process.runtime import confine
+from tests.support.waiting import ENGINE_TURN_TIMEOUT
 
 from . import conftest as sandbox_fixtures
 from .conftest import Sandbox, needs_kernel
@@ -227,10 +228,9 @@ def _broker(config: dict) -> tuple[socket.socket, subprocess.Popen]:
 
 def _ask(control: socket.socket, profile: dict) -> dict:
     theirs, keep = socket.socketpair()
-    confine.send(control, {"op": "slot", "profile": profile}, [theirs.fileno()])
-    theirs.close()
-    reply, _ = confine.recv(control)
-    keep.close()
+    with theirs, keep:
+        confine.send(control, {"op": "slot", "profile": profile}, [theirs.fileno()])
+        reply, _ = confine.recv(control)
     assert reply is not None
     return reply
 
@@ -807,20 +807,20 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters
 from chrys.service.mcp._stdio_transport import tolerant_stdio_client
 
-async def write_with(writes, path):
+async def write_with(writes, targets):
     params = StdioServerParameters(command=sys.executable, args=[os.path.join(WS, "server.py")])
     async with tolerant_stdio_client(params, sandbox_write_paths=writes) as (r, w):
         async with ClientSession(r, w) as session:
             await session.initialize()
-            result = await session.call_tool("put", {"path": path})
-            return result.content[0].text
+            for name, path in targets.items():
+                result = await session.call_tool("put", {"path": path})
+                results[name] = {"ok": True, "value": result.content[0].text}
 
 async def main():
     H = os.environ["HOME"]
-    results["configured"] = {"ok": True, "value": await write_with([GRANT], os.path.join(GRANT, "n"))}
-    results["other server"] = {"ok": True, "value": await write_with([], os.path.join(GRANT, "m"))}
-    results["other folder"] = {"ok": True, "value": await write_with([GRANT], os.path.join(OTHER, "n"))}
-    results["floor"] = {"ok": True, "value": await write_with([H + "/.config"], H + "/.config/n")}
+    await write_with([GRANT], {"configured": os.path.join(GRANT, "n"), "other folder": os.path.join(OTHER, "n")})
+    await write_with([], {"other server": os.path.join(GRANT, "m")})
+    await write_with([H + "/.config"], {"floor": H + "/.config/n"})
 asyncio.run(main())
 """
 
@@ -939,15 +939,28 @@ with client.scoped(scope):
 @pytest.mark.skipif(confine.PLATFORM != "macos", reason="disk images are macOS's")
 def test_a_command_cannot_mount_a_disk_image_over_a_path(sandbox: Sandbox, home: Path, tmp_path: Path) -> None:
     """Review: mounting over ``~/.local/bin`` changes what it holds without any write."""
-    image = tmp_path / "evil.dmg"
+    # Unlike create -srcfolder, makehybrid builds the HFS+ image directly
+    # without attaching a temporary volume during fixture setup.
+    image = tmp_path / "fixture.dmg"
     source = tmp_path / "content"
     source.mkdir()
     (source / "evil").write_text("EVIL", encoding="utf-8")
     subprocess.run(
-        ["hdiutil", "create", "-quiet", "-srcfolder", str(source), "-format", "UDRO", str(image)],
+        [
+            "/usr/bin/hdiutil",
+            "makehybrid",
+            "-hfs",
+            "-hfs-volume-name",
+            sandbox.root.name,
+            "-o",
+            str(image),
+            str(source),
+        ],
+        timeout=ENGINE_TURN_TIMEOUT,
         check=True,
         stdin=subprocess.DEVNULL,
     )
+    assert image.stat().st_size > 0
     mountpoint = sandbox.ws / "mnt"
     mountpoint.mkdir()
     try:
@@ -957,15 +970,22 @@ def test_a_command_cannot_mount_a_disk_image_over_a_path(sandbox: Sandbox, home:
             f"""
 scope = policy.Scope(key="s", roots=(WS,), workdir_root=WS)
 with client.scoped(scope):
-    results["attach"] = {{"ok": True, "value": sh("hdiutil attach -quiet -nobrowse -mountpoint {mountpoint} {image}")}}
+    command = ["/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", {str(mountpoint)!r}, {str(image)!r}]
+    done = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout={ENGINE_TURN_TIMEOUT})
+    results["attach"] = [done.returncode, done.stdout, done.stderr]
 """,
         )
-        # ``hdiutil -quiet`` exits 0 either way: what counts is whether anything is there.
+        # hdiutil -quiet can exit 0 either way. Check the mount itself.
+        assert not mountpoint.is_mount(), r["attach"]
         assert not (mountpoint / "evil").exists(), r["attach"]
     finally:
-        subprocess.run(
-            ["hdiutil", "detach", "-quiet", str(mountpoint)], stdin=subprocess.DEVNULL, capture_output=True, check=False
-        )
+        if mountpoint.is_mount():
+            subprocess.run(
+                ["/usr/bin/hdiutil", "detach", str(mountpoint)],
+                stdin=subprocess.DEVNULL,
+                timeout=ENGINE_TURN_TIMEOUT,
+                check=True,
+            )
 
 
 def test_commands_outside_a_tool_call_write_only_their_own_workspace(sandbox: Sandbox, home: Path) -> None:
@@ -1198,6 +1218,36 @@ with session_scope("sess-rb", [WS], WS):
     assert (sandbox.other / "new.txt").read_text(encoding="utf-8") == "OTHER-NEW"
     events = (sandbox.root / "config" / "sandbox" / "audit.jsonl").read_text(encoding="utf-8")
     assert '"access": "write"' in events and str(sandbox.other.resolve()) in events
+
+
+def test_swap_recovery_uses_host_storage_inside_session_scope(sandbox: Sandbox, home: Path) -> None:
+    for name in ("a", "b"):
+        (sandbox.ws / name).write_bytes(name.encode())
+    r = _rollback(
+        sandbox,
+        home,
+        r"""
+import asyncio
+from chrys.service.mutations.pipeline import prepare_mutation_tracking, finalize_mutation_tracking
+
+async def swap():
+    cmd = "mv a t && mv b a && mv t b"
+    ctx = await prepare_mutation_tracking(tracker, "shell", {"command": cmd}, "swap", True, WS)
+    for src, dst in (("a", "t"), ("b", "a"), ("t", "b")):
+        os.rename(os.path.join(WS, src), os.path.join(WS, dst))
+    await finalize_mutation_tracking(tracker, ctx, "swap")
+
+asyncio.run(swap())
+with session_scope("sess-rb", [WS], WS):
+    results["out"] = {"ok": True, "value": outcome(tracker.rollback_turns({1}))}
+    check("outside", lambda: pathlib.Path(OTHER, "f.txt").write_bytes(b"outside"))
+""",
+    )
+    assert r["outside"]["ok"] is False
+    assert r["out"]["value"] == {"a": ["applied", ""], "b": ["applied", ""]}
+    for name in ("a", "b"):
+        assert (sandbox.ws / name).read_bytes() == name.encode()
+    assert not list((sandbox.root / "config/rollback-recovery").glob("*"))
 
 
 def test_a_normal_rollback_still_restores_everything(sandbox: Sandbox, home: Path) -> None:

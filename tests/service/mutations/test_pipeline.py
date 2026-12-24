@@ -401,6 +401,48 @@ async def test_shell_detected_mutations_keep_the_tool_operation_from_prepare_to_
     assert {m.tool_operation_id for m in turn.mutations} == {operation_id}
 
 
+@pytest.mark.parametrize("aliased_store", [False, True])
+async def test_rollback_skips_session_tmp_through_directory_alias_but_restores_leaf_link(
+    tmp_path, aliased_store
+) -> None:
+    from chrys.service.tools.builtins.filesystem import edit_file, write_file
+    from tests.support.symlinks import symlink_or_skip
+
+    root = tmp_path.resolve()
+    session = root / "session"
+    scratch = session / "tmp" / "main"
+    scratch.mkdir(parents=True)
+    if aliased_store:
+        symlink_or_skip(root / "store", session, target_is_directory=True)
+        session = root / "store"
+    alias = root / "scratch"
+    symlink_or_skip(alias, scratch, target_is_directory=True)
+    target = scratch / "check.txt"
+    leaf = root / "project.txt"
+    tracker = MutationTracker(SnapshotStore(session))
+    tracker.start_turn(1)
+
+    async def apply(tool, call_id, args):
+        ctx = await prepare_mutation_tracking(tracker, tool.name, args, call_id, is_shell=False)
+        with observe_file_writes(ctx, tracker, tool.name, call_id):
+            result = await asyncio.to_thread(tool.func, **args)
+        assert not result.startswith("Error:"), result
+        await finalize_mutation_tracking(tracker, ctx, call_id)
+
+    path = str(alias / target.name)
+    await apply(write_file, "create", {"path": path, "content": "before"})
+    await apply(edit_file, "edit", {"path": path, "old_string": "before", "new_string": "after"})
+    # A write to a final symlink replaces the project entry, not the scratch file.
+    symlink_or_skip(leaf, target)
+    await apply(write_file, "replace", {"path": str(leaf), "content": "project", "overwrite": True})
+    assert not leaf.is_symlink() and leaf.read_bytes() == b"project"
+
+    assert tracker.get_rollback_plan().paths == {str(leaf)}
+    tracker.rollback_turns({1})
+    assert leaf.is_symlink() and leaf.samefile(target)
+    assert target.read_bytes() == b"after"
+
+
 async def test_background_task_files_are_never_tracked(tmp_path) -> None:
     session = tmp_path / "session"
     tracker = MutationTracker(SnapshotStore(session))
@@ -422,3 +464,29 @@ async def test_background_task_files_are_never_tracked(tmp_path) -> None:
     turn = tracker.get_turn_mutations(1)
     assert turn is not None
     assert [mutation.path for mutation in turn.mutations] == [str(other)]
+
+
+@pytest.mark.parametrize("previous_shell", [True, False])
+@pytest.mark.parametrize("content", [b"editor draft", b"\x89PNG\r\n\x1a\n" + bytes(500)])
+async def test_failure_before_publication_does_not_adopt_concurrent_editor_write(
+    tmp_path, previous_shell: bool, content: bytes
+) -> None:
+    root = tmp_path.resolve() / "work"
+    root.mkdir()
+    path = root / "f"
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    if previous_shell:
+        ctx = await prepare_mutation_tracking(
+            tracker, "shell", {"command": "printf created >f"}, "first", True, str(root)
+        )
+        path.write_bytes(b"created")
+        await finalize_mutation_tracking(tracker, ctx, "first")
+    tool = "edit_file" if previous_shell else "write_file"
+    ctx = await prepare_mutation_tracking(tracker, tool, {"path": "f"}, "failed", False, str(root))
+    path.write_bytes(content)
+    result = await finalize_mutation_tracking(tracker, ctx, "failed", tool_errored=True)
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    tracker.rollback_turns({1})
+    assert path.read_bytes() == content
+    assert result.file_bytes_changed is False

@@ -607,16 +607,22 @@ async def test_invalid_ids_are_dropped() -> None:
         "provider/model:tag@v1",
         "",
         too_long,
+        # Non-ASCII names are real choices a gateway may offer.
         "中文模型",
         " leading",
         "tab\tinside",
+        # The save form strips on save, so an edge Unicode space would select
+        # a different model; the list must drop it like the form does.
+        "模型A\u3000",
+        # C1 controls ride neither the body nor the header.
+        "gpt\x9b4o",
         42,
     ]
     recorder = Recorder(always(lambda: httpx.Response(200, json={"data": data})))
 
     models = await discover(snap(), recorder)
 
-    assert set(ids(models)) == {"ok-1", "ok-2", "ok-3", long_ok, "provider/model:tag@v1"}
+    assert set(ids(models)) == {"ok-1", "ok-2", "ok-3", long_ok, "provider/model:tag@v1", "中文模型"}
 
 
 async def test_ids_are_kept_verbatim_deduplicated_and_sorted_by_reading_order() -> None:

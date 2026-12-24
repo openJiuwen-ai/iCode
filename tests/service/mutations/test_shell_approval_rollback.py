@@ -138,6 +138,7 @@ async def test_rejected_shell_does_not_set_later_write_rollback_anchor(
     "checkpoint",
     [
         "git-detection",
+        "blocked-source",
         "between-file-backups",
         "second-file-backup",
         "completed-result",
@@ -232,7 +233,7 @@ async def test_stopped_shell_move_remains_revertible_after_reopening(
             return canonical
 
         monkeypatch.setattr(ShellTools, "_bound_result", hold_output)
-    elif checkpoint == "git-detection":
+    elif checkpoint in {"git-detection", "blocked-source"}:
         detect = GitDiffCalibrator.detect_implicit_changes
 
         def hold_git(calibrator: GitDiffCalibrator, already_tracked: set[str]):
@@ -341,7 +342,13 @@ async def test_stopped_shell_move_remains_revertible_after_reopening(
     await restore_bus.publish(restore, raise_handler_errors=True)
     assert restore.result is not None and restore.result.error is None
     rollback = UserRollback(target_turn=0, revert_changes=True)
+    if checkpoint == "blocked-source":
+        await asyncio.to_thread(source.mkdir)
     await restore_bus.publish(rollback, raise_handler_errors=True)
     assert rollback.result is not None and rollback.result.error is None
-    assert await asyncio.to_thread(source.read_bytes) == contents
-    assert not await asyncio.to_thread(destination.exists)
+    if checkpoint == "blocked-source":
+        assert await asyncio.to_thread(source.is_dir)
+        assert await asyncio.to_thread(destination.read_bytes) == contents
+    else:
+        assert await asyncio.to_thread(source.read_bytes) == contents
+        assert not await asyncio.to_thread(destination.exists)

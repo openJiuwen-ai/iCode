@@ -6,10 +6,19 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
+from chrys.foundation.text import wire_text
 from chrys.foundation.text.wire_text import surrogate_safe_value
+
+
+def test_ascii_data_uris_skip_utf8_encoding_but_other_strings_still_get_checked() -> None:
+    request = {"image_url": "data:image/png;base64," + "A" * 4096, "text": "你好"}
+    with patch.object(wire_text, "is_utf8_encodable", autospec=True, side_effect=wire_text.is_utf8_encodable) as check:
+        assert surrogate_safe_value(request) is request
+    check.assert_called_once_with("你好")
 
 
 def test_a_lone_surrogate_becomes_its_escape_at_every_depth_and_reads_back() -> None:
@@ -69,3 +78,22 @@ def test_two_keys_that_escape_to_the_same_key_are_refused() -> None:
     # A lossy repair would send a schema missing a property, which is worse than a local error.
     with pytest.raises(ValueError, match="merge two entries into one"):
         surrogate_safe_value({"\udcff": "a", "\\udcff": "b"})
+
+
+def test_late_repair_preserves_key_order_and_shares_unchanged_siblings() -> None:
+    clean = {"text": "你好"}
+    items = [clean, ("ok", "\udcfe"), "bad \udcff", clean]
+    original = {"first": clean, "\udcff": items, "last": clean}
+    safe = surrogate_safe_value(original)
+    assert list(safe) == ["first", "\\udcff", "last"]
+    assert safe["first"] is safe["last"] is clean
+    repaired = safe["\\udcff"]
+    assert repaired == [clean, ("ok", "\\udcfe"), "bad \\udcff", clean]
+    assert repaired[0] is repaired[-1] is clean
+    assert items[1] == ("ok", "\udcfe")
+    assert list(original) == ["first", "\udcff", "last"]
+
+
+def test_repaired_key_cannot_overwrite_an_earlier_unchanged_key() -> None:
+    with pytest.raises(ValueError, match="merge two entries into one"):
+        surrogate_safe_value({"\\udcff": "a", "keep": "", "\udcff": "b"})

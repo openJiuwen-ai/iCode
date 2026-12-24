@@ -162,7 +162,7 @@ def test_context_calibration_round_trip_requires_both_cached_fingerprints() -> N
     strategy = UnifiedContextStrategy(max_context_tokens=100)
 
     assert meta.context_calibration is not None
-    assert meta.context_calibration["v"] == CONTEXT_CALIBRATION_VERSION == 2
+    assert meta.context_calibration["v"] == CONTEXT_CALIBRATION_VERSION == 3
     assert restored.restore_context_calibration(
         strategy,
         model_profile_fingerprint="model-fingerprint",
@@ -194,7 +194,7 @@ def test_context_calibration_restore_skips_missing_malformed_and_wrong_version()
     assert SessionRuntimeMetadata.from_state_dict({"context_calibration": "bad"}).context_calibration is None
     wrong_version = SessionRuntimeMetadata(
         context_calibration={
-            "v": 1,
+            "v": 2,
             "system_overhead_tokens": 10,
             "calibration_ratio": 1.0,
             "model_profile_fingerprint": "model",

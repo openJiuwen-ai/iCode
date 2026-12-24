@@ -131,6 +131,40 @@ async def test_shared_cache_connects_once_and_returns_isolated_tool_clones(monke
     assert fake.exit_count == 1
 
 
+async def test_same_managed_child_binding_has_independent_invocation_leases() -> None:
+    from chrys.foundation.tool_call_context import get_tool_context
+    from chrys.service.plugins.runtime import credential_stamp
+    from chrys.service.profiles.agents.schema import BoundMCPServer
+
+    cache = MCPConnectionCache()
+    template = MCPAdapter(cache=cache)
+    left, right = template.for_invocation(), template.for_invocation()
+    config = BoundMCPServer(
+        name="srv",
+        transport="http",
+        url="https://example.org/mcp",
+        binding="child-grant",
+        optional=False,
+        credentials={},
+        authorization=credential_stamp(()),
+        resolve_header_templates=False,
+    )
+    first, second = _FakeMCPTool(), _FakeMCPTool()
+    try:
+        with patch("chrys.service.mcp._connection._create_mcp_tool", side_effect=[first, second]) as factory:
+            a, b = await asyncio.gather(left.connect_all([config]), right.connect_all([config]))
+        assert factory.call_count == 2
+        assert all((get_tool_context(t) or {}).get("plugin_binding") == "child-grant" for t in (*a, *b))
+        await left.disconnect_all()
+        assert first.exit_count + second.exit_count == 1
+        assert right.server_names == ["srv"]
+    finally:
+        await left.disconnect_all()
+        await right.disconnect_all()
+        await cache.close_all()
+    assert first.exit_count == second.exit_count == 1
+
+
 async def test_shared_connection_applies_each_acquirers_result_cap() -> None:
     cache = MCPConnectionCache()
     adapter_a = MCPAdapter(cache=cache)
@@ -301,6 +335,9 @@ async def test_cancelled_prune_still_closes_removed_tool() -> None:
         try:
             await wait_for_started(close_started, prune_task, description="pruned MCP connection closing")
             prune_task.cancel()
+            # Deliver another cancellation after the first reached the cleanup waiter.
+            await asyncio.sleep(0)
+            prune_task.cancel()
             close_continue.set()
 
             with pytest.raises(asyncio.CancelledError):
@@ -373,6 +410,752 @@ class _GatedMCPTool(_FakeMCPTool):
         if self._error is not None:
             raise self._error
         return self
+
+
+class _CancelledHandshake(_GatedMCPTool):
+    """Hold a cancelled handshake in transport cleanup until the test releases it."""
+
+    def __init__(self) -> None:
+        self.opening = asyncio.Event()
+        self.closing = asyncio.Event()
+        self.finish_close = asyncio.Event()
+        super().__init__(self.opening, asyncio.Event())
+
+    async def __aexit__(self, *args: object) -> None:
+        self.closing.set()
+        await self.finish_close.wait()
+        await super().__aexit__(*args)
+
+
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_shutdown_stops_queued_connections_before_transport_creation(reconnect: bool) -> None:
+    cache = MCPConnectionCache()
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    original = _FakeMCPTool()
+    try:
+        if reconnect:
+            with patch("chrys.service.mcp._connection._create_mcp_tool", return_value=original):
+                await cache.release(await cache.acquire(config))
+            cache.begin_refresh()
+        with patch("chrys.service.mcp._connection._create_mcp_tool", return_value=_FakeMCPTool()) as factory:
+            async with running_task(cache.acquire(config)) as request:
+                # Queue the handshake behind this task, then start shutdown before it runs.
+                await asyncio.sleep(0)
+                assert not request.done()
+                factory.assert_not_called()
+                await cache.close_all()
+                factory.assert_not_called()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+        assert original.exit_count == int(reconnect)
+    finally:
+        await cache.close_all()
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "first", "reconnect"])
+async def test_idle_pruning_waits_for_lease_handoff(mode: str) -> None:
+    cache = MCPConnectionCache()
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    opening, ready = asyncio.Event(), asyncio.Event()
+    tool = _GatedMCPTool(opening, ready)
+    try:
+        old = None
+        if mode == "reconnect":
+            with patch("chrys.service.mcp._connection._create_mcp_tool", return_value=_FakeMCPTool()):
+                old = await cache.acquire(config)
+        if mode != "ordinary":
+            cache.begin_refresh()
+        with patch("chrys.service.mcp._connection._create_mcp_tool", return_value=tool):
+            async with running_task(cache.acquire(config)) as first, running_task(cache.acquire(config)) as second:
+                await wait_for_started(opening, first, description="shared handshake")
+                # Publish the connection, then prune before either shielded waiter resumes.
+                ready.set()
+                await asyncio.sleep(0)
+                assert not first.done() and not second.done()
+                if old is not None:
+                    assert await cache.commit_refresh() == ()
+                assert next(iter(cache._entries.values())).mcp_tool is tool
+                assert not first.done() and not second.done()
+                await cache.prune_idle(max_idle_seconds=0)
+                assert tool.exit_count == 0
+                leases = await asyncio.gather(first, second)
+                for lease in leases:
+                    assert lease.mcp_tool is tool
+                    await cache.release(lease)
+                if mode == "first":
+                    assert await cache.commit_refresh() == ()
+                if old is not None:
+                    await cache.release(old)
+                await cache.prune_idle(max_idle_seconds=0)
+                assert tool.exit_count == 1
+    finally:
+        ready.set()
+        await cache.close_all()
+
+
+async def test_cancel_after_publication_does_not_pin_an_idle_connection() -> None:
+    cache = MCPConnectionCache()
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    opening, ready = asyncio.Event(), asyncio.Event()
+    tool = _GatedMCPTool(opening, ready)
+    try:
+        with patch("chrys.service.mcp._connection._create_mcp_tool", return_value=tool):
+            async with running_task(cache.acquire(config)) as waiter:
+                await wait_for_started(opening, waiter, description="handshake")
+                ready.set()
+                await asyncio.sleep(0)
+                assert next(iter(cache._entries.values())).mcp_tool is tool
+                assert not waiter.done()
+            assert waiter.cancelled()
+            await cache.prune_idle(max_idle_seconds=0)
+            assert tool.exit_count == 1
+    finally:
+        ready.set()
+        await cache.close_all()
+
+
+async def test_scoped_consumer_clone_failure_is_reported_in_its_own_refresh() -> None:
+    cache = MCPConnectionCache()
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    bus = create_autospec(EventBus, instance=True)
+    adapters = [MCPAdapter(cache=cache, bus=bus, session_id="s1") for _ in range(2)]
+    fn = _function_tool()
+    # The scope's pin succeeds. Each consumer then fails independently.
+    fn.parameters = create_autospec(
+        fn.parameters, side_effect=[fn.parameters(), RuntimeError("schema broke"), RuntimeError("schema broke")]
+    )
+    tool = _FakeMCPTool(functions=[fn])
+    try:
+        with patch("chrys.service.mcp._connection._create_mcp_tool", return_value=tool):
+            cache.begin_refresh()
+            async with cache.acquisition_scope() as scope:
+                results = await asyncio.gather(*(a.connect_all([config], acquisition_scope=scope) for a in adapters))
+                assert results == [[], []]
+                errors = [a.failures["srv"] for a in adapters]
+                assert errors[0] is not errors[1] and all(isinstance(e.cause, RuntimeError) for e in errors)
+                bus.publish.assert_not_awaited()
+            (report,) = await cache.commit_refresh()
+            assert report.server_name == "srv" and not report.kept_existing
+            assert all(cache.reported_by_refresh(error) for error in errors)
+            await cache.prune_idle(max_idle_seconds=0)
+            assert tool.exit_count == 1
+    finally:
+        for adapter in adapters:
+            await adapter.disconnect_all()
+        await cache.close_all()
+
+
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_failed_attempt_reports_even_after_its_waiter_is_cancelled(reconnect: bool) -> None:
+    cache = MCPConnectionCache()
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    opening, fail = asyncio.Event(), asyncio.Event()
+
+    class Unhealthy(_FakeMCPTool):
+        async def probe_session(self, *, timeout: float) -> str:
+            return "no answer"
+
+    original = Unhealthy()
+    failing = _GatedMCPTool(opening, fail, ValueError("offline"))
+    try:
+        if reconnect:
+            with patch("chrys.service.mcp._connection._create_mcp_tool", return_value=original):
+                await cache.release(await cache.acquire(config))
+        cache.begin_refresh()
+        with patch("chrys.service.mcp._connection._create_mcp_tool", return_value=failing):
+            async with running_task(cache.acquire(config)) as request:
+                await wait_for_started(opening, request, description="refresh connection")
+                round_ = cache._refresh
+                assert round_ is not None
+                (attempt,) = round_.attempts.values()
+            assert request.cancelled()
+            fail.set()
+            with pytest.raises(MCPConnectionError):
+                await wait_for_completion(attempt)
+            (report,) = await cache.commit_refresh()
+            assert report.server_name == "srv" and not report.kept_existing
+            assert ("existing connection: no answer" in report.detail) is reconnect
+            assert original.exit_count == int(reconnect)
+            assert failing.exit_count == 1
+    finally:
+        fail.set()
+        await cache.close_all()
+
+
+@pytest.mark.parametrize("failure", ["pin", "consumer", "adapter", "validation"])
+async def test_reusing_an_old_scope_cannot_change_a_later_refresh_report(failure: str) -> None:
+    cache = MCPConnectionCache()
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    first, fresh, replay = (MCPAdapter(cache=cache) for _ in range(3))
+    fn = _function_tool()
+
+    def fail_parameters() -> dict[str, object]:
+        raise RuntimeError("schema broke")
+
+    invalid = MCPServerConfig(name="srv", transport="stdio", command="")
+    previous = invalid if failure == "validation" else config
+    if failure == "pin":
+        fn.parameters = fail_parameters
+    tools = [_FakeMCPTool(functions=[fn]), _FakeMCPTool()]
+    try:
+        with patch("chrys.service.mcp._connection._create_mcp_tool", side_effect=tools) as factory:
+            async with cache.acquisition_scope() as old:
+                initial = await first.connect_all([previous], acquisition_scope=old)
+                assert len(initial) == int(failure in {"consumer", "adapter"})
+                cache.begin_refresh()
+                assert len(await fresh.connect_all([config])) == 1
+                if failure == "consumer":
+                    fn.parameters = fail_parameters
+                elif failure == "adapter":
+                    # Lease succeeds, then the adapter clones the catalog with its own result cap.
+                    fn.parameters = create_autospec(
+                        fn.parameters, side_effect=[fn.parameters(), RuntimeError("catalog")]
+                    )
+                assert await replay.connect_all([previous], acquisition_scope=old) == []
+                if failure in {"pin", "validation"}:
+                    assert replay.failures["srv"] is first.failures["srv"]
+                else:
+                    assert isinstance(replay.failures["srv"].cause, RuntimeError)
+                assert factory.call_count == (1 if failure == "validation" else 2)
+                assert await cache.commit_refresh() == ()
+    finally:
+        for adapter in (first, fresh, replay):
+            await adapter.disconnect_all()
+        await cache.close_all()
+
+
+@pytest.mark.parametrize("end", ["commit", "abort", "shutdown"])
+@pytest.mark.parametrize(
+    "error", [ValueError("bad catalog"), MCPConnectionError("srv", "stdio")], ids=["catalog", "connection"]
+)
+async def test_retirement_during_failed_handshake_drains_the_close(end: str, error: Exception) -> None:
+    cache = MCPConnectionCache()
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+
+    class FailedHandshake(_CancelledHandshake):
+        async def __aenter__(self) -> _FakeMCPTool:
+            raise error
+
+    tool = FailedHandshake()
+    if end == "abort":
+        cache.begin_refresh()
+    with patch("chrys.service.mcp._connection._create_mcp_tool", return_value=tool):
+        async with running_task(cache.acquire(config)) as request:
+            try:
+                await wait_for_started(tool.closing, request, description="failed handshake closing")
+                if end == "commit":
+                    cache.begin_refresh()
+                    await cache.commit_refresh()
+                elif end == "abort":
+                    await cache.abort_refresh()
+                async with running_task(cache.close_all()) as shutdown:
+                    try:
+                        await wait_for(lambda: cache.closed or shutdown.done(), description="shutdown started")
+                        assert not shutdown.done()
+                    finally:
+                        tool.finish_close.set()
+                    await wait_for_completion(shutdown)
+                    assert tool.exit_count == 1
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+            finally:
+                tool.finish_close.set()
+                await cache.close_all()
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_delayed_failure_belongs_to_the_attempts_refresh(scoped: bool, reconnect: bool) -> None:
+    cache = MCPConnectionCache()
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    adapter = MCPAdapter(cache=cache)
+    opening, fail = asyncio.Event(), asyncio.Event()
+
+    class Unhealthy(_FakeMCPTool):
+        async def probe_session(self, *, timeout: float) -> str:
+            return "no answer"
+
+    original, replacement = Unhealthy(), _FakeMCPTool()
+
+    async def open_tool(effective):
+        if not cache.refreshing:
+            return original
+        if not opening.is_set():
+            opening.set()
+            await fail.wait()
+            raise MCPConnectionError(config.name, config.transport)
+        return replacement
+
+    try:
+        with patch.object(cache, "_open_mcp_tool", open_tool):
+            if reconnect:
+                await cache.release(await cache.acquire(config))
+            cache.begin_refresh()
+            async with cache.acquisition_scope() as scope:
+                batch = adapter.connect_all([config], acquisition_scope=scope if scoped else None)
+                async with running_task(batch) as request:
+                    await wait_for_started(opening, request, description="old round connecting")
+                    # Complete the attempt, then switch rounds ahead of its shielded waiter.
+                    round_ = cache._refresh
+                    assert round_ is not None
+                    (attempt,) = round_.attempts.values()
+                    fail.set()
+                    await asyncio.sleep(0)
+                    assert attempt.done() and not attempt.cancelled()
+                    assert not request.done()
+                    await cache.abort_refresh()
+                    cache.begin_refresh()
+                    fresh = await cache.acquire(config)
+                    assert fresh.mcp_tool is replacement
+                    await cache.release(fresh)
+                    assert await wait_for_completion(request) == []
+                    assert isinstance(adapter.failures["srv"], MCPConnectionError)
+                    assert await cache.commit_refresh() == ()
+    finally:
+        await adapter.disconnect_all()
+        await cache.close_all()
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("boundary", ["begin", "commit", "abort"])
+async def test_late_failure_uses_exactly_one_of_warning_or_refresh_report(scoped: bool, boundary: str) -> None:
+    cache = MCPConnectionCache()
+    bus = EventBus()
+    adapter = MCPAdapter(cache=cache, bus=bus, session_id="s1")
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    warnings: list[str] = []
+    opening, fail = asyncio.Event(), asyncio.Event()
+
+    async def record(event: WarningEvent) -> None:
+        warnings.append(event.code)
+
+    async def open_tool(effective):
+        if opening.is_set():
+            return _FakeMCPTool()
+        opening.set()
+        await fail.wait()
+        raise ValueError("offline")
+
+    await bus.subscribe(WarningEvent, record)
+    try:
+        with patch.object(cache, "_open_mcp_tool", open_tool):
+            if boundary != "begin":
+                cache.begin_refresh()
+            async with cache.acquisition_scope() as scope:
+                batch = adapter.connect_all([config], acquisition_scope=scope if scoped else None)
+                async with running_task(batch) as request:
+                    await wait_for_started(opening, request, description="first handshake")
+                    attempt = next(iter(cache._entries.values())).connect_task
+                    assert attempt is not None
+                    fail.set()
+                    await asyncio.sleep(0)
+                    assert attempt.done() and not request.done()
+                    # Cross a refresh boundary before the adapter sees the failure.
+                    if boundary == "commit":
+                        reports = await cache.commit_refresh()
+                        assert [report.server_name for report in reports] == ["srv"]
+                    elif boundary == "abort":
+                        await cache.abort_refresh()
+                    else:
+                        cache.begin_refresh()
+                        await cache.release(await cache.acquire(config))
+                    assert await wait_for_completion(request) == []
+                    assert set(adapter.failures) == {"srv"}
+                    if boundary == "begin":
+                        assert await cache.commit_refresh() == ()
+                    assert warnings == ([] if boundary == "commit" else ["mcp.connect_failed"])
+    finally:
+        fail.set()
+        await adapter.disconnect_all()
+        await cache.close_all()
+        await bus.unsubscribe(WarningEvent, record)
+
+
+@pytest.mark.parametrize("switch_round", [False, True])
+@pytest.mark.parametrize("layer", ["cache", "adapter"])
+async def test_tool_clone_failure_is_reported_only_in_its_own_round(switch_round: bool, layer: str) -> None:
+    cache = MCPConnectionCache()
+    bus = create_autospec(EventBus, instance=True)
+    adapter = MCPAdapter(cache=cache, bus=bus)
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    failed = asyncio.Event()
+    fn = _function_tool()
+
+    schema = fn.parameters()
+    lease_cloned = False
+
+    def fail_parameters() -> dict[str, object]:
+        nonlocal lease_cloned
+        if layer == "adapter" and not lease_cloned:
+            lease_cloned = True
+            return schema
+        failed.set()
+        raise RuntimeError("schema broke")
+
+    fn.parameters = fail_parameters
+    try:
+        with patch("chrys.service.mcp._connection._create_mcp_tool", return_value=_FakeMCPTool(functions=[fn])):
+            cache.begin_refresh()
+            async with running_task(adapter.connect_all([config])) as request:
+                if switch_round:
+                    # Resume before the adapter's waiter handles the clone error.
+                    request.add_done_callback(lambda _: failed.set())
+                    await failed.wait()
+                    assert not request.done()
+                    first = await cache.commit_refresh()
+                    assert [r.server_name for r in first] == (["srv"] if layer == "cache" else [])
+                    cache.begin_refresh()
+                assert await wait_for_completion(request) == []
+                assert isinstance(adapter.failures["srv"].cause, RuntimeError)
+                reports = await cache.commit_refresh()
+                assert [report.server_name for report in reports] == ([] if switch_round else ["srv"])
+                # The adapter observes its own clone failure after the first report is sealed.
+                assert bus.publish.await_count == int(switch_round and layer == "adapter")
+    finally:
+        await adapter.disconnect_all()
+        await cache.close_all()
+
+
+async def test_commit_allows_retry_while_cancelled_first_connection_is_closing() -> None:
+    cache = MCPConnectionCache()
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    old = _CancelledHandshake()
+    new = _FakeMCPTool()
+    cache.begin_refresh()
+    try:
+        with patch("chrys.service.mcp._connection._create_mcp_tool", side_effect=[old, new]):
+            async with running_task(cache.acquire(config)) as waiter:
+                await wait_for_started(old.opening, waiter, description="first refresh handshake")
+            await cache.commit_refresh()
+            await wait_for(old.closing.is_set, description="cancelled handshake closing")
+            lease = await wait_for_completion(cache.acquire(config))
+            assert lease.mcp_tool is new
+            await cache.release(lease)
+    finally:
+        old.finish_close.set()
+        await cache.close_all()
+    assert old.exit_count == new.exit_count == 1
+
+
+@pytest.mark.parametrize("abort", [False, True], ids=["retired-by-commit", "aborted"])
+async def test_shutdown_drains_retired_handshake_without_cancelling_cleanup(abort: bool) -> None:
+    cache = MCPConnectionCache()
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    tool = _CancelledHandshake()
+    if abort:
+        cache.begin_refresh()
+    with patch("chrys.service.mcp._connection._create_mcp_tool", return_value=tool):
+        async with running_task(cache.acquire(config)) as waiter:
+            await wait_for_started(tool.opening, waiter, description="pending handshake")
+        transport = next(iter(cache._entries.values())).connect_task
+        assert transport is not None
+        try:
+            if abort:
+                await cache.abort_refresh()
+            else:
+                # A reload no longer requests the server that the previous build started.
+                cache.begin_refresh()
+                await cache.commit_refresh()
+            await wait_for_started(tool.closing, transport, description="retired handshake closing")
+            async with running_task(cache.close_all()) as shutdown:
+                try:
+                    await wait_for(lambda: cache.closed or shutdown.done(), description="cache shutdown started")
+                    assert not shutdown.done()
+                    shutdown.cancel()
+                    await asyncio.sleep(0)
+                    assert not shutdown.done()
+                finally:
+                    tool.finish_close.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await shutdown
+            assert transport.done()
+            assert tool.exit_count == 1
+        finally:
+            tool.finish_close.set()
+            if not transport.done():
+                transport.cancel()
+            await asyncio.gather(transport, return_exceptions=True)
+            await cache.close_all()
+
+
+@pytest.mark.parametrize("removal", ["release", "abort", "prune"])
+async def test_shutdown_waits_for_removed_tool_cleanup(removal: str) -> None:
+    cache = MCPConnectionCache()
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    closing = asyncio.Event()
+    finish = asyncio.Event()
+
+    class SlowClose(_FakeMCPTool):
+        async def __aexit__(self, *args: object) -> None:
+            closing.set()
+            await finish.wait()
+            await super().__aexit__(*args)
+
+    tool = SlowClose()
+    if removal == "abort":
+        cache.begin_refresh()
+    with patch("chrys.service.mcp._connection._create_mcp_tool", return_value=tool):
+        lease = await cache.acquire(config)
+    if removal == "release":
+        cache.begin_refresh()
+        await cache.commit_refresh()
+        remove = cache.release(lease)
+    else:
+        await cache.release(lease)
+        remove = cache.abort_refresh() if removal == "abort" else cache.prune_idle(max_idle_seconds=0)
+
+    # Queue removal between close_all() starting and its shared close task running.
+    async with running_task(cache.close_all()) as shutdown, running_task(remove) as removing:
+        try:
+            await wait_for_started(closing, removing, description="transport closing")
+            assert not shutdown.done()
+        finally:
+            finish.set()
+        await wait_for_completion(shutdown)
+        assert tool.exit_count == 1
+        await removing
+    await cache.close_all()
+    assert tool.exit_count == 1
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_retirement_is_per_server_for_an_independent_batch(scoped: bool) -> None:
+    cache = MCPConnectionCache()
+    adapter = MCPAdapter(cache=cache)
+    live = MCPServerConfig(name="live", transport="stdio", command="python")
+    pending = MCPServerConfig(name="pending", transport="stdio", command="python")
+    healthy = _FakeMCPTool(name="live")
+    opening = asyncio.Event()
+    slow = _GatedMCPTool(opening, asyncio.Event())
+
+    def factory(config: MCPServerConfig) -> _FakeMCPTool:
+        return healthy if config.name == "live" else slow
+
+    try:
+        with patch("chrys.service.mcp._connection._create_mcp_tool", side_effect=factory):
+            expected = await adapter.connect(live)
+            async with cache.acquisition_scope() as scope:
+                batch = adapter.connect_all([live, pending], acquisition_scope=scope if scoped else None)
+                async with running_task(batch) as request:
+                    await wait_for_started(opening, request, description="independent handshake")
+                    cache.begin_refresh()
+                    await cache.commit_refresh()
+                    assert await wait_for_completion(request) == expected
+                    assert set(adapter.failures) == {"pending"}
+                    assert healthy.exit_count == 0
+    finally:
+        await adapter.disconnect_all()
+        await cache.close_all()
+    assert healthy.exit_count == slow.exit_count == 1
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("end", ["commit", "abort"])
+async def test_ending_refresh_only_fails_the_reconnecting_server(end: str, scoped: bool) -> None:
+    cache = MCPConnectionCache()
+    adapter = MCPAdapter(cache=cache)
+    live = MCPServerConfig(name="live", transport="stdio", command="python")
+    pending = MCPServerConfig(name="pending", transport="stdio", command="python")
+    healthy = _FakeMCPTool(name="live")
+    original = _FakeMCPTool(name="pending")
+    reconnect = _CancelledHandshake()
+    try:
+        with patch("chrys.service.mcp._connection._create_mcp_tool", side_effect=[healthy, original, reconnect]):
+            expected = await adapter.connect(live)
+            old = await cache.acquire(pending)
+            cache.begin_refresh()
+            async with cache.acquisition_scope() as scope:
+                batch = adapter.connect_all([live, pending], acquisition_scope=scope if scoped else None)
+                async with running_task(batch) as request:
+                    await wait_for_started(reconnect.opening, request, description="refresh reconnect")
+                    if end == "commit":
+                        assert await cache.commit_refresh() == ()
+                    else:
+                        await cache.abort_refresh()
+                    await wait_for_started(reconnect.closing, request, description="reconnect cleanup")
+                    reconnect.finish_close.set()
+                    assert await wait_for_completion(request) == expected
+                    assert set(adapter.failures) == {"pending"}
+                    assert isinstance(adapter.failures["pending"], MCPConnectionError)
+            again = await cache.acquire(pending)
+            assert again.mcp_tool is old.mcp_tool is original
+            assert original.exit_count == healthy.exit_count == 0
+            await cache.release(again)
+            await cache.release(old)
+    finally:
+        reconnect.finish_close.set()
+        await adapter.disconnect_all()
+        await cache.close_all()
+    assert healthy.exit_count == original.exit_count == reconnect.exit_count == 1
+
+
+@pytest.mark.parametrize("end", ["commit", "abort"])
+async def test_refresh_ends_after_reconnect_but_before_the_waiter_takes_a_lease(end: str) -> None:
+    cache = MCPConnectionCache()
+    adapter = MCPAdapter(cache=cache)
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    opening, ready = asyncio.Event(), asyncio.Event()
+    original = _FakeMCPTool()
+    candidate = _GatedMCPTool(opening, ready)
+    try:
+        with patch("chrys.service.mcp._connection._create_mcp_tool", side_effect=[original, candidate]):
+            old = await cache.acquire(config)
+            cache.begin_refresh()
+            async with running_task(adapter.connect_all([config])) as request:
+                await wait_for_started(opening, request, description="refresh reconnect")
+                # Queue the handshake first, then end the round ahead of its shielded waiter.
+                ready.set()
+                finish = cache.abort_refresh() if end == "abort" else cache.commit_refresh()
+                await wait_for_completion(finish)
+                tools = await wait_for_completion(request)
+                if end == "abort":
+                    assert candidate.exit_count == 1
+                    assert tools == []
+                    assert set(adapter.failures) == {"srv"}
+                else:
+                    assert candidate.exit_count == 0
+                    assert len(tools) == 1
+                    assert not adapter.failures
+            again = await cache.acquire(config)
+            assert again.mcp_tool is (original if end == "abort" else candidate)
+            await cache.release(again)
+            await cache.release(old)
+    finally:
+        ready.set()
+        await adapter.disconnect_all()
+        await cache.close_all()
+    assert original.exit_count == candidate.exit_count == 1
+
+
+async def test_aborted_first_connection_cannot_report_failure_in_the_next_refresh() -> None:
+    cache = MCPConnectionCache()
+    adapter = MCPAdapter(cache=cache)
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    opening, ready = asyncio.Event(), asyncio.Event()
+    first = _GatedMCPTool(opening, ready)
+    try:
+        with patch("chrys.service.mcp._connection._create_mcp_tool", return_value=first):
+            cache.begin_refresh()
+            async with running_task(adapter.connect_all([config])) as request:
+                await wait_for_started(opening, request, description="first handshake")
+                ready.set()
+                async with running_task(cache.abort_refresh()) as abort:
+                    # Run the ready handshake and abort before the shielded waiter resumes.
+                    await asyncio.sleep(0)
+                    assert not request.done()
+                    cache.begin_refresh()
+                    assert await wait_for_completion(request) == []
+                    assert set(adapter.failures) == {"srv"}
+                    assert await cache.commit_refresh() == ()
+                    await abort
+    finally:
+        ready.set()
+        await adapter.disconnect_all()
+        await cache.close_all()
+    assert first.exit_count == 1
+
+
+async def test_refresh_retries_a_first_connection_after_idle_eviction() -> None:
+    cache = MCPConnectionCache()
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    first, replacement = _FakeMCPTool(), _FakeMCPTool()
+    try:
+        with patch("chrys.service.mcp._connection._create_mcp_tool", side_effect=[first, replacement]):
+            cache.begin_refresh()
+            await cache.release(await cache.acquire(config))
+            await cache.prune_idle(max_idle_seconds=0)
+            assert first.exit_count == 1
+            again = await cache.acquire(config)
+            assert again.mcp_tool is replacement
+            await cache.release(again)
+            assert await cache.commit_refresh() == ()
+    finally:
+        await cache.close_all()
+    assert first.exit_count == replacement.exit_count == 1
+
+
+async def test_cancelled_reconnect_does_not_report_failure_in_the_next_refresh() -> None:
+    cache = MCPConnectionCache()
+    adapter = MCPAdapter(cache=cache)
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    original, replacement = _FakeMCPTool(), _FakeMCPTool()
+    reconnect = _CancelledHandshake()
+    try:
+        with patch("chrys.service.mcp._connection._create_mcp_tool", side_effect=[original, reconnect, replacement]):
+            old = await cache.acquire(config)
+            cache.begin_refresh()
+            async with running_task(adapter.connect_all([config])) as request:
+                await wait_for_started(reconnect.opening, request, description="first reconnect")
+                await cache.abort_refresh()
+                await wait_for_started(reconnect.closing, request, description="first reconnect cleanup")
+                cache.begin_refresh()
+                new = await cache.acquire(config)
+                assert new.mcp_tool is replacement
+                reconnect.finish_close.set()
+                assert await wait_for_completion(request) == []
+                assert set(adapter.failures) == {"srv"}
+                assert await cache.commit_refresh() == ()
+            await cache.release(old)
+            await cache.release(new)
+    finally:
+        reconnect.finish_close.set()
+        await adapter.disconnect_all()
+        await cache.close_all()
+    assert original.exit_count == reconnect.exit_count == replacement.exit_count == 1
+
+
+@pytest.mark.parametrize("cancel", ["caller", "shutdown"])
+async def test_reconnect_preserves_explicit_cancellation(cancel: str) -> None:
+    cache = MCPConnectionCache()
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    original = _FakeMCPTool()
+    reconnect = _CancelledHandshake()
+    try:
+        with patch("chrys.service.mcp._connection._create_mcp_tool", side_effect=[original, reconnect]):
+            old = await cache.acquire(config)
+            cache.begin_refresh()
+            async with running_task(cache.acquire(config)) as request:
+                await wait_for_started(reconnect.opening, request, description="refresh reconnect")
+                if cancel == "caller":
+                    round_ = cache._refresh
+                    assert round_ is not None
+                    (attempt,) = round_.attempts.values()
+                    await cache.abort_refresh()
+                    await wait_for_started(reconnect.closing, request, description="reconnect cleanup")
+                    # Finish the inner task first, then cancel its caller before
+                    # the shield delivers the inner cancellation to that caller.
+                    attempt.add_done_callback(lambda _: request.cancel())
+                    reconnect.finish_close.set()
+                else:
+                    reconnect.finish_close.set()
+                    await cache.close_all()
+                with pytest.raises(asyncio.CancelledError):
+                    await wait_for_completion(request)
+            await cache.release(old)
+    finally:
+        reconnect.finish_close.set()
+        await cache.close_all()
+    assert original.exit_count == reconnect.exit_count == 1
+
+
+async def test_retirement_preserves_caller_cancellation() -> None:
+    cache = MCPConnectionCache()
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    tool = _CancelledHandshake()
+    try:
+        with patch("chrys.service.mcp._connection._create_mcp_tool", return_value=tool):
+            async with running_task(cache.acquire(config)) as request:
+                await wait_for_started(tool.opening, request, description="independent handshake")
+                cache.begin_refresh()
+                await cache.commit_refresh()
+                await wait_for_started(tool.closing, request, description="retired connection closing")
+                request.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+    finally:
+        tool.finish_close.set()
+        await cache.close_all()
+    assert tool.exit_count == 1
 
 
 async def test_sub_agents_sharing_one_failing_server_connect_once(
@@ -1102,3 +1885,31 @@ async def test_shared_cache_clones_carry_static_context_per_consumer() -> None:
         await adapter_a.disconnect_all()
         await adapter_b.disconnect_all()
         await cache.close_all()
+
+
+async def test_connect_and_store_cancelled_waiting_on_lock_closes_tool_once() -> None:
+    """Cancellation while awaiting self._lock after open must close MCPTool exactly once, not twice."""
+    cache = MCPConnectionCache()
+    config = MCPServerConfig(name="srv", transport="stdio", command="python")
+    effective = resolve_mcp_effective_config(config)
+    key = effective.key
+    fake = _FakeMCPTool()
+    opened = asyncio.Event()
+
+    async def _fake_open(_effective: object) -> _FakeMCPTool:
+        await fake.__aenter__()
+        opened.set()
+        return fake
+
+    with patch.object(cache, "_open_marked_tool", side_effect=_fake_open):
+        async with cache._lock:
+            task = asyncio.create_task(cache._connect_and_store(key, effective))
+            await opened.wait()
+            # Yield once so task reaches `async with self._lock`.
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    assert fake.enter_count == 1
+    assert fake.exit_count == 1

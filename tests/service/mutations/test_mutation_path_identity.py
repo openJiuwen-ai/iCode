@@ -19,7 +19,7 @@ from chrys.service.mutations.types import MutationLog, MutationOp, MutationSourc
 
 @pytest.mark.skipif(get_platform().is_windows, reason="symlinks require privileges on Windows")
 @pytest.mark.parametrize("shell_first", [False, True])
-@pytest.mark.parametrize("shell_mode", ["targeted", "git"])
+@pytest.mark.parametrize("shell_mode", ["targeted", "git", "opaque"])
 @pytest.mark.parametrize("resume", [False, True])
 @pytest.mark.parametrize("file_tool", ["edit_file", "write_file"])
 async def test_file_tool_and_shell_alias_edits_restore_the_earliest_content(
@@ -30,7 +30,7 @@ async def test_file_tool_and_shell_alias_edits_restore_the_earliest_content(
     resume: bool,
     file_tool: str,
 ) -> None:
-    if shell_mode == "git":
+    if shell_mode != "targeted":
         real = git_repo_factory(tmp_path / "real")
         child = real / "README.md"
     else:
@@ -45,9 +45,13 @@ async def test_file_tool_and_shell_alias_edits_restore_the_earliest_content(
     store = SnapshotStore(tmp_path / "session")
     tracker = MutationTracker(store)
     tracker.start_turn(1)
-    cwd = str(real if shell_mode == "git" else tmp_path)
+    cwd = str(real if shell_mode != "targeted" else tmp_path)
     for index, is_shell in enumerate([shell_first, not shell_first]):
-        command = "opaque-launcher" if shell_mode == "git" else f"touch alias/{child.name}"
+        command = {
+            "opaque": "opaque-launcher",
+            "git": f"printf 'edit {index}' > {child.name}",
+            "targeted": f"printf 'edit {index}' > alias/{child.name}",
+        }[shell_mode]
         context = await prepare_mutation_tracking(
             tracker,
             "shell" if is_shell else file_tool,
@@ -62,6 +66,13 @@ async def test_file_tool_and_shell_alias_edits_restore_the_earliest_content(
             tracker = MutationTracker.deserialize(tracker.serialize(), store)
     summary = tracker.get_turn_file_summary(1)
     assert set(summary) == {str(child)}
+    if shell_mode == "opaque":
+        recovery = []
+        tracker.rollback_turns({1}, recovery_paths=recovery)
+        assert child.read_bytes() == (b"edit 0" if shell_first else b"edit 1")
+        assert (Path(recovery[0]) / "0").read_bytes() == original
+        assert alias.is_symlink()
+        return
     assert summary[str(child)].before == SnapshotStore.content_hash(original)
     assert summary[str(child)].after == SnapshotStore.content_hash(b"edit 1")
     assert len(tracker.log.snapshots) == 1
@@ -216,6 +227,108 @@ def test_rollback_across_entry_spellings_after_resume(tmp_path: Path, ending: st
         assert target.read_bytes() == b"original"
 
 
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("shell", [False, True])
+@pytest.mark.parametrize("undo", [False, True])
+async def test_reused_spelling_compares_with_latest_alias_write(
+    tmp_path: Path, resume: bool, shell: bool, undo: bool
+) -> None:
+    root = tmp_path / "work"
+    root.mkdir()
+    path, alternate = root / "note", root / "NOTE"
+    path.write_bytes(b"initial")
+    aliases = alternate.exists() and alternate.samefile(path)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+
+    def write(target: Path, data: bytes) -> None:
+        row = tracker.record(str(target), MutationOp.MODIFY, MutationSource.WRITE_FILE, "write")
+        assert row is not None
+        target.write_bytes(data)
+        tracker.record_after(row, settled=True)
+
+    write(path, b"first")
+    write(alternate, b"second")
+    if resume:
+        tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    if undo:
+        # The user undoes the second write before the original spelling is reused.
+        path.write_bytes(b"first")
+    if shell:
+        ctx = await prepare_mutation_tracking(
+            tracker, "bash", {"command": "printf final >note"}, "replace", True, str(root)
+        )
+        path.write_bytes(b"final")
+        await finalize_mutation_tracking(tracker, ctx, "replace")
+    else:
+        write(path, b"final")
+
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    exports: list[str] = []
+    results = tracker.rollback_turns({1}, recovery_paths=exports)
+    versions = {p.read_bytes() for folder in exports for p in Path(folder).glob("[0-9]*")}
+    if aliases and undo and shell:
+        # An intervening user edit invalidates the command's proof of origin.
+        assert not results and path.read_bytes() == b"final"
+        assert b"initial" in versions
+    else:
+        assert results and all(result.ok for result in results)
+        assert path.read_bytes() == b"initial"
+    assert (b"first" in versions) == (aliases and undo)
+    assert b"second" not in versions
+
+
+@pytest.mark.parametrize("distinct", [False, True])
+@pytest.mark.parametrize("link", [False, True])
+def test_same_turn_drafts_across_entry_spellings_survive_reload(tmp_path: Path, link: bool, distinct: bool) -> None:
+    import json
+
+    from tests.support.symlinks import symlink_or_skip
+
+    names = ("note", "second", "third") if distinct else ("note", "NOTE", "Note")
+    paths = [tmp_path / name for name in names]
+    paths[0].write_bytes(b"original")
+    aliases = paths[1].exists() and paths[1].samefile(paths[0])
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    for index, path in enumerate(paths):
+        if index == 1:
+            path.write_bytes(b"draft")
+        elif index == 2:
+            if link:
+                # Same bytes as the preceding draft, different entry type.
+                path.unlink(missing_ok=True)
+                symlink_or_skip(path, Path("draft"))
+            else:
+                path.write_bytes(b"later")
+        row = tracker.record(str(path), MutationOp.MODIFY, MutationSource.WRITE_FILE, str(index))
+        assert row is not None
+        path.unlink()
+        path.write_bytes(f"agent{index}".encode())
+        tracker.record_after(row, settled=True)
+
+    tracker = MutationTracker.deserialize(json.loads(json.dumps(tracker.serialize())), tracker.store)
+    exports: list[str] = []
+    results = tracker.rollback_turns({1}, recovery_paths=exports)
+    assert all(result.ok for result in results)
+    assert paths[0].read_bytes() == b"original"
+    if aliases:
+        (folder,) = map(Path, exports)
+        index_data = json.loads((folder / "index.json").read_bytes())
+        versions = [((folder / key).read_bytes(), item.get("is_symlink", False)) for key, item in index_data.items()]
+        assert versions == [
+            (b"draft", False),
+            (b"draft" if link else b"later", link),
+        ]
+    else:
+        assert not exports
+        assert paths[1].read_bytes() == b"draft"
+        if link:
+            assert paths[2].readlink() == Path("draft")
+        else:
+            assert paths[2].read_bytes() == b"later"
+
+
 @pytest.mark.parametrize("kind", ["file", "hardlink", "symlink"])
 def test_case_sensitive_twins_remain_separate_entries(tmp_path: Path, kind: str) -> None:
     # Full Unicode folding collides even for distinct directory entries on APFS.
@@ -271,3 +384,32 @@ def test_missing_names_do_not_assume_multicharacter_case_expansion(
     assert not path_identity.same_directory_entry(str(tmp_path / "ßs"), str(tmp_path / "sß"))
     assert not path_identity.same_directory_entry(str(tmp_path / "ß"), str(tmp_path / "ss"))
     assert path_identity.same_directory_entry(str(tmp_path / "ẞΣ"), str(tmp_path / "ßς")) is normalizes
+
+
+@pytest.mark.parametrize(
+    ("ordinary", "extended"),
+    [
+        (r"C:\repo\source.yaml", r"\\?\C:\repo\source.yaml"),
+        (r"\\server\share\source.yaml", r"\\?\UNC\server\share\source.yaml"),
+    ],
+)
+def test_rollback_windows_link_target_matches_snapshot(ordinary: str, extended: str) -> None:
+    from pathlib import PureWindowsPath
+
+    from chrys.service.mutations.restore_view import _RestoreView
+
+    view = _RestoreView()
+    assert view.key(PureWindowsPath(ordinary)) == view.key(PureWindowsPath(extended))
+
+
+def test_rollback_windows_case_twins_require_filesystem_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pathlib import PureWindowsPath
+
+    from chrys.service.mutations import restore_view
+
+    lower = PureWindowsPath(r"C:\repo\hooks.yaml")
+    upper = lower.with_name("HOOKS.YAML")
+    monkeypatch.setattr(restore_view, "same_directory_entry", lambda left, right: left == right)
+    view = restore_view._RestoreView()
+    assert lower == upper
+    assert view.key(lower) != view.key(upper)

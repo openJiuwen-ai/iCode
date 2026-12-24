@@ -44,13 +44,15 @@ rules:
 
 ## 安装可选解析器
 
-`shadow` 和 `enforce` 模式需要在运行 iCode 的同一 Python 3.14 环境中安装固定版本解析器（标准 wheel 和离线二进制包未内置；`off` 模式无需安装）：
+`shadow` 和 `enforce` 模式需要在运行 iCode 的同一 Python 环境中安装固定版本解析器。标准 wheel 和离线二进制包未内置这些解析器，`off` 模式无需安装。
+
+以下示例使用 Python 3.14。如果 iCode 运行在 Python 3.15 上，请在 uv 命令中使用 `--python 3.15`。当前固定版本的 tree-sitter 在 3.15 上需要使用 C 编译器从源码构建。
 
 | 安装方式 | 命令 |
 | --- | --- |
 | 源码检出 | `uv sync --locked`，再运行 `uv run icode` |
-| uv tool | `uv tool install --reinstall --python 3.14 --with tree-sitter==0.25.1 --with tree-sitter-bash==0.25.1 iCode-TUI` |
-| pipx（已安装 `iCode-TUI`） | `pipx inject iCode-TUI "tree-sitter==0.25.1" "tree-sitter-bash==0.25.1"` |
+| uv tool | `uv tool install --reinstall --python 3.14 --with tree-sitter==0.25.2 --with tree-sitter-bash==0.25.1 iCode-TUI` |
+| pipx（已安装 `iCode-TUI`） | `pipx inject iCode-TUI "tree-sitter==0.25.2" "tree-sitter-bash==0.25.1"` |
 
 可在对应环境中运行 `python -c "from importlib.metadata import version; print(version('tree-sitter'), version('tree-sitter-bash'))"` 确认版本。
 
@@ -60,7 +62,7 @@ rules:
 
 - 动态展开、重定向、通配符、多数控制流、包装命令（如 `command`、`env`、`time`、`eval`、子 Shell）以及改变目录的复合命令（如 `cd sub && git status`）均会 `DEFER` 到原有审批流程（原有只读快捷放行在 `DEFER` 后仍照常生效）。
 - 对于分隔符带引号且边界明确的 Bash here-document，Pre-Judge 将正文视为字面输入，仍会检查命令头和后续命令。
-- 每个 iCode 进程最多同时运行四个预审启动检查。取消检查后，正在进行的文件系统读取仍会占用名额，直到读取结束。名额用尽时，新命令回退到常规审批。如果执行前的复核无法开始，iCode 会停止本次启动。文件系统恢复响应后可重试。
+- 每个 iCode 进程最多同时运行四个预审启动检查。取消检查后，正在进行的文件系统读取仍会占用名额，直到读取结束。名额用尽时，新命令回退到常规审批（`reason=launch_check_busy`）。已通过预审的命令在执行前最多等待 250 毫秒获取复核名额。如果仍无名额，iCode 会提示检查已满并停止本次启动，文件系统恢复响应后可重试。只有复核成功才能启动。
 - 符合条件的命令会以 `bash --noprofile --norc` 执行，并从子进程环境中移除 `BASH_ENV`、`ENV` 和 `BASH_FUNC_*`，因此依赖 Shell 启动脚本或继承函数的命令可能表现不同。
 - 如果 `PATH` 中包含相对路径或位于工作区内的目录（例如已激活的项目 `.venv`，或将用户主目录作为工作区），或目标可执行文件位于工作区内，结构化放行会被禁用（诊断中记为 `reason=untrusted_launch_context`）并回退到常规审批。请将可信程序和搜索目录放在智能体无法修改的位置。
 

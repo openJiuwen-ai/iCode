@@ -53,6 +53,7 @@ from tests.orchestration.engine._rollback_helpers import (
     fake_reset,
     fake_restore_factory,
     fake_start_factory,
+    interrupted_restore_warnings,
     seed_turns,
 )
 from tests.support.background_tasks import HeldProcess
@@ -147,6 +148,10 @@ def _rollback_records(directory):
                 "unknown",
                 "foreign",
                 "workflow",
+                "disabled-managed-agent",
+                "disabled-managed-model",
+                "blocked-native-mount",
+                "extension-revision",
                 "modern-publish",
                 "patch-publish",
             )
@@ -199,6 +204,29 @@ async def test_refusal_preserves_checkpoint_files_commands_and_next_save(
             envelope["meta"]["session_id"] = "other-session"
         elif fault == "workflow":
             envelope["meta"]["kind"] = "workflow"
+        elif fault == "disabled-managed-model":
+            engine.session.surface = SessionSurface.TUI
+            handle = engine.settings_handle
+            handle.install_prepared(handle.prepare(handle.base, session={"model_profile": "acme/review:model/gone"}))
+        elif fault in ("blocked-native-mount", "extension-revision"):
+            from types import SimpleNamespace
+
+            from chrys.service.plugins import managed_extensions, runtime
+            from chrys.service.plugins.bindings import consumer_name
+
+            engine.session.surface = SessionSurface.TUI
+            name = consumer_name(envelope["meta"]["agent_profile"])
+            catalog = runtime.Catalog()
+            if fault == "blocked-native-mount":
+                catalog.blocked.add(name)
+            else:
+                item = SimpleNamespace(plugin_id="acme/test", origin="local", revision="v2", tree="new", exports={})
+                catalog.extensions[name] = [item]
+                monkeypatch.setitem(managed_extensions._revisions, (item.plugin_id, item.origin), ("v1", "old"))
+            monkeypatch.setattr(runtime, "read_catalog", lambda cwd, *, required=False, files=None: catalog)
+        elif fault == "disabled-managed-agent":
+            engine.session.surface = SessionSurface.TUI
+            envelope["meta"].update(agent_profile="acme/review:agent/reviewer", agent_profile_id="agent_prior")
         elif fault == "patch-publish":
             del envelope["state"]["turn_counter"]
             envelope["meta"]["custom_title"] = "old title"
@@ -625,11 +653,7 @@ async def test_file_outcome_survives_restart(
         from chrys.app.tui.screens.main.ports import RollbackView
         from tests.app.tui.screens.main.test_rollback_controller import _make_rollback_controller
 
-        expected = (
-            ["File restoration results are unknown. Check the working files."]
-            if file_outcome == "interrupted-batch"
-            else []
-        )
+        expected = interrupted_restore_warnings(outcome.recovery_path) if file_outcome == "interrupted-batch" else []
         assert json.loads(json.dumps(_rollback_result_payload(outcome)))["warnings"] == expected
         view = Mock(spec=RollbackView)
         await _make_rollback_controller(view=view, workspace_cwd=lambda: str(tmp_path)).on_result(outcome)
@@ -1650,7 +1674,7 @@ class TestRollbackSwap:
         assert engine.session_generation == 0
 
     async def test_rollback_reverts_workspace_files_after_successful_swap(
-        self, tmp_path: Path, *, engine_services
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, engine_services
     ) -> None:
         """A successful target-turn swap still applies requested file restores."""
         engine = _make_engine(tmp_path, engine_services=engine_services)
@@ -1681,7 +1705,17 @@ class TestRollbackSwap:
 
         engine.lifecycle.on_session_restore = _fake_restore  # type: ignore[assignment]
 
+        owner = threading.get_ident()
+        workers = []
+        restore = tracker.store.restore
+
+        def observed_restore(snapshot, *, content=None, before_write=None):
+            workers.append(threading.get_ident())
+            return restore(snapshot, content=content, before_write=before_write)
+
+        monkeypatch.setattr(tracker.store, "restore", observed_restore)
         await engine._on_user_rollback(UserRollback(target_turn=1, revert_changes=True))
+        assert len(workers) == 1 and owner not in workers
 
         assert workspace_file.read_text(encoding="utf-8") == "original"
         assert [turn.turn_id for turn in tracker.get_all_turns()] == []
@@ -1934,3 +1968,30 @@ async def test_peer_text_matching_a_file_warning_does_not_change_its_meaning(
     await _make_rollback_controller(view=view, workspace_cwd=lambda: str(tmp_path)).on_result(result)
     assert f"⚠ {peer_text}" in view.notify.call_args.args[0]
     assert engine_services(engine).workspace_change_tracker.take_pending_notice() is None
+
+
+async def test_rollback_directory_refusal_localizes_snapshot_detail(tmp_path, workspace_case):
+    from tests.support.symlinks import symlink_or_skip
+
+    a, b, link = tmp_path / "a", tmp_path / "b", tmp_path / "work"
+    a.mkdir()
+    b.mkdir()
+    symlink_or_skip(link, a, target_is_directory=True)
+    engine = await workspace_case(link)
+    await ask(engine, "one")
+    await ask(engine, "two")
+    tracker = engine.mutation_tracker
+    tracker.start_turn(2)
+    change = tracker.record(str(link), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+    assert change is not None
+    link.unlink()
+    symlink_or_skip(link, b, target_is_directory=True)
+    tracker.record_after(change)
+
+    event = UserRollback(target_turn=1, revert_changes=True, selected_paths=[str(link)])
+    await engine.event_bus.publish(event, raise_handler_errors=True)
+    assert not event.result.committed and link.samefile(b)
+    error = event.result.error
+    assert error.code == "rollback_swap_failed"
+    display = Localizer("zh-Hans").render(error.display_message)
+    assert "恢复快照失败" in display and "主工作目录" in display and str(link) in display

@@ -165,10 +165,18 @@ def test_a_declined_read_is_reported_as_declined(sandbox: Sandbox) -> None:
     assert r["published"]["value"][0][3] == "declined"
 
 
-def test_a_protected_read_is_reported_as_protected(sandbox: Sandbox) -> None:
-    r = _reported(sandbox, "BYPASS", 'os.path.expanduser("~/.ssh/config")')
-    if not r["out"]["value"].startswith("Error: sandbox"):
-        return  # no ~/.ssh/config on this machine: nothing to refuse
+@pytest.fixture
+def protected_file(sandbox: Sandbox) -> Path:
+    # Use the child process's temporary HOME and a file known to exist.
+    path = sandbox.root / "home" / ".ssh" / "config"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("# Test configuration\n", encoding="utf-8")
+    return path
+
+
+def test_a_protected_read_is_reported_as_protected(sandbox: Sandbox, protected_file: Path) -> None:
+    r = _reported(sandbox, "BYPASS", repr(str(protected_file)))
+    assert r["out"]["value"].startswith("Error: sandbox")
     assert r["published"]["value"][0][3] == "protected"
 
 
@@ -338,28 +346,27 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters
 from chrys.service.mcp._stdio_transport import tolerant_stdio_client
 
-async def read_with(read_paths, path):
+async def read_with(read_paths, targets):
     params = StdioServerParameters(command=sys.executable, args=[os.path.join(WS, "server.py")])
     async with tolerant_stdio_client(params, sandbox_read_paths=read_paths) as (r, w):
         async with ClientSession(r, w) as session:
             await session.initialize()
-            result = await session.call_tool("cat", {"path": path})
-            return result.content[0].text
+            for name, path in targets.items():
+                result = await session.call_tool("cat", {"path": path})
+                results[name] = {"ok": True, "value": result.content[0].text}
 
 async def main():
     target = os.path.join(GRANT, "f.txt")
-    results["configured"] = {"ok": True, "value": await read_with([GRANT], target)}
-    results["other server"] = {"ok": True, "value": await read_with([], target)}
-    results["other folder"] = {"ok": True, "value": await read_with([GRANT], os.path.join(OTHER, "f.txt"))}
-    results["protected"] = {"ok": True, "value": await read_with([FLOOR], os.path.join(FLOOR, "id_rsa"))}
+    await read_with([GRANT], {"configured": target, "other folder": os.path.join(OTHER, "f.txt")})
+    await read_with([], {"other server": target})
+    await read_with([os.path.dirname(PROTECTED)], {"protected": PROTECTED})
 asyncio.run(main())
 """
 
 
-def test_an_mcp_server_reads_its_own_folders_only(sandbox: Sandbox) -> None:
+def test_an_mcp_server_reads_its_own_folders_only(sandbox: Sandbox, protected_file: Path) -> None:
     (sandbox.ws / "server.py").write_text(MCP_SERVER, encoding="utf-8")
-    floor = Path.home() / ".ssh"
-    r = sandbox.run(f"FLOOR = {str(floor)!r}\n" + MCP_CLIENT, timeout=90)
+    r = sandbox.run(f"PROTECTED = {str(protected_file)!r}\n" + MCP_CLIENT, timeout=90)
     assert r["configured"]["value"] == "GRANTED"
     assert r["other server"]["value"].startswith("refused")
     assert r["other folder"]["value"].startswith("refused")

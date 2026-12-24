@@ -14,7 +14,7 @@ from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 from chrys.kernel import Content, Message
-from chrys.service.agent_middleware.system_reminder import wrap_system_reminder
+from chrys.service.agent_middleware.system_reminder import SERVICE_CATALOGS_KEY, ServiceCatalogs, wrap_system_reminder
 from chrys.service.extensions import bind_extension
 from tests.service.extensions._support import extension_build
 from tests.support.reminder_calls import enrich_call
@@ -105,6 +105,19 @@ async def test_context_text_is_sent_once_and_again_only_when_it_changes(
     assert _contexts_sent(changed[-1]) == [_block("ticket", "ACME-2: fix logout")]
 
 
+async def test_checkpoint_without_carrier_still_withdraws_a_removed_extension(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    previous = _middleware(monkeypatch, tmp_path)
+    previous.restore_prefix(ServiceCatalogs("resp_1", {"extension.acme.ticket": "ACME-1"}, tokens=1234))
+    state = {SERVICE_CATALOGS_KEY: previous.catalog_checkpoint("resp_1")}
+    rebuilt = _middleware(monkeypatch, tmp_path)
+    rebuilt.restore_catalog_checkpoint("resp_1", state)
+    rebuilt.prepare_turn()
+    sent = await enrich_call(rebuilt, [_user("next")], options={"conversation_id": "resp_1"})
+    assert _contexts_sent(sent[-1]) == [_block("ticket", _WITHDRAWN)]
+
+
 async def test_a_context_offering_nothing_is_withdrawn_as_is_one_whose_extension_is_gone(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -124,6 +137,16 @@ async def test_a_context_offering_nothing_is_withdrawn_as_is_one_whose_extension
     third = _user("third")
     after_rebuild = await _turn(rebuilt, [first, _assistant("a"), third])
     assert _contexts_sent(after_rebuild[-1]) == [_block("ticket", _WITHDRAWN), _block("branch", _WITHDRAWN)]
+
+
+async def test_withdrawal_keeps_dotted_managed_extension_id(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    extension_id = "acme/tools:extension/foo.bar@p_123"
+    middleware = _middleware(monkeypatch, tmp_path, (extension_id, _answering({"ticket": "ACME-1"})))
+    first = _user("first")
+    await _turn(middleware, [first])
+    rebuilt = _middleware(monkeypatch, tmp_path)
+    withdrawn = await _turn(rebuilt, [first, _assistant("a"), _user("second")])
+    assert _contexts_sent(withdrawn[-1]) == [_block("ticket", _WITHDRAWN, extension_id)]
 
 
 async def test_each_context_is_asked_with_the_turn_s_prompt_and_the_agent_s_folders(

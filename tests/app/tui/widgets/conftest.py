@@ -12,6 +12,14 @@ from chrys.app.tui.widgets.chat import tool_renderers
 
 
 @pytest.fixture
+def copied_clipboard(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Capture clipboard copies made by widget tests instead of touching the host clipboard."""
+    copied: list[str] = []
+    monkeypatch.setattr("chrys.app.tui.clipboard.clipboard_copy", copied.append)
+    return copied
+
+
+@pytest.fixture
 def restore_kind_renderer_registry() -> Iterator[None]:
     """Snapshot/restore the tool renderer registries around a test.
 

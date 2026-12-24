@@ -542,7 +542,9 @@ async def test_append_waits_for_the_windowed_tail_before_mounting(monkeypatch: p
     async with ChatPanelApp().run_test(size=(80, 60)) as pilot:
         panel = pilot.app.query_one(ChatPanel)
         await panel.dismiss_welcome_for_content()
-        first = _turns(200)
+        # Keep a cold prefix beyond the foreground limit without mounting
+        # hundreds of unrelated messages when the append drains that prefix.
+        first = _turns(80)
         appended = _turns(3, "appended")
         real_mount = panel.mount_replay_batch
         entered, release = asyncio.Event(), asyncio.Event()
@@ -561,6 +563,7 @@ async def test_append_waits_for_the_windowed_tail_before_mounting(monkeypatch: p
         append = asyncio.create_task(panel.mount_transcript_widgets(appended))
         try:
             await pilot.pause()
+            assert first[0] not in first_batch
             assert chat_content_children(panel) == first_batch
             assert not append.done()
         finally:

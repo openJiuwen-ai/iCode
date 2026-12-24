@@ -1,10 +1,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""The content sources ``SystemReminderMiddleware`` composes, one module per reminder.
+"""The records, Hook notices and content sources ``SystemReminderMiddleware`` composes.
 
 A source owns what one reminder says and the state behind it.  The middleware
-(``system_reminder``) owns when each one is sent, how it is recorded and the
-send order; sources never build reminder items or records.
+(``system_reminder``) owns delivery timing and order. The sources
+never build reminder items or records.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from .context_usage import ContextWarningSource
 from .extension_context import ExtensionContextSource
 from .file_change import FileChangeSource
 from .mcp import McpSource
+from .memory import MemorySource
 from .profile_switch import ProfileSwitchSource
 from .runtime_env import RuntimeEnvSource
 from .skills import SkillsSource
@@ -45,6 +46,7 @@ class ReminderSources:
     turn_line: TurnLineSource
     context_warning: ContextWarningSource
     runtime_env: RuntimeEnvSource
+    memory: MemorySource | None
     sub_agents: SubAgentsSource
     todo: TodoSource
     background_tasks: BackgroundTasksSource
@@ -59,6 +61,7 @@ class ReminderSources:
 def build_sources(
     *,
     runtime: SessionEnvironment | None,
+    memory_text: str | None,
     max_context_tokens: int,
     warn_threshold_pct: float,
     automatic_compaction: bool,
@@ -72,9 +75,11 @@ def build_sources(
     file_change_provider: Callable[[], str | None] | None,
     tool_names: Sequence[str] | None,
     session_root: Path | None,
+    session_tmp_dir: str | None = None,
     file_read_available: bool,
     spill_quota: SpillQuota | None,
     catalog_pointer_enabled: bool,
+    catalog_relative_path: Path | None = None,
     extension_contexts: Sequence[BoundContext],
 ) -> ReminderSources:
     """The sources for one middleware, from its constructor inputs."""
@@ -86,8 +91,12 @@ def build_sources(
             automatic_compaction=automatic_compaction,
         ),
         runtime_env=RuntimeEnvSource(
-            runtime, shell_tool_enabled=shell_tool_enabled, workspace_section=workspace_section
+            runtime,
+            shell_tool_enabled=shell_tool_enabled,
+            workspace_section=workspace_section,
+            session_tmp_dir=session_tmp_dir,
         ),
+        memory=MemorySource(memory_text) if memory_text is not None else None,
         sub_agents=SubAgentsSource(sub_agent_names),
         todo=TodoSource(todo_state_provider),
         background_tasks=BackgroundTasksSource(background_tasks_provider),
@@ -100,6 +109,7 @@ def build_sources(
             file_read_available=file_read_available,
             spill_quota=spill_quota,
             enabled=catalog_pointer_enabled,
+            catalog_relative_path=catalog_relative_path,
         ),
         extension_context=ExtensionContextSource(extension_contexts),
     )

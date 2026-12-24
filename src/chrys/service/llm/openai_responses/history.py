@@ -255,7 +255,7 @@ def _media_part(content: Content) -> dict[str, Any]:
         return {}
     properties = content.additional_properties
     if content.has_top_level_media_type("image"):
-        if (image := wire_image(content)) is None:
+        if (image := wire_image(content, include_data=False)) is None:
             return {"type": "input_text", "text": UNSUPPORTED_IMAGE_TEXT}
         part: dict[str, Any] = {
             "type": "input_image",

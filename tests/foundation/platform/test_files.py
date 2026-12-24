@@ -19,6 +19,7 @@ from unittest.mock import Mock
 import pytest
 
 from chrys.foundation.platform import files
+from tests.support.waiting import ENGINE_TURN_TIMEOUT
 from tests.support.windows_replace import briefly_held_unlink, briefly_locked_rename
 
 
@@ -667,6 +668,64 @@ def test_atomic_owner_only_write_omits_published_artifact_if_reverification_fail
     assert list(tmp_path.glob(".unverified.bin.*.tmp")) == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX exclusive rename")
+def test_owner_only_create_without_hard_links_keeps_concurrent_file(tmp_path, monkeypatch) -> None:
+    target = tmp_path / "check.sh"
+
+    def no_links(*args, **kwargs):
+        target.write_bytes(b"other writer")
+        raise OSError(errno.ENOTSUP, "Hard links unavailable")
+
+    monkeypatch.setattr(files.os, "link", no_links)
+    with pytest.raises(FileExistsError):
+        files.atomic_write_owner_only_bytes(target, b"script", create_only=True)
+
+    assert target.read_bytes() == b"other writer"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory-relative publication")
+def test_owner_only_create_without_hard_links_uses_open_directory(tmp_path, monkeypatch) -> None:
+    parent = tmp_path / "original"
+    moved = tmp_path / "moved"
+    parent.mkdir()
+
+    def no_links(*args, **kwargs):
+        parent.rename(moved)
+        parent.mkdir()
+        raise OSError(errno.ENOTSUP, "Hard links unavailable")
+
+    monkeypatch.setattr(files.os, "link", no_links)
+    files.atomic_write_owner_only_bytes(parent / "check.sh", b"script", create_only=True, executable=True)
+
+    target = moved / "check.sh"
+    assert target.read_bytes() == b"script"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o700
+    assert list(moved.iterdir()) == [target]
+    assert list(parent.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX hard-link publication")
+def test_create_only_rolls_back_if_unlinking_temp_fails(tmp_path, monkeypatch) -> None:
+    target = tmp_path / "artifact.bin"
+    unlink = os.unlink
+    failed = False
+
+    def fail_once(name, *, dir_fd=None):
+        nonlocal failed
+        if not failed and name.endswith(".tmp"):
+            failed = True
+            assert target.read_bytes() == b"payload"
+            raise OSError("temporary unlink failed")
+        unlink(name, dir_fd=dir_fd)
+
+    monkeypatch.setattr(files.os, "unlink", fail_once)
+    with pytest.raises(OSError, match="temporary unlink failed"):
+        files.atomic_write_owner_only_bytes(target, b"payload", create_only=True)
+
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX mode assertion")
 def test_secure_open_create_is_exclusive_and_existing_truncate_is_verified(tmp_path) -> None:
     target = tmp_path / "secure.txt"
@@ -853,7 +912,12 @@ def test_darwin_secure_open_rejects_files_with_extended_acls(tmp_path) -> None:
     files.atomic_write_owner_only_bytes(target, b"secret")
 
     # Mode bits stay 0600, but the ACL grants another principal read access.
-    subprocess.run(["/bin/chmod", "+a", "everyone allow read", str(target)], check=True)
+    subprocess.run(
+        ["/bin/chmod", "+a", "group:everyone allow read", str(target)],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        timeout=ENGINE_TURN_TIMEOUT,
+    )
     assert stat.S_IMODE(os.stat(target).st_mode) == 0o600
 
     with pytest.raises(files.SecureFileError, match="ACL"):
@@ -864,7 +928,12 @@ def test_darwin_secure_open_rejects_files_with_extended_acls(tmp_path) -> None:
 def test_darwin_created_secure_files_strip_inherited_acls(tmp_path) -> None:
     shared = tmp_path / "shared"
     shared.mkdir(mode=0o700)
-    subprocess.run(["/bin/chmod", "+a", "everyone allow read,file_inherit", str(shared)], check=True)
+    subprocess.run(
+        ["/bin/chmod", "+a", "group:everyone allow read,file_inherit", str(shared)],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        timeout=ENGINE_TURN_TIMEOUT,
+    )
 
     # secure_open create path: born with inherited entries, stripped before
     # verification; the reject-on-open reopen proves none survived.
@@ -886,7 +955,8 @@ def test_darwin_strip_inherited_acl_helpers_leave_nothing_to_inherit(tmp_path) -
     shared = tmp_path / "shared"
     shared.mkdir(mode=0o700)
     subprocess.run(
-        ["/bin/chmod", "+a", "everyone allow read,list,search,file_inherit,directory_inherit", str(shared)],
+        ["/bin/chmod", "+a", "group:everyone allow read,list,search,file_inherit,directory_inherit", str(shared)],
+        timeout=ENGINE_TURN_TIMEOUT,
         stdin=subprocess.DEVNULL,
         check=True,
     )

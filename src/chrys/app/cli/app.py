@@ -14,6 +14,7 @@ from chrys.app.parsing import (
     SanitizingArgumentParser,
     WorkspaceHelpFormatter,
     add_startup_session_option,
+    is_plugin_host_command,
 )
 from chrys.foundation.branding import APP_COMMAND, APP_DISPLAY_NAME
 
@@ -24,6 +25,7 @@ _PLURAL_ALIASES: Final = {
     "models": "model",
     "approvals": "approval",
     "hooks": "hook",
+    "plugins": "plugin",
     "workflows": "workflow",
     "workspaces": "workspace",
     "trajectories": "trajectory",
@@ -134,6 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  approval    List, revoke or clear remembered approvals\n"
             "  sandbox     Inspect sandbox status, manage grants or run a probe\n"
             "  hook        List hooks and check hook configuration files\n"
+            "  plugin      Validate, inspect, install, and manage plugins/bundles\n"
             "  workflow    List, validate and run workflows headlessly\n"
             "  workspace   List, create, edit or delete workspaces\n"
             "  trajectory  Export recorded trajectory analytics (perfetto/json/csv)\n"
@@ -142,8 +145,8 @@ def build_parser() -> argparse.ArgumentParser:
             f"  serve       Host the {APP_DISPLAY_NAME} TUI in a browser\n"
             f"  install     Install {APP_DISPLAY_NAME} to PATH\n"
             f"  uninstall   Remove {APP_DISPLAY_NAME} (--purge also deletes your data)\n\n"
-            "agent, model, approval, hook, workflow, workspace and trajectory also work in the plural;\n"
-            "agent, model, approval, hook, workflow and workspace list when given no subcommand.\n\n"
+            "agent, model, approval, hook, plugin, workflow, workspace and trajectory also work in the plural;\n"
+            "agent, model, approval, hook, plugin, workflow and workspace list when given no subcommand.\n\n"
             f"Default: '{APP_COMMAND}' launches the TUI. Run '{APP_COMMAND} <command> --help' for command options."
         ),
         formatter_class=WorkspaceHelpFormatter,
@@ -296,18 +299,18 @@ def _enable_sandbox(argv: list[str]) -> list[str]:
     if command == "serve":
         # The HTTP server stays unconfined; every browser session decides at startup.
         return ["serve", *startup_flags(wanted, policy), *rest[1:]]
-    # The workflow subparser starts a fresh option list after the command
+    # Workflow and plugin subparsers start a fresh option list after the command
     # name, even in "workflow -- run". Keep any separator inside that list.
     if (
-        command in {"workflow", "workflows"}
+        command in {"workflow", "workflows", "plugin", "plugins"}
         and len(rest) > 2
         and rest[1] == "--"
-        and rest[2] in {"run", "validate", "list"}
+        and rest[2] in {"run", "validate", "list", "test"}
     ):
         argv = argv.copy()
         argv.remove("--")
         rest, _, _ = parse_flags(argv)
-    if command in _UNSANDBOXED_COMMANDS or _sandbox_information_only(rest):
+    if command in _UNSANDBOXED_COMMANDS or is_plugin_host_command(rest) or _sandbox_information_only(rest):
         return rest
     # _SANDBOXED_COMMANDS and anything else (passed to the TUI) are confined.
     from chrys.foundation.guard import install_at_startup
@@ -334,6 +337,13 @@ def main() -> int:
     if argv in (["--help"], ["-h"]):
         build_parser().print_help()
         return 0
+    # Only short-circuit standalone help. A later "--help" may be prompt
+    # text after "--", or follow an option that must report a parse error.
+    if len(argv) == 2 and argv[0] in {"run", "acp"} and argv[1] in {"-h", "--help"}:
+        from chrys.app.cli.runtime_parsers import build_acp_parser, build_run_parser
+
+        parser = build_run_parser() if argv[0] == "run" else build_acp_parser()
+        parser.parse_args(argv[1:])
     if argv and argv[0] in _PLURAL_ALIASES:
         argv = [_PLURAL_ALIASES[argv[0]], *argv[1:]]
     if argv and argv[0] == "run":
@@ -356,6 +366,10 @@ def main() -> int:
         from chrys.app.cli.hooks import main as hooks_main
 
         return hooks_main(argv[1:])
+    if argv and argv[0] == "plugin":
+        from chrys.app.cli.plugin import main as plugin_main
+
+        return plugin_main(argv[1:])
     if argv and argv[0] == "install":
         return _run_install(argv[1:])
     if argv and argv[0] == "uninstall":

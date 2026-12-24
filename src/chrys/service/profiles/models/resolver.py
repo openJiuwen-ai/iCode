@@ -15,6 +15,7 @@ import logging
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
+from chrys.foundation.models.plugins import looks_like_qualified_plugin_route
 from chrys.service.profiles.models.schema import (
     DEFAULT_MAX_CONTEXT_TOKENS,
     UNCONFIGURED_MODEL_ID,
@@ -68,10 +69,26 @@ def default_profile() -> ModelProfile:
     return replace(_DEFAULT_PROFILE)
 
 
+def is_managed_model_id(selector: str) -> bool:
+    """A public plugin model ID pins its source, unlike a qualified display name."""
+    return "@" in selector and ":model/" in selector.casefold()
+
+
+def is_managed_model_route(selector: str) -> bool:
+    """Qualified model names cannot select a native profile with the same label."""
+    return ":model/" in selector.casefold() and looks_like_qualified_plugin_route(selector)
+
+
 def resolve_profile_selector(registry: ModelProfileRegistry | None, selector: str) -> ModelProfile | None:
     """Resolve a model profile selector by id or unique name."""
     if registry is None:
         return None
+    if is_managed_model_id(selector):
+        return registry.managed.get(selector)
+    if is_managed_model_route(selector):
+        folded = selector.casefold()
+        matches = [p for p in registry.list_profiles() if p.name.casefold() == folded]
+        return matches[0] if len(matches) == 1 and registry.managed.get(matches[0].id) is matches[0] else None
     profile = registry.get(selector)
     if profile is not None:
         return profile
@@ -198,9 +215,9 @@ def resolve_judge_profile(
     if not selector or registry is None:
         return fallback
     profile = resolve_profile_selector(registry, selector)
-    if profile is None:
+    if profile is None or is_private_model(profile.id):
         _log.warning(
-            "Approval judge model profile %r not found in registry, using main agent profile",
+            "Approval judge model profile %r unavailable, using main agent profile",
             selector,
         )
         return fallback
@@ -280,6 +297,11 @@ def resolve_selection_for_agent(
     return _resolve_active_selection(registry, settings)
 
 
+def is_private_model(profile_id: str) -> bool:
+    """Consumer-scoped models exist only in the build's registry."""
+    return profile_id.startswith("chat:") and ":model/" in profile_id
+
+
 def model_for_agent(
     registry: ModelProfileRegistry | None,
     settings: Settings,
@@ -296,6 +318,8 @@ def model_for_agent(
     session takes effect on that agent only where this returns it. What a
     session runs now is the runtime's word, not this: no build is made.
     """
+    if not settings.model_profile_override and is_private_model(agent_profile.model.profile_id):
+        return agent_profile.model.profile_id
     if session_model is not None:
         settings = replace(settings, model_profile=session_model)
     return resolve_selection_for_agent(registry, settings, agent_profile).profile.id

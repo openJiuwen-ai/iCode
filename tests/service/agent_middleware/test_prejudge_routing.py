@@ -1024,6 +1024,17 @@ async def test_script_arguments_among_redirects_preserve_auto_approval(monkeypat
         ("for i in 1; do {}; done", "for_statement"),
         ("while true; do {}; break; done", "while_statement"),
         ("until false; do {}; break; done", "while_statement"),
+        ("! {}", "redirected_statement"),
+        ("if true; then ! {}; fi", "if_statement"),
+        ("for i in 1; do ! {}; done", "for_statement"),
+        ("while true; do ! {}; break; done", "while_statement"),
+        ("until false; do ! {}; break; done", "while_statement"),
+        ("true && ! {}", "redirected_statement"),
+        ("false || ! {}", "redirected_statement"),
+        ("if {}; then echo ok; fi", "if_statement"),
+        ("if false; then :; elif {}; then echo ok; fi", "if_statement"),
+        ("while {}; do break; done", "while_statement"),
+        ("until {}; do break; done", "while_statement"),
     ],
 )
 async def test_nested_script_arguments_among_redirects(monkeypatch, caplog, mode, argv, layout, template, reason):
@@ -1031,6 +1042,30 @@ async def test_nested_script_arguments_among_redirects(monkeypatch, caplog, mode
     assert shell_command_review_reason(command, shell_name="bash") is None
     await _assert_carrier_sensitivity(
         monkeypatch, caplog, mode, False, command, argv.split()[0], "clear", clear_reason=reason
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("argv", ["bash ./build.sh", "env LC_ALL=C bash ./build.sh"])
+@pytest.mark.parametrize("redirect", ["2>err", ">log"])
+@pytest.mark.parametrize(
+    "header",
+    ["--release {} <<'EOF'", "{} --release <<'EOF'", "<<'EOF' {} --release", "{} <<'EOF' --release"],
+)
+async def test_script_arguments_around_quoted_heredoc(monkeypatch, caplog, mode, argv, redirect, header):
+    command = f"{argv} {header.format(redirect)}\nhello\nEOF"
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, argv.split()[0], "clear", clear_reason="redirected_statement"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+async def test_script_condition_with_argument_after_heredoc_redirect(monkeypatch, caplog, mode):
+    command = "if bash ./build.sh <<'EOF' >out file\nyes\nEOF\nthen echo ok; fi"
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, "bash", "clear", clear_reason="if_statement"
     )
 
 
@@ -1187,8 +1222,16 @@ async def test_partial_ast_defers_compounds_to_ordinary_review(
         ),
         pytest.param("if bash -s <<'EOF' 2>log\nyes\nEOF\nthen echo ok; fi", "bash", None, id="mixed-stdin"),
         pytest.param("if bash ./build.sh >log <<EOF\nyes\nEOF\nthen echo ok; fi", "bash", None, id="mixed-unquoted"),
+        pytest.param("! bash 2>err ./build.sh", "bash", None, id="negated-missing-script"),
+        pytest.param("while bash -s >log --release; do break; done", "bash", None, id="condition-stdin"),
+        pytest.param("if bash ./build.sh 2> 0</dev/null extra; then :; fi", "bash", None, id="condition-no-target"),
+        pytest.param("bash ./build.sh 2>err --release <<EOF\nhello\nEOF", "bash", None, id="unverified-heredoc"),
+        pytest.param("bash <<'EOF' >out file\nyes\nEOF", "bash", None, id="mixed-missing-script"),
         pytest.param(
-            "if bash ./build.sh <<'EOF' >out file\nyes\nEOF\nthen echo ok; fi", "bash", None, id="mixed-extra-word"
+            "bash ./build.sh <<'EOF' >\"$log\" file\nyes\nEOF",
+            "bash",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="mixed-dynamic-target",
         ),
         pytest.param(
             "if bash ./build.sh <<'EOF' >$log\nyes\nEOF\nthen echo ok; fi",
@@ -1805,7 +1848,7 @@ async def test_shadow_debug_and_exception_records_are_safe_for_otlp(monkeypatch,
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
     monkeypatch.setenv("no_grpc_proxy", "127.0.0.1")
     # The actual handler uses its explicit provider. Avoid changing the SDK's set-once global.
-    monkeypatch.setattr("opentelemetry._logs.set_logger_provider", lambda provider: None)
+    monkeypatch.setattr("opentelemetry.logs.set_logger_provider", lambda provider: None)
     assert otel.setup_otel(Settings(otel_enabled=True, otel_sensitive_data=False)) is not None
     provider = otel._INSTALLED_LOGGER_PROVIDER
     assert TELEMETRY_GATE.enabled and not TELEMETRY_GATE.sensitive_enabled

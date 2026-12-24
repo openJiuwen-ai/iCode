@@ -20,7 +20,7 @@ import pytest
 from chrys.foundation.errors import is_thinking_binding_rejection
 from chrys.foundation.models.history_markers import ANTHROPIC_THINKING_STRIPPED_KEY
 from chrys.foundation.reasoning_origin import ReasoningOrigin
-from chrys.kernel import ChatResponse, Content, Message, wire_progress_scope
+from chrys.kernel import ChatResponse, Content, Message, internal_side_call_scope, wire_progress_scope
 from chrys.service.llm.anthropic_messages import client as client_module
 from chrys.service.llm.clients import create_client
 from chrys.service.profiles.models.options import effective_chat_options
@@ -230,6 +230,25 @@ async def test_a_refused_request_is_resent_once_without_its_thinking(
     assert _stripped(thinking)
     [warning] = [record for record in caplog.records if record.name == client_module.__name__]
     assert "resent" in warning.getMessage()
+
+
+@MODES
+async def test_refused_side_call_preserves_the_main_conversations_thinking(
+    stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    thinking = _thinking("original", "sig-original")
+    history = _tool_turn(thinking)
+    with internal_side_call_scope():
+        _, (refused, resent) = await _call(
+            [*history, Message("user", ["Summarize progress"])],
+            [_REFUSAL, _ok(stream=stream)],
+            monkeypatch,
+            stream=stream,
+        )
+    assert _thinking_blocks(refused) and not _thinking_blocks(resent)
+    assert not _stripped(thinking)
+    _, [next_main] = await _call(history, [_ok(stream=stream)], monkeypatch, stream=stream)
+    assert _thinking_blocks(next_main) == _thinking_blocks(refused)
 
 
 @MODES

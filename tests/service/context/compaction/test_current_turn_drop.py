@@ -196,7 +196,8 @@ async def test_phase4_regenerates_with_previous_last_words():
     assert reminder.last_words.get_last_words() == "[note v2]"
 
 
-async def test_phase4_passes_only_current_scoped_timeline_and_completer():
+@pytest.mark.parametrize("projected", [False, True])
+async def test_phase4_passes_only_current_scoped_timeline_and_completer(projected: bool):
     """Phase 4 forwards the client completer with no previous-turn messages."""
 
     class _SentinelCompleter:
@@ -216,7 +217,11 @@ async def test_phase4_passes_only_current_scoped_timeline_and_completer():
 
     changed = await strategy(
         messages,
-        CompactionCallContext(last_words_completer=completer, request_overhead_tokens=321),
+        CompactionCallContext(
+            last_words_completer=completer,
+            request_overhead_tokens=521 if projected else 321,
+            uncalibrated_overhead_tokens=321 if projected else None,
+        ),
     )
     assert changed
 

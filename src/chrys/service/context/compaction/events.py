@@ -133,8 +133,11 @@ class PendingCompression:
     summary_text: str
     """Agent-provided summary."""
 
-    freed_count: int = 0
-    """Pre-computed count of messages in the fold range."""
+    summary_tokens: int
+    """Size including the generated header. Both inputs stay fixed for this queue entry."""
+
+    queued_prefix_length: int
+    """Messages through this marker, including ranges covered by earlier queued folds."""
 
 
 @dataclass(frozen=True)

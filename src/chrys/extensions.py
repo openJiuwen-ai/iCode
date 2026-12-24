@@ -34,16 +34,22 @@ import math
 import re
 import types
 import typing
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol, TypeVar, get_args, get_origin, overload
 
 __all__ = [
+    "Catalog",
+    "ContextItem",
     "ContextState",
     "ContextUpdate",
+    "ContextView",
     "Extension",
     "HistoryChange",
+    "HistorySummary",
+    "HookNotice",
+    "ImageData",
     "InvocationType",
     "Model",
     "ModelCompletion",
@@ -57,9 +63,11 @@ __all__ = [
     "ObservedResult",
     "RequestMessage",
     "RequestResult",
+    "SessionRuntimeContext",
     "ToolCall",
     "ToolContext",
     "ToolError",
+    "ToolOutput",
     "ToolResult",
     "TurnContext",
     "UserInput",
@@ -139,6 +147,47 @@ class ToolError(Exception):
         self.code = code
 
 
+@dataclass(frozen=True, slots=True)
+class ImageData:
+    """One image a tool returns: encoded PNG, JPEG or WebP bytes and their media type."""
+
+    data: bytes
+    media_type: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.data, bytes) or not self.data:
+            raise ValueError("ImageData.data must be non-empty bytes.")
+        if not isinstance(self.media_type, str) or not self.media_type:
+            raise ValueError("ImageData.media_type must be a non-empty string.")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolOutput:
+    """A tool result with text and images; an invalid image rejects the whole result."""
+
+    text: str = ""
+    images: tuple[ImageData, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.text, str):
+            raise ValueError("ToolOutput.text must be a string.")
+        if isinstance(self.images, (str, bytes)) or not isinstance(self.images, (list, tuple)):
+            raise ValueError("ToolOutput.images must be a sequence of ImageData.")
+        if not all(isinstance(image, ImageData) for image in self.images):
+            raise ValueError("ToolOutput.images must contain only ImageData.")
+        object.__setattr__(self, "images", tuple(self.images))
+
+
+def _freeze(value: Any) -> Any:
+    if isinstance(value, types.MappingProxyType):
+        return value
+    if isinstance(value, Mapping):
+        return types.MappingProxyType({k: _freeze(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(v) for v in value)
+    return value
+
+
 def _missing_dir(name: str) -> Callable[[], Path]:
     def missing() -> Path:
         raise RuntimeError(f"Pass {name}= to for_testing to use ctx.{name}.")
@@ -152,6 +201,36 @@ def _test_dir(path: Path) -> Callable[[], Path]:
         return path
 
     return make
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SessionRuntimeContext:
+    """Immutable resource configuration shared by authorized agents in one chat."""
+
+    settings: Mapping[str, Any] = field(repr=False)
+    inputs: Mapping[str, str] = field(repr=False)
+    data_format: str | None
+    cwd: Path
+    workspace_dirs: tuple[Path, ...]
+    _data_dir: Callable[[], Path] = field(repr=False, compare=False)
+    _session_data_dir: Callable[[], Path | None] = field(repr=False, compare=False)
+    _resources: Mapping[str, Path] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "settings", _freeze(self.settings))
+        object.__setattr__(self, "inputs", _freeze(self.inputs))
+        object.__setattr__(self, "_resources", _freeze(self._resources))
+
+    @property
+    def data_dir(self) -> Path:
+        return self._data_dir()
+
+    @property
+    def session_data_dir(self) -> Path | None:
+        return self._session_data_dir()
+
+    def resource_path(self, name: str) -> Path:
+        return self._resources[name]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -178,6 +257,23 @@ class ToolContext:
     """Available only inside the current tool or callback when a local model is configured."""
     snapshot: bytes | None = field(default=None, repr=False, compare=False)
     """The saved state supplied to the runtime factory, when available."""
+    binding_id: str | None = None
+    data_format: str | None = None
+    settings: Mapping[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    inputs: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
+    model_capabilities: frozenset[str] = frozenset()
+    _resources: Mapping[str, Path] = field(default_factory=dict, repr=False, compare=False)
+    _uses_model: bool = field(default=True, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "settings", _freeze(self.settings))
+        object.__setattr__(self, "inputs", _freeze(self.inputs))
+        object.__setattr__(self, "_resources", _freeze(self._resources))
+
+    def resource_path(self, name: str) -> Path:
+        """Treat this declared package path as read-only. Unknown names raise KeyError."""
+        return self._resources[name]
+
     _data_dir: Callable[[], Path] = field(repr=False, compare=False)
     _session_data_dir: Callable[[], Path | None] = field(repr=False, compare=False)
 
@@ -209,6 +305,12 @@ class ToolContext:
         runtime: Any = None,
         model: Model | None = None,
         snapshot: bytes | None = None,
+        resources: Mapping[str, Path] | None = None,
+        binding_id: str | None = None,
+        data_format: str | None = None,
+        settings: Mapping[str, Any] | None = None,
+        inputs: Mapping[str, str] | None = None,
+        model_capabilities: frozenset[str] = frozenset(),
     ) -> ToolContext:
         """A context for calling a tool directly in a test; it never touches the real iCode folders.
 
@@ -221,6 +323,12 @@ class ToolContext:
             runtime=runtime,
             model=model,
             snapshot=snapshot,
+            _resources=resources or {},
+            binding_id=binding_id,
+            data_format=data_format,
+            settings=settings or {},
+            inputs=inputs or {},
+            model_capabilities=model_capabilities,
             **_testing_fields(cwd, data_dir, session_data_dir, agent_name, session_id, caller_name),
         )
 
@@ -248,6 +356,12 @@ class TurnContext(ToolContext):
         runtime: Any = None,
         model: Model | None = None,
         snapshot: bytes | None = None,
+        resources: Mapping[str, Path] | None = None,
+        binding_id: str | None = None,
+        data_format: str | None = None,
+        settings: Mapping[str, Any] | None = None,
+        inputs: Mapping[str, str] | None = None,
+        model_capabilities: frozenset[str] = frozenset(),
     ) -> TurnContext:
         """A context for calling a context function directly in a test, as :meth:`ToolContext.for_testing`."""
         return cls(
@@ -257,6 +371,12 @@ class TurnContext(ToolContext):
             runtime=runtime,
             model=model,
             snapshot=snapshot,
+            _resources=resources or {},
+            binding_id=binding_id,
+            data_format=data_format,
+            settings=settings or {},
+            inputs=inputs or {},
+            model_capabilities=model_capabilities,
             **_testing_fields(cwd, data_dir, session_data_dir, agent_name, session_id, caller_name),
         )
 
@@ -294,6 +414,7 @@ class ToolCall:
     """The call's id, the same in its before and after hooks."""
     arguments: dict[str, Any]
     """The arguments the call runs with, as JSON values. A copy: a before hook returns new arguments instead."""
+    target_binding_id: str | None = None
     context: ToolContext
     """Where and for whom the call runs, with *this* extension's folders, whichever tool is called."""
 
@@ -310,6 +431,8 @@ class ToolResult:
     """Whether the call did not run because the user, a hook or an extension refused it."""
     duration_ms: int
     """How long the call took, in milliseconds."""
+    image_count: int = 0
+    """How many images the result carries; their bytes are never shown to hooks."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,6 +519,71 @@ class ObservedResult(Observation):
     truncated: bool = False
     withheld: bool = False
     exit_code: int | None = None
+    kind: str | None = None
+    target_binding_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Catalog:
+    """A host-provided directory in view, such as skills or mcp."""
+
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class HookNotice:
+    """One injected reminder. Its opaque identity survives replay."""
+
+    notice_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class HistorySummary:
+    """A representation of earlier work, without its contents."""
+
+    kind: Literal["history_fold", "tool_group", "progress_note"]
+
+
+type ContextItem = Catalog | HookNotice | HistorySummary
+
+
+@dataclass(frozen=True, slots=True)
+class ContextView:
+    """Host-managed inputs visible before compaction, including a confirmed remote prefix.
+
+    Items are distinct references in appearance order. Legacy reminders lack
+    Hook provenance only. Disappearance alone does not imply withdrawal.
+    """
+
+    items: tuple[ContextItem, ...] = ()
+    incomplete_reason: Literal["unknown_prefix", "legacy_reminders"] | None = field(
+        default="unknown_prefix", kw_only=True
+    )
+
+    @property
+    def complete(self) -> bool:
+        return self.incomplete_reason is None
+
+    def has_catalog(self, name: str) -> bool | None:
+        """Whether this directory occurs in the input, independent of tool availability."""
+        if Catalog(name) in self.items:
+            return True
+        return None if self.incomplete_reason == "unknown_prefix" else False
+
+    @property
+    def hook_notices(self) -> tuple[HookNotice, ...]:
+        return tuple(item for item in self.items if isinstance(item, HookNotice))
+
+    @property
+    def summaries(self) -> tuple[HistorySummary, ...]:
+        return tuple(item for item in self.items if isinstance(item, HistorySummary))
+
+    @property
+    def has_compacted_history(self) -> bool | None:
+        """A progress note alone does not establish that a history summary is visible."""
+        if any(summary.kind in ("history_fold", "tool_group") for summary in self.summaries):
+            return True
+        return None if self.incomplete_reason == "unknown_prefix" else False
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,6 +591,7 @@ class HistoryChange(Observation):
     reason: str
     invalidated_ids: tuple[str, ...] = ()
     reset: bool = False
+    removed_hook_notices: tuple[HookNotice, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -410,6 +599,11 @@ class RequestResult:
     call_id: str
     execution_id: str | None
     text: str
+    kind: str | None = None
+    target_binding_id: str | None = None
+    status: Literal["success", "failed", "rejected", "interrupted", "unknown"] = "unknown"
+    truncated: bool | None = None
+    withheld: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,6 +631,7 @@ class ModelRequest(Observation):
     messages: tuple[RequestMessage, ...]
     incremental: bool
     states: tuple[ContextState, ...]
+    visible_context: ContextView = field(default_factory=ContextView, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -472,11 +667,14 @@ class ObserverDeclaration:
 
 @dataclass(frozen=True, slots=True)
 class RuntimeDeclaration:
-    func: Callable[[ToolContext], Awaitable[Any]]
+    func: Callable[..., Awaitable[Any]]
     timeout: float
+    scope: Literal["build", "session"] = "build"
 
 
-RuntimeFunction = TypeVar("RuntimeFunction", bound=Callable[[ToolContext], Awaitable[Any]])
+RuntimeFunction = TypeVar(
+    "RuntimeFunction", bound=Callable[[ToolContext], Awaitable[Any]] | Callable[[SessionRuntimeContext], Awaitable[Any]]
+)
 ContextFunction = TypeVar("ContextFunction", bound=Callable[[TurnContext], Awaitable[str | None]])
 BeforeToolFunction = TypeVar("BeforeToolFunction", bound=Callable[[ToolCall], Awaitable[dict[str, Any] | None]])
 AfterToolFunction = TypeVar("AfterToolFunction", bound=Callable[[ToolCall, ToolResult], Awaitable[str | None]])
@@ -551,22 +749,36 @@ class Extension:
     def runtime(self, func: RuntimeFunction, /) -> RuntimeFunction: ...
 
     @overload
-    def runtime(self, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> Callable[[RuntimeFunction], RuntimeFunction]: ...
+    def runtime(
+        self, *, timeout: float = DEFAULT_TIMEOUT_SECONDS, scope: Literal["build", "session"] = "build"
+    ) -> Callable[[RuntimeFunction], RuntimeFunction]: ...
 
     def runtime(
-        self, func: RuntimeFunction | None = None, /, *, timeout: float = DEFAULT_TIMEOUT_SECONDS
+        self,
+        func: RuntimeFunction | None = None,
+        /,
+        *,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        scope: Literal["build", "session"] = "build",
     ) -> RuntimeFunction | Callable[[RuntimeFunction], RuntimeFunction]:
-        """Declare an async factory taking a ToolContext and returning an instance with async aclose().
+        """Declare an async factory returning an instance with async aclose().
+
+        Build factories take a ToolContext. Managed session factories take a
+        SessionRuntimeContext and may retain resources across agent switches.
 
         Tools, contexts and hooks in the same conversation share the instance.
         The timeout applies separately to opening and closing it.
         """
 
+        if scope not in ("build", "session"):
+            raise ValueError("Runtime scope must be 'build' or 'session'.")
+
         def declare(f: RuntimeFunction) -> RuntimeFunction:
-            label = _check_callback(f, "Runtime", "one parameter, the ToolContext", 1)
+            context = "SessionRuntimeContext" if scope == "session" else "ToolContext"
+            label = _check_callback(f, "Runtime", f"one parameter, the {context}", 1)
             if self._runtime is not None:
                 raise ValueError("An extension can declare only one runtime.")
-            self._runtime = RuntimeDeclaration(f, _check_timeout(timeout, label))
+            self._runtime = RuntimeDeclaration(f, _check_timeout(timeout, label), scope)
             return f
 
         return declare if func is None else declare(func)

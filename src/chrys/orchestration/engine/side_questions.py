@@ -396,6 +396,34 @@ class SideQuestions:
             thread_history = await self._load_thread_history(active.thread_id) if active.follow_up else ()
             if not self._is_current(active):
                 return
+            # Even a native model can gain a managed submit hook after the agent was built.
+            # Check at run time so queued follow-ups use the bindings in force at dequeue.
+            loaded = self._current.require_loaded()
+            if loaded.plugin_admission is not None:
+                from chrys.service.plugins.resolver import verify_managed_admission
+
+                valid = await run_abandonable(
+                    "icode-plugin-authorization",
+                    verify_managed_admission,
+                    loaded.runtime.platform.config_dir,
+                    loaded.runtime.cwd,
+                    skill_pins=None,
+                    shortcut_pin=None,
+                    admission=loaded.plugin_admission,
+                )
+                if not self._is_current(active):
+                    return
+                if not valid or self._current.loaded is not loaded:
+                    self._active = None
+                    await active.emitter.publish(
+                        InvocationSideQuestionFailed(
+                            origin=active.emitter.origin,
+                            kind="blocked",
+                            reason="Plugin bindings changed. Reload the agent and try again.",
+                        )
+                    )
+                    delivered = True
+                    return
             decision = await check_operation(
                 self._session.hook_manager,
                 HookEvent.USER_PROMPT_SUBMIT,

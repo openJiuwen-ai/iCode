@@ -177,7 +177,7 @@ async def open_cache(ctx: ToolContext) -> Cache:
     return Cache()
 ```
 
-主智能体在同一会话的当前构建内跨轮复用实例。每次子智能体调用和每次工作流节点激活各有独立实例。重试时如果接着已保留的工作继续执行，就会复用实例。工作流节点从头重跑时会创建新实例，观察者会收到 `restart` 历史事件。并行工具可能同时读写实例，扩展需自行协调。
+主智能体在同一会话的当前构建内跨轮复用实例。每次子智能体调用各有独立实例。工作流节点按 `context_mode` 区分生命周期：默认的 `isolated` 模式在每次节点激活时创建独立实例，接着已保留的工作重试时复用实例，从头重跑时会关闭旧实例并创建新实例，观察者会收到 `restart` 历史事件；`loop` 模式让同一节点在同一次循环内跨轮复用同一个扩展实例，从头重试或整轮回滚时不会创建新实例、也不会发送 `restart`，而是恢复宿主维护的会话历史、清除本轮新增的 spill 记录（共享配额下已被全局 FIFO 淘汰的旧记录无法恢复），并通过 `on_history_change` 通知观察者哪些本轮事件已撤销；宿主不会自动回滚扩展实例的内部状态或外部副作用，扩展需根据撤销通知自行清理并保留先前已提交轮次的数据。并行工具可能同时读写实例，扩展需自行协调。
 
 宿主在退出作用域时调用 `await instance.aclose()`。创建和关闭分别计时，默认各 10 秒。工厂在返回前失败或被取消时，应自行清理已申请的资源。创建失败会停用本次作用域中的整个扩展并告警。若扩展声明了工具钩子，宿主会终止本次调用。
 
@@ -198,7 +198,7 @@ async def open_cache(ctx: ToolContext) -> Cache:
 
 停止运行时，宿主会在剩余回调预算内完成已接纳输入、模型回复、工具结果和历史失效通知的投递。模型回复先于对应的服务商托管工具结果送达。尚未派发的本地工具会报告 `interrupted`，执行参数为空。
 
-重试会保留原输入。如果开启新一轮时移除了未获回答的输入，`on_history_change` 会在 `invalidated_ids` 中列出对应的事件 ID。即使在恢复会话时收到通知，也应清理这些输入对应的扩展状态。
+重试会保留原输入。如果开启新一轮时移除了未获回答的输入，或者 `context_mode="loop"` 的工作流节点在从头重试、整轮回滚时撤销了本轮事件，`on_history_change` 会在 `invalidated_ids` 中列出对应的事件 ID（`reason` 为 `"withdraw"` 或 `"retry"`，且 `reset=False`）。宿主只负责发送撤销通知，不会自动还原扩展实例内存或外部资源；扩展应根据 `invalidated_ids` 自行清理已撤销事件对应的实例内部状态与外部副作用，同时保留先前已提交轮次的数据；即使在恢复会话时收到通知，也应一并清理。
 
 必需的工具钩子初始化失败时，宿主会保留上次有效的扩展快照。下次成功激活时，`on_history_change` 会通知扩展这段时间内撤回的输入和回复。重试时，`on_user_input` 会先补发仍在历史中且未通知过的输入，再发送新的补充说明。
 
@@ -226,6 +226,34 @@ async def track_tests(request: ModelRequest):
 返回单个更新、列表或元组。返回 `None` 保留原目标，`withdraw(key)` 显式撤回。key 在扩展内独立，限 1–64 个英文字母、数字、点、下划线或连字符。每条正文最多 4,000 token，空间不足时可能延后投递。`request.states` 只列出本扩展的目标版本、正文、当前可见版本和确认状态。相同输入的透明重试复用本次采集结果。
 
 可选的 `display` 最多 160 个可打印字符。新版本送达后，聊天界面显示这一行，省略时静默。TUI 会在子智能体的提示前标明其名称。无头事件 `InvocationContextUpdate` 和 ACP 通知 `chrys/context_update` 包含来源、key、版本、动作和展示文案，均不携带正文。重放已投递的版本不会重复通知。
+
+### 查看本次请求中的目录、提醒和摘要
+
+在 `before_model` 中读 `request.visible_context`，无需解析提示词。视图反映本次压缩前的候选输入，包含同一轮工具调用之间已经生效的摘要。即使 `request.messages` 只有增量，视图也包含已确认的远端前缀。后续压缩可能改变最终发送的内容。
+
+```python
+from chrys.extensions import Extension, ModelRequest, ContextUpdate, withdraw
+
+extension = Extension()
+
+@extension.before_model
+async def remind(request: ModelRequest):
+    view = request.visible_context
+    if view.has_catalog("skills") is True:
+        return withdraw("skill_hint")
+    if view.has_catalog("skills") is False and view.has_compacted_history is True:
+        return ContextUpdate("skill_hint", "需要时请重新查看可用技能。")
+```
+
+`view.items` 按首次出现的顺序列出不同的只读条目，省略内部正文。
+
+- `Catalog(name)` 表示输入中出现了 `skills` 或 `mcp` 目录。只要旧目录正文仍可见，即使宿主随后发了撤回通知，查询仍返回 `True`。工具是否可用需另行判断。
+- `view.hook_notices` 中的 `HookNotice(notice_id)` 对应实际呈现的 Hook 提醒。重试和历史回放保留 ID。同轮合并的相同提醒共用一个 ID，后续轮次重新注入有新 ID。
+- `view.summaries` 中的 `HistorySummary(kind)` 区分历史折叠 `history_fold`、工具组摘要 `tool_group` 和进度记录 `progress_note`。前两种会使 `has_compacted_history` 为真。
+
+目录和压缩历史查询在确认存在时返回 `True`，确认缺失时返回 `False`。若 `view.complete` 为假，可查看 `view.incomplete_reason`。远端前缀未知时（`unknown_prefix`），未找到的项返回 `None`。旧提醒缺少来源时（`legacy_reminders`），只有 Hook 提醒列表可能不完整。插话在保存和恢复后保留已知来源，仅凭旧记录的文本匹配无法确认用户身份。
+
+折叠可能暂时隐藏提醒。历史编辑删除最后一条承载它的输入时，`on_history_change` 的 `event.removed_hook_notices` 会列出该提醒。如果插件在 `before_model` 中看到了提醒，但请求在宿主记录正文前中止，直接重试仍可沿用该提醒。用新问题结束旧轮次或恢复会话时，如果保留的输入（包括已折叠的输入）都没有记录这条提醒的正文，宿主会在下次 `before_model` 前通知插件撤回它。收到 `event.reset` 时清空本地记录。
 
 ### 调用当前模型
 
@@ -372,7 +400,7 @@ async def hide_tokens(call: ToolCall, result: ToolResult) -> str | None:
 ```
 
 - **调用前（`before_tool`）**：接收 `ToolCall`，包含 `name`、[`kind`](../../reference/tool-kinds-and-names.md)、`arguments`（JSON 值字典）、`call_id` 以及带扩展目录的 `context`。抛出 `ToolError` 可拒绝调用（模型收到对应错误信息）；返回完整参数字典可替换本次调用参数；返回 `None` 保持不变。后续的 [Hooks](./hooks.md) 和审批流程看到的都是钩子修改后的参数；如果用户在审批时修改了参数，`before_tool` 会针对修改后的参数再次运行。
-- **调用后（`after_tool`）**：接收 `ToolCall` 和 `ToolResult`（含 `text`、`failed`、`rejected`、`duration_ms`）。返回字符串可替换模型读到的文本（图片等附件保持不变）；返回 `None` 保持原样。若工具本身抛出异常，模型始终看到原错误。
+- **调用后（`after_tool`）**接收 `ToolCall` 和 `ToolResult`（含 `text`、`failed`、`rejected`、`duration_ms`、`image_count`）。返回 `None` 保持原样，返回非空字符串替换正文并保留附件。返回 `""` 可同时扣留正文和附件，也能扣留工具抛出的异常。非空改写不能覆盖抛出的异常，也不能覆盖图片无效时要求先核对执行状态的提示。扩展和 MCP 工具返回长结果时，只有审查后保留原文，iCode 才会将全文保存到文件。
 - **执行顺序**：按智能体启用扩展的顺序及各扩展内声明的顺序依次执行，后一个钩子看到前一个钩子修改后的结果。Python 扩展工具钩子先于 `hooks.yaml` 中的钩子运行。
 - **失败处理**：`before_tool` 抛出 `ToolError` 以外的异常、超时（默认 10 秒，可通过 `timeout=...` 设置）或返回非字典时会拒绝该调用；`after_tool` 出错、超时或返回非字符串时会隐去原始结果并向模型返回提示。具体异常不会暴露给模型，TUI 下会记入配置目录的 `logs/debug.log`。
 - **不经过钩子的调用**：模型服务商自带的服务端工具（如服务端网页搜索）、参数校验未通过的调用，以及[外部 ACP 智能体](./external-acp-agents.md)的工具调用。
@@ -491,5 +519,5 @@ dev = ["iCode-TUI", "pytest"]
 | 工具调用返回通用失败提示 | 工具抛出了 `ToolError` 以外的异常。在 TUI 中可查看配置目录的 `logs/debug.log`；需告知模型的错误请改为抛出 `ToolError`。 |
 | 警告缺少某个上下文 | 上下文函数抛出异常、超时或返回了非字符串，本轮已跳过该上下文。 |
 | `before_tool` 钩子导致调用被拦截 | 钩子抛出了 `ToolError` 以外的异常、超时或未返回参数字典；TUI 中可在 `logs/debug.log` 查看详细错误。 |
-| `after_tool` 钩子导致结果被隐去 | 钩子抛出异常、超时或返回了非字符串；TUI 中可在 `logs/debug.log` 查看详细错误。 |
+| `after_tool` 钩子扣留了结果 | 检查钩子是否返回了 `""`、抛出异常、超时或返回了无效值。TUI 会在配置目录的 `logs/debug.log` 中记录钩子错误。 |
 | 修改代码后未生效 | 重启 iCode，运行期间每个扩展只导入一次。 |

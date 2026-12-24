@@ -32,6 +32,10 @@ KIND_LOOP = "loop"
 ON_EXHAUSTED_CONTINUE = "continue"
 ON_EXHAUSTED_FAIL = "fail"
 
+CONTEXT_MODE_ISOLATED = "isolated"
+CONTEXT_MODE_LOOP = "loop"
+CONTEXT_MODES = (CONTEXT_MODE_ISOLATED, CONTEXT_MODE_LOOP)
+
 DEFAULT_AGENT_MAX_ATTEMPTS = 3
 DEFAULT_PYTHON_TIMEOUT = 300.0
 """Default python-node attempt timeout, in seconds."""
@@ -131,6 +135,7 @@ class NodeDefinition:
     profile: Optional[str] = None
     model: Optional[str] = None
     instructions_suffix: Optional[str] = None
+    context_mode: str = CONTEXT_MODE_ISOLATED
     loop: Optional[LoopDefinition] = None
     site: Optional[tuple[str, int]] = field(default=None, compare=False, repr=False)  # where it was declared
 
@@ -201,11 +206,14 @@ class Workflow:
                 "loop": None,
             }
             if node.kind == KIND_AGENT:
-                entry["agent"] = {
+                agent_entry: dict[str, Any] = {
                     "profile": node.profile,
                     "model": node.model,
                     "instructions_suffix": node.instructions_suffix,
                 }
+                if node.context_mode != CONTEXT_MODE_ISOLATED:
+                    agent_entry["context_mode"] = node.context_mode
+                entry["agent"] = agent_entry
             if node.fn is not None:
                 entry["callable"] = {
                     "name": _callable_name(node.fn),
@@ -361,6 +369,7 @@ class BuilderScope:
         instructions_suffix: Optional[str] = None,
         timeout: Optional[float] = None,
         retry: Optional[Retry] = None,
+        context_mode: str = CONTEXT_MODE_ISOLATED,
     ) -> NodeHandle:
         """Add an agent node; timeout is in seconds per attempt, or None for no deadline."""
         _check_name(name)
@@ -370,6 +379,12 @@ class BuilderScope:
             raise WorkflowValidationError("model= must be a non-empty selector or None.", location=name)
         if instructions_suffix is not None and not isinstance(instructions_suffix, str):
             raise WorkflowValidationError("instructions_suffix= must be a str or None.", location=name)
+        if not isinstance(context_mode, str) or context_mode not in CONTEXT_MODES:
+            raise WorkflowValidationError("context_mode= must be 'isolated' or 'loop'.", location=name)
+        if context_mode == CONTEXT_MODE_LOOP and self._scope_id is None:
+            raise WorkflowValidationError(
+                "agent context_mode='loop' can only be used inside a loop body.", location=name
+            )
         if retry is not None and not isinstance(retry, Retry):
             raise WorkflowValidationError("retry= must be a Retry instance or None.", location=name)
         return self._state.add_node(
@@ -382,6 +397,7 @@ class BuilderScope:
                 profile=profile,
                 model=model,
                 instructions_suffix=instructions_suffix,
+                context_mode=context_mode,
                 site=_declaration_site(),
             )
         )

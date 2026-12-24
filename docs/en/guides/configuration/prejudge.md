@@ -44,13 +44,15 @@ In any mode, malformed YAML syntax raises an error naming the file at ordinary a
 
 ## Install the optional parser
 
-`shadow` and `enforce` modes require the pinned parser packages in the same Python 3.14 environment that runs iCode (omitted from standard wheels and offline binaries; not needed in `off` mode):
+`shadow` and `enforce` modes require the pinned parser packages in the same Python environment that runs iCode. Standard wheels and offline binaries omit these packages. The `off` mode does not need them.
+
+The examples use Python 3.14. For a Python 3.15 installation, use `--python 3.15` with uv. The pinned tree-sitter version needs a C compiler to build from source on 3.15.
 
 | Installation | Command |
 | --- | --- |
 | Source checkout | `uv sync --locked`, then run `uv run icode` |
-| uv tool | `uv tool install --reinstall --python 3.14 --with tree-sitter==0.25.1 --with tree-sitter-bash==0.25.1 iCode-TUI` |
-| pipx (with `iCode-TUI` installed) | `pipx inject iCode-TUI "tree-sitter==0.25.1" "tree-sitter-bash==0.25.1"` |
+| uv tool | `uv tool install --reinstall --python 3.14 --with tree-sitter==0.25.2 --with tree-sitter-bash==0.25.1 iCode-TUI` |
+| pipx (with `iCode-TUI` installed) | `pipx inject iCode-TUI "tree-sitter==0.25.2" "tree-sitter-bash==0.25.1"` |
 
 Verify the installed versions in that environment with `python -c "from importlib.metadata import version; print(version('tree-sitter'), version('tree-sitter-bash'))"`.
 
@@ -60,7 +62,7 @@ Structured `ALLOW` triggers only when syntax coverage is complete, no sensitive 
 
 - Dynamic expansions, redirections, globs, most control-flow constructs, wrappers (such as `command`, `env`, `time`, `eval`, or child shells), and directory-changing compound commands (such as `cd sub && git status`) all `DEFER` to ordinary approval (the existing read-only shortcut still applies after `DEFER`).
 - For a quoted Bash here-document with clear boundaries, Pre-Judge treats the body as literal input and still checks the header and any commands that follow.
-- Each iCode process can run up to four Pre-Judge launch checks at once. A cancelled check still counts until its filesystem read finishes. When all four slots are busy, new commands follow ordinary approval. If a final check cannot start, iCode stops that launch. Retry when the filesystem responds.
+- Each iCode process can run up to four Pre-Judge launch checks at once. A cancelled check still counts until its filesystem read finishes. When all slots are busy, new commands follow ordinary approval (`reason=launch_check_busy`). A command already approved by Pre-Judge waits up to 250 ms for a slot to recheck its launch. If no slot opens, iCode stops the launch with a capacity error. Retry when the filesystem responds. A successful recheck is always required.
 - Eligible commands run via `bash --noprofile --norc` with `BASH_ENV`, `ENV`, and `BASH_FUNC_*` stripped, so commands relying on shell startup scripts or inherited functions may behave differently.
 - If any `PATH` entry or target executable is relative or inside a workspace (such as an activated project `.venv` or using your home directory as a workspace), structured `ALLOW` is skipped (`reason=untrusted_launch_context`) and the call falls back to normal approval. Keep trusted executables and search directories outside paths the agent can modify.
 

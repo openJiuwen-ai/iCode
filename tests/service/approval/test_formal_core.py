@@ -693,3 +693,39 @@ def test_invalid_assets_are_rejected(mutation):
         definitions[0]["criterion"]["true"] = True
     with pytest.raises(PredicateAssetError):
         parse_asset(json.dumps(definitions))
+
+
+@pytest.mark.parametrize("strategy", ["direct", "formal"])
+async def test_session_tmp_host_evidence_reaches_both_review_strategies(monkeypatch, strategy):
+    request = _request("Clean up", "delete_session_tmp", "filesystem.write", {"path": "/session/tmp/check"})
+    scope = {"root": "/session/tmp", "target": "check", "operation": "delete", "sensitive": False}
+    secret = "ghp_" + "x" * 24
+    prior = tuple(
+        EvidencePart(
+            name,
+            "tool_call",
+            "assistant",
+            tool_name=name,
+            arguments_json=json.dumps({"path": "/session/tmp/check", **args}),
+        )
+        for name, args in (
+            ("write_file", {"content": "https://user:example@host.invalid/"}),
+            ("edit_file", {"old_string": secret, "new_string": "clean"}),
+        )
+    )
+    request = replace(
+        request,
+        judge_input=replace(request.judge_input, session_tmp=scope),
+        evidence=replace(request.evidence, pending_response_prefix=prior),
+    )
+    reply = _structured() if strategy == "formal" else '{"approved":true,"reason":"done"}'
+    async with _judge(monkeypatch, [reply], auto_review=strategy) as (judge, calls):
+        assert (await judge.evaluate_request(request)).approved
+        prompt = json.loads(calls[0].content)["messages"][1]["content"]
+        assert secret not in prompt and "user:example" not in prompt
+        if strategy == "formal":
+            assert prompt.count("sensitive_content_withheld") == 2
+            runtime = json.loads(prompt.split("<pending_action>")[1].split("</pending_action>")[0])["runtime"]
+        else:
+            runtime = json.loads(prompt.split("<review_data>")[1].split("</review_data>")[0])
+        assert runtime["session_tmp"] == scope

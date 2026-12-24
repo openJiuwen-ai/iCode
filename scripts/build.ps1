@@ -18,13 +18,10 @@
 # embedded distribution already contains chrys and every dependency, so the
 # first run only unpacks it - no installer, no PyPI, no network.
 #
-# On Windows on Arm, PyPI has no Arm64 wheels for cryptography and grpcio, so
-# they are built from source: use -Offline (the other flavors would build them
-# on the user's machine), with Visual Studio's ARM64 C++ tools installed and,
-# as CD does, OPENSSL_DIR naming a static OpenSSL (vcpkg's
-# openssl:arm64-windows-static-md), OPENSSL_STATIC=1 and UV_CACHE_DIR naming a
-# short folder such as C:\uv: uv builds inside its cache, and grpcio's deepest
-# object file then exceeds the 260 characters cl.exe can write.
+# On Windows on Arm, use -Offline so grpcio and other source distributions
+# build here instead of on the user's machine. Install Visual Studio's ARM64
+# C++ tools and set UV_CACHE_DIR to a short path such as C:\uv to keep
+# grpcio's object files within the 260-character limit of cl.exe.
 #
 # Output: dist\icode.exe
 

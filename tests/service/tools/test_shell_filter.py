@@ -400,6 +400,11 @@ def test_safe_readonly_allows_readonly_git() -> None:
     assert is_safe_readonly_command("git branch --show-current")
     assert is_safe_readonly_command("git branch --list 'feature/*'")
     assert is_safe_readonly_command("git tag --list 'v*'")
+    assert is_safe_readonly_command("git tag --sort -v:refname")
+    assert is_safe_readonly_command("git tag -l --sort -v:refname 'v*'")
+    assert is_safe_readonly_command("git tag --format '%(refname:short)'")
+    assert is_safe_readonly_command("git tag --sort=-v:refname")
+    assert is_safe_readonly_command("git tag --format='%(refname:short)'")
     assert is_safe_readonly_command("git remote -v")
     assert is_safe_readonly_command("git stash list")
     assert is_safe_readonly_command("git stash show --stat")
@@ -423,6 +428,11 @@ def test_safe_readonly_rejects_mutating_git() -> None:
     assert not is_safe_readonly_command("git tag v1.0.0")
     assert not is_safe_readonly_command("git tag --list -d v1.0.0")
     assert not is_safe_readonly_command("git tag --list -f v1.0.0")
+    assert not is_safe_readonly_command("git tag --sort")
+    assert not is_safe_readonly_command("git tag --format")
+    assert not is_safe_readonly_command("git tag --format -l v1.0.0")
+    assert not is_safe_readonly_command("git tag --sort -l v1.0.0")
+    assert not is_safe_readonly_command("git tag --format --list v1.0.0")
     assert not is_safe_readonly_command("git --no-pager diff -- src/chrys/service/tools/builtins/shell_filter.py")
     assert not is_safe_readonly_command("git show HEAD")
     assert not is_safe_readonly_command("git log -p -1")
@@ -998,3 +1008,10 @@ def test_safe_readonly_rejects_printf_variable_assignment() -> None:
     assert not is_safe_readonly_command("printf -vPATH /tmp/evil && ls")
     assert not is_safe_readonly_command("printf $FMT PATH /tmp/evil")
     assert not is_safe_readonly_command('printf "$FMT" PATH /tmp/evil')
+
+
+def test_leading_ampersand_does_not_bypass_blacklist() -> None:
+    flt = ShellCommandFilter(blacklist=frozenset({"rm"}))
+    result = flt.validate("& rm -rf foo")
+    assert not result.allowed
+    assert "rm" in (result.reason or "")

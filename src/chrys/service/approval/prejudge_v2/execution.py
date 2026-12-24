@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 _BASH_DIALECTS = frozenset({"bash", "git_bash"})
 _INVALIDATED = "The structured approval no longer binds this shell launch."
 _LAUNCH_CHECK_SLOTS = threading.BoundedSemaphore(4)
+_RECHECK_WAIT_SECONDS = 0.25
+_RECHECK_RETRY_SECONDS = 0.005
 type _Identity = tuple[int, int]
 type _Locations = tuple[tuple[str, _PathState], ...]
 type _LaunchSnapshot = tuple[_Locations, _Locations, _Locations]
@@ -42,6 +44,10 @@ class _PathState:
 
 class ApprovalInvalidatedError(PermissionError):
     """The approved shell call no longer matches the intended launch."""
+
+
+class LaunchCheckBusyError(ApprovalInvalidatedError):
+    """No filesystem check could start because all slots were occupied."""
 
 
 def _identity(info: os.stat_result) -> _Identity:
@@ -150,10 +156,10 @@ def _launch_snapshot(
     return None if lookup is None else (required, search_path, lookup)
 
 
-async def _run_launch_check[**P, T](name: str, check: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T | None:
+async def _run_launch_check[**P, T](name: str, check: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
     """Bound outstanding filesystem reads across preparation and revalidation."""
     if not _LAUNCH_CHECK_SLOTS.acquire(blocking=False):
-        return None
+        raise LaunchCheckBusyError("Shell launch checks are at capacity. Retry the command.")
     started = False
 
     def work() -> T:
@@ -225,10 +231,30 @@ class ApprovedShell:
             raise ApprovalInvalidatedError(_INVALIDATED)
 
     async def require_launch(self, shell: ShellInfo, source: str) -> None:
-        self._require_claim(shell, source)
-        snapshot = await _run_launch_check(
-            "icode-prejudge-recheck", _launch_snapshot, self.locations, self.environment, self.executables, self.roots
-        )
+        # Only retry admission. A read that starts must still produce a fresh,
+        # matching snapshot. Never queue a thread just to wait for a slot.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _RECHECK_WAIT_SECONDS
+        while True:
+            self._require_claim(shell, source)
+            try:
+                snapshot = await _run_launch_check(
+                    "icode-prejudge-recheck",
+                    _launch_snapshot,
+                    self.locations,
+                    self.environment,
+                    self.executables,
+                    self.roots,
+                )
+                break
+            except LaunchCheckBusyError:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise
+                await asyncio.sleep(min(_RECHECK_RETRY_SECONDS, remaining))
+                if loop.time() >= deadline:
+                    self._require_claim(shell, source)
+                    raise
         self._require_claim(shell, source)
         if snapshot is None or snapshot != self.snapshot:
             raise ApprovalInvalidatedError(_INVALIDATED)
@@ -242,8 +268,9 @@ async def prepare_shell(
     roots: tuple[str, ...],
     *,
     validity: ExecutionValidity = ALWAYS_VALID,
+    raise_on_busy: bool = False,
 ) -> ApprovedShell | None:
-    """Compute shared Shadow and Enforce eligibility without running a shell."""
+    """Compute launch eligibility. The middleware requests a distinct busy diagnostic."""
     owner = asyncio.current_task()
     if owner is None or not supports_isolated_launch(shell):
         return None
@@ -253,7 +280,12 @@ async def prepare_shell(
         shell_path,
         *(word for word in executables if "/" in word or "\\" in word),
     )
-    prepared = await _run_launch_check("icode-prejudge-prepare", _prepare_launch, locations, executables, roots)
+    try:
+        prepared = await _run_launch_check("icode-prejudge-prepare", _prepare_launch, locations, executables, roots)
+    except LaunchCheckBusyError:
+        if raise_on_busy:
+            raise
+        return None
     validity.require_valid()
     if prepared is None:
         return None

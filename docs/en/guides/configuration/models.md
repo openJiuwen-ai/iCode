@@ -31,10 +31,13 @@ While a task is running, the window opens in read-only mode. Wait for the task t
 - Clicking "New" immediately creates a blank profile; subsequent edits take effect only after you click "Save", and closing the window does not remove the blank profile.
 - Profile names are for display only and are not sent to the model service. Names must be non-empty and unique (case-insensitive).
 - Profiles missing required fields such as the model ID or token limits do not appear in the model selection list.
+- Model IDs may use characters from any language, as some gateways name models that way. The request body sends the name exactly as written. The `Chrys-Model-Id` header carries an all-ASCII ID unchanged, and percent-encodes an ID only when it contains other characters, so a literal `%` in an ASCII ID is not encoded. A gateway should decode that header only for non-ASCII IDs, or match on the request body's `model` instead. A model ID still cannot contain control characters or start or end with whitespace.
 - With "Streaming" enabled, replies appear incrementally. Long replies do not trigger "HTTP Read Timeout (s)" as long as the service keeps sending data; the timeout applies only when the stream stalls for that duration.
 - With "Vision Model" enabled, images are sent as PNG, JPEG, GIF, or WebP and resized automatically if they exceed the size limit (see [Images](./settings.md#images)). Unsupported image formats returned by tools are replaced with a brief note so the conversation can continue.
 - If no usable profile existed before, saving and closing the window activates the new profile automatically; otherwise, your current model stays unchanged.
 - To configure reasoning effort, prompt caching, or extra request fields, use "Chat Options" (see [Chat Options](./chat-options.md)). On the first save of an Anthropic Claude profile without caching configured, iCode prompts to add it.
+
+For an OpenAI-compatible service that requires no authentication, leave "API Key" blank and make sure the provider’s key environment variable is unset. You do not need a placeholder key.
 
 ### Provide an API key through an environment variable
 
@@ -165,7 +168,9 @@ When a request fails, iCode shows a readable cause along with the raw error text
 | The request exceeds the model's context window | Whether the profile's context window matches the model's actual limit. With compaction enabled, iCode compacts and retries once automatically (see [Configure context compaction](./compaction.md)). |
 | The model profile's maximum context window is larger than the server's limit | Lower "Max Context Window" to the server limit shown in the message (or less) and save. |
 
-iCode reads `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` (case-insensitive) and supports `http://`, `https://`, `socks5://`, and `socks5h://` proxies. Unsupported schemes (such as `socks://`) or unreadable rules are ignored with a startup warning; switch to a supported URL (for example `socks5h://127.0.0.1:7897`) and restart iCode.
+iCode reads `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` (case-insensitive) and supports `http://`, `https://`, `socks5://`, and `socks5h://` proxies. If iCode warns at startup about an unsupported scheme such as `socks://`, switch to a supported URL such as `socks5h://127.0.0.1:7897` and restart iCode.
+
+To connect directly to local services, set `NO_PROXY=localhost,127.0.0.1,::1` before starting iCode. You can also write `[::1]` for the IPv6 loopback address. If an entry is invalid, iCode lists it in a startup warning and keeps the valid entries.
 
 ## Route model requests by purpose
 

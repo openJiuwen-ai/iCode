@@ -27,6 +27,7 @@ from chrys.app.features.buddy.portrait import (
 from chrys.app.tui.buddy_messages import BUDDY_TITLE
 from chrys.app.tui.buddy_reply import PetReplyFlow
 from chrys.app.tui.i18n import render_str
+from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
 from chrys.app.tui.widgets.sidebar.empty_state import SidebarEmptyStateLabel
 from chrys.foundation.i18n import MessageRef, msg
@@ -167,6 +168,9 @@ class BuddyPanel(Widget):
 
     def on_mount(self) -> None:
         """Start the animation timers and show the saved buddy."""
+        # A screen pushed as the app exits may mount after its children were pruned.
+        if not composed_live(self):
+            return
         self._timer = self.set_interval(_IDLE_TICK_SECONDS, self._on_tick)
         self._shiny_timer = self.set_interval(1 / SHINY_FPS, self._animate_shiny)
         self.set_interval(_RELOAD_SECONDS, self._reload_if_shown)
@@ -180,7 +184,10 @@ class BuddyPanel(Widget):
 
     def reload(self) -> None:
         """Show the buddy as it is saved now. An unchanged buddy redraws nothing."""
-        self.buddy = current_buddy()
+        # A count or reply can finish after Textual starts removing the
+        # children, while is_mounted is still true.
+        if composed_live(self):
+            self.buddy = current_buddy()
 
     def on_show(self) -> None:
         self._composited = True
@@ -211,12 +218,12 @@ class BuddyPanel(Widget):
 
     def refresh_localization(self) -> None:
         """Retranslate the visible empty, level, and interaction status chrome."""
-        if self.is_mounted:
+        if self.is_mounted and composed_live(self):
             self._show(".buddy-empty", Text(self._render_message(_BUDDY_EMPTY.bind())))
             self._redraw()
 
     def watch_buddy(self, _buddy: Buddy | None) -> None:
-        if self.is_mounted:
+        if self.is_mounted and composed_live(self):
             self._redraw()
             self._sync_timers()
 
@@ -252,6 +259,8 @@ class BuddyPanel(Widget):
 
     def _on_tick(self) -> None:
         """Advance the idle animation, and end a petting burst that has run its course."""
+        if not composed_live(self):
+            return
         self._tick_count += 1
         if self.is_petting and monotonic() - self._pet_at >= _PETTING_SECONDS:
             self.is_petting = False
@@ -270,7 +279,7 @@ class BuddyPanel(Widget):
     def _render_sprite(self) -> None:
         """Render the current sprite frame."""
         buddy = self.buddy
-        if buddy is None:
+        if buddy is None or not composed_live(self):
             return
         sprite = self.query_one("#buddy-sprite", Static)
         if not is_widget_shown_on_active_screen(sprite):
@@ -335,6 +344,8 @@ class BuddyPanel(Widget):
 
     def pet(self) -> None:
         """Pet the buddy: play the burst, ask for an answer unless muted, and count it off the event loop."""
+        if not composed_live(self):
+            return
         buddy = current_buddy()
         if buddy is None:
             self.buddy = None

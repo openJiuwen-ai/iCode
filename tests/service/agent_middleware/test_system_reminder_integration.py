@@ -55,6 +55,7 @@ from chrys.foundation.events.types import (
     SessionRestore,
     SessionRestored,
     SessionSaved,
+    SettingsReload,
     UsageUpdate,
     UserInject,
     UserInjectResult,
@@ -72,6 +73,7 @@ from chrys.service.profiles.agents.schema import (
     AgentProfile,
     ApprovalConfig,
     CompactionConfig,
+    MemoryConfig,
     SkillConfig,
     SkillsConfig,
     ToolsConfig,
@@ -1129,6 +1131,136 @@ def _catalog_carriers(texts_by_opener: dict[str, list[str]]) -> list[str]:
     return [opener for opener, texts in texts_by_opener.items() for text in texts[1:] if "<available_skills>" in text]
 
 
+@pytest.mark.parametrize("fork", [False, True], ids=["original", "fork"])
+@pytest.mark.parametrize("changed", [False, True], ids=["unchanged", "changed"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_memory_reloads_as_one_snapshot_and_its_history_replays(
+    tmp_path: Path, agent_engine, monkeypatch: pytest.MonkeyPatch, fork: bool, changed: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    memory_file = tmp_path / "AGENTS.md"
+    reference = tmp_path / "reference.txt"
+    captured = _install_client(monkeypatch, MockResponse(text="ok"))
+    bus = EventBus()
+    store = JsonFileStateStore(tmp_path / "sessions")
+    registry = AgentProfileRegistry()
+    profile = _review_skill_profile()
+    profile.memory = MemoryConfig(files=["AGENTS.md", "reference.txt"])
+    registry.register(profile)
+    engine = agent_engine(bus, settings=Settings(), state_store=store, agent_registry=registry)
+    await engine.start(profile)
+
+    async def send(text: str) -> tuple[MockChatClient, int]:
+        client = captured[-1]
+        index = client.call_count
+        await bus.publish(UserMessage(text=text))
+        await await_run_task_chain(engine, turn_state=engine.turns.turn_state)
+        return client, index
+
+    def is_memory(text: str) -> bool:
+        return "# Auto-loaded memory" in text or "Previously provided memory files no longer apply." in text
+
+    def snapshot(rule: str, *, replace: bool) -> str:
+        notice = "These memory files replace all previously provided memory files.\n\n" if replace else ""
+        return _wrap(
+            f"{notice}# Auto-loaded memory\n\n"
+            "The following files were auto-loaded as reference context for the current task.\n"
+            "Relative paths are resolved from the workspace working directory.\n"
+            f"\n## File: AGENTS.md\n\n{rule}\n"
+            "\n## File: reference.txt\n\nStable reference\n"
+        )
+
+    instructions = engine.turns._gate.system_prompt()
+    for i, (version, action) in enumerate(
+        [
+            (None, None),
+            ("A", "initial"),
+            ("A", None),
+            ("B", "replace"),
+            ("B", None),
+            ("A", "replace"),
+            (None, "clear"),
+            (None, None),
+            ("A", "initial"),
+        ]
+    ):
+        if version is None:
+            memory_file.unlink(missing_ok=True)
+            reference.unlink(missing_ok=True)
+        else:
+            memory_file.write_text(f"Rule {version}", encoding="utf-8")
+            reference.write_text("Stable reference", encoding="utf-8")
+        await bus.publish(SettingsReload(manual=True, session_id=engine.session.session_id), raise_handler_errors=True)
+        client, call = await send(f"turn {i}")
+        assert client.call_history[call][1]["instructions"] == instructions
+        review = engine.turns._gate.system_prompt()
+        if version is None:
+            assert review == instructions
+        else:
+            assert review.startswith(instructions + "\n")
+            assert review.count("\n# Auto-loaded memory\n") == 1
+            assert f"Rule {version}" in review
+            assert "Stable reference" in review
+        delivered = [text for text in _llm_saw_user_contents(client, call)[1:] if is_memory(text)]
+        if action is None:
+            assert delivered == []
+        elif action == "clear":
+            assert delivered == [_wrap("Previously provided memory files no longer apply.")]
+        else:
+            assert delivered == [snapshot(f"Rule {version}", replace=action == "replace")]
+
+    history = _user_texts_by_opener(client, call)
+    assert sum(is_memory(text) for texts in history.values() for text in texts) == 2
+    assert (
+        sum(text == _wrap("Memory files were replaced at this point.") for texts in history.values() for text in texts)
+        == 2
+    )
+    assert [message.text for message in _user_messages(engine)] == [f"turn {i}" for i in range(9)]
+    session_id = engine.session.session_id
+    await engine.shutdown()
+    if fork:
+        session_id = await asyncio.to_thread(store.fork_session, session_id)
+
+    commands = (
+        'uv run icode run "<prompt>" -a Code\n'
+        "printf 'A&B' && echo ok > out.txt\n"
+        "left < right && right > 0\n"
+        "&lt;/file&gt; </file> &amp; && <system-reminder>\n"
+    )
+    if changed:
+        await asyncio.to_thread(memory_file.write_text, commands, encoding="utf-8", newline="")
+
+    bus2 = EventBus()
+    restored = agent_engine(bus2, settings=Settings(), state_store=store, agent_registry=registry)
+    await restored.start(profile)
+    command = SessionRestore(session_id=session_id)
+    await bus2.publish(command, raise_handler_errors=True)
+    assert command.result is not None and command.result.error is None
+    await bus2.publish(UserMessage(text="after restore"))
+    await await_run_task_chain(restored, turn_state=restored.turns.turn_state)
+    after_restore = _user_texts_by_opener(captured[-1], 0)
+    if changed:
+        assert {key: after_restore[key] for key in history if key != "turn 8"} == {
+            key: value for key, value in history.items() if key != "turn 8"
+        }
+        assert not any(is_memory(text) for text in after_restore["turn 8"])
+    else:
+        assert {key: after_restore[key] for key in history} == history
+    delivered = [text for text in after_restore["after restore"] if is_memory(text)]
+    if changed:
+        (block,) = delivered
+        assert block == snapshot(commands, replace=True)
+        assert commands.replace("<system-reminder>", "&lt;system-reminder&gt;") in block
+    else:
+        assert delivered == []
+
+    await bus2.publish(UserMessage(text="next turn"))
+    await await_run_task_chain(restored, turn_state=restored.turns.turn_state)
+    following = _user_texts_by_opener(captured[-1], 1)
+    assert following["after restore"] == after_restore["after restore"]
+    assert not any(is_memory(text) for text in following["next turn"])
+
+
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_earlier_openers_reach_later_turns_byte_identical_and_survive_restore(
     tmp_path: Path, agent_engine, monkeypatch: pytest.MonkeyPatch
@@ -1394,10 +1526,12 @@ async def test_retry_after_restore_replays_the_failed_opener_as_it_was_sent(
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_compress_context_fold_resends_the_skill_catalog(
+async def test_compress_context_fold_resends_skill_and_memory_catalogs(
     tmp_path: Path, agent_engine, monkeypatch: pytest.MonkeyPatch
 ):
-    """The catalog rides its first carrier until a fold takes it out of view, then moves once."""
+    """The catalogs ride their first carrier until the fold, then move together."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "AGENTS.md").write_text("Keep this workspace rule.", encoding="utf-8")
     fake_platform = type("P", (), {"config_dir": tmp_path / "chrys-config"})()
     monkeypatch.setattr("chrys.foundation.platform.get_platform", lambda: fake_platform)
     monkeypatch.setattr("chrys.service.skills.adapter.user_agents_dir", lambda: tmp_path / "agents-root")
@@ -1413,7 +1547,9 @@ async def test_compress_context_fold_resends_the_skill_catalog(
     events: list[object] = []
     await _subscribe_all(bus, events, SessionReady, InvocationMessage, UsageUpdate)
     engine = agent_engine(bus, settings=Settings())
-    await engine.start(_review_skill_profile())
+    profile = _review_skill_profile()
+    profile.memory = MemoryConfig(files=["AGENTS.md"])
+    await engine.start(profile)
 
     for text in ("t1", "t2", "t3", "t4"):
         await bus.publish(UserMessage(text=text))
@@ -1431,6 +1567,13 @@ async def test_compress_context_fold_resends_the_skill_catalog(
     next_turn = _user_texts_by_opener(client, 4, visible_only=True)
     assert _catalog_carriers(next_turn) == ["t3"]
     assert next_turn["t3"] == after_fold["t3"]
+    memory = "## File: AGENTS.md\n\nKeep this workspace rule.\n"
+    assert memory in "\n".join(_user_texts_by_opener(client, 0)["t1"])
+    assert memory in "\n".join(after_fold["t3"])
+    assert "Keep this workspace rule." not in client.call_history[0][1]["instructions"]
+    instructions = client.call_history[0][1]["instructions"]
+    assert instructions.index("## System reminders") < instructions.index("## Memory")
+    assert instructions.index("## Memory") < instructions.index("## Context self-management")
     _assert_all_state_messages_clean(engine)
 
 

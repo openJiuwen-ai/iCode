@@ -91,6 +91,11 @@ _ROWS: dict[str, tuple[tuple[str, str, dict[str, Any], str], str, str]] = {
         "搜索 TODO",
     ),
     "glob": (("glob", KIND_SEARCH, {"pattern": "**/*.py"}, ""), "Found files matching **/*.py", "查找文件 **/*.py"),
+    "delete": (
+        ("delete_session_tmp", KIND_FILESYSTEM_WRITE, {"path": _INSIDE}, ""),
+        f"Deleted {_RELATIVE}",
+        f"删除 {_RELATIVE}",
+    ),
     "edit": (("edit_file", KIND_FILESYSTEM_WRITE, {"path": _INSIDE}, ""), f"Edited {_RELATIVE}", f"编辑 {_RELATIVE}"),
     "write": (("write_file", KIND_FILESYSTEM_WRITE, {"path": "out.txt"}, ""), "Wrote out.txt", "写入 out.txt"),
     # Another agent's delete, titled as it likes, reads as the counts read it.

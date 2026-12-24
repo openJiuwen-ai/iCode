@@ -22,6 +22,9 @@ from chrys.foundation.tool_result_metadata import (
 )
 from chrys.kernel._serialization import make_json_safe
 
+INVALID_TOOL_OUTPUT_KEY = "_chrys_invalid_tool_output"
+"""Marks a host validation failure whose retry advice must survive result hooks."""
+
 tool_result_metadata: ContextVar[dict[str, object] | None] = ContextVar("tool_result_metadata", default=None)
 """Mutable metadata buffer set by tool event middleware for the active tool call."""
 

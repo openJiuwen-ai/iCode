@@ -352,6 +352,17 @@ def test_a_mistyped_model_lists_the_model_profiles_here(project: Path, validate:
     assert lines[-1] == "FAIL wf (file): 1 error"
 
 
+def test_mistyped_model_lists_the_workdir_plugin_model(tmp_path: Path, project: Path, validate: Validate) -> None:
+    from tests.orchestration.workflows._hosting import install_workflow_model
+
+    install_workflow_model(tmp_path, project)
+    source = BUILDER + "wf = WorkflowBuilder('t')\na = wf.agent('a', profile='Code', model='typo')\n"
+    _plant(project / "wf.py", source + "wf.start(a)\nwf.output(a)\nworkflow = wf.build()\n")
+    code, out = validate("wf.py")
+    assert code == 1
+    assert "help: model= takes one of the model profiles here: acme/kit:model/local" in out
+
+
 def test_warnings_leave_the_workflow_passing(project: Path, validate: Validate) -> None:
     global_entry = _plant(get_platform().config_dir / "workflows" / "loop.py", CONDITIONAL_LOOP_WORKFLOW)
     _plant(project / ".chrys" / "workflows" / "loop.py", CHAIN)
@@ -420,6 +431,67 @@ def test_exit_codes_for_usage_interrupts_and_internal_errors(
     monkeypatch.setattr(workflow_cli, "validate_workflow_path", interrupted)
     assert workflow_cli.main(["validate", "chain.py"]) == workflow_cli.EXIT_INTERRUPTED
     assert "Interrupted" in capsys.readouterr().err
+
+
+def test_validate_rejects_acp_agent_with_loop_context_mode_and_accepts_valid_modes(
+    project: Path, validate: Validate
+) -> None:
+    config_dir = get_platform().config_dir
+    _plant(
+        config_dir / "agents" / "ExtAcp.yaml",
+        "name: ExtAcp\ninstructions: External.\nsub_agent_only: true\nacp:\n  command: acp-agent\n",
+    )
+    _plant(config_dir / "models" / "main.yaml", "id: main\nname: Main\nprovider: mock\nmodel_id: m\n")
+
+    acp_loop_src = (
+        BUILDER
+        + "wf = WorkflowBuilder('t')\n"
+        + "def body(scope):\n"
+        + "    node = scope.agent('coder', profile='ExtAcp', context_mode='loop')\n"
+        + "    return node, node\n"
+        + "loop = wf.loop('L', body=body, until=lambda v: True, max_iterations=2)\n"
+        + "wf.start(loop)\n"
+        + "wf.output(loop)\n"
+        + "workflow = wf.build()\n"
+    )
+    acp_loop_file = _plant(project / "acp_loop.py", acp_loop_src)
+    code, report = _json(validate, "acp_loop.py")
+    assert code == 1
+    assert report["status"] == "fail"
+    assert _codes(report) == [("acp_context_continuation_unsupported", str(acp_loop_file), 4)]
+    diag = report["diagnostics"][0]
+    assert diag["stage"] == "bindings"
+    assert diag["node"] == "coder"
+    assert "context_mode='loop'" in diag["hint"]
+
+    text_code, text_out = validate("acp_loop.py")
+    assert text_code == 1
+    assert "acp_loop.py:4:" in text_out
+    assert "help: remove context_mode='loop' or use a non-ACP agent profile" in text_out
+
+    acp_isolated_src = acp_loop_src.replace("context_mode='loop'", "context_mode='isolated'")
+    _plant(project / "acp_isolated.py", acp_isolated_src)
+    code, report = _json(validate, "acp_isolated.py")
+    assert (code, report["status"]) == (0, "pass")
+
+    kernel_loop_src = acp_loop_src.replace("profile='ExtAcp'", "profile='Code', model='main'")
+    _plant(project / "kernel_loop.py", kernel_loop_src)
+    code, report = _json(validate, "kernel_loop.py")
+    assert (code, report["status"]) == (0, "pass")
+
+    top_level_src = (
+        BUILDER
+        + "wf = WorkflowBuilder('t')\n"
+        + "a = wf.agent('top', profile='Code', model='main', context_mode='loop')\n"
+        + "wf.start(a)\n"
+        + "wf.output(a)\n"
+        + "workflow = wf.build()\n"
+    )
+    _plant(project / "top_loop.py", top_level_src)
+    code, report = _json(validate, "top_loop.py")
+    assert code == 1
+    assert report["diagnostics"][0]["stage"] == "load"
+    assert "inside a loop body" in report["diagnostics"][0]["message"]
 
 
 def test_unreadable_parent_reports_a_listing_error(

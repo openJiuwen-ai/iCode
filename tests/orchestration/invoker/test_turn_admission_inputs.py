@@ -12,6 +12,7 @@ from unittest.mock import create_autospec
 import pytest
 
 from chrys.foundation.events.types import UserMessage, UserRetry
+from chrys.foundation.models.approval_evidence import read_message_source
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.trajectory.metadata import read_analytics_item_id
 from chrys.orchestration.engine.run.turn_state import CurrentTurnInput
@@ -75,6 +76,7 @@ async def test_successful_guidance_retry_keeps_only_provider_persisted_note(
         for messages in (engine_services(engine).history.messages, loaded["messages"]):
             users = [m for m in messages if m.role == "user"]
             assert [m.text for m in users] == ["work", guidance]
+            assert read_message_source(users[1].additional_properties) == "human_user"
             assert read_analytics_item_id(users[1].additional_properties) == note_id
             assert users[1].additional_properties[HistoryMarkerKind.INJECTED_KEY] is True
             assert users[1].additional_properties[MESSAGE_CREATED_AT_KEY] == guidance_time
@@ -124,7 +126,13 @@ async def test_entrance_validate_rejection_keeps_retry_input(
                 yield request
 
         monkeypatch.setattr(inputs, "retry_request", observe_retry)
-        validate = create_autospec(backend.validate, side_effect=UnsupportedRequest("admission denied"))
+        snapshots = []
+
+        def reject(request):
+            snapshots.append(engine.writer.build_recovery_snapshot())
+            raise UnsupportedRequest("admission denied")
+
+        validate = create_autospec(backend.validate, side_effect=reject)
         monkeypatch.setattr(backend, "validate", validate)
         # The operation binds successfully: this rejection is independent of
         # the promotion-to-bind failure tested in test_turn_binding_failure.
@@ -163,6 +171,13 @@ async def test_entrance_validate_rejection_keeps_retry_input(
         validate.assert_called_once()
         continuation.assert_called_once_with([])
         assert retry_inputs == []
+        if guidance:
+            [snapshot] = snapshots
+            assert snapshot is not None
+            [note] = [m for m in snapshot["messages"] if m.role == "user" and m.text == guidance]
+            assert read_message_source(note.additional_properties) == "human_user"
+            assert read_analytics_item_id(note.additional_properties) == opening_ids[0]
+            assert HistoryMarkerKind.SYSTEM_REMINDERS_KEY not in note.additional_properties
 
         loaded = await JsonFileStateStore(tmp_path / "sessions").load_session(engine.session_id)
         assert loaded is not None
@@ -176,6 +191,7 @@ async def test_entrance_validate_rejection_keeps_retry_input(
             if guidance:
                 assert len(opening_ids) == 1 and opening_ids[0] is not None
                 note = users[1]
+                assert read_message_source(note.additional_properties) == "human_user"
                 assert note.additional_properties[HistoryMarkerKind.INJECTED_KEY] is True
                 assert note.additional_properties[MESSAGE_CREATED_AT_KEY] == guidance_time
                 assert read_analytics_item_id(note.additional_properties) == opening_ids[0]
@@ -257,6 +273,7 @@ async def test_backend_validate_rejection_keeps_retry_input(
             assert not users[0].additional_properties.get(HistoryMarkerKind.INJECTED_KEY)
             if guidance:
                 note = users[1]
+                assert read_message_source(note.additional_properties) == "human_user"
                 assert note.additional_properties[HistoryMarkerKind.INJECTED_KEY] is True
                 assert note.additional_properties[MESSAGE_CREATED_AT_KEY] == guidance_time
                 assert read_analytics_item_id(note.additional_properties) == read_analytics_item_id(
