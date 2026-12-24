@@ -1163,6 +1163,12 @@ msgstr "选择器加载后对话已更改，撤回已取消。"
 msgid "rollback.detection_incomplete"
 msgstr "未能检测到撤回轮次中的全部文件变更。"
 
+#. English: auto-memory files are kept across sessions
+#. chrys-meta={"fingerprint":"f8f0f1ce97edbb7ec8ab94ce1f0d621e26e85be379115dccfbb56eda59caed15","multiline":false,"placeholders":[]}
+#: src/chrys/service/mutations/types.py
+msgid "rollback.exclusion.auto_memory"
+msgstr "自动记忆文件跨会话保留"
+
 #. English: over backup limit, partial scan/revert
 #. chrys-meta={"fingerprint":"2f5f524c2a0c8b0734401d484b264f82ff91d3f23d8f1268a8ad1407e0ce801e","multiline":false,"placeholders":[]}
 #: src/chrys/service/mutations/types.py
@@ -1708,6 +1714,12 @@ msgstr "CHRYS_MAX_TRANSIENT_RETRIES={value} 超过上限 {limit}，已限制为 
 #: src/chrys/app/cli/headless.py
 msgid "settings.max_transient_retries_invalid"
 msgstr "已忽略无效的 CHRYS_MAX_TRANSIENT_RETRIES={raw}；应为非负整数，将使用前端默认值。"
+
+#. English: Auto memory
+#. chrys-meta={"fingerprint":"9166827e877a26fd4eb79169d4fd14e436c15bf1d31780775726822f442f7ac0","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.memory.enabled.label"
+msgstr "自动记忆"
 
 #. English: Active model profile
 #. chrys-meta={"fingerprint":"1fa94dedf5f593c4f5b9d72de45505809a093ee822d1cd987a4ae11d4865daf5","multiline":false,"placeholders":[]}
@@ -13449,6 +13461,13 @@ msgstr "留空 = 前端默认值（{default}）；0 = 从不重试；最多 {max
 msgid "tui.settings.hint.log.raw_http_capture"
 msgstr "将模型的原始 HTTP 请求和响应以明文写入 <session>/llm_raw_http.jsonl，包括提示词、模型输出，以及 URL、自定义请求头或请求体中的凭据。"
 
+#. English: Off by default. Lets the agent remember your preferences and
+#. project notes across sessions.
+#. chrys-meta={"fingerprint":"29e7b4c86073a311a8a0303ad5388b3a6dd3fabeda2b773d64b71eacc5c6ed39","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.hint.memory.enabled"
+msgstr "默认关闭。允许智能体跨会话记住你的个人偏好和项目经验。"
+
 #. English: Model that judges tool approvals in auto mode.
 #. chrys-meta={"fingerprint":"0aed872b52f4930ab2a4b8e8b87e66cb9a4316af94931942784af1fbe4e3d77e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
@@ -13944,6 +13963,12 @@ msgstr "LLM"
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.section.location"
 msgstr "位置"
+
+#. English: Memory
+#. chrys-meta={"fingerprint":"5d78de5f287ee81483b01dfb8ed998210c8f230f9980449295f2c8139501fbed","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.section.memory"
+msgstr "记忆"
 
 #. English: Model roles
 #. chrys-meta={"fingerprint":"766564a0fb65514b603050919540fdbbbecdfa60b3958c8510bad234db92027a","multiline":false,"placeholders":[]}

@@ -690,6 +690,7 @@
         ["awaitable", "await _progress(AGENT_LOAD_PHASE_SKILLS, 'Skills loaded', current=len(skill_names), total=len(skill_names), status=AGENT_LOAD_STATUS_DONE)", "unresolved"],
         ["awaitable", "await bus.publish(memory_truncated_warning(memory_content, session_id=session_id))", "unresolved"],
         ["awaitable", "await _progress(AGENT_LOAD_PHASE_AGENT, 'Finalizing agent', status=AGENT_LOAD_STATUS_RUNNING)", "unresolved"],
+        ["wrapper", "await prepare_auto_memory(settings, host_eligible=auto_memory_host and acp_depth == 0 and (not guard.confined()), cwd=runtime.cwd, has_read_tool=has_auto_memory_read, has_write_tool=has_auto_memory_write, read_only_requested=auto_memory_read_only, max_context_tokens=active_profile.max_context_tokens, static_memory_text=memory_content.text, workspace_folders=tuple(runtime.workspace_folders), working_dirs=tuple((directory.path for directory in runtime.working_dirs)))", "unresolved", "chrys.service.context.auto_memory.prepare_auto_memory"],
         ["awaitable", "await agent.__aenter__()", "unresolved"],
         ["awaitable", "await prepared.own_or_release(partial(agent.__aexit__, None, None, None))", "unresolved"],
         ["wrapper", "await create_approval(conversation, ApprovalInputs(reuse=ApprovalReuseBinding(runtime, tools, session_id=session_id, workspace_id=workspace.id if workspace else None, managed_history=lambda: bool(session.state.get('chrys_history', {}).get(MANAGED_PLUGIN_HISTORY_KEY))) if session_id or runtime.session_id else None, approval_policy=approval_policy, event_bus=bus, session_id=session_id, tool_kinds=tool_kinds, caller_name=profile.display_name or profile.name, workspace_roots=workspace_roots, approval_mode=approval_mode, allow_git_writes=allow_git_writes, approval_judge=approval_judge, approval_log_dir=approval_log_dir, workspace_cwd=runtime.cwd, dev_mode=settings.dev_mode, hook_manager=hook_manager, profile_name=profile.name, session_archive_read_roots=[effective_session_dir / COMPACTIONS_DIR_NAME] if effective_session_dir else None, turn_context=turn_context, extension_hooks=extensions.tool_hooks, ask_user_registry=session.ask_user_evidence))", "unresolved", "chrys.orchestration.invoker.runtime.create_approval"]
@@ -723,7 +724,7 @@
         ["wrapper", "await run_abandonable('icode-plugin-profiles', prepare_profiles, primary_cwd, profile, agent_registry, model_registry, staged.loaded.settings, require_plugin_state=require_plugin_state or target.restore_requires_plugin_state)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["wrapper", "await run_abandonable('icode-plugin-prepare', verify_managed_admission, get_platform().config_dir, primary_cwd, skill_pins=None, shortcut_pin=None, admission=plugin_admission)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["wrapper", "await prepare_extensions(plugin_catalog.selected_extensions(plugin_admission.selection), str(primary_cwd))", "unresolved", "chrys.service.plugins.managed_extensions.prepare_extensions"],
-        ["awaitable", "await build_agent_fn(profile=profile, settings=staged.loaded.settings, model_registry=model_registry, workspace=runtime_workspace, missing_working_dirs=staged.workspace_plan.missing_working_dirs, workspace_folders=staged.workspace_plan.workspace_folders, session_id=target.session_id, bus=bus, agent_registry=agent_registry, injection=injection, batch_counter=batch_counter, on_intermediate=_on_intermediate, on_usage=usage_publisher.publish_usage, on_sub_agent_usage=usage_publisher.accumulate_invocation_usage, on_side_call_usage=usage_publisher.accumulate_side_call_usage, drain_parent_usage_publishes=usage_publisher.drain, on_compaction=usage_publisher.publish_compaction, on_pre_compact=fire_pre_compact, on_compress=usage_publisher.publish_compress, on_load_progress=publish_load_progress, mutation_tracker=mutation_tracker, mutation_coordinator=staged.mutation_coordinator, todo_tracker=todo_tracker, file_change_provider=workspace_change_tracker.take_pending_notice, approval_mode=session.approval_mode, allow_git_writes=allow_git_writes, approval_judge=approval_judge, session_dir=session_dir, mcp_cache=mcp_cache, hook_manager=staged.hook_manager, spill_quota=target.spill_quota, background_tasks=target.background_tasks, persist_recovery_now=checkpoints.persist_now, turn_context=turn_context, allow_user_interaction=allow_user_interaction, shows_answer_text=session.surface is not SessionSurface.CLI, include_managed_skills=session.surface in (SessionSurface.CLI, SessionSurface.TUI), sub_agent_shows_answer_text=session.surface not in (SessionSurface.CLI, SessionSurface.ACP), pause_failed_sub_agents=session.pause_failed_sub_agents)", "unresolved"],
+        ["awaitable", "await build_agent_fn(profile=profile, settings=staged.loaded.settings, model_registry=model_registry, workspace=runtime_workspace, missing_working_dirs=staged.workspace_plan.missing_working_dirs, workspace_folders=staged.workspace_plan.workspace_folders, session_id=target.session_id, bus=bus, agent_registry=agent_registry, injection=injection, batch_counter=batch_counter, on_intermediate=_on_intermediate, on_usage=usage_publisher.publish_usage, on_sub_agent_usage=usage_publisher.accumulate_invocation_usage, on_side_call_usage=usage_publisher.accumulate_side_call_usage, drain_parent_usage_publishes=usage_publisher.drain, on_compaction=usage_publisher.publish_compaction, on_pre_compact=fire_pre_compact, on_compress=usage_publisher.publish_compress, on_load_progress=publish_load_progress, mutation_tracker=mutation_tracker, mutation_coordinator=staged.mutation_coordinator, todo_tracker=todo_tracker, file_change_provider=workspace_change_tracker.take_pending_notice, approval_mode=session.approval_mode, allow_git_writes=allow_git_writes, approval_judge=approval_judge, session_dir=session_dir, mcp_cache=mcp_cache, hook_manager=staged.hook_manager, spill_quota=target.spill_quota, background_tasks=target.background_tasks, persist_recovery_now=checkpoints.persist_now, turn_context=turn_context, allow_user_interaction=allow_user_interaction, auto_memory_host=auto_memory_host, auto_memory_read_only=session.surface is SessionSurface.CLI, shows_answer_text=session.surface is not SessionSurface.CLI, include_managed_skills=session.surface in (SessionSurface.CLI, SessionSurface.TUI), sub_agent_shows_answer_text=session.surface not in (SessionSurface.CLI, SessionSurface.ACP), pause_failed_sub_agents=session.pause_failed_sub_agents)", "unresolved"],
         ["wrapper", "await run_abandonable('icode-workspace-folders', (staged.restore_tracker or workspace_change_tracker).resolve_retarget, runtime_workspace, resolve_scope=resolve_scope, freeze_baseline=bool(runtime_workspace.id or target.workspace_id or staged.workspace_transaction or (staged.restore_tracker is not None)))", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["wrapper", "await run_abandonable('icode-plugin-install', verify_managed_admission, result.runtime.platform.config_dir, result.runtime.cwd, skill_pins=None, shortcut_pin=None, admission=plugin_admission)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
         ["wrapper", "await _close_coordinator(staged.mutation_coordinator, reason='failed build')", "unresolved", "chrys.orchestration.engine.build.construction._close_coordinator"],
@@ -952,7 +953,7 @@
         ["awaitable", "await self._bus.publish(AgentLoadStarted(operation=operation, to_profile=profile.name, to_display_name=profile.display_name or profile.name, session_id=session_id))", "unresolved"]
       ],
       "AgentLoader.build": [
-        ["wrapper", "await construction.build_agent(self._profile_with_mcp_overlay(profile), staged=staged, preserved_history=preserved_history, build_agent_fn=self._build_agent_fn, require_plugin_state=staged.restore_session is None and self._current.has_plugin_bindings(), session=self._session, persistence=self._persistence, bus=self._bus, agent_registry=profiles.agents if profiles is not None else self._agent_registry, model_registry=profiles.models if profiles is not None else self._model_registry, workspace_change_tracker=self._workspace_change_tracker, turn_state=self._turn_state, turn_context=self._turn_context, mcp_cache=self._mcp_cache, allow_user_interaction=self._allow_user_interaction, allow_git_writes=self._allow_git_writes, checkpoints=self._checkpoints, usage_publisher=self._usage_publisher, fire_pre_compact=self._hooks.fire_pre_compact, publish_load_progress=progress, hold_injection_notification=self.hold_injection_notification)", "unresolved", "chrys.orchestration.engine.build.construction.build_agent"]
+        ["wrapper", "await construction.build_agent(self._profile_with_mcp_overlay(profile), staged=staged, preserved_history=preserved_history, build_agent_fn=self._build_agent_fn, require_plugin_state=staged.restore_session is None and self._current.has_plugin_bindings(), session=self._session, persistence=self._persistence, bus=self._bus, agent_registry=profiles.agents if profiles is not None else self._agent_registry, model_registry=profiles.models if profiles is not None else self._model_registry, workspace_change_tracker=self._workspace_change_tracker, turn_state=self._turn_state, turn_context=self._turn_context, mcp_cache=self._mcp_cache, allow_user_interaction=self._allow_user_interaction, allow_git_writes=self._allow_git_writes, auto_memory_host=self._auto_memory_host, checkpoints=self._checkpoints, usage_publisher=self._usage_publisher, fire_pre_compact=self._hooks.fire_pre_compact, publish_load_progress=progress, hold_injection_notification=self.hold_injection_notification)", "unresolved", "chrys.orchestration.engine.build.construction.build_agent"]
       ],
       "AgentLoader.build_hook_manager": [
         ["awaitable", "await SessionHookFactory(self._bus, confirmations=self._hook_confirmations)(workdir=workdir, workdir_hooks_enabled=workdir_hooks_enabled, session_id=resolved_session_id)", "unresolved"]
@@ -1041,7 +1042,9 @@
         ["thread_pool", "await loop.run_in_executor(None, lambda: coordinator.reclassify(tracker, force=True, fallback_root=workspace_cwd))", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, tracker.get_rollback_plan_for_turns, rollback_turn_ids)", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, lambda: coordinator.augment_rollback_plan(tracker, plan, scope_paths=[workspace_cwd], fallback_root=workspace_cwd))", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, lambda: confirmed_plan.for_confirmation(only_paths, event.recovery_only, before_peer_check=local_plan))", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, tracker.prepare_rollback, plan, only_paths)", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, _prepare_selection_work, plan, only_paths)", "unresolved"],
         ["wrapper", "await _stage_recovery(store, recovery_group, blob_contents, result, pending)", "unresolved", "chrys.orchestration.engine.rollback._stage_recovery"],
         ["wrapper", "await _stage_recovery(store, swap_group, blob_contents, result, pending)", "unresolved", "chrys.orchestration.engine.rollback._stage_recovery"],
         ["thread_pool", "await asyncio.to_thread(tracker.projected_restores, plan, only_paths, blob_contents)", "rollback-boundary-work"],
@@ -4825,6 +4828,50 @@
       ],
       "refresh": [
         ["wrapper", "await _fetch(handle)", "unresolved", "chrys.service.command_credentials._fetch"]
+      ]
+    },
+    "chrys.service.context.auto_memory": {
+      "_bounded_results": [
+        ["timeout", "async with asyncio.timeout(timeout)", "unresolved"],
+        ["awaitable", "await run_all()", "unresolved"]
+      ],
+      "_bounded_results.run": [
+        ["sync_primitive", "async with semaphore", "unresolved"],
+        ["awaitable", "await worker(item)", "unresolved"]
+      ],
+      "_bounded_results.run_all": [
+        ["async_context", "async with asyncio.TaskGroup()", "unresolved"]
+      ],
+      "_discover_directory_scope": [
+        ["wrapper", "await run_abandonable('icode-auto-memory-dir', _resolve_directory_scope, str(abs_cwd), allow_git_entry=allow_git_entry)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"]
+      ],
+      "_discover_workspace_scope": [
+        ["timeout", "async with asyncio.timeout(GIT_TIMEOUT_SECONDS)", "unresolved"],
+        ["async_context", "async with managed_subprocess('git', '-C', str(abs_cwd), 'rev-parse', '--is-inside-work-tree', '--git-common-dir', stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env, **windows_hidden_subprocess_kwargs())", "unresolved"],
+        ["subprocess", "await proc.communicate()", "unresolved"],
+        ["wrapper", "await _discover_directory_scope(abs_cwd, allow_git_entry=False)", "unresolved", "chrys.service.context.auto_memory._discover_directory_scope"],
+        ["wrapper", "await run_abandonable('icode-auto-memory-git-dir', _parse_common_dir, stdout, abs_cwd, windows=get_platform().is_windows)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"],
+        ["wrapper", "await _discover_directory_scope(abs_cwd, allow_git_entry=False)", "unresolved", "chrys.service.context.auto_memory._discover_directory_scope"]
+      ],
+      "_discover_workspace_scopes": [
+        ["wrapper", "await _bounded_results(candidates, probe, limit=MAX_CONCURRENT_PROBES, timeout=GIT_TIMEOUT_SECONDS)", "unresolved", "chrys.service.context.auto_memory._bounded_results"]
+      ],
+      "_discover_workspace_scopes.probe": [
+        ["wrapper", "await _discover_workspace_scope(candidate.path)", "unresolved", "chrys.service.context.auto_memory._discover_workspace_scope"]
+      ],
+      "_read_layer": [
+        ["timeout", "async with asyncio.timeout(READ_TIMEOUT_SECONDS)", "unresolved"],
+        ["wrapper", "await run_abandonable(f'icode-auto-memory-{scope}', _read_memory_index_sync, index_path)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"]
+      ],
+      "_read_layers_limited": [
+        ["wrapper", "await _bounded_results(requests, read, limit=MAX_CONCURRENT_LAYER_READS, timeout=READ_TIMEOUT_SECONDS)", "unresolved", "chrys.service.context.auto_memory._bounded_results"]
+      ],
+      "_read_layers_limited.read": [
+        ["wrapper", "await _read_layer(request.scope, request.index_path, key=request.key, scope_id=request.scope_id, role=request.role, folders=request.folders)", "unresolved", "chrys.service.context.auto_memory._read_layer"]
+      ],
+      "prepare_auto_memory": [
+        ["wrapper", "await _discover_workspace_scopes(candidates)", "unresolved", "chrys.service.context.auto_memory._discover_workspace_scopes"],
+        ["wrapper", "await _read_layers_limited(requests)", "unresolved", "chrys.service.context.auto_memory._read_layers_limited"]
       ]
     },
     "chrys.service.context.compaction.breaker": {

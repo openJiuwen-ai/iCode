@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from chrys.foundation.events.types import (
@@ -24,6 +25,7 @@ from chrys.foundation.tool_kinds import KIND_SHELL, KIND_SUB_AGENT, KIND_WEB_FET
 from chrys.foundation.tool_result_metadata import (
     HOOK_RESULT_PENDING_KEY,
     tool_payload_observation,
+    tool_result_metadata_failure_state,
 )
 from chrys.foundation.trajectory.context import bind_tool_operation, reset_tool_operation
 from chrys.foundation.trajectory.event_types import ToolOutcome
@@ -52,6 +54,7 @@ from chrys.service.agent_middleware.events.hook_dispatch import (
     tool_may_have_run,
 )
 from chrys.service.agent_middleware.events.intermediate_text import ResponseBatchCounter
+from chrys.service.agent_middleware.events.rejection_metadata import rejection_source
 from chrys.service.agent_middleware.events.tool_error_text import tool_card_error_text
 from chrys.service.agent_middleware.events.tool_settlement import (
     abort_unexecuted_mutations,
@@ -77,7 +80,7 @@ from chrys.service.trajectory.preparation import (
 from chrys.service.trajectory.tools import ToolOperationTrace, tool_operation_id, tool_outcome
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable
 
     from chrys.foundation.events.bus import EventBus
     from chrys.kernel.middleware import FunctionInvocationContext
@@ -85,6 +88,16 @@ if TYPE_CHECKING:
     from chrys.service.hooks.manager import HookManager
     from chrys.service.mutations.coordination import MutationCoordinator
     from chrys.service.mutations.tracker import MutationTracker
+
+
+ToolResultOutcome = Literal["succeeded", "failed", "interrupted", "blocked", "user_rejected"]
+"""How one settled tool call ended, as execution observers see it.
+
+``blocked`` covers hook, sandbox and unanswered or invalidated approvals;
+``user_rejected`` is reserved for an explicit user approval refusal.
+"""
+ToolResultObserver = Callable[[str, Mapping[str, Any], ToolResultOutcome], None]
+"""Receives a tool call's name, final arguments and settled outcome after it ran."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +157,7 @@ class ToolEventMiddleware(FunctionMiddleware):
         *,
         origin: InvocationOrigin,
         extension_hooks: ExtensionToolHooks | None = None,
+        tool_result_observer: ToolResultObserver | None = None,
     ) -> None:
         self._origin = origin
         self._extension_hooks = extension_hooks
@@ -158,6 +172,7 @@ class ToolEventMiddleware(FunctionMiddleware):
         self._serialize_implicit_windows = serialize_implicit_windows
         self._on_start_published = on_start_published
         self._tool_result_ceiling_tokens = tool_result_ceiling_tokens
+        self._tool_result_observer = tool_result_observer
         self._tool_batch_records: list[ToolBatchRecord] = []
         self._tool_invocation_order = 0
 
@@ -581,6 +596,8 @@ class ToolEventMiddleware(FunctionMiddleware):
                     completed=completed_before_cancel,
                     may_have_run=tool_may_have_run(context),
                 )
+            if cancelled and self._tool_result_observer is not None:
+                self._tool_result_observer(tool_name, final_tool_args(context, args), "interrupted")
             if not cancelled:
                 try:
                     result_text = error_text or extract_result_text(context.result)
@@ -630,6 +647,18 @@ class ToolEventMiddleware(FunctionMiddleware):
                         profile_name=self._profile_name,
                         workspace_cwd=self._workspace_cwd,
                     )
+                    if self._tool_result_observer is not None:
+                        self._tool_result_observer(
+                            tool_name,
+                            args,
+                            _tool_result_outcome(
+                                errored=errored,
+                                terminated=terminated,
+                                rejected=rejected,
+                                rejection_source_text=rejection_source(invocation_metadata) if rejected else "",
+                                result_metadata=reviewed.metadata,
+                            ),
+                        )
                     await self._bus.publish(
                         InvocationToolCallResult(
                             origin=origin,
@@ -706,3 +735,21 @@ class ToolEventMiddleware(FunctionMiddleware):
     def reset_invocation_order(self) -> None:
         """Reset the per-run tool invocation order counter."""
         self._tool_invocation_order = 0
+
+
+def _tool_result_outcome(
+    *,
+    errored: bool,
+    terminated: bool,
+    rejected: bool,
+    rejection_source_text: str,
+    result_metadata: Mapping[str, Any],
+) -> ToolResultOutcome:
+    """Classify a settled tool call for execution observers."""
+    if terminated:
+        return "interrupted"
+    if rejected:
+        return "user_rejected" if rejection_source_text == "user" else "blocked"
+    if errored or tool_result_metadata_failure_state(result_metadata) is True:
+        return "failed"
+    return "succeeded"

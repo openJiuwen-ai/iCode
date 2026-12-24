@@ -4,12 +4,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from chrys.foundation.i18n import msg
 from chrys.foundation.models.mutation_scope import MutationScope
-from chrys.service.mutations.types import MutationOp, RollbackExclusionReason
+from chrys.service.mutations.projection import (
+    MutationPathClassifier,
+    is_reserved_mutation_path,
+    project_mutation_endpoints,
+)
+from chrys.service.mutations.types import MutationOp, RollbackExclusionReason, SnapshotSkipReason
 
 MAX_PREVIEW_FILES = 10
 MAX_COUNTED_LINES = 20000
@@ -58,6 +63,7 @@ class DiffFileEntry:
     # A numeric pair is known; every other outcome has no numeric payload.
     # Large files are unavailable only to the preview, not the full diff.
     line_count_result: tuple[int, int] | Literal["pending", "unavailable", "large"] = "unavailable"
+    before_skip: SnapshotSkipReason | None = None
 
     @property
     def line_counts(self) -> tuple[int, int] | None:
@@ -84,6 +90,87 @@ class DiffLoadResult:
     @classmethod
     def empty(cls) -> DiffLoadResult:
         return cls(all_entries=[], per_period_entries={}, total_periods=0)
+
+
+def is_hidden_diff_path(path: str | None) -> bool:
+    """Whether *path* lies under the reserved auto-memory directory."""
+    return is_reserved_mutation_path(path)
+
+
+def filter_diff_entry(
+    entry: DiffFileEntry,
+    *,
+    classifier: MutationPathClassifier | None = None,
+) -> DiffFileEntry | None:
+    """Drop reserved entries while projecting a historical single-row move onto its ordinary endpoint."""
+    projected = project_mutation_endpoints(
+        entry.path,
+        entry.operation,
+        entry.old_path,
+        before_hash=entry.before_hash,
+        before_skip=entry.before_skip,
+        classifier=classifier,
+    )
+    if projected is None:
+        return None
+    if projected.source_delete:
+        return replace(
+            entry,
+            path=projected.path,
+            rel_path=projected.path,
+            operation=projected.operation,
+            old_path=None,
+            before_text="",
+            after_text="",
+            is_binary=False,
+            bytes_changed=True,
+            before_hash=None,
+            after_hash=None,
+            before_skip=None,
+            content_omitted="",
+            before_available=False,
+            line_count_result="unavailable",
+        )
+    if projected.old_path == entry.old_path and projected.operation is entry.operation:
+        return entry
+    return replace(entry, old_path=projected.old_path, operation=projected.operation)
+
+
+def _filter_entry_list(
+    entries: list[DiffFileEntry],
+    classifier: MutationPathClassifier,
+) -> tuple[list[DiffFileEntry], bool]:
+    """Filter one entry list, keeping its identity when nothing changed."""
+    filtered_entries: list[DiffFileEntry] = []
+    changed = False
+    for entry in entries:
+        filtered = filter_diff_entry(entry, classifier=classifier)
+        if filtered is None:
+            changed = True
+            continue
+        changed = changed or filtered is not entry
+        filtered_entries.append(filtered)
+    return (filtered_entries if changed else entries), changed
+
+
+def filter_diff_load_result(data: DiffLoadResult) -> DiffLoadResult:
+    """Filter persisted entries, dropping empty period keys and preserving unchanged objects."""
+    classifier = MutationPathClassifier()
+    all_entries, changed = _filter_entry_list(data.all_entries, classifier)
+    per_period_entries: dict[int, list[DiffFileEntry]] = {}
+    for number, entries in data.per_period_entries.items():
+        filtered_entries, entries_changed = _filter_entry_list(entries, classifier)
+        changed = changed or entries_changed or not filtered_entries
+        if filtered_entries:
+            per_period_entries[number] = filtered_entries
+    if not changed:
+        return data
+    return DiffLoadResult(
+        all_entries=all_entries,
+        per_period_entries=per_period_entries,
+        total_periods=data.total_periods,
+        scopes=data.scopes,
+    )
 
 
 def entry_has_visible_change(entry: DiffFileEntry) -> bool:

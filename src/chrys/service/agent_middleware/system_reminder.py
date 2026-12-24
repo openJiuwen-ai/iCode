@@ -44,7 +44,7 @@ it, and a retry that preserves the turn's reminders keeps their text.
 
 A call that continues a service-side conversation (``conversation_id``)
 sends only the new messages, so what that conversation holds is out of view:
-the catalogs the last answered call left in it count as in view when the
+catalogs and same-turn events confirmed by its last answer count as in view when the
 next call continues exactly from the handle that answer returned.  Any other
 handle or a failed call sends them again. A compatible rebuild inherits
 the answered catalogs. On disk, fingerprints under the saved handle identify
@@ -93,6 +93,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
+from chrys.foundation.auto_memory_paths import is_reserved_auto_memory_path
 from chrys.foundation.models.approval_evidence import (
     EvidenceSource,
     read_content_provenance,
@@ -105,6 +106,7 @@ from chrys.foundation.models.history_markers import (
     read_last_words_record,
 )
 from chrys.foundation.models.turns import is_continuation_message, opens_turn
+from chrys.foundation.platform.paths import resolve_workspace_path
 from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY, read_analytics_item_id
 from chrys.kernel import (
     EXCLUDED_KEY,
@@ -147,6 +149,7 @@ if TYPE_CHECKING:
     from chrys.service.context.compaction.spill import SpillQuota
     from chrys.service.extensions import BoundContext
 
+    from .events.tool_events import ToolResultOutcome
     from .reminders.base import CatalogSource
     from .reminders.file_change import FileChangeTurn
     from .reminders.profile_switch import SwitchSnapshot
@@ -157,6 +160,17 @@ SERVICE_CATALOGS_KEY = "service_catalogs"
 
 LAST_WORDS_PREFIX = "[LAST_WORDS] "
 """Model-facing label for the progress note."""
+
+AUTO_MEMORY_REMINDER_TURNS = 10
+AUTO_MEMORY_GENTLE_REMINDER = (
+    "Applies only while auto memory is enabled and writable: if relevant, you may read a linked topic file or save "
+    "lasting notes in a topic file and update the MEMORY.md index only if needed; skip if unnecessary."
+)
+_AUTO_MEMORY_EVENT = ReminderItem("event", AUTO_MEMORY_GENTLE_REMINDER)
+_AUTO_MEMORY_TOOL_NAMES = frozenset(("read_file", "write_file", "edit_file"))
+_AUTO_MEMORY_TURN_OUTCOMES = ("none", "preserved", "used", "declined")
+"""This turn's settled auto-memory observation, in increasing precedence."""
+_AUTO_MEMORY_TURN_OUTCOME_RANK = {name: rank for rank, name in enumerate(_AUTO_MEMORY_TURN_OUTCOMES)}
 
 
 def wrap_system_reminder(content: str) -> str:
@@ -483,6 +497,7 @@ class ServiceCatalogs:
     tokens: int = 0
     turn_reasoning: int = 0
     fixed_tokens: int | None = None
+    events: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -495,6 +510,7 @@ class _PendingCatalogs:
     fixed_tokens: int | None
     turn_reasoning: int
     keep_reasoning_across_turns: bool
+    events: frozenset[str]
     delivered: tuple[tuple[Message, tuple[ReminderItem, ...]], ...]
 
 
@@ -506,6 +522,9 @@ class _RequestCatalogs:
     prefix_tokens: int
     local: dict[str, str]
     polled: bool
+    held_events: frozenset[str] = frozenset()
+    local_events: frozenset[str] = frozenset()
+    track_events: bool = False
     staged: list[tuple[Message, tuple[ReminderItem, ...]]] = field(default_factory=list)
     turn_reasoning: int = 0
     keep_reasoning_across_turns: bool = False
@@ -528,6 +547,22 @@ class _RequestCatalogs:
                 if not any(c.additional_properties is carrier.additional_properties for c in self.carriers):
                     self.carriers.append(carrier)
         self.staged.clear()
+        if self.track_events:
+            # A retry can replay the opener alongside a newer injection.
+            # Only count records that survived final request preparation.
+            events: set[str] = set()
+            for message in reversed(messages):
+                if message.role == "user" and _is_visible(message):
+                    events.update(
+                        item.text for item in recorded_reminders(message.additional_properties) if item.kind == "event"
+                    )
+                if opens_turn(message):
+                    break
+            self.local_events = frozenset(events)
+
+    @property
+    def events(self) -> frozenset[str]:
+        return self.held_events | self.local_events
 
     @property
     def carried(self) -> dict[str, str]:
@@ -572,6 +607,8 @@ class SystemReminderMiddleware(ChatMiddleware):
         file_change_provider: Callable[[], str | None] | None = None,
         extension_contexts: Sequence[BoundContext] = (),
         memory_text: str | None = None,
+        auto_memory_text: str | None = None,
+        auto_memory_writable: bool = False,
         last_words: LastWordsPort | None = None,
     ) -> None:
         """*last_words* comes from ``create_reminder``; the middleware keeps its turns on the state's holder.
@@ -580,9 +617,22 @@ class SystemReminderMiddleware(ChatMiddleware):
         cannot be bound to a compaction strategy.
         """
         self.on_request_delivery: Callable[[Sequence[Message]], None] | None = None
+        self._auto_memory_writable = auto_memory_writable
+        self._workspace_cwd = runtime.cwd if runtime is not None else ""
+        self._auto_memory_streak = 0
+        self._auto_memory_reminded = False
+        # This turn's observed outcome, committed once at turn end.
+        self._auto_memory_turn_outcome = "none"
+        self._configured_memory_text = memory_text
+        combined_memory = memory_text
+        if auto_memory_text is not None:
+            if memory_text:
+                combined_memory = f"{memory_text}\n\n{auto_memory_text}" if auto_memory_text else memory_text
+            else:
+                combined_memory = auto_memory_text
         self._sources = build_sources(
             runtime=runtime,
-            memory_text=memory_text,
+            memory_text=combined_memory,
             max_context_tokens=max_context_tokens,
             warn_threshold_pct=warn_threshold_pct,
             automatic_compaction=automatic_compaction,
@@ -644,8 +694,71 @@ class SystemReminderMiddleware(ChatMiddleware):
     @property
     def memory_for_review(self) -> str | None:
         """Current configured text for legacy prompt guards, without the reminder envelope."""
-        memory = self._sources.memory
-        return memory.snapshot() if memory is not None else None
+        return self._configured_memory_text or None
+
+    def note_tool_call(
+        self,
+        tool_name: str,
+        args: Mapping[str, Any],
+        outcome: ToolResultOutcome = "succeeded",
+    ) -> None:
+        """Observe a settled standard file-tool call for this turn's auto-memory use.
+
+        The outcome is committed once by ``note_auto_memory_turn_finished``.
+        Only a successful call to a memory path counts as use; an explicit user
+        approval rejection is recorded separately so it resets the reminder
+        counters at turn end, while failed, blocked and interrupted calls
+        preserve the current count.
+        """
+        if not self._auto_memory_writable or tool_name not in _AUTO_MEMORY_TOOL_NAMES:
+            return
+        raw_path = args.get("path")
+        if not isinstance(raw_path, str) or not raw_path:
+            return
+        try:
+            resolved = resolve_workspace_path(raw_path, base_cwd=self._workspace_cwd)
+            reserved = is_reserved_auto_memory_path(resolved)
+        except OSError, ValueError:
+            return
+        if not reserved:
+            return
+        if outcome == "succeeded":
+            observed = "used"
+        elif outcome == "user_rejected":
+            observed = "declined"
+        else:
+            observed = "preserved"
+        if _AUTO_MEMORY_TURN_OUTCOME_RANK[observed] > _AUTO_MEMORY_TURN_OUTCOME_RANK[self._auto_memory_turn_outcome]:
+            self._auto_memory_turn_outcome = observed
+
+    def note_auto_memory_turn_finished(self, *, failed: bool) -> None:
+        """Commit this main-agent turn's observed auto-memory outcome once.
+
+        The recorded outcome has one precedence: an explicit user approval
+        rejection over a successful use over an unsettled call. A rejection
+        resets the counters even on a failed turn so the reminder cannot
+        immediately ask again. A failed or interrupted turn preserves the
+        original count. Otherwise a successful use clears the streak and the
+        delivered-reminder lock, a turn with only failed, blocked or
+        interrupted memory calls preserves the count, and any other settled
+        turn advances the unused streak.
+        """
+        if not self._auto_memory_writable:
+            return
+        outcome = self._auto_memory_turn_outcome
+        self._auto_memory_turn_outcome = "none"
+        if outcome == "declined":
+            self._auto_memory_streak = 0
+            self._auto_memory_reminded = False
+        elif failed:
+            return
+        elif outcome == "used":
+            self._auto_memory_streak = 0
+            self._auto_memory_reminded = False
+        elif outcome == "preserved":
+            return
+        elif self._auto_memory_streak < AUTO_MEMORY_REMINDER_TURNS:
+            self._auto_memory_streak += 1
 
     def prepare_turn(
         self,
@@ -691,6 +804,19 @@ class SystemReminderMiddleware(ChatMiddleware):
         if self._pending_hook_reminders:
             event_reminders = (*event_reminders, *self._pending_hook_reminders)
             self._pending_hook_reminders.clear()
+        if not preserve_turn_reminders:
+            # Catalogs survive turn boundaries, event deduplication does not.
+            if self._held_catalogs is not None and self._held_catalogs.events:
+                self._held_catalogs = replace(self._held_catalogs, events=frozenset())
+            if self._pending_catalogs is not None and self._pending_catalogs.events:
+                self._pending_catalogs = replace(self._pending_catalogs, events=frozenset())
+            self._auto_memory_turn_outcome = "none"
+            if (
+                self._auto_memory_writable
+                and self._auto_memory_streak >= AUTO_MEMORY_REMINDER_TURNS
+                and not self._auto_memory_reminded
+            ):
+                event_reminders = (*event_reminders, _AUTO_MEMORY_EVENT)
         last_words = (
             self._last_words.begin_turn(previous, preserve=preserve_last_words)
             if self._last_words is not None
@@ -1118,7 +1244,10 @@ class SystemReminderMiddleware(ChatMiddleware):
             in_view.setdefault(MemorySource.name, "")
         reminder_items = self._build_reminder_items(in_view)
         turn_recorded = self._turn_recorded(messages, records, target_idx) if target is not None else []
-        new_items = self._unsent_reminders(in_view, turn_recorded, reminder_items) if target is not None else []
+        held_events = prefix.events if prefix else frozenset()
+        new_items = (
+            self._unsent_reminders(in_view, turn_recorded, reminder_items, held_events) if target is not None else []
+        )
         # A note whose turn shows no record of it (a session saved before
         # the record existed, or one whose carrier went out of view) goes on
         # the last user message and is recorded there once delivered.  A
@@ -1148,6 +1277,8 @@ class SystemReminderMiddleware(ChatMiddleware):
                 messages[msg_idx] = self._create_enriched(message, reminders, last_words)
         request = _RequestCatalogs(
             held=held,
+            held_events=held_events,
+            track_events=not force_stateless and any(item.kind == "event" for item in (*turn_recorded, *new_items)),
             prefix_tokens=prefix.tokens if prefix else 0,
             previous_fixed_tokens=prefix.fixed_tokens if prefix else None,
             local=local,
@@ -1189,6 +1320,15 @@ class SystemReminderMiddleware(ChatMiddleware):
                 # final-handler invocation, so a run cancelled before
                 # consumption keeps the notice requeueable.
                 context.request_message_observers.append(state.file_change.mark_delivered)
+            if any(item is _AUTO_MEMORY_EVENT for item in new_items):
+                # Lock the gentle reminder only when this request actually
+                # sends a new copy; a settled memory use resets it at turn end,
+                # and replaying that same delivered event does not relock it.
+                def mark_delivered(messages: Sequence[Message]) -> None:
+                    if _carrier_visible(target, messages):
+                        self._auto_memory_reminded = True
+
+                context.observe_final_messages(mark_delivered)
             if (
                 state is not None
                 and state.switch is not None
@@ -1297,15 +1437,17 @@ class SystemReminderMiddleware(ChatMiddleware):
         catalogs_in_view: Mapping[str, str],
         turn_recorded: list[ReminderItem],
         items: list[ReminderItem],
+        held_events: frozenset[str],
     ) -> list[ReminderItem]:
         """Return the reminders the last user message still has to carry.
 
         Only reminders in view count as sent: *turn_recorded* for turn, event
         and switch reminders, *catalogs_in_view* (the latest version of each)
-        for catalogs.
+        for catalogs. Same-turn events also count on a confirmed service prefix.
         """
         turn_started = any(item.kind == "turn" for item in turn_recorded)
-        turn_texts = {item.text for item in turn_recorded}
+        turn_texts = set(held_events)
+        turn_texts.update(item.text for item in turn_recorded)
         latest_switch = _latest_switch_notice(turn_recorded)
         catalogs: list[ReminderItem] = []
         unsent: list[ReminderItem] = []
@@ -1575,6 +1717,7 @@ class SystemReminderMiddleware(ChatMiddleware):
             self._pending_catalogs = _PendingCatalogs(
                 response_id=response_id,
                 versions=request.carried,
+                events=request.events,
                 estimated_tokens=request.prepared_tokens or request.prefix_tokens,
                 fixed_tokens=request.fixed_tokens,
                 turn_reasoning=request.turn_reasoning,
@@ -1604,6 +1747,7 @@ class SystemReminderMiddleware(ChatMiddleware):
                 if pending is None or pending.response_id != poll_id or response.response_id != poll_id:
                     return response
                 carried = pending.versions
+                events = pending.events
                 estimate = pending.estimated_tokens
                 fixed = pending.fixed_tokens
                 prev_turn_reasoning = pending.turn_reasoning
@@ -1619,6 +1763,7 @@ class SystemReminderMiddleware(ChatMiddleware):
                 if force_stateless:
                     return response
                 carried = request.carried
+                events = request.events
                 estimate = request.prepared_tokens or request.prefix_tokens
                 fixed = request.fixed_tokens
                 prev_turn_reasoning = request.turn_reasoning
@@ -1633,7 +1778,7 @@ class SystemReminderMiddleware(ChatMiddleware):
                     previous_reasoning=prev_turn_reasoning,
                     keep_reasoning=keep_reasoning,
                 )
-                self._held_catalogs = ServiceCatalogs(handle, carried, occupied, next_turn_reasoning, fixed)
+                self._held_catalogs = ServiceCatalogs(handle, carried, occupied, next_turn_reasoning, fixed, events)
             return response
 
         result = context.result

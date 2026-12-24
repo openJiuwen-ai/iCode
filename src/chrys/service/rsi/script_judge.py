@@ -11,10 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from chrys.foundation.platform.process import windows_hidden_subprocess_kwargs
+from chrys.foundation.util.git_env import isolated_git_env
 from chrys.service.rsi.dataset import RsiCase, ScriptExpect
 from chrys.service.rsi.errors import RsiBadRequest
 from chrys.service.rsi.paths import safe_relpath_under
-from chrys.service.rsi.workdir_seed import RESPONSE_FILE_NAME, isolated_git_env, write_text_nofollow
+from chrys.service.rsi.workdir_seed import RESPONSE_FILE_NAME, write_text_nofollow
 
 # Trusted check scripts may build toolchains (e.g. cargo); keep parity with the
 # default per-case headless timeout rather than failing healthy cold builds.

@@ -293,6 +293,9 @@ class _Sources:
 
 
 class _Reminder:
+    def note_auto_memory_turn_finished(self, *, failed: bool) -> None:
+        return None
+
     def __init__(self) -> None:
         self.prepare_calls: list[dict[str, object]] = []
         self.sources = _Sources()

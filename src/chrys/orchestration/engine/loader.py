@@ -229,6 +229,7 @@ class AgentLoader:
         register_current_engine: Callable[[], None],
         hook_runs: HookRunLog | None = None,
         hook_confirmations: HookConfirmationService | None = None,
+        auto_memory_host: bool = True,
     ) -> None:
         self._bus = bus
         self._hook_runs = hook_runs
@@ -257,6 +258,7 @@ class AgentLoader:
         self._allow_user_interaction = allow_user_interaction
         self._build_agent_fn = build_agent_fn
         self._register_current_engine = register_current_engine
+        self._auto_memory_host = auto_memory_host
 
     def stage(
         self,
@@ -359,6 +361,7 @@ class AgentLoader:
             mcp_cache=self._mcp_cache,
             allow_user_interaction=self._allow_user_interaction,
             allow_git_writes=self._allow_git_writes,
+            auto_memory_host=self._auto_memory_host,
             checkpoints=self._checkpoints,
             usage_publisher=self._usage_publisher,
             fire_pre_compact=self._hooks.fire_pre_compact,

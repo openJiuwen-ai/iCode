@@ -45,6 +45,7 @@ llm:
 | YAML 键 | 环境变量 | 默认值 | 类型、取值与效果 |
 | --- | --- | --- | --- |
 | `agent.default_profile` | `CHRYS_DEFAULT_AGENT` | `Code` | 字符串；下次启动 TUI 的默认智能体（不切换当前会话）；显式 `--agent` 优先 |
+| `memory.enabled` | 无 | `false` | 布尔值；为主智能体启用全局与工作区项目的自动记忆（Git 同仓共享，非 Git 按目录隔离；仅用户设置，工作目录设置不可覆盖）。见[自动记忆](../guides/configuration/memory.md#自动记忆) |
 | `model.profile.active` | `CHRYS_MODEL_PROFILE` | 未指定 | 字符串；智能体未指定有效 `model.profile_id` 时的后备模型配置。`--model` 优先于此键但仍作后备；ACP 会话中显式切换的模型优先于智能体配置 |
 | `model.role.approval_judge` | `CHRYS_MODEL_PROFILE_APPROVAL_JUDGE` | 未指定 | 字符串；自动审批裁判使用的模型配置，未指定时使用当前模型 |
 | `model.role.session_title` | `CHRYS_MODEL_PROFILE_SESSION_TITLE` | 未指定 | 字符串。自动标题默认使用当前模型。若当前为插件模型，请在此指定原生模型，否则不会自动生成标题。 |
