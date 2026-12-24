@@ -26,6 +26,62 @@
 
   const STATELESS_OPS = new Set(["tabTitle", "snapshot", "waitCheck"]);
 
+  const pg = (proto, prop) => { const d = proto ? Object.getOwnPropertyDescriptor(proto, prop) : null; return d && typeof d.get === "function" ? d.get : null; };
+  const pm = (proto, prop) => (proto && typeof proto[prop] === "function" ? proto[prop] : null);
+  const nodeTypeGet = pg(Node.prototype, "nodeType"), nodeConnectedGet = pg(Node.prototype, "isConnected");
+  const nodeParentElGet = pg(Node.prototype, "parentElement"), nodeTextGet = pg(Node.prototype, "textContent");
+  const nodeContainsFn = pm(Node.prototype, "contains");
+  const elTagNameGet = pg(Element.prototype, "tagName"), elNsGet = pg(Element.prototype, "namespaceURI");
+  const elIdGet = pg(Element.prototype, "id"), elClassNameGet = pg(Element.prototype, "className");
+  const elAttrsGet = pg(Element.prototype, "attributes"), elShadowRootGet = pg(Element.prototype, "shadowRoot");
+  const elGetAttr = pm(Element.prototype, "getAttribute"), elHasAttr = pm(Element.prototype, "hasAttribute");
+  const elGetAttrNS = pm(Element.prototype, "getAttributeNS"), elMatches = pm(Element.prototype, "matches");
+  const elClosest = pm(Element.prototype, "closest");
+  const elQSA = pm(Element.prototype, "querySelectorAll"), elQS = pm(Element.prototype, "querySelector");
+  const docQSA = pm(Document.prototype, "querySelectorAll"), docQS = pm(Document.prototype, "querySelector");
+  const elRectFn = pm(Element.prototype, "getBoundingClientRect"), elCheckVisFn = pm(Element.prototype, "checkVisibility");
+  const htmlHiddenGet = pg(HTMLElement.prototype, "hidden"), htmlEditableGet = pg(HTMLElement.prototype, "isContentEditable");
+  const inpValueGet = pg(HTMLInputElement.prototype, "value"), inpCheckedGet = pg(HTMLInputElement.prototype, "checked");
+  const inpDisabledGet = pg(HTMLInputElement.prototype, "disabled");
+  const taValueGet = pg(HTMLTextAreaElement.prototype, "value"), taDisabledGet = pg(HTMLTextAreaElement.prototype, "disabled");
+  const selValueGet = pg(HTMLSelectElement.prototype, "value"), selOptionsGet = pg(HTMLSelectElement.prototype, "options");
+  const selDisabledGet = pg(HTMLSelectElement.prototype, "disabled");
+  const optDisabledGet = pg(HTMLOptionElement.prototype, "disabled"), optValueGet = pg(HTMLOptionElement.prototype, "value");
+  const optLabelGet = pg(HTMLOptionElement.prototype, "label"), optSelectedGet = pg(HTMLOptionElement.prototype, "selected");
+  const optGrpDisabledGet = pg(HTMLOptGroupElement.prototype, "disabled");
+  const btnDisabledGet = pg(HTMLButtonElement.prototype, "disabled");
+
+  const isNodeObj = (n) => Boolean(n && n instanceof Node && nodeTypeGet);
+  const safeNodeType = (n) => (isNodeObj(n) ? nodeTypeGet.call(n) : 0);
+  const isElem = (n) => safeNodeType(n) === 1;
+  const safeTag = (el) => (isElem(el) && elTagNameGet ? String(elTagNameGet.call(el) || "").toLowerCase() : "");
+  const safeNs = (el) => (isElem(el) && elNsGet ? String(elNsGet.call(el) || "") : "");
+  const safeId = (el) => (isElem(el) && elIdGet ? String(elIdGet.call(el) || "") : "");
+  const safeClass = (el) => {
+    if (!isElem(el) || !elClassNameGet) return "";
+    const raw = elClassNameGet.call(el);
+    return typeof raw === "string" ? raw : "";
+  };
+  const safeAttrs = (el) => (isElem(el) && elAttrsGet ? elAttrsGet.call(el) : null);
+  const safeGetAttr = (el, name) => (isElem(el) && elGetAttr ? elGetAttr.call(el, name) : null);
+  const safeHasAttr = (el, name) => Boolean(isElem(el) && elHasAttr && elHasAttr.call(el, name));
+  const safeGetAttrNS = (el, ns, name) => (isElem(el) && elGetAttrNS ? elGetAttrNS.call(el, ns, name) : null);
+  const safeMatches = (el, sel) => Boolean(isElem(el) && elMatches && elMatches.call(el, sel));
+  const safeClosest = (el, sel) => (isElem(el) && elClosest ? elClosest.call(el, sel) : null);
+  const safeText = (n) => {
+    if (!isNodeObj(n) || !nodeTextGet) return "";
+    const t = nodeTextGet.call(n);
+    return t === null || t === undefined ? "" : String(t);
+  };
+  const safeParentEl = (n) => (isNodeObj(n) && nodeParentElGet ? nodeParentElGet.call(n) : null);
+  const safeConnected = (n) => Boolean(isNodeObj(n) && nodeConnectedGet && nodeConnectedGet.call(n));
+  const safeContains = (parent, child) => Boolean(isNodeObj(parent) && isNodeObj(child) && nodeContainsFn && nodeContainsFn.call(parent, child));
+  const safeRect = (el) => (isElem(el) && elRectFn ? elRectFn.call(el) : { width: 0, height: 0, left: 0, top: 0 });
+  const safeHidden = (el) => Boolean(isElem(el) && htmlHiddenGet && htmlHiddenGet.call(el));
+  const safeContentEditable = (el) => Boolean(isElem(el) && htmlEditableGet && htmlEditableGet.call(el));
+  const safeQSA = (node, css) => (node === document ? docQSA.call(node, css) : elQSA.call(node, css));
+  const safeQS = (node, css) => (node === document ? docQS.call(node, css) : elQS.call(node, css));
+
   function resetIfNeeded(runId, docEpoch) {
     if (store.runId !== runId || store.docEpoch !== docEpoch) {
       store.runId = runId;
@@ -35,27 +91,27 @@
   }
 
   function isSensitiveInput(el) {
-    if (!el || el.nodeType !== 1) return false;
-    const tag = el.tagName ? el.tagName.toLowerCase() : "";
+    if (!isElem(el)) return false;
+    const tag = safeTag(el);
     if (tag !== "input" && tag !== "textarea") return false;
-    const type = (el.getAttribute("type") || "").toLowerCase();
+    const type = String(safeGetAttr(el, "type") || "").toLowerCase();
     if (type === "password") return true;
-    const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+    const ac = String(safeGetAttr(el, "autocomplete") || "").toLowerCase();
     if (ac.includes("password") || ac.includes("cc-") || ac === "one-time-code") return true;
-    const name = ((el.getAttribute("name") || "") + " " + (el.getAttribute("id") || "")).toLowerCase();
+    const name = (String(safeGetAttr(el, "name") || "") + " " + String(safeGetAttr(el, "id") || "")).toLowerCase();
     if (/(^|[_\-\s])(password|passwd|secret|cvv|cvc)([_\-\s]|$)/.test(name)) return true;
     return false;
   }
 
   function isOptionEffectivelyDisabled(opt) {
-    if (!opt || opt.nodeType !== 1) return true;
-    if (opt.disabled === true) return true;
-    let cur = opt.parentElement;
-    while (cur && cur.tagName) {
-      const tag = cur.tagName.toLowerCase();
-      if (tag === "optgroup" && cur.disabled === true) return true;
+    if (!isElem(opt)) return true;
+    if (optDisabledGet && optDisabledGet.call(opt) === true) return true;
+    let cur = safeParentEl(opt);
+    while (cur && isElem(cur)) {
+      const tag = safeTag(cur);
+      if (tag === "optgroup" && optGrpDisabledGet && optGrpDisabledGet.call(cur) === true) return true;
       if (tag === "select") break;
-      cur = cur.parentElement;
+      cur = safeParentEl(cur);
     }
     return false;
   }
@@ -68,10 +124,14 @@
   }
 
   function safeValue(el) {
-    if (!el || el.nodeType !== 1) return null;
+    if (!isElem(el)) return null;
     if (isSensitiveInput(el)) return "[REDACTED]";
-    if ("value" in el && typeof el.value === "string") return el.value;
-    return el.getAttribute("value");
+    const tag = safeTag(el);
+    if (tag === "input" && inpValueGet) return String(inpValueGet.call(el));
+    if (tag === "textarea" && taValueGet) return String(taValueGet.call(el));
+    if (tag === "select" && selValueGet) return String(selValueGet.call(el));
+    if (tag === "option" && optValueGet) return String(optValueGet.call(el));
+    return safeGetAttr(el, "value");
   }
 
   function registerHandle(el) {
@@ -89,14 +149,15 @@
     }
     const el = store.handles.get(scopeHandle);
     if (!el) return { ok: false, mutated: false, error: "stale_node", message: "Unknown or expired node handle." };
-    if (!el.isConnected) {
+    if (!safeConnected(el)) {
       return { ok: false, mutated: false, error: "stale_node", message: "Node is disconnected from document." };
     }
     return { ok: true, node: el };
   }
 
   function detectBoundaries(root) {
-    const hasFrames = Boolean(root.querySelector && root.querySelector("iframe, frame"));
+    let hasFrames = false;
+    try { hasFrames = Boolean(safeQS(root, "iframe, frame")); } catch (_) { hasFrames = false; }
     let hasShadowRoots = false;
     let scanComplete = true;
     try {
@@ -106,7 +167,7 @@
       );
       let cur = walker.currentNode;
       while (cur) {
-        if (cur.shadowRoot) {
+        if (isElem(cur) && elShadowRootGet && elShadowRootGet.call(cur)) {
           hasShadowRoots = true;
           break;
         }
@@ -125,53 +186,58 @@
     return Math.max(minVal, Math.min(maxVal, Math.trunc(n)));
   }
 
-  function isVisibleBox(el) {
-    if (!el || el.nodeType !== 1) return false;
-    const tag = el.tagName ? el.tagName.toLowerCase() : "";
-    if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") return false;
-    try {
-      const st = getComputedStyle(el);
-      if (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse") return false;
-      if (typeof el.checkVisibility === "function") return Boolean(el.checkVisibility());
-      return !el.hidden;
-    } catch (_) {
-      return !el.hidden;
+  function hasHiddenBoxedAncestor(node, stopEl) {
+    let anc = safeParentEl(node);
+    while (anc && anc !== stopEl && isElem(anc)) {
+      const ast = getComputedStyle(anc);
+      if (ast.display === "none") return true;
+      if (ast.display !== "contents" && (ast.contentVisibility === "hidden" || (elCheckVisFn && !elCheckVisFn.call(anc)))) return true;
+      anc = safeParentEl(anc);
     }
+    return false;
   }
 
-  function isVisibleForSnapshot(el) {
-    if (!el || el.nodeType !== 1) return false;
-    const tag = el.tagName ? el.tagName.toLowerCase() : "";
+  function isRenderedBox(el) {
+    if (!isElem(el)) return false;
+    const tag = safeTag(el);
+    if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") return false;
+    const st = getComputedStyle(el);
+    if (st.display === "none" || st.display === "contents" || st.visibility === "hidden" || st.visibility === "collapse" || st.contentVisibility === "hidden") return false;
+    if (elCheckVisFn && !elCheckVisFn.call(el)) return false;
+    const r = safeRect(el);
+    return r.width > 0 && r.height > 0;
+  }
+
+  function isElementVisible(el) {
+    if (!isElem(el)) return false;
+    const tag = safeTag(el);
     if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") return false;
     try {
       const st = getComputedStyle(el);
-      if (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse") return false;
-      if (st.display !== "contents") {
-        if (typeof el.checkVisibility === "function") return Boolean(el.checkVisibility());
-        return !el.hidden;
-      }
-      if (st.contentVisibility === "hidden") return false;
-      let anc = el.parentElement;
-      while (anc && anc.nodeType === 1) {
-        const ast = getComputedStyle(anc);
-        if (ast.display === "none" || ast.contentVisibility === "hidden") return false;
-        if (ast.display !== "contents" && typeof anc.checkVisibility === "function" && !anc.checkVisibility()) return false;
-        anc = anc.parentElement;
-      }
+      if (st.display === "none") return false;
+      if (st.display !== "contents") return isRenderedBox(el);
+      if (hasHiddenBoxedAncestor(el, null)) return false;
       const walker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
       let node = walker.nextNode();
       while (node) {
-        if (node.nodeType === 1) {
-          if (isVisibleBox(node)) return true;
-        } else if (node.nodeType === 3 && node.nodeValue && node.nodeValue.trim()) {
-          const parent = node.parentElement;
-          if (parent) {
+        const nt = safeNodeType(node);
+        if (nt === 1) {
+          if (isRenderedBox(node)) return true;
+        } else if (nt === 3 && node.nodeValue && node.nodeValue.trim()) {
+          const parent = safeParentEl(node);
+          if (parent && isElem(parent)) {
             const pst = getComputedStyle(parent);
-            if (pst.display !== "none" && pst.visibility !== "hidden" && pst.visibility !== "collapse") {
+            if (
+              pst.display !== "none" &&
+              pst.visibility !== "hidden" &&
+              pst.visibility !== "collapse" &&
+              (pst.display === "contents" || isRenderedBox(parent)) &&
+              !hasHiddenBoxedAncestor(parent, el)
+            ) {
               const range = document.createRange();
               range.selectNodeContents(node);
               const rect = range.getBoundingClientRect();
-              if (rect.width > 0 || rect.height > 0) return true;
+              if (rect.width > 0 && rect.height > 0) return true;
             }
           }
         }
@@ -179,7 +245,7 @@
       }
       return false;
     } catch (_) {
-      return !el.hidden;
+      return !safeHidden(el);
     }
   }
 
@@ -190,7 +256,7 @@
     if (rootCss) {
       let matched;
       try {
-        matched = document.querySelectorAll(rootCss);
+        matched = safeQSA(document, rootCss);
       } catch (err) {
         return { ok: false, error: "invalid_input", message: "Invalid rootCss selector: " + String(err) };
       }
@@ -203,43 +269,43 @@
 
     const bounds = detectBoundaries(root);
     const selector = "a,button,input,select,textarea,h1,h2,h3,table,tr,article,section,ul,ol,li,[role],[data-product-id],[data-row]";
-    const all = root.querySelectorAll ? root.querySelectorAll(selector) : [];
+    const all = safeQSA(root, selector);
     const items = [];
     let eligible = 0;
     for (let i = 0; i < all.length; i += 1) {
       const el = all[i];
-      if (!isVisibleForSnapshot(el)) continue;
+      if (!isElementVisible(el)) continue;
       eligible += 1;
       if (items.length >= limit) continue;
-      const tag = el.tagName.toLowerCase();
-      const cls = el.className && typeof el.className === "string"
-        ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 6)
-        : [];
+      const tag = safeTag(el);
+      const rawClass = safeClass(el);
+      const cls = rawClass ? rawClass.trim().split(/\s+/).filter(Boolean).slice(0, 6) : [];
       const dataAttrs = {};
       let dataCount = 0;
-      if (el.attributes) {
-        for (let a = 0; a < el.attributes.length && dataCount < MAX_DATA_ATTRS; a += 1) {
-          const attr = el.attributes[a];
-          if (attr.name && attr.name.toLowerCase().startsWith("data-")) {
+      const attrs = safeAttrs(el);
+      if (attrs) {
+        for (let a = 0; a < attrs.length && dataCount < MAX_DATA_ATTRS; a += 1) {
+          const attr = attrs[a];
+          if (attr && attr.name && attr.name.toLowerCase().startsWith("data-")) {
             dataAttrs[attr.name] = String(attr.value || "").slice(0, 80);
             dataCount += 1;
           }
         }
       }
-      const role = el.getAttribute("role") || "";
-      const name = (el.getAttribute("aria-label") || el.getAttribute("name") || el.getAttribute("title") || "").slice(0, 120);
+      const role = safeGetAttr(el, "role") || "";
+      const name = (safeGetAttr(el, "aria-label") || safeGetAttr(el, "name") || safeGetAttr(el, "title") || "").slice(0, 120);
       let rawText = "";
       if (tag === "input" || tag === "textarea") {
-        rawText = isSensitiveInput(el) ? "[REDACTED]" : String(el.value || "").slice(0, MAX_TEXT_LEN);
+        rawText = isSensitiveInput(el) ? "[REDACTED]" : String(safeValue(el) || "").slice(0, MAX_TEXT_LEN);
       } else {
-        rawText = String(el.textContent || "").trim().slice(0, MAX_TEXT_LEN);
+        rawText = safeText(el).trim().slice(0, MAX_TEXT_LEN);
       }
       const disabled = globalThis.__icodeV3Internal.isDisabledEl(el);
-      const type = (el.getAttribute("type") || "").toLowerCase();
-      const checked = (tag === "input" && (type === "checkbox" || type === "radio")) ? Boolean(el.checked) : null;
+      const type = String(safeGetAttr(el, "type") || "").toLowerCase();
+      const checked = (tag === "input" && (type === "checkbox" || type === "radio")) ? Boolean(inpCheckedGet && inpCheckedGet.call(el)) : null;
       items.push({
         tag,
-        id: el.id || "",
+        id: safeId(el),
         classes: cls,
         role,
         name,
@@ -267,7 +333,7 @@
     if (!scope.ok) return scope;
     let nodes;
     try {
-      nodes = scope.node.querySelectorAll(String(css || ""));
+      nodes = safeQSA(scope.node, String(css || ""));
     } catch (err) {
       return { ok: false, error: "invalid_input", message: "Invalid CSS selector: " + String(err) };
     }
@@ -287,7 +353,7 @@
     const offset = clampInt(opts && opts.offset, 0, 0, 100000);
     let nodes;
     try {
-      nodes = scope.node.querySelectorAll(String(css || ""));
+      nodes = safeQSA(scope.node, String(css || ""));
     } catch (err) {
       return { ok: false, error: "invalid_input", message: "Invalid CSS selector: " + String(err) };
     }
@@ -304,21 +370,21 @@
 
   function extractField(rowEl, expr) {
     const raw = String(expr || "").trim();
-    if (raw === "$text") return rowEl.textContent === null ? "" : String(rowEl.textContent);
+    if (raw === "$text") return safeText(rowEl);
     if (raw === "$value") return safeValue(rowEl);
-    if (raw === "$checked") return Boolean(rowEl.checked);
+    if (raw === "$checked") return safeTag(rowEl) === "input" && inpCheckedGet ? Boolean(inpCheckedGet.call(rowEl)) : false;
     if (raw.startsWith("@")) {
       const name = safeAttrName(raw.slice(1));
       if (!name) return null;
       if (name === "value" && isSensitiveInput(rowEl)) return "[REDACTED]";
-      return rowEl.getAttribute(name);
+      return safeGetAttr(rowEl, name);
     }
     const sep = raw.indexOf("::");
     const css = sep >= 0 ? raw.slice(0, sep).trim() : raw;
     const suffix = sep >= 0 ? raw.slice(sep + 2).trim() : "$text";
     let target = null;
     try {
-      target = rowEl.querySelector(css);
+      target = safeQS(rowEl, css);
     } catch (err) {
       throw new Error("Invalid field selector: " + css);
     }
@@ -340,7 +406,7 @@
     const offset = clampInt(opts && opts.offset, 0, 0, 100000);
     let nodes;
     try {
-      nodes = scope.node.querySelectorAll(String(css || ""));
+      nodes = safeQSA(scope.node, String(css || ""));
     } catch (err) {
       return { ok: false, error: "invalid_input", message: "Invalid CSS selector: " + String(err) };
     }
@@ -368,28 +434,29 @@
     if (!scope.ok) return scope;
     const el = scope.node;
     if (readOp === "text") {
-      return { ok: true, value: el.textContent === null ? "" : String(el.textContent) };
+      return { ok: true, value: safeText(el) };
     }
     if (readOp === "attr") {
       const name = safeAttrName(arg && arg.name);
       if (!name) return { ok: false, error: "policy_denied", message: "Attribute is not in the read allowlist." };
       if (name === "value" && isSensitiveInput(el)) return { ok: true, value: "[REDACTED]" };
-      return { ok: true, value: el.getAttribute(name) };
+      return { ok: true, value: safeGetAttr(el, name) };
     }
     if (readOp === "value") return { ok: true, value: safeValue(el) };
-    if (readOp === "checked") return { ok: true, value: Boolean(el.checked) };
+    if (readOp === "checked") return { ok: true, value: safeTag(el) === "input" && inpCheckedGet ? Boolean(inpCheckedGet.call(el)) : false };
     if (readOp === "options") {
-      const tag = el.tagName ? el.tagName.toLowerCase() : "";
+      const tag = safeTag(el);
       if (tag !== "select") {
         return { ok: false, error: "invalid_input", message: "options() is only supported on <select> elements." };
       }
+      const opts = selOptionsGet ? selOptionsGet.call(el) : [];
       const list = [];
-      for (let i = 0; i < el.options.length; i += 1) {
-        const opt = el.options[i];
+      for (let i = 0; i < opts.length; i += 1) {
+        const opt = opts[i];
         list.push({
-          value: String(opt.value),
-          label: String(opt.label || opt.textContent || ""),
-          selected: Boolean(opt.selected),
+          value: String(optValueGet ? optValueGet.call(opt) : ""),
+          label: String((optLabelGet ? optLabelGet.call(opt) : "") || safeText(opt) || ""),
+          selected: Boolean(optSelectedGet && optSelectedGet.call(opt)),
           disabled: isOptionEffectivelyDisabled(opt),
         });
       }
@@ -407,16 +474,14 @@
     }
     let nodes;
     try {
-      nodes = document.querySelectorAll(css);
+      nodes = safeQSA(document, css);
     } catch (err) {
       return { ok: false, error: "invalid_input", message: "Invalid CSS selector: " + String(err) };
     }
     for (let i = 0; i < nodes.length; i += 1) {
       const el = nodes[i];
       if (state === "attached") return { ok: true, value: { ready: true } };
-      if (!isVisibleBox(el)) continue;
-      const r = el.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) continue;
+      if (!isRenderedBox(el)) continue;
       if (state === "visible") return { ok: true, value: { ready: true } };
       if (state === "enabled" && !internal.isDisabledEl(el)) return { ok: true, value: { ready: true } };
       if (state === "editable" && internal.isEditableEl(el)) return { ok: true, value: { ready: true } };
@@ -430,10 +495,18 @@
     resolveScope,
     isSensitiveInput,
     isOptionEffectivelyDisabled,
+    dom: {
+      pg, pm, isElem, safeTag, safeNs, safeGetAttr, safeHasAttr, safeGetAttrNS,
+      safeMatches, safeClosest, safeText, safeParentEl, safeConnected,
+      safeContains, safeRect, safeContentEditable, safeQS,
+    },
     isDisabledEl: (el) => {
-      if (!el || el.nodeType !== 1) return true;
-      if (el.disabled === true || String(el.getAttribute("aria-disabled") || "").toLowerCase() === "true") return true;
-      return Boolean(el.matches && el.matches(":disabled"));
+      if (!isElem(el)) return true;
+      const t = safeTag(el);
+      const dg = t === "button" ? btnDisabledGet : t === "input" ? inpDisabledGet : t === "select" ? selDisabledGet : t === "textarea" ? taDisabledGet : null;
+      if (dg && dg.call(el) === true) return true;
+      if (String(safeGetAttr(el, "aria-disabled") || "").toLowerCase() === "true") return true;
+      return safeMatches(el, ":disabled");
     },
     isEditableEl: () => false,
   };

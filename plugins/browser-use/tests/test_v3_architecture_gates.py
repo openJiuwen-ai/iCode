@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import sys
 from pathlib import Path
 
@@ -128,3 +129,47 @@ def test_gate_5_prb_manifest_exports() -> None:
     assert exports["tools"] == ["browser_open", "browser_query", "browser_run", "browser_close"]
     assert manifest["components"]["skill/browser"] == {"path": "skills/browser"}
     assert (BUNDLE_ROOT / "skills" / "browser" / "SKILL.md").is_file()
+
+
+_RAW_DOM_PROP_RE = re.compile(
+    r"\b([A-Za-z_$][\w$]*)\.(?:"
+    r"nodeType|isConnected|parentElement|tagName|namespaceURI|attributes|shadowRoot|"
+    r"isContentEditable|labels|scrollIntoView|getBoundingClientRect|checkVisibility|"
+    r"getAttribute|hasAttribute|getAttributeNS|matches|closest|contains|focus|dispatchEvent|"
+    r"querySelectorAll|querySelector"
+    r")\b"
+)
+_SAFE_NON_ELEMENT_RECEIVERS = frozenset({"range"})
+_SAFE_RECEIVER_METHODS = {
+    "document": frozenset({"querySelectorAll", "querySelector"}),
+    "window": frozenset({"addEventListener", "removeEventListener"}),
+}
+
+
+def _strip_js_comments_and_strings(src: str) -> str:
+    # Remove single-line comments and quoted string literals while keeping line structure.
+    pattern = re.compile(r'//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+    return pattern.sub(lambda m: " " * len(m.group(0)) if m.group(0).startswith("//") else '""', src)
+
+
+def test_gate_6_dom_runtimes_prototype_safe_no_raw_element_props() -> None:
+    hits: list[str] = []
+    for name in ("dom_runtime.js", "dom_write_runtime.js"):
+        src = (PKG_ROOT / name).read_text(encoding="utf-8")
+        cleaned = _strip_js_comments_and_strings(src)
+        for lineno, line in enumerate(cleaned.splitlines(), start=1):
+            for match in _RAW_DOM_PROP_RE.finditer(line):
+                receiver = match.group(1)
+                token = match.group(0)
+                prop = token.split(".", 1)[1]
+                if receiver in _SAFE_NON_ELEMENT_RECEIVERS:
+                    continue
+                if prop in _SAFE_RECEIVER_METHODS.get(receiver, frozenset()):
+                    continue
+                hits.append(f"{name}:{lineno}: raw DOM access {token!r}")
+    assert not hits, "Raw DOM property/method access risks HTMLFormElement shadowing:\n" + "\n".join(hits)
+    dom_read_src = (PKG_ROOT / "dom_runtime.js").read_text(encoding="utf-8")
+    assert "isVisibleBox" not in dom_read_src, "Duplicate visibility helper isVisibleBox must remain deleted."
+    assert dom_read_src.count("isRenderedBox(") >= 5, (
+        "snapshot() and waitCheck() must share the single isRenderedBox() source of truth."
+    )

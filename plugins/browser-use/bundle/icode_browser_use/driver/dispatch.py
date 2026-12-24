@@ -459,31 +459,35 @@ class InputDispatcher:
                     halt_writes=True,
                 )
 
-            # A07: strict post-keyDown affirmative verification before granting keyUp authority.
+            # A07: run browser-side frame-focus proof first, then verifyKeyAfterDown right before keyUp
+            # so target disconnection or child-frame focus shifts during the frame scan are caught last.
             intact = False
             post_reason = "missing_intact_evidence"
             try:
-                post_chk = await call_isolated_dom(
-                    client,
-                    tab,
-                    runtime_source=runtime_source,
-                    runtime_sha256=runtime_sha256,
-                    run_id=run_id,
-                    doc_epoch=doc_epoch,
-                    op="verifyKeyAfterDown",
-                    payload={"handle": handle, "key": canonical_key},
-                    timeout_s=min(2.0, timeout_s),
+                fp = await verify_focus_same_document(
+                    client, tab, expected_doc_epoch=doc_epoch, timeout_s=min(2.0, timeout_s)
                 )
-                p_val = post_chk.get("value")
-                if isinstance(p_val, dict) and p_val.get("intact") is True:
-                    fp = await verify_focus_same_document(
-                        client, tab, expected_doc_epoch=doc_epoch, timeout_s=min(2.0, timeout_s)
+                if fp.ok:
+                    post_chk = await call_isolated_dom(
+                        client,
+                        tab,
+                        runtime_source=runtime_source,
+                        runtime_sha256=runtime_sha256,
+                        run_id=run_id,
+                        doc_epoch=doc_epoch,
+                        op="verifyKeyAfterDown",
+                        payload={"handle": handle, "key": canonical_key},
+                        timeout_s=min(2.0, timeout_s),
                     )
-                    intact, post_reason = (fp.ok, "" if fp.ok else fp.reason)
-                elif isinstance(p_val, dict) and p_val.get("intact") is False:
-                    post_reason = str(p_val.get("reason") or "focus_or_target_changed")
+                    p_val = post_chk.get("value")
+                    if isinstance(p_val, dict) and p_val.get("intact") is True:
+                        intact, post_reason = True, ""
+                    elif isinstance(p_val, dict) and p_val.get("intact") is False:
+                        post_reason = str(p_val.get("reason") or "focus_or_target_changed")
+                    else:
+                        post_reason = "malformed_post_keydown_response"
                 else:
-                    post_reason = "malformed_post_keydown_response"
+                    post_reason = fp.reason
             except (CDPTimeout, CDPConnectionClosed, BrowserError) as exc:
                 post_reason = f"post_keydown_check_failed: {exc.code}"
 

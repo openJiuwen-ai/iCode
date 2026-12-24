@@ -7,6 +7,11 @@
 
   const internal = globalThis.__icodeV3Internal;
   const { resetIfNeeded, resolveScope, isSensitiveInput, isOptionEffectivelyDisabled } = internal;
+  const {
+    pg, pm, isElem, safeTag, safeNs, safeGetAttr, safeHasAttr, safeGetAttrNS,
+    safeMatches, safeClosest, safeText, safeParentEl, safeConnected,
+    safeContains, safeRect, safeContentEditable, safeQS,
+  } = internal.dom;
 
   const INTERACTIVE_ROLES = new Set([
     "button", "link", "checkbox", "radio", "switch",
@@ -26,48 +31,47 @@
   const EDIT_NAV_KEYS = new Set([
     "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown",
   ]);
-  const DISCRETE_LABEL_INPUT_TYPES = new Set(["checkbox", "radio", "button", "submit", "reset", "image"]);
+  const DISCRETE_LABEL_INPUT_TYPES = new Set(["checkbox", "radio", "button", "submit", "reset"]);
+  const NON_DOC_FOCUS_TAGS = new Set(["iframe", "frame", "object", "embed"]);
   const NATIVE_ACTIVATOR_TAGS = new Set(["button", "input", "select", "textarea", "summary", "label"]);
 
-  const pg = (proto, prop) => { const d = proto ? Object.getOwnPropertyDescriptor(proto, prop) : null; return d && typeof d.get === "function" ? d.get : null; };
-  const pm = (proto, prop) => (proto && typeof proto[prop] === "function" ? proto[prop] : null);
-  const elGetAttr = pm(Element.prototype, "getAttribute"), elHasAttr = pm(Element.prototype, "hasAttribute");
-  const elGetAttrNS = pm(Element.prototype, "getAttributeNS"), elClosest = pm(Element.prototype, "closest");
-  const elMatches = pm(Element.prototype, "matches"), elTagNameGet = pg(Element.prototype, "tagName"), elNsGet = pg(Element.prototype, "namespaceURI");
+  const ps = (proto, prop) => { const d = proto ? Object.getOwnPropertyDescriptor(proto, prop) : null; return d && typeof d.set === "function" ? d.set : null; };
+  const elScrollIntoView = pm(Element.prototype, "scrollIntoView");
+  const htmlFocus = pm(HTMLElement.prototype, "focus");
+  const evDispatch = pm(EventTarget.prototype, "dispatchEvent");
+  const nodeTextSet = ps(Node.prototype, "textContent");
   const formActionGet = pg(HTMLFormElement.prototype, "action"), formMethodGet = pg(HTMLFormElement.prototype, "method");
   const formEnctypeGet = pg(HTMLFormElement.prototype, "enctype"), formNoValidateGet = pg(HTMLFormElement.prototype, "noValidate");
   const btnTypeGet = pg(HTMLButtonElement.prototype, "type"), btnNameGet = pg(HTMLButtonElement.prototype, "name"), btnValueGet = pg(HTMLButtonElement.prototype, "value");
-  const btnFormGet = pg(HTMLButtonElement.prototype, "form"), btnDisabledGet = pg(HTMLButtonElement.prototype, "disabled");
+  const btnFormGet = pg(HTMLButtonElement.prototype, "form"), btnDisabledGet = pg(HTMLButtonElement.prototype, "disabled"), btnLabelsGet = pg(HTMLButtonElement.prototype, "labels");
   const btnFormActionGet = pg(HTMLButtonElement.prototype, "formAction"), btnFormMethodGet = pg(HTMLButtonElement.prototype, "formMethod"), btnFormEnctypeGet = pg(HTMLButtonElement.prototype, "formEnctype");
   const inpTypeGet = pg(HTMLInputElement.prototype, "type"), inpNameGet = pg(HTMLInputElement.prototype, "name"), inpValueGet = pg(HTMLInputElement.prototype, "value");
-  const inpFormGet = pg(HTMLInputElement.prototype, "form"), inpReadOnlyGet = pg(HTMLInputElement.prototype, "readOnly"), inpDisabledGet = pg(HTMLInputElement.prototype, "disabled");
+  const inpFormGet = pg(HTMLInputElement.prototype, "form"), inpReadOnlyGet = pg(HTMLInputElement.prototype, "readOnly"), inpDisabledGet = pg(HTMLInputElement.prototype, "disabled"), inpLabelsGet = pg(HTMLInputElement.prototype, "labels");
   const inpFormActionGet = pg(HTMLInputElement.prototype, "formAction"), inpFormMethodGet = pg(HTMLInputElement.prototype, "formMethod"), inpFormEnctypeGet = pg(HTMLInputElement.prototype, "formEnctype");
-  const selNameGet = pg(HTMLSelectElement.prototype, "name"), selFormGet = pg(HTMLSelectElement.prototype, "form"), selDisabledGet = pg(HTMLSelectElement.prototype, "disabled");
-  const taNameGet = pg(HTMLTextAreaElement.prototype, "name"), taFormGet = pg(HTMLTextAreaElement.prototype, "form"), taValueGet = pg(HTMLTextAreaElement.prototype, "value"), taReadOnlyGet = pg(HTMLTextAreaElement.prototype, "readOnly"), taDisabledGet = pg(HTMLTextAreaElement.prototype, "disabled");
+  const selNameGet = pg(HTMLSelectElement.prototype, "name"), selFormGet = pg(HTMLSelectElement.prototype, "form"), selDisabledGet = pg(HTMLSelectElement.prototype, "disabled"), selLabelsGet = pg(HTMLSelectElement.prototype, "labels");
+  const selMultipleGet = pg(HTMLSelectElement.prototype, "multiple"), selOptionsGet = pg(HTMLSelectElement.prototype, "options"), selSelectedOptsGet = pg(HTMLSelectElement.prototype, "selectedOptions"), selValueGet = pg(HTMLSelectElement.prototype, "value");
+  const optValueGet = pg(HTMLOptionElement.prototype, "value"), optSelectedGet = pg(HTMLOptionElement.prototype, "selected"), optSelectedSet = ps(HTMLOptionElement.prototype, "selected");
+  const taNameGet = pg(HTMLTextAreaElement.prototype, "name"), taFormGet = pg(HTMLTextAreaElement.prototype, "form"), taValueGet = pg(HTMLTextAreaElement.prototype, "value"), taReadOnlyGet = pg(HTMLTextAreaElement.prototype, "readOnly"), taDisabledGet = pg(HTMLTextAreaElement.prototype, "disabled"), taLabelsGet = pg(HTMLTextAreaElement.prototype, "labels");
   const lblControlGet = pg(HTMLLabelElement.prototype, "control"), aHrefGet = pg(HTMLAnchorElement.prototype, "href"), areaHrefGet = pg(HTMLAreaElement.prototype, "href");
-  const iframeCwGet = pg(HTMLIFrameElement.prototype, "contentWindow"), frameCwGet = pg(HTMLFrameElement.prototype, "contentWindow");
   const RESERVED_TARGETS = new Set(["", "_self", "_top", "_parent", "_blank"]);
-  const readEditableValue = (el) => { const t = safeTag(el); return t === "input" && inpValueGet ? String(inpValueGet.call(el) || "") : t === "textarea" && taValueGet ? String(taValueGet.call(el) || "") : String(el && el.textContent || ""); };
+  const readEditableValue = (el) => { const t = safeTag(el); return t === "input" && inpValueGet ? String(inpValueGet.call(el) || "") : t === "textarea" && taValueGet ? String(taValueGet.call(el) || "") : safeText(el); };
   const isNamedTarget = (raw) => { const s = String(raw || ""); return s !== "" && !RESERVED_TARGETS.has(s.toLowerCase()); };
-
-  const safeTag = (el) => (el && el.nodeType === 1 ? String(elTagNameGet ? elTagNameGet.call(el) : el.tagName || "").toLowerCase() : "");
-  const safeNs = (el) => (el && el.nodeType === 1 ? String(elNsGet ? elNsGet.call(el) : el.namespaceURI || "") : "");
-  const safeHasAttr = (el, name) => Boolean(el && el.nodeType === 1 && elHasAttr && elHasAttr.call(el, name));
-  const safeGetAttr = (el, name) => (el && el.nodeType === 1 && elGetAttr ? elGetAttr.call(el, name) : null);
-  const safeMatches = (el, sel) => Boolean(el && el.nodeType === 1 && elMatches && elMatches.call(el, sel));
   const isHtmlLink = (el) => safeNs(el) === HTML_NS && (safeTag(el) === "a" || safeTag(el) === "area") && safeHasAttr(el, "href");
-  const isHtmlOption = (el) => Boolean(el && el.nodeType === 1 && safeNs(el) === HTML_NS && (safeTag(el) === "option" || safeTag(el) === "optgroup"));
-  const hitsHtmlOption = (el) => Boolean(el && (isHtmlOption(el) || (elClosest && isHtmlOption(elClosest.call(el, "option, optgroup")))));
+  const isHtmlOption = (el) => isElem(el) && safeNs(el) === HTML_NS && (safeTag(el) === "option" || safeTag(el) === "optgroup");
+  const hitsHtmlOption = (el) => Boolean(el && (isHtmlOption(el) || isHtmlOption(safeClosest(el, "option, optgroup"))));
+  const isHtmlImageInput = (el) => isElem(el) && safeNs(el) === HTML_NS && safeTag(el) === "input" && String(inpTypeGet ? inpTypeGet.call(el) : "").toLowerCase() === "image";
   const isDiscreteLabelControl = (el) => {
     const t = safeTag(el);
     return safeNs(el) === HTML_NS && (t === "button" || (t === "input" && DISCRETE_LABEL_INPUT_TYPES.has(String(inpTypeGet ? inpTypeGet.call(el) : "text").toLowerCase())));
   };
   const clearKeyObserver = () => { if (!activeKeyObserver) return; try { window.removeEventListener("keydown", activeKeyObserver.fn, true); } catch (_) {} activeKeyObserver = null; };
-  const isSvgAnchor = (el) => el && el.nodeType === 1 && safeNs(el) === SVG_NS && safeTag(el) === "a" && (safeHasAttr(el, "href") || Boolean(elGetAttrNS && elGetAttrNS.call(el, XLINK_NS, "href") !== null));
+  const isSvgAnchor = (el) => isElem(el) && safeNs(el) === SVG_NS && safeTag(el) === "a" && (safeHasAttr(el, "href") || safeGetAttrNS(el, XLINK_NS, "href") !== null);
   const controlGetter = (tag, b, i, s, t) => (tag === "button" ? b : tag === "input" ? i : tag === "select" ? s : tag === "textarea" ? t : null);
+  const safeLabels = (el) => { const lg = controlGetter(safeTag(el), btnLabelsGet, inpLabelsGet, selLabelsGet, taLabelsGet); return lg ? lg.call(el) : null; };
+  const safeLabelCtrl = (el) => (safeNs(el) === HTML_NS && safeTag(el) === "label" && lblControlGet ? lblControlGet.call(el) : null);
 
   function isDisabledEl(el) {
-    if (!el || el.nodeType !== 1) return true;
+    if (!isElem(el)) return true;
     const t = safeTag(el);
     const ns = safeNs(el);
     if (ns === HTML_NS) {
@@ -79,7 +83,7 @@
   }
 
   function isEditableEl(el) {
-    if (!el || el.nodeType !== 1 || isDisabledEl(el)) return false;
+    if (!isElem(el) || isDisabledEl(el)) return false;
     const tag = safeTag(el);
     if (safeNs(el) === HTML_NS && (tag === "input" || tag === "textarea")) {
       const ro = tag === "input" ? inpReadOnlyGet : taReadOnlyGet;
@@ -87,7 +91,7 @@
       const t = tag === "input" ? String(inpTypeGet ? inpTypeGet.call(el) : "text").toLowerCase() : "";
       return tag === "textarea" || !["button", "submit", "reset", "checkbox", "radio", "file", "image", "hidden"].includes(t);
     }
-    return Boolean(el.isContentEditable);
+    return safeContentEditable(el);
   }
 
   const SUBMIT_VALUE_INPUT_TYPES = new Set(["submit", "image", "reset", "button", "checkbox", "radio"]);
@@ -108,15 +112,15 @@
   }
 
   function isInteractiveEl(el, target) {
-    if (!el || el.nodeType !== 1) return false;
+    if (!isElem(el)) return false;
     const tag = safeTag(el);
     const ns = safeNs(el);
     if (ns === HTML_NS && INTERACTIVE_TAGS.has(tag)) return true;
-    if (ns === HTML_NS && tag === "label" && el !== target && (lblControlGet ? lblControlGet.call(el) : el.control) !== target) return true;
+    if (ns === HTML_NS && tag === "label" && el !== target && safeLabelCtrl(el) !== target) return true;
     if (isHtmlLink(el) || isSvgAnchor(el)) return true;
     const role = String(safeGetAttr(el, "role") || "").trim().toLowerCase();
     if (role && INTERACTIVE_ROLES.has(role)) return true;
-    if (el.isContentEditable) return true;
+    if (safeContentEditable(el)) return true;
     const tabIdx = safeGetAttr(el, "tabindex");
     if (tabIdx !== null && Number.isFinite(Number(tabIdx)) && Number(tabIdx) >= 0) return true;
     return false;
@@ -125,36 +129,34 @@
   function hitsTarget(hit, target) {
     if (!hit || !target) return false;
     if (hit === target) return true;
-    const rawLabelCtrl =
-      safeNs(target) === HTML_NS && safeTag(target) === "label"
-        ? (lblControlGet ? lblControlGet.call(target) : target.control)
-        : null;
+    const rawLabelCtrl = safeLabelCtrl(target);
     const labelCtrl = isDiscreteLabelControl(rawLabelCtrl) ? rawLabelCtrl : null;
-    if (target.contains(hit)) {
+    if (safeContains(target, hit)) {
       let cur = hit;
       while (cur && cur !== target) {
         if (cur !== labelCtrl && isInteractiveEl(cur, target)) return false;
-        cur = cur.parentElement;
+        cur = safeParentEl(cur);
       }
       return cur === target;
     }
-    if (labelCtrl && (hit === labelCtrl || labelCtrl.contains(hit))) {
+    if (labelCtrl && (hit === labelCtrl || safeContains(labelCtrl, hit))) {
       let cur = hit;
       while (cur && cur !== labelCtrl) {
         if (isInteractiveEl(cur, labelCtrl)) return false;
-        cur = cur.parentElement;
+        cur = safeParentEl(cur);
       }
       return cur === labelCtrl;
     }
-    if (target.labels) {
-      for (let i = 0; i < target.labels.length; i += 1) {
-        const lbl = target.labels[i];
+    const labels = safeLabels(target);
+    if (labels) {
+      for (let i = 0; i < labels.length; i += 1) {
+        const lbl = labels[i];
         if (hit === lbl) return true;
-        if (lbl.contains(hit)) {
+        if (safeContains(lbl, hit)) {
           let cur = hit;
           while (cur && cur !== lbl) {
             if (isInteractiveEl(cur, target)) return false;
-            cur = cur.parentElement;
+            cur = safeParentEl(cur);
           }
           return cur === lbl;
         }
@@ -164,34 +166,34 @@
   }
 
   function getBaseTarget() {
-    const base = document.querySelector && document.querySelector("base[target]");
+    const base = safeQS(document, "base[target]");
     return base ? String(safeGetAttr(base, "target") || "") : "";
   }
 
   function findNearestNativeActivator(startEl) {
     let cur = startEl;
-    while (cur && cur.nodeType === 1) {
+    while (cur && isElem(cur)) {
       if (isSvgAnchor(cur) || isHtmlLink(cur)) return cur;
       if (safeNs(cur) === HTML_NS && NATIVE_ACTIVATOR_TAGS.has(safeTag(cur))) return cur;
-      cur = cur.parentElement;
+      cur = safeParentEl(cur);
     }
     return null;
   }
 
   function resolveActivator(el, hitEl) {
-    if (!el || el.nodeType !== 1 || !el.isConnected) {
+    if (!isElem(el) || !safeConnected(el)) {
       return { ok: false, error: "unavailable", reason: "disconnected" };
     }
     if (hitsHtmlOption(el) || hitsHtmlOption(hitEl)) {
       return { ok: false, error: "unsupported_capability", reason: "option_click_unsupported_use_selectValue" };
     }
-    const start = hitEl && hitEl.nodeType === 1 && el.contains(hitEl) ? hitEl : el;
+    const start = isElem(hitEl) && safeContains(el, hitEl) ? hitEl : el;
     let activator = findNearestNativeActivator(start) || el;
     if (isSvgAnchor(activator)) {
       return { ok: false, error: "unsupported_capability", reason: "svg_link_unsupported" };
     }
     if (safeNs(activator) === HTML_NS && safeTag(activator) === "label") {
-      const ctrl = lblControlGet ? lblControlGet.call(activator) : activator.control;
+      const ctrl = safeLabelCtrl(activator);
       if (safeHasAttr(activator, "for") && !ctrl) {
         return { ok: false, error: "unavailable", reason: "unresolved_label" };
       }
@@ -200,7 +202,10 @@
     if (isSvgAnchor(activator)) {
       return { ok: false, error: "unsupported_capability", reason: "svg_link_unsupported" };
     }
-    if (!activator.isConnected || isDisabledEl(activator)) {
+    if (isHtmlImageInput(activator) || isHtmlImageInput(el) || isHtmlImageInput(hitEl)) {
+      return { ok: false, error: "unsupported_capability", reason: "image_input_unsupported" };
+    }
+    if (!safeConnected(activator) || isDisabledEl(activator)) {
       return { ok: false, error: "unavailable", reason: "activator_disabled_or_detached" };
     }
     return { ok: true, activator };
@@ -231,7 +236,7 @@
     }
     const isNativeSubmitter = isFormCtrl && ((tag === "button" && actType === "submit") || (tag === "input" && (actType === "submit" || actType === "image")));
     const hasFormSubmit = isNativeSubmitter && formRef !== null;
-    const closestLink = elClosest ? elClosest.call(activator, "a[href], area[href]") : null;
+    const closestLink = safeClosest(activator, "a[href], area[href]");
     if (closestLink && isSvgAnchor(closestLink)) return { ok: false, error: "unsupported_capability", reason: "svg_link_unsupported" };
     const hasHtmlLink = Boolean(closestLink && isHtmlLink(closestLink));
     let actionKind = "other_control";
@@ -304,12 +309,12 @@
       return { ok: false, mutated: false, error: before.error || "unavailable", message: "Unresolved native activation: " + before.reason };
     }
     try {
-      el.scrollIntoView({ block: "center", inline: "center" });
+      if (elScrollIntoView) elScrollIntoView.call(el, { block: "center", inline: "center" });
     } catch (_) {}
-    if (!el.isConnected || isDisabledEl(el)) {
+    if (!safeConnected(el) || isDisabledEl(el)) {
       return { ok: false, mutated: false, error: "unavailable", message: "Target element changed during scroll." };
     }
-    const rect = el.getBoundingClientRect();
+    const rect = safeRect(el);
     if (!rect || rect.width <= 0 || rect.height <= 0) {
       return { ok: false, mutated: false, error: "unavailable", message: "Target element has zero layout size." };
     }
@@ -338,7 +343,7 @@
       return { ok: false, mutated: false, error: "unavailable", message: "Click gesture state missing or mismatched." };
     }
     const el = scope.node;
-    if (!el.isConnected || isDisabledEl(el)) {
+    if (!safeConnected(el) || isDisabledEl(el)) {
       activeGesture = null;
       return { ok: false, mutated: false, error: "unavailable", message: "Target element is disabled or disconnected." };
     }
@@ -396,9 +401,9 @@
     const before = resolveNativeActivation(el, null, mode);
     if (!before.ok) return { ok: false, mutated: false, error: before.error || "unavailable", message: "Unresolved native activation: " + before.reason };
     const preFocusVal = mode === "fill" ? readEditableValue(el) : null;
-    try { el.focus({ preventScroll: false }); } catch (_) { try { el.focus(); } catch (_) {} }
+    try { if (htmlFocus) htmlFocus.call(el, { preventScroll: false }); } catch (_) { try { if (htmlFocus) htmlFocus.call(el); } catch (_) {} }
     await drainMicrotasks();
-    if (!el.isConnected || isDisabledEl(el)) return { ok: false, mutated: false, error: "unavailable", message: "Target element changed after focus." };
+    if (!safeConnected(el) || isDisabledEl(el)) return { ok: false, mutated: false, error: "unavailable", message: "Target element changed after focus." };
     if (document.activeElement !== el) return { ok: false, mutated: false, error: "unavailable", message: "Focus did not land on target element." };
     if (mode === "fill" && readEditableValue(el) !== preFocusVal) return { ok: false, mutated: false, error: "unavailable", message: "Target editable value changed during focus." };
     const after = resolveNativeActivation(el, null, mode);
@@ -431,10 +436,11 @@
     const scope = resolveScope(payload && payload.handle);
     if (!scope.ok) return { ok: true, value: { intact: false, reason: "disconnected" } };
     if (!g || g.handle !== payload.handle || g.el !== scope.node) return { ok: true, value: { intact: false, reason: "key_gesture_lost" } };
-    if (!g.el.isConnected) return { ok: true, value: { intact: false, reason: "detached_after_keydown" } };
+    if (!safeConnected(g.el)) return { ok: true, value: { intact: false, reason: "detached_after_keydown" } };
     if (!g.obs || g.obs.wrongTarget) return { ok: true, value: { intact: false, reason: "keydown_target_mismatch" } };
     if (!g.obs.matched) return { ok: true, value: { intact: false, reason: "keydown_target_unverified" } };
-    // Browser-side CDP proof (verify_focus_same_document) authoritatively checks cross-frame focus.
+    if (!document.hasFocus()) return { ok: true, value: { intact: false, reason: "top_document_unfocused" } };
+    if (NON_DOC_FOCUS_TAGS.has(safeTag(document.activeElement))) return { ok: true, value: { intact: false, reason: "focus_in_child_frame_element" } };
     return { ok: true, value: { intact: true, reason: "", needsDocFocusProof: true } };
   }
 
@@ -442,7 +448,8 @@
     const scope = resolveScope(payload && payload.handle);
     if (!scope.ok) return scope;
     try {
-      scope.node.scrollIntoView({ block: "center", inline: "center" });
+      if (!elScrollIntoView) return { ok: false, mutated: false, error: "unavailable", message: "scrollIntoView unavailable." };
+      elScrollIntoView.call(scope.node, { block: "center", inline: "center" });
     } catch (err) {
       return { ok: false, mutated: false, error: "unavailable", message: String(err) };
     }
@@ -458,11 +465,10 @@
   }
 
   function setNativeValue(el, text) {
-    const tag = el.tagName ? el.tagName.toLowerCase() : "";
+    const tag = safeTag(el);
     const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, "value");
     if (desc && desc.set) desc.set.call(el, text);
-    else el.value = text;
   }
 
   async function applyFill(payload) {
@@ -476,15 +482,17 @@
     const cur = resolveNativeActivation(el, null, "fill");
     if (!cur.ok || !fingerprintsEqual(fg.fp, cur.fp)) return { ok: false, mutated: false, error: (!cur.ok && cur.error) || "unavailable", message: "Target native activation changed before fill." };
     const text = String(payload && payload.text !== undefined ? payload.text : "");
-    const tag = el.tagName ? el.tagName.toLowerCase() : "";
+    const tag = safeTag(el);
     const sensitive = isSensitiveInput(el);
     if (tag === "input" || tag === "textarea") setNativeValue(el, text);
-    else el.textContent = text;
-    el.dispatchEvent(new Event("input", { bubbles: true, cancelable: false }));
-    el.dispatchEvent(new Event("change", { bubbles: true, cancelable: false }));
+    else if (nodeTextSet) nodeTextSet.call(el, text);
+    if (evDispatch) {
+      evDispatch.call(el, new Event("input", { bubbles: true, cancelable: false }));
+      evDispatch.call(el, new Event("change", { bubbles: true, cancelable: false }));
+    }
     await drainMicrotasks();
-    if (!el.isConnected || sensitive) return { ok: true, value: { readback: "unavailable" } };
-    const actual = tag === "input" || tag === "textarea" ? String(el.value) : String(el.textContent || "");
+    if (!safeConnected(el) || sensitive) return { ok: true, value: { readback: "unavailable" } };
+    const actual = readEditableValue(el);
     return { ok: true, value: { readback: actual === text ? "matched" : "mismatched" } };
   }
 
@@ -492,34 +500,36 @@
     const scope = resolveScope(payload && payload.handle);
     if (!scope.ok) return scope;
     const el = scope.node;
-    const tag = el.tagName ? el.tagName.toLowerCase() : "";
+    const tag = safeTag(el);
     if (tag !== "select") return { ok: false, mutated: false, error: "invalid_input", message: "selectValue() requires a <select> element." };
-    if (el.multiple === true) return { ok: false, mutated: false, error: "invalid_input", message: "selectValue() does not support <select multiple>." };
+    if (selMultipleGet && selMultipleGet.call(el) === true) return { ok: false, mutated: false, error: "invalid_input", message: "selectValue() does not support <select multiple>." };
     if (isDisabledEl(el)) return { ok: false, mutated: false, error: "invalid_input", message: "Target <select> element is disabled." };
     const targetValue = String(payload && payload.value !== undefined ? payload.value : "");
+    const options = selOptionsGet ? selOptionsGet.call(el) : [];
     const matches = [];
-    for (let i = 0; i < el.options.length; i += 1) {
-      const opt = el.options[i];
-      if (!isOptionEffectivelyDisabled(opt) && String(opt.value) === targetValue) matches.push(opt);
+    for (let i = 0; i < options.length; i += 1) {
+      const opt = options[i];
+      if (!isOptionEffectivelyDisabled(opt) && String(optValueGet ? optValueGet.call(opt) : "") === targetValue) matches.push(opt);
     }
     if (matches.length === 0) return { ok: false, mutated: false, error: "not_found", message: "No enabled <option> matches exact value." };
     if (matches.length > 1) return { ok: false, mutated: false, error: "ambiguous", message: "Multiple enabled <option> elements match exact value." };
     const chosen = matches[0];
-    chosen.selected = true;
-    el.dispatchEvent(new Event("input", { bubbles: true, cancelable: false }));
-    el.dispatchEvent(new Event("change", { bubbles: true, cancelable: false }));
+    if (optSelectedSet) optSelectedSet.call(chosen, true);
+    if (evDispatch) {
+      evDispatch.call(el, new Event("input", { bubbles: true, cancelable: false }));
+      evDispatch.call(el, new Event("change", { bubbles: true, cancelable: false }));
+    }
     await drainMicrotasks();
-    if (!el.isConnected) return { ok: true, value: { readback: "unavailable" } };
+    if (!safeConnected(el)) return { ok: true, value: { readback: "unavailable" } };
+    const selectedOpts = selSelectedOptsGet ? selSelectedOptsGet.call(el) : null;
     const okSelected = (
       !isDisabledEl(el) &&
-      chosen.isConnected &&
-      el.contains(chosen) &&
+      safeConnected(chosen) &&
+      safeContains(el, chosen) &&
       !isOptionEffectivelyDisabled(chosen) &&
-      chosen.selected === true &&
-      el.selectedOptions &&
-      el.selectedOptions.length === 1 &&
-      el.selectedOptions[0] === chosen &&
-      String(el.value) === targetValue
+      Boolean(optSelectedGet && optSelectedGet.call(chosen)) &&
+      Boolean(selectedOpts && selectedOpts.length === 1 && selectedOpts[0] === chosen) &&
+      String(selValueGet ? selValueGet.call(el) : "") === targetValue
     );
     return { ok: true, value: { readback: okSelected ? "matched" : "mismatched" } };
   }

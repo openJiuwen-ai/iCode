@@ -8,6 +8,7 @@ and the cache-only ``browser_state`` context with ``@extension.runtime(scope="se
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Annotated
 
@@ -31,12 +32,20 @@ class BrowserSessionRuntime:
 
     async def aclose(self) -> None:
         failures: list[str] = []
-        for key in list(self.owners):
-            closed, warning = await self.registry.close(key)
-            if closed:
-                self.owners.discard(key)
-            else:
-                failures.append(warning or f"Unconfirmed browser exit for {key}")
+        retry_budget = min(2.0, self.registry.config.close_timeout)
+        try:
+            for key in list(self.owners):
+                closed, warning = await self.registry.close(key)
+                if not closed:
+                    # Host pops the session instance before calling aclose() once; do one bounded retry.
+                    closed, warning = await self.registry.close(key, timeout_s=retry_budget)
+                if closed:
+                    self.owners.discard(key)
+                else:
+                    failures.append(warning or f"Unconfirmed browser exit for {key}")
+        except asyncio.CancelledError:
+            self.registry.terminate_all_sync()
+            raise
         if failures:
             raise BrowserError("unavailable", "; ".join(failures))
 

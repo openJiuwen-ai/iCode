@@ -254,37 +254,54 @@ class ChromeDriver:
     async def open_tab(self, url: str, *, tab_id: str | None = None) -> TabSummary:
         safe_url = ensure_navigation_allowed(url, self._config)
         client = self._require_client()
-        if tab_id is not None:
-            tab = self._require_tab(tab_id)
-            tab.doc_epoch += 1
-            tab.isolated_context_id = None
-            tab.runtime_sha256 = ""
-        else:
-            created = await client.send("Target.createTarget", {"url": "about:blank"}, timeout=5.0)
-            target_id = str(created.get("targetId") or "")
-            if not target_id:
-                raise BrowserError("chrome_error", "Target.createTarget did not return targetId.")
-            session_id, main_frame_id, _ = await attach_page_target(
-                client,
-                target_id,
-                enable_fetch_guard=enable_document_fetch_guard,
-            )
-            new_id = f"tab-{self._instance_id}-{self._next_tab_num}"
-            self._next_tab_num += 1
-            tab = TabRecord(new_id, target_id, session_id, main_frame_id=main_frame_id)
-            self._tabs[new_id] = tab
+        prev_active_id = self._active_tab_id
+        prev_target_id = self._tabs[prev_active_id].target_id if prev_active_id in self._tabs else ""
+        created_target_id = ""
+        provisional_tab_id = ""
 
-        tab.nav_error = None
+        async def _rollback_new_tab() -> None:
+            if provisional_tab_id:
+                self._tabs.pop(provisional_tab_id, None)
+            if created_target_id:
+                with contextlib.suppress(Exception):
+                    await client.send("Target.closeTarget", {"targetId": created_target_id}, timeout=2.0)
+            if prev_active_id and prev_active_id in self._tabs:
+                self._active_tab_id = prev_active_id
+                if prev_target_id:
+                    with contextlib.suppress(Exception):
+                        await client.send("Target.activateTarget", {"targetId": prev_target_id}, timeout=2.0)
+
         try:
-            final_url, title = await navigate_and_wait_ready(client, tab.session_id, safe_url, timeout_s=15.0)
-        except BrowserError:
+            if tab_id is not None:
+                tab = self._require_tab(tab_id)
+                tab.doc_epoch += 1
+                tab.isolated_context_id = None
+                tab.runtime_sha256 = ""
+            else:
+                created = await client.send("Target.createTarget", {"url": "about:blank"}, timeout=5.0)
+                created_target_id = str(created.get("targetId") or "")
+                if not created_target_id:
+                    raise BrowserError("chrome_error", "Target.createTarget did not return targetId.")
+                session_id, main_frame_id, _ = await attach_page_target(
+                    client, created_target_id, enable_fetch_guard=enable_document_fetch_guard
+                )
+                provisional_tab_id = f"tab-{self._instance_id}-{self._next_tab_num}"
+                self._next_tab_num += 1
+                tab = TabRecord(provisional_tab_id, created_target_id, session_id, main_frame_id=main_frame_id)
+                self._tabs[provisional_tab_id] = tab
+            tab.nav_error = None
+            try:
+                final_url, title = await navigate_and_wait_ready(client, tab.session_id, safe_url, timeout_s=15.0)
+            except BrowserError:
+                if tab.nav_error is not None:
+                    raise BrowserError(*tab.nav_error) from None
+                raise
             if tab.nav_error is not None:
-                code, msg = tab.nav_error
-                raise BrowserError(code, msg) from None
+                raise BrowserError(*tab.nav_error)
+        except BaseException:
+            if created_target_id:
+                await _rollback_new_tab()
             raise
-        if tab.nav_error is not None:
-            code, msg = tab.nav_error
-            raise BrowserError(code, msg)
         tab.url = final_url
         tab.title = title
         self._active_tab_id = tab.tab_id
@@ -561,7 +578,9 @@ class ChromeDriver:
     def terminate_sync(self) -> None:
         if self._closed:
             return
-        if terminate_browser_sync(self._launch):
+        confirmed, warning = terminate_browser_sync(self._launch)
+        self._last_warning = warning
+        if confirmed:
             self._closed = True
             self._client = None
             self._launch = None

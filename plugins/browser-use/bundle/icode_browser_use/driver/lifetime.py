@@ -52,27 +52,32 @@ async def shutdown_browser_gracefully(
         warnings.append(f"chrome_pid_{proc.pid}_still_alive")
         return False, "; ".join(warnings)
 
-    profile = launch.profile_dir
-    if profile is not None and Path(profile).exists():
-        try:
-            cleanup_profile(profile)
-        except OSError as exc:
-            warnings.append(f"profile_cleanup_failed: {exc}")
-        if Path(profile).exists():
-            warnings.append(f"profile_cleanup_pending: {Path(profile).name}")
+    prof_warn = _cleanup_profile_with_warning(launch.profile_dir)
+    if prof_warn:
+        warnings.append(prof_warn)
     return True, "; ".join(warnings)
 
 
-def terminate_browser_sync(launch: LaunchResult | None) -> bool:
-    """Synchronous last-resort kill for cancellation/atexit teardown."""
+def _cleanup_profile_with_warning(profile: Path | None) -> str:
+    if profile is None or not Path(profile).exists():
+        return ""
+    warnings: list[str] = []
+    try:
+        cleanup_profile(profile)
+    except OSError as exc:
+        warnings.append(f"profile_cleanup_failed: {exc}")
+    if Path(profile).exists():
+        warnings.append(f"profile_cleanup_pending: {Path(profile).name}")
+    return "; ".join(warnings)
+
+
+def terminate_browser_sync(launch: LaunchResult | None) -> tuple[bool, str]:
+    """Synchronous last-resort kill for cancellation/atexit teardown. Returns ``(confirmed_dead, warning)``."""
     if launch is None:
-        return True
+        return True, ""
     proc = launch.child
     with contextlib.suppress(Exception):
         proc.terminate_tree_sync(timeout=2.0)
     if proc.alive:
-        return False
-    if launch.profile_dir is not None:
-        with contextlib.suppress(Exception):
-            cleanup_profile(launch.profile_dir)
-    return True
+        return False, f"chrome_pid_{proc.pid}_still_alive"
+    return True, _cleanup_profile_with_warning(launch.profile_dir)

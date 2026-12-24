@@ -276,7 +276,7 @@ async def test_r2_2_3_press_allowlist_and_passive_keydown_target_proof_real_chro
         # 2. Target negative (Item 2 Escape & Tab pre-keyDown focus hijack): timer moves focus to #b before keyDown ->
         # passive observer catches wrong keydown target -> suppresses keyUp, records unknown, quarantines!
         html_hijack = (
-            '<input id="a" value="10"><input id="b" value="890">'
+            '<input id="a" value="10"><input id="b" value="890"><input id="c" value="3">'
             '<div id="ups"></div>'
             "<script>"
             "const a = document.getElementById('a'), b = document.getElementById('b'), ups = document.getElementById('ups');"
@@ -560,7 +560,7 @@ async def test_r2_7_session_runtime_aclose_retains_unconfirmed_owner_component(t
 
     def _factory(owner: Any, cfg: Any) -> _FlakyCloseDriver:
         del cfg
-        drv = _FlakyCloseDriver(exit_on_call=2 if owner.key[1] == "stubborn" else 1)
+        drv = _FlakyCloseDriver(exit_on_call=3 if owner.key[1] == "stubborn" else 1)
         drivers[owner.key] = drv
         return drv
 
@@ -577,18 +577,18 @@ async def test_r2_7_session_runtime_aclose_retains_unconfirmed_owner_component(t
     await browser_open(ctx_clean, "http://127.0.0.1/b")
     assert rt.registry.active_quota_count == 2
 
-    # First aclose(): clean owner closes and is removed; stubborn owner remains for retry and raises to host.
+    # First aclose(): clean owner closes and is removed; stubborn owner exhausts bounded retry (2 calls), remains for retry and raises to host.
     with pytest.raises(BrowserError) as exc:
         await rt.aclose()
     assert exc.value.code == "unavailable"
     assert ("s7", "clean") not in rt.owners
     assert ("s7", "stubborn") in rt.owners
-    assert drivers[("s7", "stubborn")].close_calls == 1
+    assert drivers[("s7", "stubborn")].close_calls == 2
     assert rt.registry.active_quota_count == 1
 
-    # Second aclose(): retries stubborn owner, confirms exit, empties owners, releases quota.
+    # Second aclose(): retries stubborn owner (3rd call), confirms exit, empties owners, releases quota.
     await rt.aclose()
-    assert drivers[("s7", "stubborn")].close_calls == 2
+    assert drivers[("s7", "stubborn")].close_calls == 3
     assert rt.owners == set()
     assert rt.registry.active_quota_count == 0
 

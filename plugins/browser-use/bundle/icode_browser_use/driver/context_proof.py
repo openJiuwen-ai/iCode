@@ -24,9 +24,12 @@ _NAME_PROBE_EXPR = (
     "({actualName: String(window.name || ''), hasOpener: window.opener !== null, nFrames: Number(window.length)})"
 )
 _ROOT_FOCUS_EXPR = (
-    "({hasFocus: Boolean(document.hasFocus()), "
-    "activeTag: String(document.activeElement ? document.activeElement.tagName : '').toLowerCase(), "
-    "nFrames: Number(window.length)})"
+    "(() => {"
+    " const ae = document.activeElement;"
+    " const tg = Object.getOwnPropertyDescriptor(Element.prototype, 'tagName');"
+    " const tag = ae instanceof Element && tg && tg.get ? String(tg.get.call(ae) || '').toLowerCase() : '';"
+    " return {hasFocus: Boolean(document.hasFocus()), activeTag: tag, nFrames: Number(window.length)};"
+    "})()"
 )
 _CHILD_FOCUS_EXPR = "({hasFocus: Boolean(document.hasFocus()), nFrames: Number(window.length)})"
 
@@ -324,7 +327,10 @@ async def verify_focus_same_document(
             return ContextProofResult(False, "unavailable", "frame_tree_unavailable")
         if len(frames) > _MAX_PROOF_FRAMES:
             return ContextProofResult(False, "unavailable", "frame_budget_exceeded")
-        for fid, pid, _lid, child_count in frames:
+        # Probe child frames first, then probe the root document last so focus shifts into a
+        # child frame during the scan are still caught immediately before keyUp.
+        ordered = [f for f in frames if f[1] != ""] + [f for f in frames if f[1] == ""]
+        for fid, pid, _lid, child_count in ordered:
             if not fid:
                 return ContextProofResult(False, "unavailable", "missing_frame_id")
             if pid == "":
