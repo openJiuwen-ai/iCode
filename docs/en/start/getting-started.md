@@ -205,6 +205,8 @@ When the agent is idle, type `!` in an empty input field to open a shell in the 
 - **Folding and expanding**: Thinking, tool calls, and intermediate text collapse into a compact activity row. Click to expand or collapse at any time, or run `/fold` to toggle all sections at once.
 - **Copying**: Mouse selection copies rendered text without wrap-induced line breaks. Click **Copy** beside a message header to copy the original Markdown and LaTeX (excluding thinking).
 
+If clicks stop working after you switch terminal tabs in VS Code, press **Ctrl+L** in the iCode chat input to request mouse events again. This can clear text selected in the terminal, so copy it first. Your draft stays intact.
+
 ## 5. End the session
 
 Type `/exit` or press **Ctrl+Q** to quit iCode.

@@ -811,7 +811,8 @@ class WorkflowGraph(DiagramViewport):
 
     def on_mouse_release(self, event: MouseRelease) -> None:
         """Another widget took the mouse, or this graph released it."""
-        self._end_pan()
+        if self.app.mouse_captured is not self:
+            self._end_pan()
 
     def on_blur(self) -> None:
         self._end_pan()
