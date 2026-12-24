@@ -24,6 +24,7 @@ from chrys.service.approval.safety_classifier import (
     BUSYBOX_SOURCE_CARRIER_APPLETS,
     PREJUDGE_SHELL_NAMES,
     busybox_applet_name,
+    has_explicit_shell_script,
     normalize_executable_name,
     prejudge_source_may_access_sensitive_data,
     scan_heredoc_header_end,
@@ -447,11 +448,6 @@ def _file_redirect(node: Any, data: bytes) -> tuple[bool, list[Any] | None]:
     return literal, arguments
 
 
-def _simple_file_redirect(node: Any, data: bytes) -> bool:
-    literal, arguments = _file_redirect(node, data)
-    return literal and arguments == []
-
-
 def _heredoc_file_redirects(node: Any) -> list[Any]:
     """Collect sibling redirects before the opener and nested redirects after it."""
     return node.parent.children[1:-1] + node.children_by_field_name("redirect")
@@ -498,7 +494,7 @@ def _redirect_body(node: Any, data: bytes) -> Any:
 
 
 def _command_suffix(
-    node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc], nested_redirects: set[int]
+    node: Any, data: bytes, heredocs: dict[int, LiteralHeredoc], nested_redirects: set[int], prefix: CommandNode
 ) -> tuple[int | None, list[Any] | None]:
     """Return the verified segment end and any arguments held by a file redirect."""
     parent = node.parent
@@ -512,7 +508,7 @@ def _command_suffix(
         literal_heredoc = heredocs.get(heredoc.id)
         if literal_heredoc is None:
             return None, None
-        arguments = _heredoc_arguments(heredoc, literal_heredoc, data)
+        arguments = _heredoc_arguments(heredoc, literal_heredoc, data, prefix)
         if arguments is None or (arguments and node.type == "subshell"):
             return None, None
         # The fallback blanks the verified opener and body, leaving the file redirects.
@@ -535,6 +531,13 @@ def _command_suffix(
         # A direct command owns its arguments even when the redirected statement
         # is itself an operand. The final redirect can extend past the last word.
         if node.type == "command" and parent.id in nested_redirects:
+            return parent.end_byte, trailing
+        # _redirect_body has already verified the final operand of a negated list.
+        negated = node.type == "negated_command" or (
+            node.type == "list" and node.children[-1].type == "negated_command"
+        )
+        condition = node.type == "command" and parent.parent.type in {"if_statement", "elif_clause", "while_statement"}
+        if (negated or condition) and has_explicit_shell_script(prefix.argv):
             return parent.end_byte, trailing
         standalone = node.type == "command" and parent.parent.type == "program"
         final_command = node.type in {"list", "pipeline"} and node.children[-1].type in {"command", "pipeline"}
@@ -576,30 +579,36 @@ def _literal_heredoc(node: Any, data: bytes, command: str) -> LiteralHeredoc | N
     return LiteralHeredoc((node.start_byte, opener_end), (body_start, end.end_byte))
 
 
-def _heredoc_arguments(node: Any, literal: LiteralHeredoc, data: bytes) -> list[Any] | None:
+def _heredoc_arguments(node: Any, literal: LiteralHeredoc, data: bytes, prefix: CommandNode) -> list[Any] | None:
     """Return verified header arguments, or None when the argv would be incomplete."""
     statement = node.parent
-    if (
-        statement.children[-1].id != node.id
-        or not covered(statement, data, _HORIZONTAL)
-        or not all(_simple_file_redirect(child, data) for child in _heredoc_file_redirects(node))
-    ):
+    if statement.children[-1].id != node.id or not covered(statement, data, _HORIZONTAL):
+        return None
+    trailing: list[Any] = []
+    for redirect in _heredoc_file_redirects(node):
+        target_literal, words = _file_redirect(redirect, data)
+        if not target_literal or words is None:
+            return None
+        trailing.extend(words)
+    if trailing and not has_explicit_shell_script(prefix.argv):
         return None
     offset = literal.redirect_span[1]
     arguments = node.children_by_field_name("argument")
-    if not arguments:
+    if not arguments and not trailing:
         return []
-    for argument in arguments:
-        if offset >= argument.start_byte or data[offset : argument.start_byte].strip(_HORIZONTAL):
+    # A file redirect before the opener is a sibling. After the opener it is
+    # a header child and its entire span must be accounted for.
+    for child in node.children_by_field_name("redirect") + arguments:
+        if offset >= child.start_byte or data[offset : child.start_byte].strip(_HORIZONTAL):
             return None
-        offset = argument.end_byte
+        offset = child.end_byte
     header_end = literal.body_span[0] - 1
     last = node.children[-3]  # Last header child before the verified body and terminator.
     if last.type == "comment" and last.end_byte == header_end and last.start_byte > offset:
         header_end = last.start_byte
     if data[offset:header_end].strip(_HORIZONTAL):
         return None
-    return arguments
+    return trailing + arguments
 
 
 @lru_cache(maxsize=1)
@@ -657,8 +666,9 @@ def analyze(command: str, *, dialect: str = "bash") -> Analysis:
                 continue
             body = _redirect_body(node, data)
             command_end = _end_before_redirect_fd(node, data, body.next_sibling)
-            suffix_end, arguments = _command_suffix(body, data, literal_heredocs, nested_redirects)
-            parsed = _parse_command(node, data, command_end, arguments)
+            prefix = _parse_command(node, data, command_end, [])
+            suffix_end, arguments = _command_suffix(body, data, literal_heredocs, nested_redirects, prefix)
+            parsed = prefix if arguments == [] else _parse_command(node, data, command_end, arguments)
             if suffix_end is not None and parsed.argv and parsed.source_span[1] < suffix_end:
                 command_suffixes.append((parsed.source_span[1], suffix_end))
             nodes.append(parsed)

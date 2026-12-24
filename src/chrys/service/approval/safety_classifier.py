@@ -885,6 +885,20 @@ def _prejudge_shell_payloads(shell: str, args: Sequence[str]) -> list[_SourcePay
     return []
 
 
+def has_explicit_shell_script(argv: tuple[str, ...] | None) -> bool:
+    """Check the literal prefix alone, before accepting arguments from a redirect."""
+    if not argv:
+        return False
+    index = _posix_unwrapped_command_index(argv, decoded_carriers=True)
+    if index is None or index >= len(argv):
+        return False
+    shell = normalize_executable_name(argv[index])
+    args = argv[index + 1 :]
+    if shell not in PREJUDGE_SHELL_NAMES or args in {("--help",), ("--version",)}:
+        return False
+    return not _prejudge_shell_payloads(shell, args)
+
+
 def _posix_shell_payloads(
     segments: Iterable[Sequence[str] | None], *, shell_name: str, decoded_carriers: bool, nested_source: bool = False
 ) -> list[_SourcePayload]:

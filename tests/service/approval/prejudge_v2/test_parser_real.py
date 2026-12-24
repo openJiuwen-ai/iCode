@@ -127,6 +127,12 @@ def test_shadow_exact_match_for_final_command(prefix, suffix, expected):
         "if true; then {}; fi",
         "if false; then :; elif true; then echo start; {}; fi",
         "if false; then :; else {}; fi",
+        "! {}",
+        "true && ! {}",
+        "if {}; then :; fi",
+        "if false; then :; elif {}; then :; fi",
+        "while {}; do break; done",
+        "until {}; do break; done",
     ],
 )
 def test_nested_redirect_preserves_argument_span_and_prefix(template):
@@ -139,6 +145,29 @@ def test_nested_redirect_preserves_argument_span_and_prefix(template):
     assert script.prefix == ("bash", "./build.sh")
     assert script.source_span == (start, end)
     assert (end, end + len(" 2>&1")) in analysis.command_suffixes
+
+
+@pytest.mark.parametrize("prefix", ["bash ./build.sh", "env LC_ALL=C bash -e ./build.sh"])
+@pytest.mark.parametrize(
+    ("header", "arguments"),
+    [
+        ("2>err --release <<'EOF'", ("--release",)),
+        ("<<'EOF' >out --release 2>&1", ("--release",)),
+        (">out one <<'EOF' two", ("one", "two")),
+        ("2>err one <<'EOF' >out two # note", ("one", "two")),
+        ("<<'EOF' >out \"$arg\"", None),
+        ("2> 0</dev/null extra <<'EOF'", None),
+        ("2>err --release <<EOF", None),
+    ],
+)
+def test_script_redirect_argv_around_heredoc(prefix, header, arguments):
+    command = f"{prefix} {header}\nhello\nEOF"
+    (script,) = analyze(command).executable_nodes
+    before = tuple(prefix.split())
+    assert script.prefix == before
+    assert script.argv == (before + arguments if arguments else None)
+    if arguments:
+        assert script.source_span == (0, command.index(arguments[-1]) + len(arguments[-1]))
 
 
 @pytest.mark.parametrize("prefix", ["! ", "printf hello | ", "true && ! "])
