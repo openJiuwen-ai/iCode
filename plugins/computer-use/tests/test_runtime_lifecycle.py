@@ -131,10 +131,14 @@ async def test_failed_terminate_retains_quota_and_fails_close(tmp_path: Path) ->
     assert exc.value.code == "unavailable"
     assert drv.is_open
 
-    # Allow terminate now and verify retry cleans up cleanly.
+    # Allow terminate now (while graceful close still fails): helper exits and releases quota/lease,
+    # while close() honestly reports forceful termination without confirmed input release.
     drv._refuse_terminate = False
-    assert await reg.close(owner.key) is True
+    with pytest.raises(ComputerError, match="without confirming clean shutdown/input release") as force_exc:
+        await reg.close(owner.key)
+    assert force_exc.value.code == "unavailable"
     assert not drv.is_open
+    assert await reg.close(owner.key) is False
 
 
 async def test_off_loop_on_disconnect_raises_without_corrupting_state(tmp_path: Path) -> None:

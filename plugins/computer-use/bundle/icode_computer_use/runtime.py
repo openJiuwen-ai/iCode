@@ -479,9 +479,8 @@ class ComputerRegistry:
             if inst.driver.is_open:
                 reason = "close() returned with driver still open"
         except p.ComputerError as exc:
-            if not inst.driver.is_open:
-                cleanup_error = exc  # Process is dead: release lease while propagating cleanup failure.
-            else:
+            cleanup_error = exc
+            if inst.driver.is_open:
                 reason = repr(exc)
         except _DeadlineExceeded:
             reason = f"timed out after {self.config.close_timeout:g}s"
@@ -505,7 +504,11 @@ class ComputerRegistry:
         logger.warning("Graceful close of CUA helper %s failed (%s); killing it", inst.owner.key, reason)
         if await asyncio.to_thread(self._terminate, inst):
             await self._finish(inst)
-            return _CloseOutcome(exited=True, lease_released=True)
+            err = cleanup_error or p.ComputerError(
+                "unavailable",
+                f"Desktop helper was forcefully terminated ({reason}) without confirming clean shutdown/input release.",
+            )
+            return _CloseOutcome(exited=True, lease_released=True, cleanup_error=err)
 
         inst.close_task = None
         self._arm_exit_watcher(inst)

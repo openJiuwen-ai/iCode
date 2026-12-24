@@ -4,10 +4,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
+import contextlib
 import os
-from collections.abc import Iterator, Mapping, Sequence
+import time
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, replace
 from typing import IO, Any, cast, get_args
 
@@ -74,6 +77,10 @@ class FrameTooLargeError(Exception):
     """Raised when a single JSONL frame exceeds the configured byte ceiling."""
 
 
+class RpcReplyError(ComputerError):
+    """Explicit error returned by the helper in a JSON-RPC reply (distinct from transport disconnect)."""
+
+
 def _stream_fileno(stream: IO[bytes]) -> int | None:
     try:
         fd = stream.fileno()
@@ -138,13 +145,13 @@ def is_disconnect_error(message: str) -> bool:
 
 
 def parse_reply(reply: Mapping[str, Any], method: str) -> dict[str, Any]:
-    if not reply.get("ok", False):
+    if reply.get("ok") is not True:
         err_raw = reply.get("error")
         err: Mapping[str, Any] = err_raw if isinstance(err_raw, Mapping) else {}
         code_raw = str(err.get("code", "unavailable"))
         code: ErrorCode = cast(ErrorCode, code_raw if code_raw in VALID_ERROR_CODES else "unavailable")
         message = str(err.get("message") or f"Helper call {method!r} failed.")
-        raise ComputerError(code, message)
+        raise RpcReplyError(code, message)
     result = reply.get("result")
     return dict(result) if isinstance(result, Mapping) else {}
 
@@ -485,19 +492,74 @@ def decode_screenshot_sync(shot_raw: Mapping[str, Any], region: Bounds | None = 
 def classify_shutdown_outcome(
     *,
     done: bool,
+    sent: bool,
     result: Mapping[str, Any] | None = None,
     exc: BaseException | None = None,
 ) -> ComputerError | None:
-    """Return a cleanup ``ComputerError`` when shutdown failed or lacked confirmation, else ``None``."""
+    """Return a cleanup ``ComputerError`` when shutdown failed or lacked confirmation, else ``None``.
+
+    Once a ``shutdown`` request has been written (``sent=True``), only an explicit boolean
+    ``{"shutdown": True}`` confirms clean input release; disconnects, non-True values, or
+    timeouts report unconfirmed release, while explicit RPC cleanup errors pass through.
+    A disconnect before writing ``shutdown`` (``sent=False``) treats the helper as already closed.
+    """
     unconfirmed = ComputerError("unavailable", "Desktop helper exited without confirming clean shutdown/input release.")
     if not done:
         return unconfirmed
     if exc is None:
-        return None if (result is not None and result.get("shutdown", False)) else unconfirmed
+        return None if (isinstance(result, Mapping) and result.get("shutdown") is True) else unconfirmed
+    if isinstance(exc, RpcReplyError):
+        return ComputerError(exc.code, f"Desktop helper exited, but shutdown cleanup failed: {exc.message}")
     if isinstance(exc, ComputerError):
         if is_disconnect_error(exc.message):
-            return None
+            return unconfirmed if sent else None
         return ComputerError(exc.code, f"Desktop helper exited, but shutdown cleanup failed: {exc.message}")
     if isinstance(exc, (TimeoutError, OSError)):
         return unconfirmed
     raise exc
+
+
+async def settle_shutdown(
+    rpc_coro: Awaitable[dict[str, Any]],
+    exit_coro: Awaitable[bool],
+    *,
+    timeout: float,
+    was_sent: Callable[[], bool],
+) -> ComputerError | None:
+    """Await ``shutdown`` RPC reply and process exit concurrently under one deadline."""
+    deadline = time.monotonic() + timeout
+    rpc_task: asyncio.Task[dict[str, Any]] = asyncio.ensure_future(rpc_coro)
+    exit_task: asyncio.Task[bool] = asyncio.ensure_future(exit_coro)
+    try:
+        while not (rpc_task.done() and exit_task.done()):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            pending = {t for t in (rpc_task, exit_task) if not t.done()}
+            await asyncio.wait(pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+            if exit_task.done() and not rpc_task.done():
+                if (settle := min(0.15, max(0.0, deadline - time.monotonic()))) > 0:
+                    await asyncio.wait({rpc_task}, timeout=settle)
+                break
+            if rpc_task.done() and not exit_task.done():
+                exc = None if rpc_task.cancelled() else rpc_task.exception()
+                ok = (
+                    exc is None
+                    and not rpc_task.cancelled()
+                    and isinstance(rpc_task.result(), Mapping)
+                    and rpc_task.result().get("shutdown") is True
+                )
+                if not ok:
+                    if (settle := min(0.2, max(0.0, deadline - time.monotonic()))) > 0:
+                        await asyncio.wait({exit_task}, timeout=settle)
+                    break
+    finally:
+        for task in (rpc_task, exit_task):
+            if not task.done():
+                task.cancel()
+        with contextlib.suppress(BaseException):
+            await asyncio.gather(rpc_task, exit_task, return_exceptions=True)
+    rpc_done = rpc_task.done() and not rpc_task.cancelled()
+    rpc_exc = rpc_task.exception() if rpc_done else None
+    rpc_res = rpc_task.result() if (rpc_done and rpc_exc is None) else None
+    return classify_shutdown_outcome(done=rpc_done, sent=was_sent(), result=rpc_res, exc=rpc_exc)

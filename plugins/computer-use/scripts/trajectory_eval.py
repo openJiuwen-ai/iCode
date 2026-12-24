@@ -74,12 +74,9 @@ def verified_stages(contents: list[dict[str, Any]], *, guarded: bool = False, st
             continue
         _, args = pending.pop(0)
         checks = args.get("expect", []) if isinstance(args, dict) else []
-        line = next((line for line in item["result"].splitlines() if line.startswith("[RESULT]")), "")
-        if (
-            not checks
-            or "batch_complete=true" not in line
-            or line.partition(" checks=")[2].split(",") != ["verified"] * len(checks)
-        ):
+        env_lines = _envelope_lines(item["result"])
+        line = next((s for s in env_lines if s.startswith("[RESULT]")), "")
+        if not checks or "batch_complete=true" not in line or _parse_result_checks(line) != ["verified"] * len(checks):
             continue
         index = len(stages) // 2
         if index >= len(ORDERS):
@@ -93,8 +90,8 @@ def verified_stages(contents: list[dict[str, Any]], *, guarded: bool = False, st
                     and args.get("checkpoint") == f"Counter={index + 1}"
                     and _form_matches(checks, text, checked)
                     and any(
-                        line.startswith("[STEPS]") and "2/4 ok wait_text" in line and "(checkpoint_verified" in line
-                        for line in item["result"].splitlines()
+                        s.startswith("[STEPS]") and "2/4 ok wait_text" in s and "(checkpoint_verified" in s
+                        for s in env_lines
                     )
                 ):
                     stages.append("form")
@@ -111,10 +108,7 @@ def verified_stages(contents: list[dict[str, Any]], *, guarded: bool = False, st
                     and _form_matches(args.get("require", []), text, checked)
                     and len(args.get("steps", [])) == 1
                     and args["steps"][0].get("op") == "click"
-                    and any(
-                        line.startswith("[STEPS]") and "(guarded_invoke)" in line
-                        for line in item["result"].splitlines()
-                    )
+                    and any(s.startswith("[STEPS]") and "(guarded_invoke)" in s for s in env_lines)
                 )
             )
             and "Submitted " + receipt(text) in item["result"].partition("[VIEW]")[2]
@@ -145,7 +139,7 @@ def autonomous_evidence(contents: list[dict[str, Any]]) -> dict[str, int]:
         if item["type"] != "function_result" or not (queue := pending.get(item["call_id"])):
             continue
         args = queue.pop(0)
-        lines = item["result"].splitlines()
+        lines = _envelope_lines(item["result"])
         steps = next((s for s in lines if s.startswith("[STEPS]")), "")
         result = next((s for s in lines if s.startswith("[RESULT]")), "")
         if args.get("checkpoint") and result.startswith("[RESULT] batch_complete=") and steps:
@@ -168,12 +162,7 @@ def autonomous_evidence(contents: list[dict[str, Any]]) -> dict[str, int]:
         wakes += int(receipt_match[2] or 0)
         writes = len(args.get("steps", [])) - 1
         expected = len(args.get("expect") or []) or writes
-        if (
-            complete
-            and writes > 0
-            and expected >= writes
-            and result.partition(" checks=")[2].split(",") == ["verified"] * expected
-        ):
+        if complete and writes > 0 and expected >= writes and _parse_result_checks(result) == ["verified"] * expected:
             verified += 1
     return {
         "checkpoint_attempts": attempts,
@@ -185,6 +174,23 @@ def autonomous_evidence(contents: list[dict[str, Any]]) -> dict[str, int]:
         "event_wakes": wakes,
         "protected_orders": guarded,
     }
+
+
+def _envelope_lines(out: str) -> list[str]:
+    if not isinstance(out, str) or out.startswith("[VIEW]"):
+        return []
+    return out.partition("\n[VIEW]")[0].splitlines()
+
+
+def _parse_result_checks(line: str) -> list[str]:
+    """Extract comma-separated check statuses from the ``checks=...`` token of a ``[RESULT]`` line."""
+    if not line.startswith("[RESULT]"):
+        return []
+    for token in line.split()[1:]:
+        if token.startswith("checks="):
+            raw = token[len("checks=") :]
+            return [item for item in raw.split(",") if item] if raw else []
+    return []
 
 
 def _has_takeover(events: list[dict[str, Any]], replies: list[str]) -> bool:
@@ -201,10 +207,7 @@ def _has_takeover(events: list[dict[str, Any]], replies: list[str]) -> bool:
         if isinstance(err, dict) and err.get("code") == "human_takeover":
             return True
     for out in replies:
-        if not isinstance(out, str) or out.startswith("[VIEW]"):
-            continue
-        envelope = out.partition("\n[VIEW]")[0]
-        for line in envelope.splitlines():
+        for line in _envelope_lines(out):
             if (
                 (line.startswith("[RESULT]") and "stop=human_takeover" in line)
                 or (line.startswith("[STEPS]") and "[stopped:human_takeover]" in line)
@@ -277,15 +280,13 @@ def score(
     labels = ["\n".join(line for line in view.splitlines() if re.match(r'^\*?\[e\d+\] text "', line)) for view in views]
     checks = verify(oracle, answer, labels)
     stages = verified_stages(contents, guarded=guarded, staged=staged)
-    samples = [line for out in replies for line in out.splitlines() if line.startswith("[SAMPLE]")]
+    samples = [line for out in replies for line in _envelope_lines(out) if line.startswith("[SAMPLE]")]
     invokes = sum(
-        "guarded_invoke" in line for out in replies for line in out.splitlines() if line.startswith("[STEPS]")
+        "guarded_invoke" in line for out in replies for line in _envelope_lines(out) if line.startswith("[STEPS]")
     )
     if guarded:
         checks["guarded"] = invokes == len(ORDERS)
-    verdicts = [
-        line for out in replies for line in out.splitlines() if line.startswith("[RESULT]") and "checks=" in line
-    ]
+    verdicts = [line for out in replies for line in _envelope_lines(out) if _parse_result_checks(line)]
     checks["only_computer_tools"] = all(name.startswith("computer_") for name in calls)
     checks["closed"] = bool(calls) and calls[-1] == "computer_close"
     checks["no_takeover"] = not _has_takeover(events, replies)
@@ -315,12 +316,12 @@ def score(
         "view_sizes": [len(view) for view in views if view],
         "tools": calls,
         "calls": len(calls),
-        "verified": sum(line.count("verified") for line in verdicts),
+        "verified": sum(sum(item == "verified" for item in _parse_result_checks(line)) for line in verdicts),
         "verdicts": verdicts,
         "requests": sum(e["event_type"] == "model.exchange.started" for e in events),
         "completed_requests": len(models),
         "view_chars": sum(len(out.partition("[VIEW]")[2]) for out in replies),
-        "deltas": sum("[VIEW] delta" in out for out in replies),
+        "deltas": sum(any(line.startswith("[VIEW] delta") for line in out.splitlines()) for out in replies),
         "errors": sum(out.startswith("Error:") for out in replies),
         "turn_ms": sum(e["payload"]["duration_ms"] for e in events if e["event_type"] == "turn.finished"),
         "checks": checks,

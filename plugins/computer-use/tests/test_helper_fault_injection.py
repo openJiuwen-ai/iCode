@@ -345,7 +345,11 @@ async def test_timeout_error_honestly_reports_whether_helper_closed(
     assert unkillable.alive is True
 
     unkillable.refuse_kill = False
-    await reg.close(owner.key)
+    try:
+        await reg.close(owner.key)
+    except ComputerError as close_exc:
+        assert close_exc.code == "unavailable"
+        assert "without confirming clean shutdown/input release" in close_exc.message
     assert unkillable.alive is False
 
 
@@ -1713,3 +1717,176 @@ for line in sys.stdin:
         contender2.release()
     finally:
         adapter.reset_runtime_for_testing()
+
+
+@pytest.mark.parametrize(
+    ("case_name", "shutdown_body", "close_timeout"),
+    [
+        ("exit_rc1_no_reply", "sys.exit(1)", 2.0),
+        ("outer_timeout_kill", "time.sleep(1.0)", 0.25),
+        (
+            "string_false_reply",
+            'print(json.dumps(dict(id=rid, ok=True, result=dict(shutdown="false"))), flush=True)\n        break',
+            2.0,
+        ),
+        (
+            "string_false_ok_envelope",
+            'print(json.dumps(dict(id=rid, ok="false", result=dict(shutdown=True))), flush=True)\n        break',
+            2.0,
+        ),
+        (
+            "rpc_error_containing_closed_word",
+            'print(json.dumps(dict(id=rid, ok=False, error=dict(code="unavailable", message="Failed to release held inputs: target desktop closed"))), flush=True)\n        break',
+            2.0,
+        ),
+        (
+            "rpc_error_then_hang_short_timeout",
+            'print(json.dumps(dict(id=rid, ok=False, error=dict(code="unavailable", message="Failed to release held inputs: left_mouse"))), flush=True)\n        time.sleep(10.0)',
+            0.5,
+        ),
+    ],
+)
+async def test_close_reports_unconfirmed_release_on_crash_outer_timeout_and_non_bool_reply(
+    tmp_path: Path, case_name: str, shutdown_body: str, close_timeout: float
+) -> None:
+    import sys
+
+    from chrys.extensions import ToolContext, ToolError
+    from icode_computer_use import adapter
+
+    python = getattr(sys, "_base_executable", sys.executable)
+    helper = tmp_path / f"helper_{case_name}.py"
+    helper.write_text(
+        f"""import json, sys, time
+win = dict(window_id="w:1001:42:99", pid=42, title="Demo", app_id="demo")
+state = dict(platform="windows", active_window=win, target_window_id=win["window_id"], windows=[win], elements=[])
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req["id"]
+    method = req["method"]
+    if method == "hello":
+        print(json.dumps(dict(id=rid, ok=True, result=dict(state=state, protocol_version=2, capabilities=["targeted_hid"]))), flush=True)
+    elif method == "shutdown":
+        {shutdown_body}
+    else:
+        print(json.dumps(dict(id=rid, ok=True, result=dict(state=state))), flush=True)
+""",
+        encoding="utf-8",
+    )
+    lease_dir = tmp_path / f"lease-{case_name}"
+    adapter.configure_driver_factory(
+        lambda o, c: HelperDriver(o, c, helper_argv=[python, "-u", str(helper)]),
+        ComputerConfig(lease_dir=str(lease_dir), close_timeout=close_timeout, session_idle_seconds=0.0),
+    )
+    ctx = ToolContext.for_testing(
+        tmp_path, data_dir=tmp_path / "data", session_id=f"s-{case_name}", invocation_type="turn"
+    )
+    try:
+        await adapter.computer_list_apps(ctx)
+        expected_msg = (
+            "Helper call 'shutdown' failed"
+            if case_name == "string_false_ok_envelope"
+            else "Failed to release held inputs: target desktop closed"
+            if case_name == "rpc_error_containing_closed_word"
+            else "Failed to release held inputs: left_mouse"
+            if case_name == "rpc_error_then_hang_short_timeout"
+            else "without confirming clean shutdown/input release"
+        )
+        with pytest.raises(ToolError, match=expected_msg):
+            await adapter.computer_close(ctx)
+        contender = DesktopLease(lease_dir)
+        contender.acquire(f"contender-{case_name}")
+        assert contender.held
+        contender.release()
+    finally:
+        adapter.reset_runtime_for_testing()
+
+
+async def test_close_reports_unconfirmed_when_helper_crashes_during_inflight_cancel(tmp_path: Path) -> None:
+    import contextlib
+    import sys
+
+    from chrys.extensions import ToolContext, ToolError
+    from icode_computer_use import adapter
+
+    python = getattr(sys, "_base_executable", sys.executable)
+    helper = tmp_path / "helper_crash_cancel.py"
+    helper.write_text(
+        """import json, os, sys, threading, time
+win = dict(window_id="w:1001:42:99", pid=42, title="Demo", app_id="demo")
+state = dict(platform="windows", active_window=win, target_window_id=win["window_id"], windows=[win], elements=[])
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req["id"]
+    method = req["method"]
+    if method == "hello":
+        print(json.dumps(dict(id=rid, ok=True, result=dict(state=state, protocol_version=2, capabilities=["targeted_hid"]))), flush=True)
+    elif method == "act":
+        threading.Thread(target=lambda: time.sleep(5.0), daemon=True).start()
+    elif method == "cancel":
+        os._exit(1)
+    else:
+        print(json.dumps(dict(id=rid, ok=True, result=dict(state=state))), flush=True)
+""",
+        encoding="utf-8",
+    )
+    lease_dir = tmp_path / "lease-crash-cancel"
+    adapter.configure_driver_factory(
+        lambda o, c: HelperDriver(o, c, helper_argv=[python, "-u", str(helper)]),
+        ComputerConfig(lease_dir=str(lease_dir), close_timeout=2.0, session_idle_seconds=0.0),
+    )
+    ctx = ToolContext.for_testing(
+        tmp_path, data_dir=tmp_path / "data", session_id="s-crash-cancel", invocation_type="turn"
+    )
+    try:
+        await adapter.computer_list_apps(ctx)
+        act_task = asyncio.create_task(adapter.computer_act(ctx, [{"op": "wait", "timeout_ms": 5000}]))
+        await asyncio.sleep(0.15)
+        with pytest.raises(ToolError, match="without confirming clean shutdown/input release"):
+            await adapter.computer_close(ctx)
+        with contextlib.suppress(BaseException):
+            await act_task
+        contender = DesktopLease(lease_dir)
+        contender.acquire("contender-crash-cancel")
+        assert contender.held
+        contender.release()
+    finally:
+        adapter.reset_runtime_for_testing()
+
+
+async def test_release_held_inputs_requires_strict_boolean_true(tmp_path: Path) -> None:
+    import sys
+
+    python = getattr(sys, "_base_executable", sys.executable)
+    helper = tmp_path / "helper_release_str_false.py"
+    helper.write_text(
+        """import json, sys
+win = dict(window_id="w:1001:42:99", pid=42, title="Demo", app_id="demo")
+state = dict(platform="windows", active_window=win, target_window_id=win["window_id"], windows=[win], elements=[])
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req["id"]
+    method = req["method"]
+    if method == "hello":
+        print(json.dumps(dict(id=rid, ok=True, result=dict(state=state, protocol_version=2, capabilities=["targeted_hid"]))), flush=True)
+    elif method == "release_held_inputs":
+        print(json.dumps(dict(id=rid, ok=True, result=dict(released="false"))), flush=True)
+    elif method == "shutdown":
+        print(json.dumps(dict(id=rid, ok=True, result=dict(shutdown=True))), flush=True)
+        break
+    else:
+        print(json.dumps(dict(id=rid, ok=True, result=dict(state=state))), flush=True)
+""",
+        encoding="utf-8",
+    )
+    drv = HelperDriver(
+        Owner(("s-rel-str", "session", ""), "session", 0.0),
+        ComputerConfig(lease_dir=str(tmp_path / "lease-rel"), session_idle_seconds=0.0),
+        helper_argv=[python, "-u", str(helper)],
+    )
+    await drv.start()
+    try:
+        with pytest.raises(ComputerError, match="failed to release all held inputs"):
+            await drv.release_held_inputs()
+    finally:
+        await drv.close()

@@ -897,3 +897,38 @@ def test_trajectory_eval_detects_structured_takeovers_and_handles_missing_usage(
     cmp_out = ev.compare(clean, retry_res)
     assert cmp_out["passed"] is True
     assert "total_tokens" not in cmp_out["change"] and "requests" in cmp_out["change"]
+
+    # 5. Verified-check counter parses only the checks= token (never double-counting effect=checks_verified).
+    assert ev._parse_result_checks("[RESULT] batch_complete=true ok=1/1 effect=checks_verified checks=verified") == [
+        "verified"
+    ]
+    assert ev._parse_result_checks(
+        "[RESULT] batch_complete=true ok=2/2 effect=checks_verified checks=verified,verified"
+    ) == ["verified", "verified"]
+    assert ev._parse_result_checks(
+        "[RESULT] batch_complete=true ok=2/2 effect=checks_verified checks=verified,missing,unverified,verified"
+    ) == ["verified", "missing", "unverified", "verified"]
+    assert ev._parse_result_checks("[RESULT] batch_complete=true ok=1/1 effect=checks_verified") == []
+
+    # Full score() replay with effect=checks_verified on two single-check receipts + one mixed multi-check receipt.
+    sess_checks = make_session(
+        "s-checks-count",
+        extra_reply=(
+            "[RESULT] batch_complete=true ok=2/2 unreported=0 effect=checks_verified "
+            "checks=verified,missing,unverified,verified\n"
+            '[VIEW]\n[e1] text "[RESULT] effect=checks_verified checks=verified"'
+        ),
+    )
+    # Also rewrite the first two [RESULT] lines to include effect=checks_verified as egress.py emits in production.
+    sess_json = sess_checks / "session.json"
+    sess_json.write_text(
+        sess_json.read_text(encoding="utf-8").replace(
+            "ok=1/1 checks=verified",
+            "ok=1/1 unreported=0 effect=checks_verified checks=verified",
+        ),
+        encoding="utf-8",
+    )
+    scored_checks = ev.score(sess_checks, oracle, guarded=True, natural=True)
+    # 1 + 1 from the two single-check receipts + 2 exact 'verified' items from the mixed receipt = 4 (not 7/8).
+    assert scored_checks["verified"] == 4
+    assert scored_checks["passed"] is True

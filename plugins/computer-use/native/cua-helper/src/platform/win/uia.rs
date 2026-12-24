@@ -970,6 +970,10 @@ fn hid_text_input_allowlist_blocks_buttons_checkboxes_and_non_text_controls() {
         let err_tp = allow_hid_text_input(Some(non_text), true, None)
             .expect_err("explicit non-text role must stay rejected even with TextPattern");
         assert_eq!(err_tp.code, "blocked");
+        let err_vp = allow_hid_text_input(Some(non_text), false, Some(Some(false))).expect_err(
+            "explicit non-text role must stay rejected even with writable ValuePattern",
+        );
+        assert_eq!(err_vp.code, "blocked");
     }
 
     // Unreadable control type or generic control without TextPattern/ValuePattern fails closed.
@@ -984,10 +988,39 @@ fn hid_text_input_allowlist_blocks_buttons_checkboxes_and_non_text_controls() {
         "blocked"
     );
 
-    // Editable text roles and custom editors with TextPattern or writable ValuePattern remain allowed.
+    // Select-only ComboBox (no writable ValuePattern) must be blocked before any HID click/focus.
+    assert_eq!(
+        allow_hid_text_input(Some(access::UIA_ComboBoxControlTypeId.0), false, None)
+            .unwrap_err()
+            .code,
+        "blocked"
+    );
+    assert_eq!(
+        allow_hid_text_input(Some(access::UIA_ComboBoxControlTypeId.0), true, None)
+            .unwrap_err()
+            .code,
+        "blocked"
+    );
+    assert_eq!(
+        allow_hid_text_input(
+            Some(access::UIA_ComboBoxControlTypeId.0),
+            false,
+            Some(Some(true))
+        )
+        .unwrap_err()
+        .code,
+        "blocked"
+    );
+
+    // Editable text roles, writable ComboBox, and custom editors with TextPattern/writable ValuePattern remain allowed.
     allow_hid_text_input(Some(access::UIA_EditControlTypeId.0), false, None).unwrap();
     allow_hid_text_input(Some(access::UIA_DocumentControlTypeId.0), false, None).unwrap();
-    allow_hid_text_input(Some(access::UIA_ComboBoxControlTypeId.0), false, None).unwrap();
+    allow_hid_text_input(
+        Some(access::UIA_ComboBoxControlTypeId.0),
+        false,
+        Some(Some(false)),
+    )
+    .unwrap();
     allow_hid_text_input(Some(access::UIA_CustomControlTypeId.0), true, None).unwrap();
     allow_hid_text_input(
         Some(access::UIA_CustomControlTypeId.0),
@@ -1013,6 +1046,55 @@ fn hid_text_input_allowlist_blocks_buttons_checkboxes_and_non_text_controls() {
             .code,
         "blocked"
     );
+}
+
+#[test]
+fn type_ref_dispatch_sequence_blocks_select_only_combobox_with_zero_clicks_and_typing() {
+    fn simulate_type_ref(
+        ctrl_type: i32,
+        has_text_pattern: bool,
+        value_read_only: Option<Option<bool>>,
+    ) -> (Result<&'static str, HelperError>, usize, usize) {
+        let mut clicks = 0usize;
+        let mut keystrokes = 0usize;
+        if let Some(ro) = value_read_only {
+            let cancel = AtomicBool::new(false);
+            let res = commit_value(super::Dispatch::quiet(&cancel), ro, || Ok(()));
+            return (res.map(|()| "uia_value"), clicks, keystrokes);
+        }
+        if let Err(err) = allow_hid_text_input(Some(ctrl_type), has_text_pattern, None) {
+            return (Err(err), clicks, keystrokes);
+        }
+        clicks += 1;
+        keystrokes += 1;
+        (Ok("hid"), clicks, keystrokes)
+    }
+
+    // Select-only ComboBox (no ValuePattern): blocked before any click or typing.
+    let (sel_only, clicks, keys) =
+        simulate_type_ref(access::UIA_ComboBoxControlTypeId.0, false, None);
+    assert_eq!(sel_only.unwrap_err().code, "blocked");
+    assert_eq!((clicks, keys), (0, 0));
+
+    // Read-only ComboBox: blocked with zero clicks and zero typing.
+    let (ro_combo, clicks, keys) =
+        simulate_type_ref(access::UIA_ComboBoxControlTypeId.0, false, Some(Some(true)));
+    assert_eq!(ro_combo.unwrap_err().code, "blocked");
+    assert_eq!((clicks, keys), (0, 0));
+
+    // Editable ComboBox with writable ValuePattern: succeeds via uia_value with zero clicks.
+    let (rw_combo, clicks, keys) = simulate_type_ref(
+        access::UIA_ComboBoxControlTypeId.0,
+        false,
+        Some(Some(false)),
+    );
+    assert_eq!(rw_combo.unwrap(), "uia_value");
+    assert_eq!((clicks, keys), (0, 0));
+
+    // Editable Edit without ValuePattern: still uses HID fallback cleanly.
+    let (hid_edit, clicks, keys) = simulate_type_ref(access::UIA_EditControlTypeId.0, false, None);
+    assert_eq!(hid_edit.unwrap(), "hid");
+    assert_eq!((clicks, keys), (1, 1));
 }
 
 /// Set or append text via UIA ``ValuePattern``.
@@ -1051,9 +1133,7 @@ pub fn try_uia_set_value(
 }
 
 fn is_text_input_control_type(ctrl_type: i32) -> bool {
-    ctrl_type == access::UIA_EditControlTypeId.0
-        || ctrl_type == access::UIA_DocumentControlTypeId.0
-        || ctrl_type == access::UIA_ComboBoxControlTypeId.0
+    ctrl_type == access::UIA_EditControlTypeId.0 || ctrl_type == access::UIA_DocumentControlTypeId.0
 }
 
 fn allow_hid_text_input(
@@ -1061,32 +1141,45 @@ fn allow_hid_text_input(
     has_text_pattern: bool,
     value_read_only: Option<Option<bool>>,
 ) -> Result<(), HelperError> {
-    if let Some(ro) = value_read_only {
-        return match ro {
-            Some(false) => Ok(()),
-            Some(true) => Err(HelperError::new("blocked", "The target is read-only.")),
-            None => Err(HelperError::new(
-                "blocked",
-                "Cannot verify whether target is read-only (fail-closed).",
-            )),
-        };
-    }
     let Some(ct) = ctrl_type else {
         return Err(HelperError::new(
             "blocked",
             "Cannot verify whether target accepts text input (fail-closed).",
         ));
     };
+    let writable_value = match value_read_only {
+        Some(Some(false)) => true,
+        Some(Some(true)) => return Err(HelperError::new("blocked", "The target is read-only.")),
+        Some(None) => {
+            return Err(HelperError::new(
+                "blocked",
+                "Cannot verify whether target is read-only (fail-closed).",
+            ));
+        }
+        None => false,
+    };
     let role = control_type_label(ct);
-    if is_text_input_control_type(ct) || (role == "control" && has_text_pattern) {
+    let allowed = if is_text_input_control_type(ct) {
+        true
+    } else if ct == access::UIA_ComboBoxControlTypeId.0 {
+        writable_value
+    } else if role == "control" {
+        writable_value || has_text_pattern
+    } else {
+        false
+    };
+    if allowed {
         return Ok(());
     }
-    Err(HelperError::new(
-        "blocked",
+    let detail = if ct == access::UIA_ComboBoxControlTypeId.0 {
+        "ComboBox does not expose a writable ValuePattern; refusing HID typing fallback before clicking. Target an editable child 'edit' control or use 'click' to choose an item."
+            .to_string()
+    } else {
         format!(
             "Control role '{role}' does not accept text input; refusing HID typing fallback before clicking."
-        ),
-    ))
+        )
+    };
+    Err(HelperError::new("blocked", detail))
 }
 
 /// Verify live UIA control type / editability before issuing any HID positioning click for `type(ref)`.

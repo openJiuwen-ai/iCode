@@ -1323,7 +1323,8 @@ async def test_action_followup_screenshot_timeout_preserves_result_and_cleanup_l
                 contender.acquire("contender-while-unsettled")
             assert busy.value.code == "lease_busy"
             drv._refuse_terminate = False
-            await computer_close(ctx)
+            with pytest.raises(ToolError, match="without confirming clean shutdown/input release"):
+                await computer_close(ctx)
             assert drv.is_open is False
         else:
             assert "helper was closed and desktop lease released." in timeout_warn

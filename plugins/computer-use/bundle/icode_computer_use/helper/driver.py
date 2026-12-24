@@ -292,7 +292,9 @@ class HelperDriver:
             except (OSError, ValueError) as exc:
                 raise ComputerError("unavailable", f"Failed writing to CUA helper: {exc}") from exc
 
-    async def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def _rpc(
+        self, method: str, params: dict[str, Any], *, on_written: Callable[[], None] | None = None
+    ) -> dict[str, Any]:
         is_control = method in _IO_CONTROL_METHODS
         with self._proc_lock:
             closing, disconnected, proc = self._closing, self._disconnected, self._proc
@@ -328,6 +330,8 @@ class HelperDriver:
             self._view_id = ""
         try:
             await asyncio.to_thread(self._write_line, proc, req_id, is_control, wire)
+            if on_written is not None:
+                on_written()
             reply = await fut
         except BaseException:
             if not fut.cancel() and not fut.cancelled():
@@ -473,7 +477,7 @@ class HelperDriver:
         if proc is None or disconnected or not proc.alive:
             raise ComputerError("unavailable", "Native CUA helper is not running.")
         res = await self._rpc("release_held_inputs", {})
-        if not res.get("released", False):
+        if res.get("released") is not True:
             raise ComputerError("unavailable", "Native CUA helper failed to release all held inputs.")
 
     def _join_reader(self) -> None:
@@ -515,31 +519,13 @@ class HelperDriver:
                 total_timeout = 1.2 if had_inflight else 2.0
                 if had_inflight:
                     await self.cancel_inflight()
-                deadline = time.monotonic() + total_timeout
-                rpc_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(self._rpc("shutdown", {}))
-                exit_task: asyncio.Task[bool] = asyncio.create_task(proc.wait_for_exit(timeout=total_timeout))
-                try:
-                    while not (rpc_task.done() and exit_task.done()):
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        pending_tasks: set[asyncio.Task[Any]] = {t for t in (rpc_task, exit_task) if not t.done()}
-                        await asyncio.wait(pending_tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
-                        if exit_task.done() and not rpc_task.done():
-                            settle = min(0.15, max(0.0, deadline - time.monotonic()))
-                            if settle > 0:
-                                await asyncio.wait({rpc_task}, timeout=settle)
-                            break
-                finally:
-                    for task in (rpc_task, exit_task):
-                        if not task.done():
-                            task.cancel()
-                    with contextlib.suppress(BaseException):
-                        await asyncio.gather(rpc_task, exit_task, return_exceptions=True)
-                rpc_done = rpc_task.done() and not rpc_task.cancelled()
-                rpc_exc = rpc_task.exception() if rpc_done else None
-                rpc_res = rpc_task.result() if (rpc_done and rpc_exc is None) else None
-                shutdown_cleanup_err = w.classify_shutdown_outcome(done=rpc_done, result=rpc_res, exc=rpc_exc)
+                sent: list[bool] = []
+                shutdown_cleanup_err = await w.settle_shutdown(
+                    self._rpc("shutdown", {}, on_written=lambda: sent.append(True)),
+                    proc.wait_for_exit(timeout=total_timeout),
+                    timeout=total_timeout,
+                    was_sent=lambda: had_inflight or bool(sent),
+                )
                 if proc.alive:
                     await proc.terminate_tree(timeout=3.0)
             else:
