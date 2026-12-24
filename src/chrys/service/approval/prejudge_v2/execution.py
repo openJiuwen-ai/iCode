@@ -251,10 +251,9 @@ class ApprovedShell:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     raise
+                # Even the last interval can free a slot. Retry once on wake-up
+                # after checking the claim, with no further sleep at the deadline.
                 await asyncio.sleep(min(_RECHECK_RETRY_SECONDS, remaining))
-                if loop.time() >= deadline:
-                    self._require_claim(shell, source)
-                    raise
         self._require_claim(shell, source)
         if snapshot is None or snapshot != self.snapshot:
             raise ApprovalInvalidatedError(_INVALIDATED)

@@ -24,7 +24,7 @@ from chrys.service.approval.safety_classifier import (
     BUSYBOX_SOURCE_CARRIER_APPLETS,
     PREJUDGE_SHELL_NAMES,
     busybox_applet_name,
-    has_explicit_shell_script,
+    has_explicit_script_or_env_program,
     normalize_executable_name,
     prejudge_source_may_access_sensitive_data,
     scan_heredoc_header_end,
@@ -537,7 +537,7 @@ def _command_suffix(
             node.type == "list" and node.children[-1].type == "negated_command"
         )
         condition = node.type == "command" and parent.parent.type in {"if_statement", "elif_clause", "while_statement"}
-        if (negated or condition) and has_explicit_shell_script(prefix.argv):
+        if (negated or condition) and has_explicit_script_or_env_program(prefix.argv):
             return parent.end_byte, trailing
         standalone = node.type == "command" and parent.parent.type == "program"
         final_command = node.type in {"list", "pipeline"} and node.children[-1].type in {"command", "pipeline"}
@@ -579,6 +579,32 @@ def _literal_heredoc(node: Any, data: bytes, command: str) -> LiteralHeredoc | N
     return LiteralHeredoc((node.start_byte, opener_end), (body_start, end.end_byte))
 
 
+def _heredoc_argument_end(node: Any, data: bytes, header_end: int) -> int:
+    """Stop before a separate AST operand that analyze() will visit independently."""
+    last = node.children[-3]  # Before the verified body and terminator.
+    if last.type == "comment" and last.end_byte == header_end:
+        header_end = last.start_byte
+        last = node.children[-4]
+    if data[last.end_byte : header_end].strip(_HORIZONTAL):
+        return header_end
+    operator = node.child_by_field_name("operator")
+    if (
+        operator is not None
+        and operator.type in {"&&", "||"}
+        and last.type == "command"
+        and last == node.child_by_field_name("right")
+        and not data[operator.end_byte : last.start_byte].strip(_HORIZONTAL)
+    ):
+        return operator.start_byte
+    if (
+        last.type == "pipeline"
+        and [c.type for c in last.children] == ["|", "command"]
+        and covered(last, data, _HORIZONTAL)
+    ):
+        return last.start_byte
+    return header_end
+
+
 def _heredoc_arguments(node: Any, literal: LiteralHeredoc, data: bytes, prefix: CommandNode) -> list[Any] | None:
     """Return verified header arguments, or None when the argv would be incomplete."""
     statement = node.parent
@@ -590,7 +616,7 @@ def _heredoc_arguments(node: Any, literal: LiteralHeredoc, data: bytes, prefix: 
         if not target_literal or words is None:
             return None
         trailing.extend(words)
-    if trailing and not has_explicit_shell_script(prefix.argv):
+    if trailing and not has_explicit_script_or_env_program(prefix.argv):
         return None
     offset = literal.redirect_span[1]
     arguments = node.children_by_field_name("argument")
@@ -599,14 +625,13 @@ def _heredoc_arguments(node: Any, literal: LiteralHeredoc, data: bytes, prefix: 
     # A file redirect before the opener is a sibling. After the opener it is
     # a header child and its entire span must be accounted for.
     for child in node.children_by_field_name("redirect") + arguments:
-        if offset >= child.start_byte or data[offset : child.start_byte].strip(_HORIZONTAL):
+        if offset == child.start_byte and child.type != "file_redirect":
+            return None
+        if offset > child.start_byte or data[offset : child.start_byte].strip(_HORIZONTAL):
             return None
         offset = child.end_byte
-    header_end = literal.body_span[0] - 1
-    last = node.children[-3]  # Last header child before the verified body and terminator.
-    if last.type == "comment" and last.end_byte == header_end and last.start_byte > offset:
-        header_end = last.start_byte
-    if data[offset:header_end].strip(_HORIZONTAL):
+    header_end = _heredoc_argument_end(node, data, literal.body_span[0] - 1)
+    if offset > header_end or data[offset:header_end].strip(_HORIZONTAL):
         return None
     return trailing + arguments
 
