@@ -81,7 +81,12 @@ from chrys.service.approval.evidence import build_local_approval_evidence
 from chrys.service.approval.lifecycle import ApprovalAttempt
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.approval.prejudge_v2 import Policy, Route, load_policy, route
-from chrys.service.approval.prejudge_v2.execution import isolated_shell_call, prepare_shell, supports_isolated_launch
+from chrys.service.approval.prejudge_v2.execution import (
+    LaunchCheckBusyError,
+    isolated_shell_call,
+    prepare_shell,
+    supports_isolated_launch,
+)
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding, PreparedReuse
 from chrys.service.approval.review_types import SessionTmpReview
 from chrys.service.approval.safety_classifier import (
@@ -945,15 +950,20 @@ class ApprovalMiddleware(FunctionMiddleware):
                         ):
                             reason = "unsupported_shell_configuration"
                         else:
-                            prepared_shell = await prepare_shell(
-                                shell_tool.shell,
-                                cmd,
-                                observed.executables,
-                                tuple(self._workspace_roots),
-                                validity=validity,
-                            )
-                            if prepared_shell is None:
-                                reason = "untrusted_launch_context"
+                            try:
+                                prepared_shell = await prepare_shell(
+                                    shell_tool.shell,
+                                    cmd,
+                                    observed.executables,
+                                    tuple(self._workspace_roots),
+                                    validity=validity,
+                                    raise_on_busy=True,
+                                )
+                            except LaunchCheckBusyError:
+                                reason = "launch_check_busy"
+                            else:
+                                if prepared_shell is None:
+                                    reason = "untrusted_launch_context"
                     _log_prejudge_decision(
                         prejudge_mode,
                         observed,

@@ -629,7 +629,7 @@ async def test_cancelled_launch_checks_hold_capacity_until_reads_finish(bash_too
                 await _invoke(middleware, tool, "review_fixture_tool sample")
                 assert len(requests) == 1
                 assert [entry["status"] for entry in middleware.drain_decisions()] == ["user_rejected"]
-            with pytest.raises(ApprovalInvalidatedError):
+            with pytest.raises(ApprovalInvalidatedError, match="capacity"):
                 await pending.require_launch(shell, source)
             assert not pending.issued
         finally:
@@ -640,6 +640,91 @@ async def test_cancelled_launch_checks_hold_capacity_until_reads_finish(bash_too
     assert retry is not None and retry.claim(shell, source)
     await retry.require_launch(shell, source)
     assert retry.issued
+
+
+@pytest.mark.parametrize("action", ["release", "changed", "cancel"])
+async def test_busy_launch_recheck_waits_for_capacity(bash_tool, monkeypatch, action):
+    shell = bash_tool.shell
+    source = "echo fixture"
+    waiting = asyncio.Event()
+    slots = threading.BoundedSemaphore(4)
+    acquire = slots.acquire
+    original = execution._launch_snapshot
+    reads = []
+    bindings = []
+
+    def observed_acquire(*, blocking):
+        assert not blocking
+        acquired = acquire(blocking=blocking)
+        if not acquired:
+            waiting.set()
+        return acquired
+
+    def snapshot(*args):
+        reads.append(threading.current_thread().name)
+        return None if action == "changed" else original(*args)
+
+    async def launch():
+        binding = await prepare_shell(shell, source, ("echo",), ())
+        assert binding is not None and binding.claim(shell, source)
+        bindings.append(binding)
+        for _ in range(4):
+            assert acquire(blocking=False)
+        monkeypatch.setattr(slots, "acquire", observed_acquire)
+        monkeypatch.setattr(execution, "_LAUNCH_CHECK_SLOTS", slots)
+        monkeypatch.setattr(execution, "_launch_snapshot", snapshot)
+        await binding.require_launch(shell, source)
+
+    task = asyncio.create_task(launch())
+    try:
+        await wait_for(lambda: waiting.is_set() or task.done())
+        if task.done():
+            await task
+        assert waiting.is_set() and not task.done()
+        assert not reads and not bindings[0].issued
+        if action == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not reads and not bindings[0].issued
+            return
+        slots.release()
+        if action == "changed":
+            with pytest.raises(ApprovalInvalidatedError, match="no longer binds"):
+                await task
+        else:
+            await task
+        assert bindings[0].issued is (action == "release")
+        assert reads == ["icode-prejudge-recheck"]
+        assert acquire(blocking=False)
+    finally:
+        if not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+async def test_launch_capacity_diagnostic_recovers(bash_tool, monkeypatch, caplog, mode):
+    source = "echo capacity"
+    await _write_policy([{"argv_exact": ["echo", "capacity"]}], mode=mode)
+    logger = "chrys.service.agent_middleware.control.approval.prejudge"
+    caplog.set_level(logging.INFO, logger=logger)
+    tool = bash_tool.tools()[0]
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(execution, "_LAUNCH_CHECK_SLOTS", slots)
+    async with _approval(tool, approve=True) as (middleware, _):
+        await _invoke(middleware, tool, source)
+        assert slots.acquire(blocking=False)
+        try:
+            await _invoke(middleware, tool, source)
+        finally:
+            slots.release()
+        await _invoke(middleware, tool, source)
+        first, busy, recovered = [r.getMessage() for r in caplog.records if r.name == logger]
+        assert first.startswith(f"{mode} route=allow ")
+        assert busy.startswith(f"{mode} route=defer reason=launch_check_busy ")
+        assert recovered.startswith(f"{mode} route=allow ")
 
 
 @pytest.mark.parametrize("failure", ["run_abandonable", "_launch_snapshot"])
