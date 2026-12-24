@@ -268,6 +268,14 @@ def _probe_helper(binary: Path) -> tuple[bool, str]:
     return True, f"platform={platform_name} version={version} protocol={protocol} {status}"
 
 
+def _file_op_error(action: str, target: Path, exc: OSError) -> int:
+    print(
+        f"FAIL: Cannot {action} {target}: {exc}. Close any running icode-cua-helper process and retry.",
+        file=sys.stderr,
+    )
+    return 1
+
+
 def _install_from_staged(
     staged: Path,
     actual_sha256: str,
@@ -294,10 +302,14 @@ def _install_from_staged(
                     file=sys.stderr,
                 )
                 return 1
-        os.replace(staged, dest)
+        try:
+            os.replace(staged, dest)
+        except OSError as exc:
+            return _file_op_error("replace", dest, exc)
     finally:
         # Clean up staged file on any error/mismatch/probe failure (no-op after successful os.replace).
-        staged.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            staged.unlink(missing_ok=True)
     if detail:
         print(f"Installed & verified: {dest} ({detail}, sha256={actual_sha256})")
     else:
@@ -321,8 +333,11 @@ def _cmd_check(configured_path: str) -> int:
     if not ok:
         print(f"FAIL: Found helper at {helper}, but probe failed: {detail}", file=sys.stderr)
         return 1
-    with helper.open("rb") as binary:
-        digest = hashlib.file_digest(binary, "sha256").hexdigest()
+    try:
+        with helper.open("rb") as binary:
+            digest = hashlib.file_digest(binary, "sha256").hexdigest()
+    except OSError as exc:
+        return _file_op_error("read", helper, exc)
     print(f"OK: {helper.resolve()} (source={source}, {detail}, sha256={digest})")
     return 0
 
@@ -416,8 +431,11 @@ def _cmd_build(source_dir: str, install_dir: Path, *, skip_probe: bool = False) 
             file=sys.stderr,
         )
         return 1
-    with open(built, "rb") as src:
-        staged, digest = _stage_stream_and_hash(src, install_dir)
+    try:
+        with open(built, "rb") as src:
+            staged, digest = _stage_stream_and_hash(src, install_dir)
+    except OSError as exc:
+        return _file_op_error("stage", install_dir, exc)
     return _install_from_staged(staged, digest, "", install_dir, skip_probe=skip_probe)
 
 
@@ -458,10 +476,13 @@ def _cmd_install_from(source: str, expected_sha256: str, install_dir: Path, *, s
 
 def _cmd_uninstall(install_dir: Path) -> int:
     target = install_dir / _exe_name()
-    if not target.exists():
-        print(f"No helper binary present at {target}")
-        return 0
-    target.unlink()
+    try:
+        if not target.exists():
+            print(f"No helper binary present at {target}")
+            return 0
+        target.unlink()
+    except OSError as exc:
+        return _file_op_error("remove", target, exc)
     print(f"Removed {target}")
     return 0
 

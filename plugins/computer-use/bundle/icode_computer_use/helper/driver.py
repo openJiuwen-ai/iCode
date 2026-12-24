@@ -24,6 +24,7 @@ from typing import Any
 from .. import protocol as p
 from ..policy import ComputerConfig, Owner
 from ..protocol import ComputerError
+from . import _win32
 from . import _wire as w
 from ._wire import MAX_SCREENSHOT_BYTES
 from .process import ChildProcess, discover_helper, spawn_helper
@@ -49,6 +50,8 @@ class HelperDriver:
         self._spawn_done = threading.Event()
         self._spawn_done.set()
         self._spawn_task: asyncio.Task[ChildProcess] | None = None
+        self._close_task: asyncio.Task[None] | None = None
+        self._shutdown_error: ComputerError | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._on_disconnect: Callable[[], None] | None = None
         self._disconnect_notified = False
@@ -96,6 +99,12 @@ class HelperDriver:
         with self._proc_lock:
             return None if self._closing or self._disconnected else self._state
 
+    def peek_shutdown_error(self) -> ComputerError | None:
+        return self._shutdown_error
+
+    def _record_shutdown_error(self, err: ComputerError) -> None:
+        self._shutdown_error = self._shutdown_error or err
+
     def _resolve_argv(self) -> list[str]:
         if self._helper_argv is not None:
             return list(self._helper_argv)
@@ -136,6 +145,8 @@ class HelperDriver:
             if self._proc is not None or self._spawn_inflight:
                 raise ComputerError("unavailable", "HelperDriver was already started.")
             self._closing = False
+            self._close_task = None
+            self._shutdown_error = None
             self._disconnect_notified = False
             self._disconnected = False
             self._spawn_inflight = True
@@ -428,14 +439,16 @@ class HelperDriver:
     async def app(
         self, *, action: p.AppAction, app_id: str = "", window_id: str = "", app_name: str = ""
     ) -> p.ActionOutcome:
-        params = {
-            "action": action,
-            "app_id": app_id,
-            "window_id": window_id,
-            "app_name": app_name,
-            "allow_elevated": self._config.allow_elevated,
-        }
-        res = await self._rpc("app", params)
+        res = await self._rpc(
+            "app",
+            {
+                "action": action,
+                "app_id": app_id,
+                "window_id": window_id,
+                "app_name": app_name,
+                "allow_elevated": self._config.allow_elevated,
+            },
+        )
         return w.parse_app(res, self._publish(res), action, window_id)
 
     async def clipboard(self, *, action: p.ClipboardAction, text: str = "") -> p.ClipboardOutcome:
@@ -448,15 +461,17 @@ class HelperDriver:
 
     async def wait(self, request: p.WaitRequest) -> p.ActionOutcome:
         w.require_role_support(request.match_role, self._capabilities)
-        params = {
-            "until": request.until,
-            "match_role": request.match_role,
-            "app_id": request.app_id,
-            "window_id": request.window_id,
-            "text": request.text,
-            "timeout_ms": request.timeout_ms,
-        }
-        res = await self._rpc("wait", params)
+        res = await self._rpc(
+            "wait",
+            {
+                "until": request.until,
+                "match_role": request.match_role,
+                "app_id": request.app_id,
+                "window_id": request.window_id,
+                "text": request.text,
+                "timeout_ms": request.timeout_ms,
+            },
+        )
         state = self._publish(res)
         warning = str(res.get("warning", ""))
         status = "timeout" if warning else "elapsed" if request.until == "delay" else "matched"
@@ -492,6 +507,19 @@ class HelperDriver:
 
     async def close(self) -> None:
         with self._proc_lock:
+            task = self._close_task
+        if task is None or task.cancelled() or (task.done() and self.is_open):
+            if task is not None and task.cancelled() and not self.is_open:
+                await asyncio.to_thread(self.finalize_exit)
+                return
+            task = asyncio.create_task(self._close_once())
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            with self._proc_lock:
+                self._close_task = task
+        await asyncio.shield(task)
+
+    async def _close_once(self) -> None:
+        with self._proc_lock:
             self._closing = True
             spawn_task = self._spawn_task
         with self._pending_lock:
@@ -514,22 +542,20 @@ class HelperDriver:
             return
 
         shutdown_cleanup_err: ComputerError | None = None
+        if proc.alive and can_rpc:
+            total_timeout = 1.2 if had_inflight else 2.0
+            if had_inflight:
+                await self.cancel_inflight()
+            sent: list[bool] = []
+            shutdown_cleanup_err = await w.settle_shutdown(
+                self._rpc("shutdown", {}, on_written=lambda: sent.append(True)),
+                proc.wait_for_exit(timeout=total_timeout),
+                timeout=total_timeout,
+                was_sent=lambda: had_inflight or bool(sent),
+                on_error=self._record_shutdown_error,
+            )
         if proc.alive:
-            if can_rpc:
-                total_timeout = 1.2 if had_inflight else 2.0
-                if had_inflight:
-                    await self.cancel_inflight()
-                sent: list[bool] = []
-                shutdown_cleanup_err = await w.settle_shutdown(
-                    self._rpc("shutdown", {}, on_written=lambda: sent.append(True)),
-                    proc.wait_for_exit(timeout=total_timeout),
-                    timeout=total_timeout,
-                    was_sent=lambda: had_inflight or bool(sent),
-                )
-                if proc.alive:
-                    await proc.terminate_tree(timeout=3.0)
-            else:
-                await proc.terminate_tree(timeout=3.0)
+            await proc.terminate_tree(timeout=3.0)
 
         self._fail_all_pending("Native CUA helper closed.")
         if not proc.alive:
@@ -541,6 +567,10 @@ class HelperDriver:
         with self._proc_lock:
             self._closing = True
             inflight = self._spawn_inflight
+            close_task, loop = self._close_task, self._loop
+        if close_task is not None and not close_task.done() and loop is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(close_task.cancel)
         if inflight:
             self._spawn_done.wait(timeout=2.0)
         with self._proc_lock:
@@ -563,24 +593,5 @@ class HelperDriver:
                     self._proc = None
             if proc is not None:
                 proc.close_stdout()
-            self._cleanup_log_dir()
-
-    def _cleanup_log_dir(self) -> None:
-        log_dir = self._log_dir
-        if log_dir is None:
-            return
-        deadline = time.monotonic() + 0.5
-        while True:
-            try:
-                for entry in log_dir.iterdir():
-                    entry.unlink(missing_ok=True)
-                log_dir.rmdir()
+            if self._log_dir is not None and _win32.cleanup_temp_dir(self._log_dir):
                 self._log_dir = None
-                return
-            except FileNotFoundError:
-                self._log_dir = None
-                return
-            except OSError:
-                if time.monotonic() >= deadline:
-                    return
-                time.sleep(0.03)

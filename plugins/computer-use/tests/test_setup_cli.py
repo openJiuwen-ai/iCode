@@ -271,6 +271,50 @@ def test_setup_cli_check_reports_missing_helper(monkeypatch: pytest.MonkeyPatch)
     assert setup_cli.main(["--check"]) == 2
 
 
+def test_setup_cli_handles_file_in_use_permission_error_on_install_and_uninstall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_dir = tmp_path / "bin"
+    install_dir.mkdir()
+    exe_name = setup_cli._exe_name()
+    existing = install_dir / exe_name
+    existing.write_bytes(b"old-helper-binary")
+    new_src = tmp_path / "new-helper.bin"
+    new_src.write_bytes(b"new-helper-binary")
+
+    # 1. Install replacement hitting PermissionError (e.g. running helper exe locked on Windows).
+    def deny_replace(src: Any, dst: Any) -> None:
+        raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+
+    monkeypatch.setattr(setup_cli.os, "replace", deny_replace)
+    rc_install = setup_cli.main(["--install-from", str(new_src), "--install-dir", str(install_dir), "--no-probe"])
+    err_install = capsys.readouterr().err
+    assert rc_install == 1
+    assert str(existing) in err_install
+    assert "being used by another process" in err_install
+    assert "Close any running icode-cua-helper" in err_install
+    assert existing.read_bytes() == b"old-helper-binary"
+    # Staged temporary file MUST be cleaned up.
+    assert [p.name for p in install_dir.iterdir()] == [exe_name]
+
+    # 2. Uninstall unlink hitting PermissionError must also return non-zero without traceback.
+    orig_unlink = Path.unlink
+
+    def deny_target_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == existing:
+            raise PermissionError(13, "Access is denied")
+        orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", deny_target_unlink)
+    rc_uninstall = setup_cli.main(["--uninstall", "--install-dir", str(install_dir)])
+    err_uninstall = capsys.readouterr().err
+    assert rc_uninstall == 1
+    assert str(existing) in err_uninstall
+    assert "Access is denied" in err_uninstall
+    assert "Close any running icode-cua-helper" in err_uninstall
+    assert existing.read_bytes() == b"old-helper-binary"
+
+
 def test_real_helper_gate_fails_closed_when_helper_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Reproduces P1-9: --real-helper MUST return non-zero when helper is missing (never false-positive 0)."""
     import importlib.util

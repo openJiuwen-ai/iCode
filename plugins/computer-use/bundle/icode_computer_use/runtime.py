@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import protocol as p
+from .helper._wire import forced_close_error
 from .lease import DesktopLease, default_private_lease_dir
 from .policy import ComputerConfig, Owner, OwnerKey
 
@@ -504,10 +505,7 @@ class ComputerRegistry:
         logger.warning("Graceful close of CUA helper %s failed (%s); killing it", inst.owner.key, reason)
         if await asyncio.to_thread(self._terminate, inst):
             await self._finish(inst)
-            err = cleanup_error or p.ComputerError(
-                "unavailable",
-                f"Desktop helper was forcefully terminated ({reason}) without confirming clean shutdown/input release.",
-            )
+            err = forced_close_error(cleanup_error or inst.driver.peek_shutdown_error(), reason)
             return _CloseOutcome(exited=True, lease_released=True, cleanup_error=err)
 
         inst.close_task = None

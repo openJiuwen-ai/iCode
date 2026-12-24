@@ -1744,6 +1744,11 @@ for line in sys.stdin:
             'print(json.dumps(dict(id=rid, ok=False, error=dict(code="unavailable", message="Failed to release held inputs: left_mouse"))), flush=True)\n        time.sleep(10.0)',
             0.5,
         ),
+        (
+            "rpc_error_delayed_038s_then_hang_short_timeout",
+            'time.sleep(0.38)\n        print(json.dumps(dict(id=rid, ok=False, error=dict(code="unavailable", message="Failed to release held inputs: left_mouse"))), flush=True)\n        time.sleep(10.0)',
+            0.5,
+        ),
     ],
 )
 async def test_close_reports_unconfirmed_release_on_crash_outer_timeout_and_non_bool_reply(
@@ -1789,11 +1794,13 @@ for line in sys.stdin:
             else "Failed to release held inputs: target desktop closed"
             if case_name == "rpc_error_containing_closed_word"
             else "Failed to release held inputs: left_mouse"
-            if case_name == "rpc_error_then_hang_short_timeout"
+            if case_name in {"rpc_error_then_hang_short_timeout", "rpc_error_delayed_038s_then_hang_short_timeout"}
             else "without confirming clean shutdown/input release"
         )
-        with pytest.raises(ToolError, match=expected_msg):
+        with pytest.raises(ToolError, match=expected_msg) as exc_info:
             await adapter.computer_close(ctx)
+        if case_name == "rpc_error_delayed_038s_then_hang_short_timeout":
+            assert "forcefully terminated" in str(exc_info.value)
         contender = DesktopLease(lease_dir)
         contender.acquire(f"contender-{case_name}")
         assert contender.held
@@ -1852,6 +1859,91 @@ for line in sys.stdin:
         contender.release()
     finally:
         adapter.reset_runtime_for_testing()
+
+
+async def test_start_timeout_slow_exit_sends_single_close_sequence(tmp_path: Path) -> None:
+    """When start_timeout cancels start() and helper exits slowly, start cleanup and registry close share one close."""
+    import sys
+
+    from chrys.extensions import ToolContext, ToolError
+    from icode_computer_use import adapter
+
+    python = getattr(sys, "_base_executable", sys.executable)
+    log_file = tmp_path / "wire.log"
+    helper = tmp_path / "helper_slow_start_exit.py"
+    helper.write_text(
+        f"""import json, sys, time
+log_path = {str(log_file)!r}
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req["id"]
+    method = req["method"]
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(f"{{rid}}:{{method}}\\n")
+    if method == "hello":
+        continue
+    if method == "cancel":
+        print(json.dumps(dict(id=rid, ok=True, result=dict(cancelled=True, had_active=True))), flush=True)
+    elif method == "shutdown":
+        print(json.dumps(dict(id=rid, ok=True, result=dict(shutdown=True))), flush=True)
+        time.sleep(0.3)
+        break
+""",
+        encoding="utf-8",
+    )
+    lease_dir = tmp_path / "lease-slow-start"
+    adapter.configure_driver_factory(
+        lambda o, c: HelperDriver(o, c, helper_argv=[python, "-u", str(helper)]),
+        ComputerConfig(lease_dir=str(lease_dir), start_timeout=0.3, close_timeout=2.0, session_idle_seconds=0.0),
+    )
+    ctx = ToolContext.for_testing(
+        tmp_path, data_dir=tmp_path / "data", session_id="s-slow-start", invocation_type="turn"
+    )
+    try:
+        with pytest.raises(ToolError, match="did not start within"):
+            await adapter.computer_list_apps(ctx)
+        # Wait for the single background close task to finish and release the desktop lease.
+        contender = DesktopLease(lease_dir)
+        for _ in range(100):
+            try:
+                contender.acquire("contender-after-start-timeout")
+                break
+            except ComputerError:
+                await asyncio.sleep(0.02)
+        assert contender.held
+        contender.release()
+        methods = [line.split(":", 1)[1] for line in log_file.read_text(encoding="utf-8").splitlines()]
+        assert methods == ["hello", "cancel", "shutdown"], f"Expected single close sequence, got {methods}"
+    finally:
+        adapter.reset_runtime_for_testing()
+
+    # Standalone HelperDriver.start() failure still cleans up its subprocess directly.
+    standalone_log = tmp_path / "standalone.log"
+    standalone_helper = tmp_path / "helper_standalone_bad_hello.py"
+    standalone_helper.write_text(
+        f"""import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    rid, method = req["id"], req["method"]
+    with open({str(standalone_log)!r}, "a", encoding="utf-8") as fh:
+        fh.write(method + "\\n")
+    if method == "hello":
+        print(json.dumps(dict(id=rid, ok=False, error=dict(code="unavailable", message="bad hello"))), flush=True)
+    elif method == "shutdown":
+        print(json.dumps(dict(id=rid, ok=True, result=dict(shutdown=True))), flush=True)
+        break
+""",
+        encoding="utf-8",
+    )
+    drv = HelperDriver(
+        Owner(("s-standalone", "session", ""), "session", 0.0),
+        ComputerConfig(lease_dir=str(tmp_path / "lease-standalone"), session_idle_seconds=0.0),
+        helper_argv=[python, "-u", str(standalone_helper)],
+    )
+    with pytest.raises(ComputerError, match="bad hello"):
+        await drv.start()
+    assert not drv.is_open
+    assert standalone_log.read_text(encoding="utf-8").splitlines() == ["hello", "shutdown"]
 
 
 async def test_release_held_inputs_requires_strict_boolean_true(tmp_path: Path) -> None:

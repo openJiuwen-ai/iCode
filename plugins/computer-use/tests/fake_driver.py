@@ -116,6 +116,9 @@ class FakeDriver:
     def peek_state(self) -> DesktopState | None:
         return self._state if self._open else None
 
+    def peek_shutdown_error(self) -> ComputerError | None:
+        return None
+
     def trigger_disconnect(self) -> None:
         self._open = False
         for task in list(self._inflight):

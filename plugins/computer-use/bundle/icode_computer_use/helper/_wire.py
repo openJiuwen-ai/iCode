@@ -519,17 +519,54 @@ def classify_shutdown_outcome(
     raise exc
 
 
+def forced_close_error(known: ComputerError | None, reason: str) -> ComputerError:
+    """Build the cleanup error after outer forceful termination, preserving any known shutdown error."""
+    if known is not None:
+        return ComputerError(known.code, f"{known.message} (forcefully terminated: {reason})")
+    return ComputerError(
+        "unavailable",
+        f"Desktop helper was forcefully terminated ({reason}) without confirming clean shutdown/input release.",
+    )
+
+
 async def settle_shutdown(
     rpc_coro: Awaitable[dict[str, Any]],
     exit_coro: Awaitable[bool],
     *,
     timeout: float,
     was_sent: Callable[[], bool],
+    on_error: Callable[[ComputerError], None] | None = None,
 ) -> ComputerError | None:
     """Await ``shutdown`` RPC reply and process exit concurrently under one deadline."""
     deadline = time.monotonic() + timeout
-    rpc_task: asyncio.Task[dict[str, Any]] = asyncio.ensure_future(rpc_coro)
+    recorded: ComputerError | None = None
+
+    def _remember(err: ComputerError) -> None:
+        nonlocal recorded
+        if recorded is None:
+            recorded = err
+            if on_error is not None:
+                on_error(err)
+
+    async def _run_rpc() -> dict[str, Any]:
+        try:
+            return await rpc_coro
+        except RpcReplyError as exc:
+            _remember(ComputerError(exc.code, f"Desktop helper exited, but shutdown cleanup failed: {exc.message}"))
+            raise
+
+    rpc_task: asyncio.Task[dict[str, Any]] = asyncio.ensure_future(_run_rpc())
     exit_task: asyncio.Task[bool] = asyncio.ensure_future(exit_coro)
+
+    def _record_if_ready() -> ComputerError | None:
+        if recorded is not None or not rpc_task.done() or rpc_task.cancelled():
+            return recorded
+        exc = rpc_task.exception()
+        res = rpc_task.result() if exc is None else None
+        if (err := classify_shutdown_outcome(done=True, sent=was_sent(), result=res, exc=exc)) is not None:
+            _remember(err)
+        return recorded
+
     try:
         while not (rpc_task.done() and exit_task.done()):
             remaining = deadline - time.monotonic()
@@ -537,28 +574,25 @@ async def settle_shutdown(
                 break
             pending = {t for t in (rpc_task, exit_task) if not t.done()}
             await asyncio.wait(pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+            err = _record_if_ready()
             if exit_task.done() and not rpc_task.done():
                 if (settle := min(0.15, max(0.0, deadline - time.monotonic()))) > 0:
                     await asyncio.wait({rpc_task}, timeout=settle)
+                _record_if_ready()
                 break
-            if rpc_task.done() and not exit_task.done():
-                exc = None if rpc_task.cancelled() else rpc_task.exception()
-                ok = (
-                    exc is None
-                    and not rpc_task.cancelled()
-                    and isinstance(rpc_task.result(), Mapping)
-                    and rpc_task.result().get("shutdown") is True
-                )
-                if not ok:
-                    if (settle := min(0.2, max(0.0, deadline - time.monotonic()))) > 0:
-                        await asyncio.wait({exit_task}, timeout=settle)
-                    break
+            if err is not None and not exit_task.done():
+                if (settle := min(0.2, max(0.0, deadline - time.monotonic()))) > 0:
+                    await asyncio.wait({exit_task}, timeout=settle)
+                break
     finally:
+        _record_if_ready()
         for task in (rpc_task, exit_task):
             if not task.done():
                 task.cancel()
         with contextlib.suppress(BaseException):
             await asyncio.gather(rpc_task, exit_task, return_exceptions=True)
+    if recorded is not None:
+        return recorded
     rpc_done = rpc_task.done() and not rpc_task.cancelled()
     rpc_exc = rpc_task.exception() if rpc_done else None
     rpc_res = rpc_task.result() if (rpc_done and rpc_exc is None) else None

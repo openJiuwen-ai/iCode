@@ -11,6 +11,7 @@ import os
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import IO, Any, Final, cast
 
@@ -325,3 +326,20 @@ def pipe_is_closed(stream: IO[bytes] | None) -> bool:
         return struct.unpack("i", buf)[0] == 0
     except OSError:
         return False
+
+
+def cleanup_temp_dir(log_dir: Path, *, timeout: float = 0.5) -> bool:
+    """Best-effort bounded removal of a helper scratch/log directory; returns True when removed."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            for entry in log_dir.iterdir():
+                entry.unlink(missing_ok=True)
+            log_dir.rmdir()
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.03)
