@@ -480,3 +480,24 @@ def decode_screenshot_sync(shot_raw: Mapping[str, Any], region: Bounds | None = 
         origin_y=int(shot_raw.get("origin_y", 0)),
         zoom=zoom,
     )
+
+
+def classify_shutdown_outcome(
+    *,
+    done: bool,
+    result: Mapping[str, Any] | None = None,
+    exc: BaseException | None = None,
+) -> ComputerError | None:
+    """Return a cleanup ``ComputerError`` when shutdown failed or lacked confirmation, else ``None``."""
+    unconfirmed = ComputerError("unavailable", "Desktop helper exited without confirming clean shutdown/input release.")
+    if not done:
+        return unconfirmed
+    if exc is None:
+        return None if (result is not None and result.get("shutdown", False)) else unconfirmed
+    if isinstance(exc, ComputerError):
+        if is_disconnect_error(exc.message):
+            return None
+        return ComputerError(exc.code, f"Desktop helper exited, but shutdown cleanup failed: {exc.message}")
+    if isinstance(exc, (TimeoutError, OSError)):
+        return unconfirmed
+    raise exc

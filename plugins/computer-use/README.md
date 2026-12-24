@@ -98,7 +98,7 @@ All environment variables are snapshotted once and fail closed on malformed secu
 | `ICODE_CUA_HELPER` | *(auto)* | Standalone wheels only. Managed installations use the required helper input. |
 | `ICODE_CUA_BLOCK_SYSTEM_INPUT` | `false` | Restrict actions to semantic UIA/AX refs only (malformed values fail closed to `true`) |
 | `ICODE_CUA_ALLOW_ELEVATED` | `false` | Allow interacting with elevated/admin windows (malformed values fail closed to `false`) |
-| `ICODE_CUA_ALLOWED_APPS` | *(empty)* | Comma-separated exact process allowlist (overrides default blocklist only for listed names) |
+| `ICODE_CUA_ALLOWED_APPS` | *(empty)* | Comma-separated exact process allowlist (overrides built-in blocklist only on exact token match; word-delimited prefix blocks such as `hyper-*` from remaining `ICODE_CUA_BLOCKED_APPS` rules still take precedence) |
 | `ICODE_CUA_BLOCKED_APPS` | *(built-in)* | Extra blocked process tokens appended to built-in password manager / shell / UAC blocklist |
 | `ICODE_CUA_BLOCKED_HOTKEYS` | *(built-in)* | Extra blocked canonicalized hotkeys (e.g. `ctrl+shift+q`; `win`/`cmd`/`command`/`super` all normalize to `meta`) |
 | `ICODE_CUA_SEMANTIC_CONTINUATION` | `false` | Opt in to UIA-only continuation for verified same-root changes or passive, disjoint tool windows. Unknown relations and modal transitions still stop. |
@@ -130,7 +130,7 @@ Prefer direct operations on `uia=invoke`, `uia=value` and `uia=toggle` controls.
 ```
 
 - Use `timeout_ms` for waits and `amount` for scrolling. If you pass `view_id` on individual refs, all IDs must agree with the batch.
-- Omitting `clear` appends. `set_checked` reads the live toggle state, skips an already satisfied request and checks the result after at most one toggle. Mixed and unreadable states stop the batch.
+- Omitting `clear` appends on the UIA `ValuePattern` path; on HID typing fallback, insertion depends on the live cursor and selection. `set_checked` reads the live toggle state, skips an already satisfied request and checks the result after at most one toggle. Mixed and unreadable states stop the batch.
 - `view_id` is optional for compatibility. Passing it detects stale snapshots even if a restarted helper reuses a short ref. Each new published tree replaces the previous tree. A screenshot alone clears refs. Listing windows keeps the previous refs valid. An in-batch `wait_text` rechecks the remaining referenced controls against the matched sample. A standalone `computer_wait` publishes a new view.
 - Use `match_role` with the role shown in the tree to avoid matching text inside an edit field. A match can predate the action. Check the actual receipt or expected state change.
 - `[RESULT]` reports batch completion separately from the application outcome. `unreported` counts steps with no receipt. For `uncertain` or a lost reply, inspect the target before deciding what remains. Never resend the entire batch.
@@ -332,5 +332,5 @@ Select the iCode model with `--model PROFILE`. Use the same prompt and settings 
 
 - **Windows-only native backend**: macOS and Linux desktop helpers are not implemented in v1.
 - **Non-atomic full-desktop GDI capture**: Windows GDI `BitBlt` cannot atomically freeze window movement between window enumeration and capture; target-window `PrintWindow` capture is preferred whenever working with a specific window.
-- **Rolling screenshot retention**: cancellations before the commit point roll back the unpublished screenshot without pruning prior history; once a save commits and begins retention pruning under `ICODE_CUA_SCREENSHOT_KEEP`, a late cancellation keeps the newly committed screenshot so retention never drops below the kept newest file.
+- **Rolling screenshot retention**: retention ordering follows atomic publish sequence. Cancellations before the commit point roll back the unpublished screenshot without pruning prior history; once a save commits and begins retention pruning under `ICODE_CUA_SCREENSHOT_KEEP`, a late cancellation keeps the newly committed screenshot so retention never drops below the kept newest file.
 - **Vision prerequisite**: until host `ImageResult` lands, multimodal models inspect screenshots via `filesystem.read` (`view_image`).

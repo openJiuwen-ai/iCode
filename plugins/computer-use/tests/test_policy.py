@@ -234,3 +234,17 @@ def test_tool_specs_cover_exact_seven_tools() -> None:
     assert TOOL_SPECS["computer_act"].requires_approval is True
     assert TOOL_SPECS["computer_app"].requires_approval is True
     assert TOOL_SPECS["computer_clipboard"].requires_approval is True
+
+
+def test_allowed_apps_shadowed_by_prefix_block_keeps_safety_block_and_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("WARNING", logger="icode_computer_use.policy"):
+        cfg = ComputerConfig.from_env({"ICODE_CUA_ALLOWED_APPS": "hyper-editor, notepad"})
+    assert "hyper-editor" in cfg.allowed_apps
+    assert "hyper" in cfg.blocked_apps
+    assert "hyper-editor" in caplog.text and "prefix rules" in caplog.text
+    check_app_allowed("notepad.exe", cfg)
+    with pytest.raises(ComputerError) as exc:
+        check_app_allowed("hyper-editor.exe", cfg)
+    assert exc.value.code == "blocked"

@@ -621,20 +621,29 @@ def test_build_wheel_derives_and_validates_cross_compiled_platform_tag(
     helper_x86.parent.mkdir(parents=True)
     helper_x86.write_bytes(macho_x86_64)
 
-    bundled = mod.repack_wheel_with_helper(pure_whl, helper_x86, tmp_path / "out-mac")
-    assert bundled.name == "icode_computer_use-0.1.0-py3-none-macosx_11_0_x86_64.whl"
+    # macOS/Linux tags depend on minimum OS / ABI version and must not be guessed automatically.
+    with pytest.raises(ValueError, match="--platform-tag"):
+        mod.repack_wheel_with_helper(pure_whl, helper_x86, tmp_path / "out-mac-auto")
+
+    # Passing a matching explicit macOS deployment tag succeeds and embeds the exact x86_64 binary.
+    bundled = mod.repack_wheel_with_helper(
+        pure_whl, helper_x86, tmp_path / "out-mac", platform_tag="macosx_14_0_x86_64"
+    )
+    assert bundled.name == "icode_computer_use-0.1.0-py3-none-macosx_14_0_x86_64.whl"
     with zipfile.ZipFile(bundled, "r") as zf:
         wheel_meta = zf.read("icode_computer_use-0.1.0.dist-info/WHEEL").decode("utf-8")
-        assert "Tag: py3-none-macosx_11_0_x86_64" in wheel_meta
+        assert "Tag: py3-none-macosx_14_0_x86_64" in wheel_meta
         embedded = zf.read("icode_computer_use/bin/icode-cua-helper")
         assert embedded == macho_x86_64
         assert struct.unpack_from("<II", embedded, 0) == (0xFEEDFACF, 0x01000007)
 
-    # Explicit mismatched --platform-tag MUST fail closed.
-    with pytest.raises(ValueError, match="does not match"):
-        mod.repack_wheel_with_helper(pure_whl, helper_x86, tmp_path / "out-bad", platform_tag="macosx_11_0_arm64")
+    # Mismatched, 'any', compressed multi-platform, or unrecognized tags MUST fail closed.
+    for bad_tag in ("macosx_14_0_arm64", "any", "macosx_11_0_arm64.macosx_11_0_x86_64", "bogus_tag"):
+        with pytest.raises(ValueError):
+            mod.repack_wheel_with_helper(pure_whl, helper_x86, tmp_path / "out-bad", platform_tag=bad_tag)
 
-    # Explicit --helper binaries must not be rejected by an unrelated CARGO_BUILD_TARGET env var.
+    # Windows PE binaries auto-derive without OS-version ambiguity, normalize case (WIN_AMD64 -> win_amd64 + .exe),
+    # and ignore unrelated CARGO_BUILD_TARGET when passed explicitly.
     monkeypatch.setenv("CARGO_BUILD_TARGET", "x86_64-apple-darwin")
     pe_hdr = bytearray(128)
     pe_hdr[0:2] = b"MZ"
@@ -644,27 +653,247 @@ def test_build_wheel_derives_and_validates_cross_compiled_platform_tag(
     pe_bin = tmp_path / "helper-win.exe"
     pe_bin.write_bytes(bytes(pe_hdr))
     assert mod.resolve_wheel_platform_tag(pe_bin) == "win_amd64"
+    upper_wheel = mod.repack_wheel_with_helper(pure_whl, pe_bin, tmp_path / "out-win-upper", platform_tag="WIN_AMD64")
+    assert upper_wheel.name == "icode_computer_use-0.1.0-py3-none-win_amd64.whl"
+    with zipfile.ZipFile(upper_wheel, "r") as zf:
+        assert "icode_computer_use/bin/icode-cua-helper.exe" in zf.namelist()
     with pytest.raises(ValueError, match="does not match"):
         mod.resolve_wheel_platform_tag(pe_bin, platform_tag="win_arm64")
 
-    # Unknown target triple passed via target_triple with no recognizable binary header demands --platform-tag.
+    # Unknown target triple with opaque bytes demands --platform-tag.
     opaque_bin = tmp_path / "opaque-bin"
     opaque_bin.write_bytes(b"custom-format-bytes")
     with pytest.raises(ValueError, match="--platform-tag"):
         mod.resolve_wheel_platform_tag(opaque_bin, target_triple="riscv64gc-unknown-linux-gnu")
 
+    # Linux ELF requires explicit --platform-tag (no glibc ABI guessing) and validates architecture.
     elf_hdr = bytearray(64)
     elf_hdr[0:4] = b"\x7fELF"
     elf_hdr[5] = 1  # little-endian
     struct.pack_into("<H", elf_hdr, 18, 183)  # EM_AARCH64
     elf_bin = tmp_path / "helper-linux"
     elf_bin.write_bytes(bytes(elf_hdr))
-    assert mod.resolve_wheel_platform_tag(elf_bin) == "linux_aarch64"
+    with pytest.raises(ValueError, match="--platform-tag"):
+        mod.resolve_wheel_platform_tag(elf_bin)
+    assert mod.resolve_wheel_platform_tag(elf_bin, platform_tag="manylinux_2_17_aarch64") == "manylinux_2_17_aarch64"
+    with pytest.raises(ValueError, match="does not match"):
+        mod.resolve_wheel_platform_tag(elf_bin, platform_tag="manylinux_2_17_x86_64")
 
-    # Unmappable target / universal Mach-O without --platform-tag must fail and demand explicit tag.
+    # Universal Mach-O without --platform-tag fails and succeeds with matching explicit universal2 tag.
     fat_macho = struct.pack(">II", 0xCAFEBABE, 2) + b"\x00" * 56
     fat_bin = tmp_path / "helper-universal"
     fat_bin.write_bytes(fat_macho)
     with pytest.raises(ValueError, match="--platform-tag"):
         mod.resolve_wheel_platform_tag(fat_bin)
     assert mod.resolve_wheel_platform_tag(fat_bin, platform_tag="macosx_11_0_universal2") == "macosx_11_0_universal2"
+
+
+def test_trajectory_eval_detects_structured_takeovers_and_handles_missing_usage(tmp_path: Path) -> None:
+    import importlib.util
+
+    eval_path = Path(__file__).resolve().parents[1] / "scripts" / "trajectory_eval.py"
+    spec = importlib.util.spec_from_file_location("_test_trajectory_eval_mod", eval_path)
+    assert spec is not None and spec.loader is not None
+    ev = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ev)
+
+    o1, o2 = ev.ORDERS
+    r1, r2 = ev.receipt(o1[0]), ev.receipt(o2[0])
+    oracle = {
+        "clicks": 2,
+        "changes": 2,
+        "toggles": 2,
+        "checkbox": False,
+        "submissions": [
+            {"text": o1[0], "checkbox": o1[1], "receipt": r1, "clicks": 1},
+            {"text": o2[0], "checkbox": o2[1], "receipt": r2, "clicks": 2},
+        ],
+    }
+
+    def make_session(
+        name: str,
+        *,
+        extra_reply: str = "",
+        extra_events: list[dict[str, Any]] | None = None,
+        model_events: list[dict[str, Any]] | None = None,
+        view_text: str = "Status: idle",
+    ) -> Path:
+        sess = tmp_path / name
+        (sess / "trajectory").mkdir(parents=True)
+        msgs = [
+            {
+                "role": "assistant",
+                "contents": [
+                    {
+                        "type": "function_call",
+                        "call_id": "call-1",
+                        "name": "computer_act",
+                        "arguments": json.dumps(
+                            {
+                                "view_id": "v1",
+                                "require": [
+                                    {"role": "edit", "value": o1[0]},
+                                    {"role": "checkbox", "checked": o1[1]},
+                                ],
+                                "steps": [{"op": "click", "ref": "e4"}],
+                            }
+                        ),
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "contents": [
+                    {
+                        "type": "function_result",
+                        "call_id": "call-1",
+                        "result": (
+                            "[RESULT] batch_complete=true ok=1/1 checks=verified\n"
+                            "[STEPS] 1/1 ok click e4(guarded_invoke)\n"
+                            f'[VIEW]\n[e9] text "{view_text}"\n[e10] text "Submitted {r1}"'
+                        ),
+                    }
+                ],
+            },
+            {
+                "role": "assistant",
+                "contents": [
+                    {
+                        "type": "function_call",
+                        "call_id": "call-2",
+                        "name": "computer_act",
+                        "arguments": json.dumps(
+                            {
+                                "view_id": "v2",
+                                "require": [
+                                    {"role": "edit", "value": o2[0]},
+                                    {"role": "checkbox", "checked": o2[1]},
+                                ],
+                                "steps": [{"op": "click", "ref": "e4"}],
+                            }
+                        ),
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "contents": [
+                    {
+                        "type": "function_result",
+                        "call_id": "call-2",
+                        "result": (
+                            "[RESULT] batch_complete=true ok=1/1 checks=verified\n"
+                            "[STEPS] 1/1 ok click e4(guarded_invoke)\n"
+                            f'[VIEW]\n[e11] text "Submitted {r2}"'
+                        ),
+                    }
+                ],
+            },
+        ]
+        if extra_reply:
+            msgs.append(
+                {
+                    "role": "tool",
+                    "contents": [{"type": "function_result", "call_id": "call-extra", "result": extra_reply}],
+                }
+            )
+        msgs.append({"role": "assistant", "contents": [{"type": "text", "text": f"Done: {r1} and {r2}"}]})
+        (sess / "session.json").write_text(json.dumps({"state": {"messages": msgs}}), encoding="utf-8")
+
+        events = [
+            {"event_type": "model.exchange.started", "payload": {}},
+            *(
+                model_events
+                if model_events is not None
+                else [
+                    {
+                        "event_type": "model.exchange.finished",
+                        "payload": {
+                            "request_model": "demo-model",
+                            "duration_ms": 100,
+                            "usage": {"normalized": {"input_total": 500, "output_total": 50, "cache_read": 100}},
+                        },
+                    }
+                ]
+            ),
+            {"event_type": "turn.finished", "payload": {"duration_ms": 200}},
+            *(extra_events or []),
+        ]
+        (sess / "trajectory/events.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+        return sess
+
+    # 1. Positive + non-interference: literal 'human_takeover' inside [VIEW] text must NOT false-trigger.
+    clean = ev.score(
+        make_session("s-clean", view_text="Notice: human_takeover demo label"), oracle, guarded=True, natural=True
+    )
+    assert clean["checks"]["no_takeover"] is True
+    assert clean["usage_complete"] is True
+    assert clean["passed"] is True
+
+    # 2. Negative: ToolError('human_takeover') in reply + tool.operation.finished error_code fails no_takeover.
+    tool_err = ev.score(
+        make_session(
+            "s-tool-err",
+            extra_reply="Error: human_takeover. End this turn now. Do not wait, retry or use shell input.",
+            extra_events=[
+                {
+                    "event_type": "tool.operation.finished",
+                    "operation_id": "op1",
+                    "payload": {"duration_ms": 5, "error_code": "human_takeover"},
+                }
+            ],
+        ),
+        oracle,
+        guarded=True,
+        natural=True,
+    )
+    assert tool_err["checks"]["no_takeover"] is False
+    assert tool_err["passed"] is False
+
+    # 3. Negative: follow-up capture takeover warning fails no_takeover.
+    capture_tk = ev.score(
+        make_session(
+            "s-cap-tk",
+            extra_reply=(
+                "[STATE] platform=windows\n"
+                "[RECOVERY] human_takeover. End this turn now.\n"
+                "[WARNING] human_takeover during capture."
+            ),
+        ),
+        oracle,
+        guarded=True,
+        natural=True,
+    )
+    assert capture_tk["checks"]["no_takeover"] is False
+    assert capture_tk["passed"] is False
+
+    # 4. Retry without usage & normalized=None must NOT KeyError, must NOT zero-fill, and preserve task_verified.
+    retry_res = ev.score(
+        make_session(
+            "s-retry",
+            model_events=[
+                {
+                    "event_type": "model.exchange.finished",
+                    "payload": {"request_model": "demo-model", "duration_ms": 50},
+                },
+                {
+                    "event_type": "model.exchange.finished",
+                    "payload": {"request_model": "demo-model", "duration_ms": 80, "usage": {"normalized": {}}},
+                },
+            ],
+        ),
+        oracle,
+        guarded=True,
+        natural=True,
+    )
+    assert retry_res["task_verified"] is True
+    assert retry_res["passed"] is True
+    assert retry_res["usage_complete"] is False
+    assert retry_res["input_tokens"] is None and retry_res["total_tokens"] is None
+
+    # compare() skips missing total_tokens cleanly instead of crashing.
+    clean.update(mode="natural", fixed_path=False, helper_sha256="abc")
+    retry_res.update(mode="natural", fixed_path=False, helper_sha256="abc")
+    cmp_out = ev.compare(clean, retry_res)
+    assert cmp_out["passed"] is True
+    assert "total_tokens" not in cmp_out["change"] and "requests" in cmp_out["change"]

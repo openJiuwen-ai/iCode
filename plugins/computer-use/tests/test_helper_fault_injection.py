@@ -1626,3 +1626,90 @@ for line in sys.stdin:
     finally:
         await adapter.computer_close(ctx)
         adapter.reset_runtime_for_testing()
+
+
+async def test_close_propagates_late_shutdown_release_error_and_unconfirmed_exit_while_releasing_lease(
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    from chrys.extensions import ToolContext, ToolError
+    from icode_computer_use import adapter
+
+    python = getattr(sys, "_base_executable", sys.executable)
+
+    # 1. Helper delays 1.15s before replying with a shutdown held-input release failure, then exits.
+    #    close() must track reply + exit under a single deadline, surface the error, and release the lease.
+    late_err_helper = tmp_path / "late_err_helper.py"
+    late_err_helper.write_text(
+        """import json, sys, time
+win = dict(window_id="w:1001:42:99", pid=42, title="Demo", app_id="demo")
+state = dict(platform="windows", active_window=win, target_window_id=win["window_id"], windows=[win], elements=[])
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req["id"]
+    method = req["method"]
+    if method == "hello":
+        print(json.dumps(dict(id=rid, ok=True, result=dict(state=state, protocol_version=2, capabilities=["targeted_hid"]))), flush=True)
+    elif method == "shutdown":
+        time.sleep(1.15)
+        print(json.dumps(dict(id=rid, ok=False, error=dict(code="unavailable", message="Failed to release held inputs: left_mouse"))), flush=True)
+        break
+    else:
+        print(json.dumps(dict(id=rid, ok=True, result=dict(state=state))), flush=True)
+""",
+        encoding="utf-8",
+    )
+    lease_dir = tmp_path / "lease-late-err"
+    adapter.configure_driver_factory(
+        lambda o, c: HelperDriver(o, c, helper_argv=[python, "-u", str(late_err_helper)]),
+        ComputerConfig(lease_dir=str(lease_dir), session_idle_seconds=0.0),
+    )
+    ctx = ToolContext.for_testing(tmp_path, data_dir=tmp_path / "data", session_id="late-err", invocation_type="turn")
+    try:
+        await adapter.computer_list_apps(ctx)
+        with pytest.raises(ToolError, match="Failed to release held inputs: left_mouse"):
+            await adapter.computer_close(ctx)
+        contender = DesktopLease(lease_dir)
+        contender.acquire("contender-1")
+        assert contender.held
+        contender.release()
+    finally:
+        adapter.reset_runtime_for_testing()
+
+    # 2. Helper ignores shutdown until killed (no confirmation): close() must report unconfirmed shutdown
+    #    and still release the lease once terminated.
+    silent_helper = tmp_path / "silent_helper.py"
+    silent_helper.write_text(
+        """import json, sys, time
+win = dict(window_id="w:1001:42:99", pid=42, title="Demo", app_id="demo")
+state = dict(platform="windows", active_window=win, target_window_id=win["window_id"], windows=[win], elements=[])
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req["id"]
+    method = req["method"]
+    if method == "hello":
+        print(json.dumps(dict(id=rid, ok=True, result=dict(state=state, protocol_version=2, capabilities=["targeted_hid"]))), flush=True)
+    elif method == "shutdown":
+        time.sleep(10.0)
+    else:
+        print(json.dumps(dict(id=rid, ok=True, result=dict(state=state))), flush=True)
+""",
+        encoding="utf-8",
+    )
+    lease_dir_2 = tmp_path / "lease-silent"
+    adapter.configure_driver_factory(
+        lambda o, c: HelperDriver(o, c, helper_argv=[python, "-u", str(silent_helper)]),
+        ComputerConfig(lease_dir=str(lease_dir_2), session_idle_seconds=0.0),
+    )
+    ctx2 = ToolContext.for_testing(tmp_path, data_dir=tmp_path / "data", session_id="silent", invocation_type="turn")
+    try:
+        await adapter.computer_list_apps(ctx2)
+        with pytest.raises(ToolError, match="without confirming clean shutdown/input release"):
+            await adapter.computer_close(ctx2)
+        contender2 = DesktopLease(lease_dir_2)
+        contender2.acquire("contender-2")
+        assert contender2.held
+        contender2.release()
+    finally:
+        adapter.reset_runtime_for_testing()

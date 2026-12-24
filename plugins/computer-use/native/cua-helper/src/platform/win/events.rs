@@ -9,9 +9,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
-    EVENT_OBJECT_REORDER, EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_VALUECHANGE, MSG, OBJID_CLIENT,
-    PM_NOREMOVE, PeekMessageW, WINEVENT_OUTOFCONTEXT,
+    CHILDID_SELF, EVENT_OBJECT_CREATE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_STATECHANGE,
+    EVENT_OBJECT_VALUECHANGE, MSG, OBJID_CLIENT, PM_NOREMOVE, PeekMessageW, WINEVENT_OUTOFCONTEXT,
 };
 
 #[derive(Default)]
@@ -22,23 +21,22 @@ pub(super) struct Changes {
 
 impl Changes {
     fn record(&mut self, event: u32, id: usize, id_object: i32, id_child: i32) {
-        if event <= EVENT_OBJECT_REORDER
-            || event == EVENT_OBJECT_LOCATIONCHANGE
-            || id == 0
-            || self.names.len() >= 256
+        // Exhaustive fail-closed allowlist: only direct client-self name/value/state events
+        // on a live non-null HWND may be coalesced; every other subscribed WinEvent
+        // (structure, location, focus, selection, child items, non-client objects, overflow)
+        // conservatively forces a full UIA scan.
+        if id != 0
+            && self.names.len() < 256
+            && id_object == OBJID_CLIENT.0
+            && id_child == CHILDID_SELF as i32
+            && matches!(
+                event,
+                EVENT_OBJECT_NAMECHANGE | EVENT_OBJECT_VALUECHANGE | EVENT_OBJECT_STATECHANGE
+            )
         {
+            self.names.insert(id);
+        } else {
             self.reset = true;
-        } else if event == EVENT_OBJECT_NAMECHANGE
-            || event == EVENT_OBJECT_VALUECHANGE
-            || event == EVENT_OBJECT_STATECHANGE
-        {
-            // Only direct client-self control events can be attributed uniquely to a refreshed HWND.
-            // Container child-item events (id_child != CHILDID_SELF) or non-client objects fall back to full scan.
-            if id_object != OBJID_CLIENT.0 || id_child != CHILDID_SELF as i32 {
-                self.reset = true;
-            } else {
-                self.names.insert(id);
-            }
         }
     }
 }
@@ -192,5 +190,20 @@ mod tests {
         non_client.record(EVENT_OBJECT_NAMECHANGE, 50, 0, CHILDID_SELF as i32);
         assert!(non_client.reset);
         assert!(non_client.names.is_empty());
+
+        // Focus and selection events inside the subscribed range must force full scan (never dropped).
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EVENT_OBJECT_FOCUS, EVENT_OBJECT_SELECTION, EVENT_OBJECT_SELECTIONADD,
+        };
+        for ev in [
+            EVENT_OBJECT_FOCUS,
+            EVENT_OBJECT_SELECTION,
+            EVENT_OBJECT_SELECTIONADD,
+        ] {
+            let mut late = Changes::default();
+            late.record(ev, 42, OBJID_CLIENT.0, CHILDID_SELF as i32);
+            assert!(late.reset, "event {ev:#x} must trigger reset");
+            assert!(late.names.is_empty());
+        }
     }
 }

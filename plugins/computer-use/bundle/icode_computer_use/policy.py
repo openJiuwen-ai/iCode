@@ -241,6 +241,15 @@ class ComputerConfig:
         extra_hotkeys = frozenset(
             c for raw in _split_csv(source.get(_ENV_PREFIX + "BLOCKED_HOTKEYS", "")) if (c := canonicalize_hotkey(raw))
         )
+        blocked_apps = (defaults.blocked_apps | extra_blocked) - allowed_apps
+        if allowed_apps:
+            shadowed = sorted(app for app in allowed_apps if any(_matches_app_rule(app, rule) for rule in blocked_apps))
+            if shadowed:
+                logger.warning(
+                    "ICODE_CUA_ALLOWED_APPS entries %s remain blocked by prefix rules in ICODE_CUA_BLOCKED_APPS "
+                    "(exact allowlist overrides only identical blocked tokens; safety prefix blocks take precedence).",
+                    ", ".join(shadowed),
+                )
         return cls(
             session_idle_seconds=number("SESSION_IDLE_SECONDS", defaults.session_idle_seconds),
             invocation_idle_seconds=number("INVOCATION_IDLE_SECONDS", defaults.invocation_idle_seconds),
@@ -258,7 +267,7 @@ class ComputerConfig:
             allow_elevated=flag("ALLOW_ELEVATED", defaults.allow_elevated, fail_closed=False),
             allow_agent_host=flag("ALLOW_AGENT_HOST", defaults.allow_agent_host, fail_closed=False),
             allowed_apps=allowed_apps,
-            blocked_apps=(defaults.blocked_apps | extra_blocked) - allowed_apps,
+            blocked_apps=blocked_apps,
             blocked_hotkeys=defaults.blocked_hotkeys | extra_hotkeys,
             lease_dir=source.get(_ENV_PREFIX + "LEASE_DIR", "").strip(),
         )

@@ -512,24 +512,35 @@ class HelperDriver:
         shutdown_cleanup_err: ComputerError | None = None
         if proc.alive:
             if can_rpc:
-                shutdown_timeout = 0.6 if had_inflight else 1.0
+                total_timeout = 1.2 if had_inflight else 2.0
                 if had_inflight:
                     await self.cancel_inflight()
+                deadline = time.monotonic() + total_timeout
+                rpc_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(self._rpc("shutdown", {}))
+                exit_task: asyncio.Task[bool] = asyncio.create_task(proc.wait_for_exit(timeout=total_timeout))
                 try:
-                    res = await asyncio.wait_for(self._rpc("shutdown", {}), timeout=shutdown_timeout)
-                    if not res.get("shutdown", False):
-                        shutdown_cleanup_err = ComputerError(
-                            "unavailable",
-                            "Desktop helper exited without confirming clean shutdown/input release.",
-                        )
-                except ComputerError as exc:
-                    if not w.is_disconnect_error(exc.message):
-                        shutdown_cleanup_err = ComputerError(
-                            exc.code, f"Desktop helper exited, but shutdown cleanup failed: {exc.message}"
-                        )
-                except TimeoutError, OSError:
-                    logger.debug("Graceful shutdown RPC timed out or pipe closed for CUA helper (pid=%d)", proc.pid)
-                if not await proc.wait_for_exit(timeout=shutdown_timeout):
+                    while not (rpc_task.done() and exit_task.done()):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        pending_tasks: set[asyncio.Task[Any]] = {t for t in (rpc_task, exit_task) if not t.done()}
+                        await asyncio.wait(pending_tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+                        if exit_task.done() and not rpc_task.done():
+                            settle = min(0.15, max(0.0, deadline - time.monotonic()))
+                            if settle > 0:
+                                await asyncio.wait({rpc_task}, timeout=settle)
+                            break
+                finally:
+                    for task in (rpc_task, exit_task):
+                        if not task.done():
+                            task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await asyncio.gather(rpc_task, exit_task, return_exceptions=True)
+                rpc_done = rpc_task.done() and not rpc_task.cancelled()
+                rpc_exc = rpc_task.exception() if rpc_done else None
+                rpc_res = rpc_task.result() if (rpc_done and rpc_exc is None) else None
+                shutdown_cleanup_err = w.classify_shutdown_outcome(done=rpc_done, result=rpc_res, exc=rpc_exc)
+                if proc.alive:
                     await proc.terminate_tree(timeout=3.0)
             else:
                 await proc.terminate_tree(timeout=3.0)

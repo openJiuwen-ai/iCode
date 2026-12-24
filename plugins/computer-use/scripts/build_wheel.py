@@ -18,6 +18,7 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import struct
@@ -53,16 +54,20 @@ def _sha256_b64(data: bytes) -> str:
     return "sha256=" + base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
-_DEFAULT_TAGS: dict[tuple[str, str], str] = {
+# Windows PEP 425 tags encode no OS deployment version or libc ABI, so they can be inferred
+# unambiguously from the binary/target. macOS and Linux tags depend on minimum OS version /
+# manylinux ABI and require an explicit --platform-tag rather than guessing.
+_AUTO_INFER_TAGS: dict[tuple[str, str], str] = {
     ("win", "x86_64"): "win_amd64",
     ("win", "arm64"): "win_arm64",
     ("win", "x86"): "win32",
-    ("macosx", "x86_64"): "macosx_11_0_x86_64",
-    ("macosx", "arm64"): "macosx_11_0_arm64",
-    ("linux", "x86_64"): "linux_x86_64",
-    ("linux", "arm64"): "linux_aarch64",
-    ("linux", "x86"): "linux_i686",
 }
+
+_SINGLE_TAG_RE = re.compile(
+    r"^(?:win_amd64|win_arm64|win32"
+    r"|macosx_\d+_\d+_(?:x86_64|arm64|universal2)"
+    r"|(?:linux|manylinux_\d+_\d+|manylinux(?:1|2010|2014)|musllinux_\d+_\d+)_(?:x86_64|aarch64|i686))$"
+)
 
 
 def detect_binary_platform(helper_path: Path) -> tuple[str, str] | None:
@@ -95,8 +100,8 @@ def detect_binary_platform(helper_path: Path) -> tuple[str, str] | None:
     return None
 
 
-def platform_tag_from_target_triple(triple: str) -> str | None:
-    """Map a standard Rust target triple to its default PEP 425 wheel platform tag."""
+def _platform_from_target_triple(triple: str) -> tuple[str, str] | None:
+    """Map a standard Rust target triple to ``(os_family, arch)``."""
     norm = triple.strip().lower()
     if not norm:
         return None
@@ -116,16 +121,18 @@ def platform_tag_from_target_triple(triple: str) -> str | None:
         return None
     os_part = parts[2]
     if os_part == "windows":
-        return _DEFAULT_TAGS.get(("win", arch))
+        return ("win", arch)
     if os_part == "darwin":
-        return _DEFAULT_TAGS.get(("macosx", arch))
+        return ("macosx", arch)
     if os_part == "linux":
-        return _DEFAULT_TAGS.get(("linux", arch))
+        return ("linux", arch)
     return None
 
 
 def _parse_platform_tag(tag: str) -> tuple[str, str] | None:
     norm = tag.strip().lower()
+    if not norm or norm == "any" or "." in norm or not _SINGLE_TAG_RE.fullmatch(norm):
+        return None
     if norm == "win_amd64":
         return ("win", "x86_64")
     if norm == "win_arm64":
@@ -137,11 +144,9 @@ def _parse_platform_tag(tag: str) -> tuple[str, str] | None:
             if norm.endswith(suffix):
                 return ("macosx", arch)
         return None
-    if norm.startswith(("linux_", "manylinux", "musllinux")):
-        for suffix, arch in (("_x86_64", "x86_64"), ("_aarch64", "arm64"), ("_i686", "x86")):
-            if norm.endswith(suffix):
-                return ("linux", arch)
-        return None
+    for suffix, arch in (("_x86_64", "x86_64"), ("_aarch64", "arm64"), ("_i686", "x86")):
+        if norm.endswith(suffix):
+            return ("linux", arch)
     return None
 
 
@@ -149,7 +154,7 @@ def _infer_target_triple_from_path(helper_path: Path) -> str:
     # Cargo places cross-compiled artifacts at <target_dir>/<triple>/release/<bin>.
     if helper_path.parent.name == "release" and len(helper_path.parents) >= 2:
         candidate = helper_path.parents[1].name
-        if platform_tag_from_target_triple(candidate) is not None:
+        if _platform_from_target_triple(candidate) is not None:
             return candidate
     return ""
 
@@ -160,21 +165,31 @@ def resolve_wheel_platform_tag(
     platform_tag: str = "",
     target_triple: str = "",
 ) -> str:
-    """Derive and validate the PEP 425 platform tag against the actual helper binary and target triple."""
+    """Derive and validate a single canonical lowercase PEP 425 platform tag for *helper_path*.
+
+    Only Windows PE helpers (``win_amd64`` / ``win_arm64`` / ``win32``) are auto-inferred because
+    macOS and Linux platform tags depend on minimum OS deployment version / libc ABI and must be
+    passed explicitly via ``--platform-tag``.
+    """
     bin_plat = detect_binary_platform(helper_path)
     triple = target_triple.strip() or _infer_target_triple_from_path(helper_path)
-    triple_tag = platform_tag_from_target_triple(triple) if triple else None
-    triple_plat = _parse_platform_tag(triple_tag) if triple_tag else None
+    triple_plat = _platform_from_target_triple(triple) if triple else None
 
-    explicit = platform_tag.strip()
+    explicit = platform_tag.strip().lower()
     if explicit:
         tag_plat = _parse_platform_tag(explicit)
-        if bin_plat is not None and tag_plat is not None and tag_plat != bin_plat:
+        if tag_plat is None:
+            raise ValueError(
+                f"Unsupported or invalid --platform-tag {platform_tag!r}: pass a single canonical PEP 425 "
+                "platform tag (e.g. win_amd64, macosx_14_0_x86_64, manylinux_2_17_x86_64); 'any' and "
+                "compressed multi-platform tags are not supported for native helper wheels."
+            )
+        if bin_plat is not None and tag_plat != bin_plat:
             raise ValueError(
                 f"Platform tag {explicit!r} ({tag_plat[0]}/{tag_plat[1]}) does not match helper binary "
                 f"{helper_path.name} ({bin_plat[0]}/{bin_plat[1]})."
             )
-        if bin_plat is None and triple_plat is not None and tag_plat is not None and tag_plat != triple_plat:
+        if bin_plat is None and triple_plat is not None and tag_plat != triple_plat:
             raise ValueError(
                 f"Platform tag {explicit!r} ({tag_plat[0]}/{tag_plat[1]}) does not match target triple "
                 f"{triple!r} ({triple_plat[0]}/{triple_plat[1]})."
@@ -187,23 +202,27 @@ def resolve_wheel_platform_tag(
                 f"Helper binary {helper_path.name} ({bin_plat[0]}/{bin_plat[1]}) does not match target triple "
                 f"{triple!r} ({triple_plat[0]}/{triple_plat[1]})."
             )
-        derived = _DEFAULT_TAGS.get(bin_plat)
+        derived = _AUTO_INFER_TAGS.get(bin_plat)
         if derived is None:
             raise ValueError(
-                f"Cannot automatically infer a PEP 425 platform tag for helper binary {helper_path.name} "
-                f"({bin_plat[0]}/{bin_plat[1]}); pass an explicit --platform-tag."
+                f"Cannot infer minimum OS/ABI version for {bin_plat[0]}/{bin_plat[1]} helper binary "
+                f"{helper_path.name}; pass an explicit --platform-tag."
             )
         return derived
 
     if triple:
-        if triple_tag is not None:
-            return triple_tag
+        derived = _AUTO_INFER_TAGS.get(triple_plat) if triple_plat is not None else None
+        if derived is not None:
+            return derived
         raise ValueError(
-            f"Cannot automatically infer a PEP 425 platform tag from target {triple!r}; "
-            "pass an explicit --platform-tag."
+            f"Cannot automatically infer a PEP 425 platform tag for target {triple!r}; pass an explicit --platform-tag."
         )
 
-    return detect_wheel_platform_tag()
+    if sys.platform == "win32":
+        return detect_wheel_platform_tag()
+    raise ValueError(
+        "Cannot infer minimum OS/ABI version for non-Windows helper wheels without an explicit --platform-tag."
+    )
 
 
 def repack_wheel_with_helper(

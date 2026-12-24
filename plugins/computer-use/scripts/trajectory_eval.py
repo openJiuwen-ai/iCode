@@ -187,6 +187,49 @@ def autonomous_evidence(contents: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
+def _has_takeover(events: list[dict[str, Any]], replies: list[str]) -> bool:
+    """Detect human_takeover from structured tool error codes and envelope lines (never from [VIEW] text)."""
+    for event in events:
+        if event.get("event_type") != "tool.operation.finished":
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("error_code") == "human_takeover" or payload.get("error_kind") == "human_takeover":
+            return True
+        err = payload.get("error")
+        if isinstance(err, dict) and err.get("code") == "human_takeover":
+            return True
+    for out in replies:
+        if not isinstance(out, str) or out.startswith("[VIEW]"):
+            continue
+        envelope = out.partition("\n[VIEW]")[0]
+        for line in envelope.splitlines():
+            if (
+                (line.startswith("[RESULT]") and "stop=human_takeover" in line)
+                or (line.startswith("[STEPS]") and "[stopped:human_takeover]" in line)
+                or line.startswith(
+                    (
+                        "[WARNING] human_takeover",
+                        "[RECOVERY] human_takeover.",
+                        "Error: human_takeover.",
+                        "Error: [human_takeover]",
+                    )
+                )
+            ):
+                return True
+    return False
+
+
+def _metric_delta(full: dict[str, Any], delta: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k in keys:
+        a, b = full.get(k), delta.get(k)
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            out[k] = b - a
+    return out
+
+
 def score(
     session: Path, oracle: dict[str, Any], *, guarded: bool = False, staged: bool = False, natural: bool = False
 ) -> dict[str, Any]:
@@ -208,9 +251,20 @@ def score(
     replies = [c["result"] for c in contents if c["type"] == "function_result"]
     calls = [c["name"] for c in contents if c["type"] == "function_call"]
     models = [e["payload"] for e in events if e["event_type"] == "model.exchange.finished"]
-    usage = [m["usage"]["normalized"] for m in models]
-    input_tokens = sum(u["input_total"] for u in usage)
-    output_tokens = sum(u["output_total"] for u in usage)
+    usage_items: list[dict[str, Any]] = []
+    usage_complete = bool(models)
+    for m in models:
+        raw_usage = m.get("usage")
+        norm = raw_usage.get("normalized") if isinstance(raw_usage, dict) else None
+        if isinstance(norm, dict) and type(norm.get("input_total")) is int and type(norm.get("output_total")) is int:
+            usage_items.append(norm)
+        else:
+            usage_complete = False
+    input_tokens = sum(u["input_total"] for u in usage_items) if usage_complete else None
+    output_tokens = sum(u["output_total"] for u in usage_items) if usage_complete else None
+    total_tokens = (input_tokens + output_tokens) if (input_tokens is not None and output_tokens is not None) else None
+    cache_read = sum(u.get("cache_read") or 0 for u in usage_items) if usage_complete else None
+    model_name = next((str(m.get("request_model", "")) for m in models if m.get("request_model")), "")
     last_tool = max((i for i, m in enumerate(data["state"]["messages"]) if m["role"] == "tool"), default=-1)
     answer = " ".join(
         c["text"]
@@ -234,7 +288,7 @@ def score(
     ]
     checks["only_computer_tools"] = all(name.startswith("computer_") for name in calls)
     checks["closed"] = bool(calls) and calls[-1] == "computer_close"
-    checks["no_takeover"] = not any("stop=human_takeover" in out for out in replies)
+    checks["no_takeover"] = not _has_takeover(events, replies)
     evidence_counts = autonomous_evidence(contents) if natural else {}
     if natural:
         checks.pop("only_computer_tools")
@@ -250,13 +304,14 @@ def score(
         "guarded_invokes": invokes,
         "oracle": evidence(oracle),
         "counts": [oracle["clicks"], oracle["changes"], oracle["toggles"], len(oracle["submissions"])],
+        "usage_complete": usage_complete,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
-        "total_tokens": input_tokens + output_tokens,
-        "model": models[0]["request_model"],
-        "cache_read": sum(u.get("cache_read") or 0 for u in usage),
+        "total_tokens": total_tokens,
+        "model": model_name,
+        "cache_read": cache_read,
         "tool_ms": sum(e["payload"]["duration_ms"] for e in events if e["event_type"] == "tool.operation.finished"),
-        "model_ms": sum(m["duration_ms"] for m in models),
+        "model_ms": sum(m.get("duration_ms", 0) for m in models),
         "view_sizes": [len(view) for view in views if view],
         "tools": calls,
         "calls": len(calls),
@@ -308,9 +363,9 @@ def compare(full: dict[str, Any], delta: dict[str, Any]) -> dict[str, Any]:
             "success": [full["passed"], delta["passed"]],
             "adoption": [full["verified_batches"], delta["verified_batches"]],
             "passed": both,
-            "change": {
-                k: delta[k] - full[k] for k in ("requests", "calls", "total_tokens", "turn_ms", "model_ms", "tool_ms")
-            }
+            "change": _metric_delta(
+                full, delta, ("requests", "calls", "total_tokens", "turn_ms", "model_ms", "tool_ms")
+            )
             if both
             else {},
         }
@@ -335,7 +390,7 @@ def compare(full: dict[str, Any], delta: dict[str, Any]) -> dict[str, Any]:
             "baseline": full["session"],
             "candidate": delta["session"],
             "comparable": comparable,
-            "change": {k: delta[k] - full[k] for k in keys} if comparable else {},
+            "change": _metric_delta(full, delta, keys) if comparable else {},
             "passed": comparable and delta["requests"] < full["requests"],
         }
 
@@ -358,11 +413,12 @@ def compare(full: dict[str, Any], delta: dict[str, Any]) -> dict[str, Any]:
     metrics = ["view_chars", "input_tokens", "tool_ms", "model_ms", "turn_ms"]
     if "act_ms" in full and "act_ms" in delta:
         metrics.append("act_ms")
+    metric_available = full.get(metric) is not None and delta.get(metric) is not None
     return {
         "metric": metric,
         "baseline": full["session"],
         "candidate": delta["session"],
-        "comparable": comparable,
-        "change": {k: delta[k] - full[k] for k in metrics} if comparable else {},
-        "passed": comparable and delta[metric] < full[metric],
+        "comparable": comparable and metric_available,
+        "change": _metric_delta(full, delta, tuple(metrics)) if comparable else {},
+        "passed": comparable and metric_available and delta[metric] < full[metric],
     }

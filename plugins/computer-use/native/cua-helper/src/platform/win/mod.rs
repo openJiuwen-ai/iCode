@@ -504,6 +504,28 @@ impl<'a> Dispatch<'a> {
     }
 }
 
+fn verify_deferred_selector_with(
+    gate: Dispatch<'_>,
+    expected_role: &str,
+    expected_name: &str,
+    read_role: impl FnOnce() -> Option<&'static str>,
+    read_name: impl FnOnce() -> windows::core::Result<windows::core::BSTR>,
+) -> Result<(), HelperError> {
+    if !expected_role.is_empty() && gate.read(read_role())? != Some(expected_role) {
+        return Err(HelperError::new(
+            "stale_ref",
+            format!("Deferred control role changed before dispatch (expected '{expected_role}')."),
+        ));
+    }
+    if !expected_name.is_empty() && !gate.name_matches(expected_name, read_name)? {
+        return Err(HelperError::new(
+            "stale_ref",
+            format!("Deferred control name changed before dispatch (expected '{expected_name}')."),
+        ));
+    }
+    Ok(())
+}
+
 fn clear_field(
     cancel: &AtomicBool,
     mut send: impl FnMut(&str) -> Result<(), HelperError>,
@@ -1360,7 +1382,20 @@ impl PlatformBackend {
             self.input
                 .check_exposure(foreground_root_matches(stored.hwnd))
                 .map_err(map_err)?;
-            let checked = check_ref_target(stored);
+            let checked = check_ref_target(stored).and_then(|()| {
+                verify_deferred_selector_with(
+                    gate,
+                    &step.new_role,
+                    &step.new_name,
+                    || {
+                        unsafe { stored.element.CurrentControlType() }
+                            .ok()
+                            .map(|ct| uia::control_type_label(ct.0))
+                    },
+                    || unsafe { stored.element.CurrentName() },
+                )
+                .map_err(map_err)
+            });
             self.input
                 .check_exposure(foreground_root_matches(stored.hwnd))
                 .map_err(map_err)?;
@@ -1669,6 +1704,7 @@ impl PlatformBackend {
                             "Control does not expose UIA ValuePattern and system HID input is disabled.",
                         ));
                     }
+                    uia::verify_text_input_target(stored, gate).map_err(map_err)?;
                     target::validate_hid_text(&step.text).map_err(map_err)?;
                     // Focus first, then relocate live bounds + confirm UIA hit-test before HID typing
                     // and re-verify live target identity/bounds/hit after move_cursor and before press.
@@ -3564,6 +3600,69 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(renamed.code, "stale_ref");
+    }
+
+    #[test]
+    fn deferred_selector_recheck_blocks_renamed_or_morphed_fields_and_preserves_takeover() {
+        let cancel = AtomicBool::new(false);
+        let gate = Dispatch::quiet(&cancel);
+
+        // Positive: unchanged role + name passes cleanly.
+        verify_deferred_selector_with(
+            gate,
+            "edit",
+            "Recipient",
+            || Some("edit"),
+            || Ok(windows::core::BSTR::from("Recipient")),
+        )
+        .unwrap();
+
+        // Negative: preceding step (e.g. toggling Use company) renamed Recipient -> Company -> stale_ref.
+        let err = verify_deferred_selector_with(
+            gate,
+            "edit",
+            "Recipient",
+            || Some("edit"),
+            || Ok(windows::core::BSTR::from("Company")),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "stale_ref");
+
+        // Negative: control role morphed before dispatch -> stale_ref.
+        let role_err = verify_deferred_selector_with(
+            gate,
+            "edit",
+            "Recipient",
+            || Some("button"),
+            || Ok(windows::core::BSTR::from("Recipient")),
+        )
+        .unwrap_err();
+        assert_eq!(role_err.code, "stale_ref");
+
+        // Non-interference: ordinary non-deferred step (empty new_role & new_name) skips selector check.
+        verify_deferred_selector_with(
+            gate,
+            "",
+            "",
+            || panic!("must not read role for non-deferred step"),
+            || panic!("must not read name for non-deferred step"),
+        )
+        .unwrap();
+
+        // Takeover priority: human_takeover beats stale_ref even if the field was renamed.
+        let takeover_gate = Dispatch {
+            cancel: &cancel,
+            activity: &|| Err(HelperError::new("human_takeover", "User moved mouse.")),
+        };
+        let tk = verify_deferred_selector_with(
+            takeover_gate,
+            "edit",
+            "Recipient",
+            || Some("edit"),
+            || Ok(windows::core::BSTR::from("Company")),
+        )
+        .unwrap_err();
+        assert_eq!(tk.code, "human_takeover");
     }
 
     #[test]

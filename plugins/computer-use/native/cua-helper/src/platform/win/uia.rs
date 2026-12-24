@@ -951,6 +951,70 @@ fn cancellation_during_property_read_prevents_write() {
     );
 }
 
+#[test]
+fn hid_text_input_allowlist_blocks_buttons_checkboxes_and_non_text_controls() {
+    // Non-text interactive controls must be blocked before any HID click (even if TextPattern is reported).
+    for non_text in [
+        access::UIA_ButtonControlTypeId.0,
+        access::UIA_CheckBoxControlTypeId.0,
+        access::UIA_RadioButtonControlTypeId.0,
+        access::UIA_HyperlinkControlTypeId.0,
+        access::UIA_MenuItemControlTypeId.0,
+        access::UIA_TabItemControlTypeId.0,
+        access::UIA_SliderControlTypeId.0,
+        access::UIA_TextControlTypeId.0,
+    ] {
+        let err = allow_hid_text_input(Some(non_text), false, None)
+            .expect_err("non-text control must be rejected before HID click");
+        assert_eq!(err.code, "blocked");
+        let err_tp = allow_hid_text_input(Some(non_text), true, None)
+            .expect_err("explicit non-text role must stay rejected even with TextPattern");
+        assert_eq!(err_tp.code, "blocked");
+    }
+
+    // Unreadable control type or generic control without TextPattern/ValuePattern fails closed.
+    assert_eq!(
+        allow_hid_text_input(None, false, None).unwrap_err().code,
+        "blocked"
+    );
+    assert_eq!(
+        allow_hid_text_input(Some(access::UIA_PaneControlTypeId.0), false, None)
+            .unwrap_err()
+            .code,
+        "blocked"
+    );
+
+    // Editable text roles and custom editors with TextPattern or writable ValuePattern remain allowed.
+    allow_hid_text_input(Some(access::UIA_EditControlTypeId.0), false, None).unwrap();
+    allow_hid_text_input(Some(access::UIA_DocumentControlTypeId.0), false, None).unwrap();
+    allow_hid_text_input(Some(access::UIA_ComboBoxControlTypeId.0), false, None).unwrap();
+    allow_hid_text_input(Some(access::UIA_CustomControlTypeId.0), true, None).unwrap();
+    allow_hid_text_input(
+        Some(access::UIA_CustomControlTypeId.0),
+        false,
+        Some(Some(false)),
+    )
+    .unwrap();
+
+    // Read-only or unreadable ValuePattern fails closed.
+    assert_eq!(
+        allow_hid_text_input(
+            Some(access::UIA_EditControlTypeId.0),
+            false,
+            Some(Some(true))
+        )
+        .unwrap_err()
+        .code,
+        "blocked"
+    );
+    assert_eq!(
+        allow_hid_text_input(Some(access::UIA_EditControlTypeId.0), false, Some(None))
+            .unwrap_err()
+            .code,
+        "blocked"
+    );
+}
+
 /// Set or append text via UIA ``ValuePattern``.
 /// Fail-closed: if ``clear == false`` and existing ``CurrentValue`` cannot be read, returns Err instead of overwriting!
 pub fn try_uia_set_value(
@@ -983,6 +1047,73 @@ pub fn try_uia_set_value(
             || vp.SetValue(&bstr),
         )?;
         Ok(true)
+    }
+}
+
+fn is_text_input_control_type(ctrl_type: i32) -> bool {
+    ctrl_type == access::UIA_EditControlTypeId.0
+        || ctrl_type == access::UIA_DocumentControlTypeId.0
+        || ctrl_type == access::UIA_ComboBoxControlTypeId.0
+}
+
+fn allow_hid_text_input(
+    ctrl_type: Option<i32>,
+    has_text_pattern: bool,
+    value_read_only: Option<Option<bool>>,
+) -> Result<(), HelperError> {
+    if let Some(ro) = value_read_only {
+        return match ro {
+            Some(false) => Ok(()),
+            Some(true) => Err(HelperError::new("blocked", "The target is read-only.")),
+            None => Err(HelperError::new(
+                "blocked",
+                "Cannot verify whether target is read-only (fail-closed).",
+            )),
+        };
+    }
+    let Some(ct) = ctrl_type else {
+        return Err(HelperError::new(
+            "blocked",
+            "Cannot verify whether target accepts text input (fail-closed).",
+        ));
+    };
+    let role = control_type_label(ct);
+    if is_text_input_control_type(ct) || (role == "control" && has_text_pattern) {
+        return Ok(());
+    }
+    Err(HelperError::new(
+        "blocked",
+        format!(
+            "Control role '{role}' does not accept text input; refusing HID typing fallback before clicking."
+        ),
+    ))
+}
+
+/// Verify live UIA control type / editability before issuing any HID positioning click for `type(ref)`.
+pub fn verify_text_input_target(
+    stored: &StoredRef,
+    gate: super::Dispatch<'_>,
+) -> Result<(), HelperError> {
+    unsafe {
+        let ctrl_type = gate
+            .read(stored.element.CurrentControlType())?
+            .ok()
+            .map(|c| c.0);
+        let has_text_pattern = matches!(
+            gate.read(
+                stored
+                    .element
+                    .GetCurrentPropertyValue(access::UIA_IsTextPatternAvailablePropertyId)
+            )?
+            .ok()
+            .and_then(|v| bool::try_from(&v).ok()),
+            Some(true)
+        );
+        let value_read_only = match gate.read(stored.value_pattern())? {
+            Some(vp) => Some(gate.read(vp.CurrentIsReadOnly())?.ok().map(|v| v.as_bool())),
+            None => None,
+        };
+        allow_hid_text_input(ctrl_type, has_text_pattern, value_read_only)
     }
 }
 
@@ -1175,7 +1306,7 @@ fn is_structural_wrapper(
         && ctrl_type != access::UIA_WindowControlTypeId.0
 }
 
-fn control_type_label(id: i32) -> &'static str {
+pub(super) fn control_type_label(id: i32) -> &'static str {
     match id {
         x if x == access::UIA_ButtonControlTypeId.0 => "button",
         x if x == access::UIA_EditControlTypeId.0 => "edit",

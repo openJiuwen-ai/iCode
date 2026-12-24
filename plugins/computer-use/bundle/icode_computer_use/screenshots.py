@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Atomic screenshot persistence: staged write in a worker thread, non-blocking cancel & retention (zero chrys/OS)."""
+"""Atomic screenshot persistence: staged write in a worker thread, non-blocking cancel & publish-order retention (zero chrys/OS)."""
 
 from __future__ import annotations
 
