@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from importlib.metadata import distribution
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,29 +33,41 @@ def _worker_stdout(monkeypatch: pytest.MonkeyPatch):
 @pytest.mark.parametrize("text", ["", "中文😀\nline", "large\n" * 20000], ids=["empty", "unicode", "large"])
 def test_worker_writes_the_complete_utf8_request(monkeypatch: pytest.MonkeyPatch, text: str, _worker_stdout) -> None:
     copied: list[str] = []
-    stream = SimpleNamespace(buffer=io.BytesIO(json.dumps(text, ensure_ascii=False).encode("utf-8")))
+    stream = SimpleNamespace(buffer=io.BytesIO(json.dumps(text, ensure_ascii=False).encode("utf-8") + b"\n"))
     monkeypatch.setattr(clipboard_worker.sys, "stdin", stream)
-    monkeypatch.setattr(clipboard_worker, "_clipboard_copy_windows", copied.append)
+
+    def write(text: str, *, retry_open: Callable[[], bool]) -> None:
+        copied.append(text)
+
+    monkeypatch.setattr(clipboard_worker, "_clipboard_copy_windows", write)
     assert clipboard_worker.main() == 0
     assert copied == [text]
-    assert _worker_stdout.getvalue() == b"R"
+    assert _worker_stdout.getvalue() == b"2D"
 
 
-@pytest.mark.parametrize("payload", [b"", b'"incomplete', b"null", b"123", b"[]", b'"\xff"'])
+@pytest.mark.parametrize(
+    "payload", [b"", b'"incomplete', b'"missing terminator"', b"null\n", b"123\n", b"[]\n", b'"\xff"\n']
+)
 def test_worker_never_touches_clipboard_for_missing_or_partial_authorization(monkeypatch, payload: bytes) -> None:
     copied: list[str] = []
     monkeypatch.setattr(clipboard_worker.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(payload)))
-    monkeypatch.setattr(clipboard_worker, "_clipboard_copy_windows", copied.append)
+
+    def write(text: str, *, retry_open: Callable[[], bool]) -> None:
+        copied.append(text)
+
+    monkeypatch.setattr(clipboard_worker, "_clipboard_copy_windows", write)
     assert clipboard_worker.main() == 1
     assert copied == []
 
 
-@pytest.mark.parametrize(("failure", "status"), [(PermissionError, 2), (OSError, 1)])
+@pytest.mark.parametrize(
+    ("failure", "status"), [(clipboard_worker._ClipboardBusyError, 2), (PermissionError, 1), (OSError, 1)]
+)
 def test_worker_reports_contention_separately_from_other_errors(monkeypatch, failure, status: int) -> None:
-    def write(text: str) -> None:
+    def write(text: str, *, retry_open: Callable[[], bool]) -> None:
         raise failure("native write failed")
 
-    monkeypatch.setattr(clipboard_worker.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b'"text"')))
+    monkeypatch.setattr(clipboard_worker.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b'"text"\n')))
     monkeypatch.setattr(clipboard_worker, "_clipboard_copy_windows", write)
     assert clipboard_worker.main() == status
 
@@ -73,7 +86,7 @@ def test_worker_entrypoint_imports_in_an_isolated_interpreter_without_reading_pr
         **windows_hidden_subprocess_kwargs(),
     )
     assert result.returncode == 1
-    assert result.stdout == b"R"
+    assert result.stdout == b"2"
     assert result.stderr == b""
 
 
@@ -108,5 +121,5 @@ def test_worker_can_load_from_a_user_site_installation(monkeypatch: pytest.Monke
         **windows_hidden_subprocess_kwargs(),
     )
     assert result.returncode == 1
-    assert result.stdout == b"R"
+    assert result.stdout == b"2"
     assert result.stderr == b""
