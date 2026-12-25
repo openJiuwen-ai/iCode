@@ -171,6 +171,8 @@ cache-keys = [
     { file = "locales/zh-Hans/LC_MESSAGES/chrys.po" },
     { dir = "src/chrys/foundation/i18n/_catalogs" },
 ]
+# CVE-2026-112910 等 6 项 filelock 簇（2026-12-24 整改）：filelock 由 pre-commit/virtualenv 传递引入，收紧解析下界
+constraint-dependencies = ["filelock>=4.2.1,<5"]
 
 [build-system]
 # Babel compiles the zh-Hans MO in hatch_build.py; bump it with the dev group's pin.
