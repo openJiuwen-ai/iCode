@@ -21,9 +21,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import protocol as p
+from . import shutdown as sd
 from .lease import DesktopLease, default_private_lease_dir
 from .policy import ComputerConfig, Owner, OwnerKey
-from .shutdown import CloseOutcome, TakeoverGate, attach_cleanup_failure, takeover_blocked_error
+from .shutdown import CloseOutcome, TakeoverGate
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +114,7 @@ class ComputerRegistry:
         del self._takeovers[key]
 
     def yield_input(self, key: OwnerKey, invocation_id: str | None) -> None:
-        self._takeovers[key] = invocation_id
+        sd.record_takeover(self._takeovers, key, invocation_id)
 
     def _lease_obj(self) -> DesktopLease:
         if self._lease is None:
@@ -184,7 +185,7 @@ class ComputerRegistry:
                         self._takeover_gate.acknowledge(inst, out)
                         raise out.operation_timeout(self.config.op_timeout) from exc
                     if cleanup_note := await self._post_run_check(inst, slot, release_inputs_after):
-                        result = attach_cleanup_failure(result, cleanup_note)
+                        result = sd.attach_cleanup_failure(result, cleanup_note)
                     return result
                 except asyncio.CancelledError:
                     # Cancelled in-flight RPC may still run on wire; poison and close so it is never reused.
@@ -222,11 +223,9 @@ class ComputerRegistry:
         inst.failure_reported = True
         return disconnected
 
-    async def close(self, key: OwnerKey, *, drop_takeover: bool = False) -> bool:
-        """Close every helper instance *key* holds; raises ``ComputerError('unavailable')`` if kill fails."""
+    async def close(self, key: OwnerKey, *, caller_visible: bool = True) -> bool:
+        """Close *key*'s helpers; only caller-visible closes acknowledge ``TakeoverGate``."""
         self._bind_loop()
-        if drop_takeover and len(key) >= 2 and key[1] != "session":
-            self._takeovers.pop(key, None)
         slot = self._slots.get(key)
         targets = {inst for inst in self._quota if inst.owner.key == key}
         if slot is not None:
@@ -241,7 +240,12 @@ class ComputerRegistry:
         ]
         if pairs:
             outcomes = await asyncio.gather(*(asyncio.shield(task) for _, task in pairs))
-            if (err := self._takeover_gate.acknowledge_many([i for i, _ in pairs], outcomes)) is not None:
+            err = (
+                self._takeover_gate.acknowledge_many([i for i, _ in pairs], outcomes)
+                if caller_visible
+                else sd.first_cleanup_error(outcomes)
+            )
+            if err is not None:
                 raise err
         return bool(pairs)
 
@@ -389,7 +393,7 @@ class ComputerRegistry:
             # A forced exit alone is harmless after a positive release acknowledgement.
             if out.blocks_takeover:
                 self._takeover_gate.acknowledge(other, out)
-                raise takeover_blocked_error()
+                raise sd.takeover_blocked_error()
 
     async def _start(self, slot: _Slot, owner: Owner, seen_epoch: int) -> _Instance:
         await self._ensure_singleton_desktop(owner)
@@ -508,14 +512,11 @@ class ComputerRegistry:
 
         inst.close_task = None
         self._arm_exit_watcher(inst)
-        err = p.ComputerError(
-            "unavailable",
-            f"Desktop helper for {inst.owner.key} could not be terminated; lease remains reserved until exit is confirmed.",
-        )
+        msg = f"Desktop helper for {inst.owner.key} could not be terminated; lease remains reserved until exit is confirmed."
         out = CloseOutcome.snapshot(inst.driver, error=cleanup_error)
         if out.cleanup_error is not None:
-            err = p.ComputerError(err.code, f"{out.cleanup_error.message} {err.message}")
-        return replace(out, cleanup_error=err)
+            msg = f"{out.cleanup_error.message} {msg}"
+        return replace(out, cleanup_error=p.ComputerError("unavailable", msg))
 
     def _arm_exit_watcher(self, inst: _Instance) -> None:
         """Background reaper so a CLOSING instance that later exits (or finishes late-spawn reap) releases the lease."""

@@ -364,11 +364,9 @@ class ChildProcess:
         return not self._tree_alive()
 
     def _kill_once(self) -> None:
-        # Close stdin first to signal EOF, but NEVER close stdout before killing the child:
-        # on Windows, closing stdout while the reader thread is inside stdout.readline() deadlocks!
-        if self._popen.stdin is not None:
-            with contextlib.suppress(OSError, ValueError):
-                self._popen.stdin.close()
+        # Never close stdin or stdout before killing the child: on Windows, closing a UCRT pipe fd
+        # while a writer/reader thread is blocked in write()/readline() deadlocks on the fd lock.
+        # Killing the process/Job breaks both pipes in the kernel first; _mark_exited() closes stdin.
         if sys.platform == "win32":
             with self._borrow_job() as job:
                 handles = _win_open_sync_handles(_win_job_pids(job))

@@ -177,7 +177,11 @@ def _rollback_if_published(state: _SaveState, entry: _DirLockEntry) -> None:
 
 
 async def save_screenshot(directory: Path, shot: ScreenshotOutcome, *, keep: int = 0) -> Path:
-    """Persist *shot* under *directory* atomically without ever blocking the event loop on cancel."""
+    """Persist *shot* under *directory* atomically without ever blocking the event loop on cancel.
+
+    Normal plugin callers serialize per owner via ``_Slot.lock``. Concurrent direct callers share
+    publish-order sequence retention among committed files (no cross-caller commit-order promise).
+    """
     ext = _MIME_EXT.get(shot.mime_type, "png")
     directory.mkdir(parents=True, exist_ok=True)
     entry = _dir_entry(directory)

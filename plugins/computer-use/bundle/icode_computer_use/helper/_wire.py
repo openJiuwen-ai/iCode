@@ -7,6 +7,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import json
+import logging
 import os
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
@@ -30,11 +32,14 @@ from ..protocol import (
     StepStatus,
     StopReason,
     UiElement,
+    WaitRequest,
     WindowInfo,
     normalize_window_id,
 )
 from ..shutdown import unconfirmed
 from ._win32 import pipe_is_closed
+
+logger = logging.getLogger(__name__)
 
 MAX_SCREENSHOT_BYTES = 24 * 1024 * 1024  # 24 MiB decoded PNG ceiling
 
@@ -206,7 +211,7 @@ def prepare_batch(
         if (step.guards or step.expected_name) and "live_guard" not in capabilities:
             raise ComputerError("blocked", "Helper lacks live guard support. No action sent.")
         require_role_support(step.match_role, capabilities)
-        if step.view_id and step.view_id != view_id:
+        if (step.ref and not step.new_role and not view_id) or (step.view_id and step.view_id != view_id):
             raise ComputerError("stale_ref", "View expired. Observe the intended window and use its new refs.")
         if step.op == "set_checked" and "set_checked" not in capabilities:
             raise ComputerError(
@@ -548,3 +553,42 @@ async def settle_shutdown(
             if not task.done():
                 task.cancel()
         await asyncio.gather(rpc_task, exit_task, return_exceptions=True)
+
+
+def encode_rpc_line(req_id: int, method: str, params: dict[str, Any]) -> bytes:
+    try:
+        return (json.dumps({"id": req_id, "method": method, "params": params}, ensure_ascii=False) + "\n").encode(
+            "utf-8"
+        )
+    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+        raise ComputerError("bad_request", f"Invalid RPC payload for {method!r}: {exc}") from exc
+
+
+def write_framed_line(stream: IO[bytes], payload: bytes) -> None:
+    view = memoryview(payload)
+    written = 0
+    try:
+        while written < len(view):
+            n = stream.write(view[written:])
+            if n is None or n <= 0:
+                raise OSError("Short write (0 bytes) to CUA helper stdin.")
+            written += n
+        stream.flush()
+    except (OSError, ValueError) as exc:
+        raise ComputerError("unavailable", f"Failed writing to CUA helper: {exc}") from exc
+
+
+def decode_rpc_frame(line: bytes, pid: int) -> tuple[int, dict[str, Any]] | None:
+    try:
+        msg = json.loads(line.decode("utf-8"))
+    except UnicodeDecodeError, json.JSONDecodeError:
+        logger.warning("Ignoring malformed JSON line from CUA helper (pid=%d)", pid)
+        return None
+    if not isinstance(msg, dict) or type(msg.get("id")) is not int:
+        logger.warning("Ignoring malformed RPC message from CUA helper (pid=%d)", pid)
+        return None
+    return msg["id"], msg
+
+
+def wait_params(request: WaitRequest) -> dict[str, Any]:
+    return asdict(request)

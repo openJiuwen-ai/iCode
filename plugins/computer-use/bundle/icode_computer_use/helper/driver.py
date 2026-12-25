@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import secrets
 import tempfile
@@ -39,7 +38,7 @@ __all__ = ["MAX_RPC_LINE_BYTES", "MAX_SCREENSHOT_BYTES", "HelperDriver"]
 
 
 class HelperDriver:
-    """Drives one ``icode-cua-helper`` subprocess via newline-delimited JSON-RPC over stdin/stdout."""
+    """Single-start JSONL stdio driver for one ``icode-cua-helper`` subprocess lifetime (do not reuse after close)."""
 
     def __init__(self, owner: Owner, config: ComputerConfig, *, helper_argv: Sequence[str] | None = None) -> None:
         self._owner = owner
@@ -47,18 +46,15 @@ class HelperDriver:
         self._helper_argv = list(helper_argv) if helper_argv is not None else None
         self._proc: ChildProcess | None = None
         self._proc_lock = threading.Lock()
-        self._spawn_inflight = False
+        self._started = self._spawn_inflight = self._spawn_started = False
         self._spawn_done = threading.Event()
         self._spawn_done.set()
         self._spawn_task: asyncio.Task[ChildProcess] | None = None
         self._close_task: asyncio.Task[None] | None = None
         self._shutdown = ShutdownReport()
-        self._forced = False
+        self._forced = self._disconnect_notified = self._disconnected = self._closing = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._on_disconnect: Callable[[], None] | None = None
-        self._disconnect_notified = False
-        self._disconnected = False
-        self._closing = False
         self._state: p.DesktopState | None = None
         self._capabilities: tuple[str, ...] = ()
         self._view_id = ""
@@ -115,8 +111,23 @@ class HelperDriver:
             )
         return [str(binary)]
 
+    def _abort_unstarted_spawn_locked(self) -> asyncio.Task[ChildProcess] | None:
+        """Clear queued-but-unstarted spawn state under ``_proc_lock``; return task to cancel."""
+        if not self._spawn_inflight or self._spawn_started:
+            return None
+        self._spawn_inflight = False
+        self._spawn_done.set()
+        task, self._spawn_task = self._spawn_task, None
+        return task
+
     def _spawn_owned_sync(self, argv: list[str], log_path: Path) -> ChildProcess:
         """Worker thread: run ``spawn_helper`` and atomically hand off or reap if closed while spawning."""
+        with self._proc_lock:
+            if self._closing or not self._spawn_inflight:
+                self._spawn_inflight = False
+                self._spawn_done.set()
+                raise ComputerError("unavailable", "Native CUA helper closed during startup.")
+            self._spawn_started = True
         try:
             proc = spawn_helper(argv, log_path=log_path)
         except BaseException:
@@ -140,15 +151,20 @@ class HelperDriver:
 
     async def start(self, *, on_disconnect: Callable[[], None] | None = None) -> None:
         with self._proc_lock:
-            if self._proc is not None or self._spawn_inflight:
-                raise ComputerError("unavailable", "HelperDriver was already started.")
-            self._closing = False
+            if self._started or self._proc is not None or self._spawn_inflight:
+                raise ComputerError("unavailable", "HelperDriver can only be started once; create a new instance.")
+            self._started = True
+            self._closing = self._disconnect_notified = self._disconnected = self._spawn_started = False
             self._close_task = None
             self._shutdown = ShutdownReport()
-            self._disconnect_notified = False
-            self._disconnected = False
             self._spawn_inflight = True
             self._spawn_done.clear()
+
+        def _on_spawn_done(task: asyncio.Task[ChildProcess]) -> None:
+            if task.cancelled() or task.exception() is not None:
+                with self._proc_lock:
+                    self._closing = True
+                    self._abort_unstarted_spawn_locked()
 
         self._loop = asyncio.get_running_loop()
         self._on_disconnect = on_disconnect
@@ -156,18 +172,21 @@ class HelperDriver:
             argv = self._resolve_argv()
             self._log_dir = Path(tempfile.mkdtemp(prefix="icode-cua-helper-"))
             log_path = self._log_dir / "helper.stderr.log"
+            spawn_task: asyncio.Task[ChildProcess] = asyncio.ensure_future(
+                asyncio.to_thread(self._spawn_owned_sync, argv, log_path)
+            )
         except BaseException:
             with self._proc_lock:
-                self._spawn_inflight = False
-                self._spawn_done.set()
-            await asyncio.to_thread(self.finalize_exit)
+                self._closing = True
+                self._abort_unstarted_spawn_locked()
+            await self._finalize_exit_async()
             raise
-
-        spawn_task: asyncio.Task[ChildProcess] = asyncio.ensure_future(
-            asyncio.to_thread(self._spawn_owned_sync, argv, log_path)
-        )
-        self._spawn_task = spawn_task
-        spawn_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        with self._proc_lock:
+            self._spawn_task = spawn_task
+            aborted = self._abort_unstarted_spawn_locked() if self._closing else None
+        if aborted is not None and not aborted.done():
+            aborted.cancel()
+        spawn_task.add_done_callback(_on_spawn_done)
 
         try:
             proc = await asyncio.shield(spawn_task)
@@ -224,15 +243,10 @@ class HelperDriver:
                     # Mark disconnected BEFORE publishing the reply future (strict happens-before).
                     with self._proc_lock:
                         self._disconnected = True
-                try:
-                    msg = json.loads(line.decode("utf-8"))
-                except UnicodeDecodeError, json.JSONDecodeError:
-                    logger.warning("Ignoring malformed JSON line from CUA helper (pid=%d)", proc.pid)
+                decoded = w.decode_rpc_frame(line, proc.pid)
+                if decoded is None:
                     continue
-                if not isinstance(msg, dict) or type(msg.get("id")) is not int:
-                    logger.warning("Ignoring malformed RPC message from CUA helper (pid=%d)", proc.pid)
-                    continue
-                req_id = msg["id"]
+                req_id, msg = decoded
                 with self._pending_lock:
                     fut = self._pending.pop(req_id, None)
                     self._unsettled_rpcs.discard(req_id)
@@ -281,17 +295,7 @@ class HelperDriver:
                     cancelled = req_id in self._cancelled_rpc_ids
                 if closing or cancelled:
                     raise ComputerError("unavailable", "Native CUA helper RPC cancelled before write.")
-            view = memoryview(payload)
-            written = 0
-            try:
-                while written < len(view):
-                    n = proc.stdin.write(view[written:])
-                    if n is None or n <= 0:
-                        raise OSError("Short write (0 bytes) to CUA helper stdin.")
-                    written += n
-                proc.stdin.flush()
-            except (OSError, ValueError) as exc:
-                raise ComputerError("unavailable", f"Failed writing to CUA helper: {exc}") from exc
+            w.write_framed_line(proc.stdin, payload)
 
     async def _rpc(
         self, method: str, params: dict[str, Any], *, on_written: Callable[[], None] | None = None
@@ -310,12 +314,7 @@ class HelperDriver:
             self._next_id += 1
             req_id = self._next_id
         # Serialize BEFORE registering pending/unsettled state so lone surrogates never leak RPC slots.
-        try:
-            wire = (json.dumps({"id": req_id, "method": method, "params": params}, ensure_ascii=False) + "\n").encode(
-                "utf-8"
-            )
-        except (TypeError, ValueError, UnicodeEncodeError) as exc:
-            raise ComputerError("bad_request", f"Invalid RPC payload for {method!r}: {exc}") from exc
+        wire = w.encode_rpc_line(req_id, method, params)
         # Canonical lock order (_proc_lock -> _pending_lock) eliminates disconnect TOCTOU orphans.
         with self._proc_lock:
             if self._disconnected or (self._closing and not is_control) or self._proc is not proc or not proc.alive:
@@ -451,17 +450,7 @@ class HelperDriver:
 
     async def wait(self, request: p.WaitRequest) -> p.ActionOutcome:
         w.require_role_support(request.match_role, self._capabilities)
-        res = await self._rpc(
-            "wait",
-            {
-                "until": request.until,
-                "match_role": request.match_role,
-                "app_id": request.app_id,
-                "window_id": request.window_id,
-                "text": request.text,
-                "timeout_ms": request.timeout_ms,
-            },
-        )
+        res = await self._rpc("wait", w.wait_params(request))
         state = self._publish(res)
         warning = str(res.get("warning", ""))
         status = "timeout" if warning else "elapsed" if request.until == "delay" else "matched"
@@ -515,7 +504,10 @@ class HelperDriver:
     async def _close_once(self) -> None:
         with self._proc_lock:
             self._closing = True
+            aborted = self._abort_unstarted_spawn_locked()
             spawn_task = self._spawn_task
+        if aborted is not None and not aborted.done():
+            aborted.cancel()
         had_inflight = self._capture_unsettled()
         self._fail_all_pending("Native CUA helper closed.")
 
@@ -531,7 +523,7 @@ class HelperDriver:
             can_rpc = not self._disconnected and self._reader_thread is not None
         if proc is None:
             if not self.is_open:
-                await asyncio.to_thread(self.finalize_exit)
+                await self._finalize_exit_async()
             return
 
         was_alive = proc.alive
@@ -557,19 +549,28 @@ class HelperDriver:
 
         self._fail_all_pending("Native CUA helper closed.")
         if not proc.alive:
-            await asyncio.to_thread(self.finalize_exit)
+            await self._finalize_exit_async()
             if was_alive and (error := self.peek_shutdown_error()) is not None:
                 raise error
+
+    async def _finalize_exit_async(self) -> None:
+        try:
+            await asyncio.to_thread(self.finalize_exit)
+        except RuntimeError:
+            self.finalize_exit()
 
     def terminate_sync(self) -> None:
         self._capture_unsettled()
         with self._proc_lock:
             self._closing = True
+            aborted = self._abort_unstarted_spawn_locked()
             inflight = self._spawn_inflight
             close_task, loop = self._close_task, self._loop
-        if close_task is not None and not close_task.done() and loop is not None and not loop.is_closed():
-            with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(close_task.cancel)
+        if loop is not None and not loop.is_closed():
+            for pending in (aborted, close_task):
+                if pending is not None and not pending.done():
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(pending.cancel)
         if inflight:
             self._spawn_done.wait(timeout=2.0)
         with self._proc_lock:

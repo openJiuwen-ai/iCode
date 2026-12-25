@@ -4,14 +4,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
 
 import pytest
+from fake_driver import FakeDriver
 from icode_computer_use.helper.driver import HelperDriver
 from icode_computer_use.lease import DesktopLease
 from icode_computer_use.policy import ComputerConfig, Owner
-from icode_computer_use.protocol import ComputerError, NormalizedStep
+from icode_computer_use.protocol import ComputerError, NormalizedStep, ObserveRequest
 from icode_computer_use.runtime import ComputerRegistry
 
 A = Owner(("owner-a", "session", ""), "session", 0.0)
@@ -569,3 +571,340 @@ def test_win_handle_alive_treats_wait_failed_conservatively_as_alive(monkeypatch
     assert _win32.win_handle_alive(99) is True  # WAIT_TIMEOUT -> alive
     assert _win32.win_handle_alive(99) is True  # WAIT_FAILED -> conservatively alive
     assert _win32.win_handle_alive(0) is False
+
+
+async def test_failed_screenshot_blocks_stale_ref_even_when_view_id_omitted(tmp_path: Path) -> None:
+    """After observe(screenshot) fails with not_found, both explicit and omitted view_id reject stale refs
+    with zero act RPCs on the wire, while omitted view_id still works when a live view exists.
+    """
+    log_path = tmp_path / "wire.log"
+    script = tmp_path / "helper_stale_ref.py"
+    script.write_text(
+        f"""
+import json, sys
+log = open({str(log_path)!r}, "a", encoding="utf-8")
+for raw in sys.stdin:
+    req = json.loads(raw)
+    rid, m, params = req["id"], req["method"], req.get("params", {{}})
+    log.write(m + "\\n")
+    log.flush()
+    if m == "hello":
+        res = {{"protocol_version": 2, "capabilities": ["continuous_capture", "targeted_hid"], "state": {{"platform": "windows", "windows": []}}}}
+        print(json.dumps({{"id": rid, "ok": True, "result": res}}), flush=True)
+    elif m == "observe":
+        if params.get("mode") == "screenshot" and params.get("window_id") == "w:missing":
+            print(json.dumps({{"id": rid, "ok": False, "error": {{"code": "not_found", "message": "Target window was not found for screenshot."}}}}), flush=True)
+        else:
+            st = {{"platform": "windows", "target_window_id": "w:1001", "elements": [{{"ref": "e1", "role": "button", "name": "OK", "window_id": "w:1001"}}]}}
+            print(json.dumps({{"id": rid, "ok": True, "result": {{"state": st}}}}), flush=True)
+    elif m == "act":
+        st = {{"platform": "windows", "target_window_id": "w:1001", "elements": [{{"ref": "e1", "role": "button", "name": "OK", "window_id": "w:1001"}}]}}
+        print(json.dumps({{"id": rid, "ok": True, "result": {{"state": st, "steps": [{{"index": 1, "op": "click", "status": "ok"}}], "stop_reason": ""}}}}), flush=True)
+    elif m == "shutdown":
+        print(json.dumps({{"id": rid, "ok": True, "result": {{"shutdown": True}}}}), flush=True)
+        break
+log.close()
+""",
+        encoding="utf-8",
+    )
+    owner = Owner(("stale-ref", "session", ""), "session", 0.0)
+    drv = HelperDriver(owner, ComputerConfig(), helper_argv=[sys.executable, str(script)])
+    await drv.start()
+    try:
+        obs = await drv.observe(ObserveRequest("ui_tree", window_id="w:1001"))
+        assert obs.state.view_id
+        # Positive control: omitting view_id succeeds while a live view exists.
+        ok = await drv.act([NormalizedStep("click", ref="e1")])
+        assert ok.batch_complete and ok.state.view_id
+        old_vid = ok.state.view_id
+
+        # Failed screenshot clears published view.
+        with pytest.raises(ComputerError) as nf:
+            await drv.observe(ObserveRequest("screenshot", window_id="w:missing"))
+        assert nf.value.code == "not_found"
+        assert drv.peek_state() is None
+
+        wire_before = log_path.read_text(encoding="utf-8").splitlines()
+        # Both explicit old view_id and omitted view_id MUST fail with stale_ref and send 0 act RPCs.
+        for step in (NormalizedStep("click", ref="e1", view_id=old_vid), NormalizedStep("click", ref="e1")):
+            with pytest.raises(ComputerError) as stale:
+                await drv.act([step])
+            assert stale.value.code == "stale_ref"
+        assert log_path.read_text(encoding="utf-8").splitlines() == wire_before
+    finally:
+        await drv.close()
+    # Single-start contract: a closed HelperDriver must reject a second start() call.
+    with pytest.raises(ComputerError, match="started once"):
+        await drv.start()
+
+
+def test_kill_once_terminates_before_closing_stdin_when_write_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lock-contention simulation: a writer blocked on the UCRT stdin fd lock must not block _kill_once
+    from reaching _terminate_windows; stdin closes only after exit is confirmed.
+    """
+    import subprocess
+    import threading
+
+    from icode_computer_use.helper import process as proc_mod
+
+    monkeypatch.setattr(proc_mod.sys, "platform", "win32")
+    fd_lock = threading.Lock()
+    writer_entered = threading.Event()
+    killed_ev = threading.Event()
+    events: list[str] = []
+
+    class _LockedStdin:
+        def write(self, _data: bytes) -> int:
+            with fd_lock:
+                writer_entered.set()
+                killed_ev.wait(timeout=3.0)
+                raise OSError("Broken pipe after kill")
+
+        def close(self) -> None:
+            with fd_lock:
+                events.append("stdin_close")
+
+    class _FakePopen:
+        def __init__(self) -> None:
+            self.stdin = _LockedStdin()
+            self.stdout = None
+            self.alive = True
+
+        def poll(self) -> int | None:
+            return None if self.alive else 1
+
+        def wait(self, timeout: float | None = None) -> int:
+            if not killed_ev.wait(timeout=timeout):
+                raise subprocess.TimeoutExpired("fake", timeout or 0.0)
+            return 1
+
+        def kill(self) -> None:
+            self.alive = False
+            killed_ev.set()
+
+    popen = _FakePopen()
+
+    def fake_terminate(_pid: int, _job: int | None) -> None:
+        events.append("terminate")
+        popen.alive = False
+        killed_ev.set()
+
+    monkeypatch.setattr(proc_mod, "_win_job_pids", lambda _j: ())
+    monkeypatch.setattr(proc_mod, "_win_open_sync_handles", lambda _p: [])
+    monkeypatch.setattr(proc_mod, "_win_job_alive", lambda _j: False)
+    monkeypatch.setattr(proc_mod, "_terminate_windows", fake_terminate)
+    monkeypatch.setattr(proc_mod, "_win_close_handle", lambda _h: None)
+
+    cp = proc_mod.ChildProcess(pid=7777, start_time=0.0, _popen=popen, _job=33)  # type: ignore[arg-type]
+    writer_err: list[OSError | ValueError] = []
+
+    def writer() -> None:
+        try:
+            popen.stdin.write(b"x" * 65536)
+        except (OSError, ValueError) as exc:
+            writer_err.append(exc)
+
+    t = threading.Thread(target=writer)
+    t.start()
+    assert writer_entered.wait(timeout=2.0)
+
+    assert cp.terminate_tree_sync(timeout=0.2) is True
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert writer_err and isinstance(writer_err[0], OSError)
+    assert events == ["terminate", "stdin_close"]
+
+
+def test_real_subprocess_full_stdin_pipe_terminates_without_deadlock(tmp_path: Path) -> None:
+    """Real OS pipe test: child stops reading stdin, writer blocks on a full pipe, terminate_tree_sync
+    must kill the child promptly and unblock the writer without waiting for child reads.
+    """
+    import threading
+    import time
+
+    from icode_computer_use.helper.process import spawn_helper
+
+    script = tmp_path / "ignore_stdin.py"
+    script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    proc = spawn_helper([sys.executable, str(script)], log_path=tmp_path / "stderr.log")
+    writer_started = threading.Event()
+    writer_done = threading.Event()
+    writer_err: list[OSError | ValueError] = []
+
+    def flood_stdin() -> None:
+        writer_started.set()
+        chunk = b"A" * 65536
+        try:
+            for _ in range(128):
+                proc.stdin.write(chunk)
+                proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            writer_err.append(exc)
+        finally:
+            writer_done.set()
+
+    t = threading.Thread(target=flood_stdin, daemon=True)
+    t.start()
+    assert writer_started.wait(timeout=2.0)
+    # Give the writer a brief moment to fill the OS pipe buffer and block in write().
+    time.sleep(0.08)
+    assert not writer_done.is_set(), "Expected writer to block on full OS pipe"
+
+    t0 = time.monotonic()
+    assert proc.terminate_tree_sync(timeout=0.5) is True
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.0, f"terminate_tree_sync stalled ({elapsed:.2f}s)"
+    assert not proc.alive
+    assert writer_done.wait(timeout=2.0)
+    assert writer_err and isinstance(writer_err[0], (OSError, ValueError))
+
+
+def test_queued_spawn_cancelled_before_start_releases_lease(tmp_path: Path) -> None:
+    """Cancelling an event loop while _spawn_owned_sync is still queued in a busy executor must clear
+    _spawn_inflight and release the desktop lease for the next event loop, while already-started spawns
+    still reap late children.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    lease_dir = tmp_path / "lease-queued"
+    cfg = ComputerConfig(lease_dir=str(lease_dir), start_timeout=5.0, close_timeout=1.0)
+    script = tmp_path / "noop_helper.py"
+    script.write_text("import time\ntime.sleep(5)\n", encoding="utf-8")
+    drivers: list[HelperDriver] = []
+
+    def factory(owner: Owner, config: ComputerConfig) -> HelperDriver:
+        drv = HelperDriver(owner, config, helper_argv=[sys.executable, str(script)])
+        drivers.append(drv)
+        return drv
+
+    reg = ComputerRegistry(factory=factory, config=cfg)
+    blocker_started = threading.Event()
+    blocker_release = threading.Event()
+
+    def occupy_worker() -> None:
+        blocker_started.set()
+        blocker_release.wait(timeout=3.0)
+
+    async def run_and_abort() -> None:
+        loop = asyncio.get_running_loop()
+        executor = ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(executor)
+        asyncio.create_task(asyncio.to_thread(occupy_worker))
+        while not blocker_started.is_set():
+            await asyncio.sleep(0.005)
+        asyncio.create_task(reg.run(Owner(("queued", "session", ""), "session", 0.0), lambda d: d.list_apps()))
+        # Wait until driver has submitted _spawn_owned_sync to the busy 1-worker executor, then exit
+        # asyncio.run() directly so loop shutdown cancels the queued task before the worker runs.
+        for _ in range(100):
+            if drivers and drivers[0]._spawn_inflight:
+                break
+            await asyncio.sleep(0.005)
+        assert drivers and drivers[0]._spawn_inflight and not drivers[0]._spawn_started
+        threading.Timer(0.2, blocker_release.set).start()
+
+    asyncio.run(run_and_abort())
+    drv = drivers[0]
+    assert drv.pid is None
+    assert drv.is_open is False
+    assert drv._spawn_done.is_set()
+    reg.terminate_all_sync()
+
+    # A new event loop with a different owner must acquire the desktop without lease_busy.
+    async def next_owner() -> None:
+        reg.configure(factory=lambda _o, _c: FakeDriver(), config=cfg)
+        await reg.run(Owner(("next", "session", ""), "session", 0.0), lambda d: d.list_apps())
+        await reg.close(("next", "session", ""))
+
+    asyncio.run(next_owner())
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_present", "expected_absent"),
+    [
+        (
+            "confirmed",
+            ["input release confirmed", "helper was closed and desktop lease released."],
+            ["held-input release unconfirmed"],
+        ),
+        ("failed", ["Failed to release held inputs: left_mouse", "Do not replay"], ["held-input release unconfirmed"]),
+        ("unknown", ["without confirming clean shutdown/input release", "Do not replay"], ["input release confirmed"]),
+        (
+            "confirmed_slow",
+            ["input release confirmed", "still settling", "Do not replay"],
+            ["held-input release unconfirmed", "Input release was…"],
+        ),
+    ],
+)
+async def test_followup_screenshot_timeout_matches_shutdown_report_across_three_states(
+    tmp_path: Path, mode: str, expected_present: list[str], expected_absent: list[str]
+) -> None:
+    """computer_act(..., screenshot=True) follow-up screenshot timeout must truthfully reflect confirmed,
+    failed (preserving left_mouse without 200-char truncation), and unknown shutdown reports.
+    """
+    from chrys.extensions import ToolContext
+    from icode_computer_use import adapter
+
+    script = tmp_path / f"followup_{mode}.py"
+    script.write_text(
+        f"""
+import json, sys, time
+MODE = {mode!r}
+for raw in sys.stdin:
+    req = json.loads(raw)
+    rid, m, params = req["id"], req["method"], req.get("params", {{}})
+    if m == "hello":
+        res = {{"protocol_version": 2, "capabilities": ["continuous_capture", "targeted_hid"], "state": {{"platform": "windows", "windows": []}}}}
+        print(json.dumps({{"id": rid, "ok": True, "result": res}}), flush=True)
+    elif m == "observe":
+        if params.get("mode") == "screenshot":
+            continue  # hang follow-up screenshot until op_timeout
+        st = {{"platform": "windows", "target_window_id": "w:1001", "elements": [{{"ref": "e1", "role": "button", "name": "OK", "window_id": "w:1001"}}]}}
+        print(json.dumps({{"id": rid, "ok": True, "result": {{"state": st}}}}), flush=True)
+    elif m == "act":
+        st = {{"platform": "windows", "target_window_id": "w:1001", "elements": [{{"ref": "e1", "role": "button", "name": "OK", "window_id": "w:1001"}}]}}
+        print(json.dumps({{"id": rid, "ok": True, "result": {{"state": st, "steps": [{{"index": 1, "op": "click", "status": "ok"}}], "stop_reason": ""}}}}), flush=True)
+    elif m == "cancel":
+        print(json.dumps({{"id": rid, "ok": True, "result": {{"cancelled": True}}}}), flush=True)
+    elif m == "shutdown":
+        if MODE == "confirmed":
+            print(json.dumps({{"id": rid, "ok": True, "result": {{"shutdown": True}}}}), flush=True)
+            break
+        if MODE == "failed":
+            print(json.dumps({{"id": rid, "ok": False, "error": {{"code": "unavailable", "message": "Failed to release held inputs: left_mouse"}}}}), flush=True)
+            break
+        if MODE == "confirmed_slow":
+            print(json.dumps({{"id": rid, "ok": True, "result": {{"shutdown": True}}}}), flush=True)
+            time.sleep(5.0)
+            break
+        time.sleep(5.0)
+""",
+        encoding="utf-8",
+    )
+    cfg = ComputerConfig(
+        lease_dir=str(tmp_path / f"lease-{mode}"),
+        session_idle_seconds=0.0,
+        op_timeout=0.25,
+        close_timeout=0.45,
+    )
+    adapter.configure_driver_factory(
+        lambda owner, c: HelperDriver(owner, c, helper_argv=[sys.executable, str(script)]), cfg
+    )
+    ctx = ToolContext.for_testing(
+        tmp_path,
+        data_dir=tmp_path / "data",
+        session_data_dir=tmp_path / "session",
+        session_id=f"s-fu-{mode}",
+        invocation_type="turn",
+    )
+    try:
+        await adapter.computer_observe(ctx, mode="ui_tree")
+        out = await adapter.computer_act(ctx, [{"op": "click", "ref": "e1"}], screenshot=True)
+        assert isinstance(out, str)
+        assert "[RESULT] batch_complete=true ok=1/1" in out
+        for needle in expected_present:
+            assert needle in out, f"Missing {needle!r} in:\n{out}"
+        for forbidden in expected_absent:
+            assert forbidden not in out, f"Unexpected {forbidden!r} in:\n{out}"
+    finally:
+        adapter.reset_runtime_for_testing()

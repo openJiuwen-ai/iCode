@@ -716,6 +716,8 @@ impl PlatformBackend {
                 cancel,
             )?
         } else {
+            self.invalidate_observation();
+            self.last_target_window = None;
             let all_windows = enumerate_windows();
             let visible = all_windows
                 .iter()
@@ -747,12 +749,6 @@ impl PlatformBackend {
             }
         };
 
-        if !need_tree {
-            self.invalidate_observation();
-            if !explicit {
-                self.last_target_window = None;
-            }
-        }
         let screenshot = if need_shot {
             let capture_hwnd = if explicit { target_hwnd } else { None };
             let shot_result = (|| -> Result<_, HelperError> {
@@ -1115,7 +1111,7 @@ impl PlatformBackend {
         self.last_target_window = None;
         self.frame_pending = None;
         let Some((hwnd, win_info)) = resolved else {
-            self.view.invalidate();
+            self.invalidate_observation();
             if strict_target && explicit {
                 return Err(HelperError::new(
                     "not_found",
@@ -1128,7 +1124,7 @@ impl PlatformBackend {
         };
 
         if let Err(err) = self.policy.check_window_allowed(&win_info) {
-            self.view.invalidate();
+            self.invalidate_observation();
             if strict_target {
                 return Err(err);
             }
@@ -2245,7 +2241,7 @@ impl DesktopPlatform for PlatformBackend {
         params: &AppParams,
         cancel: &AtomicBool,
     ) -> Result<AppActionResult, HelperError> {
-        self.frame_pending = None;
+        self.invalidate_observation();
         self.input.begin_batch();
         self.input.watch(true);
         let result = self.app_command(params, cancel);
@@ -2294,7 +2290,7 @@ impl DesktopPlatform for PlatformBackend {
         params: &WaitParams,
         cancel: &Arc<AtomicBool>,
     ) -> Result<AppActionResult, HelperError> {
-        self.frame_pending = None;
+        self.invalidate_observation();
         self.input.begin_batch();
         let timeout_ms = params.timeout_ms.clamp(100, 15000);
         let timeout = Duration::from_millis(timeout_ms);
@@ -3048,6 +3044,101 @@ mod tests {
         assert!(
             backend.frame_pending.is_none(),
             "wait early error must clear frame_pending"
+        );
+    }
+
+    #[test]
+    fn failed_screenshot_app_and_wait_invalidate_prior_view_refs() {
+        let _guard = TEST_BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut backend = PlatformBackend::new().expect("init backend");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let root = backend.uia.root_element();
+        let seed_view = |b: &mut PlatformBackend| {
+            b.view.refs.insert(
+                "e1".into(),
+                uia::StoredRef {
+                    hwnd: HWND::default(),
+                    pid: 42,
+                    process_create_time: 17,
+                    element: root.clone(),
+                },
+            );
+            b.last_target_window = Some(WindowInfo {
+                window_id: "w:100:2a:17".into(),
+                pid: 42,
+                process_create_time: 17,
+                ..Default::default()
+            });
+        };
+
+        // 1. Failed targeted screenshot must invalidate prior view refs and last_target_window.
+        seed_view(&mut backend);
+        let shot_err = backend
+            .observe(
+                &ObserveParams {
+                    mode: "screenshot".into(),
+                    app_id: String::new(),
+                    window_id: "w:deadbeef:1:1".into(),
+                    max_depth: 8,
+                    max_elements: 50,
+                    region: None,
+                    follow_up: false,
+                },
+                &cancel,
+            )
+            .err()
+            .expect("missing screenshot target must fail");
+        assert_eq!(shot_err.code, "not_found");
+        assert!(
+            backend.view.refs.is_empty(),
+            "failed screenshot must invalidate prior UI refs"
+        );
+        assert!(
+            backend.last_target_window.is_none(),
+            "failed screenshot must clear last_target_window"
+        );
+
+        // 2. Early error in app() must invalidate prior view refs.
+        seed_view(&mut backend);
+        let app_err = backend
+            .app(
+                &AppParams {
+                    action: "focus".into(),
+                    app_id: String::new(),
+                    window_id: "w:deadbeef:1:1".into(),
+                    app_name: String::new(),
+                    allow_elevated: false,
+                },
+                &cancel,
+            )
+            .err()
+            .expect("missing app target must fail");
+        assert_eq!(app_err.code, "not_found");
+        assert!(
+            backend.view.refs.is_empty(),
+            "failed app must invalidate prior UI refs"
+        );
+
+        // 3. Early error in wait() must invalidate prior view refs.
+        seed_view(&mut backend);
+        let wait_err = backend
+            .wait(
+                &WaitParams {
+                    until: "invalid_mode".into(),
+                    app_id: String::new(),
+                    window_id: String::new(),
+                    text: String::new(),
+                    timeout_ms: 100,
+                    match_role: String::new(),
+                },
+                &cancel,
+            )
+            .err()
+            .expect("invalid wait mode must fail");
+        assert_eq!(wait_err.code, "bad_request");
+        assert!(
+            backend.view.refs.is_empty(),
+            "failed wait must invalidate prior UI refs"
         );
     }
 

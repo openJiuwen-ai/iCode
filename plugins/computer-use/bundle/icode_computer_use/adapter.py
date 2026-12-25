@@ -42,6 +42,7 @@ from .policy import (
 )
 from .runtime import DriverFactory, registry
 from .screenshots import save_screenshot
+from .shutdown import OperationTimeoutError
 from .stages import prepare_actions
 from .verification import validate_expectations, verify_outcome
 
@@ -56,8 +57,15 @@ class _DesktopRuntime:
         self.owners: set[OwnerKey] = set()
 
     async def aclose(self) -> None:
+        first_err: Exception | None = None
         while self.owners:
-            await registry.close(self.owners.pop(), drop_takeover=True)
+            try:
+                await registry.close(self.owners.pop(), caller_visible=False)
+            except Exception as exc:  # noqa: BLE001
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
 
 
 @extension.runtime
@@ -157,6 +165,12 @@ async def _gate[T](
             )
         except p.ComputerError as exc:
             if sends_input and exc.code in {"timeout", "unavailable"}:
+                if isinstance(exc, OperationTimeoutError):
+                    raise OperationTimeoutError(
+                        _UNKNOWN_EFFECTS_PREFIX + exc.message,
+                        cleanup_warning=exc.cleanup_warning,
+                        outcome=exc.outcome,
+                    ) from exc
                 raise p.ComputerError(
                     exc.code,
                     _UNKNOWN_EFFECTS_PREFIX + exc.message,
@@ -248,7 +262,10 @@ async def _observe(ctx: ToolContext, driver: p.ComputerDriver, request: p.Observ
     session_dir = ctx.session_data_dir
     directory = (session_dir if session_dir is not None else ctx.data_dir) / "screenshots"
     started = time.monotonic()
-    saved = await save_screenshot(directory, outcome.screenshot, keep=registry.config.screenshot_keep)
+    try:
+        saved = await save_screenshot(directory, outcome.screenshot, keep=registry.config.screenshot_keep)
+    except OSError as exc:
+        raise p.ComputerError("unavailable", f"Failed to save screenshot: {exc}") from exc
     logging.getLogger(__name__).debug("CUA screenshot save_ms=%.1f", (time.monotonic() - started) * 1000)
     return outcome, saved, f"screenshots/{saved.name}" if session_dir is not None else ""
 
@@ -323,13 +340,17 @@ async def _action_tool(
     except ToolError as exc:
         if exc.code != "timeout" or dispatched is None:
             raise
-        detail = str(exc).removeprefix(_UNKNOWN_EFFECTS_PREFIX).strip()
-        lead = (
-            "Follow-up screenshot timed out; held-input release unconfirmed."
-            if name == "computer_act"
-            else "Follow-up screenshot timed out."
-        )
-        cleanup = f"{lead} {detail}".strip() if detail else lead
+        cause = exc.__cause__
+        if isinstance(cause, OperationTimeoutError):
+            cleanup = cause.outcome.followup_timeout_warning(tracks_held_inputs=name == "computer_act")
+        else:
+            detail = str(exc).removeprefix(_UNKNOWN_EFFECTS_PREFIX).strip()
+            lead = (
+                "Follow-up screenshot timed out; held-input release unconfirmed."
+                if name == "computer_act"
+                else "Follow-up screenshot timed out."
+            )
+            cleanup = f"{lead} {detail}".strip() if detail else lead
         return render_action_outcome(replace(dispatched, cleanup_warning=cleanup), TOOL_SPECS[name].max_tokens)
 
 
@@ -342,8 +363,9 @@ async def computer_act(
     steps: Annotated[
         list[p.ActionStep],
         "1-8 ordered desktop steps. Prefer UI refs from [VIEW] (e.g. ref='e12') over raw (x, y) coordinates. "
-        "Pass view_id only for refs. Use type(ref,text,clear=true) directly for value controls "
-        "(default appends). Use set_checked(ref,checked=true/false) when caps includes set_checked. "
+        "Pass view_id only for refs. Use type(ref,text,clear=true) directly for editable controls "
+        "(omitting clear appends on ValuePattern; HID fallback depends on cursor/selection). "
+        "Use set_checked(ref,checked=true/false) when caps includes set_checked. "
         "Supported op: set_checked, click, double_click, right_click, move, drag, scroll, type, key, press, hotkey, wait, wait_text, focus. "
         "Drag is for in-window content only (not moving/resizing windows by title bar or border; use computer_app for window state). "
         "Use timeout_ms for wait and wait_text. Reserve amount for scroll. Prefer wait_text with match_role='text' "
@@ -366,7 +388,10 @@ async def computer_act(
         "Check fields by role and value or checked. Use original ref for duplicate fields with ref_check. After partial completion write only missing fields, verify all. "
         "Avoid dynamic names. For a fresh receipt use only role=text and new_text substring, no ref or name.",
     ] = _NO_CHECKS,
-    view_id: Annotated[str, "Optional view_id from STATE shared by all refs in this batch."] = "",
+    view_id: Annotated[
+        str,
+        "Optional view_id from STATE shared by all refs in this batch (requires a current UI tree view; pass view_id to detect stale snapshots).",
+    ] = "",
     screenshot: Annotated[
         bool, "After a completed batch, save a fresh window screenshot for view_image. Replaces UI refs."
     ] = False,
@@ -414,7 +439,7 @@ async def computer_app(
         bool, "Save a fresh screenshot of the resulting window for view_image. Replaces UI refs."
     ] = False,
 ) -> str | ToolOutput:
-    """Open, focus, minimize, maximize, restore, or close a window. If focus fails, stop and ask the user to bring it forward. Never force focus via shell."""
+    """Open, focus, minimize, maximize, restore, or close a window. If focus fails, stop and ask the user to bring it forward. Never force focus via shell. Close sends WM_CLOSE and returns live windows—inspect [STATE]/[VIEW] for save dialogs or tray behavior."""
     with _tool_errors():
         if action not in {"open", "focus", "close", "minimize", "maximize", "restore"}:
             raise p.ComputerError("bad_request", f"Invalid app action {action!r}.")
@@ -425,7 +450,10 @@ async def computer_app(
             raise p.ComputerError("bad_request", "app_id or app_name is required when action='open'.")
         if action != "open" and not (clean_app or clean_win or clean_name):
             raise p.ComputerError("bad_request", f"app_id, window_id, or app_name is required for action={action!r}.")
-        check_app_allowed(clean_app or clean_name, registry.config)
+        if clean_app:
+            check_app_allowed(clean_app, registry.config)
+        if clean_name:
+            check_app_allowed(clean_name, registry.config)
     return await _action_tool(
         ctx,
         "computer_app",
@@ -440,7 +468,7 @@ async def computer_clipboard(
     action: Annotated[p.ClipboardAction, "'read' to inspect clipboard text, or 'write' to set clipboard text"],
     text: Annotated[str, "Text to write to the clipboard when action='write'"] = "",
 ) -> str:
-    """Explicitly read or write the desktop text clipboard."""
+    """Explicitly read or write the desktop text clipboard (text only; max 32,000 chars on write)."""
     with _tool_errors():
         if action not in {"read", "write"}:
             raise p.ComputerError("bad_request", f"Invalid clipboard action {action!r}; use 'read' or 'write'.")
@@ -461,8 +489,8 @@ async def computer_clipboard(
 async def computer_wait(
     ctx: ToolContext,
     until: Annotated[p.WaitUntil, "Wait condition: 'delay', 'window', or 'text'"] = "delay",
-    app_id: Annotated[str, "Target app_id when until='window'"] = "",
-    window_id: Annotated[str, "Target window_id when until='window'"] = "",
+    app_id: Annotated[str, "Target app_id when until='window' or 'text'"] = "",
+    window_id: Annotated[str, "Target window_id when until='window' or 'text'"] = "",
     text: Annotated[str, "Substring to wait for in UI tree when until='text'"] = "",
     timeout_ms: Annotated[int, "Wait timeout in milliseconds (100-15000)"] = p.DEFAULT_WAIT_TIMEOUT_MS,
     match_role: Annotated[str, "Optional role from VIEW for text matches, e.g. text for status labels."] = "",

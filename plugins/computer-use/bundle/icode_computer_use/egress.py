@@ -250,7 +250,7 @@ def render_view_section(state: p.DesktopState, *, max_chars: int = p.DEFAULT_VIE
 
 def render_app_list(outcome: p.AppListOutcome, max_tokens: int) -> str:
     header = render_state_header(outcome.state)
-    warn = f"\n[WARNING] {_one(outcome.cleanup_warning, 200)}" if outcome.cleanup_warning else ""
+    warn = f"\n[WARNING] {_one(outcome.cleanup_warning, 300)}" if outcome.cleanup_warning else ""
     lines: list[str] = []
     for win in outcome.windows:
         flags = []
@@ -317,7 +317,7 @@ def render_observe_outcome(
     if outcome.screenshot is not None and screenshot_path is not None:
         sections.append(render_screenshot(outcome, screenshot_path, session_rel_path))
     if outcome.cleanup_warning:
-        sections.append(f"[WARNING] {_one(outcome.cleanup_warning, 200)}")
+        sections.append(f"[WARNING] {_one(outcome.cleanup_warning, 300)}")
     prefix = "\n".join(sections)
     if outcome.mode == "screenshot":
         return prefix
@@ -398,7 +398,7 @@ def render_action_outcome(
     if outcome.capture_warning and not outcome.capture_takeover:
         sections.append(f"[WARNING] {_one(outcome.capture_warning, 200)}")
     if outcome.cleanup_warning:
-        sections.append(f"[WARNING] {_one(outcome.cleanup_warning, 200)}")
+        sections.append(f"[WARNING] {_one(outcome.cleanup_warning, 300)}")
     if outcome.warning:
         sections.append(f"[WARNING] {_one(outcome.warning, 200)}")
     prefix = "\n".join(sections)
@@ -413,7 +413,7 @@ def render_action_outcome(
 
 
 def render_clipboard_outcome(outcome: p.ClipboardOutcome, max_tokens: int) -> str:
-    warn = f"\n[WARNING] {_one(outcome.cleanup_warning, 200)}" if outcome.cleanup_warning else ""
+    warn = f"\n[WARNING] {_one(outcome.cleanup_warning, 300)}" if outcome.cleanup_warning else ""
     if outcome.action == "write":
         return f"[CLIPBOARD] action=write chars={len(outcome.text)}{warn}"
     clean = sanitize_text(outcome.text, redact_secrets=True)

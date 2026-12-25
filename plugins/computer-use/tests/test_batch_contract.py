@@ -46,7 +46,10 @@ def test_negotiation_cannot_silently_drop_a_precondition() -> None:
     with pytest.raises(p.ComputerError) as stale:
         prepare_batch(steps, "old", CAPS)
     assert stale.value.code == "stale_ref"
-    assert prepare_batch([p.NormalizedStep("click", ref="e1")], "", ())[0]["ref"] == "e1"
+    assert prepare_batch([p.NormalizedStep("click", ref="e1")], "v", ())[0]["ref"] == "e1"
+    with pytest.raises(p.ComputerError) as missing_view:
+        prepare_batch([p.NormalizedStep("click", ref="e1")], "", ())
+    assert missing_view.value.code == "stale_ref"
 
 
 def test_view_expires_on_republish_and_restart_even_when_ref_repeats() -> None:

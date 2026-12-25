@@ -74,8 +74,13 @@ def _ensure_private_dir(directory: Path) -> None:
         raise ComputerError(
             "permission_denied", f"Desktop lease directory {directory} must not be a symlink or junction."
         )
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    st = directory.lstat()
+    try:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        st = directory.lstat()
+    except OSError as exc:
+        raise ComputerError(
+            "permission_denied", f"Failed to prepare desktop lease directory {directory}: {exc}"
+        ) from exc
     if directory.is_junction() or stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise ComputerError("permission_denied", f"Desktop lease path {directory} is not a real directory.")
     if sys.platform != "win32":
@@ -95,8 +100,11 @@ def _ensure_private_dir(directory: Path) -> None:
 class DesktopLease:
     """Kernel-backed cross-process desktop lease in a private user directory.
 
-    POSIX enforces ``O_NOFOLLOW``, UID ownership, and ``0o700`` directory permissions; Windows uses
-    a private ``%LOCALAPPDATA%`` directory with symlink/reparse rejection and ``msvcrt.locking``.
+    Scope: advisory singleton coordination among cooperative iCode processes under the same OS user
+    account on one interactive desktop (not a defense against hostile same-user processes or RDP
+    multi-session virtualization). POSIX enforces ``O_NOFOLLOW``, UID ownership, and ``0o700`` mode;
+    Windows uses a user-private ``%LOCALAPPDATA%`` directory with symlink/reparse rejection and
+    ``msvcrt.locking``.
     """
 
     def __init__(self, directory: Path) -> None:

@@ -254,11 +254,19 @@ async def test_lease_rejects_directory_junction_and_release_failure_adds_warning
         await reg.run(inv_owner, lambda d: d.list_apps(), requires_control=True, invocation_id="sub-99")
     assert inv_blocked.value.code == "human_takeover"
 
-    # Runtime teardown (drop_takeover=True) prunes invocation-scoped takeovers while keeping session-scoped ones.
-    await reg.close(inv_owner.key, drop_takeover=True)
-    await reg.close(sess_owner.key, drop_takeover=True)
-    assert inv_owner.key not in reg._takeovers
+    # Host teardown (caller_visible=False, including workflow FRESH scope.restart()) MUST NOT clear
+    # human_takeover for the same invocation_id; only a fresh invocation_id or new session turn resumes.
+    await reg.close(inv_owner.key, caller_visible=False)
+    await reg.close(sess_owner.key, caller_visible=False)
+    assert inv_owner.key in reg._takeovers
     assert sess_owner.key in reg._takeovers
+    with pytest.raises(ComputerError) as inv_still_blocked:
+        await reg.run(inv_owner, lambda d: d.list_apps(), requires_control=True, invocation_id="sub-99")
+    assert inv_still_blocked.value.code == "human_takeover"
+    # Bounded FIFO cap keeps _takeovers memory bounded without clearing active invocations on teardown.
+    for idx in range(600):
+        reg.yield_input(("s-cap", "workflow_node", f"wf-{idx}"), f"wf-{idx}")
+    assert len(reg._takeovers) <= 512
 
 
 async def test_disconnect_after_release_preserves_the_acknowledged_cleanup(tmp_path: Path) -> None:
@@ -340,3 +348,48 @@ async def test_timeout_preserves_known_release_failure_and_lease_settlement(tmp_
     finally:
         drv._open = False
         registry.terminate_all_sync()
+
+
+async def test_lease_dir_oserror_screenshot_oserror_and_dual_app_policy_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Boundary hygiene: lease mkdir OSError -> permission_denied, observe screenshot OSError -> ToolError,
+    and computer_app checks BOTH app_id and app_name against blocked_apps.
+    """
+    from chrys.extensions import ToolContext, ToolError
+    from icode_computer_use import adapter
+
+    # 1. Lease directory occupied by a regular file raises ComputerError("permission_denied"), not raw OSError.
+    not_a_dir = tmp_path / "lease-as-file"
+    not_a_dir.write_text("file", encoding="utf-8")
+    with pytest.raises(ComputerError) as lease_err:
+        DesktopLease(not_a_dir).acquire("caller")
+    assert lease_err.value.code == "permission_denied"
+
+    # 2. computer_observe screenshot persistence OSError becomes sanitized ToolError("unavailable").
+    drv = FakeDriver()
+    cfg = ComputerConfig(lease_dir=str(tmp_path / "lease-bound"), session_idle_seconds=0.0)
+    adapter.configure_driver_factory(lambda *_: drv, cfg)
+    ctx = ToolContext.for_testing(
+        tmp_path,
+        data_dir=tmp_path / "data",
+        session_data_dir=tmp_path / "session",
+        session_id="s-bound",
+        invocation_type="turn",
+    )
+    try:
+
+        async def _fail_save(*_a: object, **_kw: object) -> Path:
+            raise PermissionError("disk read-only")
+
+        monkeypatch.setattr(adapter, "save_screenshot", _fail_save)
+        with pytest.raises(ToolError, match="Failed to save screenshot") as obs_err:
+            await adapter.computer_observe(ctx, mode="both")
+        assert obs_err.value.code == "unavailable"
+
+        # 3. Passing an allowed app_id together with a blocked app_name MUST still be rejected pre-dispatch.
+        with pytest.raises(ToolError, match="blocked by desktop safety policy") as app_err:
+            await adapter.computer_app(ctx, action="focus", app_id="notepad", app_name="1password")
+        assert app_err.value.code == "blocked"
+    finally:
+        adapter.reset_runtime_for_testing()

@@ -199,6 +199,13 @@ pub struct UiaContext {
     _com: ComGuard,
 }
 
+#[cfg(test)]
+impl UiaContext {
+    pub(super) fn root_element(&self) -> IUIAutomationElement {
+        unsafe { self.automation.GetRootElement() }.expect("UIA root element")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ControlIdentity {
     Same,

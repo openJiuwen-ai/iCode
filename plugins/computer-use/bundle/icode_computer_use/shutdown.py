@@ -30,6 +30,18 @@ def takeover_blocked_error() -> ComputerError:
     return ComputerError("blocked", _TAKEOVER_BLOCKED_MESSAGE)
 
 
+def record_takeover(takeovers: dict[Any, str | None], key: Any, invocation_id: str | None, *, limit: int = 512) -> None:
+    """Latch ``human_takeover`` with bounded FIFO memory instead of clearing on host teardown."""
+    takeovers.pop(key, None)
+    takeovers[key] = invocation_id
+    while len(takeovers) > limit:
+        takeovers.pop(next(iter(takeovers)))
+
+
+def first_cleanup_error(outcomes: Sequence[CloseOutcome]) -> ComputerError | None:
+    return next((out.cleanup_error for out in outcomes if out.cleanup_error is not None), None)
+
+
 def attach_cleanup_failure(result: Any, note: str) -> Any:
     if isinstance(result, (ActionOutcome, ObserveOutcome, AppListOutcome)):
         return replace(result, state=DesktopState(), cleanup_warning=f"{result.cleanup_warning} {note}".strip())
@@ -95,6 +107,14 @@ def shutdown_error(report: ShutdownReport, forced_reason: str | None = None) -> 
     return ComputerError("unavailable", f"Desktop helper was forcefully terminated{reason} {detail}.")
 
 
+class OperationTimeoutError(ComputerError):
+    """Timeout error carrying the structured ``CloseOutcome`` from registry teardown."""
+
+    def __init__(self, message: str, *, cleanup_warning: str, outcome: CloseOutcome) -> None:
+        super().__init__("timeout", message, cleanup_warning=cleanup_warning)
+        self.outcome = outcome
+
+
 @dataclass(frozen=True)
 class CloseOutcome:
     exited: bool
@@ -126,18 +146,39 @@ class CloseOutcome:
     def blocks_takeover(self) -> bool:
         return self.report.release != "confirmed" and self.cleanup_error is not None
 
-    def operation_timeout(self, seconds: float) -> ComputerError:
+    def _status_note(self) -> str:
         if self.lease_released:
-            note = "helper was closed and desktop lease released."
-        elif self.exited:
-            note = "helper exited; desktop remains reserved while cleanup finishes."
-        else:
-            note = "helper shutdown is still settling; desktop remains reserved until exit is confirmed."
+            return "helper was closed and desktop lease released."
+        if self.exited:
+            return "helper exited; desktop remains reserved while cleanup finishes."
+        return "helper shutdown is still settling; desktop remains reserved until exit is confirmed."
+
+    def operation_timeout(self, seconds: float) -> OperationTimeoutError:
+        note = self._status_note()
         if not self.lease_released and self.report.release == "confirmed":
             note += " Input release was confirmed."
         warn = self.cleanup_error.message if self.cleanup_error is not None else ""
         msg = f"Desktop operation exceeded {seconds:g}s; {note}"
-        return ComputerError("timeout", f"{msg} {warn}".rstrip(), cleanup_warning=warn)
+        return OperationTimeoutError(f"{msg} {warn}".rstrip(), cleanup_warning=warn, outcome=self)
+
+    def followup_timeout_warning(self, *, tracks_held_inputs: bool) -> str:
+        """Single source of truth for post-action follow-up screenshot timeout warnings."""
+        status = self._status_note()
+        if self.report.release == "confirmed":
+            if self.cleanup_error is not None:
+                tail = "lease released" if self.lease_released else status
+                return f"Follow-up screenshot timed out; {self.cleanup_error.message} ({tail})"
+            return f"Follow-up screenshot timed out; input release confirmed; {status}"
+        if self.report.release == "failed" and self.cleanup_error is not None:
+            return f"Follow-up screenshot timed out: {self.cleanup_error.message} ({status})"
+        lead = (
+            "Follow-up screenshot timed out; held-input release unconfirmed"
+            if tracks_held_inputs
+            else "Follow-up screenshot timed out"
+        )
+        if self.cleanup_error is not None:
+            return f"{lead}: {self.cleanup_error.message} ({status})"
+        return f"{lead}; {status}"
 
 
 async def wait_for_close(task: asyncio.Task[None], driver: ComputerDriver) -> None:
@@ -150,4 +191,7 @@ async def wait_for_close(task: asyncio.Task[None], driver: ComputerDriver) -> No
             raise
         if driver.is_open:
             raise ComputerError("unavailable", "Desktop helper termination is still pending.") from None
-        await asyncio.to_thread(driver.finalize_exit)
+        try:
+            await asyncio.to_thread(driver.finalize_exit)
+        except RuntimeError:
+            driver.finalize_exit()
