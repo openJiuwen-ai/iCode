@@ -11650,12 +11650,6 @@ msgstr ""
 msgid "tui.plugins.clear_opt_out"
 msgstr ""
 
-#. English: Close
-#. chrys-meta={"fingerprint":"b539b71b98c3530fcd17b6257d0bcdd95ec41dbd6ba78a0b8ad40de8ddc5103e","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/dialogs/plugins.py
-msgid "tui.plugins.close"
-msgstr ""
-
 #. English: Command
 #. chrys-meta={"fingerprint":"180cbf26608709f9462f7e642540ea644be7a0bb5a78f5cfcc24eaadd9ff1a62","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py

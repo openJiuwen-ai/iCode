@@ -212,9 +212,9 @@ async def test_plugin_actions_fit_when_resizing(tmp_path: Path) -> None:
         local = await _action_button(screen, pilot, True)
         default = await _action_button(screen, pilot, True, scope="user")
         card = screen.query_one(".plugin-row")
-        for width in (80, 52, 64, 120):
+        for width in (80, 52, 64, 65, 120):
             await resize_when_settled(pilot, width, 24)
-            if width == 52:
+            if width < 65:
                 assert local.region.bottom <= default.region.y
                 panel = screen.query_one(PluginExtensions)
                 panel.scroll_to_widget(default, center=True, animate=False, immediate=True)

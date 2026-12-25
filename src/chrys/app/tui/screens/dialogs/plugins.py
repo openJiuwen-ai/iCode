@@ -34,7 +34,6 @@ if TYPE_CHECKING:
 
 PLUGIN_TITLE = msg("tui.plugins.title", fallback="Plugins")
 _MANAGE = msg("tui.plugins.manage_extensions", fallback="Manage extensions")
-_CLOSE = msg("tui.plugins.close", fallback="Close")
 
 
 class PluginManager(BaseDialog[str | None]):
@@ -73,10 +72,9 @@ class PluginManager(BaseDialog[str | None]):
     }
     PluginManager .plugin-manage { margin-left: 1; }
     PluginManager #plugin-footer { margin: 1 2 0 2; }
-    PluginManager #plugin-toolbar {
-        dock: bottom; height: 3; padding: 1 2;
+    PluginManager #plugin-help {
+        dock: bottom; padding: 1 2; color: $text-muted;
     }
-    PluginManager #plugin-help { width: 1fr; color: $text-muted; }
     """
 
     def __init__(
@@ -113,9 +111,7 @@ class PluginManager(BaseDialog[str | None]):
                 notes = PluginSummary(render).list_footer(self.data, self._defaults, include_help=False)
                 if notes:
                     yield Static(notes, id="plugin-footer")
-            with HorizontalGroup(id="plugin-toolbar"):
-                yield Static(PluginSummary(render).plugin_help(), id="plugin-help")
-                yield Button(render(_CLOSE.bind()), id="plugin-close", variant="warning", compact=True)
+            yield Static(PluginSummary(render).plugin_help(), id="plugin-help")
 
     def _card(self, item: dict[str, Any]) -> ComposeResult:
         render = self._render_label
@@ -165,9 +161,7 @@ class PluginManager(BaseDialog[str | None]):
     def _button(self, event: Button.Pressed) -> None:
         event.stop()
         button = event.button
-        if button.id == "plugin-close":
-            self.dismiss()
-        elif button.has_class("plugin-manage"):
+        if button.has_class("plugin-manage"):
             self.dismiss(button.name)
         elif button.name:
             self._details(button.name)

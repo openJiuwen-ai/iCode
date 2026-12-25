@@ -20,7 +20,6 @@ PLUGIN_MESSAGE_IDS = frozenset(
         "tui.plugins.bound",
         "tui.plugins.capabilities",
         "tui.plugins.clear_opt_out",
-        "tui.plugins.close",
         "tui.plugins.command",
         "tui.plugins.components",
         "tui.plugins.configure",

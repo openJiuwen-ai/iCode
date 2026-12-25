@@ -106,7 +106,7 @@ bindings:
             lambda: bool(app.screen.query("#plugin-list")), pilot=pilot, timeout=8, description="plugin manager"
         )
         manager = app.screen
-        await _wait_for_selectors(manager, pilot, ".plugin-details", "#plugin-close")
+        await _wait_for_selectors(manager, pilot, ".plugin-details", "#plugin-help")
         assert not manager.query(OptionList)
         assert len(manager.query(".plugin-card")) == 1
         card = manager.query_one(".plugin-card")
@@ -122,15 +122,17 @@ bindings:
             assert "/acme/kit:shortcut/help" in body
             assert "chat:" + target in catalog.extensions and not manager.query(".plugin-manage")
             manager.query_one(".plugin-details", Button).press()
-            await _wait_for_confirm_button(app, pilot)
+            yes = await _wait_for_confirm_button(app, pilot)
             details = str(app.screen.query_one("#confirm-message", Static).render())
             assert details.count("acme/kit  ·  1.0.0") == 1
+            yes.press()
+            await _wait_for_active_screen(app, pilot, manager)
+            await pilot.click(offset=(0, 0))
+            await _wait_for_active_screen(app, pilot, screen)
             return
         assert "chat:Code" not in catalog.extensions
         await pilot.resize_terminal(64, 24)
         await pilot.pause()
-        close = manager.query_one("#plugin-close", Button)
-        assert close.region in close.parent.content_region
         details_button = card.query_one(".plugin-details", Button)
         manage_button = card.query_one(".plugin-manage", Button)
         badge = card.query_one(".plugin-badge")
@@ -187,13 +189,10 @@ async def test_manager_shows_both_scopes_and_selects_dormant_directory_extension
         main._state.runtime.profile_name = "Code"
         main._open_plugins("")
         await wait_for(
-            lambda: bool(app.screen.query("#plugin-close")), pilot=pilot, timeout=8, description="empty inventory"
+            lambda: bool(app.screen.query("#plugin-footer")), pilot=pilot, timeout=8, description="empty inventory"
         )
         assert "/plugins install" in str(app.screen.query_one("#plugin-footer", Static).render())
-        close = app.screen.query_one("#plugin-close", Button)
-        assert close.compact and close.variant == "warning"
-        assert not app.screen.query("#plugin-switch")
-        assert close.parent.parent.styles.padding.bottom == 0
+        assert not app.screen.query(Button)
         await pilot.press("escape")
         await _wait_for_active_screen(app, pilot, main)
         for name in ("kit", "sky", "ui", "vm", "web"):
@@ -214,7 +213,7 @@ async def test_manager_shows_both_scopes_and_selects_dormant_directory_extension
             lambda: bool(app.screen.query("#plugin-list")), pilot=pilot, timeout=8, description="plugin inventory"
         )
         manager = app.screen
-        await _wait_for_selectors(manager, pilot, ".plugin-manage", "#plugin-close")
+        await _wait_for_selectors(manager, pilot, ".plugin-manage", "#plugin-help")
         await pilot.pause()
         assert not manager.query(OptionList)
         assert len(manager.query(".plugin-card")) == 6
@@ -227,16 +226,15 @@ async def test_manager_shows_both_scopes_and_selects_dormant_directory_extension
         assert scroll.max_scroll_y > 0
         assert scroll.vertical_scrollbar.region.right == scroll.parent.region.right - 1
         help_line = manager.query_one("#plugin-help", Static)
-        close = manager.query_one("#plugin-close", Button)
         assert "/man plugins" in str(help_line.render())
-        assert close.region.y == help_line.region.y
-        assert close.region.height == 1 and close.region.right == close.parent.content_region.right
-        toolbar_y = close.region.y
+        assert not manager.query("#plugin-close")
+        assert help_line.region.bottom == help_line.parent.content_region.bottom
+        help_y = help_line.region.y
         cards[-1].query_one(".plugin-details", Button).focus()
         await pilot.press("tab")
         await pilot.pause()
         assert scroll.scroll_y > 0 and manager.focused is cards[-1].query_one(".plugin-manage", Button)
-        assert close.region.y == help_line.region.y == toolbar_y
+        assert help_line.region.y == help_y
         manage = card.query_one(".plugin-manage", Button)
         manage.focus()
         await pilot.press("enter")
@@ -246,5 +244,10 @@ async def test_manager_shows_both_scopes_and_selects_dormant_directory_extension
             timeout=10,
             description="selected plugin first",
         )
+        await pilot.pause()
+        panel = app.screen.query_one(PluginExtensions)
+        assert panel.max_scroll_y > 0
+        assert panel.vertical_scrollbar.region.right == panel.region.right
+        assert panel.query_one(".plugin-row").region.right + 1 == panel.vertical_scrollbar.region.x
         row = app.screen.query(_MountButton).first().row
         assert row.plugin == "acme/review" and row.version == "2.0.0" and not row.checked

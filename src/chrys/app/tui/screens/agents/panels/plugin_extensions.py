@@ -225,9 +225,10 @@ class PluginExtensions(VerticalScroll):
 
     DEFAULT_CSS = """
     PluginExtensions {
-        padding: 1 1 0 2;
+        padding: 1 0 0 2;
         scrollbar-size-vertical: 1;
     }
+    PluginExtensions #plugin-extensions { padding-right: 1; }
     PluginExtensions Label {
         width: 1fr;
         height: auto;
