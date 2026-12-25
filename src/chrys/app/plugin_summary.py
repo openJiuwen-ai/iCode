@@ -282,6 +282,10 @@ def _binding_label(plugin: str, cid: str, path: dict[str, Any]) -> str:
     return cid
 
 
+def plugin_badge(name: str) -> Text:
+    return Text(f" {sanitize_legacy_scalar(name)} ", style="reverse dim")
+
+
 class PluginSummary:
     def __init__(self, render: Callable[[MessageRef], str] = format_message) -> None:
         self.render = render
@@ -728,7 +732,7 @@ class PluginSummary:
         global_defaults = target_scope == USER_SCOPE_KEY
         pid = item["plugin_id"]
         name = item.get("name") or pid
-        badge = Text(f" {sanitize_legacy_scalar(name)} ", style="reverse dim")
+        badge = plugin_badge(name)
         metadata = [pid if name != pid else "", item["version"]]
         if default and default["version"] != item["version"]:
             metadata.append(f"{self.label(_DEFAULTS)} {default['version']}")

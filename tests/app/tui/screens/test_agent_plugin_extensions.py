@@ -8,6 +8,7 @@ import asyncio
 from typing import TYPE_CHECKING
 
 import pytest
+from rich.text import Text
 from textual.widgets import Button, Input, Label, Static, TabbedContent
 
 from chrys.app.plugin_extensions import bound_plugins, list_extension_mounts, preview_extension_mount
@@ -129,7 +130,8 @@ async def test_attach_cancel_detach_and_reload_without_saving_agent_yaml(tmp_pat
         _registry(), current_profile="Code", initial_tab="plugins", workspace_cwd=str(tmp_path)
     ) as (screen, pilot):
         button = await _action_button(screen, pilot, False)
-        assert str(screen.query_one(".plugin-name", Label).render()) == "Review"
+        badge = screen.query_one(".plugin-name", Label).content
+        assert isinstance(badge, Text) and badge.plain == " Review " and badge.style == "reverse dim"
         assert str(screen.query_one(".plugin-status", Label).render()) == "Off"
         await _toggle(screen, pilot, button, accept=False)
         assert not button.row.checked and screen._cancel_result() == ""
@@ -441,6 +443,12 @@ async def test_plugin_card_groups_multiple_extensions_without_losing_actions(tmp
         card = screen.query_one(".plugin-row")
         labels = "\n".join(str(label.render()) for label in card.query(Label))
         assert labels.count("acme/kit") == labels.count("1.0.0") == 1
+        badges = [
+            label.content.plain
+            for label in card.query(Label)
+            if isinstance(label.content, Text) and label.content.style == "reverse dim"
+        ]
+        assert badges == [" acme/kit "]
         buttons = list(card.query(_MountButton))
         assert len(buttons) == 4
         assert {(b.listing.scope, b.row.component) for b in buttons} == {

@@ -407,6 +407,8 @@ class PluginExtensions(VerticalScroll):
         return [self._card(groups[pid]) for pid in sorted(groups, key=lambda name: name != self._plugin_id)]
 
     def _card(self, entries: list[tuple[ExtensionListing, ExtensionMount]]) -> Widget:
+        from chrys.app.plugin_summary import LOAD_ISSUES, RECONFIRM_HINT, plugin_badge
+
         render = partial(render_str, widget_localizer(self))
         # A dormant local copy and the running global copy can share a version string.
         components: dict[tuple[bool, str], list[tuple[ExtensionListing, ExtensionMount]]] = {}
@@ -414,14 +416,13 @@ class PluginExtensions(VerticalScroll):
             components.setdefault((row.installed_globally, row.component), []).append((listing, row))
 
         first = entries[0][1]
+        badge = Label(plugin_badge(first.plugin_name), classes="plugin-name")
         content: list[Widget] = []
         footer: list[Widget] = []
         review = next(((listing, row) for listing, row in entries if row.status == "reconfirm"), None)
         if len(components) > 1:
-            content.append(Label(Text(sanitize_legacy_scalar(first.plugin_name), style="bold")))
+            content.append(badge)
         if review:
-            from chrys.app.plugin_summary import LOAD_ISSUES, RECONFIRM_HINT
-
             message = render(RECONFIRM_HINT.bind())
             if review[1].load_issue == "restart":
                 message += " " + render(LOAD_ISSUES["restart"])
@@ -432,7 +433,6 @@ class PluginExtensions(VerticalScroll):
         descriptions: set[str] = set()
         for pair in components.values():
             first_listing, row = pair[0]
-            name = row.component.removeprefix("extension/") if len(components) > 1 else row.plugin_name
             if row.installed_globally not in seen_sources:
                 seen_sources.add(row.installed_globally)
                 source = render((_SOURCE_USER if row.installed_globally else _SOURCE_LOCAL).bind())
@@ -442,7 +442,10 @@ class PluginExtensions(VerticalScroll):
                 # Show the source before each group, or below a single extension.
                 target = content if len(components) > 1 else footer
                 target.append(Label(Text(sanitize_legacy_scalar(metadata)), classes="plugin-detail"))
-            heading = Label(Text(sanitize_legacy_scalar(name), style="bold"), classes="plugin-name")
+            heading = badge
+            if len(components) > 1:
+                name = row.component.removeprefix("extension/")
+                heading = Label(Text(sanitize_legacy_scalar(name), style="bold"))
             buttons = [self._action_button(listing, entry) for listing, entry in pair if entry.edit]
             if review and len(components) == 1:
                 buttons.insert(0, self._action_button(*review))
