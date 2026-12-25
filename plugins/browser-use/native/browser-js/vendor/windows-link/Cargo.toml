@@ -2,5 +2,5 @@
 name = "windows-link"
 version = "0.2.1"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 description = "Self-contained import-lib shim for kernel32 symbols on x86_64-pc-windows-gnu without external GNU as.exe."

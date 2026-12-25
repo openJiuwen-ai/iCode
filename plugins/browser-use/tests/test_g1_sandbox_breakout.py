@@ -444,3 +444,39 @@ def test_spawn_sandboxed_readonly_acl_fallback(monkeypatch: pytest.MonkeyPatch) 
         assert out.get("ok") is False  # Still sandboxed and running!
     finally:
         assert proc.kill_and_cleanup(timeout_s=3.0)
+
+
+@WIN32_ONLY
+def test_g1_win32_ffi_abi_layout_and_bindings() -> None:
+    import ctypes
+
+    from icode_browser_use import _sandbox_win32_ffi as ffi
+
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        expected_sizes = {
+            ffi.SECURITY_ATTRIBUTES: 24,
+            ffi.SECURITY_CAPABILITIES: 24,
+            ffi.STARTUPINFOEXW: 112,
+            ffi.PROCESS_INFORMATION: 24,
+            ffi.JOBOBJECT_EXTENDED_LIMIT_INFORMATION: 144,
+            ffi.EXPLICIT_ACCESS_W: 48,
+        }
+        for struct_cls, expected in expected_sizes.items():
+            assert ctypes.sizeof(struct_cls) == expected, (
+                f"{struct_cls.__name__} sizeof mismatch: {ctypes.sizeof(struct_cls)} != {expected}"
+            )
+
+    kernel = ffi.k32()
+    adv = ffi.advapi()
+    uenv = ffi.userenv()
+    assert kernel is ffi.k32()
+    assert adv is ffi.advapi()
+    assert uenv is ffi.userenv()
+    assert len(kernel.CreateProcessW.argtypes) == 10
+    assert kernel.CreateProcessW.restype is not None
+    assert len(kernel.SetInformationJobObject.argtypes) == 4
+    assert kernel.SetInformationJobObject.restype is not None
+    assert len(adv.SetNamedSecurityInfoW.argtypes) == 7
+    assert adv.SetNamedSecurityInfoW.restype is not None
+    assert len(uenv.CreateAppContainerProfile.argtypes) == 6
+    assert uenv.CreateAppContainerProfile.restype is not None
