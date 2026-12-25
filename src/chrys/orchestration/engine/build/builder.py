@@ -729,8 +729,9 @@ async def build_agent(
         # Build MCP tools; the new Prepared owns this acquisition.
         mcp_adapter: MCPAdapter | None = None
         mcp_tools_by_server: dict[str, list[str]] = {}
+        mcp_catalog_keys: dict[str, str] = {}
         if profile.tools.mcp:
-            from chrys.service.mcp.adapter import MCPAdapter
+            from chrys.service.mcp.adapter import MCPAdapter, mcp_catalog_key
             from chrys.service.mcp.thinking_warning import warn_if_tool_loading_unbinds_thinking
 
             mcp_adapter = MCPAdapter(
@@ -778,6 +779,11 @@ async def build_agent(
                 profile.tools.mcp, progress=_mcp_progress, acquisition_scope=initialization.mcp
             )
             mcp_tools_by_server = mcp_adapter.tool_names_by_server
+            mcp_catalog_keys = {
+                server.name: mcp_catalog_key(vars(server), server.tool_name_prefix)
+                for server in profile.tools.mcp
+                if server.name in mcp_tools_by_server and server.enabled
+            }
             tools.extend(mcp_tools)
             warn_if_tool_loading_unbinds_thinking(profile, active_profile, chat_options, mcp_tools_by_server)
 
@@ -854,6 +860,7 @@ async def build_agent(
             context_tools=context_tool_names,
             sub_agent_tools=sub_agent_tool_names,
             mcp_tools=mcp_tools_by_server,
+            mcp_catalog_keys=mcp_catalog_keys,
             mcp_failures=mcp_failures,
             skill_sources=skill_sources,
             skill_details=skill_details,

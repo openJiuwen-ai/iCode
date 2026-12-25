@@ -211,6 +211,13 @@ class ActivationRecord:
     updated_at: str = ""
 
     @property
+    def has_dormant_selection(self) -> bool:
+        """Adding a binding must not reactivate a previously disabled selection."""
+        return not self.enabled and bool(
+            self.masked or self.selected_roots or self.explicit_empty_selection or self.choices.mounts
+        )
+
+    @property
     def has_local_selection(self) -> bool:
         """Roots captured for a settings grant do not express a workdir selection."""
         return bool(

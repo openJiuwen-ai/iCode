@@ -17,6 +17,7 @@ The list on the left shows existing agent profiles; tabs on the right display th
 | `/agents basic` | Basic |
 | `/agents instructions` | Instructions |
 | `/agents tools` | Tools |
+| `/agents plugins` | Plugins |
 | `/agents sub-agents` | Sub-Agents |
 | `/agents skills` | Skills |
 | `/agents mcp` | MCP |
@@ -40,13 +41,15 @@ These steps create a **Built-in** agent. To connect an external program as a sub
    - **Model**: Uses the active model profile by default; see [Set the model an agent uses](#set-the-model-an-agent-uses) to bind a fixed model.
 3. Enter non-empty system instructions on the **Instructions** tab.
 4. Configure additional tabs as needed:
-   - **Tools**: Enable built-in tools and [Python extensions](../extensions/python-extensions.md) (see [Configure tools](./tools.md)).
+   - **Tools**: Enable built-in tools and [Local Tool Extensions](../extensions/python-extensions.md) (see [Configure tools](./tools.md)).
    - **Sub-Agents**: Add sub-agents this agent can delegate to (see [Configure sub-agents for an agent](#configure-sub-agents-for-an-agent)).
    - **Skills**: Choose where to load skills from (see [Install and use skills](../extensions/skills.md)).
    - **MCP**: Manage MCP servers and tools (see [Connect MCP servers](../extensions/mcp.md)).
    - **Memory**: Add files or folders loaded automatically into context (see [Configure memory](./memory.md)).
    - **Compaction**: Adjust context compaction settings (see [Configure context compaction](./compaction.md); defaults work for most cases).
 5. Click **Save**.
+
+After saving a main agent, open **Plugins** to manage [plugin extensions](../extensions/plugins.md#attach-a-python-extension-to-code) installed with `icode plugin install`. Each confirmed change is saved immediately. Before renaming, deleting or changing the role of an agent, detach the plugin bindings listed in the warning. Re-enable the extensions after saving the new profile.
 
 ### Clone an agent profile
 

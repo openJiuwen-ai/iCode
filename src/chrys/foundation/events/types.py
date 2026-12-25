@@ -1517,6 +1517,7 @@ class AgentRuntimeDetails:
     """The context management tools the agent has besides its built-in ones: compressing and recalling context."""
     sub_agent_tools: list[str] = field(default_factory=list)
     mcp_tools: dict[str, list[str]] = field(default_factory=dict)
+    mcp_catalog_keys: dict[str, str] = field(default_factory=dict)
     mcp_failures: dict[str, str] = field(default_factory=dict)
     skill_sources: dict[str, list[str]] = field(default_factory=dict)
     skill_details: list[RuntimeSkillDetails] = field(default_factory=list)

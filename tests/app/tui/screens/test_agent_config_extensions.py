@@ -141,7 +141,7 @@ async def test_the_section_descriptions_wrap_instead_of_being_cut_off() -> None:
     async with app.run_test(size=(40, 40)) as pilot:
         description = app.query(".tc-section-desc").last(Label)
         text = str(description.render())
-        assert text.startswith("Python extensions installed for") and len(text) > 2 * 40
+        assert text.startswith("Local Python files and packages") and len(text) > 2 * 40
         await wait_for(
             lambda: description.size.height > 1 and description.size.width <= 40,
             pilot=pilot,
@@ -155,9 +155,12 @@ async def test_the_section_descriptions_wrap_instead_of_being_cut_off() -> None:
 async def test_with_no_extensions_installed_the_tab_says_how_to_get_one() -> None:
     app = WidgetApp(lambda: ToolsConfigPanel(ToolsConfig()))
     async with app.run_test(size=(100, 40)) as pilot:
+        assert "Local Tool Extensions" in [
+            str(label.render()) for label in app.query(".tc-section-title").results(Label)
+        ]
         status = app.query_one("#tc-extensions-status", Label)
         await wait_for(
-            lambda: str(status.render()).startswith("No extensions installed"),
+            lambda: str(status.render()).startswith("No local tool extensions installed"),
             pilot=pilot,
             timeout=_DEFAULT_WAIT_TIMEOUT,
             description="the no-extensions note",

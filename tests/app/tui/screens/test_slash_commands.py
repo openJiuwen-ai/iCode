@@ -248,6 +248,7 @@ def test_dispatch_agents_subcommands_route_to_expected_tabs() -> None:
     assert handler.dispatch_slash_command("/agents basic") is True
     assert handler.dispatch_slash_command("/agents instructions") is True
     assert handler.dispatch_slash_command("/agents tools") is True
+    assert handler.dispatch_slash_command("/agents plugins") is True
     assert handler.dispatch_slash_command("/agents sub-agents") is True
     assert handler.dispatch_slash_command("/agents subagents") is True
     assert handler.dispatch_slash_command("/agents mcp") is True
@@ -260,6 +261,7 @@ def test_dispatch_agents_subcommands_route_to_expected_tabs() -> None:
         "basic",
         "instructions",
         "tools",
+        "plugins",
         "sub-agents",
         "sub-agents",
         "mcp",

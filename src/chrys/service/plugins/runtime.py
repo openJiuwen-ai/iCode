@@ -20,6 +20,7 @@ from chrys.service.plugins.bindings import consumer_name, model_target
 from chrys.service.plugins.errors import PluginError, StateError
 from chrys.service.plugins.managed_extensions import ManagedExtension
 from chrys.service.plugins.resolver import (
+    EffectivePluginStatus,
     ManagedSkillEntry,
     ResolvedPluginView,
     admission_is_current,
@@ -189,19 +190,34 @@ def session_group(node: dict[str, Any]) -> str:
     return canonical_sha256([hops[0], node.get("settings"), node.get("inputs")])
 
 
+def blocked_consumers(item: EffectivePluginStatus, *, workflow: bool = False) -> set[str]:
+    """Consumers that cannot run until this plugin's activation or bindings are repaired."""
+    act = item.activation
+    if not act or item.status in ("inactive", "masked"):
+        return set()
+    if item.status == "active":
+        return {
+            mount["consumer"]
+            for mount in item.bindings.get("mounts", {}).values()
+            if mount.get("status") == "stale" and not (workflow and mount["consumer"].startswith("chat:"))
+        }
+    affected = set(item.inherited_consumers)
+    affected.update(r["consumer"] for r in act.choices.mounts.values())
+    affected.update(consumer_name(f"{item.plugin_id}:{root}") for root in act.selected_roots)
+    if any(r.startswith("hook/") for r in act.selected_roots):
+        affected.add("*")
+    return affected
+
+
 def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False, workflow: bool = False) -> Catalog:
     catalog = Catalog(skills=view.skills, workflow=workflow)
     for item in view.plugins:
         act = item.activation
         if not act or item.status in ("inactive", "masked"):
             continue
+        affected = blocked_consumers(item, workflow=workflow)
+        catalog.blocked.update(affected)
         if item.status != "active":
-            affected = set(item.inherited_consumers)
-            affected.update(r["consumer"] for r in act.choices.mounts.values())
-            affected.update(consumer_name(f"{item.plugin_id}:{root}") for root in act.selected_roots)
-            if any(r.startswith("hook/") for r in act.selected_roots):
-                affected.add("*")
-            catalog.blocked.update(affected)
             if for_rollback and item.diagnostics:
                 catalog.blocked_reasons.update(dict.fromkeys(affected, item.diagnostics[0].message))
             continue
@@ -210,9 +226,7 @@ def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False, w
             if workflow and mount["consumer"].startswith("chat:"):
                 chat_mounts.add((mount["consumer"], mount["ref"]))
                 continue
-            if mount.get("status") == "stale":
-                catalog.blocked.add(mount["consumer"])
-            elif not mount["consumer"].startswith(f"chat:{item.plugin_id}:agent/"):
+            if mount.get("status") != "stale" and not mount["consumer"].startswith(f"chat:{item.plugin_id}:agent/"):
                 catalog.targets[mount["consumer"]] = mount
         manifest = item.manifest
         if not manifest:
@@ -531,36 +545,35 @@ def prepare_profiles(
     return catalog, admission, profile, agents, models
 
 
-def _reserved_tool_names(
-    agent: BoundAgentProfile, settings: Settings, model: ModelProfile | None, children: AgentProfileRegistry | None
-) -> set[str]:
-    """Names reserved by this consumer's registered sub-agents and available web tools."""
+def registered_sub_agent_tools(agent: AgentProfile, children: AgentProfileRegistry) -> set[str]:
+    """Only registered children claim a tool name on the main agent."""
     from chrys.service.profiles.agents.registration import acp_sub_agent_depth, sub_agent_registration_state
+
+    depth = acp_sub_agent_depth()
+    return {
+        ref.tool_name or child.name
+        for ref in agent.sub_agents.agents
+        if (child := children.get(ref.profile)) and sub_agent_registration_state(child, acp_depth=depth) == "registered"
+    }
+
+
+def available_web_tool_names(agent: AgentProfile, settings: Settings, model: ModelProfile | None) -> set[str]:
+    """Only web tools provided by this agent or its model reserve their names."""
+    from chrys.service.profiles.models.options import effective_chat_options
+    from chrys.service.tools.builtins.web.build import assemble_web_tools
     from chrys.service.tools.builtins.web.hosted import HOSTED_WEB_TOOL_NAMES
 
-    taken: set[str] = set()
-    if children is not None:
-        depth = acp_sub_agent_depth()
-        for ref in agent.sub_agents.agents:
-            child = children.get(ref.profile)
-            if child and sub_agent_registration_state(child, acp_depth=depth) == "registered":
-                taken.add(ref.tool_name or child.name)
-    if any(HOSTED_WEB_TOOL_NAMES.intersection(item.exports.get("tools", ())) for item in agent.managed_extensions):
-        from chrys.service.profiles.models.options import effective_chat_options
-        from chrys.service.tools.builtins.web.build import assemble_web_tools
-
-        web = assemble_web_tools(
-            agent.tools.builtins,
-            settings,
-            agent.tools.web_search,
-            agent.tools.web_fetch,
-            chat_options=effective_chat_options(model) if model else None,
-            agent=agent.name,
-            model_profile_id=model.id if model else "",
-            session_id=None,
-        )
-        taken.update(name for name in HOSTED_WEB_TOOL_NAMES if name in web.hosted or web.tools(name))
-    return taken
+    web = assemble_web_tools(
+        agent.tools.builtins,
+        settings,
+        agent.tools.web_search,
+        agent.tools.web_fetch,
+        chat_options=effective_chat_options(model) if model else None,
+        agent=agent.name,
+        model_profile_id=model.id if model else "",
+        session_id=None,
+    )
+    return {name for name in HOSTED_WEB_TOOL_NAMES if name in web.hosted or web.tools(name)}
 
 
 def check_session_profiles(
@@ -610,6 +623,7 @@ def check_profile_bindings(
     from chrys.service.mcp.adapter import enabled_mcp_configs
     from chrys.service.mcp.cache import resolve_mcp_effective_config
     from chrys.service.plugins.managed_extensions import check_loaded_extensions
+    from chrys.service.tools.builtins.web.hosted import HOSTED_WEB_TOOL_NAMES
 
     # prepare_profiles records each consumer's resolved model in the same order, including inherited models.
     consumers = (main, *(children.get(name) for name in selection.children))
@@ -620,7 +634,11 @@ def check_profile_bindings(
         if agent is None:
             continue
         if isinstance(agent, BoundAgentProfile) and agent.managed_extensions:
-            taken = _reserved_tool_names(agent, settings, model, children if agent is main else None)
+            taken = registered_sub_agent_tools(agent, children) if agent is main else set()
+            if any(
+                HOSTED_WEB_TOOL_NAMES.intersection(item.exports.get("tools", ())) for item in agent.managed_extensions
+            ):
+                taken.update(available_web_tool_names(agent, settings, model))
             check_loaded_extensions(agent.managed_extensions, other_tools=taken)
         for server in enabled_mcp_configs(agent.tools.mcp):
             if isinstance(server, BoundMCPServer) and not server.optional:

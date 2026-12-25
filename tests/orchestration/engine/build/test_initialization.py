@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
+from chrys.service.mcp.adapter import mcp_catalog_key
 from chrys.service.mcp.cache import MCPConnectionCache
 from chrys.service.mcp.errors import MCPToolNameCollisionError
 from chrys.service.profiles.agents.schema import MCPServerConfig
@@ -52,7 +53,11 @@ async def test_build_shares_discovery_and_recovers_failed_connection_next_build(
     (state / "refuse").touch()
     create_skills(tmp_path, 3)
     config = MCPServerConfig(
-        name="probe", transport="stdio", command=sys.executable, args=[str(PROBE), "--state-dir", str(state)]
+        name="probe",
+        transport="stdio",
+        command=sys.executable,
+        args=[str(PROBE), "--state-dir", str(state)],
+        tool_name_prefix="team",
     )
     fixture = InitializationBuild(tmp_path, children, [config])
     fixture.install(monkeypatch)
@@ -74,6 +79,8 @@ async def test_build_shares_discovery_and_recovers_failed_connection_next_build(
             assert discover.call_count == 2
             assert recovered.mcp_adapter is not None
             assert recovered.mcp_adapter.failures == {}
+            assert recovered.runtime_details.mcp_catalog_keys["probe"] == mcp_catalog_key(vars(config), "team")
+            assert recovered.runtime_details.mcp_tools == {"probe": ["team_probe"]}
             assert len((state / "starts").read_text(encoding="utf-8").splitlines()) == 2
             lease = recovered.mcp_adapter._leases["probe"]
             (answer,) = await lease.functions[0].invoke(label="recovered")

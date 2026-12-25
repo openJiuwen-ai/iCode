@@ -35,11 +35,13 @@ from chrys.foundation.errors import (
     format_exception_traceback_for_log,
     redact_single_line_log_text,
 )
+from chrys.foundation.models.plugins import canonical_sha256
 from chrys.foundation.tool_call_context import get_tool_context
 from chrys.kernel.tools import FunctionTool
 from chrys.service.mcp import _connection
 from chrys.service.mcp._connection import DEFAULT_CONNECT_TIMEOUT_SECONDS as DEFAULT_CONNECT_TIMEOUT_SECONDS
 from chrys.service.mcp._progressive import ProgressiveMCPResumeProvider, _ProgressiveMCPExposure
+from chrys.service.mcp._progressive import progressive_control_names as progressive_control_names
 from chrys.service.mcp._stdio_transport import MAX_BANNER_LINE_CHARS as MAX_BANNER_LINE_CHARS
 from chrys.service.mcp._stdio_transport import MAX_BANNER_LINES_CAPTURED as MAX_BANNER_LINES_CAPTURED
 from chrys.service.mcp._stdio_transport import MAX_STDIO_PATH_DISPLAY_CHARS as MAX_STDIO_PATH_DISPLAY_CHARS
@@ -202,6 +204,18 @@ def _sole_config_name(tool: FunctionTool, catalog: list[FunctionTool]) -> str | 
             if all(name not in _mcp_config_names_for(other) for other in others)
         ),
         None,
+    )
+
+
+def mcp_catalog_key(server: Mapping[str, Any], prefix: str) -> str:
+    """Match a tool inventory to its declared endpoint and filters without resolving credentials."""
+    endpoint = (
+        server["url"]
+        if server["transport"] == "http"
+        else (server.get("command", ""), server.get("args", []), server.get("cwd", ""))
+    )
+    return canonical_sha256(
+        (server["transport"], endpoint, prefix, server.get("allowed_tools"), server.get("load_prompts", True))
     )
 
 

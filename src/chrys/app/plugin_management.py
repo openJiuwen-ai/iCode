@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import secrets
 import time
-from dataclasses import dataclass, field
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Never
+from typing import TYPE_CHECKING, Any, Never
 
 from chrys.app.parsing import (
     WORKDIR_OPTIONS,
@@ -20,10 +22,11 @@ from chrys.app.parsing import (
     default_to_list,
 )
 from chrys.foundation.branding import APP_COMMAND, APP_DISPLAY_NAME
-from chrys.foundation.models.plugins import PluginDiagnostic, ScopeKind, load_plugin_json
-from chrys.service.plugins.bindings import BindingEdit, model_reference, native_consumers, native_models
+from chrys.foundation.models.plugins import USER_SCOPE_KEY, PluginDiagnostic, ScopeKind, load_plugin_json
+from chrys.service.plugins.bindings import BindingEdit, consumer_name, model_reference, native_consumers, native_models
 from chrys.service.plugins.errors import PluginError
-from chrys.service.plugins.manifest import parse_package_manifest
+from chrys.service.plugins.managed_extensions import extension_load_issue
+from chrys.service.plugins.manifest import PluginManifest, parse_package_manifest
 from chrys.service.plugins.plan import (
     PlanDocument,
     apply_plan,
@@ -36,10 +39,24 @@ from chrys.service.plugins.plan import (
     plan_update,
     write_plan_file,
 )
-from chrys.service.plugins.resolver import EffectivePluginStatus, resolve_scope_view, select_mount_source
+from chrys.service.plugins.resolver import (
+    EffectivePluginStatus,
+    ResolvedPluginView,
+    resolve_scope_view,
+    select_mount_source,
+)
 from chrys.service.plugins.sources import FetchedSource, fetch_source
 from chrys.service.plugins.state import ActivationRecord, InstallationRecord, load_state
 from chrys.service.plugins.store import PluginStore
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from chrys.foundation.config.settings import Settings
+    from chrys.foundation.events.types import RuntimeExtensionDetails
+    from chrys.service.profiles.agents.registry import AgentProfileRegistry
+    from chrys.service.profiles.agents.schema import AgentProfile
+    from chrys.service.profiles.models.registry import ModelProfileRegistry
 
 
 def _add_target_args(parser: argparse.ArgumentParser, *, allow_scope_id: bool = False) -> None:
@@ -273,7 +290,336 @@ class Listing:
     diagnostics: tuple[PluginDiagnostic, ...]
 
 
-def list_plugins(config_dir: Path, args: argparse.Namespace, cwd: Path | None, *, candidates: bool = True) -> Listing:
+def installed_manifest(config: Path, installation: InstallationRecord) -> PluginManifest:
+    """Read declarations when there is no active grant, without running the plugin."""
+    _, files = PluginStore(config).read_verified_tree(installation.tree_sha256)
+    manifest = parse_package_manifest(files)
+    if manifest.plugin_id != installation.plugin_id:
+        raise ValueError("Installed plugin ID mismatch")
+    return manifest
+
+
+def agent_extension_mounts(mounts: dict[str, dict[str, Any]], consumer: str, profile_id: str) -> dict[str, str]:
+    """Index only direct chat attachments for this exact saved profile."""
+    return {
+        mount["ref"]: key
+        for key, mount in mounts.items()
+        if mount["slot"] == "extensions"
+        and mount["consumer"] == consumer
+        and mount["profile"] == mount["parent"] == profile_id
+    }
+
+
+def _saved_mounts(item: EffectivePluginStatus) -> dict[str, dict[str, Any]]:
+    # Reconfirmation may stop resolution before a binding graph is available.
+    if item.status == "blocked" and item.activation and not item.bindings:
+        return item.activation.choices.mounts
+    return item.bindings.get("mounts", {})
+
+
+@dataclass(frozen=True)
+class MCPServerName:
+    """MCP server names must be unique independently of their exported tools."""
+
+    name: str
+    # Catalog settings affect the connected tool list, never server name uniqueness.
+    catalog_key: str | None = field(default=None, compare=False)
+
+    def __str__(self) -> str:
+        return f"MCP · {self.name}"
+
+
+type ToolClaim = tuple[str, str | MCPServerName]
+type ExtensionTools = dict[str, list[ToolClaim]]
+
+
+def mcp_claims(consumer: str, server: dict[str, Any], prefix: str | None) -> list[ToolClaim]:
+    from chrys.service.mcp.adapter import mcp_catalog_key, progressive_control_names
+
+    catalog = mcp_catalog_key(server, prefix) if prefix is not None else None
+    claims: list[ToolClaim] = [(consumer, MCPServerName(server["name"], catalog))]
+    if server.get("use_progressive_disclosure") and prefix is not None:
+        names = progressive_control_names(server["name"], prefix)
+        claims.extend((consumer, name) for name in names)
+    return claims
+
+
+def declared_tools(bindings: dict[str, Any], *, include_workflows: bool = False) -> list[ToolClaim]:
+    """Count both sides of a collision, even when only the MCP server is newly restored."""
+    roles = ("chat:", "workflow:") if include_workflows else ("chat:",)
+    tools: list[ToolClaim] = []
+    for node in bindings.get("nodes", ()):
+        consumer = node["consumer"]
+        if not consumer.startswith(roles):
+            continue
+        if node["component"].startswith("extension/"):
+            tools.extend((consumer, tool) for tool in node["exports"].get("tools", ()))
+        elif server := node.get("server"):
+            tools.extend(mcp_claims(consumer, server, server.get("tool_name_prefix") or ""))
+    return tools
+
+
+def active_tools(view: ResolvedPluginView, *, include_workflows: bool = False) -> ExtensionTools:
+    return {
+        p.plugin_id: declared_tools(p.bindings, include_workflows=include_workflows)
+        for p in view.plugins
+        if p.status == "active"
+    }
+
+
+@dataclass(frozen=True)
+class ToolContext:
+    """Check known tool names without importing extensions or connecting to MCP servers."""
+
+    settings: Settings | None = None
+    models: ModelProfileRegistry | None = None
+    extensions: dict[str, RuntimeExtensionDetails] = field(default_factory=dict)
+    active_agent: AgentProfile | None = field(default=None, repr=False)
+    mcp_tools: dict[str, list[str]] = field(default_factory=dict)
+    mcp_catalog_keys: dict[str, str] = field(default_factory=dict)
+    directory_tools: set[str] | None = None
+
+    def connected_plugin_tools(self, tools: ExtensionTools) -> set[str]:
+        """Only the current chat has a live catalog, and only for its mounted servers."""
+        if not self.active_agent or not self.mcp_tools:
+            return set()
+        consumer = consumer_name(self.active_agent.name)
+        return {
+            tool
+            for claims in tools.values()
+            for who, server in claims
+            if who == consumer
+            and isinstance(server, MCPServerName)
+            and server.catalog_key is not None
+            and server.catalog_key == self.mcp_catalog_keys.get(server.name)
+            for tool in self.mcp_tools.get(server.name, ())
+        }
+
+    def without_session(self) -> ToolContext:
+        """Elsewhere only explicit profile settings and bound models reserve web tools."""
+        from chrys.foundation.config.settings import Settings
+
+        return ToolContext(Settings(web_search_mode="off", web_fetch_mode="off"), self.models, self.extensions)
+
+
+def tool_conflicts(
+    tools: ExtensionTools,
+    context: ToolContext,
+    previous: ExtensionTools | None = None,
+    *,
+    agents: AgentProfileRegistry | None = None,
+    restored_view: ResolvedPluginView | None = None,
+) -> set[ToolClaim]:
+    """Compare claims per agent so an existing conflict never prevents removing a binding."""
+    from chrys.service.plugins.runtime import available_web_tool_names, registered_sub_agent_tools
+    from chrys.service.profiles.agents.registry import AgentProfileRegistry, is_managed_agent_name
+    from chrys.service.tools.builtins.web.hosted import HOSTED_WEB_TOOL_NAMES
+    from chrys.service.tools.names import chrys_reserved_tool_names
+
+    def count_claims(graph: ExtensionTools) -> Counter[ToolClaim]:
+        counts = Counter(pair for names in graph.values() for pair in names)
+        if context.active_agent and context.mcp_tools:
+            consumer = consumer_name(context.active_agent.name)
+            remote = context.directory_tools
+            if remote is None:
+                remote = context.connected_plugin_tools(graph)
+            counts.update((consumer, name) for name in remote)
+        return counts
+
+    counts = count_claims(tools)
+    added = counts - count_claims(previous) if previous is not None else counts
+    if not added:
+        return set()
+    reserved = chrys_reserved_tool_names()
+    if agents is None:
+        agents = AgentProfileRegistry()
+        agents.load_all_readonly()
+        if restored_view and any(is_managed_agent_name(who) for who, _ in added):
+            # Removing a directory copy can also bring back the plugin's own agents.
+            context, _ = _include_plugin_profiles(restored_view, agents, context)
+    conflicts = {pair for pair in added if counts[pair] > 1 or pair[1] in reserved}
+    for consumer in {name for name, _ in added}:
+        parent, _, child = consumer.partition(":")[2].partition("/sub_agents:")
+        agent = agents.get(child or parent)
+        if not agent:
+            continue
+        taken: set[str | MCPServerName] = set()
+        if not child:
+            taken.update(registered_sub_agent_tools(agent, agents))
+        active = context.active_agent
+        connected = {}
+        if (
+            active
+            and consumer == consumer_name(agent.name)
+            and agents.get_by_id(active.id, disambiguating_name=active.name) is agent
+        ):
+            connected = {server.name: server for server in active.tools.mcp}
+        for server in agent.tools.mcp:
+            if not server.enabled:
+                continue
+            taken.add(MCPServerName(server.name))
+            # Control names follow the draft, even before the first connection.
+            if server.use_progressive_disclosure:
+                from chrys.service.mcp.adapter import progressive_control_names
+
+                taken.update(progressive_control_names(server.name, server.tool_name_prefix))
+            previous_server = connected.get(server.name)
+            # Presentation and loading strategy don't change the connected catalog.
+            if (
+                previous_server
+                and replace(
+                    previous_server,
+                    description=server.description,
+                    expose_instructions=server.expose_instructions,
+                    use_progressive_disclosure=server.use_progressive_disclosure,
+                    always_load=server.always_load,
+                    max_tool_result_tokens=server.max_tool_result_tokens,
+                )
+                == server
+            ):
+                taken.update(context.mcp_tools.get(server.name, ()))
+        for extension_id in agent.extensions:
+            details = context.extensions.get(extension_id)
+            if details and details.binding_id is None:
+                taken.update(details.tools)
+        if any((consumer, name) in added for name in HOSTED_WEB_TOOL_NAMES):
+            from chrys.foundation.config.settings_store import load_settings
+            from chrys.service.profiles.models.resolver import resolve_for_agent
+
+            settings = context.settings or load_settings().settings
+            main = agents.get(parent) if child else None
+            fallback = resolve_for_agent(context.models, settings, main) if main else None
+            model = resolve_for_agent(context.models, settings, agent, fallback=fallback)
+            taken.update(available_web_tool_names(agent, settings, model))
+        conflicts.update((consumer, tool) for tool in taken if (consumer, tool) in added)
+    return conflicts
+
+
+def _include_plugin_profiles(
+    view: ResolvedPluginView, agents: AgentProfileRegistry, context: ToolContext
+) -> tuple[ToolContext, set[str]]:
+    """Include private children and models from the resolved plugin graph."""
+    from chrys.service.plugins.runtime import catalog_from_view
+
+    catalog = catalog_from_view(view)
+    catalog.publish(agents, None)
+    for child in catalog.private_agents.values():
+        agents.managed.setdefault(child.name, child)
+    if catalog.private_models:
+        from copy import copy
+
+        from chrys.service.profiles.models.registry import ModelProfileRegistry
+
+        models = copy(context.models) if context.models else ModelProfileRegistry()
+        models.managed = models.managed | catalog.private_models
+        context = replace(context, models=models)
+    return context, set(catalog.private_agents)
+
+
+def agent_issues(
+    view: ResolvedPluginView, consumer: str, profile_id: str, tools: ExtensionTools, context: ToolContext
+) -> tuple[dict[str, list[str]], list[str]]:
+    """Check the selected agent and its registered children in this scope."""
+    from chrys.service.plugins.runtime import blocked_consumers
+    from chrys.service.profiles.agents.registry import AgentProfileRegistry, is_managed_agent_name
+
+    targets = {consumer, "*"}
+    blockers = {}
+    agents = None
+    if is_managed_agent_name(consumer):
+        bound = tuple(p for p in view.plugins if p.binding_grants and consumer.startswith(f"chat:{p.plugin_id}:"))
+        agents = AgentProfileRegistry()
+        context, children = _include_plugin_profiles(replace(view, plugins=bound), agents, context)
+        targets.update(name for name in children if name.startswith(f"{consumer}/sub_agents:"))
+    if view.execution_scope == USER_SCOPE_KEY:
+        context = context.without_session()
+    conflicts = tool_conflicts(tools, context, agents=agents)
+    affected = [(item, blocked_consumers(item)) for item in view.plugins]
+    prefix = f"{consumer}/sub_agents:"
+    if any(name.startswith(prefix) for name, _ in conflicts) or any(
+        name.startswith(prefix) for _, names in affected for name in names
+    ):
+        targets.update(
+            name
+            for name, target in native_consumers().items()
+            if name.startswith(prefix) and target["parent"] == profile_id
+        )
+    for item, names in affected:
+        if targets.isdisjoint(names):
+            continue
+        stale = []
+        for key, mount in _saved_mounts(item).items():
+            name = mount["consumer"]
+            if name not in targets or mount.get("status") != "stale":
+                continue
+            ref = mount["ref"]
+            if name != consumer or mount["slot"] != "extensions" or mount["profile"] != profile_id:
+                local = item.activation and key in item.activation.choices.mounts
+                scope = "workdir" if local and item.auth_scope != USER_SCOPE_KEY else "user"
+                guidance = next(
+                    (d.message for d in item.diagnostics if d.code == "inherited_generation_stale"),
+                    f"{APP_COMMAND} plugin configure {item.plugin_id} --scope {scope} --detach {key}",
+                )
+                ref = f"{name} → {ref} · {guidance}"
+            stale.append(ref)
+        blockers[item.plugin_id] = stale
+    return blockers, sorted(f"{name.removeprefix('chat:')} · {tool}" for name, tool in conflicts if name in targets)
+
+
+def active_extensions(
+    view: ResolvedPluginView, consumer: str, profile_id: str
+) -> tuple[set[tuple[str, str]], dict[tuple[str, str], list[str]]]:
+    """A child can require a restart without enabling the extension on its parent."""
+    from chrys.service.profiles.agents.registry import is_managed_agent_name
+
+    active = set()
+    children: dict[tuple[str, str], list[str]] = {}
+    managed = is_managed_agent_name(consumer)
+    prefix = f"{consumer}/sub_agents:"
+    for plugin in view.plugins:
+        if plugin.status != "active":
+            continue
+        if not managed:
+            mounts = plugin.bindings.get("mounts", {})
+            for ref, key in agent_extension_mounts(mounts, consumer, profile_id).items():
+                if mounts[key].get("status") != "stale":
+                    active.add((plugin.plugin_id, ref))
+        for node in plugin.bindings.get("nodes", ()):
+            if not node["component"].startswith("extension/"):
+                continue
+            provider = node["path"]["hops"][-1]["provider_ref"]["plugin_id"]
+            identity = (provider, node["component"])
+            if managed and node["consumer"] == consumer:
+                active.add(identity)
+            elif node["consumer"].startswith(prefix):
+                children.setdefault(identity, []).append(node["consumer"].removeprefix(prefix))
+    return active, children
+
+
+def reauthorization_reason(current: EffectivePluginStatus, parent: ActivationRecord | None) -> str:
+    """Offer directory renewal only for a stale grant from the same live global source."""
+    local = current.activation
+    if (
+        current.status == "blocked"
+        and local
+        and local.inherited_origin == current.installation.origin.canonical
+        and parent
+        and parent.enabled
+        and not parent.masked
+    ):
+        return next((d.message for d in current.diagnostics if d.code == "inherited_generation_stale"), "")
+    return ""
+
+
+def list_plugins(
+    config_dir: Path,
+    args: argparse.Namespace,
+    cwd: Path | None,
+    *,
+    candidates: bool = True,
+    agent: tuple[str, str] | None = None,
+    context: ToolContext | None = None,
+) -> Listing:
     """Show effective choices and records the next write would actually modify."""
     detail = args.command == "show"
     if detail and not args.plugin_id:
@@ -283,7 +629,15 @@ def list_plugins(config_dir: Path, args: argparse.Namespace, cwd: Path | None, *
     key = scope.scope_key
     offline = args.scope_id is not None
     view = (
-        None if offline else resolve_scope_view(config_dir, state, key, only_plugin=args.plugin_id if detail else None)
+        None
+        if offline
+        else resolve_scope_view(
+            config_dir,
+            state,
+            key,
+            only_plugin=args.plugin_id if detail else None,
+            include_manifests=agent is not None and not detail,
+        )
     )
     effective = {p.plugin_id: p for p in view.plugins} if view else {}
     diagnostics = view.diagnostics if view else ()
@@ -295,6 +649,15 @@ def list_plugins(config_dir: Path, args: argparse.Namespace, cwd: Path | None, *
             raise PluginError(f"Plugin {args.plugin_id!r} not found.", code="plugin_not_found")
         ids = {args.plugin_id}
 
+    active = set()
+    children = {}
+    blockers = {}
+    conflicts = []
+    if agent is not None and agent[0] and not detail and view:
+        consumer = consumer_name(agent[0])
+        active, children = active_extensions(view, consumer, agent[1])
+        context = context or ToolContext()
+        blockers, conflicts = agent_issues(view, consumer, agent[1], active_tools(view), context)
     rows = []
     entries = []
     for pid in sorted(ids):
@@ -318,6 +681,59 @@ def list_plugins(config_dir: Path, args: argparse.Namespace, cwd: Path | None, *
             "installed_version": local.display_version if local else None,
             "settings_pending_enable": bool(not offline and act and act.settings_overrides and not act.enabled),
         }
+        if agent is not None and not detail and current:
+            # The TUI needs the running version, even when a different local copy is installed.
+            if local and local != inst:
+                with contextlib.suppress(PluginError, OSError, ValueError):
+                    local_manifest = installed_manifest(config_dir, local)
+                    row["local_extensions"] = [
+                        c.local_id for c in local_manifest.components.values() if c.kind == "extension"
+                    ]
+            parent = state.activations.get(USER_SCOPE_KEY, {}).get(pid)
+            if act and (reason := reauthorization_reason(current, parent)):
+                row["reconfirm"] = reason
+                row["has_hidden_mounts"] = bool(act.choices.hidden)
+                row["restart_required"] = extension_load_issue(current.installation) == "restart"
+            manifest = current.manifest
+            if manifest is None:
+                with contextlib.suppress(PluginError, OSError, ValueError):
+                    manifest = installed_manifest(config_dir, current.installation)
+            if manifest:
+                row["agent_blocked"] = bool(blockers or conflicts)
+                if pid in blockers:
+                    mounts = _saved_mounts(current)
+                    row["stale_extensions"] = [
+                        ref
+                        for ref, key in agent_extension_mounts(mounts, consumer_name(agent[0]), agent[1]).items()
+                        if mounts[key].get("status") == "stale"
+                    ]
+                row["extension_agent"] = agent[0]
+                row["name"] = manifest.name
+                row["description"] = manifest.description
+                row["shortcuts"] = {
+                    cid: (comp.alias or comp.local_id, comp.text.description if comp.text else "")
+                    for cid, comp in manifest.components.items()
+                    if comp.kind == "shortcut" and cid in current.active_roots
+                }
+                extensions = {}
+                issues = {}
+                child_issues = {}
+                for cid, comp in manifest.components.items():
+                    if comp.kind != "extension":
+                        continue
+                    enabled = (pid, cid) in active
+                    extensions[comp.local_id] = enabled
+                    users = children.get((pid, cid), ())
+                    if (enabled or users) and (issue := extension_load_issue(current.installation, cid)):
+                        if enabled:
+                            issues[comp.local_id] = issue
+                        else:
+                            child_issues.update(dict.fromkeys(users, issue))
+                row["extensions"] = extensions
+                if issues:
+                    row["extension_issues"] = issues
+                if child_issues:
+                    row["child_extension_issues"] = child_issues
         if detail:
             row.update(
                 bindings=current.bindings if current else {},
@@ -339,8 +755,7 @@ def list_plugins(config_dir: Path, args: argparse.Namespace, cwd: Path | None, *
             manifest = current.manifest if current and current.installation == target else None
             if manifest is None:
                 try:
-                    _, files = PluginStore(config_dir).read_verified_tree(target.tree_sha256)
-                    manifest = parse_package_manifest(files)
+                    manifest = installed_manifest(config_dir, target)
                 except PluginError, OSError, ValueError:
                     manifest = None
             if manifest:
@@ -373,6 +788,8 @@ def list_plugins(config_dir: Path, args: argparse.Namespace, cwd: Path | None, *
             "state_revision": state.revision,
             "plugins": rows,
             **project,
+            **({"agent_blockers": blockers} if blockers else {}),
+            **({"tool_conflicts": conflicts} if conflicts else {}),
             "diagnostics": [d.to_dict() for d in diagnostics],
         },
         entries,
@@ -483,6 +900,9 @@ class Preview:
     payload: dict[str, Any]
     handle: str = field(default_factory=lambda: secrets.token_urlsafe(24))
     expires: float = field(default_factory=lambda: time.monotonic() + 300)
+    check_agents: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    reauthorization: dict[str, tuple[str, list[str], list[str]]] = field(default_factory=dict)
+    provider_overrides: dict[str, tuple[list[str], list[str]]] = field(default_factory=dict)
 
     @property
     def purpose(self) -> str:
@@ -496,14 +916,32 @@ class Preview:
         if time.monotonic() >= self.expires:
             raise PluginError("Preview expired. Preview again.", code="expired_preview")
         if isinstance(self.operation, PlanDocument):
-            receipt = await asyncio.to_thread(apply_plan, config_dir, self.operation, confirm_digest=self.digest)
-            return {"receipt": receipt.to_dict()}
+            plan = self.operation
+
+            def commit() -> dict[str, Any]:
+                from chrys.service.profiles.agents.serializer import profile_directory_lock
+
+                # A profile editor can change tool aliases while the confirmation is open.
+                lock = profile_directory_lock(config_dir / "agents") if self.check_agents else contextlib.nullcontext()
+                with lock:
+                    if self.check_agents:
+                        self.check_agents()
+                    return apply_plan(config_dir, plan, confirm_digest=self.digest).to_dict()
+
+            return {"receipt": await asyncio.to_thread(commit)}
         from chrys.orchestration.plugin_test import run_test
 
         return await run_test(config_dir, self.cwd, *self.operation, self.digest)
 
 
-def preview_command(config_dir: Path, cwd: Path, argv: list[str]) -> Preview | dict[str, Any]:
+def preview_command(
+    config_dir: Path,
+    cwd: Path,
+    argv: list[str],
+    *,
+    agent: tuple[str, str] | None = None,
+    context: ToolContext | None = None,
+) -> Preview | dict[str, Any]:
     """Preview a command in a host-selected session. Never take paths to a plan or trust argv confirmation."""
     args = build_parser(_SessionParser).parse_args(default_to_list(argv))
     if any(vars(args).get(k) is not None for k in ("workdir", "workspace", "scope_id", "confirm", "out")):
@@ -520,7 +958,7 @@ def preview_command(config_dir: Path, cwd: Path, argv: list[str]) -> Preview | d
             if receipt is None:
                 raise PluginError("Receipt not found.", code="receipt_not_found")
             return receipt.to_dict()
-        return list_plugins(config_dir, args, target).data
+        return list_plugins(config_dir, args, target, agent=agent, context=context).data
     if cmd == "test":
         from chrys.orchestration.plugin_test import preview_test
 

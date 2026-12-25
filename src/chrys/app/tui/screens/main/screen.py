@@ -221,7 +221,6 @@ logger = logging.getLogger(__name__)
 type StartupRestore = Literal["restored", "declined", "failed"] | Error
 """Startup restore result; ``declined`` means the user chose no folder for a session whose folder is gone."""
 
-_PLUGIN_TITLE = msg("tui.plugins.title", fallback="Plugins")
 _PLUGIN_APPLY = msg("tui.plugins.apply", fallback="Apply plugin changes?")
 _PLUGIN_TEST = msg("tui.plugins.test", fallback="Run this plugin test once?")
 _BYPASS_STARTUP_WARNING = msg(
@@ -998,9 +997,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
 
         from rich.text import Text
 
+        from chrys.app.parsing import default_to_list
+        from chrys.app.plugin_extensions import planned_bindings
         from chrys.app.plugin_management import Preview, preview_command
         from chrys.app.plugin_summary import PluginSummary
         from chrys.app.tui.screens.dialogs.confirm import SESSION_IN_USE_OK, NoticeDialog
+        from chrys.app.tui.screens.dialogs.plugins import PLUGIN_TITLE, PluginManager
         from chrys.foundation.i18n.formatting import sanitize_legacy_block
         from chrys.foundation.platform.command_line import split_windows_command_line
         from chrys.service.plugins.plan import PlanDocument
@@ -1009,19 +1011,41 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         config = platform.config_dir
         cwd = Path(self._workspace_cwd())
         render = partial(render_str, self._language_localizer())
+        registry = self._services.agent_registry
+        agent = None
         try:
             argv = split_windows_command_line(arg) if platform.is_windows else shlex.split(arg)
+            argv = default_to_list(argv)
             plan = None
-            result = await asyncio.to_thread(preview_command, config, cwd, argv)
+            restored = None
+            defaults = None
+            if argv[0] == "list":
+                agent = registry.get(self._config_actions.resolve_profile_name()) if registry else None
+                preview_list = partial(
+                    preview_command,
+                    config,
+                    cwd,
+                    agent=(agent.name, agent.id) if agent else ("", ""),
+                    context=self._config_actions.plugin_tool_context(),
+                )
+                result = await asyncio.to_thread(preview_list, argv)
+                if argv == ["list"]:
+                    global_result = await asyncio.to_thread(preview_list, ["list", "--scope", "user"])
+                    if isinstance(global_result, dict):
+                        defaults = global_result
+            else:
+                result = await asyncio.to_thread(preview_command, config, cwd, argv)
             if isinstance(result, Preview):
-                if self.app.screen is not self or Path(self._workspace_cwd()) != cwd:
-                    return
                 if isinstance(result.operation, PlanDocument):
                     plan = result.operation
+                    _, restored_view = await asyncio.to_thread(planned_bindings, config, plan)
+                    restored = restored_view.plugins[0] if restored_view else None
+                if self.app.screen is not self or Path(self._workspace_cwd()) != cwd:
+                    return
                 accepted = await self.app.push_screen_wait(
                     NoticeDialog(
                         title=_PLUGIN_TEST.bind() if result.purpose == "test" else _PLUGIN_APPLY.bind(),
-                        message=PluginSummary(render).preview(result),
+                        message=PluginSummary(render).preview(result, restored=restored),
                         message_align="left",
                         default_cancel=True,
                         locale_controller=self._locale_controller,
@@ -1030,13 +1054,43 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 if not accepted or Path(self._workspace_cwd()) != cwd:
                     return
                 result = await result.confirm(config)
-            body = PluginSummary(render).result(result, cwd, plan)
+
+            def shortcut_route(alias: str) -> str:
+                shortcut = self._suggestions.resolve_typed_name("/" + alias).shortcut
+                return shortcut.plugin_pin.component_ref.qualified_route if shortcut and shortcut.plugin_pin else ""
+
+            if "plugins" in result:
+                if self.app.screen is not self or Path(self._workspace_cwd()) != cwd:
+                    return
+                editable = bool(
+                    agent
+                    and agent.id
+                    and not agent.sub_agent_only
+                    and agent.acp is None
+                    and registry
+                    and agent.name not in registry.managed
+                )
+                selected = await self.app.push_screen_wait(
+                    PluginManager(result, cwd, render, shortcut_route, editable=editable, defaults=defaults)
+                )
+                if selected is None or self.app.screen is not self or Path(self._workspace_cwd()) != cwd:
+                    return
+                if (
+                    editable
+                    and agent
+                    and registry
+                    and self._config_actions.resolve_profile_name() == agent.name
+                    and registry.get_native_profile(agent.name, agent.id) is agent
+                ):
+                    self._config_actions.open_agent_config_tab("plugins", plugin_id=selected)
+                return
+            body = PluginSummary(render).result(result, cwd, plan, restored=restored)
         except Exception as exc:
             body = Text(sanitize_legacy_block(str(exc)))
         if self.app.screen is self:
             self.app.push_screen(
                 NoticeDialog(
-                    title=_PLUGIN_TITLE.bind(),
+                    title=PLUGIN_TITLE.bind(),
                     message=body,
                     message_align="left",
                     confirm_label=SESSION_IN_USE_OK.bind(),
@@ -3271,6 +3325,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
 
     def _open_agent_config_tab(self, tab: str) -> None:
         """Open the agent configuration modal at a specific tab."""
+        if tab == "plugins":
+            registry = self._services.agent_registry
+            name = self._config_actions.resolve_profile_name()
+            if not registry or not registry.get_native_profile(name, ""):
+                self._open_plugins("")
+                return
         self._config_actions.open_agent_config_tab(tab)
 
     @on(ChatPanel.TitleClicked)

@@ -3148,6 +3148,317 @@ msgstr "浏览"
 msgid "tui.agent_config.path_entry.workspace_relative"
 msgstr "相对路径"
 
+#. English: Enable this extension for this agent?
+#. chrys-meta={"fingerprint":"c490d70061e047a64fc313a92fb4c0afe665360fb483d978fbae7901d1ff7934","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.attach"
+msgstr "为此智能体启用扩展？"
+
+#. English: Plugin blocked
+#. chrys-meta={"fingerprint":"462ca40a735a84167dd4a0da1ecbeeec221fea192cf9ad297f7ce4764e5f0674","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.blocked"
+msgstr "插件已被阻止"
+
+#. English: Detach the plugin bindings for {agent} before renaming, deleting,
+#. changing its role or removing a bound sub-agent. Other agents may lose
+#. access too. {plugins}
+#. chrys-meta={"fingerprint":"75e8e2022830ccac1954224dde09dce88e8b932b95a1ad77f6ed44ae6f5de933","multiline":true,"placeholders":["agent","plugins"]}
+#: src/chrys/app/tui/screens/agents/config.py
+msgid "tui.agent_config.plugins.bound"
+msgstr ""
+"请先解除 {agent} 的以下插件绑定，再改名、删除、更改角色或移除已绑定的子智能体，以免其他智能体也无法使用插件。\n"
+"{plugins}"
+
+#. English: Remove the inactive extension from this agent?
+#. chrys-meta={"fingerprint":"81efa59867fd5eee4e3bb1187edb3f2820bc49904c1082ca09dd00a04ef28493","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.cleanup"
+msgstr "移除此智能体的失效扩展？"
+
+#. English: Plugin damaged
+#. chrys-meta={"fingerprint":"a9339c22f37bf4cc62948c89dbf7d45ce2b8844413415a84d1a6311f08ea169b","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.damaged"
+msgstr "插件已损坏"
+
+#. English: Default off
+#. chrys-meta={"fingerprint":"1ed4ec94d65aa73d74cb2cb3acec06095d5f182db5b1fc5fd402bb46b48447bb","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.default_off"
+msgstr "全局未启用"
+
+#. English: Default on
+#. chrys-meta={"fingerprint":"334f31a6f0b8bf1ffab1a21e6e212b632628a6c7e4801b427934a4e4416760f6","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.default_on"
+msgstr "全局已启用"
+
+#. English: Disable this extension for this agent?
+#. chrys-meta={"fingerprint":"2d00009fb4f71fda53f56c241d287c22c6d7244462b9b3b412b4fb69b9844a2a","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.detach"
+msgstr "为此智能体停用扩展？"
+
+#. English: Current directory
+#. chrys-meta={"fingerprint":"3f64fbd1c85d6e17fa20a31efd884aa1c1ad82e5bb15b96151d3eb6613afe562","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.directory"
+msgstr "当前目录"
+
+#. English: Disable
+#. chrys-meta={"fingerprint":"b92f2788548850e57a25041b4c2164c5b78be0533a802e8e615569244ade8f30","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.disable"
+msgstr "停用"
+
+#. English: Plugin disabled. Run {command} to enable it first.
+#. chrys-meta={"fingerprint":"5b29a81704e7039170ae1512bf644fa2da3c7b1ad9f8d91d01dc51e2903e82f7","multiline":false,"placeholders":["command"]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.disabled"
+msgstr "插件已停用。请先运行 {command}。"
+
+#. English: Plugin disabled. First attach the extension with {attach}, then run
+#. {enable}.
+#. chrys-meta={"fingerprint":"bb49545b03b882d0f94818947d3c1c133591c7abc780d5287b19bd13f08d1ea9","multiline":false,"placeholders":["attach","enable"]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.disabled_empty"
+msgstr "插件已停用。先运行 {attach} 绑定扩展，再运行 {enable} 启用插件。"
+
+#. English: No installed plugins here provide extensions. Use /plugins to view
+#. installed plugins.
+#. chrys-meta={"fingerprint":"73e8670246ff137b1071daf6d10f668f424d0ff60bdeb88591f297b2f27937a8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.empty"
+msgstr "这里没有提供扩展的插件。输入 /plugins 查看已安装的插件。"
+
+#. English: Enable
+#. chrys-meta={"fingerprint":"a90a03b01e5e335effcdd4435035b638db7756a7a36489d8a5d87ed9ebbc82f4","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.enable"
+msgstr "启用"
+
+#. English: Could not change the plugin extension
+#. chrys-meta={"fingerprint":"daab13d06f095a7775d9da17c28e1af26a807692fbab0753fd080ad404eeb010","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.failed"
+msgstr "无法更改插件扩展"
+
+#. English: Global defaults
+#. chrys-meta={"fingerprint":"34a5c1e3ea204e924b716925e18f42b64822c8b8e5a5077dc3d9aee27474fd05","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.global"
+msgstr "全局默认"
+
+#. English: Global changes may require reauthorization in directories with
+#. their own settings.
+#. chrys-meta={"fingerprint":"3873981ec6f6157320a369c818dcef9866587999f79833b403bcdd2c2c064605","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.global_hint"
+msgstr "修改全局设置后，单独配置过的目录可能需要重新授权。"
+
+#. English: Disable globally
+#. chrys-meta={"fingerprint":"fb15bec65e75319b097fca01017d41fd0167112f99dacedb538f7328476e2442","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.global_off"
+msgstr "全局停用"
+
+#. English: Enable globally
+#. chrys-meta={"fingerprint":"7459c23009d73027742d13d32bbfee0d3a5ddd37d3b8a602d496757e8ed429e7","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.global_on"
+msgstr "全局启用"
+
+#. English: Disable here
+#. chrys-meta={"fingerprint":"70899dd5e6e17a99d715144965642a6322c9e77366a6bf134df093fd32df5952","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.here_off"
+msgstr "仅在本目录停用"
+
+#. English: Enable here
+#. chrys-meta={"fingerprint":"fe879d9f05920fbe21bf3e972ba1776efbfd83e87da6d67bd8b433bc7c4a3872","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.here_on"
+msgstr "仅在本目录启用"
+
+#. English: Off in this directory
+#. chrys-meta={"fingerprint":"e3047f2c5fb42ddd0878405ea49c0be6448bfb1c14ac19b89b3730db553c486f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.hidden"
+msgstr "本目录已停用"
+
+#. English: Disable the global extension only in this directory?
+#. chrys-meta={"fingerprint":"29960caa6a811b97f5d6563034196e9234cc7d82da319cac9a36e7bbfdb6a8ca","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.hide"
+msgstr "仅在此目录停用全局扩展？"
+
+#. English: Saved but inactive
+#. chrys-meta={"fingerprint":"63f69c24a7ac847f6f98d910d17bf79c21101fb7809e86a6c24b0ff67e67c5fd","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.inactive"
+msgstr "已保存，未生效"
+
+#. English: Enabled by global default
+#. chrys-meta={"fingerprint":"e56f510b48eacaedd6549b717724b4fa4b5a3f841c3cf669b7ef187c226282bd","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.inherited"
+msgstr "已启用（跟随全局）"
+
+#. English: Restore the file or correct the directory input. If the global
+#. value is valid, use {command} with the input name to resume inheritance.
+#. chrys-meta={"fingerprint":"5dad866c2252488c9de86ace2b2b95881f7d24f9ab8892f5e3437ea9349bd073","multiline":false,"placeholders":["command"]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.inherited_input"
+msgstr "请恢复文件或修正目录输入。若全局输入仍有效，请运行 {command} 并在末尾加上输入名，以恢复继承。"
+
+#. English: Checking installed plugins…
+#. chrys-meta={"fingerprint":"b6aa5289eb262a369834a790cb5d68ddc7bebc984d1bc748da097ed86ff65341","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.loading"
+msgstr "正在检查已安装的插件…"
+
+#. English: Enabled in this directory
+#. chrys-meta={"fingerprint":"6971b378b5361f9423f06166dd24e66a3b5ac9c951063b3530e23fe4e5b0d51e","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.local_on"
+msgstr "本目录已启用"
+
+#. English: Enable the plugin or its extension under global defaults first.
+#. chrys-meta={"fingerprint":"58cbd75605b2be1b6b43f5cdf6d1f1ac8b6eca9c92abd2a830338fa29c083b88","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.needs_global"
+msgstr "请先在全局默认中启用此扩展，或在命令行启用全局插件。"
+
+#. English: Off
+#. chrys-meta={"fingerprint":"47b5cc9919b18a330b1f5973edf0ae7bdb82c4f73839fddff4a2f8fe768ca25e","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.off"
+msgstr "未启用"
+
+#. English: {label} is offline. Restore the original directory to detach one
+#. binding, or preview {command} to remove the entire local record of this
+#. plugin for that directory.
+#. chrys-meta={"fingerprint":"c87948e3a83461aed44999470489683902731d4e66aa9b945861b323764f09a3","multiline":false,"placeholders":["command","label"]}
+#: src/chrys/app/tui/screens/agents/config.py
+msgid "tui.agent_config.plugins.offline"
+msgstr "{label} 已离线。恢复原目录后可单独解除绑定。也可以运行 {command} 预览卸载操作，确认后会移除该插件在此目录的全部本地记录。"
+
+#. English: Enabled
+#. chrys-meta={"fingerprint":"f196d816dd57e90125ecd5e1dc07615f267b4af551bc98849b554c4e9f1cbb52","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.on"
+msgstr "已启用"
+
+#. English: Another editor replaced {agent}. Reopen agent settings before
+#. making changes.
+#. chrys-meta={"fingerprint":"5431d9fe6f17cd26c1dc6f1acb0dcd4907be08383888c52552ae5d10d0c74872","multiline":false,"placeholders":["agent"]}
+#: src/chrys/app/tui/screens/agents/config.py
+msgid "tui.agent_config.plugins.profile_changed"
+msgstr "其他窗口已更换智能体 {agent} 的配置。请重新打开智能体设置后再修改。"
+
+#. English: Reauthorize
+#. chrys-meta={"fingerprint":"958c320296381fd117d8e7b89f31a7cc16e3cd082a5e58327742bb776ef6e4a1","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.reconfirm"
+msgstr "重新授权"
+
+#. English: Authorize this plugin again for the current directory?
+#. chrys-meta={"fingerprint":"d312825eaab376caf1de38be36c78382b5624e47cdc71b11fa0c1f299914b1a3","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.reconfirm_title"
+msgstr "为当前目录重新授权整个插件？"
+
+#. English: Remove
+#. chrys-meta={"fingerprint":"5ab83d83e77d1fd96ebcc0b0ecc9ce26afa1a54d844f2763f4d3e8f8a8903075","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.remove"
+msgstr "移除"
+
+#. English: Use the global default in this directory?
+#. chrys-meta={"fingerprint":"c83bfa5d70ded761ec89c49802fc0110915aeaf60f023347d117f59465ff8978","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.restore"
+msgstr "在此目录恢复全局默认？"
+
+#. English: Use default
+#. chrys-meta={"fingerprint":"723669744499a11c84631d48318790b0d21774151cd01241e11d545238cd11a7","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.resume"
+msgstr "跟随全局"
+
+#. English: Confirm to save immediately. Close F2 to reload.
+#. chrys-meta={"fingerprint":"d0e66a213f8b10cb9b58e327543e7e4c3cc1a6f449cd4aae133124518ff5fecd","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.save_hint"
+msgstr "确认后立即保存，关闭 F2 后生效。"
+
+#. English: Save this agent before managing its plugin extensions.
+#. chrys-meta={"fingerprint":"905940c10418cc82e8e2911418f39deca4da79faafd7c347b9f850ddcd77fc5d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.saved"
+msgstr "请先保存智能体，再管理插件扩展。"
+
+#. English: Edit this version under global defaults.
+#. chrys-meta={"fingerprint":"2293649990451464475daac1cef952044a835e1e740c54114be470cb1875cee4","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.shadowed"
+msgstr "请在全局默认中管理此版本。"
+
+#. English: Another binding still needs this input. Restore the file, or run
+#. {command} to disable the plugin for all agents in this scope before removing
+#. bindings.
+#. chrys-meta={"fingerprint":"ece8f4a684170a7e01ceb3305b3c883a2ef1f08632ef4f78cec743946058dced","multiline":false,"placeholders":["command"]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.shared_input"
+msgstr "其他绑定仍需此文件。请恢复文件，或先运行 {command} 为该范围内的所有智能体停用插件，再逐项移除绑定。"
+
+#. English: The global plugin source changed. Review {command} to clear all
+#. settings and bindings for this plugin in this directory and resume global
+#. defaults.
+#. chrys-meta={"fingerprint":"1b0b91cc53d0020ad26bb912febf46484edb1a74feb98e8bff5a5e97c3a961be","multiline":false,"placeholders":["command"]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.source_changed"
+msgstr "全局插件的来源已更改。运行 {command} 可预览清理操作。确认后会移除此插件在当前目录的所有设置和绑定，恢复全局默认值。"
+
+#. English: Installed in this directory
+#. chrys-meta={"fingerprint":"175df90b677abc3068590036630eab5283c4e8f9d178c5b8da3c76fd9262bc84","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.source_local"
+msgstr "在此目录安装"
+
+#. English: Installed globally
+#. chrys-meta={"fingerprint":"75cab6a5ef99a0a8941693dd1edfc2532d7ada544988f3bd3df3d5e9b8e22e67","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.source_user"
+msgstr "全局安装"
+
+#. English: Extension no longer available
+#. chrys-meta={"fingerprint":"b2e647750bd3cc716d3b4bff85768d233b4be50ae94a5b50aedcc0dc212ed540","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.stale"
+msgstr "扩展已失效"
+
+#. English: This global binding is no longer valid. Choose Remove next to the
+#. extension before enabling it again.
+#. chrys-meta={"fingerprint":"da087a1dff99646e15534c49ae84388292b1ac0f3539f2ea586236ff05eb9363","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.stale_global"
+msgstr "全局绑定已失效。请先点击“移除”清除旧的全局绑定，再重新启用。"
+
+#. English: This agent only runs as a sub-agent. Use {command} plugin configure
+#. to manage its extensions.
+#. chrys-meta={"fingerprint":"561347b3be6b0b9e8493fa6de8b3f3f3fc828e21c263c55de43968518566c8ca","multiline":false,"placeholders":["command"]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.sub_agent"
+msgstr "该智能体仅作为子智能体运行。请用 {command} plugin configure 管理它的扩展。"
+
+#. English: Plugin Extensions · {agent}
+#. chrys-meta={"fingerprint":"5ad08e631048c3f929f836e976df0e3d8ce0307eff9d1e082472c56edb6265b1","multiline":false,"placeholders":["agent"]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.agent_config.plugins.title"
+msgstr "插件扩展 · {agent}"
+
 #. English: {name} (modified)
 #. chrys-meta={"fingerprint":"414a9f72268e89f78261e39e01351bf0067b2a85f79c9642334938229b55accf","multiline":false,"placeholders":["name"]}
 #: src/chrys/app/tui/screens/agents/config.py
@@ -3486,6 +3797,12 @@ msgstr "MCP"
 msgid "tui.agent_config.tab.memory"
 msgstr "记忆"
 
+#. English: Plugins
+#. chrys-meta={"fingerprint":"aa084dee0e997c4fdd32b398d9102b41f752c61b573484f93b61c740175b48a0","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/config.py
+msgid "tui.agent_config.tab.plugins"
+msgstr "插件"
+
 #. English: Skills
 #. chrys-meta={"fingerprint":"668b020a24aa380b78a6dd8481470ccf4b24e5a7665d6f3e72725b1d180b3437","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/config.py
@@ -3589,18 +3906,19 @@ msgstr "未安装：智能体启动时不会包含它"
 msgid "tui.agent_config.tools.extension_skipped"
 msgstr "已跳过 {problem}"
 
-#. English: Extensions
-#. chrys-meta={"fingerprint":"0370d6fd45a81ff08705c04c324d7bab6b5c8cac84703cb57f52b74c81db3dbc","multiline":false,"placeholders":[]}
+#. English: Local Tool Extensions
+#. chrys-meta={"fingerprint":"59aafcd30ee4ed55b2cbbfda7d020e8c7fc7f6ea77c6734188ff3d91f8652c38","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/tools.py
 msgid "tui.agent_config.tools.extensions"
-msgstr "扩展"
+msgstr "本地扩展工具"
 
-#. English: Python extensions installed for {app}. They run inside {app} with
-#. your permissions: install only extensions you trust
-#. chrys-meta={"fingerprint":"5f3c7d99acb98c8d34937b36efe3bbb668375df6f499d3781a122dd1717aa464","multiline":false,"placeholders":["app"]}
+#. English: Local Python files and packages run inside {app} with your
+#. permissions. Only enable extensions you trust. Choose extensions for this
+#. agent, then save.
+#. chrys-meta={"fingerprint":"5e929c8925f0d7e9fa2b3e86040e418df63c45fbd9c777c9502381f0b0b094cb","multiline":false,"placeholders":["app"]}
 #: src/chrys/app/tui/screens/agents/panels/tools.py
 msgid "tui.agent_config.tools.extensions_description"
-msgstr "为 {app} 安装的 Python 扩展。它们在 {app} 内以你的权限运行：只安装你信任的扩展"
+msgstr "勾选需要的本地 Python 扩展并保存。扩展在 {app} 内以你的权限运行，请只启用可信来源。"
 
 #. English: Installed extensions cannot be listed
 #. chrys-meta={"fingerprint":"b010db5a13ac51eb01c1fd075f3e4bf9abbb42d9b28247bf88d79e7bc4742417","multiline":false,"placeholders":[]}
@@ -3638,12 +3956,12 @@ msgstr "在文件系统中创建和编辑文件"
 msgid "tui.agent_config.tools.finding_extensions"
 msgstr "正在查找已安装的扩展…"
 
-#. English: No extensions installed. The Python extensions guide (F8) shows how
-#. to write or install one
-#. chrys-meta={"fingerprint":"688ff08e10c5ad4ce99f7ae61c5a49a121dd818531eca8dea9a57c2e3f718e7f","multiline":false,"placeholders":[]}
+#. English: No local tool extensions installed. Press F8 for the Python
+#. extensions guide.
+#. chrys-meta={"fingerprint":"89934a96e30d6046d1db84c22a13024d35d842ed9aa16a99bb209e7b0562ec83","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/tools.py
 msgid "tui.agent_config.tools.no_extensions"
-msgstr "尚未安装扩展。Python 扩展指南（F8）介绍如何编写或安装扩展"
+msgstr "尚未安装本地扩展工具。按 F8 查看 Python 扩展指南。"
 
 #. English: File search
 #. chrys-meta={"fingerprint":"0679fe2ae5bf35ce2a964e8ecb0990ff3acef5402722eae73cf86c98fb32cc8e","multiline":false,"placeholders":[]}
@@ -6388,6 +6706,12 @@ msgstr "打开 MCP 服务器设置"
 msgid "tui.commands.agents_target.memory"
 msgstr "打开记忆设置"
 
+#. English: Manage plugin extensions
+#. chrys-meta={"fingerprint":"e1644f4a15881b6d32296dcd0b370090b9774438a8eefa2a630158f3a00ed30a","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/commands.py
+msgid "tui.commands.agents_target.plugins"
+msgstr "管理插件扩展"
+
 #. English: Open Skills settings
 #. chrys-meta={"fingerprint":"d3987bea31de66e644edd6c192bc939a62142e9dee3cb8b21d0585b4aa203ebf","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/commands.py
@@ -6509,11 +6833,11 @@ msgstr "配置模型提供商和设置"
 msgid "tui.commands.description.new"
 msgstr "开始新会话"
 
-#. English: Inspect plugins, preview changes and run confirmed tests
-#. chrys-meta={"fingerprint":"c00b9068e1c153156b635b28f26e604aee68def6e19df7a2fcf20b7bc1719947","multiline":false,"placeholders":[]}
+#. English: Manage plugins and extensions, preview changes and run tests
+#. chrys-meta={"fingerprint":"77adbd47709eb80057343fccc32478cd90e1813e667c2acbd811dd4fff27ed9d","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/commands.py
 msgid "tui.commands.description.plugins"
-msgstr "查看插件、预览变更并执行已确认的验证"
+msgstr "管理插件和扩展、预览变更并运行测试"
 
 #. English: Set or clear a custom session title
 #. chrys-meta={"fingerprint":"ce608ff632e8e9ccf20d24eb8c1f229e44e14e668a53fd4fa8f5e3619e937c61","multiline":false,"placeholders":[]}
@@ -9021,11 +9345,12 @@ msgstr "当前没有活动会话。"
 #. the main agent settings dialog.     With a target name, opens directly to
 #. that settings tab.      Targets:         basic        - Basic agent settings
 #. instructions - Edit system instructions         tools        - Configure
-#. available tools         sub-agents   - Manage sub-agent configurations
-#. skills       - Configure agent skills         mcp          - MCP server
-#. settings         memory       - Configure memory files and folders
-#. compaction   - Context compaction settings
-#. chrys-meta={"fingerprint":"4a7fa755b5290ff4c5230fbd8968207f7597e17696fe46dc615c11c6892e64c3","multiline":true,"placeholders":[]}
+#. available tools         plugins      - Manage plugin extensions
+#. sub-agents   - Manage sub-agent configurations         skills       -
+#. Configure agent skills         mcp          - MCP server settings
+#. memory       - Configure memory files and folders         compaction   -
+#. Context compaction settings
+#. chrys-meta={"fingerprint":"2f6dafd0f4706cb25c010574be9d084a9104686412344aa93c25c27b8e3a8b11","multiline":true,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/commands.py
 msgid "tui.man.agents.body"
 msgstr ""
@@ -9038,6 +9363,7 @@ msgstr ""
 "        basic        - 基本智能体设置\n"
 "        instructions - 编辑系统提示词\n"
 "        tools        - 配置可用工具\n"
+"        plugins      - 管理插件扩展\n"
 "        sub-agents   - 管理子智能体配置\n"
 "        skills       - 配置智能体 Skills\n"
 "        mcp          - MCP 服务器设置\n"
@@ -9412,15 +9738,16 @@ msgstr "此命令不接受其他选项。"
 msgid "tui.man.options.supports_subcommands"
 msgstr "此命令支持子命令。"
 
-#. English: Use /plugins to list plugins or /plugins show <id> for settings and
-#. bindings. Use /plugins install <source> --scope workdir for this folder or
-#. --scope user for all folders. Changes require confirmation. /plugins test
-#. <id> <component> asks separately before connecting to MCP or loading a
-#. workflow.
-#. chrys-meta={"fingerprint":"7fdbc6a555507858c13fb710b1dd07ca2acb88f772b7b50bc40a7c8ca7c2739f","multiline":false,"placeholders":[]}
+#. English: Open /plugins to see each plugin and its settings here and
+#. globally. Use Tab and Enter to view details or manage the current agent
+#. extensions in F2. Use /plugins show <id> for settings and bindings. Use
+#. /plugins install <source> --scope workdir for this folder or --scope user
+#. for all folders. Changes require confirmation. /plugins test <id>
+#. <component> asks separately before connecting to MCP or loading a workflow.
+#. chrys-meta={"fingerprint":"721e95a384418f4ff9ed537f7c649a168bd2a4ff21000ba1846679b49eff45f0","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/commands.py
 msgid "tui.man.plugins.body"
-msgstr "用 /plugins 列出插件，用 /plugins show <id> 查看设置和绑定。用 /plugins install <source> --scope workdir 为当前目录安装，或用 --scope user 全局安装。变更需确认。/plugins test <id> <component> 会在连接 MCP 或加载工作流前单独请求确认。"
+msgstr "输入 /plugins 查看插件在当前目录的状态和全局默认设置。用 Tab 选择操作，按 Enter 查看详情或在 F2 管理当前智能体的扩展。用 /plugins show <id> 查看设置和绑定。用 /plugins install <source> --scope workdir 为当前目录安装，或用 --scope user 全局安装。变更需确认。/plugins test <id> <component> 会在连接 MCP 或加载工作流前单独请求确认。"
 
 #. English: Read settings, agent profiles, model profiles, hooks, themes and
 #. prompt shortcuts from disk, reconnect MCP servers, then rebuild the current
@@ -11479,6 +11806,30 @@ msgstr "上一页"
 msgid "tui.plugins.active"
 msgstr "已启用"
 
+#. English: {agent} will start using {name}.
+#. chrys-meta={"fingerprint":"241e1ca0085d71929330eb1f5db0efc8d08bd7ac8658a833b66b15a3976a30fa","multiline":false,"placeholders":["agent","name"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.add_extension"
+msgstr "{agent} 将开始使用 {name}。"
+
+#. English: Can change the tool results the model receives.
+#. chrys-meta={"fingerprint":"088820b89c6dfdb22df59fa9e8192d8f027701587846268d116eb1899532721d","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.after_tool"
+msgstr "可以修改模型收到的工具结果。"
+
+#. English: Extensions for {agent}
+#. chrys-meta={"fingerprint":"63b2bf5ca04c1aeaa851be539fa049f6e7b9225bef1ea9af351b8f65cee20a6b","multiline":false,"placeholders":["agent"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.agent_extension"
+msgstr "{agent} 的扩展"
+
+#. English: All agents
+#. chrys-meta={"fingerprint":"246729704e99255699cd5c5349eb17c49d917a605ee4e57ec750019dc106d81b","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.all_agents"
+msgstr "所有智能体"
+
 #. English: Apply plugin changes?
 #. chrys-meta={"fingerprint":"d3a6e52081c400ae32fba505cab52ac7f3ca113c56e08da8f1a127b09cf512b9","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/screen.py
@@ -11491,6 +11842,12 @@ msgstr "应用插件变更？"
 msgid "tui.plugins.attachments"
 msgstr "挂载"
 
+#. English: Can block tool calls or change their arguments.
+#. chrys-meta={"fingerprint":"9da1e6a038a828c5544b7aff859129d32e579aa742f7bd9070ae288ba4037269","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.before_tool"
+msgstr "可以拦截工具调用或修改调用参数。"
+
 #. English: Blocked
 #. chrys-meta={"fingerprint":"9bfbf440a2a52b053cbb3d4154fb54a906344856fe36863889c1cbaaadb7ef76","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py
@@ -11502,6 +11859,18 @@ msgstr "不可用"
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.bound"
 msgstr "绑定组件"
+
+#. English: What the extension can do
+#. chrys-meta={"fingerprint":"95e0687cfb4a2bfe82f78cf9ee418597ed2f25d6c0c7e326f9daa448932b1c15","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.capabilities"
+msgstr "扩展能做什么"
+
+#. English: Close
+#. chrys-meta={"fingerprint":"b539b71b98c3530fcd17b6257d0bcdd95ec41dbd6ba78a0b8ad40de8ddc5103e","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/plugins.py
+msgid "tui.plugins.close"
+msgstr "关闭"
 
 #. English: Command
 #. chrys-meta={"fingerprint":"180cbf26608709f9462f7e642540ea644be7a0bb5a78f5cfcc24eaadd9ff1a62","multiline":false,"placeholders":[]}
@@ -11527,6 +11896,12 @@ msgstr "配置"
 msgid "tui.plugins.consumer"
 msgstr "使用方"
 
+#. English: Can add context to model requests.
+#. chrys-meta={"fingerprint":"416ea6f84b33a104cd555951e6a3342942a68cf147dea6877ef106ece111273b","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.context"
+msgstr "可以向模型补充上下文。"
+
 #. English: Damaged
 #. chrys-meta={"fingerprint":"8416cc86697237f71da15909b6dff41f5a16e01ee4738106a281c98502f78989","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py
@@ -11539,11 +11914,44 @@ msgstr "已损坏"
 msgid "tui.plugins.credentials"
 msgstr "凭据环境变量"
 
+#. English: Current directory
+#. chrys-meta={"fingerprint":"3f64fbd1c85d6e17fa20a31efd884aa1c1ad82e5bb15b96151d3eb6613afe562","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.current_directory"
+msgstr "当前目录"
+
+#. English: Global defaults
+#. chrys-meta={"fingerprint":"34a5c1e3ea204e924b716925e18f42b64822c8b8e5a5077dc3d9aee27474fd05","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.defaults"
+msgstr "全局默认"
+
+#. English: If the source or version changes, restore the pinned version from
+#. its original source or update the dependent plugins before running these
+#. commands.
+#. chrys-meta={"fingerprint":"48fc5757e687e50152c71c616502e8d986f6b6850d8d7d12df5957ab170fac20","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.dependent_pin"
+msgstr "若来源或版本发生变化，请先从原来源恢复依赖方指定的版本，或更新依赖它的插件，然后再执行以下命令。"
+
+#. English: Dependent plugins cannot run until you confirm their access again.
+#. Review these commands
+#. chrys-meta={"fingerprint":"24b127b1d10871300fe8641afa88e6a28d810e59fcf3460e9b9d93eab8bdcf85","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.dependents"
+msgstr "以下插件需要重新授权才能运行。请核对并执行对应命令"
+
 #. English: Dependencies
 #. chrys-meta={"fingerprint":"26d568bbdf2e107744e5bbf3f479ab13b7dd6dedf08986ebabc94efd778cf812","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.depends"
 msgstr "依赖组件"
+
+#. English: View details
+#. chrys-meta={"fingerprint":"1950c0de41637dcbff05344fbcda9acf35c93818faf0d8c1e648d81aa9477811","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.details_command"
+msgstr "查看详情"
 
 #. English: Disable
 #. chrys-meta={"fingerprint":"b92f2788548850e57a25041b4c2164c5b78be0533a802e8e615569244ade8f30","multiline":false,"placeholders":[]}
@@ -11557,11 +11965,11 @@ msgstr "停用"
 msgid "tui.plugins.done"
 msgstr "变更已保存"
 
-#. English: No plugins in this scope.
-#. chrys-meta={"fingerprint":"9baff80a3d21d322ca4a4f2e931f131d430ac9d909c9f7372c34decf50cd29ea","multiline":false,"placeholders":[]}
+#. English: No plugins installed.
+#. chrys-meta={"fingerprint":"3c11b6693ac39ac2e243239ed9f8e8db5c5b9535af64bfcc9e94c359ff6ddf69","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.empty"
-msgstr "此范围内暂无插件。"
+msgstr "尚未安装插件。"
 
 #. English: Enable
 #. chrys-meta={"fingerprint":"a90a03b01e5e335effcdd4435035b638db7756a7a36489d8a5d87ed9ebbc82f4","multiline":false,"placeholders":[]}
@@ -11587,11 +11995,29 @@ msgstr "服务地址"
 msgid "tui.plugins.extension"
 msgstr "在宿主进程中运行"
 
+#. English: {agent} will use {name} from global version {version}.
+#. chrys-meta={"fingerprint":"b03a9115c801a4e4e9cce0e67d3bec10d9bb0750a6d017e74344a943f1e8541d","multiline":false,"placeholders":["agent","name","version"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.fallback"
+msgstr "{agent} 将使用全局版 {name}（{version}）。"
+
+#. English: {state} (global default)
+#. chrys-meta={"fingerprint":"68a65450eafb40059fcd0e786dbdc7ee02606df81b408dc417c073b37e12c2f2","multiline":false,"placeholders":["state"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.follows"
+msgstr "{state}（跟随全局）"
+
 #. English: Current source
 #. chrys-meta={"fingerprint":"25361e447896c801870d1b59038c6fde69738c6161a1006ce89ff07b6dae3898","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.from"
 msgstr "当前来源"
+
+#. English: Applies to directories that use this agent's global defaults.
+#. chrys-meta={"fingerprint":"9b0ffc641d807d7f3ea5ca318a2c2740a779f20e75cf348e1a188b5c80cc0142","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.global_effect"
+msgstr "适用于沿用该智能体全局默认设置的目录。"
 
 #. English: All working directories
 #. chrys-meta={"fingerprint":"2b3c1b0da130053a5af347ea79d20606d8aed82475a2399d26ad3dcf8a1449a3","multiline":false,"placeholders":[]}
@@ -11605,11 +12031,30 @@ msgstr "全局"
 msgid "tui.plugins.grant"
 msgstr "授予权限（项）"
 
+#. English: Plugin help
+#. chrys-meta={"fingerprint":"d97c6e48bce86a18ca7da064baa9523b904838bbf65b9a6921b129cf83c266cb","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.help"
+msgstr "插件帮助"
+
 #. English: Hidden attachments
 #. chrys-meta={"fingerprint":"de28db277728e25b72ecaf2c52df694db7a27d6f66dbadae235ebbaf70be9957","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.hidden"
 msgstr "隐藏的挂载"
+
+#. English: {agent} will stop using {name} here. Global defaults stay
+#. unchanged.
+#. chrys-meta={"fingerprint":"666157a6d380f787672cf997e7553120ff74410f825f791b46cdd3219b598ec9","multiline":false,"placeholders":["agent","name"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.hide_extension"
+msgstr "{agent} 将在此目录停用 {name}，全局默认设置保持不变。"
+
+#. English: changes to chat history
+#. chrys-meta={"fingerprint":"7c6c82b0abb81b48e4a6b9452703c525c49a66da58a98ff161eb7033411fe3b8","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.history_change"
+msgstr "对话历史的变化"
 
 #. English: Hooks
 #. chrys-meta={"fingerprint":"bc590033958e925397df73037927d0966b3d6b872ec389277b25224deed0ebd3","multiline":false,"placeholders":[]}
@@ -11653,17 +12098,47 @@ msgstr "本目录安装"
 msgid "tui.plugins.interpreter"
 msgstr "解释器"
 
+#. English: Other changes to review
+#. chrys-meta={"fingerprint":"6b91a81bb29e0b3c200aa96de54d1efbf7ea84a36660fb29cd6e3a7ec9e4a7b3","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.issues"
+msgstr "还需留意"
+
 #. English: Takes effect on the next turn or reload.
 #. chrys-meta={"fingerprint":"8c0fb32fd1b410bf719c921e2c7bec8934eaa87803ae70eb0397a6f91118ef41","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.later"
 msgstr "下一轮对话或重新加载后生效。"
 
+#. English: Failed to load. Fix the extension and restart {app}.
+#. chrys-meta={"fingerprint":"eeb34840a27e4c5f1f373389101792f35a0fff8eda420bbe32bdad4e1d3e9ed8","multiline":false,"placeholders":["app"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.load_failed"
+msgstr "加载失败。请修复扩展并重启 {app}。"
+
 #. English: Workflow loaded
 #. chrys-meta={"fingerprint":"403c7f8c128b61df3202b7528ae0ae6411a107495169c2f235194a0efc1c3039","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.loaded"
 msgstr "工作流已加载"
+
+#. English: Only in this directory
+#. chrys-meta={"fingerprint":"2e871cbd254c07229679344926e00036b7503137825631e6084a3e1398bb5c39","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.local_effect"
+msgstr "仅此目录"
+
+#. English: Extensions in the installed directory version
+#. chrys-meta={"fingerprint":"1b3abacad2acfb5224779f70b3afc267365d4d33ee5fa3332496990f0ef3ec30","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.local_extensions"
+msgstr "目录版可用扩展"
+
+#. English: Manage extensions
+#. chrys-meta={"fingerprint":"b5c1edb764dc3bc52ca08ed6fed54189aa292f964b8eb6397b072c19f03cc311","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/plugins.py
+msgid "tui.plugins.manage_extensions"
+msgstr "管理扩展"
 
 #. English: This directory will block the global plugin.
 #. chrys-meta={"fingerprint":"9736eee0e0252b2570cbfc1a6189bede9d17b2a515d6e434995178cf0c22f644","multiline":false,"placeholders":[]}
@@ -11683,6 +12158,24 @@ msgstr "本目录已屏蔽"
 msgid "tui.plugins.model"
 msgstr "模型"
 
+#. English: model replies
+#. chrys-meta={"fingerprint":"1e6b2e4bdd6e0d0dcb12611b1c2d03eb3f742a51e8786f7dd2f0f88932c55ee3","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.model_reply"
+msgstr "模型回复"
+
+#. English: messages sent to the model
+#. chrys-meta={"fingerprint":"e33540fd312771666980ea5c6efdeeede05a60e4fce3b92d8bbf52919a836303","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.model_request"
+msgstr "发给模型的消息"
+
+#. English: These shortcuts need the extension to run — {commands}
+#. chrys-meta={"fingerprint":"a6ecc474d22841839edb443d9cbd6e5f25f462178e60064329388f632c446567","multiline":false,"placeholders":["commands"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.needs_tools"
+msgstr "快捷指令 {commands} 需要此扩展才能使用。"
+
 #. English: No changes are needed.
 #. chrys-meta={"fingerprint":"bba3b8541b72b25d3cb2eafc2a20ebaef56b9d53787ec1af3f650754bfdeb4cd","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py
@@ -11694,6 +12187,24 @@ msgstr "无需变更。"
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.nodes"
 msgstr "节点"
+
+#. English: Not enabled
+#. chrys-meta={"fingerprint":"b6569e287fe47e37b799f7e781e933308a27560c6c59a783d2ed5f72bb3ea482","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.off"
+msgstr "未启用"
+
+#. English: Enabled
+#. chrys-meta={"fingerprint":"f196d816dd57e90125ecd5e1dc07615f267b4af551bc98849b554c4e9f1cbb52","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.on"
+msgstr "已启用"
+
+#. English: Plugin
+#. chrys-meta={"fingerprint":"0b95e3f2f634068865d05bd278e3db7b1bc7ec9afebdf73180feac6e47f4f6d4","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.package"
+msgstr "插件包"
 
 #. English: Settings take effect when the plugin is enabled.
 #. chrys-meta={"fingerprint":"5bc7e9bb56e218a404b6a18f8f11edae8ddf047c48845f9c9088b5a055a9aae7","multiline":false,"placeholders":[]}
@@ -11707,11 +12218,25 @@ msgstr "设置将在启用插件后生效。"
 msgid "tui.plugins.preview_only"
 msgstr "仅供预览，未执行安装。"
 
+#. English: {agents} will be blocked in {directory}. Check that the local
+#. dependencies ({providers}) are enabled and compatible, then run {command}
+#. there if still blocked.
+#. chrys-meta={"fingerprint":"70e7ffd1b3f2889920bca2cbc8c1df00895542cb866bb16b51b624f44fe6aa40","multiline":false,"placeholders":["agents","command","directory","providers"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.provider_override"
+msgstr "{agents} 将无法在 {directory} 中运行。请先确认该目录的依赖插件（{providers}）已启用且版本兼容。若仍无法使用，请在该目录运行 {command}。"
+
 #. English: Available to other plugins
 #. chrys-meta={"fingerprint":"8ff314ba976a85dd21af60d52023ccd695d79827f4a3163d433035b9ccc35612","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.public"
 msgstr "可供其他插件使用"
+
+#. English: Description
+#. chrys-meta={"fingerprint":"f04d204610e91ef641e1477d30d0abdb231820a31d608fdb588d8c96dadfd45f","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.purpose"
+msgstr "功能简介"
 
 #. English: Read access
 #. chrys-meta={"fingerprint":"424cffb31806c8f93914d932c04f5a4239d94f73edaab8ec966e1abc2bb2778c","multiline":false,"placeholders":[]}
@@ -11719,17 +12244,126 @@ msgstr "可供其他插件使用"
 msgid "tui.plugins.read"
 msgstr "可读目录"
 
+#. English: Can read
+#. chrys-meta={"fingerprint":"a52681e2c053ccf79b56a20fdc02a1c664d255e8095b146b5a80bc68a982bdc6","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.read_events"
+msgstr "可以读取"
+
+#. English: {agents} will be blocked in {directory}. Choose Reauthorize there
+#. to restore access.
+#. chrys-meta={"fingerprint":"5406024df4b3ea49e61d2647e37c0c1a1e456aba8c85e33357cc845748ca982d","multiline":false,"placeholders":["agents","directory"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.reauthorize_agents"
+msgstr "{agents} 将无法在 {directory} 中运行。请在该目录选择“重新授权”以恢复使用。"
+
+#. English: Review the related components and configuration in Technical
+#. details before confirming.
+#. chrys-meta={"fingerprint":"20b2d7a5a906e327e3c40d7fc13db04589b0ee6668023a6af98a6364b46c1ab3","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.recheck"
+msgstr "确认前请在“技术明细”中核对相关组件和配置。"
+
+#. English: Global settings changed. Review plugin permissions for this
+#. directory.
+#. chrys-meta={"fingerprint":"79a6a7b72c1fd3a482b4fabc9bbe0d547549753904cc29074f31a2528ea3fabd","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.reconfirm_hint"
+msgstr "全局设置已更改，请重新确认此插件在当前目录的权限。"
+
+#. English: Review required
+#. chrys-meta={"fingerprint":"f4500325aebfccbc5c240d4d7ca041bbb773c78ec581114028a04485af6c0a69","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.reconfirm_needed"
+msgstr "待重新授权"
+
+#. English: {agents} will be blocked in {directory}. To restore access, enable
+#. the plugin globally, then choose Reauthorize in that directory.
+#. chrys-meta={"fingerprint":"b88384d047d60677d6e600e5d202d70c2630fae81d2f253218f1d462c24c6732","multiline":false,"placeholders":["agents","directory"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.reenable_agents"
+msgstr "{agents} 将无法在 {directory} 中运行。请先全局启用该插件，再在该目录选择“重新授权”。"
+
 #. English: Remove
 #. chrys-meta={"fingerprint":"5ab83d83e77d1fd96ebcc0b0ecc9ce26afa1a54d844f2763f4d3e8f8a8903075","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.remove"
 msgstr "移除"
 
+#. English: Remove the inactive entry for {name} from {agent}.
+#. chrys-meta={"fingerprint":"6c038f14b411d1f06a885719d12e4db7a1be60ae99906f5cb649a385b22bb217","multiline":false,"placeholders":["agent","name"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.remove_extension"
+msgstr "从 {agent} 中清理 {name} 的失效记录。"
+
+#. English: Remove invalid bindings for {agents} in {directory} ({bindings}).
+#. If Remove is unavailable, reauthorize the plugin in that directory first.
+#. chrys-meta={"fingerprint":"3cce593222a9b892a5706a9b0050428f1f7db565c87e596f3a0f291370c07b91","multiline":false,"placeholders":["agents","bindings","directory"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.removed_bindings"
+msgstr "请在 {directory} 中为 {agents} 移除失效绑定（{bindings}）。如果没有“移除”按钮，请先在该目录重新授权插件。"
+
+#. English: Capabilities this extension will stop providing
+#. chrys-meta={"fingerprint":"c8bc8f28a63ef9aaab3564a2df2780de8005f72f7684c4f8f430104ccb9b9e8c","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.removed_capabilities"
+msgstr "停用后将不再提供的能力"
+
 #. English: Replaces the installation or overrides in this directory.
 #. chrys-meta={"fingerprint":"fa7ccd37f9b70e2ccf5451275d45e21e18a049d58fcd3c13596a4aea73ff4045","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.replace"
 msgstr "将替换此目录的安装或覆盖设置。"
+
+#. English: Global features that will stop here
+#. chrys-meta={"fingerprint":"7007b50f0f9bac374dfc747c66c90d13d274fa4c131ed81314f49856a9ebd1f0","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.replaced"
+msgstr "此目录将停用的全局功能"
+
+#. English: Restart {app} to use this version.
+#. chrys-meta={"fingerprint":"b79ab9b01752c667e759bf911a5cb1e907e6de758bd77a134118e5993e6edcec","multiline":false,"placeholders":["app"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.restart"
+msgstr "重启 {app} 后即可使用此版本。"
+
+#. English: After restoring global defaults, these agents cannot run until you
+#. repair their plugin bindings
+#. chrys-meta={"fingerprint":"fd3d0d67ce358a0e16b4fbba565f9f262978713e8a23d3c59cfaf817ff18baab","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.restored_blocked"
+msgstr "恢复全局默认后，以下智能体将无法运行，需先修复其插件绑定"
+
+#. English: Other agents using this plugin here after confirmation
+#. chrys-meta={"fingerprint":"df3339e903644216e2caee501b84878b46ed09298988a1267f6b5b7fe68b63c4","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.restored_users"
+msgstr "确认后在此目录使用该插件的其他智能体"
+
+#. English: Global settings will take effect again. Review the restored
+#. permissions below.
+#. chrys-meta={"fingerprint":"4196af5e2a307f7d4b4bf504682c4b3a35359bc4d04ee9394dc9d31f7f1ded97","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.restoring"
+msgstr "此目录将重新采用全局设置。请核对下方恢复的权限。"
+
+#. English: {agent} will use the global setting for {name} again.
+#. chrys-meta={"fingerprint":"62a020ba83b40c0997b6f4a035048f5d4ddf82b0d57ad94e40a073872cb67ea5","multiline":false,"placeholders":["agent","name"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.resume_extension"
+msgstr "{agent} 将重新使用 {name} 的全局默认设置。"
+
+#. English: Back to summary
+#. chrys-meta={"fingerprint":"2e418d0bd073e164f4319956b13bc61f9d0cf8b29c67bd7b892372e512ee5db8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.plugins.review_back"
+msgstr "返回摘要"
+
+#. English: Technical details
+#. chrys-meta={"fingerprint":"127f6c2b9bad8e51d3fff90f4e6eede922b7de06cadb0ff4752c8ae2c9bc3861","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/panels/plugin_extensions.py
+msgid "tui.plugins.review_details"
+msgstr "技术明细"
 
 #. English: Revoked authorizations
 #. chrys-meta={"fingerprint":"ebdd8c321bed0bc22894fdb51afbc3cdb07adacb8c7c2a4648f4833d1ec4e656","multiline":false,"placeholders":[]}
@@ -11742,6 +12376,13 @@ msgstr "撤销权限（项）"
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.rollback"
 msgstr "回滚"
+
+#. English: Runs Python code inside {app} with your permissions. Only enable
+#. code you trust.
+#. chrys-meta={"fingerprint":"a8aa207a1f9a1a0d4213874721ca46932f886137c8fdf5c4e1cb6fd4d3217d6f","multiline":false,"placeholders":["app"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.run_as_you"
+msgstr "扩展会在 {app} 内以你的权限运行 Python 代码。请只启用可信来源。"
 
 #. English: Applies to
 #. chrys-meta={"fingerprint":"7d20829560373fb3d1d89f2ef4eef3654c3f15b284b0c53a912602e57a36a248","multiline":false,"placeholders":[]}
@@ -11761,11 +12402,37 @@ msgstr "在同一聊天中共用一个实例"
 msgid "tui.plugins.settings"
 msgstr "设置"
 
+#. English: Shortcut
+#. chrys-meta={"fingerprint":"41c43bafc8d52f84a53fb7d36106e48af7eb5cc04b23beb13841654bded05ae2","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.shortcut"
+msgstr "快捷指令"
+
 #. English: Source
 #. chrys-meta={"fingerprint":"8a23381b73255be7becb386ff5bf8b4846f3fcba4f6d5404413d16d72d5ed687","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.source"
 msgstr "来源"
+
+#. English: This agent is blocked. Remove invalid bindings first (check global
+#. defaults too) — {bindings}
+#. chrys-meta={"fingerprint":"ef0d2145541148e3f45b2cf66e486e09426b7dfee5d46a71432544371c92a9ee","multiline":false,"placeholders":["bindings"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.stale_bindings"
+msgstr "此智能体暂时无法运行。请先移除失效绑定，也请检查全局默认设置。涉及的绑定为 {bindings}"
+
+#. English: {agent} will stop using {name}. The plugin stays installed.
+#. chrys-meta={"fingerprint":"4e9fe5d5145870c687044cfabd919b3f605c3d162bf93f5de0b80177d7537c73","multiline":false,"placeholders":["agent","name"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.stop_extension"
+msgstr "{agent} 将停止使用 {name}，插件仍保留在本机。"
+
+#. English: This directory will use {local} instead of global version
+#. {previous}.
+#. chrys-meta={"fingerprint":"ae6295480926188a0a9eb070f462e060a8a36deec0c52abec38a3101fee7f750","multiline":false,"placeholders":["local","previous"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.switch_version"
+msgstr "此目录将从全局版 {previous} 切换到目录版 {local}。"
 
 #. English: Run this plugin test once?
 #. chrys-meta={"fingerprint":"a87d20f8c3e48eb5a14b72cf4071dd64861585b148062e8252be16eaf8bd53e2","multiline":false,"placeholders":[]}
@@ -11794,9 +12461,22 @@ msgstr "应用时间"
 
 #. English: Plugins
 #. chrys-meta={"fingerprint":"aa084dee0e997c4fdd32b398d9102b41f752c61b573484f93b61c740175b48a0","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/main/screen.py
+#: src/chrys/app/tui/screens/dialogs/plugins.py
 msgid "tui.plugins.title"
 msgstr "插件"
+
+#. English: Name already in use — {tools}. Rename or disable the conflicting
+#. tool or MCP server.
+#. chrys-meta={"fingerprint":"0929e85d7c17065871146e79972c064548c5f8d83027663e65f93d0c629ba9b6","multiline":false,"placeholders":["tools"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.tool_conflict"
+msgstr "名称已被占用（{tools}）。请重命名或停用冲突的工具或 MCP 服务。"
+
+#. English: tool calls and results
+#. chrys-meta={"fingerprint":"5d721d87372b485aee9654e37c824f5b40aebfbaeea75b1264985469200f09ab","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.tool_result"
+msgstr "工具调用及结果"
 
 #. English: Available tools
 #. chrys-meta={"fingerprint":"bd3b1e30a85e56b17bcac900a32efe71dff7fe515d45c4f36f5f93316380e2c1","multiline":false,"placeholders":[]}
@@ -11809,6 +12489,12 @@ msgstr "可用工具"
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.tracking"
 msgstr "跟踪分支或标签"
+
+#. English: Code and permissions
+#. chrys-meta={"fingerprint":"5fc9e27a9b4bd79376dcc17f5903b832f32929ba5c13d489613b00a0201fbcae","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.trust"
+msgstr "来源与权限"
 
 #. English: Unavailable
 #. chrys-meta={"fingerprint":"02a7b5f1aa8359bc94a15b22d5a8919c8cbcdfd03bd97ad78c3f62d3190c8d0d","multiline":false,"placeholders":[]}
@@ -11827,6 +12513,12 @@ msgstr "卸载"
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.update"
 msgstr "更新"
+
+#. English: your messages
+#. chrys-meta={"fingerprint":"6bd1b8f5251bb579a6f3912930f6259c019a8c9ff5f4eb15b43d299510c75aef","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.user_input"
+msgstr "你的输入"
 
 #. English: This extension can call the current model.
 #. chrys-meta={"fingerprint":"973b3037c29da91fbe89933368e8a84b27ad0192c13705e36a730543a7bae510","multiline":false,"placeholders":[]}

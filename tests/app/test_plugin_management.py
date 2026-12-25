@@ -6,18 +6,23 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from acp import RequestError
+from rich.console import Console
 
 from chrys.app.acp.server import ChrysAcpServer
 from chrys.app.cli import plugin
+from chrys.app.plugin_extensions import list_extension_mounts, preview_extension_mount
 from chrys.app.plugin_management import Preview, preview_command
 from chrys.app.plugin_summary import PluginSummary
 from chrys.foundation.platform import get_platform
+from chrys.service.plugins.bindings import native_consumers
 from chrys.service.plugins.errors import PluginError
+from chrys.service.plugins.plan import apply_plan, plan_install
 
 
 @pytest.fixture
@@ -117,8 +122,6 @@ def test_extension_preview_shows_model_permission_only_when_requested(uses_model
 
 
 def test_preview_names_only_agents_that_share_the_same_live_instance(tmp_path):
-    from chrys.service.plugins.plan import plan_install
-
     package = tmp_path / "kit"
     package.mkdir()
     (package / "agent.yaml").write_text("name: Review\ninstructions: Review.\n", encoding="utf-8")
@@ -168,6 +171,44 @@ bindings:
     assert "workflow/check → reviewer" in text
 
 
+def test_plugin_footer_reports_shared_diagnostics_once() -> None:
+    def listing(scope, *messages):
+        return {
+            "target_scope": scope,
+            "plugins": [{"plugin_id": "acme/kit"}],
+            "diagnostics": [{"message": msg} for msg in messages],
+        }
+
+    here = listing("workdir", "Invalid cache", "Directory issue")
+    defaults = listing("user", "Invalid cache", "Global issue")
+    footer = PluginSummary().list_footer(here, defaults, include_help=False).plain
+    assert footer.count("Invalid cache") == 1
+    assert "Directory issue" in footer and "Global issue" in footer
+
+
+def test_plugin_list_highlights_only_the_name_or_fallback_id(tmp_path):
+    fields = {
+        "version": "1.0.0",
+        "status": "active",
+        "active_roots": [],
+        "installed_version": None,
+        "settings_pending_enable": False,
+    }
+    rows = [
+        dict(fields, name="[Review]", plugin_id="acme/review"),
+        dict(fields, plugin_id="acme/tools"),
+    ]
+    text = PluginSummary().result({"target_scope": "user", "plugins": rows}, tmp_path)
+    console = Console()
+    for title in (" [Review] ", " acme/tools "):
+        start = text.plain.index(title)
+        assert text.get_style_at_offset(console, start).reverse
+        assert text.get_style_at_offset(console, start + len(title) - 1).reverse
+        assert not text.get_style_at_offset(console, start + len(title)).reverse
+    assert not text.get_style_at_offset(console, text.plain.index("acme/review")).reverse
+    assert not text.get_style_at_offset(console, text.plain.index("1.0.0")).reverse
+
+
 async def test_summary_separates_inherited_bindings_from_a_dormant_install(tmp_path):
     config = get_platform().config_dir
     package = tmp_path / "kit"
@@ -208,6 +249,7 @@ async def test_summary_separates_inherited_bindings_from_a_dormant_install(tmp_p
     assert isinstance(current, dict)
     detail = PluginSummary().result(current, tmp_path).plain
     assert "1.0.0" in detail and "2.0.0" in detail
+    assert "Source" in detail and "Settings" in detail
     (mount_id,) = current["bindings"]["mounts"]
     assert f"chat:Code  →  mcp/git  ·  {mount_id}" in detail
     assert "token=$KIT_TOKEN" in detail
@@ -315,3 +357,52 @@ def test_cli_dynamic_probe_requires_separate_confirmation(tmp_path, monkeypatch,
     assert plugin.main(["test", "acme/kit", "mcp/git", "--confirm", "pinned"]) == 0
     result = capsys.readouterr().out
     assert "Available tools" in result and "review" in result and "{" not in result
+
+
+async def test_shortcut_and_agent_extension_are_distinct_in_plugin_overview(tmp_path: Path) -> None:
+    package = tmp_path / "review"
+    package.mkdir()
+    (package / "icode.plugin.yaml").write_text(
+        """\
+plugin_api: 1
+id: acme/review
+name: Review
+version: 1.0.0
+components:
+  shortcut/check:
+    path: check.md
+    uses: [{ref: extension/checks, tools: [lint_check]}]
+  extension/checks:
+    path: checks.py
+    runtime: host
+    exports:
+      tools: [lint_check]
+      observers: [on_user_input, after_model]
+      after_tool_hooks: [fix]
+""",
+        encoding="utf-8",
+    )
+    (package / "check.md").write_text("---\ndescription: Review code\n---\nCheck it.", encoding="utf-8")
+    (package / "checks.py").write_text('raise SystemExit("do not import")', encoding="utf-8")
+    config = get_platform().config_dir
+    plan, source = plan_install(config, str(package), scope="workdir", primary_cwd=tmp_path)
+    apply_plan(config, plan, fetched_source=source, confirm_digest=plan.plan_digest)
+    agent_id = native_consumers()["chat:Code"]["profile"]
+
+    def overview() -> str:
+        data = preview_command(config, tmp_path, [], agent=("Code", agent_id))
+        assert isinstance(data, dict)
+        return PluginSummary().result(data, tmp_path).plain
+
+    text = overview()
+    assert "/check" in text and "Review code" in text and "Extensions for Code" in text
+    assert "Not enabled" in text and "/plugins show acme/review" in text
+    listing = list_extension_mounts(config, tmp_path, "workdir", "Code", agent_id)
+    row = listing.rows[0]
+    preview, restored = preview_extension_mount(config, tmp_path, listing, row)
+    summary = PluginSummary().extension_change(preview, row, "Code", restored).plain
+    assert "Code will start using Review" in summary and "/check" in summary and "lint_check" in summary
+    assert "your messages" in summary and "model replies" in summary and "change the tool results" in summary
+    assert "can call the current model" not in summary and "authorizations" not in summary
+    await preview.confirm(config)
+    assert "Enabled" in overview() and "Not enabled" not in overview()

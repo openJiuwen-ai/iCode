@@ -40,18 +40,18 @@ _CATEGORIES_DESCRIPTION = msg(
     fallback="Toggle categories to enable or disable",
 )
 
-_EXTENSIONS = msg("tui.agent_config.tools.extensions", fallback="Extensions")
+_EXTENSIONS = msg("tui.agent_config.tools.extensions", fallback="Local Tool Extensions")
 _EXTENSIONS_DESCRIPTION = msg(
     "tui.agent_config.tools.extensions_description",
     fallback=(
-        "Python extensions installed for {app}. They run inside {app} with your permissions: "
-        "install only extensions you trust"
+        "Local Python files and packages run inside {app} with your permissions. "
+        "Only enable extensions you trust. Choose extensions for this agent, then save."
     ),
 )
 _FINDING_EXTENSIONS = msg("tui.agent_config.tools.finding_extensions", fallback="Looking for installed extensions…")
 _NO_EXTENSIONS = msg(
     "tui.agent_config.tools.no_extensions",
-    fallback="No extensions installed. The Python extensions guide (F8) shows how to write or install one",
+    fallback="No local tool extensions installed. Press F8 for the Python extensions guide.",
 )
 _EXTENSIONS_UNREADABLE = msg(
     "tui.agent_config.tools.extensions_unreadable", fallback="Installed extensions cannot be listed"

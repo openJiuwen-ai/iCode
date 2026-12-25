@@ -63,11 +63,12 @@
 | `/approval [manual\|auto\|bypass]` | — | 切换审批模式，并保存为下次启动的默认模式。详见[配置审批模式](../guides/configuration/approval.md)。 | `manual`：需要审批的调用由用户确认。<br>`auto`：由审批裁判模型判断，无法确认安全时交由用户决定。<br>`bypass`：跳过工具调用审批。<br>省略参数：按空格键或 **Enter** 显示模式列表。 |
 | `/models` | — | 打开模型配置窗口。详见[配置模型](../guides/configuration/models.md)。 | — |
 | `/buddy [command]` | — | 管理 Buddy 伙伴。孵化前仅可用 `hatch`，孵化后可使用其余子命令。 | 省略参数：按空格键或 **Enter** 显示可用命令。<br>`hatch`：孵化新伙伴。<br>`info`：查看伙伴信息。<br>`pet`：与伙伴互动并生成回复。<br>`mute`：开启或关闭伙伴通知。<br>`name <new-name>`：将伙伴重命名为 `new-name`。 |
-| `/agents [target]` | `/agent`<br>`/config` | 打开智能体配置窗口。详见[配置智能体](../guides/configuration/agents.md#打开智能体配置窗口)。 | 省略参数：按空格键或 **Enter** 显示可用标签页。<br>`target`：直接打开指定标签页，可选 `basic`、`instructions`、`tools`、`sub-agents`、`skills`、`mcp`、`memory`、`compaction`。<br>参数别名：`subagents` 等同于 `sub-agents`，`skill` 等同于 `skills`。 |
+| `/agents [target]` | `/agent`<br>`/config` | 打开智能体配置窗口。详见[配置智能体](../guides/configuration/agents.md#打开智能体配置窗口)。 | 省略参数：按空格键或 **Enter** 显示可用标签页。<br>`target`：直接打开指定标签页，可选 `basic`、`instructions`、`tools`、`plugins`、`sub-agents`、`skills`、`mcp`、`memory`、`compaction`。<br>参数别名：`subagents` 等同于 `sub-agents`，`skill` 等同于 `skills`。 |
 | `/reload` | — | 空闲且主题编辑器关闭时，重新读取设置、智能体与模型配置、[钩子](../guides/extensions/hooks.md#用-reload-应用修改)、记忆文件、Skills、[主题](themes.md)及[快捷指令](../guides/extensions/shortcuts.md)，并[重新连接 MCP 服务器](../guides/extensions/mcp.md#用-reload-重新连接)。 | — |
 | `/runtime` | `/details` | 打开“运行时详情”窗口，查看当前模型配置与模型 ID、按类别分组的内置工具、上下文管理工具、子智能体工具、按服务器分组的 MCP 工具、按来源分组的快捷指令与 Skills、已加载的钩子及预配置记忆文件。 | — |
 | `/usage` | — | 打开 token 用量窗口，查看所有会话的合计、趋势与速度。详见[查看 token 用量和速度](../guides/daily-use/sessions.md#查看-token-用量和速度)。 | — |
 | `/settings [tab]` | — | 打开设置窗口。详见[配置 iCode 设置](../guides/configuration/settings.md#设置窗口)。 | `tab`：直接打开指定标签页，可选 `general`、`models`、`safety`、`sessions`、`tools`、`notifications`；省略时按空格键或 **Enter** 显示列表。 |
+| `/plugins [command] [args]` | — | [管理已安装的插件](../guides/extensions/plugins.md#管理与验证)和当前智能体的扩展。 | 用 Tab 切换操作，按 Enter 执行。“管理扩展”会打开 F2，所选插件排在最前。用 `/plugins list --scope user` 只查看全局默认设置。 |
 | `/workflow` | — | 进入工作流模式并选择工作流。详见[创建和运行工作流](../guides/running/workflows.md)。 | — |
 | `/help` | — | 打开“iCode 用户指南”窗口，也可按 **F8** 或点击底栏 `f8 帮助`。 | — |
 | `/man [command]` | — | 显示内置斜杠命令说明。 | 省略参数：按空格键或 **Enter** 显示命令列表。<br>`command`：命令名或别名，显示该命令的用法、说明、别名和选项。 |
