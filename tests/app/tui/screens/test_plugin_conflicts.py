@@ -102,12 +102,68 @@ async def test_restoring_default_checks_connected_mcp_tools_in_f2(
         main._state.runtime.profile_name = "Code"
         main._state.runtime.details_confirmed = True
         main._state.runtime.details.mcp_tools = {"srv": ["lint_check"]}
+        main._state.runtime.details.mcp_catalog_keys = {"srv": mcp_catalog_key(vars(code.tools.mcp[0]), "")}
         main._open_agent_config_tab("plugins")
         await wait_for(lambda: app.screen is not main, pilot=pilot, timeout=10, description="F2")
         await _wait_for_selectors(app.screen, pilot, "_MountButton")
         button = next(b for b in app.screen.query(_MountButton) if b.listing.scope == "workdir")
         assert button.row.edit.unhide
         with pytest.raises(ToolNameConflict, match=f"Code · {tool}"):
+            preview_extension_mount(config, tmp_path, button.listing, button.row)
+        assert load_state(config).revision == button.listing.revision
+
+
+def _connected_context(agent: AgentProfile, tool: str) -> ToolContext:
+    server = agent.tools.mcp[0]
+    return ToolContext(
+        active_agent=agent,
+        mcp_tools={server.name: [tool]},
+        mcp_catalog_keys={server.name: mcp_catalog_key(vars(server), server.tool_name_prefix)},
+    )
+
+
+@pytest.mark.parametrize("field,value", [("timeout", "90"), ("prefix", "other")])
+async def test_restore_after_saving_mcp_settings_in_same_editor(tmp_path: Path, field: str, value: str) -> None:
+    from textual.widgets import Button, Input, TabbedContent
+
+    from chrys.app.tui.screens.agents.panels.plugin_extensions import _MountButton
+    from tests.app.tui.screens._agent_config_support import _wait_for_selectors, open_agent_config
+    from tests.service.plugins._extensions import attach_conflicting_tools
+    from tests.support.waiting import wait_for
+
+    config = get_platform().config_dir
+    registry = _registry()
+    code = registry.get("Code")
+    code.tools.mcp = [MCPServerConfig(name="srv", transport="stdio", command="python")]
+    registry.save(code)
+    attach_conflicting_tools(tmp_path, "echo")
+    listing = _listing(tmp_path)
+    hide, _ = preview_extension_mount(config, tmp_path, listing, listing.rows[0])
+    await hide.confirm(config)
+    context = _connected_context(code, "echo")
+    async with open_agent_config(
+        registry, current_profile="Code", plugin_context=context, initial_tab="mcp", workspace_cwd=str(tmp_path)
+    ) as (screen, pilot):
+        selector = f"#mcp-{field}-0"
+        await _wait_for_selectors(screen, pilot, selector)
+        screen.query_one(selector, Input).value = value
+        save = screen.query_one("#ac-save", Button)
+        await wait_for(lambda: not save.disabled, pilot=pilot, description="MCP edit ready")
+        save.press()
+
+        def saved() -> bool:
+            server = registry.get("Code").tools.mcp[0]
+            return server.request_timeout == 90 if field == "timeout" else server.tool_name_prefix == value
+
+        await wait_for(saved, pilot=pilot, description="MCP edit saved")
+        screen.query_one("#ac-tabs", TabbedContent).active = "plugins"
+        await _wait_for_selectors(screen, pilot, "_MountButton")
+        button = next(b for b in screen.query(_MountButton) if b.listing.scope == "workdir")
+        assert button.row.edit.unhide
+        if field == "timeout":
+            with pytest.raises(ToolNameConflict, match="Code · echo"):
+                preview_extension_mount(config, tmp_path, button.listing, button.row)
+        else:
             preview_extension_mount(config, tmp_path, button.listing, button.row)
         assert load_state(config).revision == button.listing.revision
 
@@ -120,7 +176,7 @@ async def test_connected_mcp_tools_only_reserve_names_for_the_active_chat(tmp_pa
         agent.tools.mcp = [MCPServerConfig(name="srv", transport="stdio", command="python")]
         registry.save(agent)
     _package(tmp_path, "kit")
-    context = ToolContext(active_agent=code, mcp_tools={"srv": ["tool_kit"]})
+    context = _connected_context(code, "tool_kit")
     defaults = list_extension_mounts(config, tmp_path, "user", "Code", code.id, context=context)
     with pytest.raises(ToolNameConflict, match="Code · tool_kit"):
         preview_extension_mount(config, tmp_path, defaults, defaults.rows[0])
@@ -498,7 +554,7 @@ async def test_reenable_checks_session_here_and_rechecks_directory_agent_at_conf
     await _attach(tmp_path, "QA", "user", "extension/checks")
     await _attach(tmp_path, "Alpha", "workdir", "extension/checks")
     await _attach(tmp_path, "QA", "user", "extension/checks")
-    context = ToolContext(active_agent=agent, mcp_tools={"srv": ["lint_check"]})
+    context = _connected_context(agent, "lint_check")
     defaults = list_extension_mounts(config, tmp_path, "user", "QA", registry.get("QA").id, context=context)
     with pytest.raises(ToolNameConflict, match="Alpha · lint_check"):
         preview_extension_mount(config, tmp_path, defaults, defaults.rows[0])
@@ -693,7 +749,7 @@ def test_profile_save_checks_new_mcp_controls_without_reusing_old_catalog(change
             tool_name_prefix="old",
         )
     ]
-    context = ToolContext(active_agent=code, mcp_tools={"srv": ["old_remote"]})
+    context = _connected_context(code, "old_remote")
     draft = deepcopy(code)
     server = draft.tools.mcp[0]
     server.use_progressive_disclosure = True
@@ -1354,7 +1410,7 @@ def test_connected_native_mcp_follows_a_renamed_chat_by_id() -> None:
     registry.register(saved)
     active = deepcopy(saved)
     active.name = "Alpha"
-    context = ToolContext(active_agent=active, mcp_tools={"srv": ["lint_check"]})
+    context = _connected_context(active, "lint_check")
     tools = {"acme/kit": [("chat:Beta", "lint_check"), ("workflow:Beta", "lint_check")]}
     assert tool_conflicts(tools, context, agents=registry) == {("chat:Beta", "lint_check")}
     active.id = "aabbcc009922"
@@ -1365,10 +1421,13 @@ def test_mcp_description_preserves_connected_tools_but_changing_connection_does_
     registry = _registry()
     code = registry.get("Code")
     code.tools.mcp = [MCPServerConfig(name="srv", transport="stdio", command="python")]
-    context = ToolContext(active_agent=deepcopy(code), mcp_tools={"srv": ["lint_check"]})
+    context = _connected_context(deepcopy(code), "lint_check")
     code.tools.mcp[0].description = "New description"
     tools = {"acme/kit": [("chat:Code", "lint_check")]}
     assert tool_conflicts(tools, context, agents=registry) == {("chat:Code", "lint_check")}
+    code.tools.mcp[0].env = {"PROJECT": "other"}
+    assert not tool_conflicts(tools, context, agents=registry)
+    code.tools.mcp[0].env.clear()
     code.tools.mcp[0].command = "other"
     assert not tool_conflicts(tools, context, agents=registry)
 

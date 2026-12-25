@@ -379,6 +379,12 @@ class ToolContext:
     mcp_catalog_keys: dict[str, str] = field(default_factory=dict)
     directory_tools: set[str] | None = None
 
+    def connected_tools(self, server: MCPServerName) -> list[str]:
+        """Only reuse tools from the same runtime endpoint and catalog filters."""
+        if server.catalog_key is None or server.catalog_key != self.mcp_catalog_keys.get(server.name):
+            return []
+        return self.mcp_tools.get(server.name, [])
+
     def connected_plugin_tools(self, tools: ExtensionTools) -> set[str]:
         """Only the current chat has a live catalog, and only for its mounted servers."""
         if not self.active_agent or not self.mcp_tools:
@@ -388,11 +394,8 @@ class ToolContext:
             tool
             for claims in tools.values()
             for who, server in claims
-            if who == consumer
-            and isinstance(server, MCPServerName)
-            and server.catalog_key is not None
-            and server.catalog_key == self.mcp_catalog_keys.get(server.name)
-            for tool in self.mcp_tools.get(server.name, ())
+            if who == consumer and isinstance(server, MCPServerName)
+            for tool in self.connected_tools(server)
         }
 
     def without_session(self) -> ToolContext:
@@ -457,27 +460,19 @@ def tool_conflicts(
         for server in agent.tools.mcp:
             if not server.enabled:
                 continue
-            taken.add(MCPServerName(server.name))
-            # Control names follow the draft, even before the first connection.
-            if server.use_progressive_disclosure:
-                from chrys.service.mcp.adapter import progressive_control_names
-
-                taken.update(progressive_control_names(server.name, server.tool_name_prefix))
-            previous_server = connected.get(server.name)
-            # Presentation and loading strategy don't change the connected catalog.
-            if (
-                previous_server
-                and replace(
-                    previous_server,
-                    description=server.description,
-                    expose_instructions=server.expose_instructions,
-                    use_progressive_disclosure=server.use_progressive_disclosure,
-                    always_load=server.always_load,
-                    max_tool_result_tokens=server.max_tool_result_tokens,
-                )
-                == server
-            ):
-                taken.update(context.mcp_tools.get(server.name, ()))
+            original = connected.get(server.name)
+            for _, claim in mcp_claims(consumer, vars(server), server.tool_name_prefix):
+                taken.add(claim)
+                # Native credentials are available for comparison here, never in runtime metadata.
+                if (
+                    isinstance(claim, MCPServerName)
+                    and original
+                    and original.enabled
+                    and original.env == server.env
+                    and original.headers == server.headers
+                    and original.resolve_header_templates == server.resolve_header_templates
+                ):
+                    taken.update(context.connected_tools(claim))
         for extension_id in agent.extensions:
             details = context.extensions.get(extension_id)
             if details and details.binding_id is None:
