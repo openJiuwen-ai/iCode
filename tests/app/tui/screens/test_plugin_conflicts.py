@@ -847,8 +847,9 @@ async def test_detach_directory_extra_extension_keeps_existing_global_tool(tmp_p
 @pytest.mark.parametrize("change", ["same", "replaced", "offline"])
 async def test_global_change_only_points_to_available_reauthorization(tmp_path: Path, change: str) -> None:
     config = get_platform().config_dir
-    project = tmp_path / "project"
-    project.mkdir()
+    # Exercise Windows separators even on POSIX, where a backslash is a literal filename character.
+    project = tmp_path / r"work\project"
+    project.mkdir(parents=True)
     _package(tmp_path, "kit")
     await _attach(project, "Code", "workdir")
     if change == "replaced":

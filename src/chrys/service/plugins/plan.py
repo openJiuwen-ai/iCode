@@ -271,7 +271,7 @@ def _make_plan(
             stage="plan",
             severity="info",
             scope=key,
-            message=f"This change revokes inherited authorization in workdir {state.scopes[key].primary_cwd!r} ({key}).",
+            message=f"This change revokes inherited authorization in workdir '{state.scopes[key].primary_cwd}' ({key}).",
             blocking_action="reconfirm",
         )
         for key in sorted(affected)
@@ -1584,7 +1584,7 @@ def plan_configure(
                         stage="plan",
                         severity="warning",
                         scope=key,
-                        message=f"The new binding will be blocked in {state.scopes[key].primary_cwd!r} until you run "
+                        message=f"The new binding will be blocked in '{state.scopes[key].primary_cwd}' until you run "
                         f"{APP_COMMAND} plugin enable {plugin_id} --scope workdir there.",
                         blocking_action="reconfirm",
                     )
