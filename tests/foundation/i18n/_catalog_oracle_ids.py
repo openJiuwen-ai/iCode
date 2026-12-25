@@ -449,6 +449,7 @@ _message_ids: set[str | tuple[str, str]] = {
     "tui.commands.agents_target.instructions",
     "tui.commands.agents_target.mcp",
     "tui.commands.agents_target.memory",
+    "tui.commands.agents_target.plugins",
     "tui.commands.agents_target.skills",
     "tui.commands.agents_target.sub_agents",
     "tui.commands.agents_target.tools",

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation import guard
-from chrys.foundation.models.plugins import BindingRef, canonical_sha256, path_safe_key
+from chrys.foundation.models.plugins import BindingRef, ComponentRef, ConsumerPath, canonical_sha256, path_safe_key
 from chrys.foundation.platform import get_platform
 from chrys.foundation.trajectory.fingerprint import fingerprint_json
 from chrys.foundation.trajectory.keys import load_or_create_fingerprint_key
@@ -20,6 +20,7 @@ from chrys.service.plugins.bindings import consumer_name, model_target
 from chrys.service.plugins.errors import PluginError, StateError
 from chrys.service.plugins.managed_extensions import ManagedExtension
 from chrys.service.plugins.resolver import (
+    EffectivePluginStatus,
     ManagedSkillEntry,
     ResolvedPluginView,
     admission_is_current,
@@ -42,6 +43,8 @@ from chrys.service.profiles.models.schema import BoundModelProfile, ModelProfile
 if TYPE_CHECKING:
     from chrys.foundation.config.settings import Settings
     from chrys.service.mutations.restore_view import RollbackFiles
+    from chrys.service.plugins.composition import Provider
+    from chrys.service.plugins.manifest import ComponentSpec, PluginManifest
 
 
 @lru_cache(maxsize=1)
@@ -189,19 +192,110 @@ def session_group(node: dict[str, Any]) -> str:
     return canonical_sha256([hops[0], node.get("settings"), node.get("inputs")])
 
 
+def blocked_consumers(item: EffectivePluginStatus, *, workflow: bool = False) -> set[str]:
+    """Consumers that cannot run until this plugin's activation or bindings are repaired."""
+    act = item.activation
+    if not act or item.status in ("inactive", "masked"):
+        return set()
+    if item.status == "active":
+        return {
+            mount["consumer"]
+            for mount in item.bindings.get("mounts", {}).values()
+            if mount.get("status") == "stale" and not (workflow and mount["consumer"].startswith("chat:"))
+        }
+    affected = set(item.inherited_consumers)
+    affected.update(r["consumer"] for r in act.choices.mounts.values())
+    affected.update(consumer_name(f"{item.plugin_id}:{root}") for root in act.selected_roots)
+    if any(r.startswith("hook/") for r in act.selected_roots):
+        affected.add("*")
+    return affected
+
+
+def _add_profile(
+    catalog: Catalog,
+    agents: dict[str, AgentProfile],
+    node: dict[str, Any],
+    comp: ComponentSpec,
+    ref: ComponentRef,
+    binding: BindingRef,
+    *,
+    identity: str = "",
+    target: str = "",
+) -> None:
+    """Build the same profile for preview and runtime. Only a verified grant binds it."""
+    consumer = node["consumer"]
+    route = ref.qualified_route
+    hops = binding.consumer_path.hops
+    if comp.kind == "agent":
+        agent = parse_agent_mapping(dict(comp.profile or {}), Path(comp.path))
+        agent.id = path_safe_key(ref.to_dict(), prefix="agent_")
+        agent.name = agent.display_name = route
+        agent.sub_agent_only = agent.sub_agent_only or bool(hops)
+        if identity:
+            agent = BoundAgentProfile(**vars(agent), binding=binding.safe_key, grant=identity)
+        if native := node.get("model"):
+            agent.model = ModelConfig(native["native_id"])
+            catalog.model_refs[consumer] = native
+        agents[consumer] = agent
+        if not hops:
+            catalog.agents[route] = agent
+        elif hops[-1].slot == "agents":
+            catalog.workflow_agents[consumer] = agent
+        else:
+            catalog.private_agents[consumer] = agent
+    else:
+        mid = target if not hops or hops[-1].slot == "models" else f"{consumer}:{route}"
+        raw = parse_model_mapping(dict(comp.profile or {}), Path(comp.path))
+        model = replace(raw, id=mid, name=mid if hops else route)
+        if identity:
+            model = BoundModelProfile(**vars(model), binding=identity, key_env=node.get("api_key", {}).get("env", ""))
+        (catalog.private_models if hops else catalog.models)[mid] = model
+
+
+def _link_profiles(agents: dict[str, AgentProfile], nodes: list[dict[str, Any]]) -> None:
+    # Dependencies can precede their parent in the graph.
+    for node in nodes:
+        hops = node["path"]["hops"]
+        if not hops or hops[-1]["slot"] not in ("sub_agents", "model"):
+            continue
+        consumer = node["consumer"]
+        ref = ComponentRef.from_dict(hops[-1]["provider_ref"])
+        if hops[-1]["slot"] == "sub_agents":
+            parent = agents[consumer.rsplit("/sub_agents:", 1)[0]]
+            parent.sub_agents.agents.append(SubAgentRef(profile=ref.qualified_route, tool_name=ref.local_id))
+        else:
+            agents[consumer].model = ModelConfig(f"{consumer}:{ref.qualified_route}")
+
+
+def preview_agent_profiles(
+    graph: dict[str, Any], scope: str, manifest: PluginManifest, origin: str, providers: dict[str, Provider]
+) -> Catalog:
+    """Read agent declarations and their private dependencies without publishing grants."""
+    catalog = Catalog()
+    agents: dict[str, AgentProfile] = {}
+    for node in graph["nodes"]:
+        cid = node["component"]
+        if not cid.startswith(("agent/", "model/")):
+            continue
+        path = ConsumerPath.from_dict(node["path"])
+        if cid.startswith("model/") and (not path.hops or path.hops[-1].slot != "model"):
+            continue
+        ref = path.hops[-1].provider_ref if path.hops else ComponentRef(manifest.plugin_id, origin, cid)
+        owner = manifest if ref.plugin_id == manifest.plugin_id else providers[ref.plugin_id].manifest
+        _add_profile(catalog, agents, node, owner.components[cid], ref, BindingRef(scope, path))
+    _link_profiles(agents, graph["nodes"])
+    return catalog
+
+
 def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False, workflow: bool = False) -> Catalog:
     catalog = Catalog(skills=view.skills, workflow=workflow)
     for item in view.plugins:
         act = item.activation
         if not act or item.status in ("inactive", "masked"):
             continue
+        affected = blocked_consumers(item, workflow=workflow)
+        catalog.blocked.update(affected)
         if item.status != "active":
-            affected = set(item.inherited_consumers)
-            affected.update(r["consumer"] for r in act.choices.mounts.values())
-            affected.update(consumer_name(f"{item.plugin_id}:{root}") for root in act.selected_roots)
-            if any(r.startswith("hook/") for r in act.selected_roots):
-                affected.add("*")
-            catalog.blocked.update(affected)
             if for_rollback and item.diagnostics:
                 catalog.blocked_reasons.update(dict.fromkeys(affected, item.diagnostics[0].message))
             continue
@@ -210,9 +304,7 @@ def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False, w
             if workflow and mount["consumer"].startswith("chat:"):
                 chat_mounts.add((mount["consumer"], mount["ref"]))
                 continue
-            if mount.get("status") == "stale":
-                catalog.blocked.add(mount["consumer"])
-            elif not mount["consumer"].startswith(f"chat:{item.plugin_id}:agent/"):
+            if mount.get("status") != "stale" and not mount["consumer"].startswith(f"chat:{item.plugin_id}:agent/"):
                 catalog.targets[mount["consumer"]] = mount
         manifest = item.manifest
         if not manifest:
@@ -262,33 +354,17 @@ def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False, w
             instance = path.hops[-1].instance_id if comp.kind in ("extension", "mcp") else ""
             label = f"{route} as {instance}" if instance else route
             catalog.identities.setdefault(target, []).append((label, identity))
-            if comp.kind == "agent":
-                raw = parse_agent_mapping(dict(comp.profile or {}), Path(comp.path))
-                raw.id = path_safe_key(ref.to_dict(), prefix="agent_")
-                raw.name = raw.display_name = route
-                raw.sub_agent_only = raw.sub_agent_only or not root
-                agent = BoundAgentProfile(
-                    **vars(raw), binding=BindingRef(view.execution_scope, path).safe_key, grant=identity
+            if comp.kind in ("agent", "model"):
+                _add_profile(
+                    catalog,
+                    agents,
+                    node,
+                    comp,
+                    ref,
+                    BindingRef(view.execution_scope, path),
+                    identity=identity,
+                    target=target,
                 )
-                if native := node.get("model"):
-                    agent.model = ModelConfig(native["native_id"])
-                    catalog.model_refs[consumer] = native
-                agents[consumer] = agent
-                if root:
-                    catalog.agents[route] = agent
-                elif path.hops[-1].slot == "agents":
-                    catalog.workflow_agents[consumer] = agent
-                else:
-                    catalog.private_agents[consumer] = agent
-            elif comp.kind == "model":
-                raw_model = parse_model_mapping(dict(comp.profile or {}), Path(comp.path))
-                mid = target if root or path.hops[-1].slot == "models" else f"{consumer}:{route}"
-                model = BoundModelProfile(
-                    **vars(replace(raw_model, id=mid, name=route if root else mid)),
-                    binding=identity,
-                    key_env=node.get("api_key", {}).get("env", ""),
-                )
-                (catalog.models if root else catalog.private_models)[mid] = model
             elif comp.kind == "extension":
                 installation = provider.installation if provider else item.installation
                 settings = provider.settings if provider else item.effective_settings
@@ -351,17 +427,7 @@ def catalog_from_view(view: ResolvedPluginView, *, for_rollback: bool = False, w
                 entries = catalog.extensions[consumer]
                 entries[index] = replace(entries[index], session_key=session_key)
                 catalog.identities[consumer].append((entries[index].id, session_key))
-        for node, grant in zip(item.bindings["nodes"], item.binding_grants, strict=True):
-            cid = node["component"]
-            consumer = node["consumer"]
-            hops = grant.consumer_path.hops
-            if hops and hops[-1].slot == "sub_agents":
-                parent = agents[consumer.rsplit("/sub_agents:", 1)[0]]
-                parent.sub_agents.agents.append(
-                    SubAgentRef(profile=grant.component_ref.qualified_route, tool_name=cid.split("/", 1)[1])
-                )
-            elif hops and hops[-1].slot == "model":
-                agents[consumer].model = ModelConfig(f"{consumer}:{grant.component_ref.qualified_route}")
+        _link_profiles(agents, item.bindings["nodes"])
     return catalog
 
 
@@ -531,36 +597,35 @@ def prepare_profiles(
     return catalog, admission, profile, agents, models
 
 
-def _reserved_tool_names(
-    agent: BoundAgentProfile, settings: Settings, model: ModelProfile | None, children: AgentProfileRegistry | None
-) -> set[str]:
-    """Names reserved by this consumer's registered sub-agents and available web tools."""
+def registered_sub_agent_tools(agent: AgentProfile, children: AgentProfileRegistry) -> set[str]:
+    """Only registered children claim a tool name on the main agent."""
     from chrys.service.profiles.agents.registration import acp_sub_agent_depth, sub_agent_registration_state
+
+    depth = acp_sub_agent_depth()
+    return {
+        ref.tool_name or child.name
+        for ref in agent.sub_agents.agents
+        if (child := children.get(ref.profile)) and sub_agent_registration_state(child, acp_depth=depth) == "registered"
+    }
+
+
+def available_web_tool_names(agent: AgentProfile, settings: Settings, model: ModelProfile | None) -> set[str]:
+    """Only web tools provided by this agent or its model reserve their names."""
+    from chrys.service.profiles.models.options import effective_chat_options
+    from chrys.service.tools.builtins.web.build import assemble_web_tools
     from chrys.service.tools.builtins.web.hosted import HOSTED_WEB_TOOL_NAMES
 
-    taken: set[str] = set()
-    if children is not None:
-        depth = acp_sub_agent_depth()
-        for ref in agent.sub_agents.agents:
-            child = children.get(ref.profile)
-            if child and sub_agent_registration_state(child, acp_depth=depth) == "registered":
-                taken.add(ref.tool_name or child.name)
-    if any(HOSTED_WEB_TOOL_NAMES.intersection(item.exports.get("tools", ())) for item in agent.managed_extensions):
-        from chrys.service.profiles.models.options import effective_chat_options
-        from chrys.service.tools.builtins.web.build import assemble_web_tools
-
-        web = assemble_web_tools(
-            agent.tools.builtins,
-            settings,
-            agent.tools.web_search,
-            agent.tools.web_fetch,
-            chat_options=effective_chat_options(model) if model else None,
-            agent=agent.name,
-            model_profile_id=model.id if model else "",
-            session_id=None,
-        )
-        taken.update(name for name in HOSTED_WEB_TOOL_NAMES if name in web.hosted or web.tools(name))
-    return taken
+    web = assemble_web_tools(
+        agent.tools.builtins,
+        settings,
+        agent.tools.web_search,
+        agent.tools.web_fetch,
+        chat_options=effective_chat_options(model) if model else None,
+        agent=agent.name,
+        model_profile_id=model.id if model else "",
+        session_id=None,
+    )
+    return {name for name in HOSTED_WEB_TOOL_NAMES if name in web.hosted or web.tools(name)}
 
 
 def check_session_profiles(
@@ -610,6 +675,7 @@ def check_profile_bindings(
     from chrys.service.mcp.adapter import enabled_mcp_configs
     from chrys.service.mcp.cache import resolve_mcp_effective_config
     from chrys.service.plugins.managed_extensions import check_loaded_extensions
+    from chrys.service.tools.builtins.web.hosted import HOSTED_WEB_TOOL_NAMES
 
     # prepare_profiles records each consumer's resolved model in the same order, including inherited models.
     consumers = (main, *(children.get(name) for name in selection.children))
@@ -620,7 +686,11 @@ def check_profile_bindings(
         if agent is None:
             continue
         if isinstance(agent, BoundAgentProfile) and agent.managed_extensions:
-            taken = _reserved_tool_names(agent, settings, model, children if agent is main else None)
+            taken = registered_sub_agent_tools(agent, children) if agent is main else set()
+            if any(
+                HOSTED_WEB_TOOL_NAMES.intersection(item.exports.get("tools", ())) for item in agent.managed_extensions
+            ):
+                taken.update(available_web_tool_names(agent, settings, model))
             check_loaded_extensions(agent.managed_extensions, other_tools=taken)
         for server in enabled_mcp_configs(agent.tools.mcp):
             if isinstance(server, BoundMCPServer) and not server.optional:

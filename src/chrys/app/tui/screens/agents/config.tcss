@@ -63,6 +63,10 @@ AgentsConfigScreen {
     padding: 0 1;
 }
 
+#ac-tabs PluginExtensions.-narrow Button {
+    padding: 0;
+}
+
 /* The ACP row-delete buttons pin `width: 3`. The generic padding above would
    squeeze their content box below the label plus Button's line-pad, and
    Textual then emits strips whose declared cell_length undercounts their

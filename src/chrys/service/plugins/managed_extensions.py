@@ -13,7 +13,7 @@ import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from chrys.extensions import Extension, HistoryChange, ModelReply, ModelRequest, ObservedResult, UserInput
 from chrys.foundation.models.plugins import path_safe_key
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
     from chrys.extensions import Observation, ObserverDeclaration
     from chrys.service.plugins.manifest import ComponentSpec, PluginManifest
+    from chrys.service.plugins.state import InstallationRecord
 
 _EVENTS: dict[type[Observation], str] = {
     ModelRequest: "before_model",
@@ -203,10 +204,26 @@ def check_loaded_extensions(items: Sequence[ManagedExtension], *, other_tools: I
             taken.update(names)
 
 
+def extension_requires_restart(plugin_id: str, origin: str, revision: str, tree: str) -> bool:
+    """Each imported source keeps one revision for the lifetime of the process."""
+    loaded = _revisions.get((plugin_id, origin))
+    return loaded is not None and loaded != (revision, tree)
+
+
+def extension_load_issue(installation: InstallationRecord, *components: str) -> Literal["restart", "failed"] | None:
+    """Report known failures in this process without importing the extension."""
+    pid, origin = installation.plugin_id, installation.origin.canonical
+    with _lock:
+        if extension_requires_restart(pid, origin, installation.revision, installation.tree_sha256):
+            return "restart"
+        if any(isinstance(_modules.get((pid, origin, ref)), str) for ref in components):
+            return "failed"
+    return None
+
+
 def _check_revisions(items: Sequence[ManagedExtension]) -> None:
     for item in items:
-        rev = _revisions.get((item.plugin_id, item.origin))
-        if rev and rev != (item.revision, item.tree):
+        if extension_requires_restart(item.plugin_id, item.origin, item.revision, item.tree):
             raise ValueError(f"{item.plugin_id} already loaded at another revision. Restart iCode.")
 
 

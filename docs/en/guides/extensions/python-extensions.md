@@ -36,14 +36,14 @@ Extensions run directly inside the iCode process with your user permissions: the
        return f"Hello, {name}!"
    ```
 
-2. Start iCode, enter `/agents tools`, check `hello` under **Extensions**, and click **Save**.
+2. Start iCode, enter `/agents tools`, check `hello` under **Local Tool Extensions**, and click **Save**.
 3. Ask the agent: "Use hello_greet to greet Ada." The tool call appears in chat with its arguments and result.
 
 Larger extensions can be structured as multi-file folders; see [Install an extension](#install-an-extension).
 
 ## Install an extension
 
-iCode loads extensions from two places only (never from working directories):
+The **Local Tool Extensions** list includes Python extensions from two sources. iCode never loads them automatically from working directories.
 
 - **File or folder**: Copy the extension into the `extensions/` folder inside the iCode configuration directory (`~/.chrys/extensions/` on macOS/Linux, `%APPDATA%\chrys\extensions\` on Windows). Use either a single file `<extension_id>.py` or a folder `<extension_id>/` containing `__init__.py` (see [Split an extension into several files](#split-an-extension-into-several-files)):
 
@@ -69,8 +69,10 @@ An extension's ID is its file name, folder name, or package entry-point name. ID
 
 ## Turn an extension on for an agent
 
+For extensions installed with `icode plugin install`, use [F2 → Plugins](./using-plugins.md).
+
 1. Enter `/agents tools` to open the current agent's **Tools** tab (or select another agent on the left).
-2. Under **Extensions**, check the extensions to enable (duplicate installations cannot be checked).
+2. Under **Local Tool Extensions**, check the extensions to enable (duplicate installations cannot be checked).
 3. Click **Save**.
 
 This corresponds to the top-level `extensions` list in the agent profile (see [extensions](../../reference/agent-profile.md#extensions)). Uninstalled extensions stay in the profile so you can enable them before installing. Each agent has its own list—sub-agents and workflow nodes only get extensions listed in their own profile.

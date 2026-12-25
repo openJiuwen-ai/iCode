@@ -1,6 +1,6 @@
-# Plugins and bundles
+# Plugin reference
 
-A plugin lets your team share skills, shortcuts, agents, models, MCP servers, Python extensions, workflows and script Hooks globally or enable them for a single project. For example, you can put your code review guidelines in a skill and add a shortcut that summarizes review findings.
+To install a plugin or enable an extension for an agent, see [Use plugins](./using-plugins.md).
 
 Declare the components in `icode.plugin.yaml`. Run `icode plugin pack` to package the manifest and files into a reproducible **bundle** (`.icode-plugin.zip`). You can install a plugin from a local directory, a local ZIP file, an HTTPS ZIP URL or a Git repository.
 
@@ -93,7 +93,7 @@ bindings:
       rules: {import: common, ref: file/rules}
 ```
 
-Groups expand in order. Repeating an identical binding shares it. Use `as` for another instance of an MCP server or extension. Only keys the provider lists in `instance_settings` and `instance_inputs` can change. The example maps the second server's credential to another declared input on the provider. Bind `prefix` to `tool_name_prefix` to keep the final tool names distinct. To require a named extension instance in a shortcut, use `uses: [{ref: extension/checks, as: audit, tools: [lint]}]`. Omitting `as` selects only the default instance. `as` leaves exported tool names unchanged. Tool names must be unique within each agent.
+Groups expand in order. Repeating an identical binding shares it. Use `as` for another instance of an MCP server or extension. Only keys the provider lists in `instance_settings` and `instance_inputs` can change. The example maps the second server's credential to another declared input on the provider. Bind `prefix` to `tool_name_prefix` to keep the final tool names distinct. To require a named extension instance in a shortcut, use `uses: [{ref: extension/checks, as: audit, tools: [lint]}]`. Omitting `as` selects only the default instance. F2 manages only the default instance. `as` leaves exported tool names unchanged. Tool names must be unique within each agent.
 
 In the extension, `ctx.resource_path("rules")` returns a package path. Treat its contents as read-only. A local resource listed in `requires` is also available by its full ID. For an `exec` resource you may replace `path` with `variants`, a list of entries such as `{os: macos, arch: arm64, path: bin/check}`. Selectors are optional. Use `linux`, `macos` or `windows`, normalized architecture names such as `amd64` and `arm64`, and optionally `abi` (the libc name on Linux, the OS name elsewhere). Include the files for every declared variant. Exactly one variant must match the current host. Package-level `requires_features` also applies to resources imported by other plugins. Selecting a resource never launches a program.
 
@@ -149,7 +149,7 @@ icode run --agent acme/review-kit:agent/reviewer "Review the current changes"
 
 ## Attach a Python extension to Code
 
-Only authorize packages you trust. Python runs in the iCode process and can execute code on import. Installation and preview read declarations. When building the selected agent, iCode verifies authorization and package contents before import, then checks the actual registrations against the manifest. Restart iCode to change the version of a package already imported.
+Only authorize plugins you trust. Python extensions can run code as soon as iCode imports them. Restart iCode when switching versions of an extension that is already loaded.
 
 Save this manifest as `check-kit/icode.plugin.yaml`.
 
@@ -234,7 +234,7 @@ To attach MCP to the native Code agent in workflow nodes, use `--consumer workfl
 
 ## Manage and test plugins
 
-In the TUI, enter `/plugins` to list plugins or `/plugins show acme/review-kit` to inspect settings and bindings. Use `/plugins plan ./review-kit --scope workdir` to preview an installation. Use `/plugins install ./review-kit --scope workdir` to review and confirm it. The preview identifies extensions that can call the current model.
+Use `/plugins show acme/review-kit` to check settings. Preview an installation with `/plugins plan ./review-kit --scope workdir`.
 
 Run `icode plugin test acme/review-kit workflow/check` or `/plugins test acme/review-kit workflow/check` to confirm a single test. Loading a workflow executes top-level code without running nodes or recording trust. Substitute an attached component such as `mcp/git` to connect and list its tools. In scripts, preview with `--json` and repeat with `--confirm <digest>`. When several bindings match an MCP component, the test uses the first match. Check the consumer, instance name and target in the preview before confirming.
 

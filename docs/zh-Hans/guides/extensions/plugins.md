@@ -1,6 +1,6 @@
-# 插件与 Bundle
+# 插件参考
 
-用插件把团队常用的 Skill、快捷指令、Agent、模型、MCP 服务、Python 扩展、工作流和脚本 Hook 放在一起，按项目启用或全局共享。例如，团队可以把代码评审规则写成 Skill，再用快捷指令生成评审摘要。
+要安装插件或给智能体启用扩展，请看[使用插件](./using-plugins.md)。
 
 插件用 `icode.plugin.yaml` 声明组件。`icode plugin pack` 把清单和包内文件打成一个可分发的 **Bundle**（`.icode-plugin.zip`）。你也可以直接从本地目录、本地 ZIP、HTTPS ZIP 或 Git 仓库安装。
 
@@ -93,7 +93,7 @@ bindings:
       rules: {import: common, ref: file/rules}
 ```
 
-分组按顺序展开，相同绑定只装配一次。用 `as` 区分同一 MCP 或扩展的多个实例。只有提供方在 `instance_settings` 和 `instance_inputs` 列出的键可以覆盖。例中第二个服务使用提供方声明的另一个凭据输入。可把 `prefix` 绑定到 `tool_name_prefix`，让两组工具名保持唯一。快捷指令可用 `uses: [{ref: extension/checks, as: audit, tools: [lint]}]` 指定实例，省略 `as` 只匹配默认实例。`as` 不会修改扩展导出的工具名。同一个 Agent 下的工具名必须唯一。
+分组按顺序展开，相同绑定只装配一次。用 `as` 区分同一 MCP 或扩展的多个实例。只有提供方在 `instance_settings` 和 `instance_inputs` 列出的键可以覆盖。例中第二个服务使用提供方声明的另一个凭据输入。可把 `prefix` 绑定到 `tool_name_prefix`，让两组工具名保持唯一。快捷指令可用 `uses: [{ref: extension/checks, as: audit, tools: [lint]}]` 指定实例，省略 `as` 只匹配默认实例。F2 只管理默认实例。`as` 不会修改扩展导出的工具名。同一个 Agent 下的工具名必须唯一。
 
 扩展通过 `ctx.resource_path("rules")` 取得包内资源路径，请只读访问。列在 `requires` 中的本地资源可直接按完整 ID 访问。`exec` 资源可用 `variants` 列表替代 `path`，每项形如 `{os: macos, arch: arm64, path: bin/check}`。可按系统（linux、macos、windows）、架构（如 amd64、arm64）和 `abi`（Linux 取 libc 名称，其他平台取系统名）筛选，必须刚好匹配一项。包中须包含所有声明的变体文件。其他插件引用资源时也须满足提供方包级的 `requires_features`。选中资源不会启动程序。
 
@@ -149,7 +149,7 @@ icode run --agent acme/review-kit:agent/reviewer "Review the current changes"
 
 ## 给 Code 挂载 Python 扩展
 
-只有信任作者和包内容时才授权。扩展的 Python 代码在 iCode 进程内运行，导入模块就可以执行代码。安装和预览只读声明。构建选中的 Agent 时，iCode 核验授权和包内容，导入后再核对实际注册的接口。已经导入的包切换版本时需要重启 iCode。
+只授权可信插件。Python 扩展在导入时就能运行代码。切换已加载的扩展版本后，请重启 iCode。
 
 在 `check-kit/icode.plugin.yaml` 写入以下清单。
 
@@ -234,7 +234,7 @@ bindings:
 
 ## 管理与验证
 
-在 TUI 中输入 `/plugins` 查看插件，输入 `/plugins show acme/review-kit` 查看设置与绑定。用 `/plugins plan ./review-kit --scope workdir` 预览安装计划。要安装时，用 `/plugins install ./review-kit --scope workdir` 核对并确认。预览会标出允许调用当前模型的扩展。
+用 `/plugins show acme/review-kit` 查看设置。安装前可用 `/plugins plan ./review-kit --scope workdir` 预览改动。
 
 用 `icode plugin test acme/review-kit workflow/check` 或 `/plugins test acme/review-kit workflow/check` 单独确认一次验证。加载工作流会执行模块顶层代码，不会运行节点或保存信任记录。将组件换成已挂载的 `mcp/git` 可连接该服务并列出工具。脚本可先加 `--json` 查看预览，再传入 `--confirm <摘要>`。同一 MCP 组件有多个绑定时，验证使用第一个匹配项。确认前请核对预览中的使用方、实例名和连接目标。
 

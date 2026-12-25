@@ -2,7 +2,7 @@
 
 内置工具为智能体提供文件访问、内容搜索、Shell 命令执行等能力。本指南介绍如何在 TUI 中为智能体启用或停用内置工具类别。
 
-MCP 服务器提供的工具请在 [MCP 配置](../extensions/mcp.md)中管理；[Python 扩展](../extensions/python-extensions.md)的工具可在同一“工具”标签页的“扩展”区域启用。
+在**工具 → 本地扩展工具**中选择[本地 Python 扩展](../extensions/python-extensions.md)。通过 `icode plugin install` 安装的扩展请到[插件](../extensions/using-plugins.md)页管理。MCP 工具见 [MCP 配置](../extensions/mcp.md)。
 
 如需查询智能体配置文件或 Hooks 中使用的工具类别与工具名，参见[工具类别和名称](../../reference/tool-kinds-and-names.md)。
 

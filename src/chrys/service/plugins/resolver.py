@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from chrys.foundation import guard
+from chrys.foundation.branding import APP_COMMAND
 from chrys.foundation.models.plugins import (
     USER_SCOPE_KEY,
     BindingRef,
@@ -219,6 +220,19 @@ class ActivationVerifier:
         )
 
 
+def overrides_user_activation(state: PluginState, scope: str, plugin_id: str) -> bool:
+    """Would an enabled user activation be shadowed in this directory?"""
+    override = state.activations.get(scope, {}).get(plugin_id)
+    return bool(
+        override
+        and (
+            override.masked
+            or override.enabled
+            or (override.choices.hidden and plugin_id not in state.installations.get(scope, {}))
+        )
+    )
+
+
 def select_activation(
     state: PluginState, scope: str, plugin_id: str
 ) -> tuple[InstallationRecord | None, ActivationRecord | None]:
@@ -229,7 +243,7 @@ def select_activation(
         return user, parent
     local = state.installations.get(scope, {}).get(plugin_id)
     override = state.activations.get(scope, {}).get(plugin_id)
-    if override and (override.masked or override.enabled or (override.choices.hidden and not local)):
+    if overrides_user_activation(state, scope, plugin_id):
         return local or user, override
     # A dormant installation does not shadow an active user plugin.
     if local and not (user and parent and parent.enabled and not parent.masked):
@@ -313,6 +327,7 @@ def resolve_scope_view(
     include: Callable[[str, str], bool] | None = None,
     load_resources: bool = False,
     bindings_only: bool = False,
+    include_manifests: bool = False,
     rollback_files: RollbackFiles | None = None,
 ) -> ResolvedPluginView:
     """Verify selected packages. Only a runtime build needs to retain the resource bytes."""
@@ -371,10 +386,16 @@ def resolve_scope_view(
                 statuses.append(replace(status, status="masked") if act.choices.hidden else status)
             continue
         if inst.scope_key != auth_scope and (not act.enabled or not act.inherits_from(inst, parent)):
+            message = (
+                f"User activation changed for {plugin_id}. Confirm it here with {APP_COMMAND} plugin enable {plugin_id} --scope workdir."
+                if parent and parent.enabled and not parent.masked
+                else f"{plugin_id} is disabled globally. To remove saved bindings without enabling it, "
+                f"run {APP_COMMAND} plugin disable {plugin_id} --scope workdir first."
+            )
             diag = PluginDiagnostic(
                 code="inherited_generation_stale",
                 stage="resolve",
-                message=f"User activation changed for {plugin_id}. Enable it in this workdir to confirm the selection.",
+                message=message,
                 scope=auth_scope,
                 blocking_action="reconfirm",
             )
@@ -390,7 +411,9 @@ def resolve_scope_view(
         repair, repair_scope = "update", inst.scope_key
         try:
             payload_dir, files = store.read_verified_tree(inst.tree_sha256)
-            manifest = parse_package_manifest(files, roots=None if act.has_bindings else frozenset(roots))
+            manifest = parse_package_manifest(
+                files, roots=None if act.has_bindings or include_manifests else frozenset(roots)
+            )
             if manifest.plugin_id != plugin_id:
                 raise StoreCorruptionError("The installed manifest does not match the selected plugin.")
 
@@ -520,7 +543,7 @@ def resolve_scope_view(
                 status="active" if active_grants or bound or graph.get("public") else "blocked",
                 providers=providers,
                 bindings=graph,
-                manifest=manifest if bound else None,
+                manifest=manifest if bound or include_manifests else None,
                 binding_grants=tuple(bound),
                 payload_dir=payload_dir,
                 active_grants=tuple(active_grants),

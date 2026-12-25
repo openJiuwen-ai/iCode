@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from chrys.foundation import guard
+from chrys.foundation.branding import APP_COMMAND
 from chrys.foundation.models.plugins import (
     PLUGIN_PLAN_SCHEMA_VERSION,
     USER_SCOPE_KEY,
@@ -261,17 +262,19 @@ def _make_plan(
                 op["changed_settings"] = sorted(
                     k for k in after if k not in before or canonical_sha256(before[k]) != canonical_sha256(after[k])
                 )
-    affected = sorted({state.grants[gid].auth_scope for gid in revoke} - {scope.scope_key})
+    affected = {state.grants[gid].auth_scope for gid in revoke} - {scope.scope_key}
+    if op:
+        affected.difference_update(op.get("deactivated_workdirs", ()))
     diagnostics += tuple(
         PluginDiagnostic(
             code="workdir_reconfirmation_required",
             stage="plan",
             severity="info",
             scope=key,
-            message=f"This change revokes inherited authorization in workdir {state.scopes[key].primary_cwd!r} ({key}).",
+            message=f"This change revokes inherited authorization in workdir '{state.scopes[key].primary_cwd}' ({key}).",
             blocking_action="reconfirm",
         )
-        for key in affected
+        for key in sorted(affected)
     )
     plan = PlanDocument(
         schema_version=PLUGIN_PLAN_SCHEMA_VERSION,
@@ -716,7 +719,7 @@ def _require_new_install(state: PluginState, scope_key: str, plugin_id: str) -> 
         )
 
 
-def _compatible_settings(
+def compatible_settings(
     activation: ActivationRecord | None,
     manifest: PluginManifest,
     diagnostics: list[PluginDiagnostic],
@@ -769,7 +772,7 @@ def _require_user_grant(
         raise PlanError("Renew the user activation before inheriting it.", code="authorization_stale")
 
 
-def _needs_workdir_grant(state: PluginState, store: PluginStore, scope: str, parent: ActivationRecord) -> bool:
+def needs_workdir_grant(state: PluginState, store: PluginStore, scope: str, parent: ActivationRecord) -> bool:
     return (
         parent.enabled
         and parent.has_bindings
@@ -860,15 +863,19 @@ def plan_enable(
                 )
             )
 
-    overrides = _compatible_settings(retained, manifest, diagnostics)
+    overrides = compatible_settings(retained, manifest, diagnostics)
     choices = retained.choices if retained else Choices()
+    if user_act and choices.mounts:
+        # Same-source reinstalls can leave directory mounts from an older manifest.
+        # As on update, keep their IDs for removal without granting them access.
+        choices = choices.mark_stale(unavailable_mounts(manifest, choices.mounts))
     follow_user = user_act is not None and selected_roots is None and not (retained and retained.has_local_selection)
     if (
         follow_user
         and user_act is not None
         and not overrides
         and choices.empty
-        and not _needs_workdir_grant(state, store, scope_key, user_act)
+        and not needs_workdir_grant(state, store, scope_key, user_act)
     ):
         _require_user_grant(verifier, inst, manifest, user_act)
         return _clear_override(state, scope_entity, plugin_id, "enable", diagnostics)
@@ -907,7 +914,17 @@ def plan_enable(
         chosen_roots = tuple(cid for cid in chosen_roots if cid not in unavailable)
         linked_mounts = config_snapshot.get("bindings", {}).get("mounts", {})
         choices = choices.mark_stale([key for key in choices.mounts if linked_mounts[key].get("status") == "stale"])
-    if not chosen_roots and not manifest.public and not config_snapshot.get("bindings", {}).get("mounts"):
+    enabled = bool(chosen_roots or manifest.public or config_snapshot.get("bindings", {}).get("mounts"))
+    # The last visible global component disappeared. Retire the stale directory
+    # grant without discarding opt-outs or turning the hidden mounts back on.
+    if not enabled and not (
+        follow_user
+        and retained
+        and retained.enabled
+        and choices.hidden
+        and not retained.inherits_from(inst, user_act)
+        and not unavailable
+    ):
         code, reason = _empty_selection(manifest, diagnostics)
         raise PlanError(reason, code=code)
     if (
@@ -924,13 +941,15 @@ def plan_enable(
 
     config_digest = canonical_sha256(config_snapshot)
     next_act_gen = state.revision + 1
-    grants_to_issue = _build_grants(inst, scope_key, plugin_id, chosen_roots, next_act_gen, config_snapshot)
+    grants_to_issue = (
+        _build_grants(inst, scope_key, plugin_id, chosen_roots, next_act_gen, config_snapshot) if enabled else ()
+    )
     grants_to_revoke = _active_grant_ids_for_plugin(state, auth_scope=scope_key, plugin_id=plugin_id)
 
     op = {
         "op": "enable",
         "masked": False,
-        "enabled": True,
+        "enabled": enabled,
         "plugin_id": plugin_id,
         "scope_key": scope_key,
         "tree_sha256": inst.tree_sha256,
@@ -1151,6 +1170,18 @@ def _mount_endpoints(pid: str, mount: dict[str, str]) -> tuple[str, ...]:
     return (mount["ref"],)
 
 
+def unavailable_mounts(manifest: PluginManifest, mounts: dict[str, dict[str, str]]) -> list[str]:
+    """Find attachments whose endpoints are gone before compiling the binding graph."""
+    return [
+        key
+        for key, mount in mounts.items()
+        if any(
+            cid not in manifest.components or manifest.components[cid].unsupported
+            for cid in _mount_endpoints(manifest.plugin_id, mount)
+        )
+    ]
+
+
 def _stale_mounts(
     state: PluginState,
     inst: InstallationRecord,
@@ -1237,19 +1268,12 @@ def _plan_revision_change(
     generation = state.revision + 1
     retained = tuple(cid for cid in act.selected_roots if cid not in act.excluded_roots) if act else ()
     roots, changes = _select_roots_for_activation(manifest, retained, retaining=True)
-    overrides = _compatible_settings(act, manifest, changes)
+    overrides = compatible_settings(act, manifest, changes)
     settings = compute_effective_settings(manifest, workdir_overrides=overrides)
     was_active = bool(act and act.enabled and not act.masked)
     choices = act.choices if act else Choices()
     # Exclude missing local endpoints before compiling. Linking can remove additional roots.
-    available = {cid for cid, comp in manifest.components.items() if not comp.unsupported}
-    local = choices.mark_stale(
-        [
-            key
-            for key, mount in choices.mounts.items()
-            if any(cid not in available for cid in _mount_endpoints(plugin_id, mount))
-        ]
-    )
+    local = choices.mark_stale(unavailable_mounts(manifest, choices.mounts))
     snapshot, unavailable = _snapshot(
         state,
         store,
@@ -1262,7 +1286,7 @@ def _plan_revision_change(
         enabled=was_active,
         skipped=changes,
     )
-    available.difference_update(unavailable)
+    available = manifest.components.keys() - unavailable
     stale = _stale_mounts(state, inst, manifest, store, available, changes)
     choices = choices.mark_stale(stale.pop(scope.scope_key, []))
     roots = tuple(cid for cid in roots if cid not in unavailable)
@@ -1380,7 +1404,7 @@ def plan_configure(
     elif stale:
         overrides = dict(previous_settings)
     else:
-        overrides = _compatible_settings(existing_act, manifest, diagnostics)
+        overrides = compatible_settings(existing_act, manifest, diagnostics)
     for uk in unset_keys:
         if uk in (set_values or {}):
             raise PlanError(f"Cannot both set and unset {uk!r}.", code="conflicting_settings")
@@ -1399,12 +1423,12 @@ def plan_configure(
     )
     changed = changed or canonical_sha256(previous_choices.to_dict()) != canonical_sha256(choices.to_dict())
     if follow_user and changed and not overrides and choices.empty:
-        # A local provider still needs a directory grant after the last setting is reset.
+        # Unhiding the last mount can reactivate a directory with a local provider.
         keep_local = (
             existing_act
-            and existing_act.enabled
+            and (existing_act.enabled or (bindings.unhide and not existing_act.masked))
             and user_act
-            and _needs_workdir_grant(state, store, scope_key, user_act)
+            and needs_workdir_grant(state, store, scope_key, user_act)
         )
         if not keep_local:
             if existing_act and not existing_act.masked and user_act and user_act.enabled and not user_act.masked:
@@ -1461,17 +1485,7 @@ def plan_configure(
             )
         )
     # Attaching a server explicitly never opts into the package's default roots.
-    dormant_selection = (
-        existing_act
-        and not existing_act.enabled
-        and (
-            existing_act.masked
-            or existing_act.selected_roots
-            or existing_act.explicit_empty_selection
-            or previous_choices.mounts
-        )
-    )
-    if bindings.attach and dormant_selection:
+    if bindings.attach and existing_act and existing_act.has_dormant_selection:
         diagnostics.append(
             PluginDiagnostic(
                 code="attachment_pending_enable",
@@ -1521,15 +1535,12 @@ def plan_configure(
         was_enabled and existing_act and existing_act.enabled and existing_act.config_digest == config_digest
     )
     next_act_gen = existing_act.activation_generation if keep_scope_grants and existing_act else state.revision + 1
-    preserved_workdirs = (
-        _unchanged_workdirs(state, verifier, inst, manifest, existing_act, overrides, affected_workdirs)
-        if scope_key == USER_SCOPE_KEY
-        and existing_act is not None
-        and existing_act.enabled
-        and not keep_scope_grants
-        and choices.mounts == previous_choices.mounts
-        else ()
-    )
+    preserved_workdirs: list[str] = []
+    deactivated_workdirs: list[str] = []
+    if scope_key == USER_SCOPE_KEY and existing_act and existing_act.enabled and not keep_scope_grants:
+        preserved_workdirs, deactivated_workdirs = _workdir_grant_changes(
+            state, verifier, inst, manifest, existing_act, choices, overrides, affected_workdirs, enabled=was_enabled
+        )
 
     grants_to_issue = (
         _build_grants(inst, scope_key, plugin_id, chosen_roots, next_act_gen, config_snapshot)
@@ -1552,6 +1563,32 @@ def plan_configure(
     if changed_inputs and manifest.public:
         imported = _import_grants_using_inputs(state, store, scope_key, plugin_id, changed_inputs)
         grants_to_revoke = tuple(sorted((*grants_to_revoke, *imported)))
+    # A directory can have no grants left to revoke after hiding the last
+    # attachment or while awaiting reauthorization. New visible mounts still block there.
+    if scope_key == USER_SCOPE_KEY and was_enabled and bindings.attach:
+        added = choices.mounts.keys() - previous_choices.mounts.keys()
+        covered = set(preserved_workdirs) | {state.grants[gid].auth_scope for gid in grants_to_revoke}
+        for key, records in sorted(state.activations.items()):
+            local = records.get(plugin_id)
+            if (
+                local
+                and key not in covered
+                and not local.masked
+                and (local.enabled or local.choices.hidden)
+                and plugin_id not in state.installations.get(key, {})
+                and added.difference(local.choices.hidden)
+            ):
+                diagnostics.append(
+                    PluginDiagnostic(
+                        code="workdir_reconfirmation_required",
+                        stage="plan",
+                        severity="warning",
+                        scope=key,
+                        message=f"The new binding will be blocked in '{state.scopes[key].primary_cwd}' until you run "
+                        f"{APP_COMMAND} plugin enable {plugin_id} --scope workdir there.",
+                        blocking_action="reconfirm",
+                    )
+                )
     op = {
         "op": "configure",
         "masked": bool(existing_act and existing_act.masked),
@@ -1568,7 +1605,8 @@ def plan_configure(
         "choices": choices.to_dict(),
         "inherited_user_generation": user_act.activation_generation if user_act is not None else None,
         "inherited_origin": inst.origin.canonical if inst.scope_key != scope_key else None,
-        "preserved_workdirs": list(preserved_workdirs),
+        "preserved_workdirs": preserved_workdirs,
+        "deactivated_workdirs": deactivated_workdirs,
         "invalidated_workdirs": sorted(affected_workdirs) if keep_scope_grants else [],
     }
     return _make_plan(
@@ -1639,24 +1677,47 @@ def _workdirs_using_inputs(state: PluginState, manifest: PluginManifest, changed
     return affected
 
 
-def _unchanged_workdirs(
+def _workdir_grant_changes(
     state: PluginState,
     verifier: ActivationVerifier,
     inst: InstallationRecord,
     manifest: PluginManifest,
     user_act: ActivationRecord,
+    choices: Choices,
     overrides: dict[str, Any],
     affected_workdirs: set[str],
-) -> tuple[str, ...]:
-    """Keep grants where directory settings and input references absorb the user edit."""
+    *,
+    enabled: bool,
+) -> tuple[list[str], list[str]]:
+    """Identify unchanged grants and directories left with only hidden mounts."""
+
+    def by_consumer(item: tuple[str, dict[str, str]]) -> str:
+        return item[1]["consumer"]
+
     unchanged: list[str] = []
+    inactive: list[str] = []
     for scope_key, activations in state.activations.items():
         if scope_key == USER_SCOPE_KEY or user_act.plugin_id in state.installations.get(scope_key, {}):
             continue
         local = activations.get(user_act.plugin_id)
-        if local is None or not local.enabled or local.masked or not local.inherits_from(inst, user_act):
+        if local is None or not local.enabled or local.masked or local.inherited_origin != inst.origin.canonical:
             continue
-        if scope_key in affected_workdirs:
+        updated = local.choices.effective_mounts(choices)
+        # Removing the last visible mount leaves only opt-outs, even after consecutive edits.
+        # No grant is carried forward in this case.
+        if (
+            not updated
+            and local.choices.hidden
+            and not (local.has_local_selection or user_act.selected_roots or manifest.public)
+        ):
+            inactive.append(scope_key)
+            continue
+        if not enabled or not local.inherits_from(inst, user_act) or scope_key in affected_workdirs:
+            continue
+        # Stable sorting ignores interleaving across agents but preserves the
+        # order of extensions observing the same consumer's events.
+        prior = local.choices.effective_mounts(user_act.choices)
+        if sorted(prior.items(), key=by_consumer) != sorted(updated.items(), key=by_consumer):
             continue
         try:
             before = compute_effective_settings(manifest, user_act.settings_overrides, local.settings_overrides)
@@ -1666,7 +1727,7 @@ def _unchanged_workdirs(
             continue
         if canonical_sha256(before) == canonical_sha256(after) and verifier.is_authorized(inst, local, before):
             unchanged.append(scope_key)
-    return tuple(sorted(unchanged))
+    return sorted(unchanged), sorted(inactive)
 
 
 def _apply_operation(state: PluginState, op: dict[str, Any], now: str) -> None:
@@ -1773,6 +1834,9 @@ def _apply_operation(state: PluginState, op: dict[str, Any], now: str) -> None:
         overrides = state.activations[key]
         local = overrides[plugin_id]
         overrides[plugin_id] = replace(local, choices=local.choices.mark_stale(mounts))
+    for key in op.get("deactivated_workdirs", ()):
+        overrides = state.activations[key]
+        overrides[plugin_id] = replace(overrides[plugin_id], enabled=False, selected_roots=(), updated_at=now)
     for key in op.get("invalidated_workdirs", ()):
         overrides = state.activations[key]
         overrides[plugin_id] = replace(overrides[plugin_id], inherited_user_generation=None)

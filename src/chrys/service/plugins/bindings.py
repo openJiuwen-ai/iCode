@@ -387,6 +387,11 @@ class Choices:
             raise ValueError("Invalid plugin attachment.")
         return cls(dict(raw.get("inputs", {})), {key: mounts[key] for key in order}, tuple(hidden))
 
+    def effective_mounts(self, parent: Choices) -> dict[str, dict[str, str]]:
+        """Apply directory hides and local attachments in execution order."""
+        inherited = {k: v for k, v in parent.mounts.items() if k not in self.hidden}
+        return {**inherited, **self.mounts}
+
     def mark_stale(self, keys: list[str]) -> Choices:
         """Keep the attachment ID so only an explicit attach or detach clears the block."""
         mounts = dict(self.mounts)
@@ -409,6 +414,14 @@ class BindingEdit:
     detach: tuple[str, ...] = ()
     hide: tuple[str, ...] = ()
     unhide: tuple[str, ...] = ()
+
+
+def mount_record(
+    plugin_id: str, origin: str, consumer: str, slot: str, ref: str, profile: str, parent: str
+) -> tuple[str, dict[str, str]]:
+    """A hidden attachment keeps this identity even after the global mount is removed."""
+    record = {"consumer": consumer, "slot": slot, "ref": ref, "profile": profile, "parent": parent}
+    return path_safe_key([plugin_id, origin, record], prefix="mt_"), record
 
 
 def edit_choices(
@@ -449,14 +462,15 @@ def edit_choices(
                 and manifest.components[ref].kind == ATTACHMENTS[slot],
                 "Expected mcp=mcp/<id> or extensions=extension/<id>.",
             )
-            record = {
-                "consumer": consumer,
-                "slot": slot,
-                "ref": ref,
-                "profile": native["profile"] if native else own,
-                "parent": native["parent"] if native else own,
-            }
-            key = path_safe_key([manifest.plugin_id, origin, record], prefix="mt_")
+            key, record = mount_record(
+                manifest.plugin_id,
+                origin,
+                consumer,
+                slot,
+                ref,
+                native["profile"] if native else own,
+                native["parent"] if native else own,
+            )
             mounts[key] = record
     _check(not set(change.hide).intersection(change.unhide), "Conflicting visibility changes.")
     for key in change.detach:
@@ -638,8 +652,7 @@ def compile_bindings(
     from chrys.service.plugins.composition import linked_provider, resource_bindings
     from chrys.service.plugins.manifest import component_support_problem, valid_instance
 
-    inherited = {k: v for k, v in parent.mounts.items() if k not in local.hidden}
-    mounts = {**inherited, **local.mounts}
+    mounts = local.effective_mounts(parent)
     values = effective_inputs(manifest, parent, local)
     nodes: dict[ConsumerPath, tuple[dict[str, Any], dict[str, Any]]] = {}
     instances: dict[ConsumerPath, dict[str, Any]] = {}
