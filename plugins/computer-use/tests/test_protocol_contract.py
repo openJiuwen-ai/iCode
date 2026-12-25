@@ -201,7 +201,7 @@ def test_wait_text_step_validation_and_default_timeout() -> None:
 def test_extension_imports_follow_one_way_layers() -> None:
     # Include lazy imports inside functions. The package facade alone may load the adapter.
     layers = [
-        {"protocol", "helper._win32"},
+        {"protocol", "helper._win32", "helper._posix"},
         {"shutdown"},
         {"verification", "policy", "lease", "egress", "screenshots", "helper._wire"},
         {"helper.process", "stages"},

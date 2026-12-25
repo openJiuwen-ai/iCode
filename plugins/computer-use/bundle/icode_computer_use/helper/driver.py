@@ -181,15 +181,7 @@ class HelperDriver:
                 daemon=True,
             )
             self._reader_thread.start()
-            hello_params = {
-                "allow_elevated": self._config.allow_elevated,
-                "local_refresh": self._config.local_refresh and self._config.incremental,
-                "allow_agent_host": self._config.allow_agent_host,
-                "blocked_apps": sorted(self._config.blocked_apps),
-                "allowed_apps": sorted(self._config.allowed_apps),
-                "blocked_hotkeys": sorted(self._config.blocked_hotkeys),
-            }
-            hello = await self._rpc("hello", hello_params)
+            hello = await self._rpc("hello", w.hello_params(self._config))
             self._capabilities = w.parse_capabilities(hello)
             logger.debug("CUA protocol=%s capabilities=%s", hello.get("protocol_version", "legacy"), self._capabilities)
             self._publish(hello)
@@ -513,12 +505,18 @@ class HelperDriver:
                 self._close_task = task
         await wait_for_close(task, self)
 
+    def _capture_unsettled(self) -> bool:
+        with self._pending_lock:
+            had = bool(self._pending or self._unsettled_rpcs or self._cancelled_rpc_ids)
+        if had and self._shutdown.release == "unknown":
+            self._shutdown = unconfirmed()
+        return had
+
     async def _close_once(self) -> None:
         with self._proc_lock:
             self._closing = True
             spawn_task = self._spawn_task
-        with self._pending_lock:
-            had_inflight = bool(self._pending or self._unsettled_rpcs or self._cancelled_rpc_ids)
+        had_inflight = self._capture_unsettled()
         self._fail_all_pending("Native CUA helper closed.")
 
         if spawn_task is not None:
@@ -537,8 +535,6 @@ class HelperDriver:
             return
 
         was_alive = proc.alive
-        if had_inflight and self._shutdown.release == "unknown":
-            self._shutdown = unconfirmed()
         if was_alive and can_rpc:
             total_timeout = 1.2 if had_inflight else 2.0
             if had_inflight:
@@ -555,8 +551,9 @@ class HelperDriver:
                 record=record,
             )
         if proc.alive:
-            await proc.terminate_tree(timeout=3.0)
-            self._forced = not proc.alive
+            killed = await proc.terminate_tree(timeout=3.0)
+            if killed is not False and not proc.alive:
+                self._forced = True
 
         self._fail_all_pending("Native CUA helper closed.")
         if not proc.alive:
@@ -565,6 +562,7 @@ class HelperDriver:
                 raise error
 
     def terminate_sync(self) -> None:
+        self._capture_unsettled()
         with self._proc_lock:
             self._closing = True
             inflight = self._spawn_inflight
@@ -577,8 +575,9 @@ class HelperDriver:
         with self._proc_lock:
             proc = self._proc
         if proc is not None and proc.alive:
-            proc.terminate_tree_sync(timeout=3.0)
-            self._forced = not proc.alive
+            killed = proc.terminate_tree_sync(timeout=3.0)
+            if killed is not False and not proc.alive:
+                self._forced = True
         self._fail_all_pending("Native CUA helper terminated.")
         self.finalize_exit()
 

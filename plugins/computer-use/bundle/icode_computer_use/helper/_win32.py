@@ -23,6 +23,7 @@ _ERROR_ACCESS_DENIED: Final = 5
 _ERROR_BROKEN_PIPE: Final = 109
 _ERROR_PIPE_NOT_CONNECTED: Final = 233
 _ERROR_MORE_DATA: Final = 234
+_WAIT_OBJECT_0: Final = 0x00000000
 _WAIT_TIMEOUT: Final = 0x00000102
 
 _WIN_BREAKAWAY_OK: Final = 0x0800
@@ -210,7 +211,8 @@ def win_open_sync_handles(pids: tuple[int, ...]) -> list[int]:
 def win_handle_alive(handle: int) -> bool:
     if sys.platform != "win32" or not handle:
         return False
-    return int(_kernel32().WaitForSingleObject(handle, 0)) == _WAIT_TIMEOUT
+    # Only WAIT_OBJECT_0 confirms process exit; WAIT_TIMEOUT and WAIT_FAILED stay conservatively alive.
+    return int(_kernel32().WaitForSingleObject(handle, 0)) != _WAIT_OBJECT_0
 
 
 def win_job_pids(job: int | None) -> tuple[int, ...]:

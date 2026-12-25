@@ -257,7 +257,7 @@ Use `expect` on `computer_act` to verify multiple conditions against the same re
 - **Unforgeable Window Handles**: Windows are addressed via `w:<hwnd>:<pid>:<process_create_time>` so recycled HWNDs/PIDs never receive stray actions.
 - **UIPI, Occlusion & Human Takeover**: Elevated windows fail with `elevated_target`; occluded clicks fail with `occluded`; physical user mouse/keyboard movement aborts in-flight HID batches with `stop_reason="human_takeover"`.
 - **Closed Egress**: All tool outputs **and** `ToolError` messages pass secret redaction and section-spoof sanitization; UIA password fields redact to `[PASSWORD]`; full-desktop captures black-box visible blocked windows; `PrintWindow` failures never silently fall back to screen `BitBlt`.
-- **Zero Stuck Keys / Zero Orphan Processes**: Cooperative dual-thread `cancel`, guaranteed `release_held_inputs` (+ Rust `Drop`), Windows kill-on-close Job Objects (never `CREATE_NO_WINDOW`), and late-spawn reaping.
+- **Input Release & Process Cleanup Boundaries**: Cooperative dual-thread `cancel`, explicit `release_held_inputs` (+ Rust `Drop`), Windows kill-on-close Job Objects (never `CREATE_NO_WINDOW`), and late-spawn reaping. When a helper crashes, disconnects mid-action, or fails cleanup, the plugin surfaces the failure or unconfirmed release state (and blocks one subsequent admission if an earlier background release failure went unreported) rather than guaranteeing physical key/mouse recovery.
 
 ## Verification Gates
 

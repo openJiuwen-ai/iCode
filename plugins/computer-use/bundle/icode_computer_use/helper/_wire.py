@@ -157,6 +157,17 @@ def parse_reply(reply: Mapping[str, Any], method: str) -> dict[str, Any]:
     return dict(result) if isinstance(result, Mapping) else {}
 
 
+def hello_params(config: Any) -> dict[str, Any]:
+    return {
+        "allow_elevated": config.allow_elevated,
+        "local_refresh": config.local_refresh and config.incremental,
+        "allow_agent_host": config.allow_agent_host,
+        "blocked_apps": sorted(config.blocked_apps),
+        "allowed_apps": sorted(config.allowed_apps),
+        "blocked_hotkeys": sorted(config.blocked_hotkeys),
+    }
+
+
 def parse_capabilities(hello: Mapping[str, Any]) -> tuple[str, ...]:
     """A missing version means legacy. Unknown versions never inherit current features."""
     if "protocol_version" not in hello:

@@ -23,7 +23,7 @@ from typing import Any, Literal
 from . import protocol as p
 from .lease import DesktopLease, default_private_lease_dir
 from .policy import ComputerConfig, Owner, OwnerKey
-from .shutdown import CloseOutcome
+from .shutdown import CloseOutcome, TakeoverGate, attach_cleanup_failure, takeover_blocked_error
 
 logger = logging.getLogger(__name__)
 
@@ -53,16 +53,6 @@ def _limit(seconds: float) -> float | None:
     return seconds if seconds > 0 else None
 
 
-def _attach_cleanup_failure(result: Any, note: str) -> Any:
-    if isinstance(result, (p.ActionOutcome, p.ObserveOutcome, p.AppListOutcome)):
-        return replace(result, state=p.DesktopState(), cleanup_warning=f"{result.cleanup_warning} {note}".strip())
-    if isinstance(result, p.ClipboardOutcome):
-        return replace(result, cleanup_warning=f"{result.cleanup_warning} {note}".strip())
-    if isinstance(result, tuple) and result:
-        return (_attach_cleanup_failure(result[0], note), *result[1:])
-    return result
-
-
 def _running_loop() -> asyncio.AbstractEventLoop | None:
     try:
         return asyncio.get_running_loop()
@@ -77,6 +67,7 @@ class _Instance:
     state: _State = "STARTING"
     ever_ready: bool = False
     poisoned: bool = False
+    failure_reported: bool = False
     last_used: float = field(default_factory=time.monotonic)
     close_task: asyncio.Task[CloseOutcome] | None = None
     reap_task: asyncio.Task[None] | None = None
@@ -101,6 +92,7 @@ class ComputerRegistry:
         self._slots: dict[OwnerKey, _Slot] = {}
         # A takeover ends input for the host invocation, even across helper restarts.
         self._takeovers: dict[OwnerKey, str | None] = {}
+        self._takeover_gate = TakeoverGate()
         self._quota: set[_Instance] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._lease: DesktopLease | None = None
@@ -189,9 +181,10 @@ class ComputerRegistry:
                                 out = await asyncio.wait_for(asyncio.shield(close_task), timeout=limit)
                         if out is None:
                             out = CloseOutcome.snapshot(inst.driver, finished=inst.state == "CLOSED")
+                        self._takeover_gate.acknowledge(inst, out)
                         raise out.operation_timeout(self.config.op_timeout) from exc
                     if cleanup_note := await self._post_run_check(inst, slot, release_inputs_after):
-                        result = _attach_cleanup_failure(result, cleanup_note)
+                        result = attach_cleanup_failure(result, cleanup_note)
                     return result
                 except asyncio.CancelledError:
                     # Cancelled in-flight RPC may still run on wire; poison and close so it is never reused.
@@ -219,11 +212,15 @@ class ComputerRegistry:
                 disconnected = "Helper disconnected after held-input release; re-observe without replaying."
             except Exception:
                 logger.warning("release_held_inputs failed for %s", inst.owner.key, exc_info=True)
+                inst.failure_reported = True
                 self._begin_close(slot, inst, poison=True)
                 return "Failed to confirm held-input release; helper is being restarted. Re-observe without replaying."
         # Drain already queued transport notifications before committing the returned view.
         await asyncio.sleep(0)
-        return "" if self._settle(slot, inst) else disconnected
+        if self._settle(slot, inst):
+            return ""
+        inst.failure_reported = True
+        return disconnected
 
     async def close(self, key: OwnerKey, *, drop_takeover: bool = False) -> bool:
         """Close every helper instance *key* holds; raises ``ComputerError('unavailable')`` if kill fails."""
@@ -237,19 +234,20 @@ class ComputerRegistry:
                 slot.close_epoch += 1
             if slot.current is not None:
                 targets.add(slot.current)
-        tasks = {
-            task
+        pairs = [
+            (inst, task)
             for inst in targets
             if (task := self._begin_close(slot, inst, poison=bool(inst.pending_tasks))) is not None
-        }
-        if tasks:
-            for out in await asyncio.gather(*(asyncio.shield(task) for task in tasks)):
-                if out.cleanup_error is not None:
-                    raise out.cleanup_error
-        return bool(tasks)
+        ]
+        if pairs:
+            outcomes = await asyncio.gather(*(asyncio.shield(task) for _, task in pairs))
+            if (err := self._takeover_gate.acknowledge_many([i for i, _ in pairs], outcomes)) is not None:
+                raise err
+        return bool(pairs)
 
     def terminate_all_sync(self) -> None:
         self._takeovers.clear()
+        self._takeover_gate.clear()
         instances = set(self._quota) | {slot.current for slot in self._slots.values() if slot.current is not None}
         for slot in self._slots.values():
             self._cancel_idle(slot)
@@ -338,6 +336,7 @@ class ComputerRegistry:
         for inst in [inst for inst in self._quota if inst.owner.key == key and inst.state == "CLOSING"]:
             if (task := self._begin_close(None, inst)) is not None:
                 out = await asyncio.shield(task)
+                self._takeover_gate.acknowledge(inst, out)
                 if out.cleanup_error is not None:
                     raise out.cleanup_error
 
@@ -389,16 +388,15 @@ class ComputerRegistry:
 
             # A forced exit alone is harmless after a positive release acknowledgement.
             if out.blocks_takeover:
-                raise p.ComputerError(
-                    "blocked",
-                    "No new operation was sent. Previous desktop input release failed or could not be confirmed. "
-                    "Check the desktop before trying again.",
-                )
+                self._takeover_gate.acknowledge(other, out)
+                raise takeover_blocked_error()
 
     async def _start(self, slot: _Slot, owner: Owner, seen_epoch: int) -> _Instance:
         await self._ensure_singleton_desktop(owner)
         if slot.close_epoch != seen_epoch:
             raise p.ComputerError("not_found", "Desktop helper was closed while waiting.")
+        if (blocked := self._takeover_gate.consume()) is not None:
+            raise blocked
         lease = self._lease_obj()
         lease.acquire(str(owner.key))
         try:
@@ -497,13 +495,16 @@ class ComputerRegistry:
             raise
 
         if reason is None:
-            await self._finish(inst)
-            return CloseOutcome.snapshot(inst.driver, finished=True, error=cleanup_error)
+            out = CloseOutcome.snapshot(inst.driver, finished=True, error=cleanup_error)
+            await self._finish(inst, out)
+            return out
 
         logger.warning("Graceful close of CUA helper %s failed (%s); killing it", inst.owner.key, reason)
         if await asyncio.to_thread(self._terminate, inst):
-            await self._finish(inst)
-            return CloseOutcome.snapshot(inst.driver, finished=True, error=cleanup_error, forced_reason=reason)
+            forced = reason if inst.driver.peek_shutdown().forced else None
+            out = CloseOutcome.snapshot(inst.driver, finished=True, error=cleanup_error, forced_reason=forced)
+            await self._finish(inst, out)
+            return out
 
         inst.close_task = None
         self._arm_exit_watcher(inst)
@@ -540,7 +541,7 @@ class ComputerRegistry:
         inst.reap_task = loop.create_task(_watch())
         inst.reap_task.add_done_callback(_consume_task_exception)
 
-    async def _finish(self, inst: _Instance) -> None:
+    async def _finish(self, inst: _Instance, out: CloseOutcome | None = None) -> None:
         # Exit may race close()/terminate_sync() after their last alive check.
         try:
             await asyncio.to_thread(inst.driver.finalize_exit)
@@ -549,6 +550,7 @@ class ComputerRegistry:
             raise
         except Exception:
             logger.exception("Could not finalize an exited desktop helper")
+        self._takeover_gate.record(inst, out or CloseOutcome.snapshot(inst.driver, finished=True))
         inst.state = "CLOSED"
         inst.close_task = None
         reap, inst.reap_task = inst.reap_task, None

@@ -238,7 +238,9 @@ def score(
 ) -> dict[str, Any]:
     data = json.loads((session / "session.json").read_text(encoding="utf-8"))
     events = [
-        json.loads(line) for line in (session / "trajectory/events.jsonl").read_text(encoding="utf-8").splitlines()
+        json.loads(line)
+        for line in (session / "trajectory/events.jsonl").read_text(encoding="utf-8").split("\n")
+        if line.strip()
     ]
     actions = {
         e["operation_id"]

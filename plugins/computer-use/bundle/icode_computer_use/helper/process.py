@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import ctypes
 import hashlib
 import io
 import logging
@@ -21,12 +20,28 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Generator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any, BinaryIO, Final, cast
+from typing import IO, Any, BinaryIO, Final
 
 from ..policy import scrub_child_env
 from ..protocol import ComputerError
+from ._posix import (
+    get_linux_prctl as _get_linux_prctl,
+)
+from ._posix import (
+    posix_group_alive as _posix_group_alive,
+)
+from ._posix import (
+    posix_kill_group as _posix_kill_group,
+)
+from ._posix import (
+    preexec_pdeathsig as _preexec_pdeathsig,
+)
+from ._posix import (
+    start_macos_watchdog as _start_macos_watchdog,
+)
 from ._win32 import (
     terminate_windows as _terminate_windows,
 )
@@ -66,13 +81,8 @@ logger = logging.getLogger(__name__)
 
 _CREATE_SUSPENDED: Final = 0x00000004
 _CREATE_NEW_PROCESS_GROUP: Final = 0x00000200
-_PR_SET_PDEATHSIG: Final = 1
-_SIGKILL: Final = 9
 _KILL_TIMEOUT: Final = 5.0
 _GRACEFUL_CLOSE_TIMEOUT: Final = 3.0
-
-_LINUX_PRCTL: Any | None = None
-_LINUX_PRCTL_PROBED = False
 
 
 def which_trusted(name: str) -> str | None:
@@ -140,131 +150,6 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-def _linux_proc_group_has_live_member(pgid: int, proc_root: Path = Path("/proc")) -> bool | None:
-    try:
-        entries = list(proc_root.iterdir())
-    except OSError:
-        return None
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        try:
-            raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        rparen = raw.rfind(")")
-        if rparen < 0:
-            continue
-        fields = raw[rparen + 1 :].split()
-        if len(fields) < 3:
-            continue
-        state = fields[0]
-        try:
-            member_pgid = int(fields[2])
-        except ValueError:
-            continue
-        if member_pgid == pgid and state not in {"Z", "X", "x"}:
-            return True
-    return False
-
-
-def _posix_group_alive(pid: int) -> bool:
-    if sys.platform == "win32" or pid <= 0:
-        return False
-    killpg = getattr(os, "killpg", None)
-    if killpg is None:
-        return False
-    try:
-        killpg(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    if sys.platform.startswith("linux"):
-        live = _linux_proc_group_has_live_member(pid)
-        if live is not None:
-            return live
-    return True
-
-
-def _posix_kill_group(pid: int) -> None:
-    posix_os = cast(Any, os)
-    pgid = pid
-    with contextlib.suppress(OSError):
-        pgid = int(posix_os.getpgid(pid))
-    with contextlib.suppress(OSError):
-        posix_os.killpg(pgid, _SIGKILL)
-    with contextlib.suppress(OSError):
-        os.kill(pid, _SIGKILL)
-
-
-def _get_linux_prctl() -> Any | None:
-    global _LINUX_PRCTL, _LINUX_PRCTL_PROBED
-    if _LINUX_PRCTL_PROBED:
-        return _LINUX_PRCTL
-    _LINUX_PRCTL_PROBED = True
-    if not sys.platform.startswith("linux"):
-        return None
-    try:
-        _LINUX_PRCTL = ctypes.CDLL(None, use_errno=True).prctl
-    except OSError:
-        _LINUX_PRCTL = None
-    return _LINUX_PRCTL
-
-
-def _preexec_pdeathsig(parent_pid: int) -> None:  # pragma: no cover
-    if not sys.platform.startswith("linux"):
-        return
-    prctl = _LINUX_PRCTL
-    if prctl is None:
-        return
-    try:
-        prctl(_PR_SET_PDEATHSIG, _SIGKILL, 0, 0, 0)
-    except OSError:
-        return
-    if os.getppid() != parent_pid:
-        os._exit(1)
-
-
-def _start_macos_watchdog(child_pid: int) -> tuple[int, subprocess.Popen[Any]] | None:  # pragma: no cover
-    if sys.platform != "darwin":
-        return None
-    read_fd: int | None = None
-    write_fd: int | None = None
-    try:
-        read_fd, write_fd = os.pipe()
-        script = (
-            "import os, signal, sys\n"
-            "data = b''\n"
-            "try:\n    data = os.read(int(sys.argv[1]), 1)\n"
-            "except OSError:\n    pass\n"
-            "if data == b'0':\n    sys.exit(0)\n"
-            "try:\n    os.killpg(int(sys.argv[2]), signal.SIGKILL)\n"
-            "except OSError:\n    pass\n"
-        )
-        proc = subprocess.Popen(
-            [sys.executable, "-c", script, str(read_fd), str(int(child_pid))],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            pass_fds=(read_fd,),
-            start_new_session=True,
-        )
-        os.close(read_fd)
-        read_fd = None
-        return write_fd, proc
-    except OSError:
-        if read_fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(read_fd)
-        if write_fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(write_fd)
-        return None
-
-
 def _wait_popen_bounded(popen: subprocess.Popen[Any], timeout: float) -> bool:
     try:
         popen.wait(timeout=max(0.0, timeout))
@@ -281,10 +166,13 @@ class ChildProcess:
     start_time: float
     _popen: subprocess.Popen[bytes] = field(compare=False, repr=False)
     _job: int | None = field(default=None, compare=False, repr=False)
+    _job_users: int = field(default=0, compare=False, repr=False)
+    _job_close_pending: bool = field(default=False, compare=False, repr=False)
     _exited: bool = field(default=False, compare=False, repr=False)
     _watchdog_fd: int | None = field(default=None, compare=False, repr=False)
     _watchdog_proc: subprocess.Popen[Any] | None = field(default=None, compare=False, repr=False)
     _win_rundown_handles: list[int] = field(default_factory=list, compare=False, repr=False)
+    _win_rundown_polling: bool = field(default=False, compare=False, repr=False)
     _win_rundown_captured: bool = field(default=False, compare=False, repr=False)
     _win_job_query_failures: int = field(default=0, compare=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, compare=False, repr=False)
@@ -308,19 +196,41 @@ class ChildProcess:
 
     def _poll_win_rundown_handles(self) -> bool:
         with self._lock:
+            if self._exited:
+                return False
+            if self._win_rundown_polling:
+                # Another thread is probing rundown handles; conservatively stay alive without blocking.
+                return True
+            if not self._win_rundown_handles:
+                return False
+            self._win_rundown_polling = True
             handles = list(self._win_rundown_handles)
-            self._win_rundown_handles.clear()
-        still_open: list[int] = []
-        for handle in handles:
-            if _win_handle_alive(handle):
-                still_open.append(handle)
-            else:
-                _win_close_handle(handle)
-        if still_open:
+        dead: list[int] = []
+        any_alive = False
+        try:
+            for handle in handles:
+                if _win_handle_alive(handle):
+                    any_alive = True
+                else:
+                    dead.append(handle)
+        finally:
+            to_close: list[int] = []
             with self._lock:
-                self._win_rundown_handles.extend(still_open)
-            return True
-        return False
+                self._win_rundown_polling = False
+                if dead:
+                    dead_set = set(dead)
+                    kept: list[int] = []
+                    for handle in self._win_rundown_handles:
+                        if handle in dead_set:
+                            to_close.append(handle)
+                            dead_set.discard(handle)
+                        else:
+                            kept.append(handle)
+                    self._win_rundown_handles = kept
+                remaining = bool(self._win_rundown_handles)
+            for handle in to_close:
+                _win_close_handle(handle)
+        return any_alive or remaining
 
     def _close_win_rundown_handles(self) -> None:
         with self._lock:
@@ -333,16 +243,19 @@ class ChildProcess:
         if sys.platform == "win32":
             if self._popen.poll() is None:
                 return True
-            job = self._take_job()
-            if job is not None:
-                job_alive = _win_job_alive(job)
-                if job_alive is True:
-                    self._win_job_query_failures = 0
-                    return True
-                if job_alive is None:
-                    self._win_job_query_failures += 1
-                    if not (self._win_rundown_captured and self._win_job_query_failures >= 3):
+            with self._borrow_job() as job:
+                if job is not None:
+                    job_alive = _win_job_alive(job)
+                    if job_alive is True:
+                        with self._lock:
+                            self._win_job_query_failures = 0
                         return True
+                    if job_alive is None:
+                        with self._lock:
+                            self._win_job_query_failures += 1
+                            fallback = self._win_rundown_captured and self._win_job_query_failures >= 3
+                        if not fallback:
+                            return True
             return self._poll_win_rundown_handles()
         return self._popen.poll() is None or _posix_group_alive(self.pid)
 
@@ -353,11 +266,11 @@ class ChildProcess:
         if self._tree_alive():
             return True
         self._mark_exited()
-        return False
+        return not self._exited
 
     def _mark_exited(self) -> None:
         with self._lock:
-            if self._exited:
+            if self._exited or self._win_rundown_polling or self._win_rundown_handles:
                 return
             self._exited = True
         # Close stdin only here; stdout is closed by the driver after joining its reader thread.
@@ -380,16 +293,37 @@ class ChildProcess:
             with contextlib.suppress(OSError, ValueError):
                 self._popen.stdout.close()
 
-    def _take_job(self) -> int | None:
+    @contextlib.contextmanager
+    def _borrow_job(self) -> Generator[int | None]:
+        """Keep the Windows Job handle open for the full duration of a query or termination call."""
         with self._lock:
-            return self._job
+            if self._job is None or self._job_close_pending or self._exited:
+                job = None
+            else:
+                self._job_users += 1
+                job = self._job
+        try:
+            yield job
+        finally:
+            if job is not None:
+                to_close: int | None = None
+                with self._lock:
+                    self._job_users -= 1
+                    if self._job_close_pending and self._job_users == 0 and self._job is not None:
+                        to_close = self._job
+                        self._job = None
+                if to_close is not None:
+                    _win_close_handle(to_close)
 
     def _close_job(self) -> None:
+        to_close: int | None = None
         with self._lock:
-            job = self._job
-            self._job = None
-        if job is not None:
-            _win_close_handle(job)
+            self._job_close_pending = True
+            if self._job_users == 0 and self._job is not None:
+                to_close = self._job
+                self._job = None
+        if to_close is not None:
+            _win_close_handle(to_close)
 
     def _close_watchdog(self) -> None:
         with self._lock:
@@ -436,19 +370,27 @@ class ChildProcess:
             with contextlib.suppress(OSError, ValueError):
                 self._popen.stdin.close()
         if sys.platform == "win32":
-            job = self._take_job()
-            handles = _win_open_sync_handles(_win_job_pids(job))
-            if handles:
-                with self._lock:
-                    self._win_rundown_handles.extend(handles)
-                    self._win_rundown_captured = True
-            _terminate_windows(self.pid, job)
+            with self._borrow_job() as job:
+                handles = _win_open_sync_handles(_win_job_pids(job))
+                if handles:
+                    discard = False
+                    with self._lock:
+                        if self._exited:
+                            discard = True
+                        else:
+                            existing = set(self._win_rundown_handles)
+                            self._win_rundown_handles.extend(h for h in handles if h not in existing)
+                            self._win_rundown_captured = True
+                    if discard:
+                        for handle in handles:
+                            _win_close_handle(handle)
+                _terminate_windows(self.pid, job)
         else:
             _posix_kill_group(self.pid)
 
-    def terminate_tree_sync(self, *, timeout: float = _KILL_TIMEOUT) -> None:
+    def terminate_tree_sync(self, *, timeout: float = _KILL_TIMEOUT) -> bool:
         if not self.alive:
-            return
+            return False
         try:
             self._kill_once()
             if not _wait_popen_bounded(self._popen, timeout):
@@ -463,10 +405,11 @@ class ChildProcess:
         finally:
             if not self._tree_alive():
                 self._mark_exited()
+        return True
 
-    async def terminate_tree(self, *, timeout: float = _KILL_TIMEOUT) -> None:
+    async def terminate_tree(self, *, timeout: float = _KILL_TIMEOUT) -> bool:
         if not self.alive:
-            return
+            return False
         try:
             await asyncio.to_thread(self._kill_once)
             if not await asyncio.to_thread(_wait_popen_bounded, self._popen, timeout):
@@ -477,13 +420,13 @@ class ChildProcess:
                 await asyncio.to_thread(self._kill_once)
                 await asyncio.to_thread(self._wait_tree_bounded, 0.5)
         except RuntimeError:
-            self.terminate_tree_sync(timeout=min(timeout, 1.5))
-            return
+            return self.terminate_tree_sync(timeout=min(timeout, 1.5))
         except Exception:
             logger.exception("Failed to terminate CUA helper process tree (pid=%d)", self.pid)
         finally:
             if not self._tree_alive():
                 self._mark_exited()
+        return True
 
 
 def _close_popen_pipes(popen: subprocess.Popen[bytes]) -> None:

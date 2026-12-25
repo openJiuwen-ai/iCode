@@ -299,7 +299,7 @@ def repack_wheel_with_helper(
 def _parse_cargo_executable(stdout: str, *, bin_name: str = "icode-cua-helper") -> Path | None:
     """Extract the built binary path from ``cargo build --message-format=json-render-diagnostics``."""
     found: Path | None = None
-    for line in stdout.splitlines():
+    for line in stdout.split("\n"):
         raw = line.strip()
         if not raw or not raw.startswith("{"):
             continue

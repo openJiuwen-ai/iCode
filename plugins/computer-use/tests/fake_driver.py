@@ -57,6 +57,7 @@ class FakeDriver:
         self._occluded_ref = simulate_occluded_ref
 
         self._open = False
+        self._forced = False
         self._on_disconnect: Callable[[], None] | None = None
         self._inflight: set[asyncio.Task[object]] = set()
         self.clipboard_text = "initial clipboard"
@@ -118,7 +119,7 @@ class FakeDriver:
         return self._state if self._open else None
 
     def peek_shutdown(self) -> ShutdownReport:
-        return ShutdownReport()
+        return ShutdownReport(forced=self._forced)
 
     def trigger_disconnect(self) -> None:
         self._open = False
@@ -139,6 +140,7 @@ class FakeDriver:
 
     async def start(self, *, on_disconnect: Callable[[], None] | None = None) -> None:
         self._on_disconnect = on_disconnect
+        self._forced = False
         if self._start_delay > 0:
             await self._track(asyncio.sleep(self._start_delay))
         self._open = True
@@ -277,5 +279,6 @@ class FakeDriver:
         self.terminate_calls += 1
         for task in list(self._inflight):
             task.cancel()
-        if not self._refuse_terminate:
+        if self._open and not self._refuse_terminate:
             self._open = False
+            self._forced = True

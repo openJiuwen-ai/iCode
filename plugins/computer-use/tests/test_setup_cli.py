@@ -980,6 +980,8 @@ def test_trajectory_eval_detects_structured_takeovers_and_handles_missing_usage(
 
 @pytest.mark.parametrize("separator", [" ", "\u2028", "\u2029"])
 def test_jsonl_preserves_unicode_separators(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, separator: str) -> None:
+    import importlib.util
+
     title = f"My{separator}Doc"
     frames = [
         {
@@ -992,12 +994,33 @@ def test_jsonl_preserves_unicode_separators(tmp_path: Path, monkeypatch: pytest.
     wire = "".join(json.dumps(frame, ensure_ascii=False) + "\n" for frame in frames)
     monkeypatch.setattr(setup_cli, "_run_handshake", lambda binary, *, timeout: (0, wire, ""))
     assert setup_cli._probe_helper(tmp_path / "helper")[0]
+
+    build_wheel_path = Path(__file__).resolve().parents[1] / "scripts" / "build_wheel.py"
+    spec = importlib.util.spec_from_file_location("_test_build_wheel_jsonl", build_wheel_path)
+    assert spec is not None and spec.loader is not None
+    build_wheel = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build_wheel)
+
     artifact = {
         "reason": "compiler-artifact",
         "target": {"name": "icode-cua-helper", "kind": ["bin"]},
         "executable": title,
     }
-    assert setup_cli._parse_cargo_executable(json.dumps(artifact, ensure_ascii=False) + "\n") == Path(title)
+    wrong_target = {
+        "reason": "compiler-artifact",
+        "target": {"name": "other-bin", "kind": ["bin"]},
+        "executable": "/wrong/bin",
+    }
+    cargo_out = (
+        "{not valid json\n"
+        + json.dumps(wrong_target, ensure_ascii=False)
+        + "\n"
+        + json.dumps(artifact, ensure_ascii=False)
+        + "\n"
+    )
+    assert setup_cli._parse_cargo_executable(cargo_out) == Path(title)
+    assert build_wheel._parse_cargo_executable(cargo_out) == Path(title)
+    assert build_wheel._parse_cargo_executable("{not valid json\n" + json.dumps(wrong_target) + "\n") is None
 
 
 def test_uninstall_distinguishes_inaccessible_from_missing(
