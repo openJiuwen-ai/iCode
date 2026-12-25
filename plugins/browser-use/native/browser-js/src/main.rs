@@ -707,9 +707,20 @@ fn main() {
             timeout_ms,
             readonly,
         })) if v == PROTOCOL_VERSION => {
+            let run_id = run.clone();
             let timeout = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
             let out = execute_run(run, code, timeout, readonly, cancel_flag, rx);
-            if write_json_line(&out).is_err() {
+            if let Err(err) = write_json_line(&out) {
+                if err.kind() == io::ErrorKind::InvalidData {
+                    let err_frame = json!({
+                        "v": PROTOCOL_VERSION,
+                        "op": "error",
+                        "run": run_id,
+                        "code": "frame_too_large",
+                        "error": err.to_string(),
+                    });
+                    let _ = write_json_line(&err_frame);
+                }
                 std::process::exit(1);
             }
         }

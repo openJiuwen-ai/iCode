@@ -754,7 +754,7 @@ async def test_g4_s01_s02_s03_obscured_closed_shadow_focus_and_negative_wait(tmp
       <div id="cov-cnt">0</div><div id="open-cnt">0</div>
       <div id="closed-host"></div>
       <div id="open-host"></div>
-      <div id="ce-jump" contenteditable="true"><input id="ce-inner" value="keep"></div>
+      <div id="ce-jump" contenteditable="true">jump</div><input id="ce-inner" value="keep">
       <div id="ce-ok" contenteditable="true">old</div>
       <div id="ready">Ready</div>
       <script>

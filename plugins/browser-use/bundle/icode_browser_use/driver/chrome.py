@@ -32,10 +32,17 @@ from .navigation import navigate_and_wait_ready
 from .security import disable_downloads, enable_document_fetch_guard, ensure_navigation_allowed, handle_fetch_paused
 from .tabs import (
     TabRecord,
+    activate_target_verified,
     attach_page_target,
     call_isolated_dom,
+    create_target_cancel_safe,
+    handle_popup_target_created,
     load_verified_dom_runtime,
+    poll_wait_for,
+    read_tab_title_live,
     refresh_tab_url_if_blank,
+    rollback_provisional_target,
+    snapshot_tab,
 )
 
 
@@ -63,23 +70,41 @@ class ChromeDriver:
         self._owner_on_unknown: Callable[[ActionRecord], None] | None = None
         self._instance_gen = 0
         self._runtime_source, self._runtime_sha256 = load_verified_dom_runtime()
-        self._screenshot_dir = (
+        base_shot_dir = (
             Path(config.screenshot_dir)
             if config.screenshot_dir
             else Path(tempfile.gettempdir()) / "icode-browser-use-v3-shots"
         )
+        self._screenshot_dir = base_shot_dir / ".icode-browser-shots"
         self._last_warning = ""
+        self._unhealthy = False
         self._closed = False
 
     @property
     def is_open(self) -> bool:
-        if self._closed or self._launch is None:
+        if self._closed or self._unhealthy:
             return False
-        return self._launch.child.alive
+        if self._launch is None or not self._launch.child.alive:
+            return False
+        return not (self._client is None or self._client.closed)
 
     @property
     def is_tainted(self) -> bool:
-        return self._dispatcher.tainted
+        return self._dispatcher.tainted or self._unhealthy
+
+    @property
+    def exit_confirmed(self) -> bool:
+        return self._launch is None or not self._launch.child.alive
+
+    def _on_process_spawned(self, launch: LaunchResult) -> None:
+        self._launch = launch
+
+    def _on_cdp_disconnect(self) -> None:
+        if self._closed:
+            return
+        self._unhealthy = True
+        if not self._last_warning:
+            self._last_warning = "CDP connection lost unexpectedly."
 
     def peek_state(self) -> BrowserStateCache:
         tabs = tuple(
@@ -114,12 +139,20 @@ class ChromeDriver:
         return tab
 
     async def start(self) -> None:
+        if self._closed:
+            raise BrowserError("cancelled", "Browser driver was closed before startup.")
         self._launch = await launch_chrome(
             executable=self._config.chrome_path,
             headless=self._config.headless,
             ready_timeout=self._config.start_timeout,
+            on_spawn=self._on_process_spawned,
         )
-        client = await CDPClient.connect(self._launch.browser_ws)
+        if self._closed:
+            raise BrowserError("cancelled", "Browser driver was closed before startup.")
+        client = await CDPClient.connect(self._launch.browser_ws, on_disconnect=self._on_cdp_disconnect)
+        self._client = client
+        if self._closed:
+            raise BrowserError("cancelled", "Browser driver was closed before startup.")
         client.on("Page.frameNavigated", self._on_frame_navigated)
         client.on("Page.navigatedWithinDocument", self._on_navigated_within_document)
         client.on("Page.javascriptDialogOpening", self._on_dialog_opening)
@@ -130,10 +163,9 @@ class ChromeDriver:
         await disable_downloads(client)
         with contextlib.suppress(BrowserError):
             await client.send("Target.setDiscoverTargets", {"discover": True}, timeout=5.0)
-        self._client = client
 
     async def _on_navigated_within_document(self, params: dict[str, Any], session_id: str | None) -> None:
-        if not session_id:
+        if self._closed or not session_id:
             return
         url = str(params.get("url") or "")
         frame_id = str(params.get("frameId") or "")
@@ -146,7 +178,7 @@ class ChromeDriver:
                 break
 
     async def _on_dialog_opening(self, params: dict[str, Any], session_id: str | None) -> None:
-        if not session_id:
+        if self._closed or not session_id:
             return
         tab = next((t for t in self._tabs.values() if t.session_id == session_id), None)
         if tab is None:
@@ -160,7 +192,7 @@ class ChromeDriver:
         tab.dialog_event.set()
 
     async def _on_dialog_closed(self, _params: dict[str, Any], session_id: str | None) -> None:
-        if not session_id:
+        if self._closed or not session_id:
             return
         tab = next((t for t in self._tabs.values() if t.session_id == session_id), None)
         if tab is None:
@@ -169,55 +201,33 @@ class ChromeDriver:
         tab.dialog_event.clear()
         tab.dialog_closed_event.set()
 
-    async def _on_target_created(self, params: dict[str, Any], _session_id: str | None) -> None:
-        info = params.get("targetInfo")
-        if not isinstance(info, dict) or info.get("type") != "page":
-            return
-        opener_id = str(info.get("openerId") or "")
-        target_id = str(info.get("targetId") or "")
-        if not opener_id or not target_id or self._client is None:
-            return
-        if any(t.target_id == target_id for t in self._tabs.values()):
-            return
-        opener = next((t for t in self._tabs.values() if t.target_id == opener_id), None)
-        if opener is None:
-            return
-        raw_url = str(info.get("url") or "")
-        if raw_url and raw_url != "about:blank":
-            try:
-                ensure_navigation_allowed(raw_url, self._config)
-            except BrowserError:
-                with contextlib.suppress(BrowserError):
-                    await self._client.send("Target.closeTarget", {"targetId": target_id}, timeout=3.0)
-                return
-        try:
-            session_id, main_frame_id, frame_url = await attach_page_target(
-                self._client,
-                target_id,
-                enable_fetch_guard=enable_document_fetch_guard,
-            )
-            raw_url = frame_url or raw_url
-        except BrowserError:
-            return
+    def _next_tab_id(self) -> str:
         new_id = f"tab-{self._instance_id}-{self._next_tab_num}"
         self._next_tab_num += 1
-        self._tabs[new_id] = TabRecord(
-            tab_id=new_id,
-            target_id=target_id,
-            session_id=session_id,
-            url=raw_url,
-            title=str(info.get("title") or ""),
-            main_frame_id=main_frame_id,
+        return new_id
+
+    async def _on_target_created(self, params: dict[str, Any], _session_id: str | None) -> None:
+        if self._closed or self._client is None:
+            return
+        await handle_popup_target_created(
+            self._client,
+            params,
+            tabs=self._tabs,
+            config=self._config,
+            ensure_navigation_allowed=ensure_navigation_allowed,
+            enable_fetch_guard=enable_document_fetch_guard,
+            make_tab_id=self._next_tab_id,
         )
-        opener.opened_tabs.append(new_id)
 
     async def _on_fetch_paused(self, params: dict[str, Any], session_id: str | None) -> None:
-        if not session_id or self._client is None:
+        if self._closed or not session_id or self._client is None:
             return
         tab = next((t for t in self._tabs.values() if t.session_id == session_id), None)
         await handle_fetch_paused(self._client, params, session_id, tab, self._config)
 
     async def _on_frame_navigated(self, params: dict[str, Any], session_id: str | None) -> None:
+        if self._closed:
+            return
         frame = params.get("frame")
         if not isinstance(frame, dict) or frame.get("parentId"):
             return
@@ -237,18 +247,20 @@ class ChromeDriver:
                         except BrowserError:
                             self._tabs.pop(tab.tab_id, None)
                             if self._active_tab_id == tab.tab_id:
-                                self._active_tab_id = next(iter(self._tabs), "")
+                                self._active_tab_id = ""
                             with contextlib.suppress(BrowserError):
                                 await self._client.send("Target.closeTarget", {"targetId": tab.target_id}, timeout=3.0)
                 break
 
     async def _on_target_destroyed(self, params: dict[str, Any], _session_id: str | None) -> None:
+        if self._closed:
+            return
         tid = str(params.get("targetId") or "")
         for key, tab in list(self._tabs.items()):
             if tab.target_id == tid:
                 del self._tabs[key]
                 if self._active_tab_id == key:
-                    self._active_tab_id = next(iter(self._tabs), "")
+                    self._active_tab_id = ""
                 break
 
     async def open_tab(self, url: str, *, tab_id: str | None = None) -> TabSummary:
@@ -260,28 +272,41 @@ class ChromeDriver:
         provisional_tab_id = ""
 
         async def _rollback_new_tab() -> None:
-            if provisional_tab_id:
-                self._tabs.pop(provisional_tab_id, None)
-            if created_target_id:
-                with contextlib.suppress(Exception):
-                    await client.send("Target.closeTarget", {"targetId": created_target_id}, timeout=2.0)
-            if prev_active_id and prev_active_id in self._tabs:
-                self._active_tab_id = prev_active_id
-                if prev_target_id:
-                    with contextlib.suppress(Exception):
-                        await client.send("Target.activateTarget", {"targetId": prev_target_id}, timeout=2.0)
+            try:
+                ok, next_active, warn = await rollback_provisional_target(
+                    client,
+                    tabs=self._tabs,
+                    created_target_id=created_target_id,
+                    provisional_tab_id=provisional_tab_id,
+                    prev_active_id=prev_active_id,
+                    prev_target_id=prev_target_id,
+                )
+            except asyncio.CancelledError:
+                self._unhealthy = True
+                self._active_tab_id = ""
+                self._last_warning = f"Cancelled while closing provisional target {created_target_id}."
+                raise
+            self._active_tab_id = next_active
+            if not ok:
+                self._unhealthy = True
+                self._last_warning = warn
 
         try:
             if tab_id is not None:
                 tab = self._require_tab(tab_id)
+                if not await activate_target_verified(client, tab.target_id, timeout_s=3.0):
+                    raise BrowserError("unavailable", f"Failed to activate existing tab {tab_id!r}.")
+                self._active_tab_id = tab.tab_id
                 tab.doc_epoch += 1
                 tab.isolated_context_id = None
                 tab.runtime_sha256 = ""
             else:
-                created = await client.send("Target.createTarget", {"url": "about:blank"}, timeout=5.0)
-                created_target_id = str(created.get("targetId") or "")
-                if not created_target_id:
-                    raise BrowserError("chrome_error", "Target.createTarget did not return targetId.")
+                created_target_id, was_cancelled = await create_target_cancel_safe(client)
+                if was_cancelled:
+                    if not created_target_id:
+                        self._unhealthy = True
+                        self._last_warning = "Cancelled during Target.createTarget; quarantining instance."
+                    raise asyncio.CancelledError()
                 session_id, main_frame_id, _ = await attach_page_target(
                     client, created_target_id, enable_fetch_guard=enable_document_fetch_guard
                 )
@@ -322,47 +347,22 @@ class ChromeDriver:
 
     async def read_tab_title(self, tab_id: str) -> str:
         """Read live ``document.title`` from the tab's Isolated World and update cache (never falls back to stale)."""
-        tab = self._require_tab(tab_id)
-        client = self._require_client()
-        res = await call_isolated_dom(
-            client,
-            tab,
+        return await read_tab_title_live(
+            self._require_client(),
+            self._require_tab(tab_id),
             runtime_source=self._runtime_source,
             runtime_sha256=self._runtime_sha256,
-            run_id=f"title-{tab.doc_epoch}",
-            doc_epoch=tab.doc_epoch,
-            op="tabTitle",
-            payload={},
-            timeout_s=4.0,
         )
-        val = res.get("value")
-        if not isinstance(val, str):
-            raise BrowserError("protocol_error", "tabTitle did not return a string.")
-        tab.title = val
-        return val
 
     async def snapshot(self, tab_id: str, *, limit: int = 80, root_css: str | None = None) -> dict[str, Any]:
-        tab = self._require_tab(tab_id)
-        client = self._require_client()
-        payload: dict[str, Any] = {"limit": limit}
-        if root_css:
-            payload["rootCss"] = root_css
-        res = await call_isolated_dom(
-            client,
-            tab,
+        return await snapshot_tab(
+            self._require_client(),
+            self._require_tab(tab_id),
             runtime_source=self._runtime_source,
             runtime_sha256=self._runtime_sha256,
-            run_id=f"snap-{tab.doc_epoch}",
-            doc_epoch=tab.doc_epoch,
-            op="snapshot",
-            payload=payload,
+            limit=limit,
+            root_css=root_css,
         )
-        val = res.get("value")
-        if not isinstance(val, dict):
-            raise BrowserError("protocol_error", "snapshot returned a non-object value.")
-        if isinstance(val.get("title"), str):
-            tab.title = val["title"]
-        return val
 
     async def eval_dom_op(
         self,
@@ -403,7 +403,7 @@ class ChromeDriver:
         png_bytes = base64.b64decode(raw_b64)
         width, height = _png_dimensions(png_bytes)
         outcome = ScreenshotOutcome(path="", data=png_bytes, width=width, height=height, mime_type="image/png")
-        saved_path = await save_screenshot(self._screenshot_dir, outcome, keep=20)
+        saved_path = await save_screenshot(self._screenshot_dir, outcome)
         return ScreenshotOutcome(
             path=str(saved_path),
             data=png_bytes,
@@ -412,28 +412,27 @@ class ChromeDriver:
             mime_type="image/png",
         )
 
-    async def wait_for(self, tab_id: str, *, css: str, state: str = "visible", timeout_s: float = 5.0) -> bool:
-        tab = self._require_tab(tab_id)
-        client = self._require_client()
-        clamped = max(0.05, min(timeout_s, 15.0))
-        deadline = time.monotonic() + clamped
-        while True:
-            res = await call_isolated_dom(
-                client,
-                tab,
-                runtime_source=self._runtime_source,
-                runtime_sha256=self._runtime_sha256,
-                run_id=f"wait-{tab.doc_epoch}",
-                doc_epoch=tab.doc_epoch,
-                op="waitCheck",
-                payload={"css": css, "state": state},
-            )
-            val = res.get("value")
-            if isinstance(val, dict) and val.get("ready") is True:
-                return True
-            if time.monotonic() >= deadline:
-                return False
-            await asyncio.sleep(0.05)
+    async def wait_for(
+        self,
+        tab_id: str,
+        *,
+        css: str,
+        state: str = "visible",
+        timeout_s: float = 5.0,
+        expected_doc_epoch: int | None = None,
+    ) -> bool:
+        return await poll_wait_for(
+            self._require_client(),
+            self._require_tab,
+            tab_id,
+            runtime_source=self._runtime_source,
+            runtime_sha256=self._runtime_sha256,
+            css=css,
+            state=state,
+            timeout_s=timeout_s,
+            expected_doc_epoch=expected_doc_epoch,
+            monotonic=time.monotonic,
+        )
 
     async def get_dialog(self, tab_id: str) -> dict[str, Any] | None:
         return self._require_tab(tab_id).pending_dialog
@@ -521,7 +520,7 @@ class ChromeDriver:
         def _remove_closed() -> None:
             self._tabs.pop(tab_id, None)
             if self._active_tab_id == tab_id:
-                self._active_tab_id = next(iter(self._tabs), "")
+                self._active_tab_id = ""
 
         return await close_browser_tab(
             client,
@@ -560,15 +559,18 @@ class ChromeDriver:
         if self._owner_on_unknown is not None:
             self._owner_on_unknown(enriched)
 
-    async def close(self) -> None:
-        if self._closed:
+    async def close(self, *, deadline: float | None = None) -> None:
+        if self._closed and self._launch is None and (self._client is None or self._client.closed):
             return
         confirmed, warning = await shutdown_browser_gracefully(
             self._client,
             self._launch,
             budget_s=self._config.close_timeout,
+            deadline=deadline,
         )
         self._last_warning = warning
+        if self._client is not None and self._client.closed:
+            self._client = None
         if confirmed:
             self._closed = True
             self._client = None
@@ -576,7 +578,7 @@ class ChromeDriver:
             self._tabs.clear()
 
     def terminate_sync(self) -> None:
-        if self._closed:
+        if self._closed and self._launch is None:
             return
         confirmed, warning = terminate_browser_sync(self._launch)
         self._last_warning = warning

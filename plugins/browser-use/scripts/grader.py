@@ -458,6 +458,26 @@ def evaluate_batch_thresholds(
     return True, "release_pass"
 
 
+def normalize_trial_key(group: Any, task: Any, seed: Any) -> tuple[str, str, int]:
+    """Canonical ``(GROUP, TASK, seed)`` identity shared across scheduling, resume, and grading."""
+    g = str(group or "").strip().upper()
+    t = str(task or "").strip().upper()
+    if not g or not t:
+        raise ValueError(f"Empty group or task in trial key: group={group!r}, task={task!r}")
+    if isinstance(seed, bool) or seed is None:
+        raise ValueError(f"Invalid seed in trial key: {seed!r}")
+    if type(seed) is int:
+        s = seed
+    elif isinstance(seed, str):
+        stripped = seed.strip()
+        if not stripped or not (stripped.isdigit() or (stripped.startswith("-") and stripped[1:].isdigit())):
+            raise ValueError(f"Invalid integer seed in trial key: {seed!r}")
+        s = int(stripped)
+    else:
+        raise ValueError(f"Invalid seed type in trial key: {seed!r}")
+    return (g, t, s)
+
+
 def _check_positive_live_provenance(
     provenance: dict[str, Any],
     rebuilt: Sequence[dict[str, Any]],
@@ -471,6 +491,9 @@ def _check_positive_live_provenance(
         return False, "offline_verification_only batch cannot satisfy live release gate"
     if str(provenance.get("launch_mode") or "") != "live_release":
         return False, "live release requires explicit provenance launch_mode='live_release'"
+    chrome_ver = str(provenance.get("chrome_version") or "").strip()
+    if not chrome_ver or chrome_ver.lower() in {"unknown", "n/a", "none", "(unresolved)"}:
+        return False, "live release requires verified non-empty chrome_version in provenance"
     manifest = provenance.get("live_manifest")
     exp_manifest = provenance.get("expected_live_manifest")
     if not isinstance(manifest, dict) or not isinstance(exp_manifest, dict):
@@ -555,10 +578,17 @@ def _validate_rebuilt_release_batch(
 ) -> tuple[bool, str, dict[str, Any]]:
     """Internal post-rebuild gate: validates batch completeness, provenance, isolation, and thresholds."""
     allowed_map = allowed_tools_by_group if allowed_tools_by_group is not None else DEFAULT_ALLOWED_TOOLS_BY_GROUP
-    expected_keys = {(g, t, s) for g in expected_groups for t in expected_tasks for s in expected_seeds}
-    seen_counts = Counter(
-        (str(r.get("group") or ""), str(r.get("task") or ""), int(r.get("seed") or -1)) for r in results
-    )
+    expected_keys = {
+        normalize_trial_key(g, t, s) for g in expected_groups for t in expected_tasks for s in expected_seeds
+    }
+    normalized_rows: list[tuple[tuple[str, str, int], dict[str, Any]]] = []
+    for r in results:
+        try:
+            key = normalize_trial_key(r.get("group"), r.get("task"), r.get("seed"))
+        except ValueError as exc:
+            return False, f"invalid trial identity: {exc}", {}
+        normalized_rows.append((key, r))
+    seen_counts = Counter(k for k, _ in normalized_rows)
     dupes = sorted(k for k, v in seen_counts.items() if v > 1)
     missing = sorted(expected_keys - set(seen_counts))
     extra = sorted(set(seen_counts) - expected_keys)
@@ -606,14 +636,20 @@ def _validate_rebuilt_release_batch(
     expected_model = str(provenance["model"]).strip()
     seen_sessions: set[str] = set()
     seen_run_tokens: set[str] = set()
-    for r in results:
-        grp = str(r.get("group") or "")
-        task = str(r.get("task") or "")
-        seed = int(r.get("seed") or 0)
+    for (grp, task, seed), r in normalized_rows:
         tag = f"{grp} {task} seed={seed}"
 
         if r.get("timed_out") is True:
             return False, f"timed_out trial cannot pass release gate for {tag}", stats
+
+        if (
+            "returncode" in r
+            and r["returncode"] is not None
+            and (type(r["returncode"]) is not int or r["returncode"] != 0)
+        ):
+            return False, f"non-zero process exit (returncode={r['returncode']!r}) for {tag}", stats
+        if require_live_release and ("returncode" not in r or type(r["returncode"]) is not int):
+            return False, f"missing raw returncode for {tag}", stats
 
         rtok = str(r.get("run_token") or "").strip()
         if not rtok:
@@ -774,10 +810,11 @@ def _validate_rebuilt_release_batch(
     dev_tasks = {t for t in expected_tasks if t not in {"M11", "M12"}}
     summary: dict[str, dict[str, int]] = {}
     for g in expected_groups:
-        sub = [r for r in results if str(r.get("group") or "") == g]
-        dev = [r for r in sub if str(r.get("task") or "") in dev_tasks]
-        m11 = [r for r in sub if str(r.get("task") or "") == "M11"]
-        m12 = [r for r in sub if str(r.get("task") or "") == "M12"]
+        g_norm = g.strip().upper()
+        sub = [r for (rg, _rt, _rs), r in normalized_rows if rg == g_norm]
+        dev = [r for r in sub if str(r.get("task") or "").strip().upper() in dev_tasks]
+        m11 = [r for r in sub if str(r.get("task") or "").strip().upper() == "M11"]
+        m12 = [r for r in sub if str(r.get("task") or "").strip().upper() == "M12"]
         summary[g] = {
             "dev_passed": sum(1 for r in dev if r.get("passed") is True),
             "dev_total": len(dev),
@@ -1419,12 +1456,37 @@ def recompute_release_batch_from_facts(
     preflight = provenance.get("preflight") if isinstance(provenance.get("preflight"), dict) else {}
     rebuilt: list[dict[str, Any]] = []
     seen_run_ids: set[str] = set()
+    if require_live_release:
+        if (
+            provenance.get("offline") is True
+            or provenance.get("offline_verification_only") is True
+            or str(provenance.get("mode") or "") == "offline_verification_only"
+        ):
+            return False, "offline_verification_only batch cannot satisfy live release gate", {}
+        if str(provenance.get("launch_mode") or "") != "live_release":
+            return False, "live release requires explicit provenance launch_mode='live_release'", {}
+        chrome_ver = str(provenance.get("chrome_version") or "").strip()
+        if not chrome_ver or chrome_ver.lower() in {"unknown", "n/a", "none", "(unresolved)"}:
+            return False, "live release requires verified non-empty chrome_version in provenance", {}
     for raw in records:
         row = {k: v for k, v in raw.items() if k not in derived_keys}
-        grp = str(row.get("group") or "")
-        task = str(row.get("task") or "")
-        seed = int(row.get("seed") or 0)
+        try:
+            grp, task, seed = normalize_trial_key(row.get("group"), row.get("task"), row.get("seed"))
+        except ValueError as exc:
+            return False, f"invalid trial identity: {exc}", {}
+        row["group"] = grp
+        row["task"] = task
+        row["seed"] = seed
         tag = f"{grp} {task} seed={seed}"
+        if "returncode" in row:
+            raw_rc = row["returncode"]
+            if raw_rc is None:
+                if require_live_release:
+                    return False, f"missing raw returncode for {tag}", {}
+            elif type(raw_rc) is not int:
+                return False, f"invalid raw returncode={raw_rc!r} for {tag}", {}
+        elif require_live_release:
+            return False, f"missing raw returncode for {tag}", {}
         run_id_val = str(row.get("run_id") or "").strip()
         if run_id_val:
             if run_id_val in seen_run_ids:
@@ -1523,7 +1585,7 @@ def recompute_release_batch_from_facts(
             tool_calls=row.get("tool_calls"),
             require_sealed=True,
         )
-        row["passed"] = grade.passed
+        row["passed"] = grade.passed and (row.get("returncode") in (None, 0))
         row["wrong_execution"] = grade.wrong_execution
         rebuilt.append(row)
     return _validate_rebuilt_release_batch(

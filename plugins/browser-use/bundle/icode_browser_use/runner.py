@@ -149,9 +149,10 @@ async def _run_script(
         initial_tab_ids=frozenset(t.tab_id for t in tabs),
         config=config,
         ledger_is_full=ledger_is_full,
+        run_deadline=time.monotonic() + config.op_timeout,
     )
 
-    deadline = time.monotonic() + config.op_timeout
+    deadline = broker.run_deadline if broker.run_deadline is not None else time.monotonic() + config.op_timeout
     proc: SandboxProcess | None = None
     fatal_codes = {"protocol_error", "call_limit_exceeded", "frame_too_large", "doc_changed", "write_halted"}
     try:
@@ -206,13 +207,17 @@ async def _run_script(
                 raise BrowserError("protocol_error", "Helper frame missing string 'op' field.")
             if op == "call":
                 seq = frame.get("seq")
+                reply_payload: dict[str, Any]
                 try:
                     value = await broker.handle_call_frame(frame)
-                    _send_frame(
-                        proc,
-                        {"v": PROTOCOL_VERSION, "op": "result", "run": rid, "seq": seq, "ok": True, "value": value},
-                        max_bytes=config.max_frame_bytes,
-                    )
+                    reply_payload = {
+                        "v": PROTOCOL_VERSION,
+                        "op": "result",
+                        "run": rid,
+                        "seq": seq,
+                        "ok": True,
+                        "value": value,
+                    }
                 except BrowserError as exc:
                     if exc.code in fatal_codes or any(a.dispatch == "unknown" for a in broker.actions):
                         return _build_receipt(
@@ -225,18 +230,27 @@ async def _run_script(
                             partial=broker.calls_used > 0,
                             next_hint="Inspect actions and page state via browser_query before retrying.",
                         )
-                    _send_frame(
-                        proc,
-                        {
-                            "v": PROTOCOL_VERSION,
-                            "op": "result",
-                            "run": rid,
-                            "seq": seq,
-                            "ok": False,
-                            "error": f"{exc.code}: {exc.message}",
-                        },
-                        max_bytes=config.max_frame_bytes,
-                    )
+                    if exc.code == "timeout":
+                        return _build_receipt(
+                            rid,
+                            tab_id,
+                            broker,
+                            status="interrupted",
+                            stop_reason=f"{exc.code}: {exc.message}",
+                            script_result=None,
+                            partial=broker.calls_used > 0 or bool(broker.actions),
+                            next_hint="Execution deadline reached; inspect actions and page state before retrying.",
+                        )
+                    reply_payload = {
+                        "v": PROTOCOL_VERSION,
+                        "op": "result",
+                        "run": rid,
+                        "seq": seq,
+                        "ok": False,
+                        "error": f"{exc.code}: {exc.message}",
+                    }
+                # Sent outside the inner handler so broken-pipe / frame_too_large unwinds to terminal receipt.
+                _send_frame(proc, reply_payload, max_bytes=config.max_frame_bytes)
             elif op == "done":
                 if frame.get("v") != PROTOCOL_VERSION or frame.get("run") != rid:
                     raise BrowserError("protocol_error", "Helper 'done' frame mismatch.")
@@ -277,15 +291,15 @@ async def _run_script(
         broker.revoke()
         raise
     except BrowserError as exc:
-        if exc.code in {"timeout", "frame_too_large"}:
+        if exc.code in {"timeout", "frame_too_large"} or broker.actions:
             return _build_receipt(
                 rid,
                 tab_id,
                 broker,
-                status="interrupted" if exc.code == "timeout" else "error",
+                status="interrupted" if exc.code in {"timeout", "sandbox_error"} else "error",
                 stop_reason=f"{exc.code}: {exc.message}",
                 script_result=None,
-                partial=broker.calls_used > 0,
+                partial=broker.calls_used > 0 or bool(broker.actions),
                 next_hint="Execution halted; inspect actions and page state before retrying.",
             )
         raise

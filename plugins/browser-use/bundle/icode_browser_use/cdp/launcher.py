@@ -187,6 +187,9 @@ def sweep_stale_profiles(
 
 def cleanup_profile(profile_dir: Path, *, retries: int = 12, delay: float = 0.08) -> None:
     """Best-effort recursive deletion of a temporary Chrome profile (retries brief Windows file locks)."""
+    resolved = profile_dir.resolve()
+    if resolved == resolved.parent or resolved == Path.cwd().resolve() or (resolved / ".git").exists():
+        return
     for attempt in range(max(1, retries)):
         if not profile_dir.exists():
             return
@@ -304,15 +307,18 @@ async def launch_chrome(
     if not exe:
         hint = f" ({executable})" if executable else ""
         raise BrowserError("unavailable", f"No Chrome/Chromium/Edge executable found{hint}.")
+    global _stale_sweep_done
+    if not _stale_sweep_done:
+        try:
+            await asyncio.to_thread(sweep_stale_profiles)
+        except OSError:
+            pass
+        else:
+            _stale_sweep_done = True
     profile_dir = Path(tempfile.mkdtemp(prefix="icode-chrome-"))
     if sys.platform != "win32":
         with contextlib.suppress(OSError):
             os.chmod(profile_dir, 0o700)
-    global _stale_sweep_done
-    if not _stale_sweep_done:
-        _stale_sweep_done = True
-        with contextlib.suppress(OSError):
-            await asyncio.to_thread(sweep_stale_profiles, exclude=profile_dir)
     child: ChildProcess | None = None
     try:
         (profile_dir / _PROFILE_LOCK).mkdir()
@@ -332,6 +338,9 @@ async def launch_chrome(
             on_spawn(result)
         return result
     except BaseException:
+        if on_spawn is not None and child is not None:
+            # Ownership transferred synchronously via on_spawn; caller is the sole terminator.
+            raise
         if child is not None:
             try:
                 await child.terminate_tree(timeout=2.0)

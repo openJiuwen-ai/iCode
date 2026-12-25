@@ -28,7 +28,7 @@ from .context_proof import (
     verify_focus_same_document,
     verify_named_targets,
 )
-from .dom_actions import WriteDispatchError, call_async_or_not_sent, call_sync_or_not_sent, normalize_press_key
+from .dom_actions import WriteDispatchError, call_async_or_not_sent, call_sync_or_not_sent, classify_press_key
 from .tabs import TabRecord, call_isolated_dom
 
 __all__ = ["InputDispatcher", "WriteDispatchError"]
@@ -391,12 +391,12 @@ class InputDispatcher:
                 "dialog_open",
                 "A JavaScript dialog is open; respond before pressing keys.",
             )
-        norm_key = normalize_press_key(key)
+        norm_key, err_code, err_msg = classify_press_key(key)
         if norm_key is None:
             raise WriteDispatchError(
-                ActionRecord(seq, "node.press", "not_sent", run_id=run_id, tab_id=tab.tab_id, phase="invalid_key"),
-                "invalid_input",
-                f"Unsupported key: {key!r}",
+                ActionRecord(seq, "node.press", "not_sent", run_id=run_id, tab_id=tab.tab_id, phase="key_rejected"),
+                err_code,
+                err_msg,
                 halt_writes=True,
             )
         canonical_key, down_params, up_params = norm_key

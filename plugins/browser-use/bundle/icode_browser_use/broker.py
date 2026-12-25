@@ -12,6 +12,7 @@ serial ``in_flight <= 1``, call budget, and three-state result checking.
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
@@ -48,14 +49,48 @@ READ_ONLY_METHODS: Final[frozenset[str]] = frozenset(
 _URL_ATTRS: Final[frozenset[str]] = frozenset({"href", "src", "action", "formaction"})
 
 
+def _split_top_level_field(raw: str) -> tuple[str, str]:
+    quote = ""
+    esc = False
+    brackets = 0
+    parens = 0
+    for i, ch in enumerate(raw):
+        if quote:
+            if esc:
+                esc = False
+                continue
+            if ch == "\\":
+                esc = True
+                continue
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+        elif ch == "[":
+            brackets += 1
+        elif ch == "]" and brackets > 0:
+            brackets -= 1
+        elif ch == "(":
+            parens += 1
+        elif ch == ")" and parens > 0:
+            parens -= 1
+        elif brackets == 0 and parens == 0 and ch == ":" and i + 1 < len(raw) and raw[i + 1] == ":":
+            return raw[:i].strip(), raw[i + 2 :].strip()
+    return raw, ""
+
+
 def _spec_attr_name(expr: object) -> str:
     if not isinstance(expr, str):
         return ""
     raw = expr.strip()
-    if "::" in raw:
-        raw = raw.split("::", 1)[1].strip()
-    if raw.startswith("@"):
-        return raw[1:].strip().lower()
+    while raw:
+        if raw.startswith("@"):
+            return raw[1:].strip().lower()
+        _, suffix = _split_top_level_field(raw)
+        if not suffix:
+            return ""
+        raw = suffix
     return ""
 
 
@@ -131,6 +166,7 @@ class RunBroker:
     initial_tab_ids: frozenset[str] = field(default_factory=frozenset)
     config: BrowserConfig | None = None
     ledger_is_full: Callable[[], bool] | None = None
+    run_deadline: float | None = None
     _last_seq: int = 0
     _calls_used: int = 0
     _writes_used: int = 0
@@ -267,12 +303,27 @@ class RunBroker:
                 raise BrowserError("invalid_input", "css selector must be a non-empty string.")
             state = str(args.get("state") or "visible")
             raw_ms = args.get("timeoutMs", 5000)
-            timeout_s = (
-                max(0.05, min(float(raw_ms) / 1000.0, 15.0))
+            req_s = (
+                max(0.0, min(float(raw_ms) / 1000.0, 15.0))
                 if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool)
                 else 5.0
             )
-            ready = await self.driver.wait_for(self.tab_id, css=css, state=state, timeout_s=timeout_s)
+            clamped_by_deadline = False
+            if self.run_deadline is not None:
+                rem_s = self.run_deadline - time.monotonic()
+                if rem_s <= 0:
+                    raise BrowserError("timeout", "Run execution deadline exceeded before waitFor.")
+                clamped_by_deadline = rem_s < req_s
+                timeout_s = min(req_s, rem_s)
+            else:
+                timeout_s = max(0.05, req_s)
+            ready = await self.driver.wait_for(
+                self.tab_id, css=css, state=state, timeout_s=timeout_s, expected_doc_epoch=self.doc_epoch
+            )
+            if not ready and (
+                clamped_by_deadline or (self.run_deadline is not None and time.monotonic() >= self.run_deadline)
+            ):
+                raise BrowserError("timeout", "Run execution deadline exceeded during waitFor.")
             return {"ready": ready}
 
         if method == "tab.one":
@@ -456,13 +507,15 @@ class RunBroker:
         if not isinstance(css, str) or not css.strip():
             raise BrowserError("invalid_input", "css selector must be a non-empty string.")
         limit = args.get("limit", 60)
-        offset = args.get("offset", 0)
+        payload: dict[str, Any] = {"scope": scope, "css": css, "limit": limit}
+        if "offset" in args:
+            payload["offset"] = args["offset"]
         res = await self.driver.eval_dom_op(
             self.tab_id,
             run_id=self.run_id,
             doc_epoch=self.doc_epoch,
             op="queryAll",
-            payload={"scope": scope, "css": css, "limit": limit, "offset": offset},
+            payload=payload,
         )
         state, val = classify_result_field(res, "value")
         if state != "present" or not isinstance(val, dict):
@@ -484,13 +537,15 @@ class RunBroker:
         if not isinstance(spec, dict) or not spec:
             raise BrowserError("invalid_input", "spec must be a non-empty object.")
         limit = args.get("limit", 200)
-        offset = args.get("offset", 0)
+        payload: dict[str, Any] = {"scope": scope, "css": css, "spec": spec, "limit": limit}
+        if "offset" in args:
+            payload["offset"] = args["offset"]
         res = await self.driver.eval_dom_op(
             self.tab_id,
             run_id=self.run_id,
             doc_epoch=self.doc_epoch,
             op="queryFields",
-            payload={"scope": scope, "css": css, "spec": spec, "limit": limit, "offset": offset},
+            payload=payload,
         )
         state, val = classify_result_field(res, "value")
         if state != "present" or not isinstance(val, dict):

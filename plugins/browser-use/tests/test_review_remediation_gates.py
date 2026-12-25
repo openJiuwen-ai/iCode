@@ -91,6 +91,7 @@ async def test_r1_broker_rejects_reused_handle_component() -> None:
     class _ReusingDriver:
         is_open = True
         is_tainted = False
+        exit_confirmed = False
 
         async def tab_info(self, tab_id: str) -> TabSummary:
             return TabSummary(tab_id, "http://127.0.0.1/", "T", True, 1)
@@ -664,6 +665,10 @@ async def test_r8_unconfirmed_browser_close_and_state_cache_component(tmp_path: 
         def is_tainted(self) -> bool:
             return False
 
+        @property
+        def exit_confirmed(self) -> bool:
+            return not self._open
+
         def peek_state(self) -> BrowserStateCache:
             return BrowserStateCache(open_tabs=(TabSummary("tab-1", "http://127.0.0.1/", "T", True, 1),))
 
@@ -673,7 +678,8 @@ async def test_r8_unconfirmed_browser_close_and_state_cache_component(tmp_path: 
         async def start(self) -> None:
             self._open = True
 
-        async def close(self) -> None:
+        async def close(self, *, deadline: float | None = None) -> None:
+            del deadline
             self._close_calls += 1
             if self._close_calls >= self._allow_exit_on_call:
                 self._open = False

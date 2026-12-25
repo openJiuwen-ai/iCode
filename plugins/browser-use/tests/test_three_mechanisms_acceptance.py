@@ -493,6 +493,7 @@ async def test_i09_unconfirmed_close_retains_quota_and_blocks_overwrite() -> Non
     class _StuckDriver:
         is_open = True
         is_tainted = False
+        exit_confirmed = False
 
         def bind_owner_ledger(self, on_unknown: Any, instance_gen: int) -> None:
             del on_unknown, instance_gen
@@ -503,7 +504,8 @@ async def test_i09_unconfirmed_close_retains_quota_and_blocks_overwrite() -> Non
         async def start(self) -> None:
             return
 
-        async def close(self) -> None:
+        async def close(self, *, deadline: float | None = None) -> None:
+            del deadline
             raise RuntimeError("close hung")
 
         def terminate_sync(self) -> None:
@@ -552,6 +554,7 @@ async def test_r02_owner_ledger_capacity_dedup_and_write_refusal() -> None:
     class _NoopDriver:
         is_open = True
         is_tainted = False
+        exit_confirmed = False
 
         async def tab_info(self, tab_id: str) -> TabSummary:
             return TabSummary(tab_id, "http://127.0.0.1:8080/", "T", True, 1)

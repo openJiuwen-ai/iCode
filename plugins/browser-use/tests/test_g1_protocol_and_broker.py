@@ -30,6 +30,10 @@ class _FakeDriver:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.next_dom_response: dict[str, Any] = {"ok": True, "value": {"handle": 1}}
 
+    @property
+    def exit_confirmed(self) -> bool:
+        return not self.is_open
+
     def peek_state(self) -> BrowserStateCache:
         return BrowserStateCache(open_tabs=(TabSummary("tab-1", "http://127.0.0.1/x", "T", True, self.doc_epoch),))
 
@@ -63,7 +67,8 @@ class _FakeDriver:
     async def screenshot(self, tab_id: str) -> ScreenshotOutcome:
         return ScreenshotOutcome("/tmp/shot.png", b"\x89PNG\r\n\x1a\n", 1, 1)
 
-    async def close(self) -> None:
+    async def close(self, *, deadline: float | None = None) -> None:
+        del deadline
         self.is_open = False
 
     def terminate_sync(self) -> None:
@@ -223,6 +228,7 @@ async def test_b08_url_attributes_sanitized_in_attr_and_query_fields() -> None:
     class _AttrDriver:
         is_open = True
         is_tainted = False
+        exit_confirmed = False
 
         def bind_owner_ledger(self, on_unknown: Any, instance_gen: int) -> None:
             del on_unknown, instance_gen

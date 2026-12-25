@@ -481,41 +481,23 @@ async def close_browser_tab(
     return rec, payload
 
 
-_KEY_SPECS: dict[str, tuple[str, str, int, str, int]] = {
-    "Enter": ("Enter", "Enter", 13, "\r", 0),
-    "Tab": ("Tab", "Tab", 9, "", 0),
-    "Shift+Tab": ("Tab", "Tab", 9, "", 8),
-    "Escape": ("Escape", "Escape", 27, "", 0),
-    "Backspace": ("Backspace", "Backspace", 8, "", 0),
-    "Delete": ("Delete", "Delete", 46, "", 0),
-    "ArrowUp": ("ArrowUp", "ArrowUp", 38, "", 0),
-    "ArrowDown": ("ArrowDown", "ArrowDown", 40, "", 0),
-    "ArrowLeft": ("ArrowLeft", "ArrowLeft", 37, "", 0),
-    "ArrowRight": ("ArrowRight", "ArrowRight", 39, "", 0),
-    "Home": ("Home", "Home", 36, "", 0),
-    "End": ("End", "End", 35, "", 0),
-    "PageUp": ("PageUp", "PageUp", 33, "", 0),
-    "PageDown": ("PageDown", "PageDown", 34, "", 0),
-    " ": (" ", "Space", 32, " ", 0),
+_NAV_KEY_SPECS: dict[str, tuple[str, str, int, int]] = {
+    "Tab": ("Tab", "Tab", 9, 0),
+    "Shift+Tab": ("Tab", "Tab", 9, 8),
+    "Escape": ("Escape", "Escape", 27, 0),
 }
-
 _ENTER_ALIASES: frozenset[str] = frozenset({"Enter", "Return", "NumpadEnter", "\r", "\n"})
+_SPACE_ALIASES: frozenset[str] = frozenset({" ", "Space", "Spacebar"})
+_EDIT_NAV_KEYS: frozenset[str] = frozenset(
+    {"Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"}
+)
 
 
-def normalize_press_key(key: str) -> tuple[str, dict[str, Any], dict[str, Any]] | None:
-    """Normalize supported key aliases into canonical key + CDP keyDown/keyUp params."""
-    if not key:
-        return None
-    if key in _ENTER_ALIASES:
-        return (
-            "Enter",
-            {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r"},
-            {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13},
-        )
-    canonical = " " if key in {"Space", "Spacebar", " "} else key
-    spec = _KEY_SPECS.get(canonical)
+def classify_press_key(key: str) -> tuple[tuple[str, dict[str, Any], dict[str, Any]] | None, str, str]:
+    """Single v0.3 press allowlist returning ``(spec_or_none, error_code, error_message)``."""
+    spec = _NAV_KEY_SPECS.get(key)
     if spec is not None:
-        cdp_key, code, vk, text, modifiers = spec
+        cdp_key, code, vk, modifiers = spec
         down_params: dict[str, Any] = {
             "type": "keyDown",
             "key": cdp_key,
@@ -528,22 +510,24 @@ def normalize_press_key(key: str) -> tuple[str, dict[str, Any], dict[str, Any]] 
             "code": code,
             "windowsVirtualKeyCode": vk,
         }
-        if text:
-            down_params["text"] = text
         if modifiers:
             down_params["modifiers"] = modifiers
             up_params["modifiers"] = modifiers
-        return canonical, down_params, up_params
-    if len(canonical) == 1 and ord(canonical) >= 0x20 and ord(canonical) != 0x7F and canonical.isprintable():
+        return (key, down_params, up_params), "", ""
+    if not key:
+        return None, "invalid_input", "Control character or empty key is not supported in press()."
+    if key in _ENTER_ALIASES:
         return (
-            canonical,
-            {
-                "type": "keyDown",
-                "key": canonical,
-                "code": canonical,
-                "windowsVirtualKeyCode": ord(canonical),
-                "text": canonical,
-            },
-            {"type": "keyUp", "key": canonical, "code": canonical, "windowsVirtualKeyCode": ord(canonical)},
+            None,
+            "unsupported_capability",
+            "Enter key is disabled in v0.3 press(); use fill() for multiline text or explicit click() on the target button.",
         )
-    return None
+    if len(key) == 1 and (ord(key) < 0x20 or ord(key) == 0x7F):
+        return None, "invalid_input", "Control character or empty key is not supported in press()."
+    if key in _SPACE_ALIASES or key in _EDIT_NAV_KEYS or len(key) == 1:
+        return (
+            None,
+            "unsupported_capability",
+            "v0.3 press() supports only Tab, Shift+Tab, and Escape; use fill() for text editing or explicit click() on the target control.",
+        )
+    return None, "invalid_input", f"Unsupported press key: {key!r}"

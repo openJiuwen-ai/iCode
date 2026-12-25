@@ -90,6 +90,61 @@ class TrialResult:
     trajectory_events: list[dict[str, Any]] = field(default_factory=list)
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     server_state: dict[str, Any] = field(default_factory=dict)
+    returncode: int | None = None
+
+
+def build_trial_schedule(
+    tasks_raw: str,
+    seeds_raw: str,
+    *,
+    done_keys: set[tuple[str, str, int]] | None = None,
+) -> tuple[list[str], list[int], list[tuple[Literal["A", "C"], str, int]]]:
+    """Parse and validate canonical unique tasks, integer seeds (incl. 0), and (group, task, seed) schedule."""
+    tasks: list[str] = []
+    seen_tasks: set[str] = set()
+    for part in tasks_raw.split(","):
+        tok = part.strip().upper()
+        if not tok:
+            continue
+        if tok not in TASKS:
+            raise ValueError(f"Unknown task {tok!r}; expected one of {TASKS}")
+        if tok in seen_tasks:
+            raise ValueError(f"Duplicate task {tok!r} in --tasks")
+        seen_tasks.add(tok)
+        tasks.append(tok)
+    if not tasks:
+        raise ValueError("--tasks must specify at least one task")
+
+    seeds: list[int] = []
+    seen_seeds: set[int] = set()
+    for part in seeds_raw.split(","):
+        raw = part.strip()
+        if not raw:
+            continue
+        if not (raw.isdigit() or (raw.startswith("-") and raw[1:].isdigit())):
+            raise ValueError(f"Invalid integer seed {raw!r} in --seeds")
+        val = int(raw)
+        if val in seen_seeds:
+            raise ValueError(f"Duplicate seed {val} in --seeds")
+        seen_seeds.add(val)
+        seeds.append(val)
+    if not seeds:
+        raise ValueError("--seeds must specify at least one seed")
+
+    done = {grader.normalize_trial_key(g, t, s) for g, t, s in (done_keys or set())}
+    schedule: list[tuple[Literal["A", "C"], str, int]] = []
+    seen_keys: set[tuple[str, str, int]] = set()
+    for task in tasks:
+        for seed in seeds:
+            pair: tuple[Literal["A", "C"], Literal["A", "C"]] = ("A", "C") if seed % 2 == 1 else ("C", "A")
+            for group in pair:
+                key = grader.normalize_trial_key(group, task, seed)
+                if key in seen_keys:
+                    raise ValueError(f"Duplicate scheduled trial key: {key!r}")
+                seen_keys.add(key)
+                if key not in done:
+                    schedule.append((group, task, seed))
+    return tasks, seeds, schedule
 
 
 def load_resumable_results(
@@ -145,7 +200,10 @@ def load_resumable_results(
     for row in raw_rows:
         if not isinstance(row, dict):
             raise TypeError("--resume row must be an object")
-        key_tuple = (str(row.get("group") or ""), str(row.get("task") or ""), int(row.get("seed") or -1))
+        try:
+            key_tuple = grader.normalize_trial_key(row.get("group"), row.get("task"), row.get("seed"))
+        except ValueError as exc:
+            raise RuntimeError(f"--resume invalid trial key: {exc}") from exc
         if key_tuple in done_keys:
             raise RuntimeError(f"--resume duplicate trial key detected: {key_tuple!r}")
         if row.get("timed_out") is True:
@@ -175,7 +233,7 @@ def load_resumable_results(
             raise RuntimeError(f"--resume row missing trajectory_events: {key_tuple!r}")
         if not isinstance(row.get("exchanges"), list) or not row.get("exchanges"):
             raise RuntimeError(f"--resume row missing exchanges: {key_tuple!r}")
-        grp = str(row.get("group") or "")
+        grp = key_tuple[0]
         allowed = grader.DEFAULT_ALLOWED_TOOLS_BY_GROUP.get(grp, frozenset())
         pf_grp = (
             (expected_provenance.get("preflight") or {}).get(grp)
@@ -397,6 +455,12 @@ def _validate_bundle_tree(bundle_dir: Path, *, env: dict[str, str]) -> str:
     return str(data.get("tree_sha256") or data.get("tree") or "")
 
 
+def _extract_trial_returncode(trial_res: dict[str, Any]) -> int:
+    """Return strict integer returncode; coerce missing, None, bool, or non-int to -1."""
+    raw_rc = trial_res.get("returncode")
+    return raw_rc if type(raw_rc) is int else -1
+
+
 def _detect_chrome_version() -> str:
     chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
     if not chrome.is_file():
@@ -517,19 +581,30 @@ def _save_report(
             "avg_duration_s": round(sum(r.duration_s for r in sub) / len(sub), 2) if sub else 0.0,
         }
 
+    raw_launch_mode = str(provenance.get("launch_mode") or "").strip()
     is_offline = bool(
         offline
         or provenance.get("offline") is True
         or provenance.get("offline_verification_only") is True
-        or str(provenance.get("launch_mode") or "") != "live_release"
+        or raw_launch_mode in {"offline", "offline_test", "offline_verification_only"}
+    )
+    is_live_release = not is_offline and raw_launch_mode == "live_release"
+    effective_launch_mode = (
+        (
+            raw_launch_mode
+            if raw_launch_mode in {"offline", "offline_test", "offline_verification_only"}
+            else "offline_test"
+        )
+        if is_offline
+        else (raw_launch_mode or "live_candidate")
     )
     report = {
-        "track": "offline_verification_only" if is_offline else "isolated_browser_eval",
+        "track": "offline_verification_only" if is_offline else str(provenance.get("track") or "isolated_browser_eval"),
         "offline": is_offline,
-        "launch_mode": "offline_test" if is_offline else str(provenance.get("launch_mode") or "live_candidate"),
+        "launch_mode": effective_launch_mode,
         "model": provenance.get("model") or "(unresolved)",
         "provenance": provenance,
-        "release_ok": False if is_offline else release_ok,
+        "release_ok": release_ok if is_live_release else False,
         "release_verdict": "offline_verification_only" if is_offline else release_verdict,
         "release_stats": release_stats,
         "pending_dispatches": list(pending_dispatches or []),
@@ -553,8 +628,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
 
-    tasks = [t.strip().upper() for t in args.tasks.split(",") if t.strip()]
-    seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+    tasks, seeds, _ = build_trial_schedule(args.tasks, args.seeds)
     base_env = dict(os.environ)
 
     if A_BUNDLE_DIR is None or not A_BUNDLE_DIR.is_dir():
@@ -633,13 +707,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.resume and args.out.is_file():
             results, done_keys = load_resumable_results(args.out, provenance, trial_cls=TrialResult)
 
-        schedule: list[tuple[Literal["A", "C"], str, int]] = []
-        for task in tasks:
-            for seed in seeds:
-                pair: tuple[Literal["A", "C"], Literal["A", "C"]] = ("A", "C") if seed % 2 == 1 else ("C", "A")
-                for group in pair:
-                    if (group, task, seed) not in done_keys:
-                        schedule.append((group, task, seed))
+        _, _, schedule = build_trial_schedule(args.tasks, args.seeds, done_keys=done_keys)
 
         total_expected = len(schedule) + len(done_keys)
 
@@ -707,7 +775,7 @@ def main(argv: list[str] | None = None) -> int:
                         timeout_s=args.timeout,
                     )
                     dur = round(time.monotonic() - t0, 2)
-                    rc = int(trial_res.get("returncode") or 0)
+                    rc = _extract_trial_returncode(trial_res)
                     session_id = str(trial_res.get("session_id") or "")
                     answer = str(trial_res.get("result") or "")
                     err_text = str(trial_res.get("error") or "")
@@ -815,6 +883,7 @@ def main(argv: list[str] | None = None) -> int:
                 trajectory_events=list(audit.get("trajectory_events") or []),
                 tool_calls=list(audit.get("tool_calls") or []),
                 server_state=state,
+                returncode=rc,
             )
             results.append(tr)
             if not timed_out:

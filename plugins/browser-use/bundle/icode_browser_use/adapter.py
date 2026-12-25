@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Annotated
 
 from chrys.extensions import Extension, SessionRuntimeContext, ToolContext, ToolError, TurnContext
 
-from .egress import render_receipt, render_state_cache, sanitize_error, sanitize_url
+from .egress import redact_text, render_receipt, render_state_cache, sanitize_error, sanitize_url
 from .policy import BrowserConfig, Owner, OwnerKey, resolve_owner, validate_run_code, validate_url
 from .protocol import BrowserError
 from .runner import run_query_script, run_write_script
@@ -38,7 +39,8 @@ class BrowserSessionRuntime:
                 closed, warning = await self.registry.close(key)
                 if not closed:
                     # Host pops the session instance before calling aclose() once; do one bounded retry.
-                    closed, warning = await self.registry.close(key, timeout_s=retry_budget)
+                    retry_deadline = time.monotonic() + retry_budget
+                    closed, warning = await self.registry.close(key, deadline=retry_deadline)
                 if closed:
                     self.owners.discard(key)
                 else:
@@ -121,7 +123,7 @@ async def browser_open(
             {
                 "tab_id": summary.tab_id,
                 "url": sanitize_url(summary.url),
-                "title": summary.title,
+                "title": redact_text(summary.title),
                 "doc_epoch": summary.doc_epoch,
                 "mode": "controlled_v0.3",
             },
@@ -193,9 +195,11 @@ async def browser_close(ctx: ToolContext) -> str:
         closed, warning = await reg.close(owner.key)
         payload: dict[str, object] = {"closed": closed, "quota_active": reg.active_quota_count}
         if not closed:
-            payload["cleanup_warning"] = warning or "Unconfirmed browser exit; quota retained."
+            payload["cleanup_warning"] = (
+                redact_text(warning, max_chars=300) if warning else "Unconfirmed browser exit; quota retained."
+            )
         elif warning:
-            payload["cleanup_warning"] = warning
+            payload["cleanup_warning"] = redact_text(warning, max_chars=300)
         return json.dumps(payload, ensure_ascii=False)
     except BrowserError as exc:
         raise ToolError(

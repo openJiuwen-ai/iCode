@@ -439,6 +439,10 @@ async def test_r3_7_real_extension_scope_aclose_bounded_retry_component(tmp_path
         def is_tainted(self) -> bool:
             return False
 
+        @property
+        def exit_confirmed(self) -> bool:
+            return not self._open
+
         def peek_state(self) -> BrowserStateCache:
             return BrowserStateCache(browser_open=self._open)
 
@@ -451,7 +455,8 @@ async def test_r3_7_real_extension_scope_aclose_bounded_retry_component(tmp_path
         async def open_tab(self, url: str, *, tab_id: str | None = None) -> TabSummary:
             return TabSummary(tab_id or "tab-1", url, "T", True, 1)
 
-        async def close(self) -> None:
+        async def close(self, *, deadline: float | None = None) -> None:
+            del deadline
             self.close_calls += 1
             if self.close_calls >= self._exit_on_call:
                 self._open = False
@@ -546,6 +551,7 @@ async def test_r3_8_sync_fallback_timeout_preserves_profile_cleanup_warning_comp
         def __init__(self) -> None:
             self.pid = 88888
             self.alive = True
+            self.sync_calls = 0
 
         async def terminate_tree(self, *, timeout: float = 5.0) -> None:
             del timeout
@@ -553,6 +559,7 @@ async def test_r3_8_sync_fallback_timeout_preserves_profile_cleanup_warning_comp
 
         def terminate_tree_sync(self, *, timeout: float = 2.0) -> None:
             del timeout
+            self.sync_calls += 1
             self.alive = False
 
     prof = tmp_path / "prof-sync-fail"
@@ -595,17 +602,24 @@ async def test_r3_8_sync_fallback_timeout_preserves_profile_cleanup_warning_comp
     tctx = TurnContext.for_testing(tmp_path, session_id="s-r3-8", binding_id="b8", runtime=rt)
     await rt.registry.run(owner, lambda d: asyncio.sleep(0), lazy_start=True)
 
-    res = json.loads(await browser_close(ctx))
+    # 1. Async timeout MUST NOT invoke blocking terminate_tree_sync; quota stays retained.
+    res_timeout = json.loads(await browser_close(ctx))
+    assert child.sync_calls == 0
+    assert res_timeout["closed"] is False and res_timeout["quota_active"] == 1
+    assert "Unconfirmed browser exit" in res_timeout["cleanup_warning"]
+
+    # 2. Explicit sync fallback (terminate_all_sync) kills child, frees quota, and preserves profile warning.
+    rt.registry.terminate_all_sync()
+    assert child.sync_calls == 1
     assert fail_calls == 12
     assert prof.exists()
-    assert res["closed"] is True and res["quota_active"] == 0
-    assert "profile_cleanup_pending" in res["cleanup_warning"]
+    assert rt.registry.active_quota_count == 0
     st = await browser_state(tctx)
     assert "profile_cleanup_pending" in st
 
 
 @pytest.mark.asyncio
-async def test_r3_9_open_tab_attach_failure_rollback_component(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_r3_9_open_tab_attach_failure_rollback_component(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = BrowserConfig(allow_private_origins=True)
     owner = resolve_owner("r3-9-c", "turn", "inv-1", cfg)
     driver = ChromeDriver(owner, cfg)
@@ -620,6 +634,8 @@ async def test_r3_9_open_tab_attach_failure_rollback_component(monkeypatch: pyte
             sent.append((method, p))
             if method == "Target.createTarget":
                 return {"targetId": "tgt-orphan"}
+            if method == "Target.closeTarget":
+                return {"success": True}
             return {}
 
     async def _fail_attach(*args: Any, **kwargs: Any) -> Any:
@@ -632,7 +648,7 @@ async def test_r3_9_open_tab_attach_failure_rollback_component(monkeypatch: pyte
         endpoint="http://127.0.0.1:1",
         browser_ws="ws://127.0.0.1:1/devtools/browser/x",
         child=type("_Alive", (), {"alive": True})(),  # type: ignore[arg-type]
-        profile_dir=Path("."),
+        profile_dir=tmp_path / "unused-profile",
     )
     driver._tabs["tab-1"] = TabRecord("tab-1", "tgt-1", "sess-1", url="http://127.0.0.1/ok", title="OK")
     driver._active_tab_id = "tab-1"
@@ -896,6 +912,10 @@ async def test_r3_session_runtime_aclose_cancel_terminates_remaining_owners_comp
         def is_tainted(self) -> bool:
             return False
 
+        @property
+        def exit_confirmed(self) -> bool:
+            return not self._open
+
         def peek_state(self) -> BrowserStateCache:
             return BrowserStateCache(browser_open=self._open, cleanup_warning=self._warning)
 
@@ -905,7 +925,8 @@ async def test_r3_session_runtime_aclose_cancel_terminates_remaining_owners_comp
         async def start(self) -> None:
             self._open = True
 
-        async def close(self) -> None:
+        async def close(self, *, deadline: float | None = None) -> None:
+            del deadline
             if self._stall_close:
                 started_first.set()
                 await asyncio.sleep(30.0)

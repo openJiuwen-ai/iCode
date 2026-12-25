@@ -133,7 +133,7 @@ def test_gate_5_prb_manifest_exports() -> None:
 
 _RAW_DOM_PROP_RE = re.compile(
     r"\b([A-Za-z_$][\w$]*)\.(?:"
-    r"nodeType|isConnected|parentElement|tagName|namespaceURI|attributes|shadowRoot|"
+    r"nodeType|isConnected|parentElement|childNodes|tagName|namespaceURI|attributes|shadowRoot|"
     r"isContentEditable|labels|scrollIntoView|getBoundingClientRect|checkVisibility|"
     r"getAttribute|hasAttribute|getAttributeNS|matches|closest|contains|focus|dispatchEvent|"
     r"querySelectorAll|querySelector"
@@ -173,3 +173,25 @@ def test_gate_6_dom_runtimes_prototype_safe_no_raw_element_props() -> None:
     assert dom_read_src.count("isRenderedBox(") >= 5, (
         "snapshot() and waitCheck() must share the single isRenderedBox() source of truth."
     )
+
+
+def test_gate_7_no_main_world_runtime_evaluate() -> None:
+    hits: list[str] = []
+    for path in _bundle_py_files():
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            if not (isinstance(node.func, ast.Attribute) and node.func.attr == "send"):
+                continue
+            if not (isinstance(node.args[0], ast.Constant) and node.args[0].value == "Runtime.evaluate"):
+                continue
+            if len(node.args) < 2 or not isinstance(node.args[1], ast.Dict):
+                hits.append(f"{path.relative_to(PLUGIN_ROOT)}:{node.lineno}: Runtime.evaluate missing literal params")
+                continue
+            keys = {k.value for k in node.args[1].keys if isinstance(k, ast.Constant)}
+            if "contextId" not in keys:
+                hits.append(
+                    f"{path.relative_to(PLUGIN_ROOT)}:{node.lineno}: Runtime.evaluate missing required contextId"
+                )
+    assert not hits, "Main-World Runtime.evaluate is forbidden in bundle:\n" + "\n".join(hits)

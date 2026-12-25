@@ -535,6 +535,10 @@ async def test_r2_7_session_runtime_aclose_retains_unconfirmed_owner_component(t
         def is_tainted(self) -> bool:
             return False
 
+        @property
+        def exit_confirmed(self) -> bool:
+            return not self._open
+
         def peek_state(self) -> BrowserStateCache:
             return BrowserStateCache(open_tabs=(), browser_open=self._open)
 
@@ -547,7 +551,8 @@ async def test_r2_7_session_runtime_aclose_retains_unconfirmed_owner_component(t
         async def open_tab(self, url: str, *, tab_id: str | None = None) -> TabSummary:
             return TabSummary(tab_id or "tab-1", url, "T", True, 1)
 
-        async def close(self) -> None:
+        async def close(self, *, deadline: float | None = None) -> None:
+            del deadline
             self.close_calls += 1
             if self.close_calls >= self._exit_on_call:
                 self._open = False
@@ -712,6 +717,10 @@ async def test_r2_10_atexit_unregistered_after_close_component() -> None:
         def is_tainted(self) -> bool:
             return False
 
+        @property
+        def exit_confirmed(self) -> bool:
+            return not self._open
+
         def peek_state(self) -> BrowserStateCache:
             return BrowserStateCache(browser_open=self._open)
 
@@ -721,7 +730,8 @@ async def test_r2_10_atexit_unregistered_after_close_component() -> None:
         async def start(self) -> None:
             self._open = True
 
-        async def close(self) -> None:
+        async def close(self, *, deadline: float | None = None) -> None:
+            del deadline
             if self._allow_close:
                 self._open = False
 

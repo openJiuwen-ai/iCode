@@ -1,10 +1,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Atomic screenshot persistence: staged write in a worker thread, serialized commit & retention (zero chrys/CDP).
+"""Atomic screenshot persistence: staged write in a worker thread, serialized unique commit (zero chrys/CDP).
 
-A screenshot's lifetime follows the folder it is saved in, never the browser that took it: the session's
-own folder, or the extension's per-user folder (pruned to the newest ``keep`` shots) when there is no
-session. Closing a browser therefore never invalidates a path already handed to the model.
+A screenshot's lifetime follows the plugin-owned folder it is saved in, never the browser that took it.
+Auto-pruning is disabled in v0.3 so concurrent sessions or user-owned files sharing a parent directory
+can never be deleted based on filename prefix or suffix heuristics. Closing a browser never invalidates
+a path already handed to the model.
 """
 
 from __future__ import annotations
@@ -22,7 +23,6 @@ from typing import Any
 from .protocol import ScreenshotOutcome
 
 _MIME_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
-_STALE_PART_SECONDS = 600.0
 
 _LOCKS_GUARD = threading.Lock()
 _DIR_LOCKS: dict[Path, threading.Lock] = {}
@@ -49,21 +49,6 @@ def _fill(staged: Path, data: bytes) -> None:
         fh.write(data)
 
 
-def _prune_locked(directory: Path, keep: int) -> None:
-    """Keep the newest *keep* shots (by monotonic commit order) and drop stale staging files."""
-    now = time.time()
-    shots: list[Path] = []
-    with contextlib.suppress(OSError):
-        for entry in directory.iterdir():
-            if entry.name.startswith("shot-"):
-                shots.append(entry)
-            elif entry.suffix == ".part" and now - entry.stat().st_mtime > _STALE_PART_SECONDS:
-                entry.unlink(missing_ok=True)
-    for old in sorted(shots, key=lambda path: path.name)[:-keep]:
-        with contextlib.suppress(OSError):
-            old.unlink(missing_ok=True)
-
-
 def _write_and_publish(
     staged: Path,
     directory: Path,
@@ -72,9 +57,8 @@ def _write_and_publish(
     abandoned: list[bool],
     published: list[Path | None],
     lock: threading.Lock,
-    keep: int,
 ) -> Path | None:
-    """Worker thread: write staged bytes unlocked, then commit and prune atomically under *lock*."""
+    """Worker thread: write staged bytes unlocked, then commit to a unique path under *lock*."""
     try:
         _fill(staged, data)
         with lock:
@@ -83,11 +67,11 @@ def _write_and_publish(
             dir_key = directory.resolve()
             commit_ns = max(time.time_ns(), _LAST_COMMIT_NS.get(dir_key, 0) + 1)
             _LAST_COMMIT_NS[dir_key] = commit_ns
-            final = directory / f"shot-{commit_ns:020d}-{secrets.token_hex(3)}.{ext}"
+            final = directory / f"shot-{commit_ns:020d}-{secrets.token_hex(6)}.{ext}"
+            while final.exists():
+                final = directory / f"shot-{commit_ns:020d}-{secrets.token_hex(6)}.{ext}"
             os.replace(staged, final)
             published[0] = final
-            if keep > 0:
-                _prune_locked(directory, keep)
             return final.resolve()
     finally:
         with contextlib.suppress(OSError):
@@ -95,12 +79,14 @@ def _write_and_publish(
 
 
 async def save_screenshot(directory: Path, shot: ScreenshotOutcome, *, keep: int = 0) -> Path:
-    """Persist *shot* under *directory* and return its absolute path; ``keep > 0`` prunes older shots.
+    """Persist *shot* under *directory* and return its absolute path.
 
-    The staging file is created on the event loop, so the worker thread never creates folders. Publish
-    and retention share a per-directory commit lock with monotonic nanosecond filenames, so a cancelled
-    caller never leaves a published file behind and a concurrent writer never prunes its own fresh shot.
+    *keep* is retained for signature compatibility only; v0.3 disables automatic directory pruning
+    to avoid deleting user files or concurrent writers' shots without persistent ownership tracking.
+    The staging file is created on the event loop, so the worker thread never creates folders. Only
+    this call's own staging file or unreturned published file is ever unlinked on cancellation.
     """
+    del keep
     ext = _MIME_EXT.get(shot.mime_type, "png")
     directory.mkdir(parents=True, exist_ok=True)
     lock = _dir_lock(directory)
@@ -109,7 +95,7 @@ async def save_screenshot(directory: Path, shot: ScreenshotOutcome, *, keep: int
     abandoned = [False]
     published: list[Path | None] = [None]
     job = asyncio.ensure_future(
-        asyncio.to_thread(_write_and_publish, Path(staged), directory, ext, shot.data, abandoned, published, lock, keep)
+        asyncio.to_thread(_write_and_publish, Path(staged), directory, ext, shot.data, abandoned, published, lock)
     )
     job.add_done_callback(_consume_task_exception)
     try:

@@ -424,6 +424,7 @@ async def test_g2_j03_tool_approval_metadata_and_readonly_denies_writes() -> Non
     class _NoopDriver:
         is_open = True
         is_tainted = False
+        exit_confirmed = False
 
         def bind_owner_ledger(self, on_unknown: Any, instance_gen: int) -> None:
             del on_unknown, instance_gen
@@ -457,8 +458,8 @@ async def test_g2_j03_tool_approval_metadata_and_readonly_denies_writes() -> Non
         async def screenshot(self, tab_id: str) -> ScreenshotOutcome:
             return ScreenshotOutcome("", b"", 0, 0)
 
-        async def close(self) -> None:
-            return
+        async def close(self, *, deadline: float | None = None) -> None:
+            del deadline
 
         def terminate_sync(self) -> None:
             return

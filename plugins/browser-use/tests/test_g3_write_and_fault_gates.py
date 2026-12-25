@@ -232,6 +232,7 @@ async def test_broker_halts_subsequent_writes_on_unknown_and_enforces_max_writes
     class _FakeDriver:
         is_open = True
         is_tainted = False
+        exit_confirmed = False
 
         def peek_state(self) -> BrowserStateCache:
             return BrowserStateCache()
@@ -295,7 +296,8 @@ async def test_b11_b10_select_and_microtask_readback_real_chrome(tmp_path: Path)
       <input id="normal" type="text" value="">
       <input id="pw" type="password" value="">
       <input id="rollback" type="text" value="init">
-      <div id="ce" contenteditable="true"><input id="nested" type="text" value="keep"></div>
+      <div id="ce" contenteditable="true">old</div>
+      <input id="nested" type="text" value="keep">
       <select id="sel-normal"><option value="a">Alpha</option><option value="b">Beta</option></select>
       <select id="sel-rollback"><option value="10">Ten</option><option value="200">TwoHundred</option></select>
       <select id="sel-label"><option value="1" label="200">One</option><option value="200">TwoHundred</option></select>
@@ -485,6 +487,7 @@ async def test_broker_enforces_max_writes_16_and_origin_change_halt() -> None:
     class _FakeDriver:
         is_open = True
         is_tainted = False
+        exit_confirmed = False
 
         def peek_state(self) -> BrowserStateCache:
             return BrowserStateCache()

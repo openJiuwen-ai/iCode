@@ -25,6 +25,7 @@ for _p in (BUNDLE_ROOT, SCRIPTS_ROOT):
         sys.path.insert(0, str(_p))
 
 import eval_isolation as iso
+import g5_benchmark
 import grader
 import testbed as tb_mod
 from icode_browser_use.policy import BrowserConfig, resolve_owner
@@ -61,6 +62,7 @@ def _build_full_72_batch() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         "bundle_c_tree": "candidate",
         "helper_sha256": "h",
         "model": "deepseek-flash",
+        "chrome_version": "159.0",
         "track": "isolated_browser_eval",
         "preflight": {
             "A": {"ok": True, "offered_tools": a_tools, "schema_sha256": sa},
@@ -255,6 +257,7 @@ def _build_full_72_batch() -> tuple[dict[str, Any], list[dict[str, Any]]]:
                         "seed": s,
                         "run_token": tok,
                         "track": "isolated_browser_eval",
+                        "returncode": 0,
                         "session_id": sid,
                         "final_answer": ans,
                         "passed": True,
@@ -497,6 +500,7 @@ def test_b05_g5_benchmark_timeout_no_unbound_or_stale_trial_res() -> None:
         "env_extra": {},
         "trial_tmp": Path("."),
         "_tmp_set_in": lambda *_: set(),
+        "_extract_trial_returncode": g5_benchmark._extract_trial_returncode,
         "_grade": lambda *a, **kw: grader.GradeResult(False, "ok", False, "missing_evidence"),
         "_save_report": lambda *a, **kw: None,
         "pending_dispatches": [],

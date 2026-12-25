@@ -109,11 +109,12 @@ def render_receipt(receipt: RunReceipt, *, max_chars: int = 16_000) -> str:
     """Budget-first receipt serializer: always returns strictly valid JSON preserving ALL actions."""
     actions_list = [{"seq": a.seq, "op": a.op, "dispatch": a.dispatch, "readback": a.readback} for a in receipt.actions]
     safe_result = redact_value(receipt.script_result)
+    safe_stop = redact_text(receipt.stop_reason)
     base: dict[str, Any] = {
         "run": receipt.run,
         "tab": receipt.tab,
         "status": receipt.status,
-        "stop_reason": receipt.stop_reason,
+        "stop_reason": safe_stop,
         "partial": receipt.partial,
         "calls_used": receipt.calls_used,
         "truncated": False,
@@ -127,6 +128,9 @@ def render_receipt(receipt: RunReceipt, *, max_chars: int = 16_000) -> str:
     full = json.dumps(base, ensure_ascii=False, indent=2)
     if len(full) <= max_chars:
         return full
+    full_compact = json.dumps(base, ensure_ascii=False, separators=(",", ":"))
+    if len(full_compact) <= max_chars:
+        return full_compact
 
     # Reserve guaranteed space for ALL actions, status, partial, truncated, and compact next.
     compact_next = receipt.next[:200]
@@ -145,7 +149,7 @@ def render_receipt(receipt: RunReceipt, *, max_chars: int = 16_000) -> str:
     remaining = max(0, max_chars - overhead)
 
     # Allocate stop_reason first (capped so huge exceptions never starve script_result or actions).
-    orig_stop = redact_text(receipt.stop_reason)
+    orig_stop = safe_stop
     stop_cap = min(len(orig_stop), max(80, min(600, remaining // 2))) if orig_stop else 0
     if len(orig_stop) > stop_cap > 0:
         base["stop_reason"] = redact_text(orig_stop, max_chars=max(24, stop_cap - 36))

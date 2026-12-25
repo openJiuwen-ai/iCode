@@ -6,11 +6,11 @@
   "use strict";
 
   const internal = globalThis.__icodeV3Internal;
-  const { resetIfNeeded, resolveScope, isSensitiveInput, isOptionEffectivelyDisabled } = internal;
+  const { resetIfNeeded, resolveScope, isSensitiveInput, isOptionEffectivelyDisabled, isDisabledEl } = internal;
   const {
     pg, pm, isElem, safeTag, safeNs, safeGetAttr, safeHasAttr, safeGetAttrNS,
-    safeMatches, safeClosest, safeText, safeParentEl, safeConnected,
-    safeContains, safeRect, safeContentEditable, safeQS,
+    safeClosest, safeText, safeParentEl, safeConnected,
+    safeContains, safeRect, safeContentEditable, safeQS, classifyEditableTarget,
   } = internal.dom;
 
   const INTERACTIVE_ROLES = new Set([
@@ -28,9 +28,6 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
   const XLINK_NS = "http://www.w3.org/1999/xlink";
   const NAV_PRESS_KEYS = new Set(["Tab", "Shift+Tab", "Escape"]);
-  const EDIT_NAV_KEYS = new Set([
-    "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown",
-  ]);
   const DISCRETE_LABEL_INPUT_TYPES = new Set(["checkbox", "radio", "button", "submit", "reset"]);
   const NON_DOC_FOCUS_TAGS = new Set(["iframe", "frame", "object", "embed"]);
   const NATIVE_ACTIVATOR_TAGS = new Set(["button", "input", "select", "textarea", "summary", "label"]);
@@ -38,78 +35,89 @@
   const ps = (proto, prop) => { const d = proto ? Object.getOwnPropertyDescriptor(proto, prop) : null; return d && typeof d.set === "function" ? d.set : null; };
   const elScrollIntoView = pm(Element.prototype, "scrollIntoView");
   const htmlFocus = pm(HTMLElement.prototype, "focus");
+  const svgFocus = typeof SVGElement === "function" ? pm(SVGElement.prototype, "focus") : null;
+  const mathmlFocus = typeof MathMLElement === "function" ? pm(MathMLElement.prototype, "focus") : null;
   const evDispatch = pm(EventTarget.prototype, "dispatchEvent");
   const nodeTextSet = ps(Node.prototype, "textContent");
   const formActionGet = pg(HTMLFormElement.prototype, "action"), formMethodGet = pg(HTMLFormElement.prototype, "method");
   const formEnctypeGet = pg(HTMLFormElement.prototype, "enctype"), formNoValidateGet = pg(HTMLFormElement.prototype, "noValidate");
   const btnTypeGet = pg(HTMLButtonElement.prototype, "type"), btnNameGet = pg(HTMLButtonElement.prototype, "name"), btnValueGet = pg(HTMLButtonElement.prototype, "value");
-  const btnFormGet = pg(HTMLButtonElement.prototype, "form"), btnDisabledGet = pg(HTMLButtonElement.prototype, "disabled"), btnLabelsGet = pg(HTMLButtonElement.prototype, "labels");
+  const btnFormGet = pg(HTMLButtonElement.prototype, "form"), btnLabelsGet = pg(HTMLButtonElement.prototype, "labels");
   const btnFormActionGet = pg(HTMLButtonElement.prototype, "formAction"), btnFormMethodGet = pg(HTMLButtonElement.prototype, "formMethod"), btnFormEnctypeGet = pg(HTMLButtonElement.prototype, "formEnctype");
   const inpTypeGet = pg(HTMLInputElement.prototype, "type"), inpNameGet = pg(HTMLInputElement.prototype, "name"), inpValueGet = pg(HTMLInputElement.prototype, "value");
-  const inpFormGet = pg(HTMLInputElement.prototype, "form"), inpReadOnlyGet = pg(HTMLInputElement.prototype, "readOnly"), inpDisabledGet = pg(HTMLInputElement.prototype, "disabled"), inpLabelsGet = pg(HTMLInputElement.prototype, "labels");
+  const inpFormGet = pg(HTMLInputElement.prototype, "form"), inpLabelsGet = pg(HTMLInputElement.prototype, "labels");
   const inpFormActionGet = pg(HTMLInputElement.prototype, "formAction"), inpFormMethodGet = pg(HTMLInputElement.prototype, "formMethod"), inpFormEnctypeGet = pg(HTMLInputElement.prototype, "formEnctype");
-  const selNameGet = pg(HTMLSelectElement.prototype, "name"), selFormGet = pg(HTMLSelectElement.prototype, "form"), selDisabledGet = pg(HTMLSelectElement.prototype, "disabled"), selLabelsGet = pg(HTMLSelectElement.prototype, "labels");
+  const selNameGet = pg(HTMLSelectElement.prototype, "name"), selFormGet = pg(HTMLSelectElement.prototype, "form"), selLabelsGet = pg(HTMLSelectElement.prototype, "labels");
   const selMultipleGet = pg(HTMLSelectElement.prototype, "multiple"), selOptionsGet = pg(HTMLSelectElement.prototype, "options"), selSelectedOptsGet = pg(HTMLSelectElement.prototype, "selectedOptions"), selValueGet = pg(HTMLSelectElement.prototype, "value");
   const optValueGet = pg(HTMLOptionElement.prototype, "value"), optSelectedGet = pg(HTMLOptionElement.prototype, "selected"), optSelectedSet = ps(HTMLOptionElement.prototype, "selected");
-  const taNameGet = pg(HTMLTextAreaElement.prototype, "name"), taFormGet = pg(HTMLTextAreaElement.prototype, "form"), taValueGet = pg(HTMLTextAreaElement.prototype, "value"), taReadOnlyGet = pg(HTMLTextAreaElement.prototype, "readOnly"), taDisabledGet = pg(HTMLTextAreaElement.prototype, "disabled"), taLabelsGet = pg(HTMLTextAreaElement.prototype, "labels");
+  const taNameGet = pg(HTMLTextAreaElement.prototype, "name"), taFormGet = pg(HTMLTextAreaElement.prototype, "form"), taValueGet = pg(HTMLTextAreaElement.prototype, "value"), taLabelsGet = pg(HTMLTextAreaElement.prototype, "labels");
+  const outLabelsGet = typeof HTMLOutputElement === "function" ? pg(HTMLOutputElement.prototype, "labels") : null;
+  const meterLabelsGet = typeof HTMLMeterElement === "function" ? pg(HTMLMeterElement.prototype, "labels") : null;
+  const progLabelsGet = typeof HTMLProgressElement === "function" ? pg(HTMLProgressElement.prototype, "labels") : null;
   const lblControlGet = pg(HTMLLabelElement.prototype, "control"), aHrefGet = pg(HTMLAnchorElement.prototype, "href"), areaHrefGet = pg(HTMLAreaElement.prototype, "href");
   const RESERVED_TARGETS = new Set(["", "_self", "_top", "_parent", "_blank"]);
-  const readEditableValue = (el) => { const t = safeTag(el); return t === "input" && inpValueGet ? String(inpValueGet.call(el) || "") : t === "textarea" && taValueGet ? String(taValueGet.call(el) || "") : safeText(el); };
   const isNamedTarget = (raw) => { const s = String(raw || ""); return s !== "" && !RESERVED_TARGETS.has(s.toLowerCase()); };
   const isHtmlLink = (el) => safeNs(el) === HTML_NS && (safeTag(el) === "a" || safeTag(el) === "area") && safeHasAttr(el, "href");
   const isHtmlOption = (el) => isElem(el) && safeNs(el) === HTML_NS && (safeTag(el) === "option" || safeTag(el) === "optgroup");
   const hitsHtmlOption = (el) => Boolean(el && (isHtmlOption(el) || isHtmlOption(safeClosest(el, "option, optgroup"))));
-  const isHtmlImageInput = (el) => isElem(el) && safeNs(el) === HTML_NS && safeTag(el) === "input" && String(inpTypeGet ? inpTypeGet.call(el) : "").toLowerCase() === "image";
+  const isHtmlImageInput = (el) => el instanceof HTMLInputElement && String(inpTypeGet ? inpTypeGet.call(el) : "").toLowerCase() === "image";
   const isDiscreteLabelControl = (el) => {
-    const t = safeTag(el);
-    return safeNs(el) === HTML_NS && (t === "button" || (t === "input" && DISCRETE_LABEL_INPUT_TYPES.has(String(inpTypeGet ? inpTypeGet.call(el) : "text").toLowerCase())));
+    if (el instanceof HTMLButtonElement) return true;
+    return el instanceof HTMLInputElement && DISCRETE_LABEL_INPUT_TYPES.has(String(inpTypeGet ? inpTypeGet.call(el) : "text").toLowerCase());
   };
   const clearKeyObserver = () => { if (!activeKeyObserver) return; try { window.removeEventListener("keydown", activeKeyObserver.fn, true); } catch (_) {} activeKeyObserver = null; };
   const isSvgAnchor = (el) => isElem(el) && safeNs(el) === SVG_NS && safeTag(el) === "a" && (safeHasAttr(el, "href") || safeGetAttrNS(el, XLINK_NS, "href") !== null);
   const controlGetter = (tag, b, i, s, t) => (tag === "button" ? b : tag === "input" ? i : tag === "select" ? s : tag === "textarea" ? t : null);
-  const safeLabels = (el) => { const lg = controlGetter(safeTag(el), btnLabelsGet, inpLabelsGet, selLabelsGet, taLabelsGet); return lg ? lg.call(el) : null; };
-  const safeLabelCtrl = (el) => (safeNs(el) === HTML_NS && safeTag(el) === "label" && lblControlGet ? lblControlGet.call(el) : null);
-
-  function isDisabledEl(el) {
-    if (!isElem(el)) return true;
-    const t = safeTag(el);
-    const ns = safeNs(el);
-    if (ns === HTML_NS) {
-      const dg = controlGetter(t, btnDisabledGet, inpDisabledGet, selDisabledGet, taDisabledGet);
-      if (dg && dg.call(el) === true) return true;
+  const LABEL_GETTERS = [
+    [HTMLInputElement, inpLabelsGet], [HTMLButtonElement, btnLabelsGet], [HTMLSelectElement, selLabelsGet],
+    [HTMLTextAreaElement, taLabelsGet],
+    [typeof HTMLOutputElement === "function" ? HTMLOutputElement : null, outLabelsGet],
+    [typeof HTMLMeterElement === "function" ? HTMLMeterElement : null, meterLabelsGet],
+    [typeof HTMLProgressElement === "function" ? HTMLProgressElement : null, progLabelsGet],
+  ];
+  const safeLabels = (el) => {
+    for (let i = 0; i < LABEL_GETTERS.length; i += 1) {
+      const [ctor, getter] = LABEL_GETTERS[i];
+      if (ctor && getter && el instanceof ctor) return getter.call(el);
     }
-    if (String(safeGetAttr(el, "aria-disabled") || "").toLowerCase() === "true") return true;
-    return safeMatches(el, ":disabled");
-  }
-
-  function isEditableEl(el) {
-    if (!isElem(el) || isDisabledEl(el)) return false;
+    return null;
+  };
+  const safeLabelCtrl = (el) => (el instanceof HTMLLabelElement && lblControlGet ? lblControlGet.call(el) : null);
+  const readEditableValue = (el, editKind) => {
+    if (editKind === "native_text") {
+      if (el instanceof HTMLInputElement && inpValueGet) return String(inpValueGet.call(el));
+      if (el instanceof HTMLTextAreaElement && taValueGet) return String(taValueGet.call(el));
+      return "";
+    }
+    return editKind === "simple_text_host" ? safeText(el) : "";
+  };
+  const captureFillIdentity = (el) => {
     const tag = safeTag(el);
-    if (safeNs(el) === HTML_NS && (tag === "input" || tag === "textarea")) {
-      const ro = tag === "input" ? inpReadOnlyGet : taReadOnlyGet;
-      if (ro && ro.call(el)) return false;
-      const t = tag === "input" ? String(inpTypeGet ? inpTypeGet.call(el) : "text").toLowerCase() : "";
-      return tag === "textarea" || !["button", "submit", "reset", "checkbox", "radio", "file", "image", "hidden"].includes(t);
+    const isFormCtrl = el instanceof HTMLElement && FORM_CONTROL_TAGS.has(tag);
+    if (!isFormCtrl) return { formRef: null, actTag: tag, actType: "", actName: "" };
+    const fg = controlGetter(tag, btnFormGet, inpFormGet, selFormGet, taFormGet);
+    const tg = controlGetter(tag, btnTypeGet, inpTypeGet, null, null);
+    const ng = controlGetter(tag, btnNameGet, inpNameGet, selNameGet, taNameGet);
+    return {
+      formRef: fg ? fg.call(el) : null,
+      actTag: tag,
+      actType: tg ? String(tg.call(el) || "").toLowerCase() : "",
+      actName: ng ? String(ng.call(el) || "") : "",
+    };
+  };
+  const sameFillIdentity = (a, b) => a.formRef === b.formRef && a.actTag === b.actTag && a.actType === b.actType && a.actName === b.actName;
+  function safeFocus(el) {
+    const fn = el instanceof HTMLElement ? htmlFocus : (el instanceof SVGElement ? svgFocus : (typeof MathMLElement === "function" && el instanceof MathMLElement ? mathmlFocus : null));
+    if (!fn) return { ok: false, error: "invalid_input", message: "Target element does not support focus()." };
+    try {
+      fn.call(el, { preventScroll: false });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: "unavailable", message: "Focus failed: " + String(err) };
     }
-    return safeContentEditable(el);
   }
 
   const SUBMIT_VALUE_INPUT_TYPES = new Set(["submit", "image", "reset", "button", "checkbox", "radio"]);
-
-  function checkPressAllowlist(el, key) {
-    void el;
-    if (NAV_PRESS_KEYS.has(key)) return { ok: true };
-    if (key === "Enter") {
-      return { ok: false, error: "unsupported_capability", message: "Enter key is disabled in v0.3 press(); use fill() for multiline text or explicit click() on the target button." };
-    }
-    if (key.length === 1 && (key.charCodeAt(0) < 0x20 || key.charCodeAt(0) === 0x7f)) {
-      return { ok: false, error: "invalid_input", message: "Control character is not supported in press()." };
-    }
-    if (key === " " || EDIT_NAV_KEYS.has(key) || key.length === 1) {
-      return { ok: false, error: "unsupported_capability", message: "v0.3 press() supports only Tab, Shift+Tab, and Escape; use fill() for text editing or explicit click() on the target control." };
-    }
-    return { ok: false, error: "invalid_input", message: "Unsupported press key: " + key };
-  }
 
   function isInteractiveEl(el, target) {
     if (!isElem(el)) return false;
@@ -211,7 +219,7 @@
     return { ok: true, activator };
   }
 
-  function classifyNativeAction(activator, opKind) {
+  function classifyNativeAction(activator) {
     const tag = safeTag(activator);
     const ns = safeNs(activator);
     const isFormCtrl = ns === HTML_NS && FORM_CONTROL_TAGS.has(tag);
@@ -227,20 +235,42 @@
       const bindVal = tag === "button" || (tag === "input" && SUBMIT_VALUE_INPUT_TYPES.has(actType));
       actValue = bindVal && vg ? String(vg.call(activator) || "") : "";
     }
-    // Edit/press operations bind form ownership and control name, never form/link navigation destinations.
-    if (opKind === "fill") {
-      return { ok: true, fp: { activator, actionKind: "edit_fill", actTag: tag, actType, actName, actValue: "", formRef, formAction: "", formMethod: "", formTarget: "", formEnctype: "", formNoValidate: false, linkRef: null, linkHref: "", linkTarget: "", namedTargets: [] } };
-    }
-    if (opKind === "press") {
-      return { ok: true, fp: { activator, actionKind: "key_edit", actTag: tag, actType, actName, actValue: "", formRef, formAction: "", formMethod: "", formTarget: "", formEnctype: "", formNoValidate: false, linkRef: null, linkHref: "", linkTarget: "", namedTargets: [] } };
-    }
     const isNativeSubmitter = isFormCtrl && ((tag === "button" && actType === "submit") || (tag === "input" && (actType === "submit" || actType === "image")));
     const hasFormSubmit = isNativeSubmitter && formRef !== null;
-    const closestLink = safeClosest(activator, "a[href], area[href]");
-    if (closestLink && isSvgAnchor(closestLink)) return { ok: false, error: "unsupported_capability", reason: "svg_link_unsupported" };
-    const hasHtmlLink = Boolean(closestLink && isHtmlLink(closestLink));
+    let closestLink = null;
+    for (let anc = activator; anc && isElem(anc); anc = safeParentEl(anc)) {
+      if (isSvgAnchor(anc)) return { ok: false, error: "unsupported_capability", reason: "svg_link_unsupported" };
+      if (!closestLink && isHtmlLink(anc)) closestLink = anc;
+    }
+    const hasHtmlLink = Boolean(closestLink);
+
+    const namedTargets = [];
+    const baseTarget = hasHtmlLink ? getBaseTarget() : "";
+    let formAction = "", formMethod = "", formTarget = "", formEnctype = "", formNoValidate = false, dialogRef = null;
+    if (hasFormSubmit) {
+      const hasFM = safeHasAttr(activator, "formmethod");
+      const fmg = controlGetter(tag, btnFormMethodGet, inpFormMethodGet, null, null);
+      formMethod = hasFM && fmg ? String(fmg.call(activator) || "").toLowerCase() : (formMethodGet ? String(formMethodGet.call(formRef) || "get").toLowerCase() : "");
+      if (formMethod === "dialog") {
+        dialogRef = safeClosest(formRef, "dialog");
+        if (!(dialogRef instanceof HTMLDialogElement)) {
+          return { ok: false, error: "unavailable", reason: "unresolved_dialog_submit" };
+        }
+      } else {
+        const hasFA = safeHasAttr(activator, "formaction"), hasFT = safeHasAttr(activator, "formtarget"), hasFE = safeHasAttr(activator, "formenctype");
+        const fag = controlGetter(tag, btnFormActionGet, inpFormActionGet, null, null);
+        const feg = controlGetter(tag, btnFormEnctypeGet, inpFormEnctypeGet, null, null);
+        formAction = hasFA && fag ? String(fag.call(activator) || "") : (formActionGet ? String(formActionGet.call(formRef) || "") : "");
+        formEnctype = hasFE && feg ? String(feg.call(activator) || "").toLowerCase() : (formEnctypeGet ? String(formEnctypeGet.call(formRef) || "").toLowerCase() : "");
+        const chosenTarget = hasFT ? String(safeGetAttr(activator, "formtarget") || "") : (safeHasAttr(formRef, "target") ? String(safeGetAttr(formRef, "target") || "") : "");
+        formTarget = chosenTarget || (baseTarget || getBaseTarget());
+        formNoValidate = safeHasAttr(activator, "formnovalidate") || Boolean(formNoValidateGet && formNoValidateGet.call(formRef));
+        if (isNamedTarget(formTarget) && !namedTargets.includes(formTarget)) namedTargets.push(formTarget);
+      }
+    }
     let actionKind = "other_control";
     if (hasFormSubmit && hasHtmlLink) actionKind = "submit_and_link";
+    else if (hasFormSubmit && formMethod === "dialog") actionKind = "dialog_submit";
     else if (hasFormSubmit) actionKind = "native_submit";
     else if (hasHtmlLink) actionKind = "html_link";
     else if (isFormCtrl && (tag === "button" || tag === "input") && actType === "reset") actionKind = "form_reset";
@@ -248,23 +278,6 @@
     else if (isFormCtrl && (tag === "button" || tag === "input") && actType === "button") actionKind = "local_button";
     else if (isNativeSubmitter && formRef === null) actionKind = "native_submit_detached_form";
 
-    const namedTargets = [];
-    const baseTarget = (hasFormSubmit || hasHtmlLink) ? getBaseTarget() : "";
-    let formAction = "", formMethod = "", formTarget = "", formEnctype = "", formNoValidate = false;
-    if (hasFormSubmit) {
-      const hasFA = safeHasAttr(activator, "formaction"), hasFM = safeHasAttr(activator, "formmethod");
-      const hasFT = safeHasAttr(activator, "formtarget"), hasFE = safeHasAttr(activator, "formenctype");
-      const fag = controlGetter(tag, btnFormActionGet, inpFormActionGet, null, null);
-      const fmg = controlGetter(tag, btnFormMethodGet, inpFormMethodGet, null, null);
-      const feg = controlGetter(tag, btnFormEnctypeGet, inpFormEnctypeGet, null, null);
-      formAction = hasFA && fag ? String(fag.call(activator) || "") : (formActionGet ? String(formActionGet.call(formRef) || "") : "");
-      formMethod = hasFM && fmg ? String(fmg.call(activator) || "").toLowerCase() : (formMethodGet ? String(formMethodGet.call(formRef) || "get").toLowerCase() : "");
-      formEnctype = hasFE && feg ? String(feg.call(activator) || "").toLowerCase() : (formEnctypeGet ? String(formEnctypeGet.call(formRef) || "").toLowerCase() : "");
-      const chosenTarget = hasFT ? String(safeGetAttr(activator, "formtarget") || "") : (safeHasAttr(formRef, "target") ? String(safeGetAttr(formRef, "target") || "") : "");
-      formTarget = chosenTarget || baseTarget;
-      formNoValidate = safeHasAttr(activator, "formnovalidate") || Boolean(formNoValidateGet && formNoValidateGet.call(formRef));
-      if (isNamedTarget(formTarget) && !namedTargets.includes(formTarget)) namedTargets.push(formTarget);
-    }
     let linkRef = null, linkHref = "", linkTarget = "";
     if (hasHtmlLink) {
       linkRef = closestLink;
@@ -274,18 +287,18 @@
       linkTarget = rawLinkTarget || baseTarget;
       if (isNamedTarget(linkTarget) && !namedTargets.includes(linkTarget)) namedTargets.push(linkTarget);
     }
-    return { ok: true, fp: { activator, actionKind, actTag: tag, actType, actName, actValue, formRef, formAction, formMethod, formTarget, formEnctype, formNoValidate, linkRef, linkHref, linkTarget, namedTargets } };
+    return { ok: true, fp: { activator, actionKind, actTag: tag, actType, actName, actValue, formRef, dialogRef, formAction, formMethod, formTarget, formEnctype, formNoValidate, linkRef, linkHref, linkTarget, namedTargets } };
   }
 
-  function resolveNativeActivation(el, hitEl, opKind) {
+  function resolveNativeActivation(el, hitEl) {
     const resolved = resolveActivator(el, hitEl);
     if (!resolved.ok) return resolved;
-    return classifyNativeAction(resolved.activator, opKind || "click");
+    return classifyNativeAction(resolved.activator);
   }
 
   function compareActionFingerprints(a, b) {
     if (!a || !b) return false;
-    for (const k of ["activator","actionKind","actTag","actType","actName","actValue","formRef","formAction","formMethod","formTarget","formEnctype","formNoValidate","linkRef","linkHref","linkTarget"]) {
+    for (const k of ["activator","actionKind","actTag","actType","actName","actValue","formRef","dialogRef","formAction","formMethod","formTarget","formEnctype","formNoValidate","linkRef","linkHref","linkTarget"]) {
       if (a[k] !== b[k]) return false;
     }
     const at = a.namedTargets || [], bt = b.namedTargets || [];
@@ -376,7 +389,7 @@
     const hit = document.elementFromPoint(x, y);
     if (hitsHtmlOption(hit)) return { ok: true, value: { intact: false, reason: "option_hit_after_press" } };
     if (!hitsTarget(hit, el)) return { ok: true, value: { intact: false, reason: "covered_after_press" } };
-    const cur = resolveNativeActivation(el, hit, "click");
+    const cur = resolveNativeActivation(el, hit);
     if (!cur.ok || !fingerprintsEqual(gesture.fp, cur.fp)) {
       return { ok: true, value: { intact: false, reason: "activator_changed_after_press" } };
     }
@@ -389,26 +402,17 @@
     const scope = resolveScope(payload && payload.handle);
     if (!scope.ok) return scope;
     const el = scope.node;
+    if (!isElem(el) || !safeConnected(el)) return { ok: false, mutated: false, error: "unavailable", message: "Target element is disconnected." };
     if (isDisabledEl(el)) return { ok: false, mutated: false, error: "invalid_input", message: "Target element is disabled." };
     const mode = payload && payload.mode === "press" ? "press" : "fill";
     const key = payload && typeof payload.key === "string" ? payload.key : "";
     if (mode === "press") {
-      const allowed = checkPressAllowlist(el, key);
-      if (!allowed.ok) return { ok: false, mutated: false, error: allowed.error, message: allowed.message };
-    } else if (!isEditableEl(el)) {
-      return { ok: false, mutated: false, error: "invalid_input", message: "Target element is not editable." };
-    }
-    const before = resolveNativeActivation(el, null, mode);
-    if (!before.ok) return { ok: false, mutated: false, error: before.error || "unavailable", message: "Unresolved native activation: " + before.reason };
-    const preFocusVal = mode === "fill" ? readEditableValue(el) : null;
-    try { if (htmlFocus) htmlFocus.call(el, { preventScroll: false }); } catch (_) { try { if (htmlFocus) htmlFocus.call(el); } catch (_) {} }
-    await drainMicrotasks();
-    if (!safeConnected(el) || isDisabledEl(el)) return { ok: false, mutated: false, error: "unavailable", message: "Target element changed after focus." };
-    if (document.activeElement !== el) return { ok: false, mutated: false, error: "unavailable", message: "Focus did not land on target element." };
-    if (mode === "fill" && readEditableValue(el) !== preFocusVal) return { ok: false, mutated: false, error: "unavailable", message: "Target editable value changed during focus." };
-    const after = resolveNativeActivation(el, null, mode);
-    if (!after.ok || !fingerprintsEqual(before.fp, after.fp)) return { ok: false, mutated: false, error: (!after.ok && after.error) || "unavailable", message: "Target native activation changed after focus." };
-    if (mode === "press") {
+      if (!NAV_PRESS_KEYS.has(key)) return { ok: false, mutated: false, error: "unsupported_capability", message: "v0.3 press() supports only Tab, Shift+Tab, and Escape." };
+      const foc = safeFocus(el);
+      if (!foc.ok) return { ok: false, mutated: false, error: foc.error, message: foc.message };
+      await drainMicrotasks();
+      if (!safeConnected(el) || isDisabledEl(el)) return { ok: false, mutated: false, error: "unavailable", message: "Target element changed after focus." };
+      if (document.activeElement !== el) return { ok: false, mutated: false, error: "unavailable", message: "Focus did not land on target element." };
       const expectedKey = key === "Shift+Tab" ? "Tab" : key;
       const expectedShift = key === "Shift+Tab";
       const obs = {
@@ -424,9 +428,22 @@
       window.addEventListener("keydown", obs.fn, true);
       activeKeyObserver = obs;
       activeKeyGesture = { handle: payload.handle, el, obs };
-    } else {
-      activeFillGesture = { handle: payload.handle, el, preValue: preFocusVal, fp: after.fp };
+      return { ok: true, value: true };
     }
+    const editKind = classifyEditableTarget(el);
+    if (editKind === "unsupported") return { ok: false, mutated: false, error: "invalid_input", message: "Target element is not a supported editable text control." };
+    const idBefore = captureFillIdentity(el);
+    const preFocusVal = readEditableValue(el, editKind);
+    const foc = safeFocus(el);
+    if (!foc.ok) return { ok: false, mutated: false, error: foc.error, message: foc.message };
+    await drainMicrotasks();
+    if (!safeConnected(el) || isDisabledEl(el)) return { ok: false, mutated: false, error: "unavailable", message: "Target element changed after focus." };
+    if (document.activeElement !== el) return { ok: false, mutated: false, error: "unavailable", message: "Focus did not land on target element." };
+    if (classifyEditableTarget(el) !== editKind) return { ok: false, mutated: false, error: "unavailable", message: "Target editable classification changed during focus." };
+    const idAfter = captureFillIdentity(el);
+    if (!sameFillIdentity(idBefore, idAfter)) return { ok: false, mutated: false, error: "unavailable", message: "Target field ownership changed during focus." };
+    if (readEditableValue(el, editKind) !== preFocusVal) return { ok: false, mutated: false, error: "unavailable", message: "Target editable value changed during focus." };
+    activeFillGesture = { handle: payload.handle, el, editKind, id: idAfter, preValue: preFocusVal };
     return { ok: true, value: true };
   }
 
@@ -476,23 +493,26 @@
     const scope = resolveScope(payload && payload.handle);
     if (!scope.ok) return scope;
     const el = scope.node;
-    if (!isEditableEl(el)) return { ok: false, mutated: false, error: "invalid_input", message: "Target element is not editable." };
+    if (!safeConnected(el) || isDisabledEl(el)) return { ok: false, mutated: false, error: "unavailable", message: "Target element is disabled or disconnected." };
     if (document.activeElement !== el) return { ok: false, mutated: false, error: "unavailable", message: "Focus is not on target element." };
-    if (!fg || fg.handle !== payload.handle || fg.el !== el || readEditableValue(el) !== fg.preValue) return { ok: false, mutated: false, error: "unavailable", message: "Target editable value changed before fill." };
-    const cur = resolveNativeActivation(el, null, "fill");
-    if (!cur.ok || !fingerprintsEqual(fg.fp, cur.fp)) return { ok: false, mutated: false, error: (!cur.ok && cur.error) || "unavailable", message: "Target native activation changed before fill." };
+    if (!fg || fg.handle !== payload.handle || fg.el !== el) return { ok: false, mutated: false, error: "unavailable", message: "Fill gesture state missing or mismatched." };
+    const curKind = classifyEditableTarget(el);
+    if (curKind === "unsupported" || curKind !== fg.editKind) return { ok: false, mutated: false, error: "invalid_input", message: "Target editable classification changed before fill." };
+    if (!sameFillIdentity(fg.id, captureFillIdentity(el))) return { ok: false, mutated: false, error: "unavailable", message: "Target field ownership changed before fill." };
+    if (readEditableValue(el, fg.editKind) !== fg.preValue) return { ok: false, mutated: false, error: "unavailable", message: "Target editable value changed before fill." };
     const text = String(payload && payload.text !== undefined ? payload.text : "");
-    const tag = safeTag(el);
     const sensitive = isSensitiveInput(el);
-    if (tag === "input" || tag === "textarea") setNativeValue(el, text);
-    else if (nodeTextSet) nodeTextSet.call(el, text);
+    if (fg.editKind === "native_text") setNativeValue(el, text);
+    else if (fg.editKind === "simple_text_host" && nodeTextSet) nodeTextSet.call(el, text);
+    else return { ok: false, mutated: false, error: "invalid_input", message: "Unsupported editable target kind." };
     if (evDispatch) {
       evDispatch.call(el, new Event("input", { bubbles: true, cancelable: false }));
       evDispatch.call(el, new Event("change", { bubbles: true, cancelable: false }));
     }
     await drainMicrotasks();
     if (!safeConnected(el) || sensitive) return { ok: true, value: { readback: "unavailable" } };
-    const actual = readEditableValue(el);
+    if (classifyEditableTarget(el) !== fg.editKind) return { ok: true, value: { readback: "mismatched" } };
+    const actual = readEditableValue(el, fg.editKind);
     return { ok: true, value: { readback: actual === text ? "matched" : "mismatched" } };
   }
 
@@ -533,9 +553,6 @@
     );
     return { ok: true, value: { readback: okSelected ? "matched" : "mismatched" } };
   }
-
-  internal.isDisabledEl = isDisabledEl;
-  internal.isEditableEl = isEditableEl;
 
   globalThis.__icodeV3CallWrite = function(op, payload) {
     if (op === "prepareClick") return prepareClick(payload);
