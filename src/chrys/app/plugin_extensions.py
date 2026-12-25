@@ -415,7 +415,9 @@ def _mount_action(
     reconfirm = inst == current.installation and reauthorization_reason(current, parent)
     # The planner permits clearing the last override without renewing a stale grant.
     last_override = can_clear and local_id and choices == Choices(mounts={local_id: choices.mounts[local_id]})
-    stale = component is None or (local_id and choices.mounts[local_id].get("status") == "stale")
+    stale = component is None or (
+        local_id and (component.unsupported or choices.mounts[local_id].get("status") == "stale")
+    )
     if local and local_id and (not local.enabled or (inherited and not parent and last_override)):
         status: MountStatus = "inactive" if inherited and not parent else "disabled"
         return _MountAction("stale" if stale else status, BindingEdit(detach=(local_id,)), problem)
@@ -639,12 +641,13 @@ def _retained_tools(
         manifest, parent.settings_overrides, compatible_settings(override, manifest, [])
     )
     proposed: list[ToolClaim] = []
-    for binding in mounts.values():
-        ref = binding["ref"]
-        # A same-source reinstall can leave directory mounts that an update would mark stale.
-        component = manifest.components.get(ref)
-        if component is None or binding.get("status") == "stale":
+    # Match plan_enable after a same-source reinstall, including unsupported endpoints.
+    unavailable = set(unavailable_mounts(manifest, mounts))
+    for mid, binding in mounts.items():
+        if mid in unavailable or binding.get("status") == "stale":
             continue
+        ref = binding["ref"]
+        component = manifest.components[ref]
         if binding["slot"] == "mcp" and (server := component.profile):
             # An unset binding has no known prefix yet. An empty prefix uses the server default.
             source = manifest.bindings.get(ref, {}).get("tool_name_prefix")
@@ -778,11 +781,29 @@ def preview_extension_mount(
     else:
         checks = [(updated, listing.context, listing.tools, "")]
 
-    def check_tools() -> None:
+    profiles = None
+    if any(consumer.startswith(f"chat:{row.plugin}:") for consumer, _ in updated[row.plugin]):
+        from chrys.service.plugins.runtime import catalog_from_view, preview_agent_profiles
+
+        if restored_view:
+            profiles = catalog_from_view(restored_view)
+        elif row.status == "reconfirm":
+            from chrys.service.plugins.composition import verify_graph
+
+            installation = state.installations[USER_SCOPE_KEY][row.plugin]
+            package = installed_manifest(config, installation)
+            providers = verify_graph(package, state, PluginStore(config), listing.key, graph)
+            profiles = preview_agent_profiles(graph, listing.key, package, installation.origin.canonical, providers)
+
+    def check_tools() -> set[ToolClaim]:
+        warnings: set[ToolClaim] = set()
         for proposed_tools, context, previous, directory in checks:
-            if conflicts := tool_conflicts(proposed_tools, context, previous, restored_view=restored_view):
+            if conflicts := tool_conflicts(
+                proposed_tools, context, previous, profiles=profiles, workflow_warnings=warnings
+            ):
                 location = f" ({directory})" if directory else ""
                 raise ToolNameConflict(_tool_labels(conflicts) + location)
+        return warnings
 
     def check_agents() -> None:
         # The local plan may be empty while the resumed global graph binds other agents.
@@ -796,7 +817,7 @@ def preview_extension_mount(
                 raise ValueError("Global bindings changed. Review the refreshed list.")
         check_tools()
 
-    check_tools()
+    workflow_warnings = check_tools()
     reauthorization = {}
     provider_overrides = {}
     if listing.scope == "user":
@@ -836,6 +857,7 @@ def preview_extension_mount(
         check_agents=check_agents,
         reauthorization=reauthorization,
         provider_overrides=provider_overrides,
+        workflow_warnings=_tool_labels(workflow_warnings),
     ), restored
 
 

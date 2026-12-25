@@ -115,8 +115,20 @@ _STOP_EXTENSION = msg(
 _HIDE_EXTENSION = msg(
     "tui.plugins.hide_extension", fallback="{agent} will stop using {name} here. Global defaults stay unchanged."
 )
+_CLEAR_OPT_OUT = msg(
+    "tui.plugins.clear_opt_out",
+    fallback="Clear the exception for {name} on {agent}. The plugin stays disabled in this directory.",
+)
 _RESUME_EXTENSION = msg(
     "tui.plugins.resume_extension", fallback="{agent} will use the global setting for {name} again."
+)
+_KEEP_OFF = msg(
+    "tui.plugins.keep_off",
+    fallback="This extension will stay off here even if enabled globally.",
+)
+_WORKFLOW_MODEL_CONFLICT = msg(
+    "tui.plugins.workflow_model_conflict",
+    fallback="A workflow node using its default model may have duplicate tools ({tools}). Choose another model for that node or rename the tool.",
 )
 _REMOVE_EXTENSION = msg("tui.plugins.remove_extension", fallback="Remove the inactive entry for {name} from {agent}.")
 _SWITCH_VERSION = msg(
@@ -452,7 +464,12 @@ class PluginSummary:
         # Following an off default clears an exception without enabling any tools.
         stays_off = action == "restore" and row.edit.unhide[0] not in graph.get("mounts", {})
         enabling = action in ("attach", "restore", "fallback") and not stays_off
-        self._extension_heading(row, agent, action, restored, enabling=enabling)
+        if action == "restore" and op["masked"]:
+            self.line(self.render(_CLEAR_OPT_OUT.bind(agent=agent, name=row.title)), heading=True)
+        else:
+            self._extension_heading(row, agent, action, restored, enabling=enabling)
+        if action == "remove" and row.edit.hide:
+            self.line(self.label(_KEEP_OFF))
         if plan.scope_entity.primary_cwd:
             self.line(plan.scope_entity.primary_cwd, _LOCAL_EFFECT)
         else:
@@ -525,7 +542,7 @@ class PluginSummary:
             if others:
                 self.line(others, _RESTORED_USERS, heading=True)
         self._extension_warnings(preview, plan, restored, unhide=bool(row.edit.unhide))
-        self._provider_warnings(preview, plan)
+        self._binding_warnings(preview, plan)
         if restored and (
             not row.edit.unhide
             or any(ref != row.component for ref in row.restored_extensions(agent, restored))
@@ -593,7 +610,9 @@ class PluginSummary:
             return self.label(_ALL_AGENTS)
         return ", ".join(_consumer(name, plugin).removeprefix("chat:") for name in consumers)
 
-    def _provider_warnings(self, preview: Preview, plan: PlanDocument) -> None:
+    def _binding_warnings(self, preview: Preview, plan: PlanDocument) -> None:
+        if preview.workflow_warnings:
+            self.line("⚠  " + self.render(_WORKFLOW_MODEL_CONFLICT.bind(tools=preview.workflow_warnings)))
         for directory, (consumers, providers) in preview.provider_overrides.items():
             warning = _PROVIDER_OVERRIDE.bind(
                 agents=self._agent_names(consumers, plan.plugin_id),
@@ -633,7 +652,7 @@ class PluginSummary:
             return self.probe(preview.payload, preview.operation[0])
         plan = preview.operation
         self._plan(plan, restored=restored)
-        self._provider_warnings(preview, plan)
+        self._binding_warnings(preview, plan)
         snapshot = (plan.operation or {}).get("config_snapshot", {})
         if settings := (restored.effective_settings if restored else snapshot.get("settings")):
             self.line(settings, _SETTINGS)

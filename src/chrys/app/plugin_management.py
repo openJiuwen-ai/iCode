@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 
     from chrys.foundation.config.settings import Settings
     from chrys.foundation.events.types import RuntimeExtensionDetails
+    from chrys.service.plugins.runtime import Catalog
     from chrys.service.profiles.agents.registry import AgentProfileRegistry
     from chrys.service.profiles.agents.schema import AgentProfile
     from chrys.service.profiles.models.registry import ModelProfileRegistry
@@ -411,11 +412,12 @@ def tool_conflicts(
     previous: ExtensionTools | None = None,
     *,
     agents: AgentProfileRegistry | None = None,
-    restored_view: ResolvedPluginView | None = None,
+    profiles: Catalog | None = None,
+    workflow_warnings: set[ToolClaim] | None = None,
 ) -> set[ToolClaim]:
     """Compare claims per agent so an existing conflict never prevents removing a binding."""
     from chrys.service.plugins.runtime import available_web_tool_names, registered_sub_agent_tools
-    from chrys.service.profiles.agents.registry import AgentProfileRegistry, is_managed_agent_name
+    from chrys.service.profiles.agents.registry import AgentProfileRegistry
     from chrys.service.tools.builtins.web.hosted import HOSTED_WEB_TOOL_NAMES
     from chrys.service.tools.names import chrys_reserved_tool_names
 
@@ -437,9 +439,8 @@ def tool_conflicts(
     if agents is None:
         agents = AgentProfileRegistry()
         agents.load_all_readonly()
-        if restored_view and any(is_managed_agent_name(who) for who, _ in added):
-            # Removing a directory copy can also bring back the plugin's own agents.
-            context, _ = _include_plugin_profiles(restored_view, agents, context)
+        if profiles:
+            context, _ = _include_plugin_profiles(profiles, agents, context)
     conflicts = {pair for pair in added if counts[pair] > 1 or pair[1] in reserved}
     for consumer in {name for name, _ in added}:
         parent, _, child = consumer.partition(":")[2].partition("/sub_agents:")
@@ -479,25 +480,33 @@ def tool_conflicts(
                 taken.update(details.tools)
         if any((consumer, name) in added for name in HOSTED_WEB_TOOL_NAMES):
             from chrys.foundation.config.settings_store import load_settings
-            from chrys.service.profiles.models.resolver import resolve_for_agent
+            from chrys.service.profiles.models.resolver import resolve_for_agent, resolve_selection_for_agent
 
             settings = context.settings or load_settings().settings
             main = agents.get(parent) if child else None
             fallback = resolve_for_agent(context.models, settings, main) if main else None
-            model = resolve_for_agent(context.models, settings, agent, fallback=fallback)
-            taken.update(available_web_tool_names(agent, settings, model))
+            selection = resolve_selection_for_agent(context.models, settings, agent, fallback=fallback)
+            web = available_web_tool_names(agent, settings, selection.profile)
+            # A workflow node can override its own model, but not a child's independent binding.
+            if (
+                profiles
+                and consumer_name(parent) in profiles.workflow_agents
+                and (not child or selection.source == "inherited")
+                and workflow_warnings is not None
+            ):
+                workflow_warnings.update((consumer, tool) for tool in web if (consumer, tool) in added)
+            else:
+                taken.update(web)
         conflicts.update((consumer, tool) for tool in taken if (consumer, tool) in added)
     return conflicts
 
 
 def _include_plugin_profiles(
-    view: ResolvedPluginView, agents: AgentProfileRegistry, context: ToolContext
+    catalog: Catalog, agents: AgentProfileRegistry, context: ToolContext
 ) -> tuple[ToolContext, set[str]]:
     """Include private children and models from the resolved plugin graph."""
-    from chrys.service.plugins.runtime import catalog_from_view
-
-    catalog = catalog_from_view(view)
     catalog.publish(agents, None)
+    agents.managed.update({alias.removeprefix("chat:"): profile for alias, profile in catalog.workflow_agents.items()})
     for child in catalog.private_agents.values():
         agents.managed.setdefault(child.name, child)
     if catalog.private_models:
@@ -515,7 +524,7 @@ def agent_issues(
     view: ResolvedPluginView, consumer: str, profile_id: str, tools: ExtensionTools, context: ToolContext
 ) -> tuple[dict[str, list[str]], list[str]]:
     """Check the selected agent and its registered children in this scope."""
-    from chrys.service.plugins.runtime import blocked_consumers
+    from chrys.service.plugins.runtime import blocked_consumers, catalog_from_view
     from chrys.service.profiles.agents.registry import AgentProfileRegistry, is_managed_agent_name
 
     targets = {consumer, "*"}
@@ -524,7 +533,7 @@ def agent_issues(
     if is_managed_agent_name(consumer):
         bound = tuple(p for p in view.plugins if p.binding_grants and consumer.startswith(f"chat:{p.plugin_id}:"))
         agents = AgentProfileRegistry()
-        context, children = _include_plugin_profiles(replace(view, plugins=bound), agents, context)
+        context, children = _include_plugin_profiles(catalog_from_view(replace(view, plugins=bound)), agents, context)
         targets.update(name for name in children if name.startswith(f"{consumer}/sub_agents:"))
     if view.execution_scope == USER_SCOPE_KEY:
         context = context.without_session()
@@ -898,6 +907,7 @@ class Preview:
     check_agents: Callable[[], None] | None = field(default=None, repr=False, compare=False)
     reauthorization: dict[str, tuple[str, list[str], list[str]]] = field(default_factory=dict)
     provider_overrides: dict[str, tuple[list[str], list[str]]] = field(default_factory=dict)
+    workflow_warnings: str = ""
 
     @property
     def purpose(self) -> str:

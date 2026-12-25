@@ -392,9 +392,9 @@ async def test_global_enable_still_requires_review_when_one_agents_extensions_re
     assert _listing(tmp_path).rows[0].status == "reconfirm"
 
 
-@pytest.mark.parametrize("retain_original", [False, True])
+@pytest.mark.parametrize("original_status", ["removed", "unsupported", "available"])
 async def test_global_reinstall_checks_only_remaining_directory_components(
-    tmp_path: Path, retain_original: bool
+    tmp_path: Path, original_status: str
 ) -> None:
     config = get_platform().config_dir
     _package(tmp_path, "kit")
@@ -405,17 +405,19 @@ async def test_global_reinstall_checks_only_remaining_directory_components(
     # Reinstalling from the same path retains the directory record without marking removed components stale.
     package = tmp_path / "kit"
     original = "  extension/tools: {path: tools.py, runtime: host, exports: {tools: [tool_kit]}}\n"
+    if original_status == "unsupported":
+        original = original.replace("runtime: host", "runtime: host, requires_features: [future_api]")
     (package / "icode.plugin.yaml").write_text(
         "plugin_api: 1\nid: acme/kit\nversion: 2.0.0\ncomponents:\n"
         "  extension/new: {path: tools.py, runtime: host, exports: {tools: [tool_kit]}}\n"
-        + (original if retain_original else ""),
+        + (original if original_status != "removed" else ""),
         encoding="utf-8",
     )
     install, source = plan_install(config, str(package), scope="user", inactive=True)
     apply_plan(config, install, fetched_source=source, confirm_digest=install.plan_digest)
     other = tmp_path / "other"
     other.mkdir()
-    if retain_original:
+    if original_status == "available":
         with pytest.raises(ToolNameConflict, match="Code · tool_kit"):
             await _attach(other, "Code", "user", "extension/new")
         assert not read_catalog(other).extensions
@@ -1430,6 +1432,166 @@ def test_mcp_description_preserves_connected_tools_but_changing_connection_does_
     code.tools.mcp[0].env.clear()
     code.tools.mcp[0].command = "other"
     assert not tool_conflicts(tools, context, agents=registry)
+
+
+@pytest.mark.parametrize("tool", ["echo", "web_search"])
+@pytest.mark.parametrize("conflict", [True, False])
+async def test_reauthorization_checks_updated_plugin_agent_tools(tmp_path: Path, tool: str, conflict: bool) -> None:
+    from chrys.service.plugins.runtime import check_profile_bindings, prepare_profiles
+
+    config = get_platform().config_dir
+    package = tmp_path / "kit"
+    package.mkdir()
+    manifest = package / "icode.plugin.yaml"
+    manifest.write_text(
+        "plugin_api: 1\nid: acme/kit\nversion: 1.0.0\ncomponents:\n"
+        "  agent/review: {path: agent.yaml}\n"
+        "  agent/helper: {path: agent.yaml, default_enabled: false}\n"
+        "  model/local: {path: local.yaml, default_enabled: false}\n"
+        f"  extension/checks: {{path: tools.py, runtime: host, exports: {{tools: [{tool}]}}}}\n"
+        "bindings:\n  agent/review:\n    sub_agents: [{ref: agent/helper}]\n    model: {ref: model/local}\n",
+        encoding="utf-8",
+    )
+    (package / "agent.yaml").write_text("name: Review\ninstructions: Review", encoding="utf-8")
+    (package / "tools.py").write_text("raise SystemExit", encoding="utf-8")
+    model = package / "local.yaml"
+    model.write_text("name: Local\nprovider: mock\n", encoding="utf-8")
+    install, source = plan_install(config, str(package), scope="user")
+    apply_plan(config, install, fetched_source=source, confirm_digest=install.plan_digest)
+    name = "acme/kit:agent/review"
+    edit = BindingEdit(consumer=name, attach=("extensions=extension/checks",))
+    attach = plan_configure(config, "acme/kit", scope="workdir", primary_cwd=tmp_path, bindings=edit)
+    apply_plan(config, attach, confirm_digest=attach.plan_digest)
+
+    def check_runtime() -> None:
+        agent = read_catalog(tmp_path).agents[name]
+        settings = Settings()
+        _, admission, main, children, endpoints = prepare_profiles(str(tmp_path), agent, _registry(), None, settings)
+        check_profile_bindings(str(tmp_path), settings, admission.selection, main, children, endpoints)
+
+    check_runtime()
+    text = manifest.read_text(encoding="utf-8").replace("1.0.0", "2.0.0")
+    if tool == "echo":
+        text = text.replace("agent/helper", "agent/echo" if conflict else "agent/other")
+    else:
+        hosted = "web_search" if conflict else "web_fetch"
+        model.write_text(
+            "name: Local\nprovider: mock\n" + f"""chat_options: '{{"tools":[{{"type":"{hosted}"}}]}}'\n""",
+            encoding="utf-8",
+        )
+    manifest.write_text(text, encoding="utf-8")
+    update, source = plan_update(config, "acme/kit", scope="user")
+    apply_plan(config, update, fetched_source=source, confirm_digest=update.plan_digest)
+    listing = _listing(tmp_path)
+    row = listing.rows[0]
+    assert row.status == "reconfirm"
+    if conflict:
+        with pytest.raises(ToolNameConflict, match=f"{name} · {tool}"):
+            preview_extension_mount(config, tmp_path, listing, row)
+        assert load_state(config).revision == listing.revision
+    else:
+        preview, _ = preview_extension_mount(config, tmp_path, listing, row)
+        await preview.confirm(config)
+        check_runtime()
+
+
+@pytest.mark.parametrize("target", ["node", "inherited", "independent", "no_conflict"])
+async def test_reauthorization_checks_workflow_model_overrides(tmp_path: Path, target: str) -> None:
+    from tests.service.plugins.test_workflow_nodes import _install as install_workflow
+
+    hosted = "web_fetch" if target == "no_conflict" else "web_search"
+    model = "    model: {ref: model/local}\n"
+    if target in ("inherited", "independent"):
+        child = "    sub_agents: [{ref: agent/helper}]\n"
+        model = child + "  agent/helper:\n" + model if target == "independent" else model + child
+    config = install_workflow(
+        tmp_path,
+        """components:
+  workflow/main: {path: main.py}
+  agent/review: {path: review.yaml, default_enabled: false}
+  agent/helper: {path: review.yaml, default_enabled: false}
+  model/local: {path: local.yaml, default_enabled: false}
+  extension/search: {path: tools.py, runtime: host, exports: {tools: [web_search]}}
+bindings:
+  workflow/main:
+    agents: {Reviewer: {ref: agent/review}}
+  agent/review:
+"""
+        + model,
+        **{
+            "main.py": "pass",
+            "review.yaml": "name: Review\ninstructions: Review",
+            "local.yaml": f"""name: Local\nprovider: mock\nchat_options: '{{"tools":[{{"type":"{hosted}"}}]}}'""",
+            "tools.py": "raise SystemExit",
+        },
+    )
+    listing = _listing(tmp_path)
+    preview, _ = preview_extension_mount(config, tmp_path, listing, listing.rows[0])
+    await preview.confirm(config)
+    manifest = tmp_path / "package" / "icode.plugin.yaml"
+    text = manifest.read_text(encoding="utf-8").replace("1.0.0", "2.0.0")
+    if target == "inherited":
+        text += "  agent/helper:\n"
+    manifest.write_text(text + "    extensions: [{ref: extension/search}]\n", encoding="utf-8")
+    update, source = plan_update(config, "acme/flow", scope="user")
+    apply_plan(config, update, fetched_source=source, confirm_digest=update.plan_digest)
+    listing = _listing(tmp_path)
+    row = listing.rows[0]
+    assert row.status == "reconfirm"
+    if target == "independent":
+        with pytest.raises(ToolNameConflict, match="agent/helper · web_search"):
+            preview_extension_mount(config, tmp_path, listing, row)
+        return
+    preview, restored = preview_extension_mount(config, tmp_path, listing, row)
+    summary = PluginSummary().extension_change(preview, row, "Code", restored).plain
+    assert ("A workflow node using its default model" in summary) == (target != "no_conflict")
+    if target != "no_conflict":
+        assert "Reviewer" in preview.workflow_warnings and "web_search" in preview.workflow_warnings
+    await preview.confirm(config)
+    assert not read_catalog(tmp_path, workflow=True).blocked
+
+
+@pytest.mark.parametrize("global_binding", [True, False])
+async def test_stale_removal_discloses_new_opt_out(tmp_path: Path, global_binding: bool) -> None:
+    from tests.app.tui.screens.test_agent_plugin_extensions import _update_kit
+
+    config = get_platform().config_dir
+    _package(tmp_path, "kit")
+    await _attach(tmp_path, "Code", "workdir")
+    _update_kit(tmp_path, replacement=True)
+    await preview_command(config, tmp_path, ["rollback", "acme/kit", "--scope", "user"]).confirm(config)
+    if global_binding:
+        await _attach(tmp_path, "Code", "user")
+    await preview_command(config, tmp_path, ["enable", "acme/kit", "--scope", "workdir"]).confirm(config)
+    listing = _listing(tmp_path)
+    row = listing.rows[0]
+    assert row.status == "stale"
+    preview, restored = preview_extension_mount(config, tmp_path, listing, row)
+    summary = PluginSummary().extension_change(preview, row, "Code", restored).plain
+    assert ("stay off here even if enabled globally" in summary) == global_binding
+    await preview.confirm(config)
+    assert _listing(tmp_path).rows[0].hidden == global_binding
+
+
+@pytest.mark.parametrize("masked", [True, False])
+async def test_clear_opt_out_explains_directory_plugin_mask(tmp_path: Path, masked: bool) -> None:
+    config = get_platform().config_dir
+    _package(tmp_path, "kit")
+    await _attach(tmp_path, "Code", "user")
+    await _attach(tmp_path, "Code", "workdir")
+    if masked:
+        await preview_command(config, tmp_path, ["disable", "acme/kit", "--scope", "workdir"]).confirm(config)
+    await preview_command(config, tmp_path, ["disable", "acme/kit", "--scope", "user"]).confirm(config)
+    listing = _listing(tmp_path)
+    row = listing.rows[0].reset_mount
+    assert row
+    preview, restored = preview_extension_mount(config, tmp_path, listing, row)
+    summary = PluginSummary().extension_change(preview, row, "Code", restored).plain
+    assert ("plugin stays disabled in this directory" in summary) == masked
+    assert ("will use the global setting" in summary) != masked
+    await preview.confirm(config)
+    await preview_command(config, tmp_path, ["enable", "acme/kit", "--scope", "user"]).confirm(config)
+    assert ("chat:Code" in read_catalog(tmp_path).extensions) != masked
 
 
 @pytest.mark.parametrize("tool", ["echo", "different"])

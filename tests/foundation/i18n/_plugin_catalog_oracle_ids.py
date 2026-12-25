@@ -19,6 +19,7 @@ PLUGIN_MESSAGE_IDS = frozenset(
         "tui.plugins.blocked",
         "tui.plugins.bound",
         "tui.plugins.capabilities",
+        "tui.plugins.clear_opt_out",
         "tui.plugins.close",
         "tui.plugins.command",
         "tui.plugins.components",
@@ -58,6 +59,7 @@ PLUGIN_MESSAGE_IDS = frozenset(
         "tui.plugins.installed",
         "tui.plugins.interpreter",
         "tui.plugins.issues",
+        "tui.plugins.keep_off",
         "tui.plugins.later",
         "tui.plugins.load_failed",
         "tui.plugins.loaded",
@@ -127,6 +129,7 @@ PLUGIN_MESSAGE_IDS = frozenset(
         "tui.plugins.user_input",
         "tui.plugins.uses_model",
         "tui.plugins.workdir",
+        "tui.plugins.workflow_model_conflict",
         "tui.plugins.write",
     }
 )

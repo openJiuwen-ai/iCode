@@ -11866,6 +11866,13 @@ msgstr "绑定组件"
 msgid "tui.plugins.capabilities"
 msgstr "扩展能做什么"
 
+#. English: Clear the exception for {name} on {agent}. The plugin stays
+#. disabled in this directory.
+#. chrys-meta={"fingerprint":"e81cc706710d0695da4e3de8e5f4269f2bc2a879ca1235bd159e538fa4044b05","multiline":false,"placeholders":["agent","name"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.clear_opt_out"
+msgstr "清除 {agent} 对 {name} 的单独停用设置。整个插件仍在本目录停用。"
+
 #. English: Close
 #. chrys-meta={"fingerprint":"b539b71b98c3530fcd17b6257d0bcdd95ec41dbd6ba78a0b8ad40de8ddc5103e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/plugins.py
@@ -12103,6 +12110,12 @@ msgstr "解释器"
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.issues"
 msgstr "还需留意"
+
+#. English: This extension will stay off here even if enabled globally.
+#. chrys-meta={"fingerprint":"5fe81c5c0d42ebb7ebf3f15161e9849bd6356580a6abe79bd2032244b39ebeb5","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.keep_off"
+msgstr "移除后，即使全局启用此扩展，它在本目录也会保持停用。"
 
 #. English: Takes effect on the next turn or reload.
 #. chrys-meta={"fingerprint":"8c0fb32fd1b410bf719c921e2c7bec8934eaa87803ae70eb0397a6f91118ef41","multiline":false,"placeholders":[]}
@@ -12531,6 +12544,13 @@ msgstr "此扩展可调用当前模型。"
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.workdir"
 msgstr "工作目录"
+
+#. English: A workflow node using its default model may have duplicate tools
+#. ({tools}). Choose another model for that node or rename the tool.
+#. chrys-meta={"fingerprint":"32a80654a718107429783ce35a8597e185da6af4492226ed2639b46ee07a3459","multiline":false,"placeholders":["tools"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.workflow_model_conflict"
+msgstr "工作流节点使用默认模型时，工具可能重名（{tools}）。请为该节点选择其他模型或重命名工具。"
 
 #. English: Write access
 #. chrys-meta={"fingerprint":"158e49db13e43939798596ba601a574d7ea1a0cafb2bd0215b347617859a8ce8","multiline":false,"placeholders":[]}

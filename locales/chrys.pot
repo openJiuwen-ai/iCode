@@ -11643,6 +11643,13 @@ msgstr ""
 msgid "tui.plugins.capabilities"
 msgstr ""
 
+#. English: Clear the exception for {name} on {agent}. The plugin stays
+#. disabled in this directory.
+#. chrys-meta={"fingerprint":"e81cc706710d0695da4e3de8e5f4269f2bc2a879ca1235bd159e538fa4044b05","multiline":false,"placeholders":["agent","name"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.clear_opt_out"
+msgstr ""
+
 #. English: Close
 #. chrys-meta={"fingerprint":"b539b71b98c3530fcd17b6257d0bcdd95ec41dbd6ba78a0b8ad40de8ddc5103e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/dialogs/plugins.py
@@ -11879,6 +11886,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"6b91a81bb29e0b3c200aa96de54d1efbf7ea84a36660fb29cd6e3a7ec9e4a7b3","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.issues"
+msgstr ""
+
+#. English: This extension will stay off here even if enabled globally.
+#. chrys-meta={"fingerprint":"5fe81c5c0d42ebb7ebf3f15161e9849bd6356580a6abe79bd2032244b39ebeb5","multiline":false,"placeholders":[]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.keep_off"
 msgstr ""
 
 #. English: Takes effect on the next turn or reload.
@@ -12307,6 +12320,13 @@ msgstr ""
 #. chrys-meta={"fingerprint":"346d3f271ad750bbf4adb1c857d83e23c6d3deadb9759af7c530d0a5df1f4633","multiline":false,"placeholders":[]}
 #: src/chrys/app/plugin_summary.py
 msgid "tui.plugins.workdir"
+msgstr ""
+
+#. English: A workflow node using its default model may have duplicate tools
+#. ({tools}). Choose another model for that node or rename the tool.
+#. chrys-meta={"fingerprint":"32a80654a718107429783ce35a8597e185da6af4492226ed2639b46ee07a3459","multiline":false,"placeholders":["tools"]}
+#: src/chrys/app/plugin_summary.py
+msgid "tui.plugins.workflow_model_conflict"
 msgstr ""
 
 #. English: Write access
