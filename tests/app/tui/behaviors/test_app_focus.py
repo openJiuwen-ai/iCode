@@ -332,7 +332,58 @@ async def test_late_release_after_blur_cannot_activate_a_button(pilot: Pilot) ->
     )
 
 
-async def test_vscode_mouse_recovery_is_explicit_and_scoped_to_the_composer(
+@pytest.mark.parametrize("button", [0, 2], ids=["left", "right"])
+@pytest.mark.parametrize("interruption", ["hover", "blur"])
+async def test_vscode_interrupted_press_rearms_mouse_without_resetting_focus(
+    monkeypatch: pytest.MonkeyPatch, pilot: Pilot, button: int, interruption: str
+) -> None:
+    app = pilot.app
+    driver = app._driver
+    assert driver is not None
+    send = _terminal_input(pilot)
+    composer = app.screen.query_one("#chat-input", TextArea)
+    composer.focus()
+    await send("a")
+    x, y = composer.content_region.offset
+    press = f"\x1b[<{button};{x + 2};{y + 1}M"
+    hover = f"\x1b[<35;{x + 2};{y + 1}M"
+    writes: list[str] = []
+    monkeypatch.setenv("TERM_PROGRAM", "vscode")
+    monkeypatch.setattr(type(driver), "is_headless", property(lambda self: False))
+    monkeypatch.setattr(driver, "write", writes.append)
+
+    await send(press)
+    assert not any("?1003" in data for data in writes)
+    await send(hover if interruption == "hover" else "\x1b[O\x1b[I")
+    await send(hover)
+    assert [data for data in writes if "?100" in data] == ["\x1b[?1003l\x1b[?1003h"]
+    assert app.focused is composer
+    await send("b")
+    assert composer.text == "ab"
+    bx, by = app.screen.query_one("#editor-btn").region.offset
+    await send(f"\x1b[<0;{bx + 1};{by + 1}M\x1b[<0;{bx + 1};{by + 1}m")
+    assert isinstance(app.screen, EditorDialog)
+
+
+@pytest.mark.parametrize("host", ["vscode", "tmux", "ghostty", "Apple_Terminal", "Windows_Terminal"])
+async def test_mouse_tracking_is_not_restarted_for_normal_clicks_or_other_terminals(
+    monkeypatch: pytest.MonkeyPatch, pilot: Pilot, host: str
+) -> None:
+    driver = pilot.app._driver
+    assert driver is not None
+    monkeypatch.setenv("TERM_PROGRAM", host)
+    monkeypatch.setattr(type(driver), "is_headless", property(lambda self: False))
+    writes: list[str] = []
+    monkeypatch.setattr(driver, "write", writes.append)
+    send = _terminal_input(pilot)
+    await send("\x1b[<2;8;8M\x1b[<2;8;8m\x1b[<35;9;8M\x1b[O\x1b[I")
+    await send("\x1b[<0;8;8M\x1b[<32;10;8M\x1b[<0;10;8m\x1b[O\x1b[I")
+    if host != "vscode":
+        await send("\x1b[<2;8;8M\x1b[<35;9;8M\x1b[<2;8;8M\x1b[O\x1b[I")
+    assert not any("?1003" in data for data in writes)
+
+
+async def test_vscode_manual_mouse_recovery_is_scoped_to_the_composer(
     monkeypatch: pytest.MonkeyPatch, pilot: Pilot
 ) -> None:
     from textual.geometry import Size

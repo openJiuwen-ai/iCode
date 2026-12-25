@@ -667,6 +667,14 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
 
     def _cancel_pointer_gesture(self) -> None:
         """Forget an interrupted press even when the terminal never sent a release."""
+        # A context menu or an interrupted drag can leave xterm.js unable to
+        # report subsequent releases. Cycling on every blur would clear selections.
+        interrupted = bool(self._mouse_presses)
+        self._clear_pointer_gesture()
+        if interrupted:
+            self._recover_vscode_mouse(manual=False)
+
+    def _clear_pointer_gesture(self) -> None:
         owners = {self.mouse_captured, *self._mouse_presses.values()}
         self._mouse_presses.clear()
         self._gc_pointer_buttons_down.clear()
@@ -728,8 +736,8 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         self._cancel_press(owner, event.screen_offset)
         return owner
 
-    def _recover_vscode_mouse(self) -> bool:
-        """Restore mouse reporting on request. Even a redundant 1003h clears xterm.js selections."""
+    def _recover_vscode_mouse(self, *, manual: bool) -> bool:
+        """Cycle tracking only on a lost release or an explicit request."""
         driver = self._driver
         if (
             os.environ.get("TERM_PROGRAM") != "vscode"
@@ -737,17 +745,18 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
             or self._web_host
             or driver.is_headless
             or not driver._mouse
-            or self.focused is None
-            or self.focused.id != "chat-input"
         ):
             return False
-        # Focus reporting itself may have been lost before AppBlur.
-        self._cancel_pointer_gesture()
-        encoding = "\x1b[?1016h" if getattr(driver, "_mouse_pixels", False) else "\x1b[?1006h"
-        # Cycling tracking rearms xterm.js after a lost mouseup. Enabling
-        # focus reports also elicits an immediate reply, so do this only on request.
+        modes = "\x1b[?1003l\x1b[?1003h"
+        if manual:
+            if self.focused is None or self.focused.id != "chat-input":
+                return False
+            self._clear_pointer_gesture()
+            # Only request focus reports explicitly: enabling them elicits an immediate reply.
+            encoding = "\x1b[?1016h" if getattr(driver, "_mouse_pixels", False) else "\x1b[?1006h"
+            modes += encoding + "\x1b[?1004h"
         with contextlib.suppress(OSError, ValueError):
-            driver.write("\x1b[?1003l\x1b[?1003h" + encoding + "\x1b[?1004h")
+            driver.write(modes)
             driver.flush()
         return True
 
@@ -917,7 +926,11 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                         requested_at=event.time,
                     )
             # Recover before dispatching a click from the same batch of input.
-            if isinstance(event, textual_events.Key) and event.key == "ctrl+l" and self._recover_vscode_mouse():
+            if (
+                isinstance(event, textual_events.Key)
+                and event.key == "ctrl+l"
+                and self._recover_vscode_mouse(manual=True)
+            ):
                 return
         await super().on_event(event)
         if other_click is not None:
