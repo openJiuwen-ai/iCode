@@ -5,8 +5,8 @@
 Uses non-blocking pipe polling (``await asyncio.sleep(0.005)``) so Windows handles
 are never waited on inside ``run_in_executor`` / ``to_thread``. Revokes ``run_id``
 capabilities immediately on exit/error/cancel, asks the sole ``InputDispatcher``
-to emit at most one idempotent release if a mouse press is active, terminates the
-JobObject, and returns an immutable host-authored ``RunReceipt``.
+to quarantine any non-clean in-flight input state (never emitting a speculative release), terminates the
+JobObject, and returns an immutable host-authored ``RunReceipt`` preserving recorded actions and screenshots.
 """
 
 from __future__ import annotations
@@ -291,7 +291,7 @@ async def _run_script(
         broker.revoke()
         raise
     except BrowserError as exc:
-        if exc.code in {"timeout", "frame_too_large"} or broker.actions:
+        if exc.code in {"timeout", "frame_too_large"} or broker.actions or broker.screenshots:
             return _build_receipt(
                 rid,
                 tab_id,
@@ -299,7 +299,7 @@ async def _run_script(
                 status="interrupted" if exc.code in {"timeout", "sandbox_error"} else "error",
                 stop_reason=f"{exc.code}: {exc.message}",
                 script_result=None,
-                partial=broker.calls_used > 0 or bool(broker.actions),
+                partial=broker.calls_used > 0 or bool(broker.actions) or bool(broker.screenshots),
                 next_hint="Execution halted; inspect actions and page state before retrying.",
             )
         raise

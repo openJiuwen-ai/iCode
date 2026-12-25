@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Minimal G1 read-only ChromeDriver over reused ``cdp/*`` infrastructure."""
+"""Isolated local ChromeDriver over ``cdp/*`` for Browser Use v0.3 read and single-gesture write ops."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ..cdp import CDPClient, LaunchResult, launch_chrome
-from ..policy import BrowserConfig, Owner
+from ..policy import DEFAULT_SCREENSHOT_MAX_BYTES, BrowserConfig, Owner
 from ..protocol import ActionRecord, BrowserError, BrowserStateCache, ScreenshotOutcome, TabSummary
 from ..screenshots import save_screenshot
 from .dispatch import InputDispatcher
@@ -28,14 +28,20 @@ from .dom_actions import (
     select_dom_node_value,
 )
 from .lifetime import shutdown_browser_gracefully, terminate_browser_sync
-from .navigation import navigate_and_wait_ready
+from .navigation import (
+    apply_dialog_closed,
+    apply_dialog_opening,
+    apply_frame_navigated,
+    apply_navigated_within_document,
+    navigate_and_wait_ready,
+)
 from .security import disable_downloads, enable_document_fetch_guard, ensure_navigation_allowed, handle_fetch_paused
 from .tabs import (
     TabRecord,
     activate_target_verified,
     attach_page_target,
     call_isolated_dom,
-    create_target_cancel_safe,
+    create_target_owned,
     handle_popup_target_created,
     load_verified_dom_runtime,
     poll_wait_for,
@@ -43,6 +49,7 @@ from .tabs import (
     refresh_tab_url_if_blank,
     rollback_provisional_target,
     snapshot_tab,
+    sync_active_tab_focus,
 )
 
 
@@ -54,7 +61,7 @@ def _png_dimensions(data: bytes) -> tuple[int, int]:
 
 
 class ChromeDriver:
-    """Isolated local Chrome driver supporting G1 read-only query & screenshot primitives."""
+    """Isolated local Chrome driver supporting v0.3 queries, screenshots, and controlled writes."""
 
     def __init__(self, owner: Owner, config: BrowserConfig) -> None:
         self._owner = owner
@@ -79,6 +86,7 @@ class ChromeDriver:
         self._last_warning = ""
         self._unhealthy = False
         self._closed = False
+        self._starting = False
 
     @property
     def is_open(self) -> bool:
@@ -94,7 +102,7 @@ class ChromeDriver:
 
     @property
     def exit_confirmed(self) -> bool:
-        return self._launch is None or not self._launch.child.alive
+        return (not self._starting) and (self._launch is None or not self._launch.child.alive)
 
     def _on_process_spawned(self, launch: LaunchResult) -> None:
         self._launch = launch
@@ -141,65 +149,48 @@ class ChromeDriver:
     async def start(self) -> None:
         if self._closed:
             raise BrowserError("cancelled", "Browser driver was closed before startup.")
-        self._launch = await launch_chrome(
-            executable=self._config.chrome_path,
-            headless=self._config.headless,
-            ready_timeout=self._config.start_timeout,
-            on_spawn=self._on_process_spawned,
-        )
-        if self._closed:
-            raise BrowserError("cancelled", "Browser driver was closed before startup.")
-        client = await CDPClient.connect(self._launch.browser_ws, on_disconnect=self._on_cdp_disconnect)
-        self._client = client
-        if self._closed:
-            raise BrowserError("cancelled", "Browser driver was closed before startup.")
-        client.on("Page.frameNavigated", self._on_frame_navigated)
-        client.on("Page.navigatedWithinDocument", self._on_navigated_within_document)
-        client.on("Page.javascriptDialogOpening", self._on_dialog_opening)
-        client.on("Page.javascriptDialogClosed", self._on_dialog_closed)
-        client.on("Target.targetCreated", self._on_target_created)
-        client.on("Target.targetDestroyed", self._on_target_destroyed)
-        client.on("Fetch.requestPaused", self._on_fetch_paused)
-        await disable_downloads(client)
-        with contextlib.suppress(BrowserError):
-            await client.send("Target.setDiscoverTargets", {"discover": True}, timeout=5.0)
+        self._starting = True
+        try:
+            self._launch = await launch_chrome(
+                executable=self._config.chrome_path,
+                headless=self._config.headless,
+                ready_timeout=self._config.start_timeout,
+                on_spawn=self._on_process_spawned,
+                should_abort=lambda: self._closed,
+            )
+            if self._closed:
+                raise BrowserError("cancelled", "Browser driver was closed before startup.")
+            client = await CDPClient.connect(self._launch.browser_ws, on_disconnect=self._on_cdp_disconnect)
+            self._client = client
+            if self._closed:
+                raise BrowserError("cancelled", "Browser driver was closed before startup.")
+            for ev, fn in (
+                ("Page.frameNavigated", self._on_frame_navigated),
+                ("Page.navigatedWithinDocument", self._on_navigated_within_document),
+                ("Page.javascriptDialogOpening", self._on_dialog_opening),
+                ("Page.javascriptDialogClosed", self._on_dialog_closed),
+                ("Target.targetCreated", self._on_target_created),
+                ("Target.targetDestroyed", self._on_target_destroyed),
+                ("Fetch.requestPaused", self._on_fetch_paused),
+            ):
+                client.on(ev, fn)
+            await disable_downloads(client)
+            with contextlib.suppress(BrowserError):
+                await client.send("Target.setDiscoverTargets", {"discover": True}, timeout=5.0)
+        finally:
+            self._starting = False
 
     async def _on_navigated_within_document(self, params: dict[str, Any], session_id: str | None) -> None:
-        if self._closed or not session_id:
-            return
-        url = str(params.get("url") or "")
-        frame_id = str(params.get("frameId") or "")
-        if not url:
-            return
-        for tab in self._tabs.values():
-            if tab.session_id == session_id:
-                if not tab.main_frame_id or not frame_id or frame_id == tab.main_frame_id:
-                    tab.url = url
-                break
+        if not self._closed:
+            apply_navigated_within_document(self._tabs, params, session_id)
 
     async def _on_dialog_opening(self, params: dict[str, Any], session_id: str | None) -> None:
-        if self._closed or not session_id:
-            return
-        tab = next((t for t in self._tabs.values() if t.session_id == session_id), None)
-        if tab is None:
-            return
-        tab.pending_dialog = {
-            "type": str(params.get("type") or "alert"),
-            "message": str(params.get("message") or ""),
-            "defaultPrompt": str(params.get("defaultPrompt") or ""),
-            "hasBrowserHandler": bool(params.get("hasBrowserHandler")),
-        }
-        tab.dialog_event.set()
+        if not self._closed:
+            apply_dialog_opening(self._tabs, params, session_id)
 
     async def _on_dialog_closed(self, _params: dict[str, Any], session_id: str | None) -> None:
-        if self._closed or not session_id:
-            return
-        tab = next((t for t in self._tabs.values() if t.session_id == session_id), None)
-        if tab is None:
-            return
-        tab.pending_dialog = None
-        tab.dialog_event.clear()
-        tab.dialog_closed_event.set()
+        if not self._closed:
+            apply_dialog_closed(self._tabs, session_id)
 
     def _next_tab_id(self) -> str:
         new_id = f"tab-{self._instance_id}-{self._next_tab_num}"
@@ -209,7 +200,7 @@ class ChromeDriver:
     async def _on_target_created(self, params: dict[str, Any], _session_id: str | None) -> None:
         if self._closed or self._client is None:
             return
-        await handle_popup_target_created(
+        new_id = await handle_popup_target_created(
             self._client,
             params,
             tabs=self._tabs,
@@ -218,6 +209,15 @@ class ChromeDriver:
             enable_fetch_guard=enable_document_fetch_guard,
             make_tab_id=self._next_tab_id,
         )
+        if new_id is not None and not self._closed and self._client is not None:
+            self._active_tab_id = await sync_active_tab_focus(
+                self._client,
+                self._tabs,
+                self._active_tab_id,
+                runtime_source=self._runtime_source,
+                runtime_sha256=self._runtime_sha256,
+                force_verify=True,
+            )
 
     async def _on_fetch_paused(self, params: dict[str, Any], session_id: str | None) -> None:
         if self._closed or not session_id or self._client is None:
@@ -226,31 +226,16 @@ class ChromeDriver:
         await handle_fetch_paused(self._client, params, session_id, tab, self._config)
 
     async def _on_frame_navigated(self, params: dict[str, Any], session_id: str | None) -> None:
-        if self._closed:
-            return
-        frame = params.get("frame")
-        if not isinstance(frame, dict) or frame.get("parentId"):
-            return
-        for tab in list(self._tabs.values()):
-            if tab.session_id == session_id:
-                tab.doc_epoch += 1
-                tab.isolated_context_id = None
-                tab.runtime_sha256 = ""
-                raw_url = str(frame.get("url") or "")
-                if raw_url:
-                    tab.url = raw_url
-                    base_url = raw_url.split("#", 1)[0].split("?", 1)[0].lower()
-                    is_popup = any(tab.tab_id in other.opened_tabs for other in self._tabs.values())
-                    if is_popup and base_url not in {"about:blank", "about:srcdoc"} and self._client is not None:
-                        try:
-                            ensure_navigation_allowed(raw_url, self._config)
-                        except BrowserError:
-                            self._tabs.pop(tab.tab_id, None)
-                            if self._active_tab_id == tab.tab_id:
-                                self._active_tab_id = ""
-                            with contextlib.suppress(BrowserError):
-                                await self._client.send("Target.closeTarget", {"targetId": tab.target_id}, timeout=3.0)
-                break
+        if not self._closed:
+            self._active_tab_id = await apply_frame_navigated(
+                self._client,
+                self._tabs,
+                self._active_tab_id,
+                params,
+                session_id,
+                config=self._config,
+                ensure_navigation_allowed=ensure_navigation_allowed,
+            )
 
     async def _on_target_destroyed(self, params: dict[str, Any], _session_id: str | None) -> None:
         if self._closed:
@@ -301,12 +286,14 @@ class ChromeDriver:
                 tab.isolated_context_id = None
                 tab.runtime_sha256 = ""
             else:
-                created_target_id, was_cancelled = await create_target_cancel_safe(client)
-                if was_cancelled:
+                created_target_id, create_outcome = await create_target_owned(client)
+                if create_outcome != "ok":
                     if not created_target_id:
                         self._unhealthy = True
-                        self._last_warning = "Cancelled during Target.createTarget; quarantining instance."
-                    raise asyncio.CancelledError()
+                        self._last_warning = f"Target.createTarget {create_outcome}; quarantining instance."
+                    if create_outcome == "cancelled":
+                        raise asyncio.CancelledError()
+                    raise BrowserError("timeout", "CDP Target.createTarget timed out.")
                 session_id, main_frame_id, _ = await attach_page_target(
                     client, created_target_id, enable_fetch_guard=enable_document_fetch_guard
                 )
@@ -332,9 +319,20 @@ class ChromeDriver:
         self._active_tab_id = tab.tab_id
         return TabSummary(tab_id=tab.tab_id, url=tab.url, title=tab.title, active=True, doc_epoch=tab.doc_epoch)
 
+    async def _sync_active_if_needed(self) -> None:
+        if len(self._tabs) > 1:
+            self._active_tab_id = await sync_active_tab_focus(
+                self._client,
+                self._tabs,
+                self._active_tab_id,
+                runtime_source=self._runtime_source,
+                runtime_sha256=self._runtime_sha256,
+            )
+
     async def list_tabs(self) -> list[TabSummary]:
         for t in list(self._tabs.values()):
             await refresh_tab_url_if_blank(self._client, t)
+        await self._sync_active_if_needed()
         return [
             TabSummary(t.tab_id, t.url, t.title, t.tab_id == self._active_tab_id, t.doc_epoch)
             for t in list(self._tabs.values())
@@ -390,6 +388,8 @@ class ChromeDriver:
 
     async def screenshot(self, tab_id: str) -> ScreenshotOutcome:
         tab = self._require_tab(tab_id)
+        if tab.pending_dialog is not None:
+            raise BrowserError("dialog_open", "Cannot capture screenshot while a JavaScript dialog is open.")
         client = self._require_client()
         res = await client.send(
             "Page.captureScreenshot",
@@ -401,6 +401,8 @@ class ChromeDriver:
         if not isinstance(raw_b64, str) or not raw_b64:
             raise BrowserError("chrome_error", "Page.captureScreenshot returned empty data.")
         png_bytes = base64.b64decode(raw_b64)
+        if len(png_bytes) > DEFAULT_SCREENSHOT_MAX_BYTES:
+            raise BrowserError("frame_too_large", f"Screenshot exceeds {DEFAULT_SCREENSHOT_MAX_BYTES} bytes limit.")
         width, height = _png_dimensions(png_bytes)
         outcome = ScreenshotOutcome(path="", data=png_bytes, width=width, height=height, mime_type="image/png")
         saved_path = await save_screenshot(self._screenshot_dir, outcome)
@@ -560,30 +562,32 @@ class ChromeDriver:
             self._owner_on_unknown(enriched)
 
     async def close(self, *, deadline: float | None = None) -> None:
-        if self._closed and self._launch is None and (self._client is None or self._client.closed):
+        if (
+            self._closed
+            and not self._starting
+            and self._launch is None
+            and (self._client is None or self._client.closed)
+        ):
             return
+        self._closed = True
         confirmed, warning = await shutdown_browser_gracefully(
-            self._client,
-            self._launch,
-            budget_s=self._config.close_timeout,
-            deadline=deadline,
+            self._client, self._launch, budget_s=self._config.close_timeout, deadline=deadline
         )
         self._last_warning = warning
         if self._client is not None and self._client.closed:
             self._client = None
         if confirmed:
-            self._closed = True
             self._client = None
             self._launch = None
             self._tabs.clear()
 
     def terminate_sync(self) -> None:
-        if self._closed and self._launch is None:
+        if self._closed and not self._starting and self._launch is None:
             return
+        self._closed = True
         confirmed, warning = terminate_browser_sync(self._launch)
         self._last_warning = warning
         if confirmed:
-            self._closed = True
             self._client = None
             self._launch = None
             self._tabs.clear()

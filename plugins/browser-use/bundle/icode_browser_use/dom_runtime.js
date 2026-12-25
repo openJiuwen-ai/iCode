@@ -11,7 +11,7 @@
     "action", "method", "target", "formaction",
     "placeholder", "aria-label", "aria-checked", "aria-disabled", "aria-expanded",
     "aria-selected", "aria-controls", "for", "disabled", "readonly", "checked",
-    "selected", "tabindex", "min", "max", "step", "colspan", "rowspan",
+    "selected", "tabindex", "min", "max", "step", "colspan", "rowspan", "open", "inert", "aria-modal", "required",
   ]);
   const MAX_DATA_ATTRS = 8;
   const MAX_TEXT_LEN = 240;
@@ -24,7 +24,7 @@
     handles: new Map(),
   });
 
-  const STATELESS_OPS = new Set(["tabTitle", "snapshot", "waitCheck"]);
+  const STATELESS_OPS = new Set(["tabTitle", "tabFocus", "snapshot", "waitCheck"]);
 
   const pg = (proto, prop) => { const d = proto ? Object.getOwnPropertyDescriptor(proto, prop) : null; return d && typeof d.get === "function" ? d.get : null; };
   const pm = (proto, prop) => (proto && typeof proto[prop] === "function" ? proto[prop] : null);
@@ -43,7 +43,9 @@
     pm(Element.prototype, "querySelector"), pm(Document.prototype, "querySelectorAll"), pm(Document.prototype, "querySelector"),
     pm(Element.prototype, "getBoundingClientRect"), pm(Element.prototype, "checkVisibility"),
   ];
-  const [htmlHiddenGet, htmlEditableGet] = [pg(HTMLElement.prototype, "hidden"), pg(HTMLElement.prototype, "isContentEditable")];
+  const [htmlHiddenGet, htmlEditableGet, htmlInnerTextGet] = [
+    pg(HTMLElement.prototype, "hidden"), pg(HTMLElement.prototype, "isContentEditable"), pg(HTMLElement.prototype, "innerText"),
+  ];
   const [inpValueGet, inpCheckedGet, inpDisabledGet, inpTypeGet, inpReadOnlyGet] = [
     pg(HTMLInputElement.prototype, "value"), pg(HTMLInputElement.prototype, "checked"), pg(HTMLInputElement.prototype, "disabled"),
     pg(HTMLInputElement.prototype, "type"), pg(HTMLInputElement.prototype, "readOnly"),
@@ -52,7 +54,8 @@
   const [selValueGet, selOptionsGet, selDisabledGet] = [pg(HTMLSelectElement.prototype, "value"), pg(HTMLSelectElement.prototype, "options"), pg(HTMLSelectElement.prototype, "disabled")];
   const [optDisabledGet, optValueGet, optLabelGet, optSelectedGet] = [pg(HTMLOptionElement.prototype, "disabled"), pg(HTMLOptionElement.prototype, "value"), pg(HTMLOptionElement.prototype, "label"), pg(HTMLOptionElement.prototype, "selected")];
   const [optGrpDisabledGet, fsDisabledGet, btnDisabledGet, btnValueGet] = [pg(HTMLOptGroupElement.prototype, "disabled"), pg(HTMLFieldSetElement.prototype, "disabled"), pg(HTMLButtonElement.prototype, "disabled"), pg(HTMLButtonElement.prototype, "value")];
-  const NON_TEXT_INPUT_TYPES = new Set(["button", "submit", "reset", "checkbox", "radio", "file", "image", "hidden"]);
+  const FREE_TEXT_INPUT_TYPES = new Set(["text", "search", "url", "tel", "email", "password"]);
+  const FORMATTED_INPUT_TYPES = new Set(["date", "datetime-local", "month", "week", "time", "number", "range", "color"]);
   const VALUE_GETTERS = [
     [HTMLInputElement, inpValueGet], [HTMLTextAreaElement, taValueGet], [HTMLSelectElement, selValueGet],
     [HTMLOptionElement, optValueGet], [HTMLButtonElement, btnValueGet],
@@ -114,7 +117,9 @@
     if (el instanceof HTMLInputElement) {
       if (inpReadOnlyGet && inpReadOnlyGet.call(el)) return "unsupported";
       const t = String(inpTypeGet ? inpTypeGet.call(el) : "text").toLowerCase();
-      return NON_TEXT_INPUT_TYPES.has(t) ? "unsupported" : "native_text";
+      if (FREE_TEXT_INPUT_TYPES.has(t)) return "native_text";
+      if (FORMATTED_INPUT_TYPES.has(t)) return "native_formatted";
+      return "unsupported";
     }
     if (el instanceof HTMLElement && safeContentEditable(el)) {
       if (el instanceof HTMLSelectElement || el instanceof HTMLButtonElement || el instanceof HTMLOptionElement || el instanceof HTMLOptGroupElement || el instanceof HTMLFieldSetElement) return "unsupported";
@@ -149,6 +154,14 @@
     const name = (String(safeGetAttr(el, "name") || "") + " " + String(safeGetAttr(el, "id") || "")).toLowerCase();
     if (/(^|[_\-\s])(password|passwd|secret|cvv|cvc)([_\-\s]|$)/.test(name)) return true;
     return false;
+  }
+
+  function safeRedactedText(n) {
+    if (!isNodeObj(n)) return "";
+    if (!isElem(n)) return safeNodeType(n) === 3 || safeNodeType(n) === 4 ? safeText(n) : "";
+    if (isSensitiveInput(n)) return "[REDACTED]"; if (!safeQS(n, "textarea")) return safeText(n);
+    const kids = safeChildNodes(n); let out = "";
+    if (kids) for (let i = 0; i < kids.length; i += 1) out += safeRedactedText(kids[i]); return out;
   }
 
   function isOptionEffectivelyDisabled(opt) {
@@ -231,9 +244,9 @@
   }
 
   function clampInt(raw, defaultVal, minVal, maxVal) {
+    if (typeof raw === "boolean" || raw === null || raw === "") return defaultVal;
     const n = Number(raw);
-    if (!Number.isFinite(n)) return defaultVal;
-    return Math.max(minVal, Math.min(maxVal, Math.trunc(n)));
+    return Number.isFinite(n) ? Math.max(minVal, Math.min(maxVal, Math.trunc(n))) : defaultVal;
   }
 
   function parseOffset(raw) {
@@ -244,26 +257,43 @@
     return { ok: true, value: raw };
   }
 
-  const skipsOwnContents = (st) => st.contentVisibility === "hidden" && st.display !== "contents" && st.display !== "inline";
-
-  function hasHiddenBoxedAncestor(node, stopEl) {
-    let anc = safeParentEl(node);
-    while (anc && anc !== stopEl && isElem(anc)) {
-      const ast = getComputedStyle(anc);
-      if (ast.display === "none" || skipsOwnContents(ast)) return true;
-      if (ast.display !== "contents" && elCheckVisFn && !elCheckVisFn.call(anc)) return true;
-      anc = safeParentEl(anc);
+  function hasDisplayNoneAncestor(el) {
+    for (let cur = safeParentEl(el); cur && isElem(cur); cur = safeParentEl(cur)) {
+      if (getComputedStyle(cur).display === "none") return true;
     }
     return false;
   }
 
-  function isRenderedBox(el) {
+  const hasVisibleText = (el) => Boolean(el instanceof HTMLElement && htmlInnerTextGet && htmlInnerTextGet.call(el).trim().length > 0);
+
+  function cvHidesContents(el, st, budget) {
+    if (st.contentVisibility !== "hidden" || st.display === "contents") return false;
+    if (hasVisibleText(el)) return false;
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT);
+    let node = walker.nextNode();
+    while (node) {
+      if (budget) {
+        budget.steps -= 1;
+        if (budget.steps <= 0) { budget.exhausted = true; return true; }
+      }
+      if (elCheckVisFn && elCheckVisFn.call(node, { visibilityProperty: true })) return false;
+      node = walker.nextNode();
+    }
+    return true;
+  }
+
+  function isRenderedBox(el, budget, skipCv) {
     if (!isElem(el)) return false;
     const tag = safeTag(el);
     if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") return false;
     const st = getComputedStyle(el);
-    if (st.display === "none" || st.display === "contents" || st.visibility === "hidden" || st.visibility === "collapse" || skipsOwnContents(st)) return false;
-    if (elCheckVisFn && !elCheckVisFn.call(el)) return false;
+    if (st.display === "none" || st.display === "contents") return false;
+    if (elCheckVisFn) {
+      if (!elCheckVisFn.call(el, { visibilityProperty: true })) return false;
+    } else if (st.visibility === "hidden" || st.visibility === "collapse") {
+      return false;
+    }
+    if (!skipCv && cvHidesContents(el, st, budget)) return false;
     const r = safeRect(el);
     return r.width > 0 && r.height > 0;
   }
@@ -274,32 +304,20 @@
     if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") return false;
     try {
       const st = getComputedStyle(el);
-      if (st.display === "none" || skipsOwnContents(st)) return false;
-      if (st.display !== "contents" && isRenderedBox(el)) return true;
-      if (hasHiddenBoxedAncestor(el, null)) return false;
+      if (st.display === "none") return false;
+      if (cvHidesContents(el, st, budget)) return false;
+      if (isRenderedBox(el, budget, true)) return true;
       if (st.display !== "contents" && elCheckVisFn && !elCheckVisFn.call(el)) return false;
-      const walker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+      if (st.display === "contents" && hasDisplayNoneAncestor(el)) return false;
+      if (hasVisibleText(el)) return true;
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT);
       let node = walker.nextNode();
       while (node) {
         if (budget) {
           budget.steps -= 1;
           if (budget.steps <= 0) { budget.exhausted = true; return false; }
         }
-        const nt = safeNodeType(node);
-        if (nt === 1) {
-          if (isRenderedBox(node) && !hasHiddenBoxedAncestor(node, el)) return true;
-        } else if (nt === 3 && node.nodeValue && node.nodeValue.trim()) {
-          const parent = safeParentEl(node);
-          if (parent && isElem(parent)) {
-            const pst = getComputedStyle(parent);
-            if (pst.display !== "none" && pst.visibility !== "hidden" && pst.visibility !== "collapse" && !skipsOwnContents(pst) && (pst.display === "contents" || isRenderedBox(parent)) && !hasHiddenBoxedAncestor(parent, el)) {
-              const range = document.createRange();
-              range.selectNodeContents(node);
-              const rect = range.getBoundingClientRect();
-              if (rect.width > 0 && rect.height > 0) return true;
-            }
-          }
-        }
+        if (isRenderedBox(node, budget)) return true;
         node = walker.nextNode();
       }
       return false;
@@ -323,7 +341,7 @@
     }
 
     const bounds = detectBoundaries(root);
-    const selector = "a,button,input,select,textarea,h1,h2,h3,table,tr,article,section,ul,ol,li,[role],[data-product-id],[data-row]";
+    const selector = "a,button,input,select,textarea,dialog,summary,h1,h2,h3,table,tr,article,section,ul,ol,li,[role],[data-product-id],[data-row]";
     const all = safeQSA(root, selector);
     const items = [], descBudget = { steps: 20000, exhausted: false };
     let eligible = 0;
@@ -347,7 +365,7 @@
       const name = (safeGetAttr(el, "aria-label") || safeGetAttr(el, "name") || safeGetAttr(el, "title") || "").slice(0, 120);
       const rawText = (tag === "input" || tag === "textarea")
         ? (isSensitiveInput(el) ? "[REDACTED]" : String(safeValue(el) || "").slice(0, MAX_TEXT_LEN))
-        : safeText(el).trim().slice(0, MAX_TEXT_LEN);
+        : safeRedactedText(el).trim().slice(0, MAX_TEXT_LEN);
       const disabled = globalThis.__icodeV3Internal.isDisabledEl(el);
       const type = String(safeGetAttr(el, "type") || "").toLowerCase();
       const checked = (tag === "input" && (type === "checkbox" || type === "radio")) ? safeChecked(el) : null;
@@ -385,23 +403,38 @@
     return { ok: true, value: { handles, total, complete: end >= total } };
   }
 
+  function consumeCssEscape(raw, i) {
+    let j = i + 1;
+    if (j >= raw.length || !/^[0-9a-fA-F]$/.test(raw[j])) return Math.min(raw.length, j + 1);
+    for (let n = 0; j < raw.length && n < 6 && /^[0-9a-fA-F]$/.test(raw[j]); n += 1) j += 1;
+    if (j < raw.length && /[ \t\n\f]/.test(raw[j])) return j + 1;
+    if (j < raw.length && raw[j] === "\r") return j + (raw[j + 1] === "\n" ? 2 : 1);
+    return j;
+  }
+
+  function trimSelector(s) {
+    let end = s.length;
+    while (end > 0 && /\s/.test(s[end - 1])) {
+      let bs = 0; for (let k = end - 2; k >= 0 && s[k] === "\\"; k -= 1) bs += 1;
+      if (bs % 2 === 1) break;
+      end -= 1;
+    }
+    return s.slice(0, end).replace(/^\s+/, "");
+  }
+
   function splitTopLevelField(raw) {
-    let quote = "", esc = false, brackets = 0, parens = 0;
+    let quote = "", brackets = 0, parens = 0;
     for (let i = 0; i < raw.length; i += 1) {
       const ch = raw[i];
-      if (quote) {
-        if (esc) { esc = false; continue; }
-        if (ch === "\\") { esc = true; continue; }
-        if (ch === quote) quote = "";
-        continue;
-      }
+      if (ch === "\\") { i = consumeCssEscape(raw, i) - 1; continue; }
+      if (quote) { if (ch === quote) quote = ""; continue; }
       if (ch === "'" || ch === "\"") { quote = ch; continue; }
       if (ch === "[") { brackets += 1; continue; }
       if (ch === "]" && brackets > 0) { brackets -= 1; continue; }
       if (ch === "(") { parens += 1; continue; }
       if (ch === ")" && parens > 0) { parens -= 1; continue; }
       if (brackets === 0 && parens === 0 && ch === ":" && raw[i + 1] === ":") {
-        return [raw.slice(0, i).trim(), raw.slice(i + 2).trim()];
+        return [trimSelector(raw.slice(0, i)), raw.slice(i + 2).trim()];
       }
     }
     return [raw, "$text"];
@@ -409,7 +442,7 @@
 
   function extractField(rowEl, expr) {
     const raw = String(expr || "").trim();
-    if (raw === "$text") return safeText(rowEl);
+    if (raw === "$text") return safeRedactedText(rowEl);
     if (raw === "$value") return safeValue(rowEl);
     if (raw === "$checked") return safeChecked(rowEl);
     if (raw.startsWith("@")) {
@@ -468,9 +501,7 @@
     const scope = resolveScope(handleId);
     if (!scope.ok) return scope;
     const el = scope.node;
-    if (readOp === "text") {
-      return { ok: true, value: safeText(el) };
-    }
+    if (readOp === "text") return { ok: true, value: safeRedactedText(el) };
     if (readOp === "attr") {
       const name = safeAttrName(arg && arg.name);
       if (!name) return { ok: false, error: "policy_denied", message: "Attribute is not in the read allowlist." };
@@ -549,6 +580,7 @@
     }
     const payload = req.payload || {};
     if (op === "tabTitle") return { ok: true, value: String(document.title || "") };
+    if (op === "tabFocus") return { ok: true, value: { visible: document.visibilityState === "visible", focused: Boolean(document.hasFocus()) } };
     if (op === "snapshot") return snapshot(payload);
     if (op === "one") return queryOne(payload.scope, payload.css);
     if (op === "queryAll") return queryAll(payload.scope, payload.css, payload);

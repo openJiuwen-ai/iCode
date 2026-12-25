@@ -34,6 +34,7 @@
 
   const ps = (proto, prop) => { const d = proto ? Object.getOwnPropertyDescriptor(proto, prop) : null; return d && typeof d.set === "function" ? d.set : null; };
   const elScrollIntoView = pm(Element.prototype, "scrollIntoView");
+  const elSetAttr = pm(Element.prototype, "setAttribute");
   const htmlFocus = pm(HTMLElement.prototype, "focus");
   const svgFocus = typeof SVGElement === "function" ? pm(SVGElement.prototype, "focus") : null;
   const mathmlFocus = typeof MathMLElement === "function" ? pm(MathMLElement.prototype, "focus") : null;
@@ -44,13 +45,13 @@
   const btnTypeGet = pg(HTMLButtonElement.prototype, "type"), btnNameGet = pg(HTMLButtonElement.prototype, "name"), btnValueGet = pg(HTMLButtonElement.prototype, "value");
   const btnFormGet = pg(HTMLButtonElement.prototype, "form"), btnLabelsGet = pg(HTMLButtonElement.prototype, "labels");
   const btnFormActionGet = pg(HTMLButtonElement.prototype, "formAction"), btnFormMethodGet = pg(HTMLButtonElement.prototype, "formMethod"), btnFormEnctypeGet = pg(HTMLButtonElement.prototype, "formEnctype");
-  const inpTypeGet = pg(HTMLInputElement.prototype, "type"), inpNameGet = pg(HTMLInputElement.prototype, "name"), inpValueGet = pg(HTMLInputElement.prototype, "value");
+  const inpTypeGet = pg(HTMLInputElement.prototype, "type"), inpNameGet = pg(HTMLInputElement.prototype, "name"), inpValueGet = pg(HTMLInputElement.prototype, "value"), inpValueSet = ps(HTMLInputElement.prototype, "value");
   const inpFormGet = pg(HTMLInputElement.prototype, "form"), inpLabelsGet = pg(HTMLInputElement.prototype, "labels");
   const inpFormActionGet = pg(HTMLInputElement.prototype, "formAction"), inpFormMethodGet = pg(HTMLInputElement.prototype, "formMethod"), inpFormEnctypeGet = pg(HTMLInputElement.prototype, "formEnctype");
   const selNameGet = pg(HTMLSelectElement.prototype, "name"), selFormGet = pg(HTMLSelectElement.prototype, "form"), selLabelsGet = pg(HTMLSelectElement.prototype, "labels");
   const selMultipleGet = pg(HTMLSelectElement.prototype, "multiple"), selOptionsGet = pg(HTMLSelectElement.prototype, "options"), selSelectedOptsGet = pg(HTMLSelectElement.prototype, "selectedOptions"), selValueGet = pg(HTMLSelectElement.prototype, "value");
   const optValueGet = pg(HTMLOptionElement.prototype, "value"), optSelectedGet = pg(HTMLOptionElement.prototype, "selected"), optSelectedSet = ps(HTMLOptionElement.prototype, "selected");
-  const taNameGet = pg(HTMLTextAreaElement.prototype, "name"), taFormGet = pg(HTMLTextAreaElement.prototype, "form"), taValueGet = pg(HTMLTextAreaElement.prototype, "value"), taLabelsGet = pg(HTMLTextAreaElement.prototype, "labels");
+  const taNameGet = pg(HTMLTextAreaElement.prototype, "name"), taFormGet = pg(HTMLTextAreaElement.prototype, "form"), taValueGet = pg(HTMLTextAreaElement.prototype, "value"), taValueSet = ps(HTMLTextAreaElement.prototype, "value"), taLabelsGet = pg(HTMLTextAreaElement.prototype, "labels");
   const outLabelsGet = typeof HTMLOutputElement === "function" ? pg(HTMLOutputElement.prototype, "labels") : null;
   const meterLabelsGet = typeof HTMLMeterElement === "function" ? pg(HTMLMeterElement.prototype, "labels") : null;
   const progLabelsGet = typeof HTMLProgressElement === "function" ? pg(HTMLProgressElement.prototype, "labels") : null;
@@ -83,29 +84,44 @@
     return null;
   };
   const safeLabelCtrl = (el) => (el instanceof HTMLLabelElement && lblControlGet ? lblControlGet.call(el) : null);
+  const isNativeEditKind = (k) => k === "native_text" || k === "native_formatted";
   const readEditableValue = (el, editKind) => {
-    if (editKind === "native_text") {
+    if (isNativeEditKind(editKind)) {
       if (el instanceof HTMLInputElement && inpValueGet) return String(inpValueGet.call(el));
       if (el instanceof HTMLTextAreaElement && taValueGet) return String(taValueGet.call(el));
       return "";
     }
     return editKind === "simple_text_host" ? safeText(el) : "";
   };
+  function acceptsNativeValue(el, text) {
+    if (el instanceof HTMLTextAreaElement) {
+      if (!taValueSet || !taValueGet) return false;
+      const p = document.createElement("textarea"); taValueSet.call(p, text);
+      return String(taValueGet.call(p)) === text;
+    }
+    if (!(el instanceof HTMLInputElement) || !inpValueSet || !inpValueGet || !elSetAttr) return false;
+    const p = document.createElement("input");
+    elSetAttr.call(p, "type", inpTypeGet ? String(inpTypeGet.call(el) || "text").toLowerCase() : "text");
+    for (const a of ["min", "max", "step", "multiple"]) { const v = safeGetAttr(el, a); if (v !== null) elSetAttr.call(p, a, v); }
+    inpValueSet.call(p, text);
+    return String(inpValueGet.call(p)) === text;
+  }
   const captureFillIdentity = (el) => {
     const tag = safeTag(el);
-    const isFormCtrl = el instanceof HTMLElement && FORM_CONTROL_TAGS.has(tag);
-    if (!isFormCtrl) return { formRef: null, actTag: tag, actType: "", actName: "" };
+    if (!(el instanceof HTMLElement && FORM_CONTROL_TAGS.has(tag))) return { formRef: null, actTag: tag, actType: "", actName: "", min: null, max: null, step: null };
     const fg = controlGetter(tag, btnFormGet, inpFormGet, selFormGet, taFormGet);
     const tg = controlGetter(tag, btnTypeGet, inpTypeGet, null, null);
     const ng = controlGetter(tag, btnNameGet, inpNameGet, selNameGet, taNameGet);
     return {
-      formRef: fg ? fg.call(el) : null,
-      actTag: tag,
+      formRef: fg ? fg.call(el) : null, actTag: tag,
       actType: tg ? String(tg.call(el) || "").toLowerCase() : "",
       actName: ng ? String(ng.call(el) || "") : "",
+      min: tag === "input" ? safeGetAttr(el, "min") : null,
+      max: tag === "input" ? safeGetAttr(el, "max") : null,
+      step: tag === "input" ? safeGetAttr(el, "step") : null,
     };
   };
-  const sameFillIdentity = (a, b) => a.formRef === b.formRef && a.actTag === b.actTag && a.actType === b.actType && a.actName === b.actName;
+  const sameFillIdentity = (a, b) => a.formRef === b.formRef && a.actTag === b.actTag && a.actType === b.actType && a.actName === b.actName && a.min === b.min && a.max === b.max && a.step === b.step;
   function safeFocus(el) {
     const fn = el instanceof HTMLElement ? htmlFocus : (el instanceof SVGElement ? svgFocus : (typeof MathMLElement === "function" && el instanceof MathMLElement ? mathmlFocus : null));
     if (!fn) return { ok: false, error: "invalid_input", message: "Target element does not support focus()." };
@@ -130,7 +146,7 @@
     if (role && INTERACTIVE_ROLES.has(role)) return true;
     if (safeContentEditable(el)) return true;
     const tabIdx = safeGetAttr(el, "tabindex");
-    if (tabIdx !== null && Number.isFinite(Number(tabIdx)) && Number(tabIdx) >= 0) return true;
+    if (tabIdx !== null && /^\s*[+-]?\d+\s*$/.test(tabIdx) && Number(tabIdx) >= 0) return true;
     return false;
   }
 
@@ -155,7 +171,7 @@
       }
       return cur === labelCtrl;
     }
-    const labels = safeLabels(target);
+    const labels = isDiscreteLabelControl(target) ? safeLabels(target) : null;
     if (labels) {
       for (let i = 0; i < labels.length; i += 1) {
         const lbl = labels[i];
@@ -223,7 +239,7 @@
     const tag = safeTag(activator);
     const ns = safeNs(activator);
     const isFormCtrl = ns === HTML_NS && FORM_CONTROL_TAGS.has(tag);
-    let actType = "", actName = "", actValue = "", formRef = null;
+    let actType = "", actName = "", actValue = "", actHasValueAttr = false, formRef = null;
     if (isFormCtrl) {
       const fg = controlGetter(tag, btnFormGet, inpFormGet, selFormGet, taFormGet);
       const tg = controlGetter(tag, btnTypeGet, inpTypeGet, null, null);
@@ -234,6 +250,7 @@
       actName = ng ? String(ng.call(activator) || "") : "";
       const bindVal = tag === "button" || (tag === "input" && SUBMIT_VALUE_INPUT_TYPES.has(actType));
       actValue = bindVal && vg ? String(vg.call(activator) || "") : "";
+      actHasValueAttr = tag === "input" && actType === "submit" && safeHasAttr(activator, "value");
     }
     const isNativeSubmitter = isFormCtrl && ((tag === "button" && actType === "submit") || (tag === "input" && (actType === "submit" || actType === "image")));
     const hasFormSubmit = isNativeSubmitter && formRef !== null;
@@ -251,6 +268,7 @@
       const hasFM = safeHasAttr(activator, "formmethod");
       const fmg = controlGetter(tag, btnFormMethodGet, inpFormMethodGet, null, null);
       formMethod = hasFM && fmg ? String(fmg.call(activator) || "").toLowerCase() : (formMethodGet ? String(formMethodGet.call(formRef) || "get").toLowerCase() : "");
+      formNoValidate = safeHasAttr(activator, "formnovalidate") || Boolean(formNoValidateGet && formNoValidateGet.call(formRef));
       if (formMethod === "dialog") {
         dialogRef = safeClosest(formRef, "dialog");
         if (!(dialogRef instanceof HTMLDialogElement)) {
@@ -264,7 +282,6 @@
         formEnctype = hasFE && feg ? String(feg.call(activator) || "").toLowerCase() : (formEnctypeGet ? String(formEnctypeGet.call(formRef) || "").toLowerCase() : "");
         const chosenTarget = hasFT ? String(safeGetAttr(activator, "formtarget") || "") : (safeHasAttr(formRef, "target") ? String(safeGetAttr(formRef, "target") || "") : "");
         formTarget = chosenTarget || (baseTarget || getBaseTarget());
-        formNoValidate = safeHasAttr(activator, "formnovalidate") || Boolean(formNoValidateGet && formNoValidateGet.call(formRef));
         if (isNamedTarget(formTarget) && !namedTargets.includes(formTarget)) namedTargets.push(formTarget);
       }
     }
@@ -287,7 +304,7 @@
       linkTarget = rawLinkTarget || baseTarget;
       if (isNamedTarget(linkTarget) && !namedTargets.includes(linkTarget)) namedTargets.push(linkTarget);
     }
-    return { ok: true, fp: { activator, actionKind, actTag: tag, actType, actName, actValue, formRef, dialogRef, formAction, formMethod, formTarget, formEnctype, formNoValidate, linkRef, linkHref, linkTarget, namedTargets } };
+    return { ok: true, fp: { activator, actionKind, actTag: tag, actType, actName, actValue, actHasValueAttr, formRef, dialogRef, formAction, formMethod, formTarget, formEnctype, formNoValidate, linkRef, linkHref, linkTarget, namedTargets } };
   }
 
   function resolveNativeActivation(el, hitEl) {
@@ -298,7 +315,7 @@
 
   function compareActionFingerprints(a, b) {
     if (!a || !b) return false;
-    for (const k of ["activator","actionKind","actTag","actType","actName","actValue","formRef","dialogRef","formAction","formMethod","formTarget","formEnctype","formNoValidate","linkRef","linkHref","linkTarget"]) {
+    for (const k of ["activator","actionKind","actTag","actType","actName","actValue","actHasValueAttr","formRef","dialogRef","formAction","formMethod","formTarget","formEnctype","formNoValidate","linkRef","linkHref","linkTarget"]) {
       if (a[k] !== b[k]) return false;
     }
     const at = a.namedTargets || [], bt = b.namedTargets || [];
@@ -432,6 +449,9 @@
     }
     const editKind = classifyEditableTarget(el);
     if (editKind === "unsupported") return { ok: false, mutated: false, error: "invalid_input", message: "Target element is not a supported editable text control." };
+    if (isNativeEditKind(editKind) && payload && payload.text !== undefined && !acceptsNativeValue(el, String(payload.text))) {
+      return { ok: false, mutated: false, error: "invalid_input", message: "Value is not accepted verbatim by this native input control." };
+    }
     const idBefore = captureFillIdentity(el);
     const preFocusVal = readEditableValue(el, editKind);
     const foc = safeFocus(el);
@@ -481,12 +501,7 @@
     });
   }
 
-  function setNativeValue(el, text) {
-    const tag = safeTag(el);
-    const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    const desc = Object.getOwnPropertyDescriptor(proto, "value");
-    if (desc && desc.set) desc.set.call(el, text);
-  }
+  const setNativeValue = (el, text) => { if (el instanceof HTMLTextAreaElement && taValueSet) taValueSet.call(el, text); else if (el instanceof HTMLInputElement && inpValueSet) inpValueSet.call(el, text); };
 
   async function applyFill(payload) {
     const fg = activeFillGesture; activeFillGesture = null;
@@ -501,8 +516,11 @@
     if (!sameFillIdentity(fg.id, captureFillIdentity(el))) return { ok: false, mutated: false, error: "unavailable", message: "Target field ownership changed before fill." };
     if (readEditableValue(el, fg.editKind) !== fg.preValue) return { ok: false, mutated: false, error: "unavailable", message: "Target editable value changed before fill." };
     const text = String(payload && payload.text !== undefined ? payload.text : "");
+    if (isNativeEditKind(fg.editKind) && !acceptsNativeValue(el, text)) {
+      return { ok: false, mutated: false, error: "invalid_input", message: "Value is not accepted verbatim by this native input control." };
+    }
     const sensitive = isSensitiveInput(el);
-    if (fg.editKind === "native_text") setNativeValue(el, text);
+    if (isNativeEditKind(fg.editKind)) setNativeValue(el, text);
     else if (fg.editKind === "simple_text_host" && nodeTextSet) nodeTextSet.call(el, text);
     else return { ok: false, mutated: false, error: "invalid_input", message: "Unsupported editable target kind." };
     if (evDispatch) {

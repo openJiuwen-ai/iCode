@@ -6,7 +6,9 @@ Every mutating operation creates a single ``ActionRecord``, transitions to
 ``unknown`` unconditionally at ``on_before_wire``, runs a mandatory
 operation-specific ``decode_completion`` verifier BEFORE finalizing, and NEVER
 downgrades a post-wire timeout, malformed reply, disconnect, or cancellation back
-to ``not_sent``.
+to ``not_sent``. ``fill`` runs a detached Blink acceptance pre-check and guards same-call
+``preFocusValue``/field ownership; ``selectValue`` selects enabled DOM options directly without
+emulating HTML ``inert`` or modal ``<dialog>`` occlusion.
 """
 
 from __future__ import annotations
@@ -280,7 +282,7 @@ async def fill_dom_node(
         run_id=run_id,
         doc_epoch=doc_epoch,
         op="prepareFocus",
-        payload={"handle": handle},
+        payload={"handle": handle, "text": text},
         seq=seq,
         action_op="node.fill",
         halt_on_unavailable=True,

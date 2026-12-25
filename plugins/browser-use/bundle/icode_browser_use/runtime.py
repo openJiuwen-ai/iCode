@@ -83,7 +83,7 @@ class _Instance:
     driver: BrowserDriver
     instance_gen: int
     state: _State = "STARTING"
-    last_used: float = field(default_factory=time.monotonic)
+    created_at_epoch: int = 0
 
 
 @dataclass
@@ -93,6 +93,7 @@ class _Slot:
     next_instance_gen: int = 1
     current: _Instance | None = None
     running: bool = False
+    start_task: asyncio.Task[None] | None = None
     ledger: OwnerActionLedger = field(default_factory=OwnerActionLedger)
     cleanup_warning: str = ""
     blocked_unclosed: bool = False
@@ -203,19 +204,19 @@ class BrowserRegistry:
             self._raise_if_blocked(slot)
             if slot.close_epoch != seen_epoch:
                 raise BrowserError("not_found", "Browser was closed while waiting; call browser_open again.")
-            inst = await self._acquire(slot, owner, lazy_start=lazy_start)
+            inst = await self._acquire(slot, owner, lazy_start=lazy_start, seen_epoch=seen_epoch)
             slot.running = True
             try:
                 return await fn(inst.driver)
             finally:
                 slot.running = False
-                inst.last_used = time.monotonic()
-                if inst.driver.is_tainted:
-                    logger.warning("Quarantining tainted browser instance for %s", key)
+                if inst.driver.is_tainted or slot.close_epoch > inst.created_at_epoch:
+                    if inst.driver.is_tainted:
+                        logger.warning("Quarantining tainted browser instance for %s", key)
                     inst.state = "CLOSING"
                     await self._force_close(slot, inst)
 
-    async def _acquire(self, slot: _Slot, owner: Owner, *, lazy_start: bool) -> _Instance:
+    async def _acquire(self, slot: _Slot, owner: Owner, *, lazy_start: bool, seen_epoch: int) -> _Instance:
         self._raise_if_blocked(slot)
         cur = slot.current
         if cur is not None and cur.state == "READY" and cur.driver.is_open and not cur.driver.is_tainted:
@@ -223,6 +224,8 @@ class BrowserRegistry:
         if cur is not None and (not cur.driver.is_open or cur.driver.is_tainted):
             await self._finalize_dead(slot, cur)
             self._raise_if_blocked(slot)
+        if slot.close_epoch != seen_epoch:
+            raise BrowserError("cancelled", "Browser was closed while recycling previous instance.")
         if not lazy_start:
             raise BrowserError("not_found", "No browser is open; call browser_open first.")
         if len(self._quota) >= self.config.max_instances:
@@ -231,27 +234,41 @@ class BrowserRegistry:
         slot.next_instance_gen += 1
         driver = self._factory(owner, self.config)
         driver.bind_owner_ledger(slot.ledger.record_unknown, gen)
-        inst = _Instance(owner=owner, driver=driver, instance_gen=gen, state="STARTING")
+        inst = _Instance(owner=owner, driver=driver, instance_gen=gen, state="STARTING", created_at_epoch=seen_epoch)
         slot.current = inst
         self._quota.add(inst)
         self._sync_atexit()
-        start_epoch = slot.close_epoch
+        start_task: asyncio.Task[None] = asyncio.create_task(driver.start())
+        slot.start_task = start_task
         try:
-            await asyncio.wait_for(driver.start(), timeout=self.config.start_timeout)
+            await asyncio.wait_for(start_task, timeout=self.config.start_timeout)
+        except asyncio.CancelledError:
+            inst.state = "CLOSING"
+            await self._force_close(slot, inst)
+            if slot.close_epoch != seen_epoch:
+                raise BrowserError("cancelled", "Browser was closed while starting.") from None
+            raise
         except BaseException:
             inst.state = "CLOSING"
             await self._force_close(slot, inst)
             raise
-        if slot.close_epoch != start_epoch or inst.state != "STARTING":
+        finally:
+            if slot.start_task is start_task:
+                slot.start_task = None
+            if not start_task.done():
+                start_task.cancel()
+        if slot.close_epoch != seen_epoch or inst.state != "STARTING":
             inst.state = "CLOSING"
             await self._force_close(slot, inst)
             raise BrowserError("cancelled", "Browser was closed while starting.")
         inst.state = "READY"
-        inst.last_used = time.monotonic()
         return inst
 
     def _settle_closed(self, slot: _Slot, inst: _Instance, *, timed_out: bool = False) -> bool:
         """Single quota-release decision based strictly on ``exit_confirmed``."""
+        if inst.state == "STARTING":
+            # Startup still owns this instance; never release quota before start() unwinds.
+            return False
         driver_warning = inst.driver.peek_state().cleanup_warning
         if not driver_warning and timed_out:
             driver_warning = "close_deadline_exceeded"
@@ -265,6 +282,8 @@ class BrowserRegistry:
                 slot.cleanup_warning = driver_warning
             return True
         if slot.current is inst:
+            self._quota.add(inst)
+            self._sync_atexit()
             slot.blocked_unclosed = True
             base_msg = f"Unconfirmed browser exit (gen={inst.instance_gen}); quota retained."
             slot.cleanup_warning = f"{base_msg} ({driver_warning})" if driver_warning else base_msg
@@ -313,26 +332,68 @@ class BrowserRegistry:
         if slot is None:
             return True, ""
         slot.close_epoch += 1
+        if slot.start_task is not None and not slot.start_task.done():
+            slot.start_task.cancel()
         if deadline is not None:
             close_deadline = deadline
         elif timeout_s is not None:
             close_deadline = time.monotonic() + max(0.05, timeout_s)
         else:
             close_deadline = time.monotonic() + max(0.05, self.config.close_timeout)
-        async with slot.lock:
+        rem = max(0.0, close_deadline - time.monotonic())
+        acquire_task: asyncio.Task[bool] | None = None
+        acquired = False
+        if not slot.lock.locked():
+            acquired = await slot.lock.acquire()
+        else:
+            acquire_task = asyncio.create_task(slot.lock.acquire())
+            try:
+                acquired = await asyncio.wait_for(asyncio.shield(acquire_task), timeout=rem)
+            except TimeoutError:
+                acquire_task.cancel()
+                with contextlib.suppress(BaseException):
+                    acquired = await acquire_task
+                if acquired:
+                    slot.lock.release()
+                    acquired = False
+                if slot.current is None:
+                    return not slot.blocked_unclosed, slot.cleanup_warning
+                return False, "close_pending_operation_in_flight"
+            except asyncio.CancelledError:
+                acquire_task.cancel()
+                with contextlib.suppress(BaseException):
+                    if await acquire_task:
+                        slot.lock.release()
+                raise
+        try:
             inst = slot.current
             if inst is None:
                 return not slot.blocked_unclosed, slot.cleanup_warning
             inst.state = "CLOSING"
             await self._force_close(slot, inst, deadline=close_deadline)
             return not slot.blocked_unclosed, slot.cleanup_warning
+        finally:
+            if acquired:
+                slot.lock.release()
 
     def terminate_all_sync(self) -> None:
+        seen: set[_Instance] = set()
         for slot in list(self._slots.values()):
             inst = slot.current
             if inst is None:
                 continue
+            seen.add(inst)
             with contextlib.suppress(Exception):
                 inst.driver.terminate_sync()
-            self._settle_closed(slot, inst)
+            if inst.state == "STARTING":
+                slot.close_epoch += 1
+                if slot.start_task is not None and not slot.start_task.done():
+                    with contextlib.suppress(RuntimeError):
+                        slot.start_task.cancel()
+            else:
+                self._settle_closed(slot, inst)
+        for inst in list(self._quota):
+            if inst not in seen:
+                with contextlib.suppress(Exception):
+                    inst.driver.terminate_sync()
         self._sync_atexit()

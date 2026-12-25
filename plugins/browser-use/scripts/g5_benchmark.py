@@ -9,7 +9,7 @@ Primary release track using ``eval_isolation.py``:
 - Explicit ``ICODE_BROWSER_WRITE_ORIGINS`` ONLY on write tasks (M03-M06, M11, M12);
   read-only tasks (M01, M02, M07, M08, M09, M10) receive NO write origins.
 - Post-run ``trajectory/events.jsonl`` audit (exact called tools, model IDs, tokens).
-- Release exit gating strictly via ``grader.validate_release_batch``.
+- Release exit gating strictly via ``grader.recompute_release_batch_from_facts``.
 """
 
 from __future__ import annotations
@@ -461,12 +461,35 @@ def _extract_trial_returncode(trial_res: dict[str, Any]) -> int:
     return raw_rc if type(raw_rc) is int else -1
 
 
-def _detect_chrome_version() -> str:
-    chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+def _detect_chrome_version(chrome_path: str | Path | None = None) -> str:
+    if chrome_path is not None and str(chrome_path).strip():
+        chrome = Path(str(chrome_path).strip())
+    else:
+        bundle_str = str(C_BUNDLE_DIR)
+        if bundle_str not in sys.path:
+            sys.path.insert(0, bundle_str)
+        from icode_browser_use.cdp.launcher import discover_chrome
+
+        found = discover_chrome(os.environ.get("ICODE_BROWSER_CHROME_PATH", ""))
+        if not found:
+            return ""
+        chrome = Path(found)
     if not chrome.is_file():
         return ""
+    if sys.platform == "win32":
+        escaped = str(chrome).replace("'", "''")
+        proc = subprocess.run(
+            ["pwsh", "-NoProfile", "-Command", f"(Get-Item -LiteralPath '{escaped}').VersionInfo.ProductVersion"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10.0,
+            check=False,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 else ""
     proc = subprocess.run(
-        ["pwsh", "-NoProfile", "-Command", f"(Get-Item '{chrome}').VersionInfo.ProductVersion"],
+        [str(chrome), "--version"],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -475,6 +498,14 @@ def _detect_chrome_version() -> str:
         check=False,
     )
     return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _validate_provenance_for_run(provenance: dict[str, Any]) -> None:
+    if not str(provenance.get("chrome_version") or "").strip():
+        raise RuntimeError(
+            "Unable to detect browser version from selected Chrome/Edge executable; "
+            "refusing to start a run that cannot be resumed or verified."
+        )
 
 
 def _resolve_active_model(requested: str, *, env: dict[str, str]) -> str:
@@ -660,6 +691,7 @@ def main(argv: list[str] | None = None) -> int:
         "preflight": {},
         "instructions": {},
     }
+    _validate_provenance_for_run(provenance)
 
     results: list[TrialResult] = []
     done_keys: set[tuple[str, str, int]] = set()

@@ -3,7 +3,7 @@
 """Single unbypassable capability dispatcher for Browser Use v0.3.
 
 Statically partitions ``READ_ONLY_METHODS`` and ``WRITE_METHODS``.
-In PR-A (``readonly=True``), ``broker.py`` structurally cannot dispatch any write
+In read-only runs (``browser_query``, ``readonly=True``), ``broker.py`` structurally cannot dispatch any write
 method. All incoming helper frames are validated fail-closed: exact protocol
 version, matching ``run_id``, strictly monotonic ``seq``, handle ownership,
 serial ``in_flight <= 1``, call budget, and three-state result checking.
@@ -12,13 +12,14 @@ serial ``in_flight <= 1``, call budget, and three-state result checking.
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
 from .egress import redact_value, sanitize_url
-from .policy import BrowserConfig, url_origin, validate_write_origin
+from .policy import BrowserConfig, _split_top_level_field, url_origin, validate_write_origin
 from .protocol import ActionRecord, BrowserDriver, BrowserError, ScreenshotOutcome
 
 PROTOCOL_VERSION: Final = 1
@@ -47,37 +48,6 @@ READ_ONLY_METHODS: Final[frozenset[str]] = frozenset(
 )
 
 _URL_ATTRS: Final[frozenset[str]] = frozenset({"href", "src", "action", "formaction"})
-
-
-def _split_top_level_field(raw: str) -> tuple[str, str]:
-    quote = ""
-    esc = False
-    brackets = 0
-    parens = 0
-    for i, ch in enumerate(raw):
-        if quote:
-            if esc:
-                esc = False
-                continue
-            if ch == "\\":
-                esc = True
-                continue
-            if ch == quote:
-                quote = ""
-            continue
-        if ch in {"'", '"'}:
-            quote = ch
-        elif ch == "[":
-            brackets += 1
-        elif ch == "]" and brackets > 0:
-            brackets -= 1
-        elif ch == "(":
-            parens += 1
-        elif ch == ")" and parens > 0:
-            parens -= 1
-        elif brackets == 0 and parens == 0 and ch == ":" and i + 1 < len(raw) and raw[i + 1] == ":":
-            return raw[:i].strip(), raw[i + 2 :].strip()
-    return raw, ""
 
 
 def _spec_attr_name(expr: object) -> str:
@@ -260,7 +230,9 @@ class RunBroker:
                 try:
                     live_title = await self.driver.read_tab_title(t.tab_id)
                     title_val, title_src = live_title, "live"
-                except BrowserError:
+                except BrowserError as exc:
+                    if exc.code == "not_found":
+                        continue
                     title_val, title_src = t.title, "cache"
                 out.append(
                     {
@@ -302,12 +274,18 @@ class RunBroker:
             if not isinstance(css, str) or not css.strip():
                 raise BrowserError("invalid_input", "css selector must be a non-empty string.")
             state = str(args.get("state") or "visible")
-            raw_ms = args.get("timeoutMs", 5000)
-            req_s = (
-                max(0.0, min(float(raw_ms) / 1000.0, 15.0))
-                if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool)
-                else 5.0
-            )
+            if "timeoutMs" in args and args["timeoutMs"] is not None:
+                raw_ms = args["timeoutMs"]
+                if (
+                    not isinstance(raw_ms, (int, float))
+                    or isinstance(raw_ms, bool)
+                    or not math.isfinite(raw_ms)
+                    or raw_ms < 0
+                ):
+                    raise BrowserError("invalid_input", "timeoutMs must be a non-negative finite number.")
+                req_s = max(0.05, min(float(raw_ms) / 1000.0, 15.0))
+            else:
+                req_s = 5.0
             clamped_by_deadline = False
             if self.run_deadline is not None:
                 rem_s = self.run_deadline - time.monotonic()
@@ -316,13 +294,13 @@ class RunBroker:
                 clamped_by_deadline = rem_s < req_s
                 timeout_s = min(req_s, rem_s)
             else:
-                timeout_s = max(0.05, req_s)
+                timeout_s = req_s
             ready = await self.driver.wait_for(
                 self.tab_id, css=css, state=state, timeout_s=timeout_s, expected_doc_epoch=self.doc_epoch
             )
-            if not ready and (
-                clamped_by_deadline or (self.run_deadline is not None and time.monotonic() >= self.run_deadline)
-            ):
+            if self.run_deadline is not None and time.monotonic() >= self.run_deadline:
+                raise BrowserError("timeout", "Run execution deadline exceeded during waitFor.")
+            if not ready and clamped_by_deadline:
                 raise BrowserError("timeout", "Run execution deadline exceeded during waitFor.")
             return {"ready": ready}
 

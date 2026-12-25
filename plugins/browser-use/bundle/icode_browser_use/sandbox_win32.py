@@ -244,9 +244,15 @@ if sys.platform == "win32":
         def write_stdin(self, data: bytes) -> None:
             if self.stdin_write is None:
                 raise SandboxError("stdin pipe already closed")
-            written = wintypes.DWORD(0)
-            if not k32().WriteFile(wintypes.HANDLE(self.stdin_write), data, len(data), ctypes.byref(written), None):
-                raise SandboxError(f"WriteFile failed: error={ctypes.get_last_error()}")
+            h, offset = wintypes.HANDLE(self.stdin_write), 0
+            while offset < len(data):
+                chunk = data if offset == 0 else data[offset:]
+                written = wintypes.DWORD(0)
+                if not k32().WriteFile(h, chunk, len(chunk), ctypes.byref(written), None):
+                    raise SandboxError(f"WriteFile failed: error={ctypes.get_last_error()}")
+                if written.value == 0:
+                    raise SandboxError("WriteFile made zero progress on stdin pipe")
+                offset += int(written.value)
 
         def close_stdin(self) -> None:
             h, self.stdin_write = self.stdin_write, None
@@ -412,7 +418,6 @@ if sys.platform == "win32":
         acl_err = _try_grant_exe_acl(resolved, sid_bytes, profile_name)
 
         temp_dir = Path(tempfile.mkdtemp(prefix="icode-bjs-sbx-"))
-        grant_appcontainer_rw_dir(temp_dir, sid_bytes)
 
         stdin_r = stdin_w = stdout_r = stdout_w = stderr_r = stderr_w = 0
         job = 0
@@ -420,6 +425,7 @@ if sys.platform == "win32":
         proc_info = PROCESS_INFORMATION()
         kernel = k32()
         try:
+            grant_appcontainer_rw_dir(temp_dir, sid_bytes)
             stdin_r, stdin_w = _create_pipe_pair(child_is_read=True)
             stdout_r, stdout_w = _create_pipe_pair(child_is_read=False)
             stderr_r, stderr_w = _create_pipe_pair(child_is_read=False)
@@ -515,7 +521,7 @@ if sys.platform == "win32":
                 stderr_read=stderr_r,
                 temp_dir=temp_dir,
             )
-        except Exception:
+        except BaseException:
             if proc_info.hThread:
                 _close_handle(int(proc_info.hThread))
             if proc_info.hProcess:

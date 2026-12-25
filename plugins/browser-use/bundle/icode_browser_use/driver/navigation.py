@@ -5,11 +5,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
+from collections.abc import Callable
 from typing import Any
 
 from ..cdp import CDPClient, CDPConnectionClosed
+from ..policy import BrowserConfig
 from ..protocol import BrowserError
+from .tabs import TabRecord, compose_frame_url
 
 _NAV_PROBE_WORLD = "icode_v3_nav_probe"
 _NAV_READY_EXPR = (
@@ -48,8 +52,7 @@ async def navigate_and_wait_ready(
             frame_obj = (tree.get("frameTree") or {}).get("frame") or {}
             frame_id = str(frame_obj.get("id") or "")
             frame_url = str(frame_obj.get("url") or "")
-            frag = str(frame_obj.get("urlFragment") or "")
-            full_frame_url = f"{frame_url}{frag}" if frame_url and frag and "#" not in frame_url else frame_url
+            full_frame_url = compose_frame_url(frame_obj)
             if not frame_id or (frame_url == "about:blank" and not url.startswith("about:")):
                 await asyncio.sleep(0.05)
                 continue
@@ -83,3 +86,79 @@ async def navigate_and_wait_ready(
                 return full_frame_url or url, title
         await asyncio.sleep(0.05)
     raise BrowserError("timeout", f"Timed out waiting for navigation to {url!r}.")
+
+
+def apply_navigated_within_document(tabs: dict[str, TabRecord], params: dict[str, Any], session_id: str | None) -> None:
+    if not session_id:
+        return
+    url = str(params.get("url") or "")
+    frame_id = str(params.get("frameId") or "")
+    if not url:
+        return
+    for tab in tabs.values():
+        if tab.session_id == session_id:
+            if not tab.main_frame_id or not frame_id or frame_id == tab.main_frame_id:
+                tab.url = url
+            break
+
+
+async def apply_frame_navigated(
+    client: CDPClient | None,
+    tabs: dict[str, TabRecord],
+    active_tab_id: str,
+    params: dict[str, Any],
+    session_id: str | None,
+    *,
+    config: BrowserConfig,
+    ensure_navigation_allowed: Callable[[str, BrowserConfig], str],
+) -> str:
+    frame = params.get("frame")
+    if not isinstance(frame, dict) or frame.get("parentId"):
+        return active_tab_id
+    for tab in list(tabs.values()):
+        if tab.session_id == session_id:
+            tab.doc_epoch += 1
+            tab.isolated_context_id = None
+            tab.runtime_sha256 = ""
+            raw_url = compose_frame_url(frame)
+            if raw_url:
+                tab.url = raw_url
+                base_url = raw_url.split("#", 1)[0].split("?", 1)[0].lower()
+                is_popup = any(tab.tab_id in other.opened_tabs for other in tabs.values())
+                if is_popup and base_url not in {"about:blank", "about:srcdoc"} and client is not None:
+                    try:
+                        ensure_navigation_allowed(raw_url, config)
+                    except BrowserError:
+                        tabs.pop(tab.tab_id, None)
+                        if active_tab_id == tab.tab_id:
+                            active_tab_id = ""
+                        with contextlib.suppress(BrowserError):
+                            await client.send("Target.closeTarget", {"targetId": tab.target_id}, timeout=3.0)
+            break
+    return active_tab_id
+
+
+def apply_dialog_opening(tabs: dict[str, TabRecord], params: dict[str, Any], session_id: str | None) -> None:
+    if not session_id:
+        return
+    tab = next((t for t in tabs.values() if t.session_id == session_id), None)
+    if tab is None:
+        return
+    tab.pending_dialog = {
+        "type": str(params.get("type") or "alert"),
+        "message": str(params.get("message") or ""),
+        "defaultPrompt": str(params.get("defaultPrompt") or ""),
+        "hasBrowserHandler": bool(params.get("hasBrowserHandler")),
+    }
+    tab.dialog_event.set()
+
+
+def apply_dialog_closed(tabs: dict[str, TabRecord], session_id: str | None) -> None:
+    if not session_id:
+        return
+    tab = next((t for t in tabs.values() if t.session_id == session_id), None)
+    if tab is None:
+        return
+    tab.pending_dialog = None
+    tab.dialog_event.clear()
+    tab.dialog_closed_event.set()

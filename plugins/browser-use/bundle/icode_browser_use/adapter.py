@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Thin ``chrys.extensions`` binding for Browser Use v0.3 (PR-B controlled writes).
+"""Thin ``chrys.extensions`` binding for Browser Use v0.3 (controlled read/write).
 
 Exports ``browser_open``, ``browser_query``, ``browser_run``, ``browser_close``,
 and the cache-only ``browser_state`` context with ``@extension.runtime(scope="session")``.
@@ -110,6 +110,7 @@ async def browser_open(
     url: Annotated[str, "HTTP(S) URL to open in the isolated browser."],
     tab_id: Annotated[str | None, "Optional existing tab_id to reuse and navigate."] = None,
 ) -> str:
+    """Launch isolated Chrome on demand and navigate to an allowlisted HTTP(S) URL."""
     reg = _active_registry(ctx)
     try:
         owner = _resolve_owner(ctx, reg)
@@ -141,6 +142,7 @@ async def browser_query(
     tab_id: Annotated[str, "Target tab_id returned by browser_open."],
     code: Annotated[str, "Short read-only async JavaScript function body using browser/tab proxies."],
 ) -> str:
+    """Execute read-only async JavaScript against an open tab inside the sandboxed helper."""
     reg = _active_registry(ctx)
     try:
         owner = _resolve_owner(ctx, reg)
@@ -163,6 +165,7 @@ async def browser_run(
     code: Annotated[str, "Short async JavaScript function body (<= 4 KiB) with controlled write primitives."],
     purpose: Annotated[str, "Brief human-readable intent shown on the approval card (never passed to the driver)."],
 ) -> str:
+    """Execute approved write-capable async JavaScript with single-gesture guards and write-origin checks."""
     del purpose  # Approval-card transparency only; never crosses into deterministic driver layers.
     reg = _active_registry(ctx)
     try:
@@ -189,6 +192,7 @@ async def browser_run(
 
 @extension.tool(name="browser_close", requires_approval=False)
 async def browser_close(ctx: ToolContext) -> str:
+    """Close the owner's browser, confirming process-tree exit before releasing quota and surfacing deferred cleanup warnings."""
     reg = _active_registry(ctx)
     try:
         owner = _resolve_owner(ctx, reg)

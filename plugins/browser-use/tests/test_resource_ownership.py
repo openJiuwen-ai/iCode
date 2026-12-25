@@ -351,13 +351,13 @@ async def test_cancel_during_create_target_rolls_back_late_id_or_quarantines(
                 await asyncio.sleep(30.0)
             return {}
 
-    orig_create = chrome_mod.create_target_cancel_safe
+    orig_create = chrome_mod.create_target_owned
 
-    async def _short_settle(client: Any, **kw: Any) -> tuple[str, bool]:
-        kw["cancel_settle_s"] = 0.05
+    async def _short_settle(client: Any, **kw: Any) -> tuple[str, Any]:
+        kw["settle_s"] = 0.05
         return await orig_create(client, **kw)
 
-    monkeypatch.setattr(chrome_mod, "create_target_cancel_safe", _short_settle)
+    monkeypatch.setattr(chrome_mod, "create_target_owned", _short_settle)
     drv_hang._client = _HangClient()  # type: ignore[assignment]
     drv_hang._launch = LaunchResult("http://127.0.0.1:1", "ws://x", _FakeChild(), tmp_path / "unused-profile")  # type: ignore[arg-type]
 

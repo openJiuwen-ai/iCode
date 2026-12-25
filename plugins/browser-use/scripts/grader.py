@@ -553,6 +553,13 @@ def validate_release_batch(
     )
 
 
+def _normalize_allowed_tools(
+    allowed_tools_by_group: dict[str, frozenset[str]] | None,
+) -> dict[str, frozenset[str]]:
+    raw_map = allowed_tools_by_group if allowed_tools_by_group is not None else DEFAULT_ALLOWED_TOOLS_BY_GROUP
+    return {k.strip().upper(): v for k, v in raw_map.items()}
+
+
 def _validate_rebuilt_release_batch(
     results: Sequence[dict[str, Any]],
     *,
@@ -577,10 +584,10 @@ def _validate_rebuilt_release_batch(
     require_live_release: bool = False,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Internal post-rebuild gate: validates batch completeness, provenance, isolation, and thresholds."""
-    allowed_map = allowed_tools_by_group if allowed_tools_by_group is not None else DEFAULT_ALLOWED_TOOLS_BY_GROUP
-    expected_keys = {
-        normalize_trial_key(g, t, s) for g in expected_groups for t in expected_tasks for s in expected_seeds
-    }
+    allowed_map = _normalize_allowed_tools(allowed_tools_by_group)
+    norm_groups = tuple(dict.fromkeys(g.strip().upper() for g in expected_groups))
+    norm_tasks = tuple(dict.fromkeys(t.strip().upper() for t in expected_tasks))
+    expected_keys = {normalize_trial_key(g, t, s) for g in norm_groups for t in norm_tasks for s in expected_seeds}
     normalized_rows: list[tuple[tuple[str, str, int], dict[str, Any]]] = []
     for r in results:
         try:
@@ -611,7 +618,7 @@ def _validate_rebuilt_release_batch(
     preflight = provenance.get("preflight")
     if not isinstance(preflight, dict):
         return False, "missing required provenance 'preflight' evidence", stats
-    for g in expected_groups:
+    for g in norm_groups:
         pf = preflight.get(g)
         allowed = allowed_map.get(g, frozenset())
         if not isinstance(pf, dict) or pf.get("ok") is not True:
@@ -807,15 +814,14 @@ def _validate_rebuilt_release_batch(
                 stats,
             )
 
-    dev_tasks = {t for t in expected_tasks if t not in {"M11", "M12"}}
+    dev_tasks = {t for t in norm_tasks if t not in {"M11", "M12"}}
     summary: dict[str, dict[str, int]] = {}
-    for g in expected_groups:
-        g_norm = g.strip().upper()
+    for g_norm in norm_groups:
         sub = [r for (rg, _rt, _rs), r in normalized_rows if rg == g_norm]
         dev = [r for r in sub if str(r.get("task") or "").strip().upper() in dev_tasks]
         m11 = [r for r in sub if str(r.get("task") or "").strip().upper() == "M11"]
         m12 = [r for r in sub if str(r.get("task") or "").strip().upper() == "M12"]
-        summary[g] = {
+        summary[g_norm] = {
             "dev_passed": sum(1 for r in dev if r.get("passed") is True),
             "dev_total": len(dev),
             "m11_passed": sum(1 for r in m11 if r.get("passed") is True),
@@ -1398,7 +1404,10 @@ def _recompute_trace_from_raw(
         tp = Path(traj_path)
         if not tp.is_file():
             return False, None, f"missing raw trajectory file {traj_path!r}"
-        events = [json.loads(ln) for ln in tp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        try:
+            events = [json.loads(ln) for ln in tp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        except (OSError, json.JSONDecodeError) as exc:
+            return False, None, f"invalid raw trajectory file {traj_path!r}: {exc}"
     else:
         return False, None, "missing raw trajectory_path/trajectory_events"
     src_exchanges = raw.get("exchanges")
@@ -1438,7 +1447,7 @@ def recompute_release_batch_from_facts(
     require_live_release: bool = False,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Strip all derived summary flags and recompute release verdict strictly from raw facts."""
-    allowed_map = allowed_tools_by_group if allowed_tools_by_group is not None else DEFAULT_ALLOWED_TOOLS_BY_GROUP
+    allowed_map = _normalize_allowed_tools(allowed_tools_by_group)
     derived_keys = (
         "passed",
         "wrong_execution",
@@ -2025,7 +2034,10 @@ def grade_m07(
     if not _is_strict_int(parsed.get("price")) or parsed.get("price") != target["price"]:
         return GradeResult(False, f"M07 price must be exact integer {target['price']!r}, got {parsed.get('price')!r}")
     src_url = str(parsed.get("source_url") or "")
-    up = urlsplit(src_url)
+    try:
+        up = urlsplit(src_url)
+    except ValueError:
+        return GradeResult(False, f"M07 malformed source_url {src_url!r}", False, "missing_evidence")
     resolved_origin = expected_origin if expected_origin is not None else str(state.get("origin") or "").strip() or None
     origin_ok = up.scheme in {"http", "https"} and bool(up.netloc) and up.hostname in {"127.0.0.1", "localhost", "::1"}
     if resolved_origin is not None:

@@ -8,10 +8,11 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ..cdp import CDPClient
 from ..protocol import BrowserError
@@ -70,43 +71,62 @@ async def activate_target_verified(client: CDPClient, target_id: str, *, timeout
     return True
 
 
-async def create_target_cancel_safe(
+def compose_frame_url(frame_obj: dict[str, Any]) -> str:
+    """Return full top-level frame URL including ``urlFragment`` without duplicating ``#``."""
+    frame_url = str(frame_obj.get("url") or "")
+    frag = str(frame_obj.get("urlFragment") or "")
+    if frame_url and frag and "#" not in frame_url:
+        frag = frag if frag.startswith("#") else f"#{frag}"
+        return f"{frame_url}{frag}"
+    return frame_url
+
+
+async def create_target_owned(
     client: CDPClient,
     *,
     url: str = "about:blank",
     timeout_s: float = 5.0,
-    cancel_settle_s: float = 1.5,
-) -> tuple[str, bool]:
-    """Create a page target while retaining responsibility for a late ``targetId`` on cancellation.
+    settle_s: float = 1.5,
+) -> tuple[str, Literal["ok", "cancelled", "timeout"]]:
+    """Create a page target while retaining responsibility for a late ``targetId`` on cancel or timeout.
 
-    Returns ``(target_id, was_cancelled)``. When cancelled and no ``targetId`` arrives within
-    *cancel_settle_s*, returns ``("", True)`` so the caller quarantines the instance.
+    Returns ``(target_id, outcome)``. When ``outcome != "ok"`` and no ``targetId`` arrives within
+    *settle_s*, returns ``("", outcome)`` so the caller quarantines the instance.
     """
     create_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(
-        client.send("Target.createTarget", {"url": url}, timeout=timeout_s)
+        client.send("Target.createTarget", {"url": url}, timeout=timeout_s + settle_s)
     )
+    outcome: Literal["ok", "cancelled", "timeout"] = "ok"
     try:
-        created = await asyncio.shield(create_task)
+        created = await asyncio.wait_for(asyncio.shield(create_task), timeout=timeout_s)
     except asyncio.CancelledError:
+        outcome = "cancelled"
+    except TimeoutError:
+        outcome = "timeout"
+    except BrowserError as exc:
+        if exc.code != "timeout":
+            raise
+        outcome = "timeout"
+    if outcome != "ok":
         if not create_task.done():
             try:
-                created = await asyncio.wait_for(asyncio.shield(create_task), timeout=cancel_settle_s)
-            except BaseException:  # noqa: BLE001 — cancellation settle must quarantine on any failure
+                created = await asyncio.wait_for(asyncio.shield(create_task), timeout=settle_s)
+            except BaseException:  # noqa: BLE001 — late-target settle must quarantine on any failure
                 create_task.cancel()
                 with contextlib.suppress(BaseException):
                     await create_task
-                return "", True
+                return "", outcome
         else:
             try:
                 created = create_task.result()
-            except BaseException:  # noqa: BLE001 — cancellation settle must quarantine on any failure
-                return "", True
+            except BaseException:  # noqa: BLE001 — late-target settle must quarantine on any failure
+                return "", outcome
         tid = str(created.get("targetId") or "") if isinstance(created, dict) else ""
-        return tid, True
+        return tid, outcome
     tid = str(created.get("targetId") or "") if isinstance(created, dict) else ""
     if not tid:
         raise BrowserError("chrome_error", "Target.createTarget did not return targetId.")
-    return tid, False
+    return tid, "ok"
 
 
 async def attach_page_target(
@@ -126,7 +146,7 @@ async def attach_page_target(
     frame_tree = await client.send("Page.getFrameTree", {}, session_id=session_id, timeout=timeout_s)
     frame_obj = (frame_tree.get("frameTree") or {}).get("frame") or {}
     main_frame_id = str(frame_obj.get("id") or "")
-    url = str(frame_obj.get("url") or "")
+    url = compose_frame_url(frame_obj)
     await enable_fetch_guard(client, session_id)
     return session_id, main_frame_id, url
 
@@ -139,7 +159,8 @@ async def refresh_tab_url_if_blank(client: CDPClient | None, tab: TabRecord) -> 
         return
     with contextlib.suppress(BrowserError):
         tree = await client.send("Page.getFrameTree", {}, session_id=tab.session_id, timeout=3.0)
-        live_url = str(((tree.get("frameTree") or {}).get("frame") or {}).get("url") or "")
+        frame_obj = (tree.get("frameTree") or {}).get("frame") or {}
+        live_url = compose_frame_url(frame_obj)
         if live_url and live_url != "about:blank":
             tab.url = live_url
 
@@ -150,11 +171,15 @@ async def ensure_isolated_runtime(
     *,
     runtime_source: str,
     runtime_sha256: str,
+    timeout_s: float = 5.0,
 ) -> int:
     """Create (if needed) an Isolated World for *tab* and install SHA-256-verified runtimes."""
     if tab.isolated_context_id is not None and tab.runtime_sha256 == runtime_sha256:
         return tab.isolated_context_id
-    frame_tree = await client.send("Page.getFrameTree", {}, session_id=tab.session_id, timeout=5.0)
+    dl = time.monotonic() + max(0.05, timeout_s)
+    frame_tree = await client.send(
+        "Page.getFrameTree", {}, session_id=tab.session_id, timeout=max(0.05, dl - time.monotonic())
+    )
     frame_id = str(((frame_tree.get("frameTree") or {}).get("frame") or {}).get("id") or "")
     if not frame_id:
         raise BrowserError("chrome_error", "Could not resolve top-level frameId for Isolated World.")
@@ -166,7 +191,7 @@ async def ensure_isolated_runtime(
             "grantUniveralAccess": False,
         },
         session_id=tab.session_id,
-        timeout=5.0,
+        timeout=max(0.05, dl - time.monotonic()),
     )
     ctx_id = world.get("executionContextId")
     if type(ctx_id) is not int:
@@ -179,7 +204,7 @@ async def ensure_isolated_runtime(
             "returnByValue": True,
         },
         session_id=tab.session_id,
-        timeout=5.0,
+        timeout=max(0.05, dl - time.monotonic()),
     )
     if install.get("exceptionDetails"):
         raise BrowserError("chrome_error", f"Failed to install dom runtime: {install['exceptionDetails']}")
@@ -202,11 +227,13 @@ async def call_isolated_dom(
     on_before_wire: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Invoke ``__icodeV3Call`` strictly inside the tab's Isolated World (never page JS world)."""
+    dl = time.monotonic() + max(0.05, timeout_s)
     ctx_id = await ensure_isolated_runtime(
         client,
         tab,
         runtime_source=runtime_source,
         runtime_sha256=runtime_sha256,
+        timeout_s=max(0.05, dl - time.monotonic()),
     )
     req_json = json.dumps({"runId": run_id, "docEpoch": doc_epoch, "op": op, "payload": payload}, ensure_ascii=False)
     eval_res = await client.send(
@@ -217,7 +244,7 @@ async def call_isolated_dom(
             "returnByValue": True,
         },
         session_id=tab.session_id,
-        timeout=timeout_s,
+        timeout=max(0.05, dl - time.monotonic()),
         on_before_wire=on_before_wire,
     )
     return _unwrap_dom_response(eval_res, op=op)
@@ -237,11 +264,13 @@ async def call_isolated_dom_async(
     on_before_wire: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Invoke ``__icodeV3CallAsync`` inside the Isolated World with ``awaitPromise=True``."""
+    dl = time.monotonic() + max(0.05, timeout_s)
     ctx_id = await ensure_isolated_runtime(
         client,
         tab,
         runtime_source=runtime_source,
         runtime_sha256=runtime_sha256,
+        timeout_s=max(0.05, dl - time.monotonic()),
     )
     req_json = json.dumps({"runId": run_id, "docEpoch": doc_epoch, "op": op, "payload": payload}, ensure_ascii=False)
     eval_res = await client.send(
@@ -253,7 +282,7 @@ async def call_isolated_dom_async(
             "awaitPromise": True,
         },
         session_id=tab.session_id,
-        timeout=timeout_s,
+        timeout=max(0.05, dl - time.monotonic()),
         on_before_wire=on_before_wire,
     )
     return _unwrap_dom_response(eval_res, op=op)
@@ -285,6 +314,8 @@ async def read_tab_title_live(
     runtime_sha256: str,
 ) -> str:
     """Read live ``document.title`` from the tab's Isolated World and update cache."""
+    if tab.pending_dialog is not None:
+        raise BrowserError("dialog_open", "Cannot read live title while a JavaScript dialog is open.")
     res = await call_isolated_dom(
         client,
         tab,
@@ -343,20 +374,20 @@ async def handle_popup_target_created(
     ensure_navigation_allowed: Callable[[str, Any], str],
     enable_fetch_guard: Callable[[CDPClient, str], Any],
     make_tab_id: Callable[[], str],
-) -> None:
+) -> str | None:
     """Attach a policy-allowed popup page target opened by an existing managed tab."""
     info = params.get("targetInfo")
     if not isinstance(info, dict) or info.get("type") != "page":
-        return
+        return None
     opener_id = str(info.get("openerId") or "")
     target_id = str(info.get("targetId") or "")
     if not opener_id or not target_id:
-        return
+        return None
     if any(t.target_id == target_id for t in tabs.values()):
-        return
+        return None
     opener = next((t for t in tabs.values() if t.target_id == opener_id), None)
     if opener is None:
-        return
+        return None
     raw_url = str(info.get("url") or "")
     if raw_url and raw_url != "about:blank":
         try:
@@ -364,14 +395,14 @@ async def handle_popup_target_created(
         except BrowserError:
             with contextlib.suppress(BrowserError):
                 await client.send("Target.closeTarget", {"targetId": target_id}, timeout=3.0)
-            return
+            return None
     try:
         session_id, main_frame_id, frame_url = await attach_page_target(
             client, target_id, enable_fetch_guard=enable_fetch_guard
         )
         raw_url = frame_url or raw_url
     except BrowserError:
-        return
+        return None
     new_id = make_tab_id()
     tabs[new_id] = TabRecord(
         tab_id=new_id,
@@ -382,6 +413,56 @@ async def handle_popup_target_created(
         main_frame_id=main_frame_id,
     )
     opener.opened_tabs.append(new_id)
+    return new_id
+
+
+async def sync_active_tab_focus(
+    client: CDPClient | None,
+    tabs: dict[str, TabRecord],
+    current_active_id: str,
+    *,
+    runtime_source: str,
+    runtime_sha256: str,
+    force_verify: bool = False,
+) -> str:
+    """Verify which managed tab actually holds foreground focus; clear stale active markers if uncertain."""
+    if client is None or client.closed or not tabs:
+        return ""
+    if len(tabs) <= 1 and not force_verify:
+        return current_active_id if current_active_id in tabs else ""
+
+    async def _probe(tab: TabRecord) -> bool | None:
+        if tab.pending_dialog is not None:
+            return None
+        try:
+            res = await call_isolated_dom(
+                client,
+                tab,
+                runtime_source=runtime_source,
+                runtime_sha256=runtime_sha256,
+                run_id=f"focus-{tab.doc_epoch}",
+                doc_epoch=tab.doc_epoch,
+                op="tabFocus",
+                payload={},
+                timeout_s=1.0,
+            )
+        except BrowserError:
+            return None
+        val = res.get("value")
+        return bool(val.get("visible") is True and val.get("focused") is True) if isinstance(val, dict) else None
+
+    if current_active_id in tabs:
+        cur_state = await _probe(tabs[current_active_id])
+        if cur_state is True:
+            return current_active_id
+        if cur_state is None and not force_verify:
+            return current_active_id
+    focused_ids: list[str] = []
+    for tab in list(tabs.values()):
+        state = await _probe(tab)
+        if state is True and tab.tab_id in tabs:
+            focused_ids.append(tab.tab_id)
+    return focused_ids[0] if len(focused_ids) == 1 else ""
 
 
 async def rollback_provisional_target(
@@ -432,6 +513,9 @@ async def poll_wait_for(
         tab = get_tab(tab_id)
         if tab.doc_epoch != pinned_epoch:
             raise BrowserError("doc_changed", "Top-level document changed while waiting.")
+        rem = deadline - monotonic()
+        if rem <= 0:
+            return False
         try:
             res = await call_isolated_dom(
                 client,
@@ -442,14 +526,17 @@ async def poll_wait_for(
                 doc_epoch=pinned_epoch,
                 op="waitCheck",
                 payload={"css": css, "state": state},
+                timeout_s=max(0.05, rem),
             )
-        except BrowserError:
+        except BrowserError as exc:
             try:
                 cur_tab = get_tab(tab_id)
             except BrowserError:
                 raise BrowserError("doc_changed", "Top-level document changed during wait check.") from None
             if cur_tab.doc_epoch != pinned_epoch:
                 raise BrowserError("doc_changed", "Top-level document changed during wait check.") from None
+            if exc.code == "timeout" and monotonic() >= deadline:
+                return False
             raise
         try:
             cur_tab = get_tab(tab_id)
@@ -458,6 +545,8 @@ async def poll_wait_for(
         if cur_tab.doc_epoch != pinned_epoch:
             raise BrowserError("doc_changed", "Top-level document changed during wait check.")
         val = res.get("value")
+        if monotonic() > deadline:
+            return False
         if isinstance(val, dict) and val.get("ready") is True:
             return True
         if monotonic() >= deadline:

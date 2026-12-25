@@ -188,6 +188,8 @@ def render_receipt(receipt: RunReceipt, *, max_chars: int = 16_000) -> str:
         "actions": [{"seq": a.seq, "op": a.op, "dispatch": a.dispatch} for a in receipt.actions],
         "next": "Inspect actions before retrying.",
     }
+    if receipt.screenshots:
+        minimal["screenshots"] = [s.path for s in receipt.screenshots]
     return _dump(minimal, pretty=False)
 
 

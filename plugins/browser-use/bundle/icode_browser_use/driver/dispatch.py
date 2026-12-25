@@ -4,8 +4,8 @@
 
 This module is the ONLY file in the repository permitted to emit
 ``Input.dispatchMouseEvent`` (enforced by ``tests/test_v3_architecture_gates.py``).
-Enforces mutually exclusive terminal states (``clean`` / ``release_allowed`` /
-``destroy_only``): once a post-press target conflict, malformed post-press check,
+Enforces mutually exclusive terminal states (``clean`` / ``pressed_unverified`` /
+``release_authorized`` / ``destroy_only``): once a post-press target conflict, malformed post-press check,
 or ``mousedown``/``keydown`` dialog interruption occurs, ``_enter_destroy_only()``
 synchronously seals ALL release paths (including ``runner.finally`` and cancel
 cleanups), records the ``unknown`` action on the owner ledger, and marks the
@@ -519,7 +519,7 @@ class InputDispatcher:
             self._terminal_mode = "clean"
             return (
                 ActionRecord(seq, "node.press", "acknowledged", run_id=run_id, tab_id=tab.tab_id, phase="completed"),
-                {"pressed": key, "dialogOpened": dlg_opened_up},
+                {"pressed": key, "dialogOpened": dlg_opened_up or tab.pending_dialog is not None},
             )
         except asyncio.CancelledError:
             if sent:

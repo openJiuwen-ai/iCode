@@ -301,6 +301,7 @@ async def launch_chrome(
     headless: bool = True,
     ready_timeout: float = 20.0,
     on_spawn: Callable[[LaunchResult], None] | None = None,
+    should_abort: Callable[[], bool] | None = None,
 ) -> LaunchResult:
     """Launch an owned Chrome instance with an isolated temporary profile and wait for its CDP endpoint."""
     exe = discover_chrome(executable)
@@ -315,6 +316,8 @@ async def launch_chrome(
             pass
         else:
             _stale_sweep_done = True
+    if should_abort is not None and should_abort():
+        raise BrowserError("cancelled", "Browser launch aborted before process spawn.")
     profile_dir = Path(tempfile.mkdtemp(prefix="icode-chrome-"))
     if sys.platform != "win32":
         with contextlib.suppress(OSError):
@@ -322,6 +325,8 @@ async def launch_chrome(
     child: ChildProcess | None = None
     try:
         (profile_dir / _PROFILE_LOCK).mkdir()
+        if should_abort is not None and should_abort():
+            raise BrowserError("cancelled", "Browser launch aborted before process spawn.")
         argv = chrome_argv(exe, profile_dir, headless=headless)
         child = spawn_browser(argv, log_path=profile_dir / "chrome.log", headless=headless)
         if on_spawn is not None:

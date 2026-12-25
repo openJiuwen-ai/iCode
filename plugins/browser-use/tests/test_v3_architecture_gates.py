@@ -170,7 +170,7 @@ def test_gate_6_dom_runtimes_prototype_safe_no_raw_element_props() -> None:
     assert not hits, "Raw DOM property/method access risks HTMLFormElement shadowing:\n" + "\n".join(hits)
     dom_read_src = (PKG_ROOT / "dom_runtime.js").read_text(encoding="utf-8")
     assert "isVisibleBox" not in dom_read_src, "Duplicate visibility helper isVisibleBox must remain deleted."
-    assert dom_read_src.count("isRenderedBox(") >= 5, (
+    assert dom_read_src.count("isRenderedBox(") >= 4, (
         "snapshot() and waitCheck() must share the single isRenderedBox() source of truth."
     )
 

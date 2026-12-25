@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Browser Use v0.3 core protocol types (G1 read-only slice + receipt contract)."""
+"""Browser Use v0.3 core protocol types (controlled read/write + receipt contract)."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ ErrorCode = Literal[
     "chrome_error",
     "dialog_open",
     "write_halted",
+    "unsupported_capability",
 ]
 
 DispatchState = Literal["not_sent", "acknowledged", "unknown"]
@@ -126,7 +127,7 @@ class BrowserStateCache:
 
 
 class BrowserDriver(Protocol):
-    """Minimal G1 read-only driver contract implemented by ``ChromeDriver`` and test fakes."""
+    """Browser Use v0.3 driver contract implemented by ``ChromeDriver`` and test fakes."""
 
     @property
     def is_open(self) -> bool: ...

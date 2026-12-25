@@ -13,6 +13,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import ipaddress
 import os
 import re
 import struct
@@ -67,14 +68,28 @@ def _extract_request_id(head: bytes) -> int | None:
         return None
 
 
+def _is_loopback_host(host: str) -> bool:
+    cleaned = host.strip().lower().strip("[]").split("%", 1)[0]
+    if cleaned == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
 def _parse_ws_url(url: str) -> tuple[str, int, str]:
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+        raw_port = parts.port
+    except ValueError as exc:
+        raise BrowserError("unavailable", f"Invalid WebSocket URL {url!r}: {exc}") from exc
     if parts.scheme != "ws":
         raise BrowserError("unavailable", f"Only ws:// loopback endpoints are supported: {url}")
     host = parts.hostname
-    if not host:
-        raise BrowserError("unavailable", f"Invalid WebSocket URL: {url}")
-    port = parts.port or 80
+    if not host or not _is_loopback_host(host):
+        raise BrowserError("unavailable", f"Only ws:// loopback endpoints are supported: {url}")
+    port = raw_port if raw_port is not None else 80
     path = parts.path or "/"
     if parts.query:
         path = f"{path}?{parts.query}"

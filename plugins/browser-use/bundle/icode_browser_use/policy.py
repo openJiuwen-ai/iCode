@@ -27,7 +27,6 @@ DEFAULT_MAX_QUERY_CODE_BYTES: Final = 16 * 1024
 DEFAULT_MAX_RUN_CODE_BYTES: Final = 4 * 1024
 DEFAULT_SANDBOX_MEMORY_BYTES: Final = 128 * 1024 * 1024
 DEFAULT_MAX_INSTANCES: Final = 2
-DEFAULT_IDLE_TIMEOUT_SECONDS: Final = 600.0
 DEFAULT_MAX_OUTPUT_CHARS: Final = 16_000
 DEFAULT_SCREENSHOT_MAX_BYTES: Final = 8 * 1024 * 1024
 ALLOWED_SCHEMES: Final = frozenset({"http", "https"})
@@ -48,7 +47,6 @@ class BrowserConfig:
     start_timeout: float = DEFAULT_START_TIMEOUT_SECONDS
     op_timeout: float = DEFAULT_TIMEOUT_SECONDS
     close_timeout: float = DEFAULT_CLOSE_TIMEOUT_SECONDS
-    idle_timeout: float = DEFAULT_IDLE_TIMEOUT_SECONDS
     max_instances: int = DEFAULT_MAX_INSTANCES
     max_calls: int = DEFAULT_MAX_CALLS
     max_writes: int = DEFAULT_MAX_WRITES
@@ -124,13 +122,16 @@ def resolve_owner(
 
 
 def url_origin(url: str) -> str:
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return ""
     if not parsed.scheme or not parsed.hostname:
         return ""
     host = parsed.hostname.lower()
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    port = parsed.port
     default_port = 80 if parsed.scheme.lower() == "http" else 443
     if port is None or port == default_port:
         return f"{parsed.scheme.lower()}://{host}"
@@ -149,15 +150,18 @@ def parse_strict_origin(raw: str) -> str:
     scheme = parsed.scheme.lower()
     if scheme not in ALLOWED_SCHEMES:
         raise BrowserError("policy_denied", f"Write origin {raw!r} must use http or https.")
-    if parsed.username or parsed.password:
+    if parsed.username or parsed.password or "@" in parsed.netloc:
         raise BrowserError("policy_denied", f"Write origin {raw!r} must not contain credentials.")
-    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
         raise BrowserError("policy_denied", f"Write origin {raw!r} must not include path, query, or fragment.")
     if not parsed.hostname:
         raise BrowserError("policy_denied", f"Write origin {raw!r} missing hostname.")
-    # Reject trailing slash ambiguity in explicit origin allowlists unless bare scheme://host[:port] matches.
-    if parsed.path == "/" and cleaned.endswith("/") and len(cleaned) > len(url_origin(cleaned)) + 1:
-        raise BrowserError("policy_denied", f"Invalid write origin {raw!r}.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise BrowserError("policy_denied", f"Invalid origin {raw!r}: {exc}") from exc
+    if port is None and ":" in parsed.netloc.rsplit("]", 1)[-1]:
+        raise BrowserError("policy_denied", f"Invalid origin {raw!r}: empty port is denied.")
     return url_origin(cleaned)
 
 
@@ -201,24 +205,31 @@ def _check_url_syntax_and_origin(url: str, config: BrowserConfig) -> tuple[str, 
     cleaned = (url or "").strip()
     if not cleaned:
         raise BrowserError("invalid_input", "URL must not be empty.")
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+        raw_port = parsed.port
+    except ValueError as exc:
+        raise BrowserError("invalid_input", f"Malformed URL {url!r}: {exc}") from exc
     scheme = parsed.scheme.lower()
     if scheme not in ALLOWED_SCHEMES:
         raise BrowserError("policy_denied", f"Disallowed URL scheme: {scheme!r} (only http/https allowed).")
     host = (parsed.hostname or "").strip().lower()
     if not host:
         raise BrowserError("invalid_input", "URL must include a hostname.")
-    if parsed.username or parsed.password:
+    if parsed.username or parsed.password or "@" in parsed.netloc:
         raise BrowserError("policy_denied", "URLs containing embedded credentials are denied.")
+    if raw_port is None and ":" in parsed.netloc.rsplit("]", 1)[-1]:
+        raise BrowserError("invalid_input", f"Malformed URL {url!r}: empty port is invalid.")
 
     origin = url_origin(cleaned)
-    if config.allowed_origins and origin not in config.allowed_origins:
+    canonical_allowed = frozenset(parse_strict_origin(item) for item in config.allowed_origins)
+    if canonical_allowed and origin not in canonical_allowed:
         raise BrowserError("policy_denied", f"Origin {origin!r} is not in allowed_origins.")
 
-    needs_dns = not config.allow_private_origins and origin not in config.allowed_origins
+    needs_dns = not config.allow_private_origins and origin not in canonical_allowed
     if needs_dns and (host == "localhost" or host.endswith(".localhost") or _is_non_global_ip(host)):
         raise BrowserError("policy_denied", f"Loopback or private host {host!r} is denied by default.")
-    port = parsed.port or (80 if scheme == "http" else 443)
+    port = raw_port if raw_port is not None else (80 if scheme == "http" else 443)
     return cleaned, scheme, host, port, needs_dns
 
 
@@ -300,7 +311,7 @@ _WRITE_SCAN_RE = re.compile(r"\.\s*(click|fill|selectValue|press|scroll|respondD
 
 
 def validate_run_code(code: str, config: BrowserConfig) -> tuple[str, tuple[str, ...]]:
-    """Enforce PR-B L6 hard locks on ``browser_run`` scripts and extract referenced write methods."""
+    """Enforce static script locks on ``browser_run`` scripts and extract referenced write methods."""
     if not isinstance(code, str) or not code.strip():
         raise BrowserError("invalid_input", "JavaScript code must be a non-empty string.")
     encoded = code.encode("utf-8")
@@ -316,3 +327,69 @@ def validate_run_code(code: str, config: BrowserConfig) -> tuple[str, tuple[str,
         )
     writes = tuple(sorted(set(_WRITE_SCAN_RE.findall(code))))
     return code, writes
+
+
+_CSS_HEX_DIGITS: Final[frozenset[str]] = frozenset("0123456789abcdefABCDEF")
+
+
+def _consume_css_escape(raw: str, i: int) -> int:
+    j = i + 1
+    if j >= len(raw):
+        return j
+    if raw[j] in _CSS_HEX_DIGITS:
+        count = 0
+        while j < len(raw) and count < 6 and raw[j] in _CSS_HEX_DIGITS:
+            j += 1
+            count += 1
+        if j < len(raw) and raw[j] in " \t\n\f":
+            j += 1
+        elif j < len(raw) and raw[j] == "\r":
+            j += 2 if j + 1 < len(raw) and raw[j + 1] == "\n" else 1
+        return j
+    return j + 1
+
+
+def _trim_selector(raw: str) -> str:
+    end = len(raw)
+    while end > 0 and raw[end - 1].isspace():
+        bs = 0
+        k = end - 2
+        while k >= 0 and raw[k] == "\\":
+            bs += 1
+            k -= 1
+        if bs % 2 == 1:
+            break
+        end -= 1
+    return raw[:end].lstrip()
+
+
+def _split_top_level_field(raw: str) -> tuple[str, str]:
+    quote = ""
+    brackets = 0
+    parens = 0
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\":
+            i = _consume_css_escape(raw, i)
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+        elif ch == "[":
+            brackets += 1
+        elif ch == "]" and brackets > 0:
+            brackets -= 1
+        elif ch == "(":
+            parens += 1
+        elif ch == ")" and parens > 0:
+            parens -= 1
+        elif brackets == 0 and parens == 0 and ch == ":" and i + 1 < n and raw[i + 1] == ":":
+            return _trim_selector(raw[:i]), raw[i + 2 :].strip()
+        i += 1
+    return raw, ""
