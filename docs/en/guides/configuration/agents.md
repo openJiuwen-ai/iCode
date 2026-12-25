@@ -49,7 +49,7 @@ These steps create a **Built-in** agent. To connect an external program as a sub
    - **Compaction**: Adjust context compaction settings (see [Configure context compaction](./compaction.md); defaults work for most cases).
 5. Click **Save**.
 
-After saving a main agent, open **Plugins** to manage [plugin extensions](../extensions/plugins.md#attach-a-python-extension-to-code) installed with `icode plugin install`. Each confirmed change is saved immediately. Before renaming, deleting or changing the role of an agent, detach the plugin bindings listed in the warning. Re-enable the extensions after saving the new profile.
+After saving a main agent, open **Plugins** to [enable plugin extensions](../extensions/using-plugins.md).
 
 ### Clone an agent profile
 

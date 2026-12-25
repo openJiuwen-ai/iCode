@@ -69,7 +69,7 @@ Python 扩展是用 Python 模块为智能体补充自定义能力的方式，�
 
 ## 为智能体启用扩展
 
-通过 `icode plugin install` 安装的扩展，请在“插件”标签页（`/agents plugins`）的[插件扩展](./plugins.md#给-code-挂载-python-扩展)中管理。插件绑定单独保存，确认后立即写入。
+通过 `icode plugin install` 安装的扩展请在 [F2 → 插件](./using-plugins.md) 中启用。
 
 1. 输入 `/agents tools` 打开当前智能体的“工具”标签页（可在左侧列表切换其他智能体）。
 2. 在“本地扩展工具”下勾选需要启用的扩展（重复安装的扩展无法勾选）。

@@ -69,7 +69,7 @@ An extension's ID is its file name, folder name, or package entry-point name. ID
 
 ## Turn an extension on for an agent
 
-For extensions installed with `icode plugin install`, use [Plugin Extensions](./plugins.md#attach-a-python-extension-to-code) on the **Plugins** tab (`/agents plugins`). Confirming a plugin change saves it separately from the agent profile.
+For extensions installed with `icode plugin install`, use [F2 → Plugins](./using-plugins.md).
 
 1. Enter `/agents tools` to open the current agent's **Tools** tab (or select another agent on the left).
 2. Under **Local Tool Extensions**, check the extensions to enable (duplicate installations cannot be checked).

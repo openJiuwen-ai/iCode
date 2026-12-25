@@ -2,7 +2,7 @@
 
 Built-in tools let agents read and edit files, search code, run shell commands, and more. This guide explains how to enable or disable built-in tool kinds for an agent in the TUI.
 
-Manage MCP server tools under [MCP configuration](../extensions/mcp.md). On the **Tools** tab, select the [Python extensions](../extensions/python-extensions.md) to enable under **Local Tool Extensions**. Manage extensions installed with `icode plugin install` on the [Plugins](../extensions/plugins.md#attach-a-python-extension-to-code) tab.
+Manage [local Python extensions](../extensions/python-extensions.md) under **Tools → Local Tool Extensions**. For extensions installed with `icode plugin install`, open [Plugins](../extensions/using-plugins.md). For MCP tools, see [MCP configuration](../extensions/mcp.md).
 
 For exact tool kind values and individual tool names used in profiles and hooks, see [Tool kinds and names](../../reference/tool-kinds-and-names.md).
 
