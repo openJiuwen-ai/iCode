@@ -1,6 +1,10 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 //! Bound local refresh to a stable target. Only unchanged static labels can skip UIA.
+//!
+//! Scope boundary: opt-in, default-off display-only optimization (`ICODE_CUA_LOCAL_REFRESH`);
+//! never used for `require`/`expect`/`checkpoint` verification, and falls back to a full UIA
+//! walk whenever events are incomplete, structural, unknown, or arrive during refresh.
 
 use super::events::Watch;
 use super::uia::{PublishedView, Sample, UiaContext};

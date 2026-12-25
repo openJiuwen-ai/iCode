@@ -5,6 +5,8 @@
 Windows spawns suspended with ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`` before resuming (never
 ``CREATE_NO_WINDOW`` so the host TUI console is never corrupted). Linux uses ``PR_SET_PDEATHSIG``
 and ignores unreaped zombies when probing group liveness; macOS attaches a pipe watchdog.
+Scope: Job Objects are the primary Windows containment path (``taskkill``/rundown probes are best-effort
+degraded fallbacks); ``alive`` is a non-blocking point-in-time probe, not a synchronous OS exit barrier.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, BinaryIO, Final
@@ -112,6 +114,19 @@ def default_user_helper_dir() -> Path:
 def discover_helper(configured_path: str = "") -> Path | None:
     """Return exactly the binary selected by the diagnostic command."""
     return locate_helper(configured_path)[0]
+
+
+def resolve_helper_argv(helper_argv: Sequence[str] | None, configured_path: str = "") -> list[str]:
+    if helper_argv is not None:
+        return list(helper_argv)
+    binary = discover_helper(configured_path)
+    if binary is None:
+        raise ComputerError(
+            "unavailable",
+            "Native CUA helper binary ('icode-cua-helper') not found. Run 'icode-cua-setup --build', "
+            "'icode-cua-setup --install-from <path-or-https-url> --sha256 <hex>', or set ICODE_CUA_HELPER.",
+        )
+    return [str(binary)]
 
 
 def locate_helper(configured_path: str = "") -> tuple[Path | None, str]:
@@ -363,12 +378,19 @@ class ChildProcess:
             time.sleep(0.03)
         return not self._tree_alive()
 
-    def _kill_once(self) -> None:
+    def _kill_once(self) -> bool:
         # Never close stdin or stdout before killing the child: on Windows, closing a UCRT pipe fd
         # while a writer/reader thread is blocked in write()/readline() deadlocks on the fd lock.
         # Killing the process/Job breaks both pipes in the kernel first; _mark_exited() closes stdin.
+        with self._lock:
+            if self._exited:
+                return False
         if sys.platform == "win32":
             with self._borrow_job() as job:
+                if job is None:
+                    with self._lock:
+                        if self._exited or (self._popen.poll() is not None and not self._win_rundown_handles):
+                            return False
                 handles = _win_open_sync_handles(_win_job_pids(job))
                 if handles:
                     discard = False
@@ -384,13 +406,19 @@ class ChildProcess:
                             _win_close_handle(handle)
                 _terminate_windows(self.pid, job)
         else:
+            if not self._tree_alive():
+                return False
             _posix_kill_group(self.pid)
+        return True
 
     def terminate_tree_sync(self, *, timeout: float = _KILL_TIMEOUT) -> bool:
         if not self.alive:
             return False
+        attempted = False
         try:
-            self._kill_once()
+            attempted = self._kill_once()
+            if not attempted:
+                return False
             if not _wait_popen_bounded(self._popen, timeout):
                 with contextlib.suppress(OSError):
                     self._popen.kill()
@@ -403,13 +431,16 @@ class ChildProcess:
         finally:
             if not self._tree_alive():
                 self._mark_exited()
-        return True
+        return attempted
 
     async def terminate_tree(self, *, timeout: float = _KILL_TIMEOUT) -> bool:
         if not self.alive:
             return False
+        attempted = False
         try:
-            await asyncio.to_thread(self._kill_once)
+            attempted = await asyncio.to_thread(self._kill_once)
+            if not attempted:
+                return False
             if not await asyncio.to_thread(_wait_popen_bounded, self._popen, timeout):
                 with contextlib.suppress(OSError):
                     self._popen.kill()
@@ -424,7 +455,7 @@ class ChildProcess:
         finally:
             if not self._tree_alive():
                 self._mark_exited()
-        return True
+        return attempted
 
 
 def _close_popen_pipes(popen: subprocess.Popen[bytes]) -> None:

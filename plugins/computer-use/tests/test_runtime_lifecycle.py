@@ -393,3 +393,43 @@ async def test_lease_dir_oserror_screenshot_oserror_and_dual_app_policy_boundari
         assert app_err.value.code == "blocked"
     finally:
         adapter.reset_runtime_for_testing()
+
+
+@pytest.mark.parametrize("with_session_dir", [True, False])
+async def test_observe_lazy_parent_dir_creation_oserror_maps_to_tool_error(
+    tmp_path: Path, with_session_dir: bool
+) -> None:
+    """When host ToolContext.session_data_dir or fallback data_dir lazily creates its parent directory
+    via ensure_owner_only_directory and hits FileExistsError/OSError, computer_observe must return
+    ToolError('unavailable') rather than leaking raw OSError.
+    """
+    from functools import partial
+
+    from chrys.extensions import ToolContext, ToolError
+    from chrys.service.extensions import _no_dir, _private_dir
+    from icode_computer_use import adapter
+
+    occupied = tmp_path / ("occupied-session" if with_session_dir else "occupied-data")
+    occupied.write_text("regular file blocking dir creation", encoding="utf-8")
+
+    drv = FakeDriver()
+    cfg = ComputerConfig(lease_dir=str(tmp_path / f"lease-parent-{with_session_dir}"), session_idle_seconds=0.0)
+    adapter.configure_driver_factory(lambda *_: drv, cfg)
+    ctx = ToolContext(
+        agent_name="test",
+        settings={},
+        inputs={},
+        data_format="json",
+        cwd=str(tmp_path),
+        workspace_dirs=(str(tmp_path),),
+        session_id=f"s-parent-{with_session_dir}",
+        invocation_type="turn",
+        _data_dir=partial(_private_dir, tmp_path / "ok-data" if with_session_dir else occupied),
+        _session_data_dir=partial(_private_dir, occupied) if with_session_dir else _no_dir,
+    )
+    try:
+        with pytest.raises(ToolError, match="Failed to save screenshot") as obs_err:
+            await adapter.computer_observe(ctx, mode="both")
+        assert obs_err.value.code == "unavailable"
+    finally:
+        adapter.reset_runtime_for_testing()

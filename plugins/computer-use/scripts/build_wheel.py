@@ -6,6 +6,10 @@ When ``--bundle-helper`` is passed, embeds the compiled native ``icode-cua-helpe
 into ``icode_computer_use/bin/`` inside a platform-tagged wheel (``py3-none-<platform>``)
 with updated ``WHEEL`` metadata and SHA-256 ``RECORD`` entries so end users can install a
 single wheel with zero Rust toolchain or post-install setup.
+
+Scope (v1): auto-derives wheel platform tags for native Windows targets only; cross-compiled or
+non-Windows builds require an explicit single matching ``--platform-tag`` (multi-platform/universal
+wheel synthesis and automatic macOS min-OS binary probing are intentionally out of scope).
 """
 
 from __future__ import annotations

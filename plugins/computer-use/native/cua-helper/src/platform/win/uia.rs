@@ -121,6 +121,7 @@ pub struct PublishedView {
     next_ref_num: u64,
     previous: Vec<UiElement>,
     window_id: String,
+    limits_window_id: String,
     limits: SampleLimits,
     pub incomplete: bool,
 }
@@ -138,7 +139,9 @@ impl PublishedView {
     }
 
     pub fn limits_for(&self, window_id: &str) -> SampleLimits {
-        if self.window_id == window_id {
+        if !self.limits_window_id.is_empty()
+            && self.limits_window_id.eq_ignore_ascii_case(window_id)
+        {
             self.limits
         } else {
             SampleLimits::default()
@@ -147,6 +150,7 @@ impl PublishedView {
 
     pub fn publish(&mut self, sample: Sample, window_id: &str) -> Vec<UiElement> {
         self.window_id = window_id.to_owned();
+        self.limits_window_id = window_id.to_owned();
         self.limits = sample.limits;
         self.incomplete = sample.truncated != 0;
         let mut elements = Vec::with_capacity(sample.entries.len());

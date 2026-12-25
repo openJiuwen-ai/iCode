@@ -1,6 +1,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Atomic screenshot persistence: staged write in a worker thread, non-blocking cancel & publish-order retention (zero chrys/OS)."""
+"""Atomic screenshot persistence: staged write in a worker thread, non-blocking cancel & publish-order retention (zero chrys/OS).
+
+Scope: plugin calls serialize per owner under ``_Slot.lock``; no cross-process directory lock or
+cross-caller commit-order promise is provided for unserialized concurrent writers sharing one directory.
+"""
 
 from __future__ import annotations
 
@@ -216,6 +220,9 @@ async def save_screenshot(directory: Path, shot: ScreenshotOutcome, *, keep: int
 
 
 async def _wait_and_rollback(job: asyncio.Future[Any], state: _SaveState, entry: _DirLockEntry) -> None:
-    with contextlib.suppress(BaseException):
+    with contextlib.suppress(asyncio.CancelledError, Exception):
         await asyncio.shield(job)
-    await asyncio.to_thread(_rollback_if_published, state, entry)
+    try:
+        await asyncio.to_thread(_rollback_if_published, state, entry)
+    except RuntimeError:
+        _rollback_if_published(state, entry)

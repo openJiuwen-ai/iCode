@@ -259,10 +259,10 @@ async def _observe(ctx: ToolContext, driver: p.ComputerDriver, request: p.Observ
     outcome = await driver.observe(request)
     if outcome.screenshot is None:
         return outcome, None, ""
-    session_dir = ctx.session_data_dir
-    directory = (session_dir if session_dir is not None else ctx.data_dir) / "screenshots"
     started = time.monotonic()
     try:
+        session_dir = ctx.session_data_dir
+        directory = (session_dir if session_dir is not None else ctx.data_dir) / "screenshots"
         saved = await save_screenshot(directory, outcome.screenshot, keep=registry.config.screenshot_keep)
     except OSError as exc:
         raise p.ComputerError("unavailable", f"Failed to save screenshot: {exc}") from exc

@@ -660,3 +660,28 @@ async def test_screenshot_clock_rollback_preserves_last_two_delivered_shots_acro
     assert delivered[3].is_file(), "4th delivered shot must survive"
     remaining = sorted(shot_dir.glob("cua-shot-*.png"))
     assert set(remaining) == {delivered[2], delivered[3]}
+
+
+async def test_wait_and_rollback_falls_back_inline_when_executor_shut_down(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the default executor is already shut down during rollback, pending entry and file still clean up."""
+    shot_dir = tmp_path / "rollback-executor-closed"
+    shot_dir.mkdir()
+    entry = screenshots_mod._dir_entry(shot_dir)
+    orphan = shot_dir / "cua-shot-00000000000000000001-abc123.png"
+    orphan.write_bytes(b"png")
+    state = screenshots_mod._SaveState()
+    state.published = orphan
+    entry.pending.add(orphan.name)
+
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(orphan)
+
+    async def _closed_executor(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr(screenshots_mod.asyncio, "to_thread", _closed_executor)
+    await screenshots_mod._wait_and_rollback(done, state, entry)
+    assert not orphan.exists()
+    assert orphan.name not in entry.pending

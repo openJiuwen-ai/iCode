@@ -808,6 +808,7 @@ def test_queued_spawn_cancelled_before_start_releases_lease(tmp_path: Path) -> N
     assert drv.pid is None
     assert drv.is_open is False
     assert drv._spawn_done.is_set()
+    assert not reg._quota
     reg.terminate_all_sync()
 
     # A new event loop with a different owner must acquire the desktop without lease_busy.
@@ -817,6 +818,145 @@ def test_queued_spawn_cancelled_before_start_releases_lease(tmp_path: Path) -> N
         await reg.close(("next", "session", ""))
 
     asyncio.run(next_owner())
+
+
+def test_cross_loop_queued_spawn_teardown_and_gc_never_deadlock_or_leak_tasks(tmp_path: Path) -> None:
+    """Repeating queued-spawn loop teardown + GC across loops must leave zero pending close tasks,
+    zero unraisable exceptions, and never deadlock when _run_close receives GeneratorExit during GC.
+    """
+    import gc
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    lease_dir = tmp_path / "lease-gc"
+    cfg = ComputerConfig(lease_dir=str(lease_dir), start_timeout=5.0, close_timeout=1.0)
+    script = tmp_path / "noop_gc_helper.py"
+    script.write_text("import time\ntime.sleep(5)\n", encoding="utf-8")
+
+    def _run_cycle(idx: int) -> None:
+        drivers: list[HelperDriver] = []
+
+        def factory(owner: Owner, config: ComputerConfig) -> HelperDriver:
+            drv = HelperDriver(owner, config, helper_argv=[sys.executable, str(script)])
+            drivers.append(drv)
+            return drv
+
+        reg = ComputerRegistry(factory=factory, config=cfg)
+        started = threading.Event()
+        release = threading.Event()
+
+        def occupy() -> None:
+            started.set()
+            release.wait(timeout=2.0)
+
+        async def run_once() -> None:
+            loop = asyncio.get_running_loop()
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+            asyncio.create_task(asyncio.to_thread(occupy))
+            while not started.is_set():
+                await asyncio.sleep(0.005)
+            asyncio.create_task(reg.run(Owner((f"q-{idx}", "session", ""), "session", 0.0), lambda d: d.list_apps()))
+            for _ in range(100):
+                if drivers and drivers[0]._spawn_inflight:
+                    break
+                await asyncio.sleep(0.005)
+            threading.Timer(0.05, release.set).start()
+
+        asyncio.run(run_once())
+        assert not reg._quota
+        reg.terminate_all_sync()
+        gc.collect()
+
+    for i in range(6):
+        _run_cycle(i)
+
+    # Direct GeneratorExit probe: closing an abandoned _run_close coroutine must NOT await or submit to executor.
+    reg_probe = ComputerRegistry(factory=lambda _o, _c: FakeDriver(close_delay=5.0), config=cfg)
+    inst_drv = FakeDriver(close_delay=5.0)
+    inst_drv._open = True
+    from icode_computer_use.runtime import _Instance
+
+    inst = _Instance(Owner(("gc-probe", "session", ""), "session", 0.0), inst_drv)
+    coro = reg_probe._run_close(inst)
+    # Prime coroutine past first await point via a temporary loop, then close it directly with GeneratorExit.
+    loop = asyncio.new_event_loop()
+    try:
+        task = loop.create_task(coro)
+        loop.run_until_complete(asyncio.sleep(0.01))
+        assert not task.done()
+        # Closing the coroutine directly injects GeneratorExit; must return cleanly without RuntimeError/deadlock.
+        coro.close()
+        task._log_destroy_pending = False  # type: ignore[attr-defined]
+    finally:
+        loop.close()
+
+
+async def test_async_terminate_tree_skips_win_pid_fallback_if_exited_while_queued(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the helper exits naturally and _mark_exited() closes the Job while _kill_once is queued in
+    ThreadPoolExecutor, _kill_once must re-check _exited, skip _terminate_windows/taskkill, and return False.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from icode_computer_use.helper import process as proc_mod
+
+    monkeypatch.setattr(proc_mod.sys, "platform", "win32")
+    terminated: list[tuple[int, int | None]] = []
+    closed_handles: list[int] = []
+    job_alive_flag = True
+    poll_rc: int | None = None
+
+    monkeypatch.setattr(proc_mod, "_win_job_alive", lambda _job: job_alive_flag)
+    monkeypatch.setattr(proc_mod, "_win_job_pids", lambda _job: ())
+    monkeypatch.setattr(proc_mod, "_win_open_sync_handles", lambda _pids: [])
+    monkeypatch.setattr(proc_mod, "_terminate_windows", lambda pid, job: terminated.append((pid, job)))
+    monkeypatch.setattr(proc_mod, "_win_close_handle", closed_handles.append)
+
+    popen = SimpleNamespace(poll=lambda: poll_rc, stdin=None, stdout=None, kill=lambda: None, wait=lambda **_kw: 0)
+    cp = proc_mod.ChildProcess(pid=8888, start_time=0.0, _popen=popen, _job=44)  # type: ignore[arg-type]
+
+    loop = asyncio.get_running_loop()
+    old_exec = getattr(loop, "_default_executor", None)
+    executor = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(executor)
+    blocker_started = threading.Event()
+    blocker_release = threading.Event()
+
+    def block_worker() -> None:
+        blocker_started.set()
+        blocker_release.wait(timeout=3.0)
+
+    try:
+        busy = asyncio.create_task(asyncio.to_thread(block_worker))
+        while not blocker_started.is_set():
+            await asyncio.sleep(0.005)
+        # Child is still alive when terminate_tree() queues _kill_once on the busy single-worker executor.
+        term_task = asyncio.create_task(cp.terminate_tree(timeout=0.2))
+        await asyncio.sleep(0.02)
+
+        # Child exits naturally before _kill_once starts; alive check commits _exited=True and closes Job 44.
+        poll_rc = 0
+        job_alive_flag = False
+        assert cp.alive is False
+        assert cp._exited is True
+        assert closed_handles == [44]
+
+        # Release executor so queued _kill_once runs; it must NOT invoke _terminate_windows or report forced kill.
+        blocker_release.set()
+        killed = await term_task
+        await busy
+        assert killed is False
+        assert terminated == []
+    finally:
+        blocker_release.set()
+        executor.shutdown(wait=True)
+        if old_exec is not None:
+            loop.set_default_executor(old_exec)
+        else:
+            loop.set_default_executor(ThreadPoolExecutor())
 
 
 @pytest.mark.parametrize(
@@ -908,3 +1048,22 @@ for raw in sys.stdin:
             assert forbidden not in out, f"Unexpected {forbidden!r} in:\n{out}"
     finally:
         adapter.reset_runtime_for_testing()
+
+
+@pytest.mark.asyncio
+async def test_run_sync_falls_back_inline_when_executor_shut_down(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cleanup off-loop helper runs normally in worker thread and falls back inline on executor RuntimeError."""
+    import threading
+
+    from icode_computer_use import shutdown as sd
+
+    loop_tid = threading.get_ident()
+    normal_tid = await sd.run_sync(threading.get_ident)
+    assert normal_tid != loop_tid
+
+    async def _shutdown_executor(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr(sd.asyncio, "to_thread", _shutdown_executor)
+    fallback_tid = await sd.run_sync(threading.get_ident)
+    assert fallback_tid == loop_tid

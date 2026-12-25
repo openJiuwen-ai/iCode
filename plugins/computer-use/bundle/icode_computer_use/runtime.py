@@ -4,7 +4,8 @@
 
 Physical desktop is a singleton: idle helpers can be reclaimed while active/closing helpers fail fast
 with ``lease_busy``. Non-terminal states are deadline-bounded independently of ``CancelledError``;
-quota and ``DesktopLease`` release only after confirmed exit and worker cleanup.
+quota and ``DesktopLease`` release only after confirmed exit and worker cleanup. Scope: one live
+event loop per host process (cross-loop switch only after prior loop close; closed-executor cleanup is best-effort).
 """
 
 from __future__ import annotations
@@ -35,11 +36,6 @@ _CALLER_CANCEL_GRACE_SECONDS = 1.0
 _RELEASE_INPUTS_TIMEOUT_SECONDS = 1.5
 
 
-def _consume_task_exception(task: asyncio.Future[Any]) -> None:
-    if not task.cancelled():
-        task.exception()
-
-
 class _DeadlineExceeded(Exception):
     """Internal signal that a driver coroutine did not settle within its registry deadline."""
 
@@ -52,13 +48,6 @@ def _default_driver_factory(owner: Owner, config: ComputerConfig) -> p.ComputerD
 
 def _limit(seconds: float) -> float | None:
     return seconds if seconds > 0 else None
-
-
-def _running_loop() -> asyncio.AbstractEventLoop | None:
-    try:
-        return asyncio.get_running_loop()
-    except RuntimeError:
-        return None
 
 
 @dataclass(eq=False)
@@ -255,12 +244,10 @@ class ComputerRegistry:
         instances = set(self._quota) | {slot.current for slot in self._slots.values() if slot.current is not None}
         for slot in self._slots.values():
             self._cancel_idle(slot)
+        loop_closed = self._loop is None or self._loop.is_closed()
         survivors: set[_Instance] = set()
         for inst in instances:
-            for task in (*inst.pending_tasks, inst.reap_task):
-                if task is not None and not task.done():
-                    with contextlib.suppress(RuntimeError):
-                        task.cancel()
+            sd.cancel_tasks(*inst.pending_tasks, inst.reap_task, inst.close_task, loop_closed=loop_closed)
             inst.pending_tasks.clear()
             inst.reap_task = inst.close_task = None
             if self._terminate(inst):
@@ -288,15 +275,7 @@ class ComputerRegistry:
 
     @staticmethod
     def _terminate(inst: _Instance) -> bool:
-        try:
-            inst.driver.terminate_sync()
-        except Exception:
-            logger.exception("terminate_sync failed for CUA helper %s", inst.owner.key)
-            return False
-        if inst.driver.is_open:
-            logger.error("terminate_sync returned for CUA helper %s but driver still reports open", inst.owner.key)
-            return False
-        return True
+        return sd.terminate_driver(inst.driver, inst.owner.key, logger)
 
     @staticmethod
     def _usable(inst: _Instance) -> bool:
@@ -308,7 +287,7 @@ class ComputerRegistry:
         limit = _limit(seconds)
         task = asyncio.ensure_future(coro)
         inst.pending_tasks.add(task)
-        task.add_done_callback(_consume_task_exception)
+        task.add_done_callback(sd.consume_task_exception)
         task.add_done_callback(inst.pending_tasks.discard)
         try:
             done, _ = await asyncio.wait({task}, timeout=limit)
@@ -325,7 +304,7 @@ class ComputerRegistry:
                 raise p.ComputerError("unavailable", "Desktop helper closed while the call was in flight.") from None
             task.cancel()
             if not task.done():
-                with contextlib.suppress(BaseException):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
                     await asyncio.wait({task}, timeout=_CALLER_CANCEL_GRACE_SECONDS)
             if not task.done() and slot is not None:
                 logger.warning(
@@ -421,19 +400,37 @@ class ComputerRegistry:
             )
         except _DeadlineExceeded as exc:
             logger.warning("Desktop helper for %s did not start within %gs", owner.key, self.config.start_timeout)
-            self._begin_close(slot, inst)
+            self._retire_or_close(slot, inst)
             raise p.ComputerError(
                 "timeout", f"Desktop helper did not start within {self.config.start_timeout:g}s."
             ) from exc
+        except GeneratorExit:
+            raise
         except BaseException:
-            self._begin_close(slot, inst)
+            self._retire_or_close(slot, inst)
             raise
         if inst.state != "STARTING" or slot.current is not inst or not inst.driver.is_connected:
-            self._begin_close(slot, inst)
+            self._retire_or_close(slot, inst)
             raise p.ComputerError("not_found", "Desktop helper closed during startup.")
         inst.state = "READY"
         inst.ever_ready = True
         return inst
+
+    def _retire_or_close(self, slot: _Slot, inst: _Instance) -> None:
+        """Retire an already-closed unstarted instance synchronously so loop teardown never leaks a close task."""
+        if not inst.ever_ready and not inst.driver.is_open:
+            inst.state = "CLOSED"
+            if slot.current is inst:
+                self._cancel_idle(slot)
+                slot.current = None
+                self._maybe_drop_slot(inst.owner.key, slot)
+            self._quota.discard(inst)
+            if not self._quota and self._lease is not None:
+                self._lease.release()
+            with contextlib.suppress(Exception):
+                inst.driver.finalize_exit()
+            return
+        self._begin_close(slot, inst)
 
     def _settle(self, slot: _Slot, inst: _Instance) -> bool:
         """Commit helper reuse and publication of its interaction IDs together."""
@@ -449,7 +446,7 @@ class ComputerRegistry:
     def _on_disconnect(self, inst: _Instance) -> None:
         if inst.state == "CLOSED":
             return
-        if self._loop is None or self._loop is not _running_loop():
+        if self._loop is None or self._loop is not sd.running_loop():
             logger.error("CUA driver for %s reported disconnect off the registry event loop", inst.owner.key)
             raise RuntimeError("on_disconnect must be called on the computer registry's event loop thread.")
         self._begin_close(self._slots.get(inst.owner.key), inst)
@@ -469,7 +466,7 @@ class ComputerRegistry:
             self._maybe_drop_slot(inst.owner.key, slot)
         if inst.close_task is None or inst.close_task.done():
             inst.close_task = loop.create_task(self._run_close(inst))
-            inst.close_task.add_done_callback(_consume_task_exception)
+            inst.close_task.add_done_callback(sd.consume_task_exception)
         return inst.close_task
 
     async def _run_close(self, inst: _Instance) -> CloseOutcome:
@@ -487,10 +484,13 @@ class ComputerRegistry:
             reason = f"timed out after {self.config.close_timeout:g}s"
         except Exception as exc:  # noqa: BLE001
             reason = repr(exc)
+        except GeneratorExit:
+            # Never await or submit to ThreadPoolExecutor during coroutine GC destruction.
+            raise
         except BaseException as exc:
             logger.warning("Graceful close of CUA helper %s interrupted (%r); killing it", inst.owner.key, exc)
             try:
-                if await asyncio.to_thread(self._terminate, inst):
+                if await sd.run_sync(self._terminate, inst):
                     await self._finish(inst)
             finally:
                 if inst.state != "CLOSED":
@@ -504,7 +504,7 @@ class ComputerRegistry:
             return out
 
         logger.warning("Graceful close of CUA helper %s failed (%s); killing it", inst.owner.key, reason)
-        if await asyncio.to_thread(self._terminate, inst):
+        if await sd.run_sync(self._terminate, inst):
             forced = reason if inst.driver.peek_shutdown().forced else None
             out = CloseOutcome.snapshot(inst.driver, finished=True, error=cleanup_error, forced_reason=forced)
             await self._finish(inst, out)
@@ -522,7 +522,7 @@ class ComputerRegistry:
         """Background reaper so a CLOSING instance that later exits (or finishes late-spawn reap) releases the lease."""
         if inst.state == "CLOSED" or (inst.reap_task is not None and not inst.reap_task.done()):
             return
-        loop = _running_loop()
+        loop = sd.running_loop()
         if loop is None or loop.is_closed():
             return
 
@@ -540,12 +540,12 @@ class ComputerRegistry:
                     inst.reap_task = None
 
         inst.reap_task = loop.create_task(_watch())
-        inst.reap_task.add_done_callback(_consume_task_exception)
+        inst.reap_task.add_done_callback(sd.consume_task_exception)
 
     async def _finish(self, inst: _Instance, out: CloseOutcome | None = None) -> None:
         # Exit may race close()/terminate_sync() after their last alive check.
         try:
-            await asyncio.to_thread(inst.driver.finalize_exit)
+            await sd.run_sync(inst.driver.finalize_exit)
         except asyncio.CancelledError:
             self._arm_exit_watcher(inst)
             raise

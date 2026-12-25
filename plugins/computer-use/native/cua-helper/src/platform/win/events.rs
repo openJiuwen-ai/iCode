@@ -1,6 +1,10 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 //! PID-scoped WinEvents delivered on the owning worker. Callbacks only record hints.
+//!
+//! Scope boundary: opt-in, default-off best-effort optimization (`ICODE_CUA_LOCAL_REFRESH`).
+//! Providers may omit WinEvents; any unrecognized, structural, focus, selection, or child-item
+//! event fails closed to a full UIA walk. Verified checks never rely on local refresh.
 
 use std::cell::RefCell;
 use std::collections::HashSet;

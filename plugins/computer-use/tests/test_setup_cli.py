@@ -1070,3 +1070,29 @@ def test_build_expected_failures_leave_install_intact(
     assert setup_cli.main(["--build", "--source-dir", str(tmp_path), "--install-dir", str(tmp_path)]) == 1
     assert ("cannot launch" if failure == "cargo" else "exceeded") in capsys.readouterr().err
     assert installed.read_bytes() == b"old"
+
+
+def test_install_from_distinguishes_local_permission_error_and_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    install_dir = tmp_path / "bin"
+    missing = tmp_path / "does-not-exist"
+    assert setup_cli.main(["--install-from", str(missing), "--install-dir", str(install_dir), "--no-probe"]) == 2
+    assert "Local helper file not found" in capsys.readouterr().err
+
+    assert setup_cli.main(["--install-from", str(tmp_path), "--install-dir", str(install_dir), "--no-probe"]) == 2
+    assert "Local helper file not found" in capsys.readouterr().err
+
+    unreadable = tmp_path / "helper.exe"
+    unreadable.write_bytes(b"bin")
+    real_open = builtins.open
+
+    def deny_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(file) == unreadable.resolve():
+            raise PermissionError("access denied on source")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", deny_open)
+    rc = setup_cli.main(["--install-from", str(unreadable), "--install-dir", str(install_dir), "--no-probe"])
+    assert rc == 1
+    assert "access denied on source" in capsys.readouterr().err

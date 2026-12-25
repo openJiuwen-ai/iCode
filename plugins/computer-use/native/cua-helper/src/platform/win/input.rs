@@ -1,5 +1,12 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+//! Windows HID input dispatch, held-input tracking, and human-takeover detection.
+//!
+//! Scope boundary: takeover detection uses `GetLastInputInfo` plus a 12 px cursor delta
+//! (no global low-level `WH_MOUSE_LL`/`WH_KEYBOARD_LL` hook). Sub-threshold micro-movements
+//! (`<= 12 px` without a tick change), third-party synthetic input ticks, and post-final-HID
+//! readback ticks in the same focused control are explicit Win32 physical limits.
+
 use super::{before_input, mark_uncertain};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;

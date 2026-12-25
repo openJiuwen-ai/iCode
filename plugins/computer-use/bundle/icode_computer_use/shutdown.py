@@ -5,7 +5,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+import contextlib
+import inspect
+import logging
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -40,6 +43,53 @@ def record_takeover(takeovers: dict[Any, str | None], key: Any, invocation_id: s
 
 def first_cleanup_error(outcomes: Sequence[CloseOutcome]) -> ComputerError | None:
     return next((out.cleanup_error for out in outcomes if out.cleanup_error is not None), None)
+
+
+def consume_task_exception(task: asyncio.Future[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+def running_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+def cancel_tasks(*tasks: asyncio.Future[Any] | None, loop_closed: bool = False) -> None:
+    for task in tasks:
+        if task is None or task.done():
+            continue
+        if loop_closed:
+            if isinstance(task, asyncio.Task):
+                coro = task.get_coro()
+                if inspect.iscoroutine(coro):
+                    with contextlib.suppress(BaseException):
+                        coro.close()
+        else:
+            with contextlib.suppress(RuntimeError):
+                task.cancel()
+
+
+async def run_sync[T](fn: Callable[..., T], *args: Any) -> T:
+    """Run blocking cleanup off-loop, falling back inline if the default executor is shut down."""
+    try:
+        return await asyncio.to_thread(fn, *args)
+    except RuntimeError:
+        return fn(*args)
+
+
+def terminate_driver(driver: ComputerDriver, owner_key: Any, log: logging.Logger) -> bool:
+    try:
+        driver.terminate_sync()
+    except Exception:
+        log.exception("terminate_sync failed for CUA helper %s", owner_key)
+        return False
+    if driver.is_open:
+        log.error("terminate_sync returned for CUA helper %s but driver still reports open", owner_key)
+        return False
+    return True
 
 
 def attach_cleanup_failure(result: Any, note: str) -> Any:
@@ -191,7 +241,4 @@ async def wait_for_close(task: asyncio.Task[None], driver: ComputerDriver) -> No
             raise
         if driver.is_open:
             raise ComputerError("unavailable", "Desktop helper termination is still pending.") from None
-        try:
-            await asyncio.to_thread(driver.finalize_exit)
-        except RuntimeError:
-            driver.finalize_exit()
+        await run_sync(driver.finalize_exit)

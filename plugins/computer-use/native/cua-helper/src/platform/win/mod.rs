@@ -937,6 +937,8 @@ impl PlatformBackend {
                 gate,
             )?;
             if params.action == "close" {
+                // Fire-and-observe boundary: WM_CLOSE is asynchronous (tray/save-dialog/slow exit);
+                // wait briefly then return the live window list rather than guessing app exit semantics.
                 sleep_cancellable(80, cancel);
             }
         }
@@ -3140,6 +3142,65 @@ mod tests {
             backend.view.refs.is_empty(),
             "failed wait must invalidate prior UI refs"
         );
+    }
+
+    #[test]
+    fn same_window_sampling_limits_survive_invalidation_while_refs_clear_and_other_windows_reset() {
+        let _guard = TEST_BACKEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut backend = PlatformBackend::new().expect("init backend");
+        let root = backend.uia.root_element();
+        let custom = uia::SampleLimits {
+            depth: 20,
+            elements: 220,
+        };
+        let mut entries = Vec::with_capacity(180);
+        for i in 1..=180 {
+            entries.push((
+                crate::protocol::UiElement {
+                    ref_id: String::new(),
+                    role: "text".into(),
+                    name: format!("Item {i}"),
+                    window_id: "w:100:2a:17".into(),
+                    ..Default::default()
+                },
+                uia::StoredRef {
+                    hwnd: HWND::default(),
+                    pid: 42,
+                    process_create_time: 17,
+                    element: root.clone(),
+                },
+            ));
+        }
+        let published = backend.view.publish(
+            uia::Sample {
+                entries,
+                truncated: 0,
+                limits: custom,
+            },
+            "w:100:2a:17",
+        );
+        assert_eq!(published.len(), 180);
+        assert_eq!(backend.view.refs.len(), 180);
+
+        // Invalidation (as performed at wait()/app()/failed screenshot entry) must clear all old refs
+        // and the active view window_id, while preserving custom limits for the same window.
+        backend.invalidate_observation();
+        assert!(backend.view.refs.is_empty());
+        assert!(backend.view.window_id().is_empty());
+
+        let same_win = backend.view.limits_for("w:100:2a:17");
+        assert_eq!(same_win.depth, 20);
+        assert_eq!(same_win.elements, 220);
+        assert!(same_win.elements >= 180);
+        let same_win_upper = backend.view.limits_for("W:100:2A:17");
+        assert_eq!(same_win_upper.depth, 20);
+        assert_eq!(same_win_upper.elements, 220);
+
+        // A different window falls back to default sampling limits.
+        let other_win = backend.view.limits_for("w:200:99:18");
+        let defaults = uia::SampleLimits::default();
+        assert_eq!(other_win.depth, defaults.depth);
+        assert_eq!(other_win.elements, defaults.elements);
     }
 
     #[test]

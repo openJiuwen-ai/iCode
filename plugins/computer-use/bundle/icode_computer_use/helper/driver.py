@@ -4,6 +4,8 @@
 
 Closing rejects requests but never hides a live process or owned spawn. Reap late children
 before releasing the lease. Join the reader before closing stdout to avoid Windows deadlocks.
+Scope: internal single-start, registry-owned handle (not a reusable client; standalone calls after
+prior exit or concurrent ``terminate_sync()``/``close()`` interleaving are outside v1 interactive guarantees).
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ from ..shutdown import shutdown_error, unconfirmed, wait_for_close
 from . import _win32
 from . import _wire as w
 from ._wire import MAX_SCREENSHOT_BYTES
-from .process import ChildProcess, discover_helper, spawn_helper
+from .process import ChildProcess, resolve_helper_argv, spawn_helper
 
 logger = logging.getLogger(__name__)
 
@@ -99,18 +101,6 @@ class HelperDriver:
     def peek_shutdown_error(self) -> ComputerError | None:
         return shutdown_error(self.peek_shutdown())
 
-    def _resolve_argv(self) -> list[str]:
-        if self._helper_argv is not None:
-            return list(self._helper_argv)
-        binary = discover_helper(self._config.helper_path)
-        if binary is None:
-            raise ComputerError(
-                "unavailable",
-                "Native CUA helper binary ('icode-cua-helper') not found. Run 'icode-cua-setup --build', "
-                "'icode-cua-setup --install-from <path-or-https-url> --sha256 <hex>', or set ICODE_CUA_HELPER.",
-            )
-        return [str(binary)]
-
     def _abort_unstarted_spawn_locked(self) -> asyncio.Task[ChildProcess] | None:
         """Clear queued-but-unstarted spawn state under ``_proc_lock``; return task to cancel."""
         if not self._spawn_inflight or self._spawn_started:
@@ -169,12 +159,14 @@ class HelperDriver:
         self._loop = asyncio.get_running_loop()
         self._on_disconnect = on_disconnect
         try:
-            argv = self._resolve_argv()
+            argv = resolve_helper_argv(self._helper_argv, self._config.helper_path)
             self._log_dir = Path(tempfile.mkdtemp(prefix="icode-cua-helper-"))
             log_path = self._log_dir / "helper.stderr.log"
             spawn_task: asyncio.Task[ChildProcess] = asyncio.ensure_future(
                 asyncio.to_thread(self._spawn_owned_sync, argv, log_path)
             )
+        except GeneratorExit:
+            raise
         except BaseException:
             with self._proc_lock:
                 self._closing = True
@@ -204,10 +196,12 @@ class HelperDriver:
             self._capabilities = w.parse_capabilities(hello)
             logger.debug("CUA protocol=%s capabilities=%s", hello.get("protocol_version", "legacy"), self._capabilities)
             self._publish(hello)
+        except GeneratorExit:
+            raise
         except BaseException:
             with self._proc_lock:
                 self._closing = True
-            with contextlib.suppress(BaseException):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 # Never lose cancellation or original startup error; late-spawn reaper stays armed.
                 await self.close()
             raise
@@ -485,6 +479,7 @@ class HelperDriver:
                         self._reader_thread = None
 
     async def close(self) -> None:
+        """Idempotently shut down the helper; returns silently if it had already exited before close()."""
         with self._proc_lock:
             task = self._close_task
         if task is None or (task.done() and self.is_open):
@@ -513,7 +508,7 @@ class HelperDriver:
 
         if spawn_task is not None:
             if not spawn_task.done():
-                with contextlib.suppress(BaseException):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
                     await asyncio.wait_for(asyncio.shield(spawn_task), timeout=5.0)
             if spawn_task.done():
                 self._spawn_task = None

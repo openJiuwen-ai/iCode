@@ -8,6 +8,8 @@ Security invariants:
 - Handshake probe (``hello`` + ``version`` + ``permission_ok`` + ``shutdown`` + exit code 0) runs on the
   staging binary BEFORE atomic ``os.replace()``, so a broken binary never overwrites a working install.
 - Remote ``--install-from`` requires ``https://`` (including across redirects) and ``--sha256``.
+- Scope: single-user local setup utility (not a concurrent package manager; callers must close active
+  helper processes before replacing or uninstalling locked Windows executables).
 """
 
 from __future__ import annotations
@@ -178,9 +180,9 @@ def _run_handshake(binary: Path, *, timeout: float = 5.0) -> tuple[int, str, str
         _kill_probe_tree(proc)
         worker.join(timeout=0.5)
         stderr_thread.join(timeout=0.5)
-        pipes: list[Any] = [proc.stdin]
+        pipes: list[Any] = []
         if not worker.is_alive():
-            pipes.append(proc.stdout)
+            pipes.extend((proc.stdin, proc.stdout))
         if not stderr_thread.is_alive():
             pipes.append(proc.stderr)
         for pipe in pipes:
@@ -334,11 +336,12 @@ def _cmd_check(configured_path: str) -> int:
         print(f"FAIL: Found helper at {helper}, but probe failed: {detail}", file=sys.stderr)
         return 1
     try:
+        resolved = helper.resolve()
         with helper.open("rb") as binary:
             digest = hashlib.file_digest(binary, "sha256").hexdigest()
     except OSError as exc:
         return _file_op_error("read", helper, exc)
-    print(f"OK: {helper.resolve()} (source={source}, {detail}, sha256={digest})")
+    print(f"OK: {resolved} (source={source}, {detail}, sha256={digest})")
     return 0
 
 
@@ -466,13 +469,19 @@ def _cmd_install_from(source: str, expected_sha256: str, install_dir: Path, *, s
             print(f"FAIL: Download error: {exc}", file=sys.stderr)
             return 1
     else:
-        local_path = Path(source).expanduser().resolve()
-        if not local_path.is_file():
-            print(f"FAIL: Local helper file not found: {local_path}", file=sys.stderr)
-            return 2
         try:
+            local_path = Path(source).expanduser().resolve()
+            if local_path.is_dir():
+                print(f"FAIL: Local helper file not found: {local_path}", file=sys.stderr)
+                return 2
             with open(local_path, "rb") as src:
+                if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+                    print(f"FAIL: Local helper path is not a regular file: {local_path}", file=sys.stderr)
+                    return 2
                 staged, actual = _stage_stream_and_hash(src, install_dir)
+        except FileNotFoundError, IsADirectoryError:
+            print(f"FAIL: Local helper file not found: {source}", file=sys.stderr)
+            return 2
         except (OSError, ValueError) as exc:
             print(f"FAIL: Failed reading local helper file: {exc}", file=sys.stderr)
             return 1
