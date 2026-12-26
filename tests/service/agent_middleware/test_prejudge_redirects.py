@@ -91,15 +91,54 @@ async def test_literal_child_command_label(monkeypatch, caplog, mode, position, 
 
 
 @pytest.mark.parametrize("prefix", ["bash ./build.sh", "env LC_ALL=C grep -q ready"])
-@pytest.mark.parametrize("name", ["notes#1.txt", "docs/guide.md#setup", "release#1"])
+@pytest.mark.parametrize(
+    ("redirect", "name"),
+    [
+        ("2>err", "notes#1.txt"),
+        ("2>err", "docs/guide.md#setup"),
+        ("2>err", "release#1"),
+        ("2>err", "v1.2~rc1"),
+        ("<<'EOF'", "notes#1.txt"),
+        ("2>err <<'EOF'", "notes#1.txt"),
+        ("<<'EOF' 2>err", "notes#1.txt"),
+        ("<<'EOF'", "v1.2~rc1"),
+    ],
+)
 @pytest.mark.parametrize("quote", ["", '"'])
 @pytest.mark.parametrize("comment", ["", " # comment"])
-async def test_hash_inside_redirect_argument(monkeypatch, caplog, mode, prefix, name, quote, comment):
-    command = f"{prefix} 2>err {quote}{name}{quote}{comment}"
+async def test_literal_redirect_argument(monkeypatch, caplog, mode, prefix, redirect, name, quote, comment):
+    header = f"{prefix} {redirect} {quote}{name}{quote}"
+    command = header + comment + ("\nhello\nEOF" if "<<" in redirect else "")
     await _assert_auto(monkeypatch, caplog, mode, command)
     (node,) = analyze(command).executable_nodes
     assert node.argv == (*prefix.split(), name)
-    assert node.source_span == (0, len(command) - len(comment))
+    assert node.source_span == (0, len(header))
+
+
+@pytest.mark.parametrize("prefix", ["bash ./build.sh", "env LC_ALL=C grep -q ready"])
+@pytest.mark.parametrize("target", ["build#1.log", "build~1.log"])
+@pytest.mark.parametrize("quote", ["", '"'])
+@pytest.mark.parametrize("comment", ["", " # comment"])
+async def test_literal_redirect_target(monkeypatch, caplog, mode, prefix, target, quote, comment):
+    command = f"{prefix} 2>{quote}{target}{quote} build.log{comment}"
+    await _assert_auto(monkeypatch, caplog, mode, command)
+    (node,) = analyze(command).executable_nodes
+    assert node.argv == (*prefix.split(), "build.log")
+
+
+@pytest.mark.parametrize("redirect", ["2>err", "<<'EOF'"])
+async def test_comment_is_not_a_redirect_argument(monkeypatch, caplog, mode, redirect):
+    command = f"bash ./build.sh {redirect} # notes#1.txt" + ("\nhello\nEOF" if "<<" in redirect else "")
+    await _assert_auto(monkeypatch, caplog, mode, command)
+    (node,) = analyze(command).executable_nodes
+    assert node.argv == ("bash", "./build.sh")
+
+
+@pytest.mark.parametrize("command", ["echo notes#1.txt", "echo v1.2~rc1"])
+async def test_redirect_literals_do_not_extend_allow_rules(monkeypatch, caplog, mode, command):
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, True, command, "echo", "clear", clear_reason="dynamic_word"
+    )
 
 
 @pytest.mark.parametrize("header", ["<<'EOF'", ">log <<'EOF'", "<<'EOF' >log"])
@@ -133,6 +172,15 @@ async def test_other_env_programs(monkeypatch, caplog, mode, program, position):
         "! command grep -q ready >$log build.log",
         "command grep -q 2>err ready <<EOF\nready\nEOF",
         "bash ./build.sh 2>err notes#*",
+        "bash ./build.sh 2>err ~/file",
+        "bash ./build.sh 2>err ~+/file",
+        "bash ./build.sh 2>err name=~/file",
+        "bash ./build.sh 2>err PATH=/bin:~/bin",
+        "bash ./build.sh 2>~/log build.log",
+        "bash ./build.sh 2>build#*.log build.log",
+        'bash ./build.sh 2>build#"$tag".log build.log',
+        "bash ./build.sh <<'EOF' ~/file\nhello\nEOF",
+        "bash ./build.sh <<'EOF' notes#*.txt\nhello\nEOF",
         "! env LC_ALL=C grep -q ready >$log build.log",
         "env LC_ALL=C grep -q 2>err ready <<EOF\nready\nEOF",
         "bash ./build.sh <<'EOF'word --release\nhello\nEOF",
