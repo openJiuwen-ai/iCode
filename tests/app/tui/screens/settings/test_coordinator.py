@@ -233,6 +233,18 @@ async def test_baseline_interval_updates_the_running_handle_and_persists(monkeyp
     assert h.reloads == 0
 
 
+async def test_prompt_shortcut_direct_send_updates_the_running_handle_and_persists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = _Harness(monkeypatch)
+    await h.install_engine()
+    h.coordinator.apply_live("ui.prompt_shortcuts.direct_send", True)
+    assert h.handle.settings.prompt_shortcuts_direct_send is True
+    await h.close_and_settle()
+    assert h.recorder.calls == [({"ui.prompt_shortcuts.direct_send": True}, ())]
+    assert h.reloads == 0
+
+
 async def test_written_values_project_until_the_live_settings_catch_up(monkeypatch: pytest.MonkeyPatch) -> None:
     h = _Harness(monkeypatch)
     assert h.coordinator.projected_value(_RELOAD_KEY) is True

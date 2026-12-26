@@ -23,6 +23,7 @@ PROMPT_MESSAGE_IDS: frozenset[str | tuple[str, str]] = frozenset(
         "tui.prompt_shortcuts.loading_tab",
         "tui.prompt_shortcuts.invalid_references",
         "tui.prompt_shortcuts.missing_tools",
+        "tui.prompt_card.target_changed",
         "tui.prompt_card.title",
         "tui.prompt_shortcuts.hint.argument",
         "tui.prompt_shortcuts.hint.arguments",

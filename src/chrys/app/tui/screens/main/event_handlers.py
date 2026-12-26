@@ -38,7 +38,7 @@ from chrys.app.tui.screens.main.ports import (
 from chrys.app.tui.screens.main.runtime_info import RegistryRuntimeInfoProvider, enabled_hook_count
 from chrys.app.tui.screens.main.session_title import QUESTION_MARK, RETRY_MARK, AttentionMark
 from chrys.app.tui.screens.main.settings_coordinator import SETTINGS_TITLE
-from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState
+from chrys.app.tui.screens.main.state import DirectSubmit, MainScreenServices, MainScreenState
 from chrys.app.tui.support.gc_freeze import (
     GcAbsorbReason,
     GcAbsorbRequested,
@@ -1173,10 +1173,15 @@ class BackendEventHandler:
         pending = self._state.run.pending_retry_note
         if pending is not None and pending[0] == note_id:
             self._state.run.pending_retry_note = None
+            note = pending[1]
             if opening_id is None:
-                self._view.restore_input_draft(pending[1])
+                if isinstance(note, DirectSubmit):
+                    if note.restore is not None:
+                        note.restore(note.effective)
+                else:
+                    self._view.restore_input_draft(note)
             else:
-                text = pending[1].sent_text()
+                text = (note.effective if isinstance(note, DirectSubmit) else note).sent_text()
                 self._ui().set_terminal_title_for_user_message(text)
                 self._view.add_input_history(text, session_id=self._ui().chat_session_id() or None)
         self._ui().apply_retry_started(note_id, opening_id)
@@ -2332,7 +2337,7 @@ class BackendEventHandler:
                 return
             if event.code == _WORKING_DIR_MISSING_CODE:
                 # The draft goes back first; the folder prompt never writes to it.
-                restored = self._restore_pending_submit_text() is not None
+                restored = self._restore_pending_submit_text()
                 self._callbacks.prompt_missing_working_dir("submit" if restored else "turn_end")
                 s.debug("Error", f"[{event.code}] {full_msg[:60]}")
                 return
@@ -2386,16 +2391,12 @@ class BackendEventHandler:
         s.debug("Error", f"[{event.code}] {full_msg[:60]}")
 
     def _restore_pending_submit_text(self) -> InputRestore | None:
-        """Restore the draft the input widget cleared on submit, whole (fields, prompt-shortcut owner), once.
-
-        None when nothing was written: the composer holds the user's own draft,
-        or the submit's draft went back already.
-        """
-        draft = self._state.submit.take_draft_for(
-            lambda: (self._services.session_generation(), self._state.workspace.current_cwd)
-        )
+        submit = self._state.submit
+        draft = submit.take_draft_for(lambda: (self._services.session_generation(), self._state.workspace.current_cwd))
         if draft is None:
             return None
+        if submit.direct is not None and submit.direct.restore is not None and isinstance(draft, ChatDraft):
+            return submit.direct.restore(draft)
         return self._ui().restore_input_text(draft)
 
     def _restore_inline_refusal_draft(self) -> None:
@@ -2411,9 +2412,13 @@ class BackendEventHandler:
         claimed = self._state.submit.draft
         draft = claimed if claimed is not None else ChatDraft(self.pending_user_submit_text)
         converted = _with_image_paths(draft, Path(self._state.workspace.current_cwd))
-        show_path_action = converted != draft
-        restore = self._restore_pending_submit_text()
+        direct = self._state.submit.direct
 
+        restore = self._restore_pending_submit_text()
+        if direct is not None and restore is None:
+            self.notify(message, title=_WARNING_TITLE.bind(), severity="error")
+            return
+        show_path_action = converted != draft
         from chrys.app.tui.screens.dialogs.vision_unsupported import (
             USE_IMAGE_PATHS_RESULT,
             VISION_UNSUPPORTED_TITLE,
@@ -2429,7 +2434,11 @@ class BackendEventHandler:
             locale_controller=self._locale_controller,
         )
 
+        revision = direct.revision() if direct is not None else None
+
         def on_dismiss(result: object) -> None:
+            if direct is not None and (direct.revision() != revision or not direct.valid()):
+                return
             # Only the prompt this handler restored may be rewritten in place;
             # a draft the user typed instead is theirs, dialog or no dialog.
             if result == USE_IMAGE_PATHS_RESULT:

@@ -97,7 +97,7 @@
 
 ## 快捷指令
 
-快捷指令是保存为 Markdown 文件的提示词，放在 `~/.chrys/shortcuts`（Windows：`%APPDATA%\chrys\shortcuts`）或工作目录的 `.chrys/shortcuts` 中。输入 `/` 后它们会显示在“快捷指令”分组中；选中一项，或输入 `/名称 参数` 后按 **Tab** 或 **Enter**，提示词会填入输入栏供编辑后发送。详见[编写和使用快捷指令](../guides/extensions/shortcuts.md)。
+快捷指令是保存为 Markdown 文件的提示词，放在 `~/.chrys/shortcuts`（Windows：`%APPDATA%\chrys\shortcuts`）或工作目录的 `.chrys/shortcuts` 中。输入 `/` 后它们会显示在“快捷指令”分组中。默认情况下，选中一项或输入 `/名称 参数` 后按 **Tab** 或 **Enter**，提示词会填入输入栏供编辑后发送。在 **设置 → 安全管控 → 快捷指令** 开启 **直接发送** 后，完整输入免填或参数齐全的快捷指令名并按 **Enter**（未用方向键选候选）会直接发送：`` !`命令` `` 会立即执行且不经工具审批（含工作目录和工作区快捷指令），当前会话的智能体或模型切换也会无预览生效；从候选列表选择、按 **Tab** 或缺少参数仍会先展开。详见[编写和使用快捷指令](../guides/extensions/shortcuts.md)。
 
 直接输入名称时，匹配优先级为：内置命令 > Skill > 快捷指令。
 

@@ -1224,6 +1224,25 @@ def test_unexecuted_suggestion_keeps_input_and_runs_nothing(entry: str, busy: bo
     assert flow.handler._view.suggestions_active is False
 
 
+@pytest.mark.parametrize("state", ["transition", "missing"])
+def test_stale_subcommand_does_not_report_a_running_command(state: str) -> None:
+    flow = _SuggestionExecution()
+    flow.screen.state.run.agent_running = True
+    flow.screen.input_bar.value = "/consume sub"
+    flow.handler._suggestion_mode = "subcommands"
+    if state == "transition":
+        claim = flow.screen.state.session.try_claim_transition()
+        assert claim is not None
+        with claim:
+            flow.handler._active_command = flow.command
+            flow.handler.on_suggestion_selected("subcommands", "sub", execute=True)
+    else:
+        flow.handler.on_suggestion_selected("subcommands", "sub", execute=True)
+    assert flow.handler.suggestion_mode is None
+    assert flow.screen.input_bar.value == "/consume sub"
+    assert not flow.screen.notifications and not flow.actions
+
+
 def test_exact_subcommand_without_matching_draft_does_not_consume_or_run() -> None:
     flow = _SuggestionExecution()
     flow.handler._suggestion_mode = "subcommands"

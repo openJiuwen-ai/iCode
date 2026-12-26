@@ -378,3 +378,15 @@ def test_a_model_running_now_is_measured_against_what_the_target_agent_would_run
     assert screen.visible.model is not None
     assert screen.visible.model.current == "Model B"
     assert controller.pending_switch(screen.composer) == PendingSwitch(agent="QA", model_profile="model-a")
+
+
+def test_ambiguous_profile_id_and_name_or_route_never_use_lower_match() -> None:
+    a = Option(label="A", value="fast", model_id="alpha")
+    b = Option(label="fast", value="b", model_id="beta")
+    lower = Option(label="Other", value="other", model_id="fast", provider="mock")
+    assert match_model("fast", (a, b, lower)) is None
+    assert match_model("fast", (a, lower)) == a
+    literal = Option(label="Literal", value="literal", model_id="mock/fast")
+    duplicate = replace(lower, value="duplicate")
+    assert match_model("mock/fast", (lower, duplicate, literal)) is None
+    assert match_model("mock/fast", (literal,)) == literal

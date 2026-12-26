@@ -27,6 +27,7 @@ from chrys.service.approval.policy import ApprovalMode
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from chrys.app.tui.screens.main.ports import InputRestore
     from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
     from chrys.foundation.config.settings_store import SettingsHandle
     from chrys.foundation.events.bus import EventBus
@@ -173,7 +174,7 @@ class RunState:
     # stops. Backend handlers clear ``agent_running`` before the screen sees
     # the stop, so that flag cannot tell the screen a run just ended.
     turn_end_check_pending: bool = False
-    pending_retry_note: tuple[str, ChatDraft] | None = field(default=None, repr=False)
+    pending_retry_note: tuple[str, ChatDraft | DirectSubmit] | None = field(default=None, repr=False)
     """One reserved retry note, retained until the backend echoes its client id."""
 
     @property
@@ -342,6 +343,17 @@ class WorkspaceMarkerState:
 type SubmitKind = Literal["turn", "injection", "retry"]
 
 
+@dataclass(frozen=True, slots=True)
+class DirectSubmit:
+    """A prepared shortcut. Injections keep the expansion locked and have no restore edit."""
+
+    effective: ChatDraft
+    valid: Callable[[], bool]
+    target_changed: Callable[[bool], None]
+    revision: Callable[[], int]
+    restore: Callable[[ChatDraft], InputRestore | None] | None
+
+
 @dataclass
 class SubmitCoordinator:
     """State for a user submit while backend validation is in progress."""
@@ -360,6 +372,8 @@ class SubmitCoordinator:
     # None for a submit of plain text. Either goes back at most once
     # (:meth:`take_draft_for`) when the submit does not go out.
     draft: ChatDraft | None = field(default=None, repr=False)
+    direct: DirectSubmit | None = None
+    target_changed: bool = False
     returned: bool = False
     # The id the message can be withdrawn by while the engine admits it
     # (``UserInjectCancel``); a queued injection or a message carrying a prompt shortcut.
@@ -436,6 +450,8 @@ class SubmitCoordinator:
         self.kind = "turn"
         self.publisher = None
         self.draft = None
+        self.direct = None
+        self.target_changed = False
         self.returned = False
         self.message_id = None
         self.withdrawn = False

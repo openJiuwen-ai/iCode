@@ -53,6 +53,7 @@ from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionList
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events import types as ev
 from chrys.foundation.events.bus import EventBus
+from chrys.foundation.models.plugins import BindingRef, ComponentRef, ConsumerPath, ManagedComponentPin
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.platform import get_platform
@@ -519,6 +520,42 @@ def write_shortcut(name: str, text: str) -> Path:
     return path
 
 
+def write_project_shortcut(name: str, text: str) -> Path:
+    path = Path.cwd() / ".chrys" / "shortcuts" / f"{name}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def set_input_unavailable(bar: InputBar, availability: str) -> None:
+    if availability == "locked":
+        bar.locked = True
+    elif availability == "retry_pending":
+        bar.retry_pending = True
+    else:
+        bar.display = False
+
+
+def install_managed_shortcut(main: MainScreen, name: str) -> None:
+    """Give the loaded shortcut *name* a managed plugin pin, as a plugin-provided shortcut has."""
+    shortcuts = main._suggestions._shortcuts()
+    assert shortcuts is not None
+    pin = ManagedComponentPin(
+        "user",
+        "user",
+        ComponentRef("acme/docs", "local", f"shortcut/{name}"),
+        BindingRef("user", ConsumerPath(f"discovery:acme/docs:shortcut/{name}")),
+        "v1",
+        "a" * 64,
+        "gr_example",
+        1,
+        "generation",
+    )
+    main._suggestions._prompt_shortcuts = tuple(
+        replace(shortcut, plugin_pin=pin) if shortcut.name == name else shortcut for shortcut in shortcuts
+    )
+
+
 def loaded_shortcut_path(name: str) -> str:
     """The shortcut's path as the loader returns it, which is what a message's ``PromptShortcutRef`` names."""
     loaded = load_prompt_shortcuts(**prompt_shortcut_folders(str(Path.cwd())))
@@ -583,6 +620,40 @@ async def pick_shortcut(session: Session, name: str) -> None:
     )
 
 
+async def clear_composer(session: Session) -> None:
+    session.bar.focus_input()
+    session.chat.select_all()
+    await session.pilot.press("backspace")
+    await wait_for(lambda: session.chat.text == "", pilot=session.pilot, description="composer cleared")
+
+
+async def highlight_shortcut(session: Session, name: str, *, query: str | None = None) -> None:
+    pilot, main = session.pilot, session.main
+    suggestions = main.query_one(SuggestionList)
+    await type_text(pilot, f"/{name}" if query is None else query)
+    await wait_for(
+        lambda: suggestions_open(main) and _shortcut_row(main, name) is not None,
+        pilot=pilot,
+        description=f"/{name} listed",
+    )
+    await wait_for(
+        lambda: main._suggestions._prompt_shortcuts_loading is None,
+        pilot=pilot,
+        description="shortcut refresh settled",
+    )
+    target = _shortcut_row(main, name)
+    assert target is not None, f"/{name} missing after refresh"
+    for _ in _suggestion_rows(main):
+        if suggestions._highlighted == target:
+            break
+        await pilot.press("down")
+    await wait_for(
+        lambda: suggestions._highlighted == _shortcut_row(main, name),
+        pilot=pilot,
+        description=f"/{name} highlighted",
+    )
+
+
 async def expand_shortcut(session: Session, name: str) -> ChatDraft:
     """Expand the shortcut *name* into the draft and return the draft, the list closed."""
     await pick_shortcut(session, name)
@@ -595,6 +666,20 @@ async def expand_shortcut(session: Session, name: str) -> ChatDraft:
 
 def shortcut_messages(session: Session) -> list[ev.UserMessage]:
     return [message for message in session.seen.of(ev.UserMessage) if message.prompt_shortcut is not None]
+
+
+async def await_injection_admitted(session: Session, *, after: int) -> ev.UserMessage:
+    """Wait past publication and host preparation before releasing a held model response."""
+    await session.bus.subscribe(ev.UserInjectResult, session.seen)
+    await wait_for(
+        lambda: len(session.seen.of(ev.UserMessage)) == after + 1 and not session.main._state.submit.active,
+        pilot=session.pilot,
+        timeout=ENGINE_TURN_TIMEOUT,
+        description="injection admission finished",
+    )
+    injected = session.seen.of(ev.UserMessage)[after]
+    assert injected.started_turn is False and injected.injection_id
+    return injected
 
 
 async def await_commands_running(session: Session) -> tuple[ev.UserMessage, Any]:
@@ -1136,20 +1221,49 @@ async def test_a_draft_whose_load_started_after_its_keypress_comes_back(
         await wait_ready(session)
 
 
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("choice", ["open", "closed", "selected"])
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_a_draft_with_work_stays_while_the_agent_loads(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direct: bool, choice: str
 ) -> None:
     """Held at the startup load's first event, before the load's modal opens: the agent is loading."""
     write_shortcut("zzstatus", "Status: !`echo clean > ran.txt`")
     async with running_session(agent_engine, tmp_path, monkeypatch, hold_startup_load=True) as session:
+        if direct:
+            session.engine.settings_handle.override(prompt_shortcuts_direct_send=True)
         pilot = session.pilot
         startup = session.holds[0]
         await wait_for(startup.entered.is_set, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="agent loading")
         assert session.bar.agent_loading
         session.bar.focus_input()
         await wait_for(lambda: session.chat.has_focus, pilot=pilot, description="chat input focused")
-        draft = await expand_shortcut(session, "zzstatus")
+        await type_text(pilot, "/zzstatus")
+        await wait_for(
+            lambda: session.main._suggestions._prompt_shortcuts_loading is None,
+            pilot=pilot,
+            description="shortcuts loaded",
+        )
+        if choice == "closed":
+            session.main._suggestions.dismiss_suggestions()
+        elif choice == "selected":
+            await pilot.press("down")
+        assert suggestions_open(session.main) is (choice != "closed")
+        popup = session.main.query_one(SuggestionList)
+        assert popup.chosen_value == ("/zzstatus" if choice == "selected" else None)
+        before = session.bar.draft()
+        await pilot.press("enter")
+        assert session.bar.draft() == before
+        assert not session.seen.of(ev.UserMessage)
+        assert not session.seen.of(ev.PromptCommandsRunning)
+        assert not Path("ran.txt").exists()
+        await pilot.press("tab")
+        await wait_for(
+            lambda: session.chat.text.startswith("Status:"), pilot=pilot, description="safe preview during load"
+        )
+        await wait_for(lambda: not suggestions_open(session.main), pilot=pilot, description="preview list closed")
+        draft = session.bar.draft()
+        assert draft.owner is not None
 
         await pilot.press("enter")
 
@@ -1354,9 +1468,11 @@ async def test_local_shortcut_route_stays_text_in_continuations(
             await send_plain(session, "hello")
             await wait_for(answer.entered.is_set, pilot=session.pilot, description="turn running")
 
+        before = len(session.seen.of(ev.UserMessage))
         await expand_shortcut(session, "zzexample")
         await session.pilot.press("enter")
         if not retry:
+            injected = await await_injection_admitted(session, after=before)
             answer.release()
         await wait_for(
             lambda: (
@@ -1369,6 +1485,13 @@ async def test_local_shortcut_route_stays_text_in_continuations(
         )
         assert not any(error.code == "plugin_route_unavailable" for error in session.seen.of(ev.Error))
         assert text in session.model.last_user_text()
+
+        if not retry:
+            await turn_finished(session)
+            assert any(
+                result.injection_id == injected.injection_id and result.consumed is True
+                for result in session.seen.of(ev.UserInjectResult)
+            )
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)

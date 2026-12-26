@@ -9,6 +9,7 @@ owner from it: one draft, one owner.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -16,6 +17,7 @@ from typing import TYPE_CHECKING
 from chrys.foundation.text.draft_references import (
     EMPTY_REFERENCES,
     DraftReferences,
+    ReferenceLabel,
     expand_references,
     iter_reference_labels,
     reference_replacement,
@@ -24,6 +26,22 @@ from chrys.foundation.text.slash import parse_slash_draft
 
 if TYPE_CHECKING:
     from chrys.foundation.models.plugins import ManagedComponentPin
+    from chrys.foundation.text.slash import SlashDraft
+
+
+_NON_LF_LINE_BREAKS = re.compile(r"[\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+
+
+def written_text(text: str, newline: str = "\n") -> str:
+    """Replacement *text* as Textual's document stores it, normalized to its newline."""
+    if not text:
+        return ""
+    if newline == "\n" and not _NON_LF_LINE_BREAKS.search(text):
+        return text
+    lines = text.splitlines()
+    if text.endswith(("\r\n", "\n", "\r")):
+        lines.append("")
+    return newline.join(lines)
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +70,25 @@ class ShortcutIntent:
 
 type PromptField = tuple[int, int]
 """``[start, end)`` code-point span of an unfilled prompt-shortcut placeholder in the draft."""
+
+
+@dataclass(frozen=True, slots=True)
+class CommandSource:
+    """One normalized reading of a draft as a possible command or slash name.
+
+    ``text`` starts after any leading whitespace of the draft, so a normal
+    draft keeps its trailing whitespace in ``slash`` (``/name `` is not a bare
+    token). ``slash`` is parsed from it with every blank run folded, so its
+    argument starts are offsets into ``text``. ``source_start`` maps ``text``
+    back to :attr:`ChatDraft.text`, or is ``None`` when the reading comes from
+    a folded paste. In that case ``materialized`` holds the new coordinates
+    of any live labels among the arguments.
+    """
+
+    text: str
+    source_start: int | None
+    slash: SlashDraft | None
+    materialized: ChatDraft | None = None
 
 
 def shift_prompt_fields(fields: Sequence[PromptField], start: int, end: int, inserted: int) -> tuple[PromptField, ...]:
@@ -107,26 +144,48 @@ class ChatDraft:
         """The text this draft sends: stripped, its labels expanded (``expand_references``)."""
         return expand_references(self.text.strip(), self.references, offset=len(self.text) - len(self.text.lstrip()))
 
-    def command_source(self) -> tuple[str, int | None]:
-        """The command text a submit reads and its start in this draft, when it still has one.
+    def command_source(self) -> CommandSource:
+        """The command text a submit reads, its start in this draft, and its parsed slash reading.
 
         A draft that starts with ``/`` is read as written, so a label among a
         shortcut's arguments stays one argument; the source start is its left
         trim in :attr:`text`. One that starts with a label is read as it sends:
         a long paste folds by its size, so a command it holds is the command
-        that goes out, but its sent text is already materialized and has no
-        source span in this draft. A managed expansion is always message text.
+        that goes out. Keep independent quotes as labels so the expanded
+        shortcut can check them against its shell commands. A managed
+        expansion is always message text.
         """
         if self.is_managed_shortcut:
-            return "", None
-        text = self.text.strip()
-        if parse_slash_draft(text) is not None or not self.references or not text.startswith("["):
-            return text, len(self.text) - len(self.text.lstrip())
-        return self.sent_text(), None
+            return CommandSource("", None, None)
+        source_start = len(self.text) - len(self.text.lstrip())
+        text = self.text[source_start:]
+        stripped = text.strip()
+        if parse_slash_draft(stripped) is not None or not self.references or not stripped.startswith("["):
+            return CommandSource(text, source_start, parse_slash_draft(text))
+        labels = iter_reference_labels(stripped, self.references, offset=source_start)
+        if labels and labels[0].start == 0 and labels[0].reference.kind == "paste":
+            for index, label in enumerate(labels):
+                if label.reference.kind != "quote":
+                    continue
+                # Expand through the command prefix only. A literal label
+                # spelling inside a paste must never acquire an identity.
+                prefix = expand_references(stripped[: label.start], self.references, offset=source_start).lstrip()
+                # Keep the same line boundary as the quote's send form.
+                if prefix and not prefix.endswith("\n"):
+                    prefix += "\n"
+                sent = prefix + stripped[label.start :]
+                shift = len(prefix) - label.start
+                spans = tuple(
+                    ReferenceLabel(item.reference, item.start + shift, item.end + shift) for item in labels[index:]
+                )
+                materialized = ChatDraft(sent, references=self.references.at(spans))
+                return CommandSource(sent, None, parse_slash_draft(sent), materialized)
+        sent = self.sent_text().strip()
+        return CommandSource(sent, None, parse_slash_draft(sent))
 
     def command_text(self) -> str:
         """The text a submit reads a ``/command`` from: the one rule for routing and the send button."""
-        return self.command_source()[0]
+        return self.command_source().text.strip()
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,6 +264,7 @@ def expand_draft(draft: ChatDraft, position: int) -> ExpandedDraft:
 
 __all__ = [
     "ChatDraft",
+    "CommandSource",
     "ExpandedDraft",
     "ExpandedReference",
     "PromptField",
