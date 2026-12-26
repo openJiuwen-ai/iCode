@@ -584,7 +584,7 @@ _WINDOWS_PARTITION_USER_PATH_PS = (
     "} "
     "$entries += $buf; "
     "foreach ($entry in $entries) { "
-    "$e = $entry.Trim(); "
+    "$e = $entry.Trim([char]32); "
     "if ($e.Length -ge 2 -and $e.StartsWith('\"') -and $e.EndsWith('\"')) { "
     "$e = $e.Substring(1, $e.Length - 2) "
     "} "
