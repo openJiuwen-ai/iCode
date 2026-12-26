@@ -89,7 +89,7 @@ async def test_mounting_the_dialog_writes_nothing_and_focuses_a_control() -> Non
         assert ports.notification_ports.saved == []
         assert isinstance(dialog.focused, Select)
         rows = dialog.rows()
-        assert len(rows) == row_count() == (42 if sys.platform in {"darwin", "linux"} else 41)
+        assert len(rows) == row_count() == (43 if sys.platform in {"darwin", "linux"} else 42)
         assert all(row.spec.key != "trajectory.verify_commands" for row in rows)
         assert dialog.query_one(TabbedContent).active == pane_id(GENERAL_TAB_ID)
 
@@ -343,6 +343,52 @@ async def test_dangerous_bool_confirms_when_enabling_and_reverts_when_declined()
         await pilot.pause()
         assert len(ports.confirms) == 2
         assert ports.persisted[-1] == {"log.raw_http_capture": False}
+
+
+async def test_prompt_shortcut_direct_send_confirms_when_enabling_and_applies_live() -> None:
+    ports = StubPorts()
+    ports.confirm_answer = False
+    app = Host()
+    async with app.run_test(size=(100, 40)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="safety")
+        await pilot.pause()
+        row = _rows(dialog)["ui.prompt_shortcuts.direct_send"]
+        checkbox = row.query_one(Checkbox)
+        assert checkbox.value is False
+        assert str(checkbox.label) == "Send directly"
+        assert _hint(row) == (
+            "When you type an exact ready shortcut name, Enter sends without previewing; "
+            "choosing from suggestions, Tab, or missing arguments still previews. "
+            "!`command` runs immediately without tool approval (including working-directory/workspace shortcuts "
+            "and arguments/pastes), and agent/model switches apply right away."
+        )
+
+        checkbox.value = True
+        await pilot.pause()
+        assert len(ports.confirms) == 1
+        confirm = format_message(ports.confirms[0])
+        assert "without previewing" in confirm
+        assert "Any !`command` shell commands" in confirm
+        assert "Working-directory and workspace shortcuts load without a separate trust toggle" in confirm
+        assert "arguments, or pasted text) run immediately without tool approval" in confirm
+        assert "Prompt hooks still check input before commands run" in confirm
+        assert "tool approval still applies to the model's own tool calls" in confirm
+        assert ports.live == []
+        assert ports.persisted == []
+        assert checkbox.value is False
+
+        ports.confirm_answer = True
+        checkbox.value = True
+        await pilot.pause()
+        assert len(ports.confirms) == 2
+        assert ports.live == [("ui.prompt_shortcuts.direct_send", True)]
+        assert ports.persisted == []
+
+        # Turning it back off is never a dangerous transition.
+        checkbox.value = False
+        await pilot.pause()
+        assert len(ports.confirms) == 2
+        assert ports.live[-1] == ("ui.prompt_shortcuts.direct_send", False)
 
 
 @pytest.mark.parametrize(

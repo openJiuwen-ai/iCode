@@ -2179,6 +2179,12 @@ msgstr ""
 msgid "settings.ui.locale.label"
 msgstr ""
 
+#. English: Send directly
+#. chrys-meta={"fingerprint":"132920a585872a3c8acc2b98f2d58fd089132b66d3fd4d612b0d8e9034f2e71b","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.ui.prompt_shortcuts.direct_send.label"
+msgstr ""
+
 #. English: Theme
 #. chrys-meta={"fingerprint":"49d55fbf7777cdaa91c6617170df2667a0ff527402e1e40134fa8897ce704da7","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
@@ -12455,6 +12461,13 @@ msgstr ""
 msgid "tui.prompt_card.remove"
 msgstr ""
 
+#. English: The shortcut's agent or model changed or is unavailable, so this
+#. shortcut was not sent. Check and try again.
+#. chrys-meta={"fingerprint":"fd21a8910bba670130e650d4e9856d361ef11c7bbcc25396d7631f62ccb5554f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.prompt_card.target_changed"
+msgstr ""
+
 #. English: Prompt shortcut
 #. chrys-meta={"fingerprint":"c8656f0ed5ab920c024c257ed3314e5744912a82454cc00baf63e7262f63c632","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/prompt_card.py
@@ -13767,6 +13780,19 @@ msgstr ""
 msgid "tui.settings.confirm.otel_sensitive_data"
 msgstr ""
 
+#. English: Typing an exact, ready shortcut name and pressing Enter will send
+#. immediately without previewing (choosing a suggestion or pressing Tab still
+#. previews). Working-directory and workspace shortcuts load without a separate
+#. trust toggle. Any !`command` shell commands (including from those shortcuts,
+#. arguments, or pasted text) run immediately without tool approval, and
+#. session agent or model switches apply immediately. Prompt hooks still check
+#. input before commands run, and tool approval still applies to the model's
+#. own tool calls. Continue?
+#. chrys-meta={"fingerprint":"1517942fe2c982e88b5a1e3e68bd088eb6526af109b7143ff3cfe073984840fa","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/rows.py
+msgid "tui.settings.confirm.prompt_shortcuts_direct_send"
+msgstr ""
+
 #. English: Logs prompts, output, and credentials in URLs/headers/bodies in
 #. plain text to <session>/llm_raw_http.jsonl. Continue?
 #. chrys-meta={"fingerprint":"93d138c1dbd30a6d89a0d2e7d76eeacacf1453d442a54816c7b5b1d195f109a2","multiline":false,"placeholders":[]}
@@ -14128,6 +14154,16 @@ msgstr ""
 msgid "tui.settings.hint.ui.locale"
 msgstr ""
 
+#. English: When you type an exact ready shortcut name, Enter sends without
+#. previewing; choosing from suggestions, Tab, or missing arguments still
+#. previews. !`command` runs immediately without tool approval (including
+#. working-directory/workspace shortcuts and arguments/pastes), and agent/model
+#. switches apply right away.
+#. chrys-meta={"fingerprint":"ed2f379c67112863a80c60ce0ee65d9e833d602983a63c47fcfad21403e2c327","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.hint.ui.prompt_shortcuts.direct_send"
+msgstr ""
+
 #. English: Preview themes with F9.
 #. chrys-meta={"fingerprint":"91693c5ea2c35832f9e6e5413eee0c8032ef9aafca815d58e7d558818a9bd169","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
@@ -14465,6 +14501,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"5f9613eca6168e7455a54ba84c1cbfdd774ed97b6c19c46acdd6adb568569d90","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.section.notifications"
+msgstr ""
+
+#. English: Prompt shortcuts
+#. chrys-meta={"fingerprint":"e42b5a105027ac8a210a098574b218a5dc99b06f0e487b6934d9483b084ff3be","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.section.prompt_shortcuts"
 msgstr ""
 
 #. English: Rollback
@@ -15487,6 +15529,13 @@ msgstr[1] ""
 #. chrys-meta={"fingerprint":"7c1d12cfaf8cfed1ef6d803d28bc395976157fab230ff809a410bcf0a8a6d663","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/suggestions.py
 msgid "tui.suggestions.prompt_shortcuts"
+msgstr ""
+
+#. English: The selected suggestion is no longer available after refresh, so no
+#. action was taken. Choose again from the list.
+#. chrys-meta={"fingerprint":"9d15ba9a666950624af62da832e4060cfd30f24522b7b52ed61d9cee4a3db91c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/suggestions.py
+msgid "tui.suggestions.selection_gone"
 msgstr ""
 
 #. English: shadowed by /{name}

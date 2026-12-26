@@ -97,7 +97,7 @@ Notation:
 
 ## Prompt shortcuts
 
-Prompt shortcuts are Markdown prompts stored in `~/.chrys/shortcuts` (Windows: `%APPDATA%\chrys\shortcuts`) or `.chrys/shortcuts` in the working directory. Typing `/` lists them under "Prompt Shortcuts"; selecting one, or typing `/name arguments` and pressing **Tab** or **Enter**, fills the prompt into the input field for editing before you send it. See [Write and use shortcuts](../guides/extensions/shortcuts.md).
+Prompt shortcuts are Markdown prompts stored in `~/.chrys/shortcuts` (Windows: `%APPDATA%\chrys\shortcuts`) or `.chrys/shortcuts` in the working directory. Typing `/` lists them under "Prompt Shortcuts". By default, selecting one or typing `/name arguments` and pressing **Tab** or **Enter** fills the prompt into the input field for editing before you send it. When **Send directly** is enabled under **Settings → Safety → Prompt shortcuts**, typing the exact name of a ready shortcut and pressing **Enter** (without navigating suggestions) sends it directly: `` !`command` `` runs immediately without tool approval (including working-directory and workspace shortcuts) and session agent or model switches apply without previewing, while selecting from suggestions, **Tab**, and missing arguments still expand first. See [Write and use shortcuts](../guides/extensions/shortcuts.md).
 
 When you type a name directly, resolution order is: built-in commands > skills > prompt shortcuts.
 

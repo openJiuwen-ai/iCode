@@ -291,6 +291,9 @@ class SettingsCoordinator:
         elif key == "ui.approval.defer_while_judging":
             self._queue.schedule({key: bool(value)})
             self._callbacks.apply_approval_defer_while_judging(bool(value))
+        elif key == "ui.prompt_shortcuts.direct_send":
+            self._queue.schedule({key: bool(value)})
+            self._settings_handle.override(prompt_shortcuts_direct_send=bool(value))
         elif key == "approval.allow_git_writes":
             self._queue.schedule({key: bool(value)})
             self._callbacks.apply_approval_allow_git_writes(bool(value))

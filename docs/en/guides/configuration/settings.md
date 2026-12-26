@@ -18,7 +18,7 @@ Open **Settings** while the agent is idle in any of these ways:
 | --- | --- | --- |
 | General | `general` | Appearance, input, and updates |
 | Models & Agents | `models` | Default agent, auto memory, model roles, and request retries |
-| Safety | `safety` | Approval, working directory trust, credentials, diagnostics, and telemetry |
+| Safety | `safety` | Approval, working directory trust, prompt shortcuts, credentials, diagnostics, and telemetry |
 | Sessions | `sessions` | Session titles, storage, rollback snapshots, and backup cleanup |
 | Tools | `tools` | File search, images, web tools, ask-user, and file change notices |
 | Notifications | `notifications` | Notification toggles, delivery methods, and events |
@@ -116,6 +116,12 @@ These user-level switches control what iCode loads from a working directory (all
 | Load working directory settings | Loads allowed overrides from `.chrys/settings.yaml` in the working directory (see [Working-directory settings](../../reference/settings.md#working-directory-settings)). | On close |
 | Load working directory hooks | Loads hooks from `.chrys/hooks` without affecting user-level hooks (see [Configure and write hooks](../extensions/hooks.md)). | On close |
 | Load working directory skills | Loads skills from `.agents/skills` in the working directory and workspace reference folders (requires the agent's matching option to be on; see [Install and use skills](../extensions/skills.md)). | On close |
+
+#### Prompt shortcuts
+
+| Setting | Effect and notes | Takes effect |
+| --- | --- | --- |
+| Send directly | Off by default (user setting only). In the TUI, pressing **Enter** on an exact typed, ready shortcut sends without previewing: `` !`command` `` runs immediately without tool approval (including working-directory/workspace shortcuts, which have no separate trust toggle, and arguments or pasted text), and session agent/model switches apply right away. Choosing a suggestion, **Tab**, and missing arguments still expand (see [Write and use shortcuts](../extensions/shortcuts.md)). | Immediately |
 
 #### Credentials
 

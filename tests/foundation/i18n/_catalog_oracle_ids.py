@@ -1091,6 +1091,7 @@ _message_ids: set[str | tuple[str, str]] = {
         "tui.suggestions.prompt_history_title_shown_matches",
         "tui.suggestions.prompt_history_title_shown_matches#plural",
     ),
+    "tui.suggestions.selection_gone",
     "tui.suggestions.shadowed",
     "tui.suggestions.system_commands",
     "tui.task_summary.duration",

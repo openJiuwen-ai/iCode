@@ -19,8 +19,8 @@ from functools import partial
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from chrys.app.tui.screens.main.ports import InputFlowView, InputSubmission, StartWorker
-from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState, SubmitKind
+from chrys.app.tui.screens.main.ports import InputFlowView, InputRestore, InputSubmission, StartWorker
+from chrys.app.tui.screens.main.state import DirectSubmit, MainScreenServices, MainScreenState, SubmitKind
 from chrys.app.tui.support.gc_freeze import GcAbsorbReason, GcAbsorbRequested
 from chrys.app.tui.widgets.chat.replay import contents_text
 from chrys.app.tui.widgets.chrome.input_bar import INPUT_CONTINUE
@@ -124,6 +124,52 @@ class InputFlowController:
     def _bus(self) -> EventBus:
         return self._services.bus
 
+    def submit_direct(
+        self,
+        effective: ChatDraft,
+        expand: Callable[[ChatDraft], None],
+        *,
+        valid: Callable[[], bool],
+        target_changed: Callable[[bool], None],
+        revision: Callable[[], int],
+        leave: Callable[[], Callable[[ChatDraft], InputRestore | None]],
+        text: str,
+        retry: bool,
+    ) -> None:
+        """Claim synchronously, before the composer gives up its original draft."""
+        if self._state.submit.active or self._state.pending_injection.active:
+            self._view.flash_submit_still_sending()
+            return
+        if retry:
+            event = self._begin_retry(text, effective)
+            if event is None:
+                return
+            publish = partial(self._publish_retry, event)
+        elif self._state.run.agent_running:
+            expand(effective)
+            queued = self._begin_injection(text, effective)
+            if queued is None:
+                return
+            publish = partial(self._publish_queued_injection, text, queued)
+        else:
+            self._begin_claim(text, kind="turn", draft=effective)
+            publish = partial(self._send_claimed, text, effective)
+        # A running turn locks the expansion in place. Only a departed draft needs a return callback.
+        restore = leave() if self._state.submit.kind != "injection" else None
+        self._state.submit.direct = DirectSubmit(effective, valid, target_changed, revision, restore)
+        self._start_worker(publish)
+
+    def _still_valid(self, *, followup: bool = False) -> bool:
+        direct = self._state.submit.direct
+        if direct is None:
+            return True
+        if self._state.transition_busy:
+            return False
+        if not direct.valid() or (followup and self._pending_switch(direct.effective) is not None):
+            self._state.submit.target_changed = True
+            return False
+        return True
+
     def submit_user_text(self, text: str, draft: ChatDraft | None = None) -> None:
         """Submit normal user text as a new turn or mid-run injection; *draft* is the composer's whole draft."""
         if self._state.pending_injection.active:
@@ -200,7 +246,13 @@ class InputFlowController:
         """Hand the claimed draft back whole, if no refusal handler took it already."""
         draft = self._state.submit.take_draft_for(self.place)
         if draft is not None:
-            self._view.restore_input_draft(draft)
+            direct = self._state.submit.direct
+            if direct is None or direct.restore is None or isinstance(draft, str):
+                self._view.restore_input_draft(draft)
+            else:
+                restored = direct.restore(draft)
+                if self._state.submit.target_changed:
+                    direct.target_changed(restored is not None)
 
     async def _finish_unrendered(self) -> None:
         """The submit opened no turn: stop deferring, show any error held back meanwhile as a notice, and apply a withdrawal."""
@@ -234,6 +286,9 @@ class InputFlowController:
             return
         if not self._claim_submit(text, kind="turn", draft=draft):
             return
+        await self._send_claimed(text, draft)
+
+    async def _send_claimed(self, text: str, draft: ChatDraft | None) -> None:
         submit = self._state.submit
         ref = _shortcut_ref(draft)
         if ref is not None and (ref.plugin_pin is not None or shell_commands(text)):
@@ -242,8 +297,10 @@ class InputFlowController:
         published = False
         blocked = False
         try:
+            if not self._still_valid() or (submit.direct is not None and self._state.run.agent_running):
+                return
             switch = self._pending_switch(draft) if draft is not None else None
-            if (switch is None or await self._switch_session(switch)) and not submit.withdrawn:
+            if (switch is None or await self._switch_session(switch)) and not submit.withdrawn and self._still_valid():
                 self._state.render_gate.begin()
                 published = True
                 blocked = await self._publish_submit(event)
@@ -286,7 +343,17 @@ class InputFlowController:
             return False
         if event.model_left_out:
             self._model_left_out()
-        return event.applied and self._services.session_generation() == generation
+        if not event.applied or self._services.session_generation() != generation:
+            return False
+        direct = self._state.submit.direct
+        if direct is None:
+            return True
+        # A later switch can supersede an applied one while its handlers are still running.
+        remaining = self._pending_switch(direct.effective)
+        if remaining is not None and (remaining.agent or not event.model_left_out):
+            self._state.submit.target_changed = True
+            return False
+        return True
 
     async def on_prompt_commands_running(self, event: PromptCommandsRunning) -> None:
         """The engine runs the commands of the message in flight: say so until they end."""
@@ -385,12 +452,21 @@ class InputFlowController:
         if submit.message_id != injection_id:
             return
         try:
-            if submit.withdrawn or self.place() != queued.place:
-                if self._state.pending_injection.matches(injection_id):
+            if submit.withdrawn or self.place() != queued.place or not self._still_valid(followup=True):
+                owned = self._state.pending_injection.matches(injection_id)
+                if owned:
                     self._state.pending_injection.clear()
                     self._view.unlock_input_keep_if_locked()
+                if submit.direct is not None and submit.target_changed:
+                    submit.direct.target_changed(
+                        owned and queued.owns_draft and submit.direct.revision() == queued.input.revision
+                    )
                 return
-            event = UserMessage(text=text, injection_id=injection_id, prompt_shortcut=_shortcut_ref(submit.draft))
+            event = UserMessage(
+                text=text,
+                injection_id=injection_id,
+                prompt_shortcut=_shortcut_ref(submit.direct.effective if submit.direct else submit.draft),
+            )
             if await self._publish_submit(event):
                 self._state.pending_injection.clear()
                 return
@@ -547,6 +623,10 @@ class InputFlowController:
         text = event.text
         try:
             try:
+                if not self._still_valid(followup=True):
+                    self._give_back_draft()
+                    await self._finish_unrendered()
+                    return
                 blocked = await self._publish_submit(event)
                 if blocked or event.accepted is False:
                     if not blocked and text:
@@ -554,7 +634,7 @@ class InputFlowController:
                     await self._finish_unrendered()
                     return
                 self._state.run.pending_retry_note = (
-                    (event.client_message_id, self._state.submit.draft or ChatDraft(text))
+                    (event.client_message_id, self._state.submit.direct or self._state.submit.draft or ChatDraft(text))
                     if event.client_message_id
                     else None
                 )

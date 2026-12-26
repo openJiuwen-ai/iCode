@@ -48,6 +48,17 @@ def test_layout_lists_each_key_once_and_tab_ids_are_unique() -> None:
     assert tab_by_id(NOTIFICATIONS_TAB_ID) is not None and tab_by_id(NOTIFICATIONS_TAB_ID).custom_pane is True
 
 
+def test_the_prompt_shortcut_direct_send_switch_sits_in_safety_after_workdir_trust() -> None:
+    safety = tab_by_id("safety")
+    assert safety is not None
+    sections = [(section.title.fallback, [row.key for row in section.rows]) for section in safety.sections]
+    trust_index = next(index for index, (title, _keys) in enumerate(sections) if title == "Working directory trust")
+    assert sections[trust_index + 1] == (
+        "Prompt shortcuts",
+        ["ui.prompt_shortcuts.direct_send"],
+    )
+
+
 def test_the_chat_display_preferences_sit_together_right_after_the_appearance_rows() -> None:
     general = tab_by_id(GENERAL_TAB_ID)
     tools = tab_by_id("tools")

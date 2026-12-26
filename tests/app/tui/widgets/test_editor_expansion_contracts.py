@@ -98,7 +98,7 @@ async def test_managed_command_example_with_quote_is_literal(managed_owner: Shor
         bar.set_draft(ChatDraft("Report !`echo ", owner=managed_owner))
         assert area.insert_reference("quote", "quoted")
         area.insert("`")
-        assert bar._confirm_no_quote_in_command(bar.draft())
+        assert bar.confirm_no_quote_in_command(bar.draft())
 
 
 @pytest.mark.asyncio

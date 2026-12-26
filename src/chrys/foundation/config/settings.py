@@ -764,6 +764,10 @@ _LABEL_UI_APPROVAL_DEFER_WHILE_JUDGING = msg(
     "settings.ui.approval.defer_while_judging.label",
     fallback="Show the approval dialog only when Auto-Review flags a call",
 )
+_LABEL_UI_PROMPT_SHORTCUTS_DIRECT_SEND = msg(
+    "settings.ui.prompt_shortcuts.direct_send.label",
+    fallback="Send directly",
+)
 _LABEL_APP_DEV_MODE = msg("settings.app.dev_mode.label", fallback="Developer mode")
 _LABEL_APP_UPDATE_CHECK = msg("settings.app.update_check.label", fallback="Check for updates")
 _LABEL_MUTATIONS_PARALLEL_IMPLICIT_TOOLS = msg(
@@ -1328,6 +1332,25 @@ class Settings:
             apply=Apply.LIVE,
             group="ui",
             kind=Kind.BOOL,
+        ),
+    )
+
+    # TUI only: a ready prompt shortcut on Enter goes straight to the message
+    # path without expanding into the composer first. Shortcuts with unfilled
+    # fields or a body that routes as another slash action keep previewing;
+    # commands and target switches go through the normal send path.
+    prompt_shortcuts_direct_send: bool = field(
+        default=False,
+        metadata=spec(
+            key="ui.prompt_shortcuts.direct_send",
+            label=_LABEL_UI_PROMPT_SHORTCUTS_DIRECT_SEND,
+            coerce=bool_coercer(),
+            apply=Apply.LIVE,
+            group="ui",
+            kind=Kind.BOOL,
+            workdir_merge=WorkdirMerge.DENY,
+            risk=Risk.DANGEROUS,
+            invalid_policy=InvalidPolicy.SAFE_DEFAULT,
         ),
     )
 

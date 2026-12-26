@@ -559,6 +559,17 @@ class MainScreenViewAdapter:
         if input_bar.draft_revision == submission.revision and input_bar.draft().same_identity(submission.draft):
             input_bar.unlock_and_clear()
 
+    def leave_direct_input(self) -> Callable[[ChatDraft], InputRestore | None]:
+        restore = self._screen.query_one(InputBar).leave_direct()
+
+        def return_expansion(draft: ChatDraft) -> InputRestore | None:
+            self._input_restore_generation += 1
+            if not restore(draft):
+                return None
+            return InputRestore(generation=self._input_restore_generation, text=draft.text)
+
+        return return_expansion
+
     def restore_input_draft(self, draft: str | ChatDraft) -> bool:
         """Hand *draft* back to an empty composer, whole (fields, owner); a draft already there wins."""
         return self._screen.query_one(InputBar).restore_draft(draft)

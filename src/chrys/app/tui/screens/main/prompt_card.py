@@ -5,9 +5,10 @@
 The draft belongs to its shortcut (its :class:`ShortcutIntent`, kept by the
 input bar with the draft's text and fields as one ``ChatDraft``) for as long
 as it is edited; an edit that empties it, or a whole new draft, ends that.
-Every ``!`command``` in such a draft runs when it is sent, and the card is
-shown whenever a send would run commands or switch, so what Enter will do is
-always on screen. What the card shows, and what a send switches, are both
+Every ``!`command``` in such a draft runs when it is sent, and while that
+draft is in the composer the card is shown whenever a send would run commands
+or switch, so what Enter will do is on screen. A ready shortcut sent directly
+by an Enter gesture may skip that draft-first preview. What the card shows, and what a send switches, are both
 worked out from the declaration against the session at that moment: the
 card shows only what differs. ✕, or the user picking an agent or model
 themselves, drops only the switch: the commands still run.
@@ -22,7 +23,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from chrys.app.tui.widgets.chrome.prompt_card import CardChoice, CardState
@@ -80,6 +81,34 @@ class PendingSwitch:
 
 
 @dataclass(frozen=True, slots=True)
+class DirectTarget:
+    """Explicit targets, including those already active when Enter was pressed."""
+
+    agent: str
+    model_profile: str
+    agent_id: str
+    # A successful switch changes the work remaining, not the intended destination.
+    switching: bool = field(compare=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedTarget:
+    """One consistent reading of an intent against the session now."""
+
+    agent: CardChoice | None
+    model: CardChoice | None
+    missing: bool
+    switch_agent: str
+    switch_model: str
+    bound_agent: AgentProfile | None
+    bound_model: str
+
+    @property
+    def switching(self) -> bool:
+        return bool(self.switch_agent or self.switch_model)
+
+
+@dataclass(frozen=True, slots=True)
 class PromptCardCallbacks:
     """Screen-owned reads and effects the card needs."""
 
@@ -122,8 +151,8 @@ def match_model(spec: str, options: Sequence[Option]) -> Option | None:
         matches = [option for option in options if option.label.casefold() == spec.casefold()]
         return matches[0] if len(matches) == 1 and is_managed_model_id(matches[0].value) else None
     named = [option for option in options if spec in {option.value, option.label}]
-    if len(named) == 1:
-        return named[0]
+    if named:
+        return named[0] if len(named) == 1 else None
     provider, slash, model = spec.partition("/")
     candidates = [option for option in options if slash and option.provider == provider and option.model_id == model]
     if not candidates:
@@ -204,16 +233,30 @@ class PromptCardController:
 
     def _view(self, intent: ShortcutIntent, text: str) -> CardState:
         """What the card says for *intent* and its draft *text*, measured against the session now."""
+        resolved = self._resolve(intent)
         commands = 0 if intent.plugin_pin is not None else len(shell_commands(text))
+        return CardState(name=intent.name, agent=resolved.agent, model=resolved.model, commands=commands)
+
+    def _resolve(self, intent: ShortcutIntent) -> _ResolvedTarget:
         if intent.switch_dropped:
-            return CardState(name=intent.name, commands=commands)
-        agent = self._agent_choice(intent.agent)
-        model = self._model_choice(intent.model, _target(agent))
-        return CardState(name=intent.name, agent=agent, model=model, commands=commands)
+            return _ResolvedTarget(None, None, False, "", "", None, "")
+        agent_choice, bound_agent, agent_missing = self._agent_target(intent.agent)
+        model_choice, bound_model, model_missing = self._model_target(intent.model, _target(agent_choice))
+        switch_agent = _target(agent_choice)
+        switch_model = model_choice.value if model_choice is not None and model_choice.value is not None else ""
+        return _ResolvedTarget(
+            agent_choice,
+            model_choice,
+            agent_missing or model_missing,
+            switch_agent,
+            switch_model,
+            bound_agent,
+            bound_model,
+        )
 
     # -- where the draft goes ----------------------------------------------
 
-    def route(self, draft: ChatDraft, *, continue_button: bool) -> ShortcutRoute:
+    def route(self, draft: ChatDraft, *, continue_button: bool, direct: DirectTarget | None = None) -> ShortcutRoute:
         """Where a submit gesture sends *draft*: as any text, now as a new message, or nowhere yet.
 
         A shortcut that requires authorization, commands, or a target switch
@@ -222,9 +265,9 @@ class PromptCardController:
         owner = draft.owner
         if owner is None:
             return "plain"
-        view = self._view(owner, draft.sent_text())
-        switching = any(choice is not None and choice.value is not None for choice in (view.agent, view.model))
-        if owner.plugin_pin is None and not switching and not view.commands:
+        switching = direct.switching if direct is not None else self._resolve(owner).switching
+        blocks_running = owner.plugin_pin is not None or bool(shell_commands(draft.sent_text()))
+        if not blocks_running and not switching:
             return "plain"
         if self._callbacks.agent_loading():
             # Nothing happens until the agent is ready; the draft stays where it is.
@@ -233,25 +276,32 @@ class PromptCardController:
             self._callbacks.notify(_CONTINUE_IS_A_NOTE.bind(), PROMPT_SHORTCUT_TITLE.bind(), "warning")
             return "keep"
         if self._callbacks.agent_running():
-            busy = _BUSY_NEW_TURN if owner.plugin_pin is not None or view.commands else _BUSY
+            busy = _BUSY_NEW_TURN if blocks_running or direct else _BUSY
             self._callbacks.notify(busy.bind(), PROMPT_SHORTCUT_TITLE.bind(), "warning")
             return "keep"
         return "send"
+
+    def target_of(self, draft: ChatDraft) -> DirectTarget | None:
+        """Resolve explicit targets, refusing a missing or ambiguous choice."""
+        if draft.owner is None:
+            return None
+        resolved = self._resolve(draft.owner)
+        if resolved.missing:
+            return None
+        agent = resolved.bound_agent
+        return DirectTarget(
+            agent.name if agent else "", resolved.bound_model, agent.id if agent else "", resolved.switching
+        )
 
     def pending_switch(self, draft: ChatDraft) -> PendingSwitch | None:
         """The switch *draft*'s send asks for, measured against the session now; None when there is none."""
         owner = draft.owner
         if owner is None or owner.switch_dropped:
             return None
-        agent = self._agent_choice(owner.agent)
-        agent_name = _target(agent)
-        # Measured against what runs on the agent the send runs on, which an agent switch may change.
-        # Whether that agent runs it at all is the engine's to say (``SessionOnlySwitch.model_left_out``).
-        model = self._model_choice(owner.model, agent_name)
-        model_id = model.value if model is not None and model.value is not None else ""
-        if not agent_name and not model_id:
+        resolved = self._resolve(owner)
+        if not resolved.switch_agent and not resolved.switch_model:
             return None
-        return PendingSwitch(agent=agent_name, model_profile=model_id)
+        return PendingSwitch(agent=resolved.switch_agent, model_profile=resolved.switch_model)
 
     def model_left_out(self) -> None:
         """Say that the engine left the card's model out: the agent runs a model of its own."""
@@ -259,29 +309,34 @@ class PromptCardController:
 
     # -- choices -----------------------------------------------------------
 
-    def _agent_choice(self, spec: str) -> CardChoice | None:
+    def _agent_target(self, spec: str) -> tuple[CardChoice | None, AgentProfile | None, bool]:
+        """The agent card choice, resolved profile and whether *spec* names none that exists."""
         if not spec:
-            return None
+            return None, None, False
         found = resolve_profile_selector(self._callbacks.agents(), spec)
         current_name, current = self._callbacks.current_agent()
-        if found is not None and found.name == current_name:
-            return None
         if found is None:
-            return CardChoice(value=None, label=spec, current=current)
-        return CardChoice(value=found.name, label=found.display_name or found.name, current=current)
+            return CardChoice(value=None, label=spec, current=current), None, True
+        if found.name == current_name:
+            return None, found, False
+        return CardChoice(value=found.name, label=found.display_name or found.name, current=current), found, False
 
-    def _model_choice(self, spec: str, agent: str) -> CardChoice | None:
-        """*spec* against what runs on *agent* (the current agent when empty) with no model switch."""
+    def _model_target(self, spec: str, agent: str) -> tuple[CardChoice | None, str, bool]:
+        """The model card choice, resolved profile id and whether *spec* names none that exists.
+
+        *spec* is measured against what runs on *agent* (the current agent
+        when empty) with no model switch.
+        """
         if not spec:
-            return None
+            return None, "", False
         options = list(self._callbacks.models())
         current_id, current_label = self._callbacks.current_model(agent)
         found = match_model(spec, options)
-        if found is not None and found.value == current_id:
-            return None
         if found is None:
-            return CardChoice(value=None, label=spec, current=current_label)
-        return CardChoice(value=found.value, label=found.label, current=current_label)
+            return CardChoice(value=None, label=spec, current=current_label), "", True
+        if found.value == current_id:
+            return None, found.value, False
+        return CardChoice(value=found.value, label=found.label, current=current_label), found.value, False
 
 
 def _target(agent: CardChoice | None) -> str:
@@ -291,6 +346,7 @@ def _target(agent: CardChoice | None) -> str:
 
 __all__ = [
     "PROMPT_SHORTCUT_TITLE",
+    "DirectTarget",
     "Option",
     "PendingSwitch",
     "PromptCardCallbacks",
