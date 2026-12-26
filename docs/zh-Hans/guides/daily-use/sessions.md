@@ -148,6 +148,13 @@
 
 说明：日期按本机时区计算，每周从周一开始；在提供商返回用量前中止的请求计入调用次数但不计 token；已删除的会话与外部 ACP 智能体不计入统计。
 
+也可在终端直接运行 `icode usage` 查看汇总或导出 JSON（无需打开 TUI）：
+
+```bash
+icode usage --range 30d --group model
+icode usage --since 2026-04-01 --until 2026-04-30 --json
+```
+
 ## 查看会话耗时
 
 按 **F12** 打开轨迹面板：

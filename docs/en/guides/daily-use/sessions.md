@@ -148,6 +148,13 @@ Run `/usage` to view totals across all sessions (switch tabs by clicking or pres
 
 Notes: Days follow your local time zone and weeks start on Monday. Requests that end before the provider reports usage count as calls without adding tokens. Deleted sessions and external ACP agents are excluded.
 
+From the terminal (without opening the TUI), run `icode usage`:
+
+```bash
+icode usage --range 30d --group model
+icode usage --since 2026-04-01 --until 2026-04-30 --json
+```
+
 ## Inspect session timing
 
 Press **F12** to open the trajectory dashboard:
