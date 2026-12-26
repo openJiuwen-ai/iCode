@@ -567,6 +567,56 @@ def _installed_commands(alias: Path | None) -> str:
     return f"'{APP_COMMAND}' or '{_INSTALLED_BINARY}'" if alias is not None else f"'{_INSTALLED_BINARY}'"
 
 
+# Shared PowerShell helper that splits $p on semicolons outside double quotes,
+# compares each entry against $dir (stripping matching outer quotes and trailing
+# backslashes with OrdinalIgnoreCase), and records $found and $kept (all
+# non-matching entries verbatim in their original order).
+_WINDOWS_PARTITION_USER_PATH_PS = (
+    "$found = $false; "
+    "$kept = @(); "
+    "if ($p) { "
+    '$inQuote = $false; $buf = ""; $entries = @(); '
+    "for ($i = 0; $i -lt $p.Length; $i++) { "
+    "$ch = $p[$i]; "
+    "if ($ch -eq '\"') { $inQuote = -not $inQuote; $buf += $ch } "
+    'elseif ($ch -eq ";" -and -not $inQuote) { $entries += $buf; $buf = "" } '
+    "else { $buf += $ch } "
+    "} "
+    "$entries += $buf; "
+    "foreach ($entry in $entries) { "
+    "$e = $entry.Trim([char]32); "
+    "if ($e.Length -ge 2 -and $e.StartsWith('\"') -and $e.EndsWith('\"')) { "
+    "$e = $e.Substring(1, $e.Length - 2) "
+    "} "
+    'if ($e -and [string]::Equals($e.TrimEnd("\\"), $dir, [StringComparison]::OrdinalIgnoreCase)) { '
+    "$found = $true "
+    "} else { "
+    "$kept += $entry "
+    "} "
+    "} "
+    "} "
+)
+
+_WINDOWS_COMPUTE_PATH_UPDATE_PS = (
+    '$dir = $env:ICODE_INSTALL_DIR.TrimEnd("\\"); '
+    + _WINDOWS_PARTITION_USER_PATH_PS
+    + '$pathEntry = if ($dir.Contains(";")) { [string][char]34 + $dir + [char]34 } else { $dir }; '
+    + '$updated = if ($found) { $p } elseif ($p) { $pathEntry + ";" + $p } else { $pathEntry }; '
+)
+
+_WINDOWS_ADD_USER_PATH_SCRIPT = (
+    # A failed .NET call ends only its own statement, so without "Stop" a refused
+    # write would still report the entry as added.
+    '$ErrorActionPreference = "Stop"; '
+    '$p = [Environment]::GetEnvironmentVariable("Path", "User"); '
+    + _WINDOWS_COMPUTE_PATH_UPDATE_PS
+    + 'if ($found) { "Already in PATH" } '
+    + "else { "
+    + '[Environment]::SetEnvironmentVariable("Path", $updated, "User"); '
+    + '"Added $dir to user PATH (restart terminal to take effect)" }'
+)
+
+
 def install_to_path() -> None:
     """Copy the running PyApp binary to a PATH-friendly location."""
     binary = os.environ.get("PYAPP", "")
@@ -613,17 +663,9 @@ def install_to_path() -> None:
                 _find_windows_powershell(),
                 "-NoProfile",
                 "-Command",
-                (
-                    # A failed .NET call ends only its own statement, so without "Stop" a refused
-                    # write would still report the entry as added.
-                    '$ErrorActionPreference = "Stop"; '
-                    f'$p = [Environment]::GetEnvironmentVariable("Path","User"); '
-                    f'if ($p -notlike "*{install_dir}*") {{ '
-                    f'[Environment]::SetEnvironmentVariable("Path", "{install_dir};$p", "User"); '
-                    f'"Added {install_dir} to user PATH (restart terminal to take effect)" }} '
-                    f'else {{ "Already in PATH" }}'
-                ),
+                _WINDOWS_ADD_USER_PATH_SCRIPT,
             ],
+            env={**os.environ, "ICODE_INSTALL_DIR": str(install_dir)},
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,

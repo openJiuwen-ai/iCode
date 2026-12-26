@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -969,3 +973,333 @@ def test_prune_old_pyapp_versions_reports_a_removal_that_fails(
     # Only a failed delete is worth another try; retrying a failed open would call it wrongly.
     assert ("first failure" not in out) is retried
     assert "Removed 1 old version" not in out
+
+
+def test_windows_install_to_path_passes_install_dir_via_env_without_substring_match(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Windows PATH update must pass install_dir via env and match exact PATH entries, not -notlike."""
+    src_bin = tmp_path / "source-icode.exe"
+    src_bin.write_bytes(b"binary")
+    # Include PowerShell metacharacters/wildcards to ensure raw interpolation cannot happen.
+    local_app_data = tmp_path / "app$data[1]"
+    expected_install_dir = local_app_data / "chrys" / "bin"
+    recorded: dict[str, object] = {}
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        recorded["cmd"] = cmd
+        recorded["env"] = kwargs.get("env")
+        return subprocess.CompletedProcess(cmd, 0, stdout="Added to user PATH\n", stderr="")
+
+    monkeypatch.setenv("PYAPP", str(src_bin))
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app_data))
+    monkeypatch.setattr(installer, "get_platform", lambda: SimpleNamespace(is_windows=True))
+    monkeypatch.setattr(installer, "_require_no_running_chrys_instances", lambda: True)
+    monkeypatch.setattr(installer, "_install_command_alias", lambda _src, _dest: None)
+    monkeypatch.setattr(installer, "_prune_old_pyapp_versions", lambda: None)
+    monkeypatch.setattr(installer, "_find_windows_powershell", lambda: "powershell.exe")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    installer.install_to_path()
+
+    cmd = recorded["cmd"]
+    assert isinstance(cmd, list)
+    script = cmd[-1]
+    assert str(expected_install_dir) not in script
+    assert "-notlike" not in script
+    assert "$env:ICODE_INSTALL_DIR" in script
+    env = recorded["env"]
+    assert isinstance(env, dict)
+    assert env["ICODE_INSTALL_DIR"] == str(expected_install_dir)
+
+
+@pytest.mark.parametrize(
+    ("existing_path", "install_dir", "expect_found", "expected_updated"),
+    [
+        (
+            r"C:\Users\Alice\AppData\Local\chrys\bin2",
+            r"C:\Users\Alice\AppData\Local\chrys\bin",
+            False,
+            r"C:\Users\Alice\AppData\Local\chrys\bin;C:\Users\Alice\AppData\Local\chrys\bin2",
+        ),
+        (
+            r"C:\Users\Alice\AppData\Local\chrys\bin\extra",
+            r"C:\Users\Alice\AppData\Local\chrys\bin",
+            False,
+            r"C:\Users\Alice\AppData\Local\chrys\bin;C:\Users\Alice\AppData\Local\chrys\bin\extra",
+        ),
+        (
+            "",
+            r"C:\Users\Alice\AppData\Local\chrys\bin",
+            False,
+            r"C:\Users\Alice\AppData\Local\chrys\bin",
+        ),
+        (
+            r"D:\Other",
+            r"C:\app$data[1]&'x'\chrys\bin",
+            False,
+            r"C:\app$data[1]&'x'\chrys\bin;D:\Other",
+        ),
+        (
+            r"D:\Other;C:\USERS\ALICE\APPDATA\LOCAL\CHRYS\BIN\\",
+            r"C:\Users\Alice\AppData\Local\chrys\bin",
+            True,
+            r"D:\Other;C:\USERS\ALICE\APPDATA\LOCAL\CHRYS\BIN\\",
+        ),
+        (
+            r'"C:\Users\Alice Smith\AppData\Local\chrys\bin";D:\Other',
+            r"C:\Users\Alice Smith\AppData\Local\chrys\bin",
+            True,
+            r'"C:\Users\Alice Smith\AppData\Local\chrys\bin";D:\Other',
+        ),
+        (
+            r'"C:\Users\Alice Smith\AppData\Local\chrys\bin\";D:\Other',
+            r"C:\Users\Alice Smith\AppData\Local\chrys\bin",
+            True,
+            r'"C:\Users\Alice Smith\AppData\Local\chrys\bin\";D:\Other',
+        ),
+        (
+            r'"C:\Tools;;Beta";D:\Other',
+            r"C:\Users\Alice\AppData\Local\chrys\bin",
+            False,
+            r'C:\Users\Alice\AppData\Local\chrys\bin;"C:\Tools;;Beta";D:\Other',
+        ),
+        (
+            r'"C:\Tools;;Beta";"C:\Users\Alice Smith\AppData\Local\chrys\bin"',
+            r"C:\Users\Alice Smith\AppData\Local\chrys\bin",
+            True,
+            r'"C:\Tools;;Beta";"C:\Users\Alice Smith\AppData\Local\chrys\bin"',
+        ),
+        ("", r"C:\Apps;Beta\chrys\bin", False, r'"C:\Apps;Beta\chrys\bin"'),
+        (r"D:\Other", r"C:\Apps;Beta\chrys\bin", False, r'"C:\Apps;Beta\chrys\bin";D:\Other'),
+        (r'"C:\Apps;Beta\chrys\bin";D:\Other', r"C:\Apps;Beta\chrys\bin", True, r'"C:\Apps;Beta\chrys\bin";D:\Other'),
+        ("C:\\Café", "C:\\Cafe\u0301", False, "C:\\Cafe\u0301;C:\\Café"),
+    ],
+)
+def test_windows_path_update_powershell_logic(
+    existing_path: str,
+    install_dir: str,
+    expect_found: bool,
+    expected_updated: str,
+) -> None:
+    """Execute the PowerShell PATH calculation against a temporary Process variable without touching the registry."""
+    import json
+    import shutil
+
+    pwsh = shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
+    if pwsh is None:
+        pytest.skip("PowerShell is not available in this environment")
+
+    harness = (
+        '$ErrorActionPreference = "Stop"; '
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+        '$p = [Environment]::GetEnvironmentVariable("ICODE_TEST_PATH", "Process"); '
+        + installer._WINDOWS_COMPUTE_PATH_UPDATE_PS
+        + "$wrote = $false; "
+        + 'if (-not $found) { [Environment]::SetEnvironmentVariable("ICODE_TEST_PATH", $updated, "Process"); $wrote = $true }; '
+        + '$final = [Environment]::GetEnvironmentVariable("ICODE_TEST_PATH", "Process"); '
+        + '@{ found = $found; wrote = $wrote; updated = if ($null -eq $final) { "" } else { $final } } | ConvertTo-Json -Compress'
+    )
+    proc = subprocess.run(
+        [pwsh, "-NoProfile", "-Command", harness],
+        env={**os.environ, "ICODE_INSTALL_DIR": install_dir, "ICODE_TEST_PATH": existing_path},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    outcome = json.loads(proc.stdout.strip())
+    assert outcome["found"] is expect_found
+    assert outcome["wrote"] is (not expect_found)
+    assert outcome["updated"] == expected_updated
+
+
+_USER_PATH_READ_CALL = '[Environment]::GetEnvironmentVariable("Path", "User")'
+_USER_PATH_WRITE_CALL = '[Environment]::SetEnvironmentVariable("Path", $updated, "User")'
+_USER_ENV_CALL_RE = re.compile(
+    r"(?:Get|Set)EnvironmentVariable\s*\([^)]*(?:[\"']User[\"']|::User\b)[^)]*\)",
+    re.IGNORECASE,
+)
+
+
+def _redirect_windows_user_path_script(script: str) -> str:
+    """Redirect User-scope Path read/write calls to a temporary Process env var, failing closed."""
+    read_count = script.count(_USER_PATH_READ_CALL)
+    if read_count != 1:
+        raise AssertionError(f"Expected exactly 1 User-scope Path read call to redirect, found {read_count}")
+    write_count = script.count(_USER_PATH_WRITE_CALL)
+    if write_count != 1:
+        raise AssertionError(f"Expected exactly 1 User-scope Path write call to redirect, found {write_count}")
+    scoped = script.replace(
+        _USER_PATH_READ_CALL,
+        '[Environment]::GetEnvironmentVariable("ICODE_TEST_PATH", "Process")',
+        1,
+    ).replace(
+        _USER_PATH_WRITE_CALL,
+        '[Environment]::SetEnvironmentVariable("ICODE_TEST_PATH", $updated, "Process"); $wrote = $true',
+        1,
+    )
+    if _USER_ENV_CALL_RE.search(scoped):
+        raise AssertionError(f"Refusing to run PowerShell script with remaining User-scope env call: {scoped!r}")
+    return scoped
+
+
+def _run_windows_path_ps_script(
+    pwsh: str,
+    script: str,
+    *,
+    install_dir: str,
+    current_path: str,
+    env_key: str,
+) -> dict[str, object]:
+    scoped = _redirect_windows_user_path_script(script)
+    harness = (
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+        "$wrote = $false; "
+        "$msg = . { "
+        + scoped
+        + " }; "
+        + '$final = [Environment]::GetEnvironmentVariable("ICODE_TEST_PATH", "Process"); '
+        + '@{ wrote = $wrote; msg = [string]$msg; path = if ($null -eq $final) { "" } else { $final } }'
+        + " | ConvertTo-Json -Compress"
+    )
+    proc = subprocess.run(
+        [pwsh, "-NoProfile", "-Command", harness],
+        env={**os.environ, env_key: install_dir, "ICODE_TEST_PATH": current_path},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+@pytest.mark.parametrize(
+    ("mutated_script", "expected_error"),
+    [
+        pytest.param(
+            installer._WINDOWS_ADD_USER_PATH_SCRIPT.replace(
+                _USER_PATH_WRITE_CALL,
+                '[Environment]::SetEnvironmentVariable("Path",$updated,"User")',
+            ),
+            "write call",
+            id="only_read_redirected",
+        ),
+        pytest.param(
+            installer._WINDOWS_ADD_USER_PATH_SCRIPT.replace(
+                _USER_PATH_READ_CALL,
+                '[Environment]::GetEnvironmentVariable("Path","User")',
+            ),
+            "read call",
+            id="only_write_redirected",
+        ),
+    ],
+)
+def test_windows_path_ps_redirection_aborts_before_subprocess_when_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+    mutated_script: str,
+    expected_error: str,
+) -> None:
+    """Incomplete User-scope redirection must fail before invoking PowerShell."""
+    mock_run = MagicMock()
+    monkeypatch.setattr(subprocess, "run", mock_run)
+
+    with pytest.raises(AssertionError, match=expected_error):
+        _run_windows_path_ps_script(
+            "pwsh",
+            mutated_script,
+            install_dir=r"C:\Apps\chrys\bin",
+            current_path=r"D:\Other",
+            env_key="ICODE_INSTALL_DIR",
+        )
+
+    assert mock_run.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("initial_path", "install_dir", "expected_installed_path"),
+    [
+        # LOCALAPPDATA=C:\Apps;Beta with empty original PATH -> uninstall restores empty PATH.
+        ("", r"C:\Apps;Beta\chrys\bin", r'"C:\Apps;Beta\chrys\bin"'),
+        # LOCALAPPDATA=C:\Apps;Beta with D:\Other original PATH -> uninstall restores D:\Other.
+        (r"D:\Other", r"C:\Apps;Beta\chrys\bin", r'"C:\Apps;Beta\chrys\bin";D:\Other'),
+        # Original PATH has NFD Rene\u0301 while install dir is NFC Ren\u00e9 -> uninstall preserves NFD entry.
+        (
+            "C:\\Users\\Rene\u0301\\AppData\\Local\\chrys\\bin",
+            "C:\\Users\\Ren\u00e9\\AppData\\Local\\chrys\\bin",
+            "C:\\Users\\Ren\u00e9\\AppData\\Local\\chrys\\bin;C:\\Users\\Rene\u0301\\AppData\\Local\\chrys\\bin",
+        ),
+        # Original PATH differs only by soft hyphen U+00AD -> uninstall preserves it.
+        (
+            "C:\\Users\\Al\u00adice\\AppData\\Local\\chrys\\bin",
+            "C:\\Users\\Alice\\AppData\\Local\\chrys\\bin",
+            "C:\\Users\\Alice\\AppData\\Local\\chrys\\bin;C:\\Users\\Al\u00adice\\AppData\\Local\\chrys\\bin",
+        ),
+        # Original PATH has quoted entry with double semicolons and siblings -> preserved verbatim & in order.
+        (
+            r'"C:\Tools;;Beta";D:\Other;C:\Users\Alice\AppData\Local\chrys\bin2',
+            r"C:\Users\Alice\AppData\Local\chrys\bin",
+            r'C:\Users\Alice\AppData\Local\chrys\bin;"C:\Tools;;Beta";D:\Other;C:\Users\Alice\AppData\Local\chrys\bin2',
+        ),
+        # Windows preserves trailing U+00A0 (NBSP) in directory names -> must not match or delete.
+        (
+            "D:\\Other;C:\\Apps\\chrys\\bin\u00a0",
+            r"C:\Apps\chrys\bin",
+            "C:\\Apps\\chrys\\bin;D:\\Other;C:\\Apps\\chrys\\bin\u00a0",
+        ),
+        # Windows preserves trailing U+3000 (ideographic space) in directory names -> must not match or delete.
+        (
+            "D:\\Other;C:\\Apps\\chrys\\bin\u3000",
+            r"C:\Apps\chrys\bin",
+            "C:\\Apps\\chrys\\bin;D:\\Other;C:\\Apps\\chrys\\bin\u3000",
+        ),
+    ],
+)
+def test_windows_path_install_reinstall_uninstall_roundtrip_powershell(
+    initial_path: str,
+    install_dir: str,
+    expected_installed_path: str,
+) -> None:
+    """Run real PowerShell install -> reinstall -> uninstall scripts against a temporary Process variable."""
+    from chrys.app import uninstaller
+
+    pwsh = shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
+    if pwsh is None:
+        pytest.skip("PowerShell is not available in this environment")
+
+    # 1. First install adds exactly one entry.
+    first_install = _run_windows_path_ps_script(
+        pwsh,
+        installer._WINDOWS_ADD_USER_PATH_SCRIPT,
+        install_dir=install_dir,
+        current_path=initial_path,
+        env_key="ICODE_INSTALL_DIR",
+    )
+    assert first_install["wrote"] is True
+    assert first_install["path"] == expected_installed_path
+
+    # 2. Reinstall detects the entry and does not write.
+    reinstall = _run_windows_path_ps_script(
+        pwsh,
+        installer._WINDOWS_ADD_USER_PATH_SCRIPT,
+        install_dir=install_dir,
+        current_path=str(first_install["path"]),
+        env_key="ICODE_INSTALL_DIR",
+    )
+    assert reinstall["wrote"] is False
+    assert reinstall["msg"] == "Already in PATH"
+    assert reinstall["path"] == expected_installed_path
+
+    # 3. Uninstall removes only the installed entry and restores the exact original PATH.
+    uninstall = _run_windows_path_ps_script(
+        pwsh,
+        uninstaller._DROP_USER_PATH_ENTRY,
+        install_dir=install_dir,
+        current_path=str(reinstall["path"]),
+        env_key="ICODE_UNINSTALL_DIR",
+    )
+    assert uninstall["wrote"] is True
+    assert uninstall["msg"] == "removed"
+    assert uninstall["path"] == initial_path
