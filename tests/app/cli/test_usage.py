@@ -267,7 +267,15 @@ def _isolated_cli_env(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     return config_dir, env
 
 
-def _write_exchange_session(sessions_dir: Path, session_name: str, *, model: str, profile_id: str) -> Path:
+def _write_exchange_session(
+    sessions_dir: Path,
+    session_name: str,
+    *,
+    model: str,
+    profile_id: str,
+    input_total: int = 100,
+    output_total: int = 50,
+) -> Path:
     from chrys.foundation.trajectory.envelope import Actor
     from chrys.foundation.trajectory.event_types import EventType, ExchangeOutcome
     from tests.service.analytics._events import TURN_ID, EventLog
@@ -283,7 +291,7 @@ def _write_exchange_session(sessions_dir: Path, session_name: str, *, model: str
             "outcome": ExchangeOutcome.SUCCESS,
             "response_model": model,
             "model_profile_id": profile_id,
-            "usage": {"normalized": {"input_total": 100, "cache_read": 0, "output_total": 50}},
+            "usage": {"normalized": {"input_total": input_total, "cache_read": 0, "output_total": output_total}},
         },
     )
     path = sessions_dir / session_name / "trajectory" / "events.jsonl"
@@ -385,9 +393,19 @@ def test_usage_cli_unreadable_single_log_skips_without_traceback(tmp_path: Path)
 
 
 @pytest.mark.parametrize("as_json", [True, False])
-def test_usage_cli_unreadable_sessions_dir_fails_cleanly_without_traceback(tmp_path: Path, as_json: bool) -> None:
+@pytest.mark.parametrize("with_invalid_profile", [False, True])
+def test_usage_cli_unreadable_sessions_dir_fails_cleanly_without_traceback(
+    tmp_path: Path, as_json: bool, with_invalid_profile: bool
+) -> None:
     """Real subprocess: an unreadable sessions/ directory fails non-zero with empty stdout and concise stderr."""
     config_dir, env = _isolated_cli_env(tmp_path)
+    if with_invalid_profile:
+        models_dir = config_dir / "models"
+        models_dir.mkdir(parents=True)
+        (models_dir / "prof-bad.yaml").write_text(
+            "id: prof-bad\nprovider: anthropic\nmodel_id: claude-sonnet\n",
+            encoding="utf-8",
+        )
     sessions_dir = config_dir / "sessions"
     sessions_dir.mkdir(parents=True)
 
@@ -425,3 +443,110 @@ def test_usage_cli_unreadable_sessions_dir_fails_cleanly_without_traceback(tmp_p
         assert "Could not read usage sessions" in err_payload["error"]
     else:
         assert "Error: Could not read usage sessions" in result.stderr
+
+
+def test_usage_cli_includes_enabled_public_plugin_model_profiles(tmp_path: Path) -> None:
+    """Real subprocess: visible public plugin models participate in profile and model grouping."""
+    from chrys.service.plugins.plan import apply_plan, plan_install
+
+    config_dir, env = _isolated_cli_env(tmp_path)
+    models_dir = config_dir / "models"
+    models_dir.mkdir(parents=True)
+    (models_dir / "standard.yaml").write_text(
+        "id: standard\nname: Standard\nprovider: mock\nmodel_id: test-model\n",
+        encoding="utf-8",
+    )
+
+    package = tmp_path / "metrics-plugin"
+    package.mkdir()
+    (package / "icode.plugin.yaml").write_text(
+        "plugin_api: 1\nid: example/metrics\nversion: 1.0.0\ncomponents:\n  model/local: {path: local.yaml}\n",
+        encoding="utf-8",
+    )
+    (package / "local.yaml").write_text(
+        "name: Local\nprovider: mock\nmodel_id: test-model\n",
+        encoding="utf-8",
+    )
+    plan, fetched = plan_install(config_dir, str(package), scope="user")
+    apply_plan(config_dir, plan, fetched_source=fetched, confirm_digest=plan.plan_digest)
+
+    models_run = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from chrys.app.cli.app import main\nraise SystemExit(main())",
+            "model",
+            "list",
+            "--json",
+        ],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert models_run.returncode == 0, models_run.stderr
+    models_payload = json.loads(models_run.stdout)
+    plugin_models = [item for item in models_payload["models"] if item["name"] == "example/metrics:model/local"]
+    assert len(plugin_models) == 1
+    plugin_profile_id = plugin_models[0]["id"]
+
+    sessions_dir = config_dir / "sessions"
+    _write_exchange_session(
+        sessions_dir, "sess-native", model="test-model", profile_id="standard", input_total=50, output_total=20
+    )
+    _write_exchange_session(
+        sessions_dir, "sess-plugin", model="test-model", profile_id=plugin_profile_id, input_total=100, output_total=40
+    )
+
+    profile_run = _run_usage_subprocess(["--range", "all", "--group", "profile", "--json"], env=env, cwd=tmp_path)
+    assert profile_run.returncode == 0, profile_run.stderr
+    assert profile_run.stderr == ""
+    profile_data = json.loads(profile_run.stdout)
+    assert [(row["profile_id"], row["profile_name"], row["new_tokens"]) for row in profile_data["rows"]] == [
+        (plugin_profile_id, "example/metrics:model/local", 140),
+        ("standard", "Standard", 70),
+    ]
+    assert all(row["label"] != "Other profiles" for row in profile_data["rows"])
+
+    model_run = _run_usage_subprocess(["--range", "all", "--group", "model", "--json"], env=env, cwd=tmp_path)
+    assert model_run.returncode == 0, model_run.stderr
+    assert model_run.stderr == ""
+    model_data = json.loads(model_run.stdout)
+    assert [
+        (row["model"], row["profile_id"], row["profile_name"], row["new_tokens"]) for row in model_data["rows"]
+    ] == [
+        ("test-model", plugin_profile_id, "example/metrics:model/local", 140),
+        ("test-model", "standard", "Standard", 70),
+    ]
+    assert model_data["total"] == profile_data["total"]
+    assert model_data["total"]["new_tokens"] == 210
+    assert model_data["total"]["calls"] == 2
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_usage_cli_sessions_regular_file_fails_while_missing_succeeds(tmp_path: Path, as_json: bool) -> None:
+    """Real subprocess: missing sessions dir yields empty report, but a regular file at sessions/ fails cleanly."""
+    config_dir, env = _isolated_cli_env(tmp_path)
+    args = ["--json"] if as_json else []
+
+    missing_run = _run_usage_subprocess(args, env=env, cwd=tmp_path)
+    assert missing_run.returncode == 0, missing_run.stderr
+    assert missing_run.stderr == ""
+    if as_json:
+        missing_data = json.loads(missing_run.stdout)
+        assert missing_data["total"]["calls"] == 0
+        assert missing_data["unreadable_logs"] == 0
+
+    (config_dir / "sessions").write_text("not a directory", encoding="utf-8")
+    file_run = _run_usage_subprocess(args, env=env, cwd=tmp_path)
+    assert file_run.returncode != 0
+    assert file_run.stdout == ""
+    assert "Traceback" not in file_run.stderr
+    if as_json:
+        err_payload = json.loads(file_run.stderr)
+        assert err_payload["code"] == "usage_read_failed"
+        assert "Could not read usage sessions" in err_payload["error"]
+    else:
+        assert "Error: Could not read usage sessions" in file_run.stderr

@@ -5,15 +5,19 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
+import stat
 import sys
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any, Final, Literal
 
 from rich.table import Table
 from rich.text import Text
 
 from chrys.app.cli import display, headless
+from chrys.app.cli.profiles import profile_workdir
 from chrys.app.parsing import SanitizingArgumentParser
 from chrys.app.tui.util.formatting import format_compact_count
 from chrys.foundation.branding import APP_COMMAND, APP_DISPLAY_NAME
@@ -30,6 +34,7 @@ from chrys.service.analytics.usage_report import (
     load_usage_report,
     week_start,
 )
+from chrys.service.plugins.runtime import discover_profiles
 from chrys.service.profiles.file_scan import unreadable_notes
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.state.store import JsonFileStateStore
@@ -246,22 +251,39 @@ def _format_speed(speed: float | None) -> str:
     return f"{speed:.1f} tok/s" if speed is not None else "-"
 
 
+def _open_sessions_store(sessions_dir: Path) -> JsonFileStateStore | None:
+    try:
+        stat_result = sessions_dir.stat()
+    except FileNotFoundError:
+        if sessions_dir.is_symlink():
+            raise
+        return None
+    if not stat.S_ISDIR(stat_result.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, "Sessions path is not a directory", str(sessions_dir))
+    return JsonFileStateStore(sessions_dir)
+
+
 def _load_report() -> UsageReport:
     bootstrap = bootstrap_runtime(configure_stdio=True, setup_telemetry=False)
-    for warning in (*bootstrap.warnings, *settings_warning_events(bootstrap.loaded)):
-        sys.stderr.write(f"Warning: {warning.message}\n")
+    warnings = [
+        f"Warning: {warning.message}\n" for warning in (*bootstrap.warnings, *settings_warning_events(bootstrap.loaded))
+    ]
     model_registry = ModelProfileRegistry()
     profile_dir, profile_scan = model_registry.read_profiles()
     model_registry.install_profiles(profile_dir, profile_scan)
     if profile_notes := unreadable_notes(profile_scan, basenames=True):
         notes_text = ", ".join(display.one_line(str(note)) for note in profile_notes.values)
-        sys.stderr.write(
+        warnings.append(
             f"Warning: skipped unreadable model profiles ({notes_text}); profile grouping may be incomplete.\n"
         )
+    discover_profiles(profile_workdir(), None, model_registry)
     profile_names = {profile.id: profile.name for profile in model_registry.list_profiles()}
     sessions_dir = resolve_sessions_dir(get_platform().config_dir, create=False)
-    store = JsonFileStateStore(sessions_dir) if sessions_dir.is_dir() else None
-    return load_usage_report(store, profile_names=profile_names)
+    store = _open_sessions_store(sessions_dir)
+    report = load_usage_report(store, profile_names=profile_names)
+    for line in warnings:
+        sys.stderr.write(line)
+    return report
 
 
 def _print_report(
