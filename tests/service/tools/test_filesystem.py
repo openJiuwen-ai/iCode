@@ -954,6 +954,27 @@ def test_write_file_preserves_bomless_multibyte_cjk_lf_on_overwrite(tmp_path: Pa
     assert path.read_bytes() == b"x\ny\n"
 
 
+@pytest.mark.parametrize(
+    ("name", "text", "encoding", "expected"),
+    [
+        ("run.bat", "echo 中文\n", "gbk", b"x\ny\n"),
+        ("notes.txt", "中文\r\n测试\r\n", "gbk", b"x\r\ny\r\n"),
+        ("notes.txt", "café\r\n", "cp1252", b"x\r\ny\r\n"),
+        ("notes.txt", "テスト\r\n", "cp932", b"x\r\ny\r\n"),
+        ("data.txt", "a\ra\r", "utf-16-le", b"x\ry\r"),
+        ("data.txt", "中文\r中文\r", "utf-16-le", b"x\ry\r"),
+    ],
+)
+def test_overwrite_preserves_eol_when_encoding_guess_is_wrong(
+    tmp_path: Path, name: str, text: str, encoding: str, expected: bytes
+) -> None:
+    path = tmp_path / name
+    path.write_bytes(text.encode(encoding))
+    result = write_file(path=str(path), content="x\ny\n", overwrite=True)
+    assert "Written" in result
+    assert path.read_bytes() == expected
+
+
 def test_default_eol_shell_scripts() -> None:
     for ext in (".sh", ".bash", ".zsh", ".fish", ".ksh", ".csh", ".tcsh", ".command"):
         assert _default_eol_for_new_file(f"/tmp/script{ext}") == "\n", ext
