@@ -981,7 +981,10 @@ async def test_early_page_reversal_moves_away_from_the_overshot_edge(from_home: 
 async def test_early_page_steps_back_from_an_estimated_edge_use_the_expanded_extent(
     monkeypatch: pytest.MonkeyPatch, from_home: bool, expand_after_layout: bool
 ) -> None:
-    async with ChatPanelApp().run_test(size=(100, 140)) as pilot:
+    # Keep the cold archive but mount a smaller tail. The outward steps must
+    # clamp at the estimated edge and fit inside the expanded transcript.
+    pages = 21
+    async with ChatPanelApp().run_test(size=(100, 38)) as pilot:
         panel = pilot.app.query_one(ChatPanel)
         await panel.replay_history(_turns(65, with_tools=True))
         assert panel._history_scroll.restoring_tail
@@ -1015,15 +1018,16 @@ async def test_early_page_steps_back_from_an_estimated_edge_use_the_expanded_ext
             panel.action_scroll_home()
 
         direction = 1 if from_home else -1
-        for _ in range(6):
+        for _ in range(pages):
             panel.user_scroll_page(direction)
-        for _ in range(5):
+        for _ in range(pages - 1):
             panel.user_scroll_page(-direction)
 
         scroll = panel._history_scroll
         try:
             await wait_for(preparing.is_set, description="startup navigation is waiting for the expanded tail")
             assert scroll.startup is not None
+            assert panel.max_scroll_y < pages * panel.scrollable_content_region.height
         finally:
             release.set()
         await wait_for(
@@ -1033,12 +1037,14 @@ async def test_early_page_steps_back_from_an_estimated_edge_use_the_expanded_ext
         )
         await _settle(panel, pilot)
         height = panel.scrollable_content_region.height
-        assert panel.max_scroll_y > 6 * height
+        assert panel.max_scroll_y > pages * height
         assert panel.scroll_y == (height if from_home else panel.max_scroll_y - height)
 
 
 async def test_page_down_while_cold_home_is_loading_starts_at_the_top(monkeypatch: pytest.MonkeyPatch) -> None:
-    async with ChatPanelApp().run_test(size=(100, 320)) as pilot:
+    # Holding the first prepend keeps Home pending when Page Down arrives,
+    # so a normal viewport suffices to exercise the queued scroll.
+    async with ChatPanelApp().run_test(size=(100, 60)) as pilot:
         panel = pilot.app.query_one(ChatPanel)
         await panel.replay_history(_turns(65, with_tools=True))
         await _settle(panel, pilot)

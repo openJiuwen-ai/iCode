@@ -36,14 +36,14 @@ Extensions run directly inside the iCode process with your user permissions: the
        return f"Hello, {name}!"
    ```
 
-2. Start iCode, enter `/agents tools`, check `hello` under **Extensions**, and click **Save**.
+2. Start iCode, enter `/agents tools`, check `hello` under **Local Tool Extensions**, and click **Save**.
 3. Ask the agent: "Use hello_greet to greet Ada." The tool call appears in chat with its arguments and result.
 
 Larger extensions can be structured as multi-file folders; see [Install an extension](#install-an-extension).
 
 ## Install an extension
 
-iCode loads extensions from two places only (never from working directories):
+The **Local Tool Extensions** list includes Python extensions from two sources. iCode never loads them automatically from working directories.
 
 - **File or folder**: Copy the extension into the `extensions/` folder inside the iCode configuration directory (`~/.chrys/extensions/` on macOS/Linux, `%APPDATA%\chrys\extensions\` on Windows). Use either a single file `<extension_id>.py` or a folder `<extension_id>/` containing `__init__.py` (see [Split an extension into several files](#split-an-extension-into-several-files)):
 
@@ -69,8 +69,10 @@ An extension's ID is its file name, folder name, or package entry-point name. ID
 
 ## Turn an extension on for an agent
 
+For extensions installed with `icode plugin install`, use [F2 → Plugins](./using-plugins.md).
+
 1. Enter `/agents tools` to open the current agent's **Tools** tab (or select another agent on the left).
-2. Under **Extensions**, check the extensions to enable (duplicate installations cannot be checked).
+2. Under **Local Tool Extensions**, check the extensions to enable (duplicate installations cannot be checked).
 3. Click **Save**.
 
 This corresponds to the top-level `extensions` list in the agent profile (see [extensions](../../reference/agent-profile.md#extensions)). Uninstalled extensions stay in the profile so you can enable them before installing. Each agent has its own list—sub-agents and workflow nodes only get extensions listed in their own profile.
@@ -177,7 +179,7 @@ async def open_cache(ctx: ToolContext) -> Cache:
     return Cache()
 ```
 
-The main agent shares its instance across turns in the current session build. Each sub-agent invocation and workflow node activation gets a separate instance. Retries that resume retained work reuse the instance. When a workflow node starts over, it gets a new instance and observers receive a `restart` history event. Synchronize access if parallel tools can modify the same state.
+The main agent shares its instance across turns in the current session build. Each sub-agent invocation gets a separate instance. Workflow nodes follow their `context_mode`: the default `isolated` mode creates a separate instance for each node activation, reuses it on retries that resume retained work, and creates a new instance with a `restart` history event when starting over; `loop` mode reuses one extension instance across all iterations of the same node within a loop, and fresh retries or whole-iteration rollbacks neither recreate the instance nor emit `restart`—instead, the host restores host-owned conversation history, removes spill records added during the rolled-back iteration (older records already evicted by global FIFO under the shared quota cannot be restored), and notifies observers via `on_history_change` which iteration events were revoked. The host does not automatically roll back an extension instance's internal state or external side effects; extensions must reconcile those themselves while keeping state from earlier committed iterations intact. Synchronize access if parallel tools can modify the same state.
 
 The host calls `await instance.aclose()` on scope exit. Opening and closing each have their own timeout of 10 seconds by default. Clean up partial acquisitions in the factory if it fails or is cancelled before returning. A failed factory disables the whole extension for that scope with a warning. If the extension declares tool hooks, the invocation stops.
 
@@ -198,7 +200,7 @@ Each decorator accepts an async function of one read-only event. Use `event.cont
 
 When you stop a run, the host finishes notifying observers about accepted inputs, replies, tool results and history invalidations within the remaining callback budget. A reply precedes its provider-hosted results. Local calls stopped before dispatch report `interrupted` with no execution arguments.
 
-Retry keeps the original input. When a new turn removes unanswered input, `on_history_change` includes its event ID in `invalidated_ids`. Remove those IDs from derived state even when the notification arrives during restore.
+Retry keeps the original input. When a new turn removes unanswered input, or when a `context_mode="loop"` workflow node revokes an iteration's events during a fresh retry or whole-iteration rollback, `on_history_change` lists the revoked event IDs in `invalidated_ids` (with `reason` set to `"withdraw"` or `"retry"` and `reset=False`). The host notifies observers of the revoked events without automatically rolling back instance memory or external resources; remove or reconcile your extension's internal state and external side effects derived from those `invalidated_ids` while keeping earlier committed iterations intact, even when the notification arrives during restore.
 
 If a required tool hook fails to initialize, the host preserves the last valid extension snapshots. On the next successful activation, `on_history_change` reports any inputs or replies withdrawn in the meantime. When a retry proceeds, `on_user_input` delivers any retained inputs the extension missed before the new retry note.
 
@@ -226,6 +228,34 @@ async def track_tests(request: ModelRequest):
 Return one update, a list or a tuple. Returning `None` keeps existing targets. Call `withdraw(key)` to retire one. Each extension owns its keys, which accept 1–64 ASCII letters, digits, dots, underscores or hyphens. Each body can use up to 4,000 tokens. Delivery may wait for room. Read `request.states` for your extension's target versions, text, visible versions and confirmations. Transparent retries of the same input reuse the collected updates.
 
 The optional `display` accepts up to 160 printable characters. Chat shows one line on delivery and stays silent when it is omitted. The TUI prefixes a sub-agent’s update with its name. The headless `InvocationContextUpdate` event and ACP `chrys/context_update` notification include the source, key, version, action and display, with no model-only body. Replaying a delivered version emits no duplicate notice.
+
+### Inspect catalogs, reminders and summaries
+
+Read `request.visible_context` in `before_model` to inspect the candidate input before compaction. It includes summaries already in effect, even between tool calls in the same turn. It includes the confirmed remote prefix even when `request.messages` contains only a delta. Compaction may still change the final request.
+
+```python
+from chrys.extensions import ContextUpdate, Extension, ModelRequest, withdraw
+
+extension = Extension()
+
+@extension.before_model
+async def remind(request: ModelRequest):
+    view = request.visible_context
+    if view.has_catalog("skills") is True:
+        return withdraw("skill_hint")
+    if view.has_catalog("skills") is False and view.has_compacted_history is True:
+        return ContextUpdate("skill_hint", "Check available skills again when needed.")
+```
+
+`view.items` lists distinct read-only entries in order of first appearance. It omits internal text.
+
+- `Catalog(name)` indicates that a `skills` or `mcp` directory appears in the input. An older catalog still counts if its body remains visible after a withdrawal. Check tool availability separately.
+- Each `HookNotice(notice_id)` in `view.hook_notices` identifies one rendered hook reminder across retries and replay. Identical reminders coalesced in a turn share one ID. Injecting the same text in a later turn creates a new ID.
+- The `HistorySummary(kind)` entries in `view.summaries` distinguish `history_fold`, `tool_group` and `progress_note`. The first two set `has_compacted_history` to true.
+
+Both queries return `True` for known presence and `False` for known absence. When `view.complete` is false, check `view.incomplete_reason`. With `unknown_prefix`, missing items return `None`. With `legacy_reminders`, only the list of hook notices may be incomplete. Mid-turn inputs retain their known source after saving and restoring. A text match alone cannot establish who sent a legacy input.
+
+Folding can temporarily hide a reminder. When a history edit removes the last input carrying it, `on_history_change` lists it in `event.removed_hook_notices`. An interrupted request can expose a reminder in `before_model` before the host records its text. A live retry can reuse it. When a new prompt abandons that turn or the session is restored, the host reports its removal before the next `before_model` unless a retained input, including a folded one, has a recorded copy. Clear local tracking when `event.reset` is true.
 
 ### Call the active model
 
@@ -372,7 +402,7 @@ async def hide_tokens(call: ToolCall, result: ToolResult) -> str | None:
 ```
 
 - **Before a call (`before_tool`)**: Receives a `ToolCall` with `name`, [`kind`](../../reference/tool-kinds-and-names.md), `arguments` (JSON values), `call_id`, and `context`. Raise `ToolError` to reject the call; return a full replacement `dict` to rewrite arguments; or return `None` to leave them unchanged. Downstream [hooks](./hooks.md) and approvals see the modified arguments, and if the user edits arguments during approval, `before_tool` hooks run again on the edited arguments.
-- **After a call (`after_tool`)**: Receives `ToolCall` and `ToolResult` (`text`, `failed`, `rejected`, `duration_ms`). Return a string to replace the text sent to the model (images and other attachments stay intact), or `None` to keep it as is. If the tool itself raised an exception, the model always sees that error.
+- **After a call (`after_tool`)** receives `ToolCall` and `ToolResult` (`text`, `failed`, `rejected`, `duration_ms`, `image_count`). Return `None` to keep the result or a nonempty string to replace its text while keeping attachments. Return `""` to withhold both text and attachments, including an error from a tool that raised. A nonempty replacement cannot override a raised exception or the advice to check the action’s state after an invalid image. iCode saves the full text of a long extension or MCP result only if review leaves it unchanged.
 - **Execution order**: Hooks run sequentially in the order extensions are enabled on the agent, then in declaration order within each extension, passing each hook's modifications to the next. Python extension tool hooks run before `hooks.yaml` hooks.
 - **Failures**: A `before_tool` hook that raises anything other than `ToolError`, times out (default 10 s; configure with `timeout=...`), or returns a non-dict blocks the call. An `after_tool` hook that raises, times out, or returns a non-string withholds the original result and replaces it with a notice. Underlying errors are hidden from the model and written to `logs/debug.log` in the TUI configuration directory.
 - **Excluded calls**: Provider-side tools (such as built-in provider web search), calls with invalid arguments, and tool calls made by [external ACP agents](./external-acp-agents.md).
@@ -491,5 +521,5 @@ dev = ["iCode-TUI", "pytest"]
 | Tool call returns a generic failure | The tool raised an exception other than `ToolError`. Check `logs/debug.log` in the TUI config directory, and raise `ToolError` for errors the model should see. |
 | Warning about a missing context | The context raised an exception, timed out, or returned a non-string, and was skipped for that turn. |
 | `before_tool` hook blocks a call unexpectedly | The hook raised a non-`ToolError` exception, timed out, or did not return an arguments dict; inspect `logs/debug.log` in the TUI config directory. |
-| `after_tool` hook withholds a tool result | The hook raised an exception, timed out, or returned a non-string; inspect `logs/debug.log` in the TUI config directory. |
+| An `after_tool` hook withholds a tool result | Check whether the hook returned `""`, raised an exception, timed out, or returned an invalid value. The TUI logs hook failures in `logs/debug.log` in the configuration directory. |
 | Code changes do not take effect | Restart iCode—extensions are imported once per process. |

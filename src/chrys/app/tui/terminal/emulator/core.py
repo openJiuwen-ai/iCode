@@ -170,6 +170,10 @@ class Update:
     replies: str
     """Bytes the protocol owes the program (status reports and the like), to write to its input."""
     events: tuple[TerminalEvent, ...]
+    mouse_tracking_stopped: bool = False
+    """Mouse tracking stopped during this update, even if it was later re-enabled."""
+    pointer_reset: bool = False
+    """A terminal reset, alternate-screen exit or end of reporting invalidated the gesture."""
 
 
 class _SavedCursor(NamedTuple):
@@ -229,6 +233,9 @@ class TerminalEmulator:
         self.buffer = self._primary
         self.pen = DEFAULT_PEN
         self.cursor_shape = CursorShape.BLOCK
+        self._pointer_reset = True
+        self._mouse_tracking_stopped = True
+        self._focus_stopped = False
         self.mouse_tracking = MouseTracking.OFF
         self.mouse_encoding = MouseEncoding.DEFAULT
         self._charsets = Charsets()
@@ -280,6 +287,8 @@ class TerminalEmulator:
 
     def feed(self, text: str) -> Update:
         """Interpret the next piece of the program's output."""
+        self._pointer_reset = False
+        self._mouse_tracking_stopped = False
         buffer = self.buffer
         cursor_before = (buffer.cursor_index, buffer.cursor.x, self.cursor_visible, self.cursor_shape)
         self._parser.feed(text)
@@ -295,7 +304,14 @@ class TerminalEmulator:
                 # The cursor is drawn with its row, so moving it dirties the row it left too.
                 buffer.damage(cursor_before[0])
                 buffer.damage(cursor_after[0])
-        update = Update(self.buffer.take_damage(), trimmed, "".join(self._replies), tuple(self._events))
+        update = Update(
+            self.buffer.take_damage(),
+            trimmed,
+            "".join(self._replies),
+            tuple(self._events),
+            self._mouse_tracking_stopped,
+            self._pointer_reset,
+        )
         self._replies.clear()
         self._events.clear()
         return update
@@ -609,14 +625,26 @@ class TerminalEmulator:
 
     def _set_private_mode(self, mode: int, enabled: bool) -> None:
         if mode in _SWITCHES:
+            # Focus and mouse reporting may stop in either order, even across reads.
+            if mode == _FOCUS_REPORTING and enabled != self.focus_reporting:
+                self._focus_stopped = not enabled and self.mouse_tracking is not MouseTracking.OFF
+                if not enabled and self.mouse_tracking is MouseTracking.OFF:
+                    self._pointer_reset = True
             self._set_switch(mode, enabled)
             if mode == _ORIGIN:
                 self._move_to(0, 0)
         elif mode in _ALTERNATE_SCREENS:
             self._show_alternate_screen(enabled, save_cursor=mode == _ALTERNATE_SCREEN_SAVING_CURSOR)
         elif (tracking := _TRACKING_MODES.get(mode)) is not None:
-            if enabled or self.mouse_tracking is tracking:
-                self.mouse_tracking = tracking if enabled else MouseTracking.OFF
+            if enabled:
+                self.mouse_tracking = tracking
+            elif self.mouse_tracking is tracking:
+                self.mouse_tracking = MouseTracking.OFF
+                self._mouse_tracking_stopped = True
+                # tmux restarts tracking on resize even with focus-events off.
+                if self._focus_stopped or (not self.focus_reporting and not self.alternate_screen):
+                    self._pointer_reset = True
+                self._focus_stopped = False
         elif (encoding := _ENCODING_MODES.get(mode)) is not None:
             if enabled or self.mouse_encoding is encoding:
                 self.mouse_encoding = encoding if enabled else MouseEncoding.DEFAULT
@@ -647,6 +675,8 @@ class TerminalEmulator:
             self._alternate.cursor.x, self._alternate.cursor.y = primary_cursor.x, primary_cursor.y
             self.buffer = self._alternate
         else:
+            self._pointer_reset = True
+            self._focus_stopped = False
             self.buffer = self._primary
             if save_cursor:
                 self._restore_cursor()

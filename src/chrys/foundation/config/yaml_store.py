@@ -30,7 +30,7 @@ from collections.abc import Callable, Generator, Hashable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import yaml
 from yaml.constructor import ConstructorError
@@ -115,7 +115,7 @@ def _read_guard(path: Path, timeout: float) -> Generator[None]:
         lock.release()
 
 
-def _read_bytes(path: Path) -> bytes | None:
+def _read_bytes(path: Path, reader: Callable[[Path], bytes] | None = None) -> bytes | None:
     """The file's bytes, or ``None`` when it is absent or unreadable.
 
     Bytes rather than text because the digest is taken over exactly what was
@@ -124,7 +124,7 @@ def _read_bytes(path: Path) -> bytes | None:
     about its identity.
     """
     try:
-        return path.read_bytes()
+        return reader(path) if reader else path.read_bytes()
     except OSError:
         return None
 
@@ -415,17 +415,25 @@ def _has_dangling_symlink(path: Path) -> bool:
         current = parent
 
 
-def _read_primary_bytes(path: Path, document: Path) -> bytes:
+class YamlPreview(Protocol):
+    """File operations needed to preview a document without changing the live cache."""
+
+    def read_bytes(self, path: Path) -> bytes: ...
+    def is_symlink(self, path: Path) -> bool: ...
+
+
+def _read_primary_bytes(path: Path, document: Path, preview: YamlPreview | None = None) -> bytes:
+    read = preview.read_bytes if preview else Path.read_bytes
     # Migrations read the resolved target. Only the original user settings
     # link identifies a file the person selected outside the config directory.
-    if document.name == "settings.yaml" and document.is_symlink():
+    if document.name == "settings.yaml" and (preview.is_symlink(document) if preview else document.is_symlink()):
         from chrys.foundation import guard
         from chrys.foundation.config.user_settings import user_settings_path
 
         if document == user_settings_path():
             with guard.current().user_reads():
-                return path.read_bytes()
-    return path.read_bytes()
+                return read(path)
+    return read(path)
 
 
 def _primary(
@@ -488,10 +496,22 @@ class YamlRead:
 
 
 def read_yaml_document(
-    path: Path, *, backup: bool = True, strict: bool = False, lock_timeout: float = LOCK_TIMEOUT_SECONDS
+    path: Path,
+    *,
+    backup: bool = True,
+    strict: bool = False,
+    lock_timeout: float = LOCK_TIMEOUT_SECONDS,
+    preview: YamlPreview | None = None,
 ) -> YamlRead:
     """Read without repairing. Ordinary readers recover in memory, strict readers reject."""
     try:
+        if preview is not None:
+            # A pending restore must not replace the last known good document on disk or in memory.
+            try:
+                raw = _read_primary_bytes(path, path, preview)
+            except FileNotFoundError:
+                return YamlRead(None, None)
+            return YamlRead(_parse(raw, required_at=path), digest_bytes(raw))
         # A missing directory must not be created just to lock a missing file.
         try:
             path.stat()
@@ -520,7 +540,11 @@ def read_yaml_document(
         logger.warning("%s", error)
         cached = _last_valid.get(path) if backup else None
         doc = (
-            deepcopy(cached) if cached is not None else (_parse(_read_bytes(backup_path_for(path))) if backup else None)
+            deepcopy(cached)
+            if cached is not None
+            else (
+                _parse(_read_bytes(backup_path_for(path), preview.read_bytes if preview else None)) if backup else None
+            )
         )
         return YamlRead(doc, None, fault.display)
 

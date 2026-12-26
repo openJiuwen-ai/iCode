@@ -247,7 +247,12 @@ async def test_a_tab_mounting_through_a_locale_switch_and_a_reprojection_shows_b
         await wait_for_every_tab(dialog, pilot)
 
         models = dialog.query_one(f"#{pane_id('models')}", TabPane)
-        assert [str(group.border_title) for group in models.query(".settings-section")] == ["智能体", "模型角色", "LLM"]
+        assert [str(group.border_title) for group in models.query(".settings-section")] == [
+            "智能体",
+            "记忆",
+            "模型角色",
+            "LLM",
+        ]
         retries = _row(dialog, _HELD_ROW)
         assert retries.query_one(".settings-row-label", Label).render().plain == "瞬时错误最大重试次数"
         assert retries.query_one(Input).value == "5"
@@ -261,7 +266,7 @@ async def test_a_tab_mounting_through_a_locale_switch_and_a_reprojection_shows_b
 
 
 class _SettingsRegistry(EmptyAgentRegistry):
-    def list_profiles(self, *, include_sub_agent_only: bool = True) -> list[object]:
+    def list_profiles(self, *, include_sub_agent_only: bool = True, include_managed: bool = True) -> list[object]:
         return []
 
 

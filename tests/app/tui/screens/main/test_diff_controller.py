@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -14,6 +15,7 @@ from unittest.mock import create_autospec
 
 import pytest
 
+from chrys.app.tui.screens.diff.screen import _build_period_entries, _build_session_entries
 from chrys.app.tui.screens.main.diff_controller import (
     DiffController,
     LiveDiffOwner,
@@ -24,12 +26,28 @@ from chrys.app.tui.screens.main.live_diff import LiveFileMutation
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState
 from chrys.app.tui.screens.main.view_adapter import MainScreenViewAdapter
 from chrys.app.tui.util.diff_comments import DiffComment, DiffDraft
-from chrys.app.tui.util.diff_entries import DiffFileEntry, DiffFocus, DiffLoadResult
+from chrys.app.tui.util.diff_entries import (
+    DiffFileEntry,
+    DiffFocus,
+    DiffLoadResult,
+    filter_diff_entry,
+)
+from chrys.foundation.auto_memory_paths import ReservedPathScan, auto_memory_global_dir, auto_memory_index_path
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import InvocationToolCallResult
 from chrys.foundation.models.mutation_scope import ChatTurnScope
+from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
-from chrys.service.mutations.types import MutationOp, TurnMutations
+from chrys.service.mutations.types import (
+    FileMutation,
+    FileMutationTextSnapshot,
+    FileSnapshot,
+    MutationLog,
+    MutationOp,
+    MutationSource,
+    SnapshotSkipReason,
+    TurnMutations,
+)
 from tests.support.invocation_events import ORIGINS
 from tests.support.tui_helpers import make_live_mutation
 
@@ -1121,3 +1139,380 @@ async def test_already_saved_turn_reads_once_and_cached_refresh_stays_in_memory(
     assert read.call_count == 1
     assert (await controller.load_current(persisted=disk)).merged == disk
     assert read.call_count == 1
+
+
+def test_diff_controller_hides_memory_from_saved_and_live_rows_without_mutating_saved() -> None:
+    memory = str(auto_memory_index_path(auto_memory_global_dir()))
+    ordinary = "/repo/code.py"
+    memory_entry = _entry(path=memory, rel_path="MEMORY.md")
+    moved = DiffFileEntry(
+        path=ordinary,
+        rel_path="code.py",
+        operation=MutationOp.MOVE,
+        old_path=memory,
+        before_text="before\n",
+        after_text="checkpoint\n",
+        is_binary=False,
+        encoding="utf-8",
+        bytes_changed=True,
+    )
+    persisted = DiffLoadResult(
+        all_entries=[memory_entry, moved],
+        per_period_entries={1: [memory_entry], 2: [moved]},
+        total_periods=2,
+    )
+    controller = DiffController(
+        services=MainScreenServices(bus=EventBus()),
+        live_diff=LiveDiffTracker(),
+        view=_DiffView(),
+        workspace_cwd=lambda: "/repo",
+        is_agent_running=lambda: True,
+        run_generation=lambda: 1,
+        session_generation=lambda: 1,
+    )
+
+    saved_only = controller._merge_live_diff(persisted, "/repo", {}, 2, True)
+    assert persisted.all_entries == [memory_entry, moved]
+    assert persisted.per_period_entries == {1: [memory_entry], 2: [moved]}
+    assert saved_only.per_period_entries.keys() == {2}
+    assert [entry.path for entry in saved_only.all_entries] == [ordinary]
+    assert saved_only.all_entries[0].old_path is None
+    assert saved_only.all_entries[0].operation is MutationOp.CREATE
+
+    live = {
+        memory: LiveFileMutation("before\n", "live\n", "modify", True),
+        ordinary: LiveFileMutation("before\n", "live\n", "modify", True),
+    }
+    loaded = controller._merge_live_diff(persisted, "/repo", live, 2, False, ChatTurnScope(77), session_id="session-1")
+    assert [entry.path for entry in loaded.all_entries] == [ordinary]
+    assert [entry.path for entry in loaded.per_period_entries[2]] == [ordinary]
+    overlaid = loaded.per_period_entries[2][0]
+    assert overlaid.after_text == "live\n"
+    assert overlaid.old_path is None
+    assert overlaid.operation is MutationOp.MODIFY
+
+    memory_only = controller._merge_live_diff(
+        DiffLoadResult([memory_entry], {1: [memory_entry]}, 1),
+        "/repo",
+        {memory: LiveFileMutation("before\n", "live\n", "modify", True)},
+        1,
+        True,
+    )
+    assert memory_only.all_entries == []
+    assert memory_only.per_period_entries == {}
+
+
+def test_live_diff_tracker_ignores_memory_tool_and_shell_mutations(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    memory = str(auto_memory_index_path(auto_memory_global_dir()))
+    ordinary = str(tmp_path.resolve() / "code.py")
+    tracker = LiveDiffTracker(call_paths={"m": memory})
+    tracker.record_tool_start("m2", "write_file", {"path": memory}, workspace_cwd=str(tmp_path))
+    tracker.record_tool_start("o", "write_file", {"path": ordinary}, workspace_cwd=str(tmp_path))
+    assert "m2" not in tracker.call_paths
+    assert tracker.call_paths["o"] == ordinary
+
+    event = InvocationToolCallResult(
+        origin=ORIGINS[0],
+        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        call_id="m",
+        tool_name="write_file",
+        metadata={"file_snapshot": ("before\n", "after\n")},
+    )
+    assert tracker.record_tool_result(event) is False
+    tracker.accumulate_live_mutation(memory, "before\n", "after\n")
+    tracker.accumulate_live_mutation(ordinary, "before\n", "after\n")
+    assert list(tracker.file_mutations) == [ordinary]
+
+    snapshot = FileMutationTextSnapshot(
+        before_text="before\n", after_text="after\n", operation="modify", bytes_changed=True
+    )
+    shell_event = InvocationToolCallResult(
+        origin=ORIGINS[0],
+        timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        call_id="shell",
+        tool_name="run_shell",
+        metadata={
+            "shell_file_snapshots": {
+                memory: {"before_text": "MEMORY_SECRET_BEFORE\n", "after_text": "MEMORY_SECRET_AFTER\n"},
+                ordinary: snapshot,
+            }
+        },
+    )
+    with caplog.at_level(logging.DEBUG):
+        assert tracker.record_tool_result(shell_event) is True
+    assert list(tracker.file_mutations) == [ordinary]
+    assert "MEMORY_SECRET" not in caplog.text
+    assert memory not in caplog.text
+
+
+def test_legacy_single_row_move_projection_keeps_source_delete_and_target_operation() -> None:
+    memory = str(auto_memory_index_path(auto_memory_global_dir()))
+    hidden_other = f"{memory}.other"
+    source = "/repo/source.py"
+    target = "/repo/target.py"
+
+    move_in = DiffFileEntry(
+        path=memory,
+        rel_path="MEMORY.md",
+        operation=MutationOp.MOVE,
+        old_path=source,
+        before_text="memory before\n",
+        after_text="memory after\n",
+        is_binary=False,
+        encoding="utf-8",
+        bytes_changed=True,
+        before_hash="memory-before",
+        after_hash="memory-after",
+        line_count_result=(1, 1),
+    )
+    projected_in = filter_diff_entry(move_in)
+    assert projected_in is not None
+    assert projected_in.path == source
+    assert projected_in.rel_path == source
+    assert projected_in.operation is MutationOp.DELETE
+    assert projected_in.old_path is None
+    assert projected_in.before_text == "" and projected_in.after_text == ""
+    assert projected_in.before_hash is None and projected_in.after_hash is None
+    assert projected_in.line_count_result == "unavailable"
+    assert "memory" not in projected_in.rel_path + projected_in.before_text + projected_in.after_text
+
+    def move_out(**overrides: object) -> DiffFileEntry:
+        fields: dict[str, object] = {
+            "path": target,
+            "rel_path": "target.py",
+            "operation": MutationOp.MOVE,
+            "old_path": memory,
+            "before_text": "",
+            "after_text": "after\n",
+            "is_binary": False,
+            "encoding": "utf-8",
+            "bytes_changed": True,
+        }
+        fields.update(overrides)
+        return DiffFileEntry(**fields)  # type: ignore[arg-type]
+
+    created = filter_diff_entry(move_out())
+    assert created is not None
+    assert (created.path, created.operation, created.old_path) == (target, MutationOp.CREATE, None)
+    assert filter_diff_entry(move_out(before_skip=SnapshotSkipReason.TOO_LARGE)) is not None
+    skipped = filter_diff_entry(move_out(before_skip=SnapshotSkipReason.TOO_LARGE))
+    assert skipped is not None and skipped.operation is MutationOp.MODIFY
+    existing_hash = filter_diff_entry(move_out(before_hash="target-before"))
+    assert existing_hash is not None and existing_hash.operation is MutationOp.MODIFY
+    no_evidence = filter_diff_entry(move_out(before_text="existing\n"))
+    assert no_evidence is not None and no_evidence.operation is MutationOp.CREATE
+
+    plain_move = DiffFileEntry(
+        path="/repo/moved.py",
+        rel_path="moved.py",
+        operation=MutationOp.MOVE,
+        old_path="/repo/origin.py",
+        before_text="",
+        after_text="after\n",
+        is_binary=False,
+        encoding="utf-8",
+        bytes_changed=True,
+    )
+    assert filter_diff_entry(plain_move) is plain_move
+    assert filter_diff_entry(move_out(path=memory, rel_path="MEMORY.md", old_path=hidden_other)) is None
+
+
+def _memory_tracker(tmp_path: Path) -> MutationTracker:
+    tracker = MutationTracker(SnapshotStore(tmp_path / "snapshots"))
+    tracker.start_turn(1)
+    return tracker
+
+
+def _append_memory_row(
+    tracker: MutationTracker,
+    row: FileMutation,
+    snapshot: FileSnapshot | None = None,
+) -> None:
+    tracker._append_mutation(tracker.log.periods[0], row)
+    if snapshot is not None:
+        tracker.log.snapshots[MutationLog.snapshot_key(snapshot.path, snapshot.period_index)] = snapshot
+
+
+def _memory_digest(tracker: MutationTracker, data: bytes) -> str:
+    saved = tracker.store.save_data_as_blob(data)
+    assert saved.content_hash is not None
+    return saved.content_hash
+
+
+def test_tui_diff_builders_project_legacy_moves_and_keep_source_snapshot(tmp_path: Path) -> None:
+    tracker = _memory_tracker(tmp_path)
+    memory = str(auto_memory_index_path(auto_memory_global_dir()))
+    hidden_other = f"{memory}.other"
+    source = str(tmp_path / "source.txt")
+    created = str(tmp_path / "created.txt")
+    modified = str(tmp_path / "modified.txt")
+    source_hash = _memory_digest(tracker, b"source original\n")
+    created_hash = _memory_digest(tracker, b"created\n")
+    modified_hash = _memory_digest(tracker, b"modified\n")
+    memory_hash = _memory_digest(tracker, b"memory target\n")
+
+    _append_memory_row(
+        tracker,
+        FileMutation(
+            path=memory,
+            operation=MutationOp.MOVE,
+            source=MutationSource.SHELL,
+            tool_call_id="mv-in",
+            timestamp=1.0,
+            old_path=source,
+            before_hash=memory_hash,
+            after_hash=memory_hash,
+        ),
+        FileSnapshot(source, 1, existed=True, content_hash=source_hash),
+    )
+    _append_memory_row(
+        tracker,
+        FileMutation(
+            path=hidden_other,
+            operation=MutationOp.MOVE,
+            source=MutationSource.SHELL,
+            tool_call_id="mv-hidden",
+            timestamp=2.0,
+            old_path=memory,
+            before_hash=memory_hash,
+            after_hash=memory_hash,
+        ),
+        FileSnapshot(memory, 1, existed=True, content_hash=memory_hash),
+    )
+    _append_memory_row(
+        tracker,
+        FileMutation(
+            path=created,
+            operation=MutationOp.MOVE,
+            source=MutationSource.SHELL,
+            tool_call_id="mv-out-new",
+            timestamp=3.0,
+            old_path=memory,
+            before_hash=None,
+            after_hash=created_hash,
+        ),
+        FileSnapshot(created, 1, existed=False),
+    )
+    _append_memory_row(
+        tracker,
+        FileMutation(
+            path=modified,
+            operation=MutationOp.MOVE,
+            source=MutationSource.SHELL,
+            tool_call_id="mv-out-old",
+            timestamp=4.0,
+            old_path=memory,
+            before_hash=None,
+            before_skip=SnapshotSkipReason.TOO_LARGE,
+            after_hash=modified_hash,
+        ),
+        FileSnapshot(modified, 1, existed=True, skip_reason=SnapshotSkipReason.TOO_LARGE),
+    )
+
+    period_entries = _build_period_entries(tracker, tracker.log.periods[0], str(tmp_path), include_content=False)
+    session_entries = _build_session_entries(tracker, str(tmp_path), include_content=False)
+    for entries in (period_entries, session_entries):
+        by_path = {entry.path: entry for entry in entries}
+        assert hidden_other not in by_path
+        assert memory not in by_path
+        assert set(by_path) == {source, created, modified}
+        assert by_path[source].operation is MutationOp.DELETE
+        assert by_path[source].old_path is None
+        assert by_path[source].before_hash == source_hash
+        assert by_path[source].after_hash is None
+        assert by_path[created].operation is MutationOp.CREATE
+        assert by_path[created].old_path is None
+        assert by_path[modified].operation is MutationOp.MODIFY
+        assert by_path[modified].old_path is None
+        assert by_path[modified].before_skip is SnapshotSkipReason.TOO_LARGE
+
+
+def test_tui_diff_builders_keep_net_zero_for_hidden_moves(tmp_path: Path) -> None:
+    memory = str(auto_memory_index_path(auto_memory_global_dir()))
+    created_tracker = _memory_tracker(tmp_path / "created")
+    memory_hash = _memory_digest(created_tracker, b"memory\n")
+
+    created_then_moved = str(tmp_path / "created_then_moved.txt")
+    _append_memory_row(
+        created_tracker,
+        FileMutation(
+            path=memory,
+            operation=MutationOp.MOVE,
+            source=MutationSource.SHELL,
+            tool_call_id="mv-created",
+            timestamp=1.0,
+            old_path=created_then_moved,
+            before_hash=memory_hash,
+            after_hash=memory_hash,
+        ),
+        FileSnapshot(created_then_moved, 1, existed=False),
+    )
+    assert _build_period_entries(created_tracker, created_tracker.log.periods[0], str(tmp_path)) == []
+    assert _build_session_entries(created_tracker, str(tmp_path)) == []
+
+    restored = str(tmp_path / "restored.txt")
+    restored_hash = _memory_digest(created_tracker, b"restored\n")
+
+    restored_tracker = _memory_tracker(tmp_path / "restored_case")
+    _append_memory_row(
+        restored_tracker,
+        FileMutation(
+            path=memory,
+            operation=MutationOp.MOVE,
+            source=MutationSource.SHELL,
+            tool_call_id="mv-away",
+            timestamp=1.0,
+            old_path=restored,
+            before_hash=memory_hash,
+            after_hash=memory_hash,
+        ),
+        FileSnapshot(restored, 1, existed=True, content_hash=restored_hash),
+    )
+    _append_memory_row(
+        restored_tracker,
+        FileMutation(
+            path=restored,
+            operation=MutationOp.MOVE,
+            source=MutationSource.SHELL,
+            tool_call_id="mv-back",
+            timestamp=2.0,
+            old_path=memory,
+            before_hash=None,
+            after_hash=restored_hash,
+        ),
+    )
+    assert _build_period_entries(restored_tracker, restored_tracker.log.periods[0], str(tmp_path)) == []
+    assert _build_session_entries(restored_tracker, str(tmp_path)) == []
+
+
+def test_mutation_summary_classifies_each_path_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import chrys.service.mutations.projection as projection_module
+
+    tracker = _memory_tracker(tmp_path)
+    ordinary = str(tmp_path / "ordinary.txt")
+    for index in range(5):
+        _append_memory_row(
+            tracker,
+            FileMutation(
+                path=ordinary,
+                operation=MutationOp.MODIFY,
+                source=MutationSource.SHELL,
+                tool_call_id=f"c{index}",
+                timestamp=float(index),
+                before_hash="before",
+                after_hash="after",
+            ),
+        )
+    calls: list[str | None] = []
+    original = projection_module.is_reserved_mutation_path
+
+    def spy(path: str | None, *, scan: ReservedPathScan | None = None) -> bool:
+        calls.append(path)
+        return original(path, scan=scan)
+
+    monkeypatch.setattr(projection_module, "is_reserved_mutation_path", spy)
+    summary = tracker.get_session_file_summary()
+    assert ordinary in summary
+    assert calls == [ordinary]

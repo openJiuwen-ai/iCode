@@ -296,6 +296,20 @@ class AcpEventBridge:
                 update.field_meta = with_chrys_metadata(update.field_meta, turn_meta)
         return updates
 
+    def resume_tool_call_update(self, call_id: str) -> acp_schema.ToolCallProgress | None:
+        """Restore an open main-agent tool card to ``in_progress`` after permission is allowed.
+
+        Returns ``None`` when *call_id* does not name an open main-agent card
+        (sub-agent calls and forwarded ACP permissions own no standard card).
+        """
+        if not call_id or call_id not in self._open_tool_calls:
+            return None
+        update = update_tool_call(call_id, status="in_progress")
+        turn_meta = self._turn_meta()
+        if turn_meta:
+            update.field_meta = with_chrys_metadata(update.field_meta, turn_meta)
+        return update
+
     def _content_chunk(
         self, event: InvocationContentDelta
     ) -> acp_schema.AgentMessageChunk | acp_schema.AgentThoughtChunk:
@@ -359,7 +373,7 @@ class AcpEventBridge:
             update = start_tool_call(
                 event.call_id,
                 tool_call_title(event.tool_name, event.tool_kind, event.args),
-                kind=acp_tool_kind(event.tool_kind),
+                kind=acp_tool_kind(event.tool_kind, event.tool_name),
                 status="in_progress",
                 raw_input=to_json_object(event.args),
             )
@@ -728,16 +742,18 @@ def tool_call_title(tool_name: str, tool_kind: str, args: object, *, intent_summ
         elif tool_kind in {KIND_FILESYSTEM_READ, KIND_FILESYSTEM_WRITE}:
             path = args.get("path")
             if isinstance(path, str) and path.strip():
+                if tool_kind == KIND_FILESYSTEM_WRITE and tool_name == "delete_session_tmp":
+                    return _clamp_title(f"Delete {path.strip()}")
                 return _clamp_title(path.strip())
     return _clamp_title(tool_name.replace("_", " ").strip()) or "Tool call"
 
 
-def acp_tool_kind(tool_kind: str) -> acp_schema.ToolKind:
+def acp_tool_kind(tool_kind: str, tool_name: str = "") -> acp_schema.ToolKind:
     """Map a Chrys tool kind to the closest ACP presentation kind."""
     if tool_kind == KIND_FILESYSTEM_READ:
         return "read"
     if tool_kind == KIND_FILESYSTEM_WRITE:
-        return "edit"
+        return "delete" if tool_name == "delete_session_tmp" else "edit"
     if tool_kind == KIND_SHELL:
         return "execute"
     if tool_kind == KIND_SEARCH:

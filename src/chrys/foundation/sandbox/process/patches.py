@@ -355,17 +355,22 @@ def _refuse_change_outside(path: Any, *, dir_fd: int | None = None, follow: bool
         raise sandbox_client.SandboxDenied(target, writing=True)
 
 
+def check_entry_write(path: str) -> None:
+    """Apply the ordinary entry-change policy without opening the path."""
+    _refuse_change_outside(path, follow=False)
+
+
 def _patched_link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
     _refuse_change_outside(dst, dir_fd=dst_dir_fd, follow=False)
     return _original_link(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks)
 
 
-def _patched_exclusive_rename(source: Path, target: Path) -> None:
+def _patched_exclusive_rename(source: str | Path, target: str | Path, *, dir_fd: int | None = None) -> None:
     # File creation can fall back from a hard link to a native exclusive
     # rename. Like os.replace, the latter changes both directory entries.
-    _refuse_change_outside(source, follow=False)
-    _refuse_change_outside(target, follow=False)
-    _original_exclusive_rename(source, target)
+    _refuse_change_outside(source, dir_fd=dir_fd, follow=False)
+    _refuse_change_outside(target, dir_fd=dir_fd, follow=False)
+    _original_exclusive_rename(source, target, dir_fd=dir_fd)
 
 
 def _patched_truncate(path, length):

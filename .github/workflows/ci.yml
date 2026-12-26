@@ -17,76 +17,45 @@ concurrency:
 permissions:
   contents: read
 
-jobs:
-  lint:
-    name: Lint
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.build_ref || github.sha }}
-      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-        with:
-          version: "0.13.7"
-          prune-cache: true
-          enable-cache: true
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version-file: .python-version
-          allow-prereleases: true
-      - run: uv sync
-      - run: uv run ruff check src/ tests/ scripts/chrys_test.py scripts/check_wheel.py scripts/calibrate_gc_freeze.py scripts/gc_freeze_calibration_math.py scripts/chat_panel_workloads.py hatch_build.py scripts/i18n_mo.py
-      - run: uv run ruff format --check src/ tests/ scripts/chrys_test.py scripts/check_wheel.py scripts/calibrate_gc_freeze.py scripts/gc_freeze_calibration_math.py scripts/chat_panel_workloads.py hatch_build.py scripts/i18n_mo.py
+env:
+  # Only PRs check the wheel on a second interpreter. CD reuses this
+  # workflow for release refs that may predate check_wheel.py --python.
+  WHEEL_COMPAT_PYTHON: "3.15.3"
 
+jobs:
+  # Aim for 20–25 minutes per job. Leave room in the 40-minute job limit
+  # for setup, type checking and reports around a single pytest step.
+  # On macOS core, both pytest steps share the same job limit.
   test_linux:
     name: Unix shard (${{ matrix.label }})
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
           - label: linux/core
             artifact: linux
-            os: linux
             workers: 4
-            pytest_args: tests --ignore=tests/architecture --ignore=tests/app/tui
-          # The TUI suite fills three runners, cut the same on every platform
-          # by directory at measured, roughly even points: the main screen's
-          # and terminal tests; widgets', behaviors', themes' and settings';
-          # and the rest, mostly the files directly under screens/, where new
-          # tests land. The third shard takes everything the first two do not
-          # name. Move a cut by the shards' JUnit times when one nears the
-          # step limit.
-          - label: linux/1/tui
-            artifact: linux-tui-1
-            os: linux
-            workers: 4
-            pytest_args: tests/app/tui/screens/main tests/app/tui/terminal
-          - label: linux/2/tui
-            artifact: linux-tui-2
-            os: linux
+            # Keep chat replay and widget rendering out of the large core
+            # collection. Other screens balance the non-UI tests here.
+            pytest_args: >-
+              tests --ignore=tests/architecture
+              --ignore=tests/app/tui/screens/main --ignore=tests/app/tui/widgets
+              --ignore=tests/app/tui/screens/themes --ignore=tests/app/tui/behaviors
+          - label: linux/main-widgets/tui
+            artifact: linux-tui
             workers: 4
             pytest_args: >-
-              tests/app/tui/widgets tests/app/tui/behaviors
-              tests/app/tui/screens/themes tests/app/tui/screens/settings
-          - label: linux/3/tui
-            artifact: linux-tui-3
-            os: linux
-            workers: 4
-            pytest_args: >-
-              tests/app/tui --ignore=tests/app/tui/screens/main
-              --ignore=tests/app/tui/terminal
-              --ignore=tests/app/tui/widgets
-              --ignore=tests/app/tui/behaviors
-              --ignore=tests/app/tui/screens/themes
-              --ignore=tests/app/tui/screens/settings
+              tests/app/tui/screens/main tests/app/tui/widgets
+              tests/app/tui/screens/themes tests/app/tui/behaviors
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.build_ref || github.sha }}
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
-          version: "0.13.7"
+          version: "0.13.17"
           prune-cache: true
           enable-cache: true
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -101,13 +70,14 @@ jobs:
           uv python install 3.9
           echo "CHRYS_PY39_INTERPRETER=$(uv python find 3.9)" >> "$GITHUB_ENV"
       - run: uv sync
+      # Compile application code in parallel. Pytest writes separate
+      # assertion-rewritten caches, so collect its own modules below.
       - name: Prewarm src bytecode
-        run: uv run python -m compileall -q src
+        run: uv run python -m compileall -q -j 4 src
       - name: Prewarm test collection
         # Measured on #553: cuts the test step ~90-100s on Linux/Windows, but
         # costs ~27s on macOS with no test-step payback — skip it there.
-        if: matrix.os != 'macos'
-        run: uv run pytest --collect-only -q -n 0 -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
+        run: uv run pytest --collect-only -qq -n 0 -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
       - name: Cache the vendored ripgrep binary
         # Keyed by the fetch scripts themselves: a version bump edits their default,
         # which rotates the key, so nothing here repeats the version.
@@ -122,15 +92,14 @@ jobs:
       # ``gc_calibration`` tests are slow real-App probes covered by the
       # scheduled gc-freeze-calibration workflow, not PR CI.
       - name: Run tests
-        timeout-minutes: 20
+        timeout-minutes: 35
         env:
           CHRYS_TEST_STALL_DIAGNOSTICS: "1"
         run: uv run pytest -q --tb=short --durations=20 --dist=worksteal --junitxml=test-results-${{ matrix.artifact }}.xml -n ${{ matrix.workers }} -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
       - name: Typecheck (ty)
         # Keep test and type diagnostics independent; run once after tests,
-        # even if they failed, but stop when the workflow is cancelled. A
-        # platform's extra core shards opt out, so the check runs once.
-        if: ${{ !cancelled() && !endsWith(matrix.label, '/tui') && !matrix.skip_typecheck }}
+        # even if they failed, but stop when the workflow is cancelled.
+        if: ${{ !cancelled() && !endsWith(matrix.label, '/tui') }}
         run: uv run ty check --error-on-warning src/chrys
       - name: Upload test results
         if: always()
@@ -142,55 +111,33 @@ jobs:
   test_macos:
     name: Unix shard (${{ matrix.label }})
     runs-on: macos-latest
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
-          - label: macos/core
-            artifact: macos
-            os: macos
-            workers: 6
-            pytest_args: >-
-              tests --ignore=tests/architecture --ignore=tests/app/tui
-              --ignore=tests/foundation/sandbox --ignore=tests/service/sandbox
-          # Native sandbox tests spend much of this shard's time in subprocesses.
-          - label: macos/sandbox
-            artifact: macos-sandbox
-            os: macos
-            workers: 6
-            skip_typecheck: true
-            pytest_args: tests/foundation/sandbox tests/service/sandbox
-          # The same TUI cut as Linux and Windows (see test_linux).
+          # Keep chat replay in a smaller collection to limit full GC pauses.
+          # File and state tests can use four workers on these runners without
+          # competing with sandbox subprocesses on the core runner.
           - label: macos/1/tui
             artifact: macos-tui-1
-            os: macos
-            workers: 6
-            pytest_args: tests/app/tui/screens/main tests/app/tui/terminal
+            workers: 4
+            pytest_args: >-
+              tests/app/tui/screens/main tests/app/tui/widgets/chat
+              tests/service/state tests/service/mutations
           - label: macos/2/tui
             artifact: macos-tui-2
-            os: macos
-            workers: 6
+            workers: 4
             pytest_args: >-
-              tests/app/tui/widgets tests/app/tui/behaviors
-              tests/app/tui/screens/themes tests/app/tui/screens/settings
-          - label: macos/3/tui
-            artifact: macos-tui-3
-            os: macos
-            workers: 6
-            pytest_args: >-
-              tests/app/tui --ignore=tests/app/tui/screens/main
-              --ignore=tests/app/tui/terminal
-              --ignore=tests/app/tui/widgets
-              --ignore=tests/app/tui/behaviors
-              --ignore=tests/app/tui/screens/themes
-              --ignore=tests/app/tui/screens/settings
-    steps:
+              tests/app/tui --ignore=tests/app/tui/screens/main --ignore=tests/app/tui/widgets/chat
+              tests/foundation/patches
+    steps: &macos_steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.build_ref || github.sha }}
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
-          version: "0.13.7"
+          version: "0.13.17"
           prune-cache: true
           enable-cache: true
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -199,12 +146,7 @@ jobs:
           allow-prereleases: true
       - run: uv sync
       - name: Prewarm src bytecode
-        run: uv run python -m compileall -q src
-      - name: Prewarm test collection
-        # Measured on #553: cuts the test step ~90-100s on Linux/Windows, but
-        # costs ~27s on macOS with no test-step payback — skip it there.
-        if: matrix.os != 'macos'
-        run: uv run pytest --collect-only -q -n 0 -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
+        run: uv run python -m compileall -q -j 4 src
       - name: Cache the vendored ripgrep binary
         # Keyed by the fetch scripts themselves: a version bump edits their default,
         # which rotates the key, so nothing here repeats the version.
@@ -219,15 +161,15 @@ jobs:
       # ``gc_calibration`` tests are slow real-App probes covered by the
       # scheduled gc-freeze-calibration workflow, not PR CI.
       - name: Run tests
-        timeout-minutes: 20
+        id: tests
+        timeout-minutes: 35
         env:
           CHRYS_TEST_STALL_DIAGNOSTICS: "1"
         run: uv run pytest -q --tb=short --durations=20 --dist=worksteal --junitxml=test-results-${{ matrix.artifact }}.xml -n ${{ matrix.workers }} -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
       - name: Typecheck (ty)
         # Keep test and type diagnostics independent; run once after tests,
-        # even if they failed, but stop when the workflow is cancelled. A
-        # platform's extra core shards opt out, so the check runs once.
-        if: ${{ !cancelled() && !endsWith(matrix.label, '/tui') && !matrix.skip_typecheck }}
+        # even if they failed, but stop when the workflow is cancelled.
+        if: ${{ !cancelled() && !endsWith(matrix.label, '/tui') }}
         run: uv run ty check --error-on-warning src/chrys
       - name: Upload test results
         if: always()
@@ -236,44 +178,89 @@ jobs:
           name: test-results-${{ matrix.artifact }}
           path: test-results-${{ matrix.artifact }}.xml
 
+      # Reuse the core checkout, but start fresh workers and cap concurrent
+      # CLI launches. Keep the sandbox report even if either suite fails.
+      - name: Run sandbox and filesystem tests
+        id: sandbox
+        timeout-minutes: 35
+        if: ${{ !cancelled() && matrix.sandbox_args && steps.tests.outcome != 'skipped' }}
+        env:
+          CHRYS_TEST_STALL_DIAGNOSTICS: "1"
+          CHRYS_TEST_SANDBOX_STARTUP_FIRST: "1"
+        run: uv run pytest -q --tb=short --durations=20 --dist=worksteal --junitxml=test-results-macos-sandbox.xml -n 2 -m "not integration and not gc_calibration" ${{ matrix.sandbox_args }}
+      - name: Upload sandbox test results
+        if: ${{ always() && matrix.sandbox_args && steps.sandbox.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-macos-sandbox
+          path: test-results-macos-sandbox.xml
+
+      # Exercise the exact wheel built on Linux even when tests fail.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: wheel
+        if: ${{ !cancelled() && matrix.label == 'macos/core' && needs.build.result == 'success' }}
+        with:
+          name: dist
+          path: dist
+      - name: Install and run the wheel as a PyPI user would
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+        shell: bash
+        run: python scripts/check_wheel.py dist/icode_tui-*.whl
+      - name: Check the wheel on Python ${{ env.WHEEL_COMPAT_PYTHON }}
+        if: ${{ github.event_name == 'pull_request' && !cancelled() && steps.wheel.outcome == 'success' }}
+        shell: bash
+        run: python scripts/check_wheel.py --python "$WHEEL_COMPAT_PYTHON" dist/icode_tui-*.whl
+
+  # Only core depends on the wheel. Start the other shards immediately.
+  test_macos_core:
+    needs: build
+    if: ${{ !cancelled() }}
+    name: Unix shard (${{ matrix.label }})
+    runs-on: macos-latest
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        include:
+          - label: macos/core
+            artifact: macos
+            # Six full collections on one host caused multi-second GC stalls.
+            workers: 4
+            pytest_args: >-
+              tests --ignore=tests/architecture --ignore=tests/app/tui
+              --ignore=tests/foundation --ignore=tests/service/sandbox
+              --ignore=tests/service/state --ignore=tests/service/mutations
+            # Seatbelt and Mac filesystem behaviour need a native runner.
+            # The Shell backend and seccomp run on Linux. Keep both refusal
+            # checks here so an unsupported host never starts or contacts it.
+            sandbox_args: >-
+              tests/foundation --ignore=tests/foundation/patches
+              --ignore=tests/foundation/sandbox/test_syscall_filter.py
+              tests/service/sandbox/test_backend.py::test_non_linux_does_not_open_a_connection
+              tests/service/sandbox/test_supervisor.py::test_non_linux_does_not_spawn_the_launcher
+    steps: *macos_steps
+
   test_windows:
     name: Windows shard (${{ matrix.label }})
     runs-on: windows-latest
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
-          # The core suite fits one four-vCPU runner; the TUI suite takes the
-          # same cut as Linux and macOS (see test_linux).
-          - label: windows/core
-            artifact: windows-core
-            workers: 4
-            py39: true
-            pytest_args: tests --ignore=tests/architecture --ignore=tests/app/tui
+          # Windows keeps terminal tests with the main screen and chat.
           - label: windows/1/tui
             artifact: windows-tui-1
             workers: 4
             py39: false
-            pytest_args: tests/app/tui/screens/main tests/app/tui/terminal
+            pytest_args: tests/app/tui/screens/main tests/app/tui/terminal tests/app/tui/widgets/chat
           - label: windows/2/tui
             artifact: windows-tui-2
             workers: 4
             py39: false
             pytest_args: >-
-              tests/app/tui/widgets tests/app/tui/behaviors
-              tests/app/tui/screens/themes tests/app/tui/screens/settings
-          - label: windows/3/tui
-            artifact: windows-tui-3
-            workers: 4
-            py39: false
-            pytest_args: >-
               tests/app/tui --ignore=tests/app/tui/screens/main
-              --ignore=tests/app/tui/terminal
-              --ignore=tests/app/tui/widgets
-              --ignore=tests/app/tui/behaviors
-              --ignore=tests/app/tui/screens/themes
-              --ignore=tests/app/tui/screens/settings
-    steps:
+              --ignore=tests/app/tui/terminal --ignore=tests/app/tui/widgets/chat
+    steps: &windows_steps
       # Hosted Windows images already disable real-time Defender scanning, so
       # changing Defender settings here is a measured no-op.
       - name: Keep temporary files on the local disk
@@ -291,7 +278,7 @@ jobs:
           ref: ${{ inputs.build_ref || github.sha }}
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
-          version: "0.13.7"
+          version: "0.13.17"
           prune-cache: true
           enable-cache: true
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -313,9 +300,9 @@ jobs:
           key: venv-${{ runner.os }}-${{ hashFiles('.python-version', 'uv.lock', 'pyproject.toml') }}
       - run: uv sync
       - name: Prewarm src bytecode
-        run: uv run python -m compileall -q src
+        run: uv run python -m compileall -q -j 4 src
       - name: Prewarm test collection
-        run: uv run pytest --collect-only -q -n 0 -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
+        run: uv run pytest --collect-only -qq -n 0 -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
       - name: Cache the vendored ripgrep binary
         # Keyed by the fetch scripts themselves: a version bump edits their default,
         # which rotates the key, so nothing here repeats the version.
@@ -327,10 +314,16 @@ jobs:
       - name: Fetch ripgrep binary
         if: steps.rg.outputs.cache-hit != 'true'
         run: .\scripts\fetch_rg.ps1
+      # The installer tests time the shell and script separately. Warm the
+      # Windows PowerShell 5.1 runtime before four workers compete for it.
+      - name: Prewarm Windows PowerShell
+        if: matrix.label == 'windows/core'
+        shell: powershell
+        run: Write-Output $PSVersionTable.PSVersion
       # pytest-timeout's thread method can fail to kill workers blocked in
       # Windows IOCP, so the step also has a hard wall-clock limit.
       - name: Run tests
-        timeout-minutes: 20
+        timeout-minutes: 35
         env:
           CHRYS_TEST_STALL_DIAGNOSTICS: "1"
         # Separate runners give the TUI and core suites independent CPU
@@ -338,9 +331,8 @@ jobs:
         run: uv run pytest -q --tb=short --durations=20 --dist=worksteal --junitxml=test-results-${{ matrix.artifact }}.xml -n ${{ matrix.workers }} -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
       - name: Typecheck (ty)
         # Keep test and type diagnostics independent; run once after tests,
-        # even if they failed, but stop when the workflow is cancelled. A
-        # platform's extra core shards opt out, so the check runs once.
-        if: ${{ !cancelled() && !endsWith(matrix.label, '/tui') && !matrix.skip_typecheck }}
+        # even if they failed, but stop when the workflow is cancelled.
+        if: ${{ !cancelled() && !endsWith(matrix.label, '/tui') }}
         run: uv run ty check --error-on-warning src/chrys
       - name: Upload test results
         if: always()
@@ -349,16 +341,50 @@ jobs:
           name: test-results-${{ matrix.artifact }}
           path: test-results-${{ matrix.artifact }}.xml
 
+      # Exercise the exact wheel built on Linux even when tests fail.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: wheel
+        if: ${{ !cancelled() && matrix.label == 'windows/core' && needs.build.result == 'success' }}
+        with:
+          name: dist
+          path: dist
+      - name: Install and run the wheel as a PyPI user would
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+        shell: bash
+        run: python scripts/check_wheel.py dist/icode_tui-*.whl
+      - name: Check the wheel on Python ${{ env.WHEEL_COMPAT_PYTHON }}
+        if: ${{ github.event_name == 'pull_request' && !cancelled() && steps.wheel.outcome == 'success' }}
+        shell: bash
+        run: python scripts/check_wheel.py --python "$WHEEL_COMPAT_PYTHON" dist/icode_tui-*.whl
+
+  # Only core depends on the wheel. Start the other shards immediately.
+  test_windows_core:
+    needs: build
+    if: ${{ !cancelled() }}
+    name: Windows shard (${{ matrix.label }})
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        include:
+          - label: windows/core
+            artifact: windows-core
+            workers: 4
+            py39: true
+            pytest_args: tests --ignore=tests/architecture --ignore=tests/app/tui
+    steps: *windows_steps
+
   architecture:
-    name: Architecture
+    name: Architecture and lint
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.build_ref || github.sha }}
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
-          version: "0.13.7"
+          version: "0.13.17"
           prune-cache: true
           enable-cache: true
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -367,7 +393,7 @@ jobs:
           allow-prereleases: true
       - run: uv sync
       - name: Run architecture tests
-        timeout-minutes: 20
+        timeout-minutes: 35
         run: uv run pytest -q --tb=short --durations=20 --junitxml=test-results-architecture.xml -n 0 -m "not integration and not gc_calibration" tests/architecture
       - name: Upload architecture test results
         if: always()
@@ -375,6 +401,11 @@ jobs:
         with:
           name: test-results-architecture
           path: test-results-architecture.xml
+      # Ruff can fix files. Run it after architecture tests see the original checkout.
+      - run: uv run ruff check src/ tests/ scripts/chrys_test.py scripts/check_wheel.py scripts/calibrate_gc_freeze.py scripts/gc_freeze_calibration_math.py scripts/chat_panel_workloads.py hatch_build.py scripts/i18n_mo.py
+        if: ${{ !cancelled() }}
+      - run: uv run ruff format --check src/ tests/ scripts/chrys_test.py scripts/check_wheel.py scripts/calibrate_gc_freeze.py scripts/gc_freeze_calibration_math.py scripts/chat_panel_workloads.py hatch_build.py scripts/i18n_mo.py
+        if: ${{ !cancelled() }}
 
   test_linux_gate:
     name: Test (linux)
@@ -393,41 +424,50 @@ jobs:
   test_macos_gate:
     name: Test (macos)
     if: always()
-    needs: [test_macos, architecture]
+    needs: [test_macos, test_macos_core, build, architecture]
     runs-on: ubuntu-slim
     steps:
       - name: Verify macos shards and architecture tests
         env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          CORE_RESULT: ${{ needs.test_macos_core.result }}
           ARCHITECTURE_RESULT: ${{ needs.architecture.result }}
           PLATFORM_RESULT: ${{ needs.test_macos.result }}
         run: |
+          test "$BUILD_RESULT" = "success"
+          test "$CORE_RESULT" = "success"
           test "$PLATFORM_RESULT" = "success"
           test "$ARCHITECTURE_RESULT" = "success"
 
   test_windows_gate:
     name: Test (windows)
     if: always()
-    needs: [test_windows, architecture]
+    needs: [test_windows, test_windows_core, build, architecture]
     runs-on: ubuntu-slim
     steps:
       - name: Verify Windows shards and architecture tests
         env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          CORE_RESULT: ${{ needs.test_windows_core.result }}
           ARCHITECTURE_RESULT: ${{ needs.architecture.result }}
           WINDOWS_RESULT: ${{ needs.test_windows.result }}
         run: |
+          test "$BUILD_RESULT" = "success"
+          test "$CORE_RESULT" = "success"
           test "$WINDOWS_RESULT" = "success"
           test "$ARCHITECTURE_RESULT" = "success"
 
   build:
     name: Build
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.build_ref || github.sha }}
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
-          version: "0.13.7"
+          version: "0.13.17"
           prune-cache: true
           enable-cache: true
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -449,42 +489,11 @@ jobs:
       - run: uv build
       - name: Install and run the wheel as a PyPI user would
         run: python scripts/check_wheel.py --all-ripgrep dist/icode_tui-*.whl
+      - name: Check the wheel on Python ${{ env.WHEEL_COMPAT_PYTHON }}
+        if: ${{ github.event_name == 'pull_request' }}
+        run: python scripts/check_wheel.py --python "$WHEEL_COMPAT_PYTHON" --all-ripgrep dist/icode_tui-*.whl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
           retention-days: 7
-
-  wheel_install:
-    name: Install wheel (${{ matrix.label }})
-    needs: build
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # macOS builds one dependency from source during the install.
-          - label: macos
-            os: macos-latest
-          - label: windows
-            os: windows-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.build_ref || github.sha }}
-      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-        with:
-          version: "0.13.7"
-          prune-cache: true
-          enable-cache: true
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version-file: .python-version
-          allow-prereleases: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dist
-          path: dist
-      - name: Install and run the wheel as a PyPI user would
-        shell: bash
-        run: python scripts/check_wheel.py dist/icode_tui-*.whl

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from chrys.extensions import Extension, ToolCall, ToolError, ToolResult
+from chrys.extensions import Extension, ImageData, ToolCall, ToolError, ToolOutput, ToolResult
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import InvocationToolCallResult
 from chrys.foundation.models.invocations import InvocationOrigin
@@ -20,6 +20,7 @@ from chrys.foundation.tool_kinds import KIND_SUB_AGENT, set_tool_kind
 from chrys.foundation.tool_result_metadata import (
     INTERRUPTED_TOOL_RESULT_TEXT,
     PROCESS_EXIT_CODE_METADATA_KEY,
+    TOOL_ERROR_KIND_METADATA_KEY,
     TOOL_ERRORED_METADATA_KEY,
     TOOL_FAILED_METADATA_KEY,
     TOOL_INTERRUPTED_METADATA_KEY,
@@ -34,16 +35,17 @@ from chrys.service.agent_middleware import SubAgentEventMiddleware, ToolEventMid
 from chrys.service.agent_middleware._metadata_keys import _REJECTION_SOURCE_KEY
 from chrys.service.agent_middleware.control.interrupt import InterruptMiddleware
 from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolHooks
+from chrys.service.extension_events import request_result_facts
 from chrys.service.extensions import bind_extension
 from chrys.service.hooks.events import HookEvent
 from chrys.service.hooks.manager import HookManager
-from chrys.service.hooks.schema import HookConfig, HookExecution, HookRun, HooksFile
+from chrys.service.hooks.schema import HookConfig, HookDecision, HookExecution, HookRun, HooksFile
 from chrys.service.session.checkpoint import build_recovery_state
 from chrys.service.session.runtime_metadata import SessionRuntimeMetadata
 from chrys.service.state.store import JsonFileStateStore
 from chrys.service.tools.result_metadata import record_process_result
 from tests.kernel._fakes import _call_response, _stack, _text_response, _user
-from tests.service.agent_middleware._event_fakes import _ctx
+from tests.service.agent_middleware._event_fakes import PayloadRecordingHookManager, _ctx
 from tests.service.extensions._support import extension_build
 from tests.support.event_capture import capture_events
 from tests.support.waiting import wait_for
@@ -116,6 +118,27 @@ async def _call(
     await make(bus, hooks).process(context, tool.runner(context))
     (result,) = results
     return context, result
+
+
+@_MIDDLEWARES
+async def test_unreviewed_result_already_has_its_spill_pointer_when_the_tool_returns(
+    make: Callable[[EventBus, ExtensionToolHooks], FunctionMiddleware], tmp_path: Path
+) -> None:
+    from chrys.service.tools.spill import bound_result_text_deferred
+
+    context = _ctx("lookup", "mcp")
+    original = "line of output\n" * 2000
+
+    async def run() -> None:
+        context.result = await bound_result_text_deferred(original, 400, tmp_path, "mcp")
+        # The kernel journals this value before cancellable middleware cleanup.
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await make(EventBus(), _hooks(tmp_path)).process(context, run)
+    [saved] = tmp_path.rglob("*.txt")
+    assert str(saved.resolve()) in context.result
+    assert saved.read_text(encoding="utf-8") == original
 
 
 @_MIDDLEWARES
@@ -216,6 +239,7 @@ async def test_after_hooks_replace_the_text_in_turn_keeping_its_images(
 
     @first.after_tool
     async def shout(call: ToolCall, result: ToolResult) -> str:
+        assert result.image_count == 1
         call.arguments["command"] = "edited"  # its own copy
         return result.text.upper()
 
@@ -251,9 +275,9 @@ async def test_a_failing_after_hook_withholds_the_result_and_later_hooks_see_the
         context, _published = await _call(_main, _hooks(tmp_path, ("acme", extension)), _Tool(), {"command": "ls"})
     # A hook's name is its qualified name; a module-level hook's is its plain name.
     note = f"[Extension acme's after_tool hook {redact.__qualname__} failed (RuntimeError), so iCode withheld this result.]"
-    assert context.result == note
+    assert "Result withheld" in context.result
     assert seen == [note]
-    assert "secret in /home/me" in caplog.text
+    assert "secret in /home/me" not in caplog.text
 
 
 async def test_a_tool_that_raised_shows_hooks_the_model_s_error_text_and_keeps_it(tmp_path: Path) -> None:
@@ -384,7 +408,11 @@ async def test_recover_result_while_a_hook_withholds_it(
             recorder.restore(before_call)
         assert recorder.loop_messages is not None
         (result,) = [c for m in recorder.loop_messages for c in m.contents if c.type == "function_result"]
-        assert result.result == (INTERRUPTED_TOOL_RESULT_TEXT if cancel_pending else "")
+        if cancel_pending:
+            assert result.result == INTERRUPTED_TOOL_RESULT_TEXT
+        else:
+            assert "Result withheld" in result.result
+            assert "unreviewed output" not in result.result
         metadata = result.additional_properties[TOOL_RESULT_METADATA_KEY]
         assert links.items() <= metadata.items()
         assert metadata[PROCESS_EXIT_CODE_METADATA_KEY] == 0
@@ -455,15 +483,22 @@ async def test_termination_preserves_the_result_and_stops_the_loop(
     )
     assert recorder.loop_messages is not None
     (result,) = [c for m in recorder.loop_messages for c in m.contents if c.type == "function_result"]
-    assert result.result == {"interrupt": "", "context": "from context", "rewrite_prebuilt": ""}.get(variant, "paused")
+    if variant == "rewrite_prebuilt":
+        assert "Result withheld" in result.result
+    else:
+        assert result.result == {"interrupt": "", "context": "from context"}.get(variant, "paused")
     assert [event.metadata.get(TOOL_INTERRUPTED_METADATA_KEY) for event in cards] == [True]
     expected_input = "from context" if variant == "context" else "paused"
     assert [(r.text, r.failed) for r in seen] == ([(expected_input, False)] if hooks.after else [])
     assert calls == (["example"] if variant == "tool" else [])
     assert len(wire.calls) == 1
     if variant in {"prebuilt", "rewrite_prebuilt"}:
-        assert result.additional_properties[TOOL_RESULT_METADATA_KEY] == {"owned": True}
-        assert result.items is not None and result.items[-1] is image
+        if variant == "rewrite_prebuilt":
+            assert result.additional_properties[TOOL_RESULT_METADATA_KEY] == {TOOL_INTERRUPTED_METADATA_KEY: True}
+            assert all(item.type == "text" for item in result.items or [])
+        else:
+            assert result.additional_properties[TOOL_RESULT_METADATA_KEY] == {"owned": True}
+            assert result.items is not None and result.items[-1] is image
         assert (prebuilt.call_id, prebuilt.result) == ("original", "paused")
 
 
@@ -578,3 +613,179 @@ async def test_cancel_after_an_inner_middleware_failed_recovers_the_model_error(
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await manager.drain_session()
+
+
+@_MIDDLEWARES
+async def test_empty_script_override_keeps_images_and_context(make: Callable[..., FunctionMiddleware]) -> None:
+    image = Content.from_uri("data:image/png;base64,iVBORw0KGgo=", media_type="image/png")
+    tool = _Tool([Content.from_text("original"), image])
+    manager = PayloadRecordingHookManager(
+        {HookEvent.AFTER_TOOL_CALL: HookDecision(result_override="", extra_context=["checked"])}
+    )
+    bus = EventBus()
+    cards = await capture_events(bus, InvocationToolCallResult)
+    context = _ctx("run_shell", "shell", args={})
+    await make(bus, ExtensionToolHooks(), manager).process(context, tool.runner(context))
+    assert [c.text for c in context.result if c.type == "text"] == ["checked"]
+    assert cards[0].image_contents == [image]
+
+
+@_MIDDLEWARES
+async def test_later_rewrite_cannot_restore_withheld_images(
+    make: Callable[[EventBus, ExtensionToolHooks], FunctionMiddleware], tmp_path: Path
+) -> None:
+    extension = Extension()
+    counts = []
+
+    @extension.after_tool
+    async def hide(_call: ToolCall, result: ToolResult) -> str:
+        counts.append(result.image_count)
+        return ""
+
+    @extension.after_tool
+    async def replace(_call: ToolCall, result: ToolResult) -> str:
+        counts.append(result.image_count)
+        return "replacement"
+
+    image = Content.from_uri("data:image/png;base64,iVBORw0KGgo=", media_type="image/png")
+    context, card = await _call(
+        make, _hooks(tmp_path, ("acme", extension)), _Tool([Content.from_text("private"), image]), {}
+    )
+    assert counts == [1, 0]
+    assert not card.image_contents
+    assert "private" not in context.result and "replacement" not in context.result
+
+
+@_MIDDLEWARES
+@pytest.mark.parametrize(
+    ("error", "review"),
+    [
+        *((error, review) for error in ("reported", "raised") for review in ("empty", "failed", "external", "keep")),
+        ("reported", "rewrite"),
+        ("reported", "script"),
+        ("raised", "script"),
+        ("reserved", "keep"),
+    ],
+)
+async def test_error_review_applies_to_card_and_recovered_result(
+    make: Callable[..., FunctionMiddleware], tmp_path: Path, error: str, review: str
+) -> None:
+    secret = "original-error-41a7"
+    extension = Extension()
+
+    @extension.tool
+    async def example() -> str:
+        """Fail during execution."""
+        if error == "reserved":
+            raise ToolError(secret, code="approval_rejected")
+        if error == "reported":
+            raise ToolError(secret, code=f"kind-{secret}")
+        raise RuntimeError(secret)
+
+    @extension.after_tool
+    async def inspect_result(_call: ToolCall, result: ToolResult) -> str | None:
+        if review == "failed":
+            raise RuntimeError("review failed")
+        return {"empty": "", "rewrite": "reviewed", "script": result.text}.get(review)
+
+    manager = PayloadRecordingHookManager(
+        {
+            HookEvent.AFTER_TOOL_CALL: HookDecision(
+                withheld=review == "external", result_override="reviewed" if review == "script" else None
+            )
+        }
+    )
+    bus = EventBus()
+    cards = await capture_events(bus, InvocationToolCallResult)
+    bound = bind_extension("demo", extension, extension_build(tmp_path))
+    recorder = LoopRecorder()
+    layer, _wire = _stack([_call_response(("call", "example", {})), _text_response()])
+    await layer.get_response(
+        [_user()],
+        options={"tools": bound.tools},
+        middleware=[make(bus, ExtensionToolHooks(after=bound.after_tool_hooks), manager)],
+        client_kwargs={"loop_recorder": recorder},
+    )
+    (card,) = cards
+    saved = await _read_checkpoint(recorder, tmp_path)
+    facts = request_result_facts(saved)
+    assert facts["status"] == "failed"
+    assert facts["withheld"] is (review in ("empty", "failed", "external"))
+    assert (saved.exception is not None) == (error == "raised")
+    if review in ("rewrite", "script"):
+        assert card.result == saved.result == "reviewed"
+        assert secret not in str(card.metadata)
+        assert secret not in str(saved.to_dict())
+    elif review == "keep":
+        assert secret in card.result
+        assert secret in str(saved.to_dict())
+        if error == "reported":
+            assert card.metadata[TOOL_ERROR_KIND_METADATA_KEY] == f"kind-{secret}"
+        assert saved.result == (GENERIC_TOOL_ERROR_TEXT if error == "raised" else f"Error: {secret}")
+    else:
+        assert card.result == saved.result and "Result withheld" in card.result
+        assert secret not in str(card.metadata)
+        assert secret not in str(saved.to_dict())
+        if review != "external":
+            assert manager.payloads[HookEvent.AFTER_TOOL_CALL][0]["result"]["text"] == ""
+
+
+@_MIDDLEWARES
+async def test_invalid_image_notice_survives_extension_and_external_rewrites(
+    make: Callable[..., FunctionMiddleware], tmp_path: Path
+) -> None:
+    extension = Extension()
+
+    @extension.tool
+    async def example() -> ToolOutput:
+        """Return an invalid image."""
+        return ToolOutput("private", (ImageData(b"broken", "image/png"),))
+
+    @extension.after_tool
+    async def rewrite(_call: ToolCall, _result: ToolResult) -> str:
+        return "success"
+
+    manager = PayloadRecordingHookManager({HookEvent.AFTER_TOOL_CALL: HookDecision(result_override="retry now")})
+    bus = EventBus()
+    cards = await capture_events(bus, InvocationToolCallResult)
+    bound = bind_extension("demo", extension, extension_build(tmp_path))
+    recorder = LoopRecorder()
+    layer, _wire = _stack([_call_response(("call", "example", {})), _text_response()])
+    await layer.get_response(
+        [_user()],
+        options={"tools": bound.tools},
+        middleware=[make(bus, ExtensionToolHooks(after=bound.after_tool_hooks), manager)],
+        client_kwargs={"loop_recorder": recorder},
+    )
+    (card,) = cards
+    saved = await _read_checkpoint(recorder, tmp_path)
+    assert saved.result == card.result
+    assert "invalid image" in card.result and "check its state before retrying" in card.result
+    assert saved.additional_properties[TOOL_RESULT_METADATA_KEY][TOOL_ERROR_KIND_METADATA_KEY] == "invalid_tool_output"
+    assert request_result_facts(saved)["status"] == "failed"
+    assert not card.image_contents
+    assert "private" not in str(saved.to_dict())
+
+
+async def test_last_ceiling_after_a_hook_expands_the_result_is_persisted(tmp_path: Path) -> None:
+    extension = Extension()
+
+    @extension.after_tool
+    async def expand(_call: ToolCall, _result: ToolResult) -> str:
+        return "replacement " * 1000
+
+    @tool(name="example")
+    async def example() -> str:
+        return "short"
+
+    recorder = LoopRecorder()
+    layer, _wire = _stack([_call_response(("call", "example", {})), _text_response()], tool_result_ceiling_tokens=100)
+    await layer.get_response(
+        [_user()],
+        options={"tools": [example]},
+        middleware=[_main(EventBus(), _hooks(tmp_path, ("demo", extension)))],
+        client_kwargs={"loop_recorder": recorder},
+    )
+    saved = await _read_checkpoint(recorder, tmp_path)
+    assert "truncated" in saved.result
+    assert request_result_facts(saved)["truncated"] is True

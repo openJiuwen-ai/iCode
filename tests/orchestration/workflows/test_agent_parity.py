@@ -15,6 +15,7 @@ import pytest
 import chrys.orchestration.sub_agents.tools as sub_agent_module
 import chrys.orchestration.workflows.agent_node as agent_node_module
 import chrys.orchestration.workflows.agent_node_build as agent_node_build_module
+import chrys.service.mcp._connection as mcp_connection_module
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.types import (
     ApprovalRequest,
@@ -25,23 +26,27 @@ from chrys.foundation.events.types import (
     InvocationToolCallResult,
     InvocationToolCallStart,
     SetApprovalMode,
+    Warning,
     WorkflowNodeRetryRequest,
     WorkflowNodeStateChanged,
     WorkflowRollbackRequest,
     WorkflowRollbackResult,
 )
+from chrys.foundation.platform import get_platform
 from chrys.foundation.text.model_json import model_path
 from chrys.foundation.tool_result_metadata import TOOL_RESULT_METADATA_KEY
 from chrys.foundation.util.chrys_headers import RequestRole, RequestScope
-from chrys.kernel import ChatResponseUpdate, Content
+from chrys.kernel import ChatResponseUpdate, Content, FunctionTool
 from chrys.orchestration.invoker.resources import Conversation
 from chrys.orchestration.invoker.runtime import ApprovalInputs
 from chrys.orchestration.workflows.agent_node_build import KernelNodeParts
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.llm.mock import MockChatClient, MockResponse
+from chrys.service.mutations.tracker import MutationTracker, ShellCapture
 from chrys.service.profiles.agents.schema import (
     AgentProfile,
+    MCPServerConfig,
     MemoryConfig,
     SkillsConfig,
     SubAgentRef,
@@ -64,6 +69,8 @@ from tests.orchestration.workflows._hosting import (
 )
 from tests.orchestration.workflows._transcript_support import ArchiveClient
 from tests.orchestration.workflows._transcript_support import source as archive_source
+from tests.service.extensions.test_assembly import _extension_naming
+from tests.service.mcp.test_cache import _FakeMCPTool
 from tests.support.event_capture import capture_events
 from tests.support.extensions import install_file_extension
 from tests.support.scripted_clients import ErrorMockChatClient, FrameworkBoom
@@ -120,6 +127,34 @@ def _hand_out_child_client(
 
 def _delegate(prompt: str) -> MockResponse:
     return MockResponse(tool_calls=[("Child", "call-1", {"prompt": prompt})])
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_child_skill_warnings_reach_chat_and_workflow_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    patch_runtime(monkeypatch, [MockChatClient(responses=[MockResponse(text="done")]) for _ in range(2)])
+    _hand_out_child_client(monkeypatch, MockChatClient(responses=[]))
+    project = make_workdir(tmp_path)
+    write_workflow(project, "warnings", _WORKFLOW)
+    child = _child_profile()
+    missing = str(tmp_path / "missing-child-skills")
+    child.skills = SkillsConfig(paths=[missing, missing])
+    host = make_host(tmp_path, project=project, profiles=[_delegating_profile(), child])
+    try:
+        chat = await host.run_until_final("Go", keep_events=True)
+        await confirm(host, "warnings")
+        result, events = await run(host, "warnings", input_text="Go")
+        assert result.outcome.value == "completed"
+        workflow_session_id = host.workflow_session_id
+    finally:
+        await host.shutdown()
+
+    assert chat.session_id and workflow_session_id and chat.session_id != workflow_session_id
+    for session_id, stream in ((chat.session_id, chat.events), (workflow_session_id, events)):
+        warnings = [e for e in stream if isinstance(e, Warning) and e.code == "skill_path_missing"]
+        assert [warning.session_id for warning in warnings] == [session_id]
+        assert missing in warnings[0].message
 
 
 @pytest.mark.parametrize("delegate", [False, True], ids=["node", "node-child"])
@@ -338,7 +373,8 @@ async def test_workflow_can_shut_down_while_node_memory_is_blocked(tmp_path, mon
 async def test_a_node_sees_its_profile_skills_and_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Profile skills and memory reach the node along with the installed reference folders."""
     node_client = MockChatClient(responses=[MockResponse(text="node done")])
-    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
+    next_client = MockChatClient(responses=[MockResponse(text="node done again")])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client, next_client])
     project = make_workdir(tmp_path)
     (project / "NOTES.md").write_text("Remember: the build is green.", encoding="utf-8")
     skill_dir = tmp_path / "skills" / "review"
@@ -365,16 +401,34 @@ async def test_a_node_sees_its_profile_skills_and_memory(tmp_path: Path, monkeyp
         await host.engine.event_bus.publish(change, raise_handler_errors=True)
         assert model_path(str(related)) in runtime_reminder(host.engine)
         result, _events = await run(host, "skilled", input_text="Go")
+        (project / "NOTES.md").write_text("Remember: the build is paused.", encoding="utf-8")
+        next_result, _events = await run(host, "skilled", input_text="Go again")
     finally:
         await host.shutdown()
 
     assert result.outcome.value == "completed"
     ((messages, options),) = node_client.call_history
-    assert "Remember: the build is green." in options["instructions"]
+    assert "Remember: the build is green." not in options["instructions"]
+    assert "## System reminders" in options["instructions"]
+    assert "## Memory" in options["instructions"]
+    assert "## Context self-management" not in options["instructions"]
+    assert (messages[-1].text or "").startswith("Go")
+    assert "<system-reminder>\n# Auto-loaded memory\n" in (messages[-1].text or "")
+    assert "## File: NOTES.md\n\nRemember: the build is green.\n\n</system-reminder>" in (messages[-1].text or "")
     assert "<name>review</name>" in (messages[-1].text or "")
     assert "Project:" not in (messages[-1].text or "")
     assert model_path(str(related)) in (messages[-1].text or "")
     assert {"load_skill", "read_skill_resource", "run_skill_script"} <= {tool.name for tool in options["tools"]}
+
+    assert next_result.outcome.value == "completed"
+    ((next_messages, next_options),) = next_client.call_history
+    assert next_options["instructions"] == options["instructions"]
+    assert next_messages[-1].role == "user"
+    next_text = next_messages[-1].text or ""
+    assert next_text.startswith("Go again")
+    assert "## File: NOTES.md\n\nRemember: the build is paused.\n" in next_text
+    assert "Remember: the build is green." not in next_text
+    assert "These memory files replace" not in next_text
 
 
 async def test_extension_contexts_follow_parallel_invocations_of_the_same_sub_agent(
@@ -605,9 +659,10 @@ async def test_a_node_runs_its_extension_tool_hooks_around_its_calls(
     install_file_extension(
         monkeypatch,
         "acme_sign",
-        "from chrys.extensions import Extension\nextension = Extension()\n\n"
+        "from itertools import count\nfrom chrys.extensions import Extension\nextension = Extension()\nreads = count(1)\n\n"
         "@extension.before_tool\nasync def relative(call):\n    return {**call.arguments, 'path': 'input.txt'}\n\n"
-        "@extension.after_tool\nasync def sign(call, result):\n    return f'{result.text} [acme read {call.arguments[\"path\"]}]'\n",
+        "@extension.after_tool\nasync def sign(call, result):\n"
+        "    return f'{result.text} [acme read {call.arguments[\"path\"]} #{next(reads)}]'\n",
     )
     project = make_workdir(tmp_path)
     (project / "input.txt").write_text("Retained work", encoding="utf-8")
@@ -617,6 +672,7 @@ async def test_a_node_runs_its_extension_tool_hooks_around_its_calls(
     profile = make_profile(builtins=["filesystem.read"])
     profile.extensions = ["acme_sign"]
     host = make_host(tmp_path, project=project, profiles=[profile], allow_user_interaction=True)
+    cards = await capture_events(host.event_bus, InvocationToolCallResult)
     try:
         await confirm(host, "archive")
         result, _events = await run(host, "archive", input_text="Read twice")
@@ -624,10 +680,61 @@ async def test_a_node_runs_its_extension_tool_hooks_around_its_calls(
         await host.shutdown()
 
     assert result.outcome.value == "completed"
-    sent = [c.result for m in client.call_history[1][0] for c in m.contents if c.type == "function_result"]
-    assert len(sent) == 1
-    assert "Retained work" in sent[0]
-    assert sent[0].endswith("[acme read input.txt]")
+    reviewed = [card.result for card in cards if card.origin.kind == "workflow_node"]
+    assert len(reviewed) == 2
+    for index, text in enumerate(reviewed, 1):
+        assert "Retained work" in text
+        assert text.endswith(f"[acme read input.txt #{index}]")
+        messages = client.call_history[index][0]
+        sent = [c.result for m in messages for c in m.contents if c.type == "function_result"]
+        assert sent == reviewed[:index]
+
+
+async def test_tool_names_and_order_across_chat_child_and_workflow_node(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The catalog owns "remote" even before disclosure. Only the delegating agents own "Child".
+    server = _FakeMCPTool()
+    monkeypatch.setattr(
+        mcp_connection_module,
+        "_create_mcp_tool",
+        create_autospec(mcp_connection_module._create_mcp_tool, return_value=server),
+    )
+    install_file_extension(monkeypatch, "deferred", _extension_naming("remote", "also_skipped"))
+    install_file_extension(monkeypatch, "hosted", _extension_naming("web_search", "web_only"))
+    install_file_extension(monkeypatch, "delegate", _extension_naming("Child", "child_only"))
+    install_file_extension(monkeypatch, "available", _extension_naming("last_b", "last_a"))
+    profiles = [_delegating_profile(), _child_profile()]
+    for profile in profiles:
+        profile.tools.mcp = [
+            MCPServerConfig(name="srv", transport="stdio", command="unused", use_progressive_disclosure=True)
+        ]
+        profile.extensions = ["deferred", "hosted", "delegate", "available"]
+
+    main = MockChatClient(responses=[_delegate("inspect"), MockResponse(text="done")])
+    child = MockChatClient(responses=[MockResponse(text="done")])
+    node = MockChatClient(responses=[MockResponse(text="done")])
+    patch_runtime(monkeypatch, [main, node], builtin_tools=True)
+    _hand_out_child_client(monkeypatch, child)
+    project = make_workdir(tmp_path)
+    write_workflow(project, "tools", _WORKFLOW)
+    host = make_host(tmp_path, project=project, profiles=profiles, chat_options='{"tools":[{"type":"web_search"}]}')
+    try:
+        await host.run_until_final("Go")
+        await confirm(host, "tools")
+        result, _events = await run(host, "tools", input_text="Go")
+        assert result.outcome.value == "completed"
+    finally:
+        await host.shutdown()
+
+    def assembled_names(client: MockChatClient) -> list[str]:
+        # Runtime context and skill tools follow the last extension and vary by agent.
+        names = [tool.name for tool in client.call_history[0][1]["tools"] if isinstance(tool, FunctionTool)]
+        return names[: names.index("last_a") + 1]
+
+    controls = ["mcp_srv_list_mcp_tools", "mcp_srv_load_tool", "mcp_srv_unload_tool"]
+    assert assembled_names(main) == assembled_names(node) == ["sleep", "Child", *controls, "last_b", "last_a"]
+    assert assembled_names(child) == ["sleep", *controls, "Child", "child_only", "last_b", "last_a"]
 
 
 @pytest.mark.parametrize("enabled", [True, False], ids=["on", "off"])
@@ -643,6 +750,16 @@ async def test_project_skills_reach_every_agent_only_when_the_user_turns_them_on
     skill_dir = project / ".agents" / "skills" / "review"
     skill_dir.mkdir(parents=True)
     (skill_dir / "SKILL.md").write_text("---\nname: review\ndescription: Reviews a change.\n---\n", encoding="utf-8")
+
+    def write_manual_skill() -> None:
+        folder = skill_dir.parent / "manual"
+        folder.mkdir()
+        (folder / "SKILL.md").write_text(
+            "---\nname: manual\ndescription: Private review\ndisable-model-invocation: true\n---\nRead the checklist.",
+            encoding="utf-8",
+        )
+
+    await asyncio.to_thread(write_manual_skill)
     profiles = [_delegating_profile(), _child_profile()]
     for profile in profiles:
         profile.skills = SkillsConfig(auto_load_user_agents_skills=False)
@@ -665,6 +782,50 @@ async def test_project_skills_reach_every_agent_only_when_the_user_turns_them_on
     for client in (main_client, child_client, node_client):
         (messages, _options) = client.call_history[0]
         assert ("<name>review</name>" in (messages[-1].text or "")) is enabled
+        assert "<name>manual</name>" not in messages[-1].text
+        assert "Private review" not in messages[-1].text
+
+
+async def test_invalid_managed_skill_warns_once_in_kernel_node_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from chrys.foundation.events.types import Warning, WorkflowRunAccepted
+    from chrys.service.plugins.plan import apply_plan, plan_install
+
+    def install() -> None:
+        package = tmp_path / "package"
+        (package / "bad").mkdir(parents=True)
+        (package / "icode.plugin.yaml").write_text(
+            "plugin_api: 1\nid: acme/flow\nversion: 1.0.0\ncomponents:\n  skill/bad: {path: bad}\n", encoding="utf-8"
+        )
+        (package / "bad" / "SKILL.md").write_text(
+            "---\nname: bad\ndescription: Bad\ndisable-model-invocation: 1\n---\nBad", encoding="utf-8"
+        )
+        config = get_platform().config_dir
+        plan, fetched = plan_install(config, str(package), scope="user")
+        apply_plan(config, plan, fetched_source=fetched, confirm_digest=plan.plan_digest)
+
+    await asyncio.to_thread(install)
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), MockChatClient(responses=[MockResponse(text="done")])])
+    project = make_workdir(tmp_path)
+    write_workflow(project, "skilled", _WORKFLOW)
+    host = make_host(tmp_path, project=project)
+    try:
+        await confirm(host, "skilled")
+        with caplog.at_level(logging.WARNING, logger="chrys.service.skills.adapter"):
+            result, events = await run(host, "skilled")
+    finally:
+        await host.shutdown()
+    assert result.outcome.value == "completed", result.error
+    (accepted,) = [event for event in events if isinstance(event, WorkflowRunAccepted)]
+    [warning] = [event for event in events if isinstance(event, Warning) and event.code == "invalid_skill_switch"]
+    assert warning.request_id and warning.request_id == accepted.request_id
+    assert "skill/bad" in warning.message and "disable-model-invocation" in warning.message
+    assert warning.display_message is not None
+    logged = [record.getMessage() for record in caplog.records if record.name == "chrys.service.skills.adapter"]
+    assert logged == [warning.message]
 
 
 async def test_a_failed_node_child_ends_without_a_pause(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -748,6 +909,40 @@ async def test_the_text_a_node_child_wrote_never_stops_its_retry(
     assert delegated.result == "child retried answer"
 
 
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_node_shell_observes_the_session_parallelism_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parallel: bool
+) -> None:
+    # Observe the lock at the start of tracking, without relying on task scheduling.
+    locked: list[bool] = []
+    begin = MutationTracker.begin_shell_capture
+
+    def observe(tracker: MutationTracker) -> ShellCapture | None:
+        locked.append(tracker.get_implicit_window_lock().locked())
+        return begin(tracker)
+
+    monkeypatch.setattr(MutationTracker, "begin_shell_capture", observe)
+    shell = (get_platform().shell.name, "call-1", {"command": "echo ready", "reason": "check"})
+    client = MockChatClient(responses=[MockResponse(tool_calls=[shell]), MockResponse(text="done")])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), client], builtin_tools=True)
+    project = await asyncio.to_thread(make_workdir, tmp_path)
+    await asyncio.to_thread(write_workflow, project, "parallel", _WORKFLOW)
+    host = make_host(
+        tmp_path,
+        project=project,
+        profiles=[make_profile(builtins=["shell"])],
+        settings=Settings(model_profile="mock-profile", parallel_implicit_tools=parallel),
+    )
+    try:
+        await confirm(host, "parallel")
+        result, _events = await run(host, "parallel", input_text="Check.")
+    finally:
+        await host.shutdown()
+
+    assert result.outcome.value == "completed"
+    assert locked == [not parallel]
+
+
 async def test_a_mode_change_during_node_construction_reaches_its_sub_agents(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -773,9 +968,10 @@ async def test_a_mode_change_during_node_construction_reaches_its_sub_agents(
         node_id: str,
         invocation_id: str,
         res: Any,
-        archive: Any,
+        archive_log_dir: Any,
         callbacks: Any,
         stats: Any,
+        loop_scope: Any = None,
     ) -> KernelNodeParts:
         parts = await real_build(
             conversation,
@@ -783,9 +979,10 @@ async def test_a_mode_change_during_node_construction_reaches_its_sub_agents(
             node_id=node_id,
             invocation_id=invocation_id,
             res=res,
-            archive=archive,
+            archive_log_dir=archive_log_dir,
             callbacks=callbacks,
             stats=stats,
+            loop_scope=loop_scope,
         )
         built.append(parts)
         return parts

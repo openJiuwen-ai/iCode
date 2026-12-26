@@ -55,6 +55,7 @@ from chrys.foundation.events.types import (
     WorkspaceUpdated,
 )
 from chrys.foundation.i18n import DisplayBlock
+from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import Workspace
 from chrys.orchestration.engine.session_lifecycle import SESSION_RESTART_FAILED
 from chrys.service.llm.mock import MockChatClient, MockResponse
@@ -391,6 +392,10 @@ async def test_a_switch_that_starts_a_host_s_first_session_leaves_the_new_sessio
     assert _agent(engine) == "QA"
     assert engine.session.new_session_agent == ""
 
+    await _publish(engine, SettingsReload(manual=True, session_id=engine.session_id))
+    assert engine.session.new_session_agent == ""
+    assert engine.lifecycle.new_session_profile() is None
+
 
 # ---------------------------------------------------------------------------
 # Item 12: every rebuild builds on the session's own model (§3.1)
@@ -436,6 +441,27 @@ async def test_rebuilds_keep_the_session_s_own_model(
 # ---------------------------------------------------------------------------
 # Item 13: closing the session ends its own choice; closing it in place keeps it (R10a)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("close", ["new", "clear"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_new_session_keeps_native_launch_agent_when_name_looks_like_plugin_id(
+    agent_engine: AgentEngineFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, close: str
+) -> None:
+    reviewer = dataclasses.replace(_profile("agent_0123456789abcdef01234567"), id="native-reviewer")
+    started = await _start(agent_engine, monkeypatch, tmp_path, agents=(*_AGENTS, reviewer), launch=False)
+    engine = started.engine
+    engine.session.surface = SessionSurface.TUI
+    profile = started.agents.resolve_selector(reviewer.id)
+    assert profile is reviewer
+    await engine.start(profile)
+    await _complete_turn(engine)
+    previous = engine.session_id
+
+    await _publish(engine, SessionNew() if close == "new" else SessionClear(session_id=previous))
+
+    assert engine.session_id != previous
+    _assert_defaults(engine, agent=reviewer.name)
 
 
 @pytest.mark.parametrize("close", ["new", "clear"])
@@ -553,6 +579,23 @@ async def test_a_hash_pick_makes_the_agent_the_session_s_and_the_default(
     assert engine.session.new_session_agent == "QA"
     await _publish(engine, (SessionNew()))
     _assert_defaults(engine, agent="QA")
+
+
+async def test_fallback_after_renaming_both_agents_keeps_the_launch_agent(
+    agent_engine: AgentEngineFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    launch = replace(_profile("A"), id="launch")
+    temporary = replace(_profile("B"), id="temporary")
+    started = await _start(agent_engine, monkeypatch, tmp_path, agent=launch, agents=(launch, temporary))
+    engine = started.engine
+    await _switch(engine, agent="B")
+    for agent in (launch, temporary):
+        started.agents.remove(agent.name)
+        started.agents.register(replace(agent, name=agent.name + "2"))
+    await _publish(engine, AgentProfileSwitch(profile_name="B2", source="fallback"))
+    assert _agent(engine) == "B2"
+    await _publish(engine, SessionNew())
+    _assert_defaults(engine, agent="A2")
 
 
 @pytest.mark.parametrize("deleted", ["session_agent", "default_agent"])
@@ -1193,6 +1236,35 @@ async def test_rebuild_in_a_moved_link_loads_that_directory_hooks_and_reports_it
     assert engine.session.hook_manager is not None
     assert transition_command.result is not None and transition_command.result.error is None
     assert [event.code for event in events if isinstance(event, Warning)] == ["setting_rejected"]
+
+
+@pytest.mark.parametrize("action", ["new", "clear"])
+async def test_failed_settings_read_warns_the_incoming_session(agent_engine, monkeypatch, tmp_path, action):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    started = await _start(agent_engine, monkeypatch, tmp_path, loaded=load_settings(workdir=workspace))
+    engine = started.engine
+    await _complete_turn(engine)
+    previous = engine.session_id
+    identity = engine.settings_handle.base.workdir_identity
+    workspace.rename(tmp_path / "old")
+    workspace.mkdir()
+    request = SessionNew() if action == "new" else SessionClear(session_id=previous)
+    with monkeypatch.context() as patch:
+        read = create_autospec(load_settings, side_effect=OSError("settings unavailable"))
+        patch.setattr("chrys.orchestration.engine.session_lifecycle.load_settings", read)
+        async with capture_event_sequence(engine.event_bus, Warning) as events:
+            await _publish(engine, request)
+        read.assert_called_once()
+
+    assert request.result.committed and request.result.error is None
+    assert engine.session_id not in (previous, None)
+    assert engine.settings_handle.base.workdir_identity == identity
+    assert [(event.code, event.session_id) for event in events] == [
+        ("settings_workdir_config_read_failed", engine.session_id)
+    ]
+    await _publish(engine, SetModelProfile(profile_id=OTHER_MODEL))
+    assert engine.settings_handle.base.workdir_identity != identity
 
 
 async def test_build_with_settings_of_no_directory_does_not_reload(agent_engine, monkeypatch, tmp_path):

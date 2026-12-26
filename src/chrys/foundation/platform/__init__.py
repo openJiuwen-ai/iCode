@@ -14,7 +14,8 @@ import ntpath
 import os
 import platform
 import shutil
-from collections.abc import Generator
+import time
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -270,18 +271,26 @@ def _win32_error() -> OSError:
     return windows_ctypes.WinError(windows_ctypes.get_last_error())
 
 
-def _open_clipboard_with_retry(
-    api: _Win32ClipboardAPI, attempts: int = 5, delay: float = 0.01, *, owner: int | None = None
-) -> None:
-    """Acquire the clipboard. Retries on transient ERROR_ACCESS_DENIED."""
-    import time
+class _ClipboardBusyError(PermissionError):
+    """OpenClipboard stayed locked before we could modify the clipboard."""
 
-    for i in range(attempts):
-        if api.user32.OpenClipboard(owner):
-            return
-        if i == attempts - 1:
-            raise _win32_error()
-        time.sleep(delay)
+
+def _open_clipboard_with_retry(
+    api: _Win32ClipboardAPI, *, owner: int | None = None, retry: Callable[[], bool] | None = None
+) -> None:
+    """Keep synchronous probes short. Only the isolated writer can authorize further attempts."""
+    attempts = 0
+    while not api.user32.OpenClipboard(owner):
+        error = _win32_error()
+        if retry is None:
+            attempts += 1
+            if attempts >= 5:
+                raise error
+            time.sleep(0.01)
+        elif not isinstance(error, PermissionError):
+            raise error
+        elif not retry():
+            raise _ClipboardBusyError("System clipboard is busy") from error
 
 
 @contextmanager
@@ -301,7 +310,7 @@ def _clipboard_owner(api: _Win32ClipboardAPI) -> Generator[int]:
         api.user32.DestroyWindow(window)
 
 
-def _clipboard_copy_windows(text: str) -> None:
+def _clipboard_copy_windows(text: str, *, retry_open: Callable[[], bool] | None = None) -> None:
     # Direct Win32 SetClipboardData(CF_UNICODETEXT, ...) — no subprocess, no
     # codepage ambiguity, no UTF-16 BOM leaking into the clipboard payload
     # (which is what ``clip.exe`` does, leaving a U+FEFF on every paste).
@@ -321,7 +330,7 @@ def _clipboard_copy_windows(text: str) -> None:
         kernel32.GlobalUnlock(h)
 
         with _clipboard_owner(api) as owner:
-            _open_clipboard_with_retry(api, owner=owner)
+            _open_clipboard_with_retry(api, owner=owner, retry=retry_open)
             try:
                 if not user32.EmptyClipboard():
                     raise _win32_error()
@@ -337,19 +346,24 @@ def clipboard_copy(text: str) -> None:
     import contextlib
     import subprocess
 
+    with contextlib.suppress(subprocess.SubprocessError, OSError):
+        clipboard_copy_checked(text)
+
+
+def clipboard_copy_checked(text: str) -> None:
+    """Copy text or propagate backend failure to callers that depend on success."""
+    import subprocess
+
     info = get_platform()
-    with contextlib.suppress(subprocess.SubprocessError, FileNotFoundError, OSError):
-        if info.is_windows:
-            _clipboard_copy_windows(text)
-        elif info.is_macos:
-            subprocess.run(["pbcopy"], input=text.encode(), check=True, timeout=2)
-        else:
-            for cmd in (["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
-                try:
-                    subprocess.run(cmd, input=text.encode(), check=True, timeout=2)
-                    return
-                except FileNotFoundError:
-                    continue
+    if info.is_windows:
+        _clipboard_copy_windows(text)
+    elif info.is_macos:
+        subprocess.run(["pbcopy"], input=text.encode(), check=True, timeout=2)
+    else:
+        try:
+            subprocess.run(["xclip", "-selection", "clipboard"], input=text.encode(), check=True, timeout=2)
+        except FileNotFoundError:
+            subprocess.run(["xsel", "--clipboard", "--input"], input=text.encode(), check=True, timeout=2)
 
 
 def _clipboard_paste_windows() -> str:

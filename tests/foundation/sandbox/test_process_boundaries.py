@@ -1048,9 +1048,15 @@ async def run():
             host.confirm_workflow(prepared)
             outcome = await host.run_workflow_until_final(prepared, input_text="Go")
             results["outcome"] = outcome.outcome.value
-            instructions = node.call_history[-1][1]["instructions"]
-            results["workflow"] = "WORKFLOW-NOTES" in instructions
-            results["chat"] = "CHAT-NOTES" in instructions
+            messages, options = node.call_history[-1]
+            instructions = options["instructions"]
+            results["workflow"] = any(
+                (part.text or "").startswith("<system-reminder>\n# Auto-loaded memory\n")
+                and "WORKFLOW-NOTES" in part.text
+                for part in messages[-1].contents
+            )
+            results["chat"] = any("CHAT-NOTES" in (message.text or "") for message in messages)
+            results["static"] = "WORKFLOW-NOTES" in instructions or "CHAT-NOTES" in instructions
         finally:
             await host.shutdown()
 
@@ -1059,4 +1065,6 @@ asyncio.run(run())
         env={"PYTHONPATH": str(Path(__file__).resolve().parents[3])},
     )
     assert result["outcome"] == "completed"
-    assert result["workflow"] and not result["chat"]
+    assert result["workflow"]
+    assert not result["chat"]
+    assert not result["static"]

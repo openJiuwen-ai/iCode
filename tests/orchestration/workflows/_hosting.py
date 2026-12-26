@@ -19,12 +19,15 @@ from chrys.foundation.config.settings_store import LoadedSettings
 from chrys.foundation.events.types import Event, WorkflowRunAccepted
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import Workspace
+from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import atomic_write_owner_only_bytes
 from chrys.orchestration.session_host import ChrysSessionHost
 from chrys.orchestration.workflows.preview import WorkflowPreview
 from chrys.orchestration.workflows.runner import WorkflowRunResult
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.llm.mock import MockChatClient
+from chrys.service.plugins.plan import apply_plan, plan_install
+from chrys.service.plugins.runtime import read_catalog
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import AgentProfile, ApprovalConfig, CompactionConfig, ToolsConfig
 from chrys.service.profiles.models.registry import ModelProfileRegistry
@@ -131,6 +134,24 @@ def make_host(
         session_id=session_id,
         surface=surface,
     )
+
+
+def install_workflow_model(tmp_path: Path, project: Path, *, model_id: str = "mock-local") -> str:
+    package = tmp_path / "kit"
+    package.mkdir()
+    (package / "icode.plugin.yaml").write_text(
+        "plugin_api: 1\nid: acme/kit\nversion: 1.0.0\ncomponents:\n  model/local: {path: local.yaml}\n",
+        encoding="utf-8",
+    )
+    profile = "name: Local\nprovider: mock\n"
+    if model_id:
+        profile += f"model_id: {model_id}\n"
+    (package / "local.yaml").write_text(profile, encoding="utf-8")
+    config = get_platform().config_dir
+    plan, fetched = plan_install(config, str(package), scope="workdir", primary_cwd=project)
+    apply_plan(config, plan, fetched_source=fetched, confirm_digest=plan.plan_digest)
+    (profile_id,) = read_catalog(project).models
+    return profile_id
 
 
 def make_workdir(tmp_path: Path) -> Path:

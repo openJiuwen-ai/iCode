@@ -13,6 +13,7 @@ from chrys.foundation.config.settings_store import LoadedSettings
 from chrys.foundation.errors import ErrorKind
 from chrys.foundation.events.types import Error
 from chrys.foundation.models.session_surface import SessionSurface
+from chrys.foundation.util.git_env import isolated_git_process_env
 from chrys.orchestration.session_host import ChrysSessionHost, HeadlessRunError
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
@@ -27,7 +28,6 @@ from chrys.service.rsi.case_runner import (
 )
 from chrys.service.rsi.dataset import RsiCase
 from chrys.service.rsi.errors import RsiBadRequest, RsiNotReady
-from chrys.service.rsi.workdir_seed import isolated_git_process_env
 from chrys.service.state.store import JsonFileStateStore
 
 
@@ -74,6 +74,7 @@ class HeadlessCaseRunner:
             cwd=str(workdir.resolve()),
             allow_user_interaction=False,
             surface=SessionSurface.CLI,
+            auto_memory_host=False,
         )
         if self.model_registry is not None:
             host.engine.pin_model_profile()

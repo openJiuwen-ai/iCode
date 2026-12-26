@@ -130,6 +130,7 @@ async def test_fork_session_copies_and_rewrites_session_identity(tmp_path: Path)
     outside_mention = format_file_mention(outside_image)
     data_bytes = b"\x00\x01"
     state = {
+        "service_catalogs": {"handle": "provider-session", "versions": {"skills": "digest"}},
         "messages": [
             Message(
                 "user",
@@ -241,6 +242,8 @@ async def test_fork_session_copies_and_rewrites_session_identity(tmp_path: Path)
     assert fork_meta["created_at"] == parent_meta["created_at"]
     assert datetime.fromisoformat(fork_meta["updated_at"]) >= datetime.fromisoformat(parent_meta["updated_at"])
     assert fork_meta["service_session_id"] == ""
+    assert "service_catalogs" in parent_envelope["state"]
+    assert "service_catalogs" not in fork_envelope["state"]
     assert fork_meta["primary_cwd"] == str(workspace_file.parent)
     assert fork_meta["working_dirs"] == [str(workspace_file.parent)]
 
@@ -623,3 +626,16 @@ async def test_fork_omits_unreadable_learning_progress_and_allows_new_progress(t
     _save_progress(child, {"child-evidence"})
     assert _completed(child) == ["child-evidence"]
     assert _completed(progress) == ["parent-evidence"]
+
+
+async def test_fork_excludes_only_session_root_tmp(tmp_path: Path) -> None:
+    store = JsonFileStateStore(tmp_path)
+    await store.save_session("parent", {"messages": [Message("user", ["hi"])], "compressed_msgs": []})
+    parent = store.session_dir("parent")
+    for directory in (parent / "tmp", parent / "extra" / "tmp"):
+        directory.mkdir(parents=True)
+        (directory / "check").write_text("script", encoding="utf-8")
+    fork = store.session_dir(store.fork_session("parent"))
+    assert not (fork / "tmp").exists()
+    assert (fork / "extra" / "tmp" / "check").is_file()
+    assert (parent / "tmp" / "check").is_file()

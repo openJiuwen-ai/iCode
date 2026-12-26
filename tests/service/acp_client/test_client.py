@@ -25,6 +25,7 @@ from chrys.service.acp_client import (
 )
 from chrys.service.acp_client import _transport as transport_mod
 from chrys.service.acp_client import client as client_mod
+from chrys.service.acp_client import spawn as spawn_mod
 from tests.support.acp_stub_agent import WIDE_PATCH_FILES
 from tests.support.gc_isolation import earlier_tests_heap_frozen
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
@@ -1014,11 +1015,14 @@ async def test_truncated_handshake_frame_is_a_retryable_connect_failure(tmp_path
     await client.force_close()
 
 
-async def test_oversized_stdout_frame_hits_the_full_reader_guard(tmp_path: Path) -> None:
-    # A long idle timeout keeps the watchdog out of the race: the flood is one
-    # unfinished line, which never counts as protocol activity by design.
+async def test_oversized_stdout_frame_hits_the_reader_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep the real subprocess and unfinished line, but reject it after a few
+    # pipe buffers. The default limits on both readers are checked separately.
+    monkeypatch.setattr(spawn_mod, "ACP_STDIO_LIMIT_BYTES", 128 * 1024)
     client, _callbacks = await connected_client(tmp_path, scenario="oversized_frame", idle_timeout_seconds=60.0)
     try:
+        assert client._pump is not None
+        assert client._pump._raw_reader._limit == 128 * 1024
         with pytest.raises(AcpTransportError, match="oversized"):
             await client.prompt("flood")
     finally:
@@ -1240,6 +1244,7 @@ async def test_forwarded_sdk_reader_uses_the_full_acp_guard(tmp_path: Path) -> N
     try:
         pump = client._pump
         assert pump is not None
+        assert client_mod.ACP_STDIO_LIMIT_BYTES == 50 * 1024 * 1024
         assert pump._sdk_reader._limit == client_mod.ACP_STDIO_LIMIT_BYTES
         assert pump._raw_reader._limit == client_mod.ACP_STDIO_LIMIT_BYTES
     finally:

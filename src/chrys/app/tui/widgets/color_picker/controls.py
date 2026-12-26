@@ -120,6 +120,10 @@ class ColorPlane(Widget, can_focus=True):
             self._dragging = False
             self.release_mouse()
 
+    def on_mouse_release(self) -> None:
+        if self.app.mouse_captured is not self:
+            self._dragging = False
+
     def on_blur(self) -> None:
         if self._dragging:
             self._dragging = False

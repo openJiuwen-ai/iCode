@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from chrys.service.mutations.coordination import MutationCoordinator
     from chrys.service.mutations.tracker import MutationTracker
     from chrys.service.mutations.workspace_changes import WorkspaceRetarget
+    from chrys.service.plugins.runtime import Admission, Catalog
     from chrys.service.profiles.models.schema import ModelProfile
     from chrys.service.skills.provider import ChrysSkillsProvider
     from chrys.service.todos.tracker import TodoTracker
@@ -57,6 +58,7 @@ class LoadedAgent:
     sub_agent_tools: SubAgentTools | None
     skills_provider: ChrysSkillsProvider | None
     mcp_adapter: MCPAdapter | None
+    plugin_admission: Admission | None = None
 
     async def aclose(self) -> None:
         """Close the owner of all resources in this build."""
@@ -78,9 +80,9 @@ class AgentManifest:
     skill_names: tuple[str, ...]
     memory_files: tuple[str, ...]
     instructions: str = ""
-    """The system prompt the installed build hands the model, kept so hooks can be shown it."""
+    """Profile and provider instructions at build time, without model-level instructions."""
     profile_instructions: str = ""
-    """The agent profile's own instructions, without memory or provider contributions."""
+    """The agent profile's own instructions, without provider contributions."""
     agent_profile_fingerprint: str
     model_profile_fingerprint: str
     runtime_details: AgentRuntimeDetails
@@ -171,6 +173,7 @@ class CompletedBuild:
     compaction_strategy: UnifiedContextStrategy | None
     mutation_tracker: MutationTracker | None
     todo_tracker: TodoTracker | None
+    plugin_catalog: Catalog | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

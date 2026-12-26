@@ -8,7 +8,8 @@ import asyncio
 import os
 import shlex
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
@@ -20,11 +21,9 @@ from chrys.service.mutations.git_calibrator import GitDiffCalibrator
 from chrys.service.mutations.git_state import GitDeltaResult, read_git_target_kind, repo_relative_git_path
 from chrys.service.mutations.store import SnapshotPolicy, SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
-from chrys.service.mutations.types import MutationOp, MutationSource, SnapshotSkipReason
+from chrys.service.mutations.types import MutationOp, MutationSource, RollbackExclusionReason, SnapshotSkipReason
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from chrys.service.mutations.pipeline import MutationResult
 
 
@@ -120,6 +119,13 @@ def test_batch_ignores_unrequested_git_paths_that_cannot_be_decoded(
     assert results.keys() == {"dir/kept.py"}
     saved = results["dir/kept.py"]
     assert saved is not None and saved.data == original
+    assert (
+        git_state.read_git_blobs_at_paths(str(repo), tree, paths, max_blob_bytes=100, total_bytes=len(original))
+        == results
+    )
+    assert not git_state.read_git_blobs_at_paths(
+        str(repo), tree, paths, max_blob_bytes=100, total_bytes=len(original) - 1
+    )
 
 
 # ===========================================================================
@@ -920,6 +926,7 @@ async def test_pipeline_detects_clean_to_clean_commit_and_preserves_rollback(
     git_repo_factory: Callable[[Path], Path],
     explicit_target: bool,
 ) -> None:
+
     repo = git_repo_factory(tmp_path / "repo")
     related = git_repo_factory(tmp_path / "related")
     target = repo / "README.md"
@@ -945,10 +952,19 @@ async def test_pipeline_detects_clean_to_clean_commit_and_preserves_rollback(
     assert str(target) in result.shell_snapshots
     assert tracker.get_changed_files_set() == ({str(target), str(other)} if explicit_target else {str(target)})
 
-    restored = tracker.rollback_turns({1})
+    plan = tracker.get_rollback_plan()
+    recovery = []
+    restored = tracker.rollback_turns({1}, plan=plan, recovery_paths=recovery)
     assert restored[0].changed is True
     assert target.read_bytes() == b"committed content"
-    assert other.read_bytes() == (b"committed content" if explicit_target else b"outside command repository")
+    assert other.read_bytes() == b"outside command repository"
+    if explicit_target:
+        assert dict(plan.exclusions)[str(other)] is RollbackExclusionReason.UNVERIFIED_CONTENT
+        (directory,) = recovery
+        assert (Path(directory) / "0").read_bytes() == b"committed content"
+    else:
+        (directory,) = recovery
+        assert (Path(directory) / "0").read_bytes() == b"committed by generator"
 
 
 @pytest.mark.asyncio
@@ -1335,11 +1351,14 @@ def test_too_many_dirty_files_stop_git_listing_once_past_the_limit(
         return stream
 
     monkeypatch.setattr(git_calibrator, "_run_git_nul_stream", recording_stream)
+    monkeypatch.setattr(git_state, "_run_git_nul_stream", recording_stream)
     calibrator = GitDiffCalibrator(str(tmp_path))
 
     assert calibrator.capture_before() == []
     assert calibrator.detection_truncated is True
-    assert listings == expected_listings
+    # The dirty listing still stops at the cap. The separate name-only
+    # fallback must finish before HEAD can prove an unaffected path clean.
+    assert listings == [*expected_listings, ("ls-files", False), ("--no-optional-locks", False)]
     assert len(calibrator._before_paths) == git_calibrator.MAX_DIRTY_FILES + 1
 
 
@@ -1363,8 +1382,10 @@ async def test_pipeline_commit_then_dirty_keeps_pre_command_head_bytes(
     summary = tracker.get_turn_file_summary(1)[str(target)]
     assert summary.before == SnapshotStore.content_hash(b"committed content")
     assert summary.after == SnapshotStore.content_hash(b"dirty endpoint")
-    tracker.rollback_turns({1})
-    assert target.read_bytes() == b"committed content"
+    recovery = []
+    tracker.rollback_turns({1}, recovery_paths=recovery)
+    assert target.read_bytes() == b"dirty endpoint"
+    assert (Path(recovery[0]) / "0").read_bytes() == b"committed content"
 
 
 @pytest.mark.asyncio
@@ -1496,3 +1517,183 @@ def test_turn_mutations_detection_truncated_round_trip() -> None:
     assert restored.detection_truncated is False
     restored.detection_truncated = True
     assert TurnMutations.from_dict(restored.to_dict()).detection_truncated is True
+
+
+def test_staged_blob_ids_share_the_bounded_rename_listing(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.service.mutations.shell_capture import run_git
+
+    root = git_repo_factory(tmp_path / "repo")
+    source = root / "original"
+    source.write_bytes(b"source")
+    run_git(root, "add", "original")
+    run_git(root, "commit", "-qm", "source")
+    run_git(root, "mv", "original", "renamed")
+    files = [root / f"file {i}" for i in range(130)]
+    for i, path in enumerate(files):
+        path.write_bytes(f"index {i}".encode())
+    run_git(root, "add", ".")
+    for path in files:
+        path.write_bytes(b"dirty")
+    store = SnapshotStore(tmp_path / "session")
+    snapshots = [store.save(str(path), 1) for path in files]
+
+    def reject_extra_listing(root: str, paths: Iterable[str]) -> dict[str, tuple[int, int, bytes]]:
+        pytest.fail("index object IDs must not require separate ls-files batches")
+
+    monkeypatch.setattr(git_calibrator, "indexed_file_ids", reject_extra_listing)
+    cal = GitDiffCalibrator(str(root))
+    captured = set(cal.capture_before())
+    assert {str(source), str(root / "renamed"), *map(str, files)} <= captured
+    assert cal.restored_from_index(str(root / "renamed"), store.save(str(root / "renamed"), 1).content_hash, store)
+    for i in (0, 64, 129):
+        path = files[i]
+        assert not cal.restored_from_index(str(path), snapshots[i].content_hash, store)
+        path.write_bytes(f"index {i}".encode())
+        assert cal.restored_from_index(str(path), store.save(str(path), 2).content_hash, store)
+    run_git(root, "commit", "-qm", "staged")
+    cal.capture_before()
+    assert not cal.restored_from_index(str(files[0]), store.save(str(files[0]), 3).content_hash, store)
+
+
+@pytest.mark.parametrize("size", [40, 64])
+def test_cached_diff_reads_full_oid_and_resets_it_for_nonregular_entries(
+    monkeypatch: pytest.MonkeyPatch, size: int
+) -> None:
+    oid = b"a" * size
+    zero = b"0" * size
+
+    def stream(
+        root: str, args: list[str], *, timeout: float, consume: Callable[[bytes], bool]
+    ) -> git_state._StreamResult:
+        assert "--raw" in args and "--no-abbrev" in args and "-z" in args
+        for mode, new, status, paths in [
+            (b"100755", oid, b"R100", [b"old", b"new name"]),
+            (b"120000", oid, b"T", [b"link"]),
+            (b"000000", zero, b"D", [b"deleted"]),
+            (b"000000", zero, b"U", [b"conflict"]),
+        ]:
+            assert consume(b" ".join((b":100644", mode, oid, new, status)))
+            for path in paths:
+                assert consume(path)
+        return git_state._StreamResult(0, False, False)
+
+    monkeypatch.setattr(git_state, "_run_git_nul_stream", stream)
+    delta = git_state.read_git_diff_delta(".", ["--cached", "-M"], ())
+    assert not delta.failed and not delta.truncated
+    assert [(e.path, e.old_path, e.staged_oid) for e in delta.entries] == [
+        ("new name", "old", oid),
+        ("link", None, None),
+        ("deleted", None, None),
+        ("conflict", None, None),
+    ]
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+@pytest.mark.parametrize(
+    ("first", "restore", "split", "later"),
+    [
+        ("", "git restore a", False, False),
+        ("rm a", "git restore a", False, False),
+        ("mv a b", "git restore a", False, False),
+        ("rm a", "git restore a", True, False),
+        ("rm a", "git checkout -- a", False, False),
+        ("rm a", "git reset --hard HEAD", False, False),
+        ("rm a", "git restore a", False, True),
+        ("", "git restore a", False, True),
+        ("", "git restore --source=HEAD a", False, False),
+    ],
+)
+async def test_git_recreates_missing_path_after_reopen(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], first: str, restore: str, split: bool, later: bool
+) -> None:
+    from tests.service.mutations.shell_capture import run_and_reopen, run_git
+
+    root = await asyncio.to_thread(git_repo_factory, tmp_path / "repo")
+    a = root / "a"
+    a.write_bytes(b"original")
+    await asyncio.to_thread(run_git, root, "add", "a")
+    await asyncio.to_thread(run_git, root, "commit", "-qm", "initial")
+    if "--source" in restore:
+        a.write_bytes(b"staged")
+        await asyncio.to_thread(run_git, root, "add", "a")
+    if first:
+        a.write_bytes(b"dirty")
+    else:
+        a.unlink()
+    tracker = await run_and_reopen(root, (first, restore) if first else restore, split_turns=split)
+    assert a.read_bytes() == b"original"
+    turn = tracker.get_turn_mutations(2 if split else 1)
+    assert turn is not None
+    row = [item for item in turn.mutations if item.path == str(a)][-1]
+    assert row.operation is MutationOp.CREATE and row.before_hash is None
+    assert row.after_hash == SnapshotStore.content_hash(b"original")
+    if later:
+        a.write_bytes(b"user")
+    results = tracker.rollback_turns({1, 2} if split else {1})
+    if later:
+        assert a.read_bytes() == b"user"
+    else:
+        assert results and all(result.ok for result in results)
+        if first:
+            assert a.read_bytes() == b"dirty"
+        else:
+            assert not a.exists()
+        assert not (root / "b").exists()
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+@pytest.mark.parametrize("present", [True, False])
+async def test_committing_prior_index_change_is_not_a_worktree_edit(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], present: bool
+) -> None:
+    from tests.service.mutations.shell_capture import run_and_reopen, run_git
+
+    root = await asyncio.to_thread(git_repo_factory, tmp_path / "repo")
+    a = root / "a"
+    a.write_bytes(b"original")
+    await asyncio.to_thread(run_git, root, "add", "a")
+    await asyncio.to_thread(run_git, root, "commit", "-qm", "initial")
+    if present:
+        a.write_bytes(b"staged")
+    else:
+        a.unlink()
+    await asyncio.to_thread(run_git, root, "add", "-u")
+    tracker = await run_and_reopen(root, "git commit -qm staged")
+    turn = tracker.get_turn_mutations(1)
+    assert turn is not None and not turn.mutations
+    assert not tracker.rollback_turns({1})
+    assert (a.read_bytes() if a.exists() else None) == (b"staged" if present else None)
+
+
+def test_after_status_combines_untracked_and_unstaged_without_double_counting_renames(
+    tmp_path: Path, git_repo_factory: Callable[[Path], Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.service.mutations.shell_capture import run_git
+
+    root = git_repo_factory(tmp_path / "repo")
+    (root / "old").write_bytes(b"rename")
+    (root / "tracked").write_bytes(b"prior")
+    run_git(root, "add", ".")
+    run_git(root, "commit", "-qm", "base")
+    cal = GitDiffCalibrator(str(root))
+    monkeypatch.setattr(git_calibrator, "MAX_DIRTY_FILES", 3)
+    cal.capture_before()
+    run_git(root, "mv", "old", "new")
+    (root / "tracked").write_bytes(b"newer")
+    (root / "untracked").write_bytes(b"original")
+    calls = []
+    original = git_calibrator._run_git_nul_stream
+
+    def record(
+        root: str, args: list[str], *, timeout: float, consume: Callable[[bytes], bool]
+    ) -> git_state._StreamResult:
+        calls.append(args)
+        return original(root, args, timeout=timeout, consume=consume)
+
+    monkeypatch.setattr(git_calibrator, "_run_git_nul_stream", record)
+    changes = cal.detect_implicit_changes(set())
+    assert not cal.detection_truncated
+    assert {Path(change.path).name for change in changes} == {"old", "new", "tracked", "untracked"}
+    assert len(calls) == 1 and "status" in calls[0] and "--no-optional-locks" in calls[0]

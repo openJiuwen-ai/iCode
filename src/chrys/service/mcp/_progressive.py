@@ -30,6 +30,7 @@ from chrys.service.mcp.owned import (
     _mcp_config_names_for,
 )
 from chrys.service.mcp.validation import MAX_MCP_EXPOSED_TOOL_NAME_LENGTH, MCP_PROGRESSIVE_CONTROL_TOOL_NAMES
+from chrys.service.profiles.agents.schema import BoundMCPServer
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -41,15 +42,35 @@ if TYPE_CHECKING:
 
 
 _MCP_PROGRESSIVE_CONTROL_MARKER = "_chrys_mcp_progressive_control"
-(
-    _MCP_PROGRESSIVE_LIST_TOOL_NAME,
-    _MCP_PROGRESSIVE_LOAD_TOOL_NAME,
-    _MCP_PROGRESSIVE_UNLOAD_TOOL_NAME,
-) = MCP_PROGRESSIVE_CONTROL_TOOL_NAMES
 _MAX_PROGRESSIVE_CONTROL_PREFIX_LENGTH = (
     MAX_MCP_EXPOSED_TOOL_NAME_LENGTH - 1 - max(len(name) for name in MCP_PROGRESSIVE_CONTROL_TOOL_NAMES)
 )
 _CONTROL_PREFIX_HASH_LENGTH = 10
+
+
+def _build_control_prefix(name: str) -> str:
+    """Return a stable, provider-safe namespace for progressive controls."""
+    # Encode every non-ASCII-alphanumeric character instead of lossy MCP
+    # normalization. Distinct raw server names such as ``a/b`` and ``a-b``
+    # must not collapse onto the same control-tool namespace.
+    server_name = "".join(char if char.isascii() and char.isalnum() else f"-{ord(char):x}-" for char in name)
+    prefix = f"mcp_{server_name}"
+    if len(prefix) <= _MAX_PROGRESSIVE_CONTROL_PREFIX_LENGTH:
+        return prefix
+
+    # The longest generated suffix is ``list_mcp_tools``. Keep room for
+    # it while retaining a stable digest of the complete raw server name,
+    # so long names with the same visible stem cannot share a namespace.
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:_CONTROL_PREFIX_HASH_LENGTH]
+    stem_length = _MAX_PROGRESSIVE_CONTROL_PREFIX_LENGTH - len(digest) - 1
+    stem = prefix[:stem_length].rstrip("_-")
+    return f"{stem}-{digest}"
+
+
+def progressive_control_names(name: str, tool_name_prefix: str) -> tuple[str, ...]:
+    """Names reserved in addition to a progressive server's remote catalog."""
+    prefix = tool_name_prefix or _build_control_prefix(name)
+    return tuple(_build_prefixed_mcp_name(name, prefix) for name in MCP_PROGRESSIVE_CONTROL_TOOL_NAMES)
 
 
 class _ProgressiveMCPExposure:
@@ -77,30 +98,8 @@ class _ProgressiveMCPExposure:
         self._result_cap = result_cap
         self._spill_dir = spill_dir
         self._always_load_names = set(config.always_load)
-        self._control_prefix = self._build_control_prefix(config)
         self._control_tools = self._create_control_tools()
         self._control_names = {tool.name for tool in self._control_tools}
-
-    @staticmethod
-    def _build_control_prefix(config: MCPServerConfig) -> str:
-        """Return a stable, provider-safe namespace for progressive controls."""
-        if config.tool_name_prefix:
-            return config.tool_name_prefix
-        # Encode every non-ASCII-alphanumeric character instead of lossy MCP
-        # normalization. Distinct raw server names such as ``a/b`` and ``a-b``
-        # must not collapse onto the same control-tool namespace.
-        server_name = "".join(char if char.isascii() and char.isalnum() else f"-{ord(char):x}-" for char in config.name)
-        prefix = f"mcp_{server_name}"
-        if len(prefix) <= _MAX_PROGRESSIVE_CONTROL_PREFIX_LENGTH:
-            return prefix
-
-        # The longest generated suffix is ``list_mcp_tools``. Keep room for
-        # it while retaining a stable digest of the complete raw server name,
-        # so long names with the same visible stem cannot share a namespace.
-        digest = hashlib.sha256(config.name.encode("utf-8")).hexdigest()[:_CONTROL_PREFIX_HASH_LENGTH]
-        stem_length = _MAX_PROGRESSIVE_CONTROL_PREFIX_LENGTH - len(digest) - 1
-        stem = prefix[:stem_length].rstrip("_-")
-        return f"{stem}-{digest}"
 
     @property
     def initial_tools(self) -> list[FunctionTool]:
@@ -111,7 +110,10 @@ class _ProgressiveMCPExposure:
 
     def clone_source(self, source: FunctionTool) -> FunctionTool:
         """Clone a catalog tool with this acquisition's result policy."""
-        return clone_mcp_function_tool(source, result_cap=self._result_cap, spill_dir=self._spill_dir)
+        tool = clone_mcp_function_tool(source, result_cap=self._result_cap, spill_dir=self._spill_dir)
+        if isinstance(self._config, BoundMCPServer):
+            set_tool_context(tool, {**(get_tool_context(tool) or {}), "plugin_binding": self._config.binding})
+        return tool
 
     @property
     def current_surface_tools(self) -> list[FunctionTool]:
@@ -265,9 +267,7 @@ class _ProgressiveMCPExposure:
         return [tool for tool in ctx.tools if isinstance(tool, FunctionTool) and self._is_owned_catalog_tool(tool)]
 
     def _create_control_tools(self) -> list[FunctionTool]:
-        list_name = _build_prefixed_mcp_name(_MCP_PROGRESSIVE_LIST_TOOL_NAME, self._control_prefix)
-        load_name = _build_prefixed_mcp_name(_MCP_PROGRESSIVE_LOAD_TOOL_NAME, self._control_prefix)
-        unload_name = _build_prefixed_mcp_name(_MCP_PROGRESSIVE_UNLOAD_TOOL_NAME, self._control_prefix)
+        list_name, load_name, unload_name = progressive_control_names(self._config.name, self._config.tool_name_prefix)
 
         async def _list(ctx: FunctionInvocationContext) -> list[dict[str, Any]]:
             loaded_names = self._live_tool_names(ctx)
@@ -402,7 +402,10 @@ class _ProgressiveMCPExposure:
         ]
         for tool in tools:
             set_tool_kind(tool, KIND_MCP)
-            set_tool_context(tool, {"server_name": self._config.name, "progressive_control": tool.name})
+            context = {"server_name": self._config.name, "progressive_control": tool.name}
+            if isinstance(self._config, BoundMCPServer):
+                context["plugin_binding"] = self._config.binding
+            set_tool_context(tool, context)
         return tools
 
 

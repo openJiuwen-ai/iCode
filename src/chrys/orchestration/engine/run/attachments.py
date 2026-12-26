@@ -132,6 +132,54 @@ class ImageReference:
     media_type: str
 
 
+@dataclass(frozen=True, slots=True)
+class ImageMentionPathReplacement:
+    """One supported image mention replaced by its plain path."""
+
+    start: int
+    end: int
+    path: str
+    mention: str
+
+    def map_label_spans(self, spans: Sequence[tuple[int, int]]) -> list[tuple[int, int] | None]:
+        """Map mention-relative label ``[start, end)`` spans into *path* offsets.
+
+        Each label maps by the ordinal of its opening ``[`` counted from the
+        right. Quote escaping only decodes ``\\`` and the quote, and path
+        normalization only drops ``.`` segments and separators; neither adds,
+        removes or reorders ``[``. A prefix added by resolution (such as the
+        cwd) stays left of the mention text, so those ordinals do not move.
+        """
+        if not spans:
+            return []
+        starts = {start: index for index, (start, _end) in enumerate(spans)}
+        mention_ranks: dict[int, int] = {}
+        rank = 0
+        for position in range(len(self.mention) - 1, -1, -1):
+            if self.mention[position] != "[":
+                continue
+            rank += 1
+            index = starts.get(position)
+            if index is not None:
+                mention_ranks[rank] = index
+        mapped: list[tuple[int, int] | None] = [None] * len(spans)
+        if not mention_ranks:
+            return mapped
+        highest = max(mention_ranks)
+        rank = 0
+        for position in range(len(self.path) - 1, -1, -1):
+            if self.path[position] != "[":
+                continue
+            rank += 1
+            index = mention_ranks.get(rank)
+            if index is not None:
+                span_start, span_end = spans[index]
+                mapped[index] = (position, position + span_end - span_start)
+            if rank >= highest:
+                break
+        return mapped
+
+
 @dataclass(frozen=True)
 class ImageMention(ImageReference):
     """A supported image mention resolved without reading file bytes."""
@@ -225,19 +273,25 @@ def discover_image_references(text: str, cwd: Path) -> list[ImageReference]:
     ]
 
 
+def image_mention_path_replacements(text: str, cwd: Path) -> list[ImageMentionPathReplacement]:
+    """Return one path replacement, with its mention text, for each supported image ``@file`` mention in *text*."""
+    return [
+        ImageMentionPathReplacement(start=token.start, end=token.end, path=str(path), mention=token.mention)
+        for token, path, _media_type in _iter_image_reference_tokens(text, cwd)
+    ]
+
+
 def replace_image_mentions_with_paths(text: str, cwd: Path) -> str:
     """Return *text* with supported image ``@file`` mentions replaced by plain paths."""
+    replacements = image_mention_path_replacements(text, cwd)
+    if not replacements:
+        return text
     pieces: list[str] = []
     last_end = 0
-    changed = False
-    for token, path, _media_type in _iter_image_reference_tokens(text, cwd):
-        pieces.append(text[last_end : token.start])
-        pieces.append(str(path))
-        last_end = token.end
-        changed = True
-
-    if not changed:
-        return text
+    for replacement in replacements:
+        pieces.append(text[last_end : replacement.start])
+        pieces.append(replacement.path)
+        last_end = replacement.end
     pieces.append(text[last_end:])
     return "".join(pieces)
 

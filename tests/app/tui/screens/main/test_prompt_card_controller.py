@@ -25,6 +25,7 @@ from chrys.app.tui.widgets.chrome.input_bar import ChatDraft
 from chrys.app.tui.widgets.chrome.prompt_card import CardState
 from chrys.app.tui.widgets.chrome.prompt_draft import ShortcutIntent
 from chrys.foundation.i18n import MessageRef
+from chrys.service.profiles.agents.schema import AgentProfile, BoundAgentProfile
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell syntax")
 
@@ -102,7 +103,7 @@ class _Screen:
     def __init__(self) -> None:
         self.shown: list[CardState] = []
         self.visible: CardState | None = None
-        self.agent_list = [Option(label="Code", value="Code"), Option(label="QA", value="QA")]
+        self.agent_list = [AgentProfile(name="Code"), AgentProfile(name="QA")]
         self.model_list = [
             Option(label="Model A", value="model-a", model_id="ma", provider="p"),
             Option(label="Model B", value="model-b", model_id="mb", provider="p"),
@@ -233,6 +234,26 @@ def test_a_draft_that_is_no_shortcuts_goes_plainly(screen: _Screen) -> None:
     assert controller.route(ChatDraft("hi !`ls`"), continue_button=False) == "plain"
 
 
+def test_shortcut_pinned_model_ignores_native_names_and_wire_ids(screen: _Screen) -> None:
+    route = "acme/review-kit:model/review"
+    pinned = f"{route}@first"
+    screen.model_list.append(Option(label=pinned, value="native"))
+    plugin = Option(label=route, value=pinned)
+    assert match_model(route.upper(), (plugin,)) == plugin
+    native = Option(label=route, value="native", model_id=route)
+    assert match_model(route, (native,)) is None
+    assert match_model(route, (native, plugin)) is None
+    assert match_model(pinned, (native, plugin)) == plugin
+    screen.model_list.append(plugin)
+    controller = screen.expand("Review it", model=pinned)
+    assert controller.pending_switch(screen.composer) == PendingSwitch(model_profile=pinned)
+
+    # Re-evaluate at send time after the same route was installed from another source.
+    screen.model_list[-1] = replace(plugin, value=f"{route}@second")
+    assert controller.pending_switch(screen.composer) is None
+    assert match_model(pinned, (Option(label="Other", value="other", model_id=pinned),)) is None
+
+
 def test_a_shortcuts_draft_with_no_work_goes_plainly(screen: _Screen) -> None:
     controller = screen.expand("Review it", agent="Code")
     assert controller.route(screen.composer, continue_button=False) == "plain"
@@ -276,8 +297,28 @@ def test_the_continue_button_never_sends_a_draft_with_work(screen: _Screen) -> N
 # -- the switch a send asks for ---------------------------------------------------
 
 
+@pytest.mark.parametrize("selector", ["acme/review-kit:agent/check", "agent_" + "a" * 24])
+def test_shortcut_agent_never_matches_a_native_display_name_for_a_plugin(screen: _Screen, selector: str) -> None:
+    screen.agent_list = [AgentProfile(name="Native", display_name=selector)]
+    controller = screen.expand("Review", agent=selector)
+    assert controller.pending_switch(screen.composer) is None
+    assert screen.visible.agent.value is None
+
+
+def test_shortcut_resolves_plugin_agent_by_id_or_route(screen: _Screen) -> None:
+    route = "acme/review-kit:agent/check"
+    pinned = "agent_" + "a" * 24
+    screen.agent_list = [
+        AgentProfile(name="Native", display_name=pinned),
+        BoundAgentProfile(name=route, id=pinned, binding="bound"),
+    ]
+    for selector in (route.upper(), pinned):
+        controller = screen.expand("Review", agent=selector)
+        assert controller.pending_switch(screen.composer) == PendingSwitch(agent=route, model_profile="")
+
+
 def test_the_switch_names_the_targets_profile_name_and_model_id(screen: _Screen) -> None:
-    screen.agent_list = [Option(label="Code", value="Code"), Option(label="Quality", value="QA")]
+    screen.agent_list = [AgentProfile(name="Code"), AgentProfile(name="QA", display_name="Quality")]
     controller = screen.expand("Review it", agent="Quality", model="Model B")
     assert controller.pending_switch(screen.composer) == PendingSwitch(agent="QA", model_profile="model-b")
 

@@ -38,10 +38,16 @@ _LAZY_IMPORT_ALLOWLIST = {
 _LAZY_BASE_DISTRIBUTIONS = frozenset(
     {
         "fastapi",
+        "markdown-it-py",
         "openpyxl",
+        "opentelemetry-exporter-otlp-common",
+        "opentelemetry-exporter-otlp-proto-common",
         "opentelemetry-exporter-otlp-proto-grpc",
+        "opentelemetry-instrumentation",
         "opentelemetry-instrumentation-logging",
+        "opentelemetry-proto",
         "opentelemetry-sdk",
+        "opentelemetry-semantic-conventions",
         "psutil",
         "pypdf",
         "python-docx",
@@ -80,22 +86,97 @@ def _normalized_distribution_name(requirement: str) -> str:
 # not things source code imports, and their names vary by platform and wheel.
 _DISTRIBUTION_IMPORT_ROOTS: Mapping[str, frozenset[str]] = {
     "agent-client-protocol": frozenset({"acp"}),
+    "attrs": frozenset({"attr", "attrs"}),
     "beautifulsoup4": frozenset({"bs4"}),
+    "googleapis-common-protos": frozenset({"google"}),
+    "grpcio": frozenset({"grpc"}),
+    "linkify-it-py": frozenset({"linkify_it"}),
+    "markdown-it-py": frozenset({"markdown_it"}),
     # Qualified, because the eager API and the lazy SDK/exporter share a
     # namespace: subtracting at top-level granularity would cancel the whole
     # of ``opentelemetry`` out of the rule and leave the SDK uncovered.
     "opentelemetry-api": frozenset({"opentelemetry"}),
+    "opentelemetry-exporter-otlp-common": frozenset({"opentelemetry.exporter.otlp.common"}),
+    "opentelemetry-exporter-otlp-proto-common": frozenset({"opentelemetry.exporter.otlp.proto.common"}),
     "opentelemetry-exporter-otlp-proto-grpc": frozenset({"opentelemetry.exporter"}),
+    "opentelemetry-instrumentation": frozenset({"opentelemetry.instrumentation"}),
     "opentelemetry-instrumentation-logging": frozenset({"opentelemetry.instrumentation"}),
+    "opentelemetry-proto": frozenset({"opentelemetry.proto"}),
     "opentelemetry-sdk": frozenset({"opentelemetry.sdk"}),
+    "opentelemetry-semantic-conventions": frozenset({"opentelemetry.semconv"}),
     "pillow": frozenset({"PIL"}),
+    "protobuf": frozenset({"google.protobuf"}),
     "pyjwt": frozenset({"jwt"}),
     "pytest": frozenset({"py", "pytest"}),
     "pytest-xdist": frozenset({"xdist"}),
     "python-docx": frozenset({"docx"}),
+    "python-dotenv": frozenset({"dotenv"}),
+    "python-multipart": frozenset({"multipart", "python_multipart"}),
     "python-pptx": frozenset({"pptx"}),
+    "pywin32": frozenset(
+        [
+            "PyISAPI_loader",
+            "adodbapi",
+            "adsi",
+            "authorization",
+            "axcontrol",
+            "axdebug",
+            "axscript",
+            "bits",
+            "dde",
+            "directsound",
+            "exchange",
+            "ifilter",
+            "internet",
+            "isapi",
+            "mapi",
+            "mmapfile",
+            "odbc",
+            "perfmon",
+            "perfmondata",
+            "propsys",
+            "pythoncom",
+            "pythonwin",
+            "pywintypes",
+            "servicemanager",
+            "shell",
+            "taskscheduler",
+            "timer",
+            "win32api",
+            "win32clipboard",
+            "win32com",
+            "win32comext",
+            "win32console",
+            "win32cred",
+            "win32crypt",
+            "win32event",
+            "win32evtlog",
+            "win32file",
+            "win32gui",
+            "win32help",
+            "win32inet",
+            "win32job",
+            "win32lz",
+            "win32net",
+            "win32pdh",
+            "win32pipe",
+            "win32print",
+            "win32process",
+            "win32profile",
+            "win32ras",
+            "win32security",
+            "win32service",
+            "win32trace",
+            "win32transaction",
+            "win32ts",
+            "win32ui",
+            "win32uiole",
+            "win32wnet",
+        ]
+    ),
     "pywinpty": frozenset({"winpty"}),
     "pyyaml": frozenset({"yaml"}),
+    "rpds-py": frozenset({"rpds"}),
 }
 
 
@@ -245,7 +326,9 @@ def _observed_public_import_roots() -> dict[str, set[str]]:
     """Group installed import roots by distribution, dropping non-source names."""
     roots: dict[str, set[str]] = {}
     for package, distributions in importlib.metadata.packages_distributions().items():
-        if package.startswith("_") or "__mypyc" in package:
+        # Some top_level.txt files include paths (pywin32) or stub directories
+        # (wrapt-stubs). Neither can be the root of a Python import statement.
+        if not package.isidentifier() or package.startswith("_") or "__mypyc" in package:
             continue
         for distribution in distributions:
             roots.setdefault(_normalized_distribution_name(distribution), set()).add(package)

@@ -208,6 +208,19 @@ async def test_queued_compression_inserts_and_caches_summary_once_for_same_run_r
         message.additional_properties.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.SUMMARY for message in retry_wire
     )
 
+    # Preview neither consumes nor inserts anything into the actual retry.
+    preview = strategy.project_cached_history(retry_wire)
+    assert list(preview) == [*first_summaries, *retry_wire]
+    assert strategy.project_cached_history(preview) == preview
+    assert len(retry_wire) == len(wire_source)
+    unrelated = [_user("unrelated")]
+    assert strategy.project_cached_history(unrelated) == unrelated
+    blocks = state["compressed_msgs"]
+    state["compressed_msgs"] = []
+    assert strategy.project_cached_history(retry_wire) == retry_wire
+    assert compressed_context_id in strategy._compressed_context_cache
+    state["compressed_msgs"] = blocks
+
     await strategy(retry_wire)
 
     retry_summaries = [

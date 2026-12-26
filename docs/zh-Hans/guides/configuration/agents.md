@@ -17,6 +17,7 @@
 | `/agents basic` | 基本 |
 | `/agents instructions` | 提示词 |
 | `/agents tools` | 工具 |
+| `/agents plugins` | 插件 |
 | `/agents sub-agents` | 子智能体 |
 | `/agents skills` | Skills |
 | `/agents mcp` | MCP |
@@ -40,13 +41,15 @@
    - **模型**：默认跟随当前生效的模型配置，如需固定模型，参见[设置智能体使用的模型](#设置智能体使用的模型)。
 3. 在“提示词”标签页填写系统提示词（不能为空）。
 4. 按需配置其他标签页：
-   - **工具**：启用内置工具和 [Python 扩展](../extensions/python-extensions.md)（参见[配置工具](./tools.md)）。
+   - **工具**：启用内置工具和[本地扩展工具](../extensions/python-extensions.md)（参见[配置工具](./tools.md)）。
    - **子智能体**：添加可调用的子智能体（参见[为智能体配置子智能体](#为智能体配置子智能体)）。
    - **Skills**：配置 Skill 加载位置（参见[安装和使用 Skills](../extensions/skills.md)）。
    - **MCP**：管理 MCP 服务器与工具（参见[连接 MCP 服务器](../extensions/mcp.md)）。
    - **记忆**：配置自动注入上下文的文件或目录（参见[配置记忆](./memory.md)）。
    - **压缩**：调整上下文压缩选项（参见[配置上下文压缩](./compaction.md)，通常保持默认即可）。
 5. 点击“保存”。
+
+保存主智能体后，打开**插件**页[启用插件扩展](../extensions/using-plugins.md)。
 
 ### 克隆智能体配置
 

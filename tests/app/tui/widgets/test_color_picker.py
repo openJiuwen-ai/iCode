@@ -118,6 +118,18 @@ async def test_mouse_drag_outside_plane_clamps_and_releases_capture() -> None:
         assert len(app.changes) >= 2
 
 
+async def test_lost_capture_stops_color_changes_on_hover() -> None:
+    app = PickerApp("#FF0000")
+    async with app.run_test(size=(100, 38)) as pilot:
+        plane = app.picker.query_one("#color-sv", ColorPlane)
+        await pilot.mouse_down(plane, offset=(3, 3))
+        assert app.mouse_captured is plane
+        color = app.picker.state.color
+        app.capture_mouse(None)
+        await pilot.hover(plane, offset=(8, 5))
+        assert app.picker.state.color == color
+
+
 async def test_comparison_drag_does_not_select_or_copy_widget_name() -> None:
     app = PickerApp()
     async with app.run_test(size=(100, 38)) as pilot:

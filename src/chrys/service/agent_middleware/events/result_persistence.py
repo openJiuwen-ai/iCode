@@ -11,6 +11,7 @@ from chrys.foundation.tool_result_metadata import (
     PROCESS_EXIT_CODE_METADATA_KEY,
     PROCESS_TIMED_OUT_METADATA_KEY,
     PROCESS_TIMEOUT_SECONDS_METADATA_KEY,
+    REJECTION_ERROR_KINDS,
     SHELL_BACKGROUND_TASK_METADATA_KEY,
     SHELL_EXIT_CODE_METADATA_KEY,
     SHELL_TIMED_OUT_METADATA_KEY,
@@ -40,7 +41,7 @@ RESULT_SUB_AGENT_INVOCATION_ID_METADATA_KEY = "sub_agent_invocation_id"
 RESULT_SUB_AGENT_LOG_FILE_METADATA_KEY = "sub_agent_log_file"
 RESULT_SUB_AGENT_AUDIT_COMPLETE_METADATA_KEY = "sub_agent_audit_complete"
 
-PERSISTED_RESULT_METADATA_KEYS = frozenset(
+_RESULT_STATUS_KEYS = frozenset(
     {
         RESULT_APPROVAL_METADATA_KEY,
         RESULT_SLEEP_SKIPPED_METADATA_KEY,
@@ -53,25 +54,49 @@ PERSISTED_RESULT_METADATA_KEYS = frozenset(
         PROCESS_EXIT_CODE_METADATA_KEY,
         PROCESS_TIMED_OUT_METADATA_KEY,
         PROCESS_TIMEOUT_SECONDS_METADATA_KEY,
-        SHELL_BACKGROUND_TASK_METADATA_KEY,
         SHELL_EXIT_CODE_METADATA_KEY,
         SHELL_TIMED_OUT_METADATA_KEY,
         SHELL_TIMEOUT_SECONDS_METADATA_KEY,
         TOOL_FAILED_METADATA_KEY,
-        TOOL_ERROR_KIND_METADATA_KEY,
-        TOOL_ERROR_MESSAGE_METADATA_KEY,
-        TOOL_ERROR_CODE_METADATA_KEY,
         TOOL_ERROR_RETRYABLE_METADATA_KEY,
-        TOOL_ERROR_DETAILS_METADATA_KEY,
         TOOL_ERRORED_METADATA_KEY,
         TOOL_INTERRUPTED_METADATA_KEY,
         TOOL_POST_PROCESSING_INTERRUPTED_METADATA_KEY,
+    }
+)
+"""Execution status and replay links safe to keep while a result is pending or withheld."""
+
+PERSISTED_RESULT_METADATA_KEYS = _RESULT_STATUS_KEYS | frozenset(
+    {
+        SHELL_BACKGROUND_TASK_METADATA_KEY,
+        TOOL_ERROR_KIND_METADATA_KEY,
+        TOOL_ERROR_MESSAGE_METADATA_KEY,
+        TOOL_ERROR_CODE_METADATA_KEY,
+        TOOL_ERROR_DETAILS_METADATA_KEY,
         # The web cards render their sources from these, never from the result text.
         WEB_SEARCH_METADATA_KEY,
         WEB_FETCH_FINAL_URL_METADATA_KEY,
     }
 )
 """Tool result metadata keys that should survive session replay."""
+
+
+def result_status_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Omit output, including structured error details and card-specific content."""
+    status = {key: metadata[key] for key in _RESULT_STATUS_KEYS if key in metadata}
+    # A ToolError may supply arbitrary text as its kind. Keep only host outcome labels.
+    kind = metadata.get(TOOL_ERROR_KIND_METADATA_KEY)
+    if kind in REJECTION_ERROR_KINDS or kind == "invalid_tool_output":
+        status[TOOL_ERROR_KIND_METADATA_KEY] = kind
+    return status
+
+
+def clear_error_details(metadata: dict[str, Any]) -> None:
+    """Remove the original error from rewritten results, keeping execution facts and file changes."""
+    for key in (TOOL_ERROR_MESSAGE_METADATA_KEY, TOOL_ERROR_CODE_METADATA_KEY, TOOL_ERROR_DETAILS_METADATA_KEY):
+        metadata.pop(key, None)
+    if metadata.get(TOOL_ERROR_KIND_METADATA_KEY) not in REJECTION_ERROR_KINDS:
+        metadata.pop(TOOL_ERROR_KIND_METADATA_KEY, None)
 
 
 def persistable_result_metadata(metadata: dict[str, Any]) -> dict[str, Any]:

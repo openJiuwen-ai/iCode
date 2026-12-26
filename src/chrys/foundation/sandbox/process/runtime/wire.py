@@ -17,20 +17,34 @@ import socket
 import struct
 
 HEADER = struct.Struct("!I")
+FD_RECEIPT = b"\x01"
+FD_RECEIPT_TIMEOUT = 60.0
 MAX_FDS = 16
 MAX_MESSAGE = 8 * 1024 * 1024
 
 
-def send(sock: socket.socket, message: dict, fds: list[int] | tuple[int, ...] = ()) -> None:
+def send(
+    sock: socket.socket, message: dict, fds: list[int] | tuple[int, ...] = (), *, confirm_fds: bool = False
+) -> None:
     """Send one framed JSON message, with *fds* attached to its first byte."""
     payload = json.dumps(message, separators=(",", ":")).encode()
     data = HEADER.pack(len(payload)) + payload
     sent = getattr(socket, "send_fds")(sock, [data], list(fds)) if fds else sock.send(data)  # noqa: B009 — POSIX-only
     if sent < len(data):
         sock.sendall(data[sent:])
+    if confirm_fds and fds:
+        # Only broker control replies use receipts. Bound a stalled handoff
+        # without imposing an idle timeout on the next request.
+        previous = sock.gettimeout()
+        try:
+            sock.settimeout(FD_RECEIPT_TIMEOUT)
+            if sock.recv(1) != FD_RECEIPT:
+                raise ConnectionError("missing descriptor receipt")
+        finally:
+            sock.settimeout(previous)
 
 
-def recv(sock: socket.socket) -> tuple[dict | None, list[int]]:
+def recv(sock: socket.socket, *, confirm_fds: bool = False) -> tuple[dict | None, list[int]]:
     """Receive one framed message; ``(None, [])`` on a clean EOF."""
     head, fds, _flags, _addr = getattr(socket, "recv_fds")(sock, HEADER.size, MAX_FDS)  # noqa: B009 — POSIX-only
     try:
@@ -54,7 +68,11 @@ def recv(sock: socket.socket) -> tuple[dict | None, list[int]]:
             if not chunk:
                 raise ConnectionError("truncated frame body")
             body += chunk
-        return json.loads(body), list(fds)
+        message = json.loads(body)
+        if confirm_fds and fds:
+            # A failed receipt must close the descriptors like a malformed frame.
+            sock.sendall(FD_RECEIPT)
+        return message, list(fds)
     except BaseException:
         for fd in fds:
             with contextlib.suppress(OSError):

@@ -12,8 +12,10 @@ from typing import TYPE_CHECKING, Any, Literal
 from chrys.foundation.models.turns import UserMessageKind
 from chrys.orchestration.engine.execution import ExecutionLease, RunTaskDrainOutcome
 from chrys.service.approval.auto_learning import AutoBaselineLearner
+from chrys.service.session.history import SessionHistoryManager, shortcut_pin_from_contents
 
 if TYPE_CHECKING:
+    from chrys.foundation.models.plugins import ManagedComponentPin
     from chrys.orchestration.engine.execution import CurrentRunInjectionWindow, CurrentRunScope
     from chrys.orchestration.engine.run.bindings import TurnBindings
     from chrys.orchestration.invoker.kernel import KernelConversation
@@ -57,10 +59,10 @@ class ActiveInjectionTarget:
 
 
 class PendingInputOperations:
-    """The user inputs whose ``user_prompt_submit`` check is in flight, by the lifetimes that can end them.
+    """Inputs awaiting plugin authorization or prompt checks, by the lifetimes that can end them.
 
     Every input entry (a new turn's message, an injected message, a retry
-    note) tracks its operation here from its check to its commit, adding it
+    with or without a note) tracks its operation here from its check to its commit, adding it
     before the check and discarding it where the entry ends, so each lifetime
     signal ends every input it outlives in one place: the user withdrawing a
     queued message or interrupting, and the session or build being replaced. A confirmation
@@ -97,6 +99,8 @@ class TurnRuntimeState:
 
     lease: ExecutionLease = field(default_factory=ExecutionLease)
     current_input: CurrentTurnInput = field(default_factory=CurrentTurnInput)
+    # A guided retry replaces the recovery input, but still runs under the opener's grant.
+    active_shortcut_pin: ManagedComponentPin | None = field(default=None, repr=False)
     pass_started_at: datetime | str | None = None
     """When the user asked for the running pass: sent its message, or pressed Continue or Retry.
 
@@ -174,6 +178,13 @@ class TurnRuntimeState:
         self.cancelled_injection_ids.discard(injection_id)
         return True
 
+    def retry_shortcut_pin(self, history: SessionHistoryManager) -> object:
+        """Before persistence, Stop/Retry must check the opener held by this run."""
+        opener = self.current_input
+        if opener.kind == "opener" and (opener.text or opener.contents):
+            return shortcut_pin_from_contents(opener.contents or ())
+        return history.retry_shortcut_pin()
+
     def set_current_input(
         self,
         text: str,
@@ -191,6 +202,7 @@ class TurnRuntimeState:
     def reset_after_session_shutdown(self, *, prompt_admission_owner: str | None = None) -> CurrentRunScope | None:
         """Reset Turn-only data after the execution owner has drained and reset."""
         old_scope = self.lease.reset_after_session_shutdown(prompt_admission_owner=prompt_admission_owner)
+        self.active_shortcut_pin = None
         self.current_input = CurrentTurnInput()
         self.pass_started_at = None
         self.history_start_index = 0

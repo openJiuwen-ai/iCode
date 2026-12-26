@@ -12,7 +12,7 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
-from copy import deepcopy
+from copy import copy, deepcopy
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
@@ -35,6 +35,7 @@ from chrys.service.mutations.coordination import ATTRIBUTION_DIR_NAME, MutationC
 from chrys.service.mutations.store import SnapshotPolicy, SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.profiles.models.resolver import resolve_active_profile, resolve_judge_profile
+from chrys.service.profiles.models.schema import BoundModelProfile
 from chrys.service.session.runtime_metadata import SessionUsageMetadata
 from chrys.service.state.workflow import WorkflowSessionState
 from chrys.service.tools.background import BackgroundTasks
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
     from chrys.foundation.models.workspace import Workspace
     from chrys.service.hooks.manager import HookManager
+    from chrys.service.plugins.runtime import Catalog
     from chrys.service.profiles.models.registry import ModelProfileRegistry
     from chrys.service.profiles.models.schema import ModelProfile
     from chrys.service.session.persistence import SessionPersistence
@@ -184,6 +186,7 @@ class WorkflowSessionOwner:
         model_registry: ModelProfileRegistry | None,
         has_agents: bool,
         hooks: HookFactory,
+        catalog: Catalog | None = None,
         request_id: str = "",
     ) -> None:
         session = self.session
@@ -224,7 +227,21 @@ class WorkflowSessionOwner:
             request_id=request_id,
         )
         self._resources.own(self._close_hooks)
+        if catalog and catalog.hooks:
+            from chrys.service.plugins.errors import PluginError
+            from chrys.service.plugins.managed_hooks import merge_managed_hooks
+
+            try:
+                session.hook_manager = merge_managed_hooks(session.hook_manager, catalog.hooks, workspace.primary_cwd)
+            except PluginError as exc:
+                raise ValueError(str(exc)) from exc
         if has_agents:
+            # The approval judge must resolve against the workflow directory, even when Chat is elsewhere.
+            if catalog is not None:
+                from chrys.service.profiles.models.registry import ModelProfileRegistry
+
+                model_registry = copy(model_registry) if model_registry is not None else ModelProfileRegistry()
+                catalog.publish(None, model_registry)
             self._prepare_agents(settings, model_registry)
         cwd = self.require_workspace().primary_cwd
         session_id = self.require_session_id()
@@ -274,6 +291,9 @@ class WorkflowSessionOwner:
         session = self.session
         session_id = self.require_session_id()
         profile = self._judge_model(node_model)
+        if isinstance(profile, BoundModelProfile):
+            logger.warning("Workflow approvals require a non-plugin judge model. Using manual approval.")
+            return None
         judge = self._judges.get(profile.id)
         if judge is None:
             judge = ApprovalJudge(

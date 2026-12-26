@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import ast
 import re
+import unicodedata
 from pathlib import Path
 
 import pytest
+
+from tests.support.ci import CI_LINUX_ONLY
 
 from .conftest import Sandbox, needs_kernel
 from .test_tools_and_attacks import _run
@@ -40,7 +43,11 @@ def path_tool_owners(root: Path = SRC) -> set[str]:
     """Modules that define a tool parameter named like a path (``name: Annotated[...]``)."""
     owners = set()
     for file in root.rglob("*.py"):
-        tree = ast.parse(file.read_text(encoding="utf-8"))
+        source = file.read_text(encoding="utf-8")
+        # An Annotated subscript needs the identifier, including Python's NFKC aliases.
+        if "Annotated" not in unicodedata.normalize("NFKC", source):
+            continue
+        tree = ast.parse(source, filename=str(file))
         for node in ast.walk(tree):
             if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 continue
@@ -54,6 +61,7 @@ def path_tool_owners(root: Path = SRC) -> set[str]:
     return owners
 
 
+@CI_LINUX_ONLY
 def test_every_module_with_path_parameters_is_accounted_for() -> None:
     owners = path_tool_owners()
     assert set(WALKED) <= owners, "a walked module no longer takes paths: drop it"
@@ -67,7 +75,10 @@ def test_the_scan_notices_a_new_path_tool(tmp_path: Path) -> None:
     (package / "fresh.py").write_text(
         "from typing import Annotated\ndef peek(target_file: Annotated[str, 'x']) -> str: ...\n", encoding="utf-8"
     )
-    assert path_tool_owners(tmp_path / "chrys") == {"chrys.service.fresh"}
+    (package / "normalized.py").write_text(
+        "def peek(path: \N{FULLWIDTH LATIN CAPITAL LETTER A}nnotated[str, 'x']): ...", encoding="utf-8"
+    )
+    assert path_tool_owners(tmp_path / "chrys") == {"chrys.service.fresh", "chrys.service.normalized"}
 
 
 WALK = (

@@ -16,7 +16,6 @@ from markdown_it import MarkdownIt
 from markdown_it.common.utils import isLinkClose, isLinkOpen
 from markdown_it.rules_block import fence as _markdown_it_block_fence
 from markdown_it.rules_core.linkify import linkify as _markdown_it_core_linkify
-from markdown_it.rules_inline.linkify import SCHEME_RE
 from markdown_it.rules_inline.linkify import linkify as _markdown_it_inline_linkify
 from markdown_it.token import Token
 from textual._cells import cell_len
@@ -193,17 +192,19 @@ def _boundary_past_authority(display: str, raw: str) -> int | None:
 
 def _inline_linkify_with_source(state: StateInline, silent: bool) -> bool:
     """Run markdown-it's inline linkifier and retain the exact source spelling."""
-    start = state.pos
+    colon = state.pos
     token_count = len(state.tokens)
-    scheme_match = SCHEME_RE.search(state.pending)
     matched = _markdown_it_inline_linkify(state, silent)
-    if not matched or silent or scheme_match is None:
+    if not matched or silent:
         return matched
 
-    source = state.src[start - len(scheme_match.group(1)) : state.pos]
     for token in state.tokens[token_count:]:
         if token.type == "link_open" and token.markup == "linkify":
-            token.meta[_LINKIFY_SOURCE_META] = source
+            # The inline rule starts at ':' and normalizes the href. Only the
+            # scheme length survives normalization reliably (IDNA, escapes).
+            href = token.attrGet("href")
+            if isinstance(href, str) and 0 < (scheme_length := href.find("://")) <= colon:
+                token.meta[_LINKIFY_SOURCE_META] = state.src[colon - scheme_length : state.pos]
             break
     return matched
 

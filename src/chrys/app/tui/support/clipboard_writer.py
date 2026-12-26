@@ -7,19 +7,17 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
-import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextvars import Context
 from threading import Lock, Thread
 from typing import TextIO
 
+from chrys.app.tui.support.clipboard_process import DRAIN_TIMEOUT_SECONDS, PendingAction, pending_copy
 from chrys.foundation.util.once_close import finish_close
 
 logger = logging.getLogger(__name__)
-_CLOSE_TIMEOUT_SECONDS = 2.0
-_COPY_RETRY_SECONDS = 1.0
-_COPY_RETRY_INTERVAL = 0.02
+_CLOSE_TIMEOUT_SECONDS = DRAIN_TIMEOUT_SECONDS
 # Reserve batch order at submission, before workers can be scheduled out of
 # order across app runs. This lock never covers a native call or a wait.
 _schedule_lock = Lock()
@@ -119,8 +117,6 @@ class ClipboardWriter:
                         accepted = False
                     else:
                         _last_batch = self._finished
-        if not accepted:
-            self._report_failure(sequence)
         return accepted
 
     def _report_failure(self, sequence: int) -> None:
@@ -130,31 +126,24 @@ class ClipboardWriter:
             except Exception:
                 logger.debug("Could not report clipboard failure", exc_info=True)
 
-    def _copy(self, sequence: int, text: str) -> bool | None:
-        deadline: float | None = None
-        while True:
-            try:
-                self._write(text)
-                return True
-            except PermissionError:
-                # OpenClipboard reports ERROR_ACCESS_DENIED while another
-                # process owns the lock. Retry off the UI thread, but let a
-                # newer selection replace a write that has not succeeded.
-                if not self.is_current(sequence):
+    def _write_selection(self, sequence: int, text: str) -> tuple[int, bool]:
+        def pending(action: PendingAction) -> str | None:
+            nonlocal sequence
+            with self._lock:
+                if self._pending is None:
                     return None
-                now = time.monotonic()
-                if deadline is None:
-                    # Cold helper startup must not consume the contention
-                    # retry window. Later attempts share this one deadline.
-                    deadline = now + _COPY_RETRY_SECONDS
-                remaining = deadline - now
-                if remaining <= 0:
-                    logger.debug("System clipboard remained unavailable", exc_info=True)
-                    return False
-                time.sleep(min(_COPY_RETRY_INTERVAL, remaining))
-            except Exception:
-                logger.debug("Host OS clipboard copy failed", exc_info=True)
-                return False
+                latest, selection = self._pending
+                if action == "take":
+                    sequence, self._pending = latest, None
+                return selection
+
+        try:
+            with pending_copy.set(pending):
+                self._write(text)
+        except Exception:
+            logger.debug("Host OS clipboard copy failed", exc_info=True)
+            return sequence, False
+        return sequence, True
 
     def _drain(self, previous: Future[None] | None) -> None:
         global _last_batch
@@ -170,8 +159,7 @@ class ClipboardWriter:
                     self._thread = None
                     finished = self._finished
                     break
-            sequence, text = pending
-            success = self._copy(sequence, text)
+            sequence, success = self._write_selection(*pending)
             with self._lock:
                 current = sequence == self._sequence
                 callback = None
@@ -180,7 +168,7 @@ class ClipboardWriter:
                     if success:
                         callback = self._on_copied
                     self._on_copied = None
-            if current and success is False:
+            if current and not success:
                 self._report_failure(sequence)
             if callback is not None:
                 try:

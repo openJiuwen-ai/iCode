@@ -6,13 +6,13 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
+import re
 import shutil
 import subprocess
 import tempfile
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,6 +60,10 @@ def pasted_image_paths(text: str, cwd: Path) -> list[Path]:
     copy/paste can arrive the same way depending on the terminal and platform.
     Only path-only payloads count; normal prose yields no paths.
     """
+    # The suffix patterns accept raw CR and LF. Skip normalization and
+    # path parsing for ordinary prose, including large CRLF logs.
+    if not _POSSIBLE_IMAGE_SUFFIX.search(text) and ("%" not in text or not _POSSIBLE_URI_ESCAPE.search(text)):
+        return []
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     return _parse_image_path_payload(normalized, cwd=cwd)
 
@@ -305,71 +309,134 @@ def _first_supported_clipboard_file_path(paths: Sequence[object]) -> Path | None
     for candidate in paths:
         if not isinstance(candidate, str):
             continue
-        path = _resolve_supported_image_path(candidate, cwd=cwd)
+        path_text = _image_path_text(candidate)
+        if path_text is None:
+            continue
+        path = _resolve_image_path(path_text, cwd=cwd)
         if path is not None:
             return path
     return None
 
 
+# Shell quoting and escaping can interrupt an extension, and URL parsing
+# removes tabs and newlines. Look for a possible suffix anywhere in the
+# paste before treating arbitrary clipboard text as paths.
+_SHELL_GAP = r"""['"\\\t\r\n]*"""
+_EXTENSION_PATTERNS = "|".join(_SHELL_GAP.join(map(re.escape, ext[1:])) for ext in IMAGE_MIME_BY_EXTENSION)
+_POSSIBLE_IMAGE_SUFFIX = re.compile(rf"\.{_SHELL_GAP}(?:{_EXTENSION_PATTERNS})", re.IGNORECASE)
+_MAX_IMAGE_SUFFIX_LENGTH = max(map(len, IMAGE_MIME_BY_EXTENSION))
+# pathlib normalizes trailing separators and "." components before checking the suffix.
+_POSSIBLE_PATH_ENDINGS = (*IMAGE_MIME_BY_EXTENSION, "/", "\\", "/.", "\\.")
+_POSSIBLE_URI_ESCAPE = re.compile("%" + (_SHELL_GAP + "[0-9a-fA-F]") * 2)
+# POSIX shlex without comments differs from str.split only on quotes,
+# escapes or whitespace outside the shell's space/tab/CR/LF set.
+_SHELL_PATH_SYNTAX = re.compile(r"""['"\\]|[^\S \t\r\n]""")
+# str.splitlines() and str.split() boundaries, consumed only as far as
+# the first non-image in a large paste.
+_LINE_BREAK = re.compile(r"[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]+")
+_WORD_BREAK = re.compile(r"\s+")
+# The path-drop dialect is shlex.split(posix=True, comments=False). Consume
+# runs in C instead of appending one character at a time to a huge shell word.
+_SHELL_PART = re.compile(r"""[ \t\r\n]+|[^ \t\r\n'"\\]+|'[^']*'|"(?:[^"\\]++|\\.)*+"|\\.""", re.DOTALL)
+
+
+def _shell_words(text: str) -> Iterator[str]:
+    """Join adjacent bare, quoted and escaped parts, including empty quoted words."""
+    parts: list[str] = []
+    pos = 0
+    while pos < len(text):
+        match = _SHELL_PART.match(text, pos)
+        if match is None:
+            raise ValueError("Unclosed quote or trailing escape")
+        pos = match.end()
+        part = match[0]
+        if part[0] in " \t\r\n":
+            if parts:
+                yield "".join(parts)
+                parts.clear()
+        elif part[0] == '"':
+            # Unescape quotes before collapsing backslash pairs. Other
+            # double-quoted escapes keep their backslash in POSIX shlex.
+            parts.append(part[1:-1].replace(r"\"", '"').replace("\\\\", "\\"))
+        elif part[0] == "'":
+            parts.append(part[1:-1])
+        elif part[0] == "\\":
+            parts.append(part[1:])
+        else:
+            parts.append(part)
+    if parts:
+        yield "".join(parts)
+
+
+def _split_paths(text: str, separator: re.Pattern[str]) -> Iterator[str]:
+    start = 0
+    for match in separator.finditer(text):
+        if part := text[start : match.start()].strip():
+            yield part
+        start = match.end()
+    # The caller already tried the whole stripped input as a single path.
+    if start:
+        yield text[start:].strip()
+
+
 def _parse_image_path_payload(text: str, *, cwd: Path) -> list[Path]:
     stripped = text.strip()
-    if not stripped:
-        return []
+    # Line, word and shell parsing often name the same files. Remember hits
+    # and misses only during this paste, preserving repeated items in output.
+    resolved: dict[str, Path | None] = {}
 
-    for candidates in _candidate_path_groups(stripped):
-        paths = _resolve_supported_image_group(candidates, cwd=cwd)
-        if paths:
+    def resolve_group(candidates: Iterable[str | None]) -> list[Path]:
+        paths: list[Path] = []
+        for path_text in candidates:
+            if path_text is None:
+                return []
+            if path_text not in resolved:
+                resolved[path_text] = _resolve_image_path(path_text, cwd=cwd)
+            if (path := resolved[path_text]) is None:
+                return []
+            paths.append(path)
+        return paths
+
+    if paths := resolve_group((_image_path_text(stripped),)):
+        return paths
+    for separator in (_LINE_BREAK, _WORD_BREAK):
+        if paths := resolve_group(map(_image_path_text, _split_paths(stripped, separator))):
             return paths
-    return []
 
-
-def _candidate_path_groups(text: str) -> list[list[str]]:
-    groups: list[list[str]] = [[text]]
-
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if len(lines) > 1:
-        groups.append(lines)
-
-    split_tokens = text.split()
-    if len(split_tokens) > 1:
-        groups.append(split_tokens)
-
-    if os.name != "nt":
-        shlex_tokens = _shlex_split(text)
-        if shlex_tokens and shlex_tokens not in groups:
-            groups.append(shlex_tokens)
-
-    return groups
-
-
-def _shlex_split(text: str) -> list[str]:
+    # A long list with a missing file at the end can otherwise be parsed
+    # twice. For prose, rejecting the first word is cheaper than a full scan.
+    if os.name == "nt" or (any(resolved.values()) and not _SHELL_PATH_SYNTAX.search(stripped)):
+        return []
+    # Reject prose at the first non-image suffix, but finish lexing an image
+    # group before touching the filesystem. A dangling quote invalidates it all.
+    tokens: list[str] = []
     try:
-        return shlex.split(text)
+        for token in _shell_words(stripped):
+            path_text = _image_path_text(token)
+            if path_text is None or (path_text in resolved and resolved[path_text] is None):
+                return []
+            tokens.append(path_text)
     except ValueError:
         return []
+    return resolve_group(tokens)
 
 
-def _resolve_supported_image_group(candidates: list[str], *, cwd: Path) -> list[Path]:
-    paths: list[Path] = []
-    for candidate in candidates:
-        path = _resolve_supported_image_path(candidate, cwd=cwd)
-        if path is None:
-            return []
-        paths.append(path)
-    return paths
-
-
-def _resolve_supported_image_path(candidate: str, *, cwd: Path) -> Path | None:
-    quoted = _candidate_is_quoted(candidate)
-    path_text = _path_text_from_candidate(candidate)
+def _image_path_text(candidate: str) -> str | None:
+    text = candidate.strip()
+    quoted = len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"')
+    path_text = _path_text_from_candidate(text[1:-1] if quoted else text)
     if not _path_text_has_supported_image_suffix(path_text) or not _path_text_looks_like_single_path(
         path_text,
         quoted=quoted,
     ):
         return None
+    return path_text
+
+
+def _resolve_image_path(path_text: str, *, cwd: Path) -> Path | None:
     try:
         path = Path(path_text).expanduser()
-    except RuntimeError:
+    except RuntimeError, ValueError:
         return None
     if path.suffix.lower() not in IMAGE_MIME_BY_EXTENSION:
         return None
@@ -385,7 +452,8 @@ def _resolve_supported_image_path(candidate: str, *, cwd: Path) -> Path | None:
 
 
 def _path_text_has_supported_image_suffix(path_text: str) -> bool:
-    if not path_text:
+    # Avoid splitting a whole log into path components just because it mentions an image.
+    if not path_text[-_MAX_IMAGE_SUFFIX_LENGTH:].lower().endswith(_POSSIBLE_PATH_ENDINGS):
         return False
     try:
         suffix = Path(path_text).suffix.lower()
@@ -395,7 +463,7 @@ def _path_text_has_supported_image_suffix(path_text: str) -> bool:
 
 
 def _path_text_looks_like_single_path(path_text: str, *, quoted: bool) -> bool:
-    if not any(char.isspace() for char in path_text):
+    if not _WORD_BREAK.search(path_text):
         return True
     try:
         expanded_path = Path(path_text).expanduser()
@@ -410,15 +478,10 @@ def _path_text_is_windows_absolute(path_text: str) -> bool:
     return (len(path_text) >= 3 and path_text[1:3] in (":\\", ":/")) or path_text.startswith(("\\\\", "//"))
 
 
-def _candidate_is_quoted(candidate: str) -> bool:
-    text = candidate.strip()
-    return len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"')
-
-
-def _path_text_from_candidate(candidate: str) -> str:
-    text = candidate.strip()
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
-        text = text[1:-1]
+def _path_text_from_candidate(text: str) -> str:
+    # Only file: needs parsing. urlparse strips leading C0 controls and spaces.
+    if text and text[0] > " " and text[0] not in "fF":
+        return text
     try:
         parsed = urlparse(text)
     except ValueError:

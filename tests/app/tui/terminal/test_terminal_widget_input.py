@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import ClassVar
 
 import pytest
@@ -12,15 +13,18 @@ from textual._xterm_parser import XTermParser
 from textual.binding import Binding, BindingType
 from textual.geometry import Offset
 
+from chrys.app.tui import clipboard
 from chrys.app.tui.behaviors import right_click_copy
 from chrys.app.tui.clipboard import ClipboardApp, ClipboardReadApp
 from chrys.app.tui.terminal import widget as widget_module
 from chrys.app.tui.terminal.leaked_reports import MAX_HELD_LENGTH
 from chrys.app.tui.terminal.widget import Terminal
+from chrys.foundation import platform as platform_helpers
 from chrys.foundation.patches import textual_extended_keys, textual_windows_keys
 from chrys.foundation.patches.textual_kitty_keyboard import apply_runtime_patch as apply_kitty_patch
 from tests.app.tui.terminal._widget_harness import TerminalApp, connect_stdin, select_text
 from tests.support.keyboard_patches import isolated_keyboard_patches as isolated_keyboard_patches
+from tests.support.toasts import shown_toasts
 from tests.support.waiting import wait_for
 
 # Long enough that a held Escape stays held for the whole of a test.
@@ -491,6 +495,47 @@ async def test_copy_key_copies_a_selection_instead_of_reaching_the_program(
 
         assert clipboards.copied == ["text"]
         assert stdin.writes == []
+
+
+@pytest.mark.parametrize("ssh", [False, True], ids=["local", "ssh"])
+@pytest.mark.parametrize("key", ["ctrl+c", "ctrl+insert"])
+async def test_failed_selection_copy_consumes_key_without_reaching_the_program(
+    monkeypatch: pytest.MonkeyPatch, key: str, ssh: bool
+) -> None:
+    if ssh:
+        monkeypatch.setenv("SSH_CONNECTION", "client 123 server 22")
+    monkeypatch.setattr(clipboard, "_clipboard_frontend", lambda: "terminal")
+    info = replace(platform_helpers.get_platform(), os_name="linux")
+    monkeypatch.setattr(platform_helpers, "get_platform", lambda: info)
+    host_writes: list[str] = []
+
+    def record_host(text: str) -> None:
+        host_writes.append(text)
+        raise OSError("host unavailable")
+
+    monkeypatch.setattr(clipboard, "clipboard_copy", record_host)
+    app = TerminalApp()
+    async with app.run_test(size=(40, 11)) as pilot:
+        terminal = app.terminal
+        stdin = connect_stdin(terminal)
+        await terminal.write("some text")
+        select_text(terminal, Offset(5, 0), Offset(9, 0))
+        app._clipboard = "previous"
+
+        def reject_terminal(_text: str) -> None:
+            raise OSError("terminal unavailable")
+
+        monkeypatch.setattr(app, "copy_to_clipboard", reject_terminal)
+        await pilot.press(key)
+        await pilot.pause()
+
+        assert stdin.writes == []
+        assert host_writes == ([] if ssh else ["text"])
+        assert app.screen.get_selected_text() == "text"
+        assert app.clipboard == "previous"
+        messages = [str(toast.message) for toast in shown_toasts(app)]
+        assert len(messages) == 1
+        assert "Could not copy" in messages[0]
 
 
 @pytest.mark.parametrize("select_empty_cells", [False, True])

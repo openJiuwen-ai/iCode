@@ -747,19 +747,13 @@ def test_an_overlay_leaves_the_seal_on_keys_it_did_not_write() -> None:
 # ── panel labels ───────────────────────────────────────────────────────
 
 
-def test_every_persisted_field_carries_a_label_keyed_by_its_dotted_key() -> None:
-    """The panel renders the label; the catalog finds it under the field's key.
-
-    Both halves are checked: that no persisted field is left unlabelled (the
-    spec invariant guards a single construction, this guards the shipped set),
-    and that the message id follows ``settings.<key>.label`` so the catalog
-    entry can be found from the field alone.
-    """
+def test_panel_labels_are_keyed_by_their_dotted_setting_keys() -> None:
     persisted = {key: found for key, found in specs_by_key(Settings).items() if found.persist}
     assert persisted, "the audit below is vacuous without persisted fields"
 
-    unlabelled = sorted(key for key, found in persisted.items() if found.label is None)
-    assert unlabelled == []
+    config_only = {key for key, found in persisted.items() if found.config_only}
+    assert config_only == {"approval.baseline_learning_interval_replies"}
+    assert {key for key, found in persisted.items() if found.label is None} == config_only
 
     misnamed = {
         key: found.label.key

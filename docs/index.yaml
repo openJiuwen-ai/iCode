@@ -79,6 +79,8 @@ topics:
       zh-Hans: 扩展 iCode
       en: Extensions
     children:
+      - id: plugins
+        path: guides/extensions/using-plugins.md
       - id: skills
         path: guides/extensions/skills.md
       - id: mcp
@@ -96,6 +98,8 @@ topics:
       zh-Hans: 参考
       en: Reference
     children:
+      - id: plugin_reference
+        path: guides/extensions/plugins.md
       - id: workflow_reference
         path: reference/workflows.md
       - id: tui_slash_commands

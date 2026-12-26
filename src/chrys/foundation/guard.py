@@ -239,6 +239,14 @@ def current() -> Guard:
     return _current
 
 
+def check_entry_write(path: str) -> None:
+    """Check and audit a proposed entry change without performing it."""
+    if current().active_runtime() is not None:
+        from chrys.foundation.sandbox.process.patches import check_entry_write as check
+
+        check(path)
+
+
 def status() -> GuardStatus:
     return _current.status()
 

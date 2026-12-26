@@ -26,6 +26,7 @@ from tests.support.waiting import wait_for
 from .helpers import _EditorScreen, make_app, wait_for_confirmation, wait_for_editor, wait_for_themes
 
 
+@pytest.mark.usefixtures("frozen_earlier_heap")
 @pytest.mark.parametrize(("name", "expected"), [("custom", "other"), ("other", "chrys")])
 async def test_delete_adopts_replacement_while_settings_covers_editor(
     name: str, expected: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -124,6 +125,7 @@ def theme_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> UserThemeSto
     return store
 
 
+@pytest.mark.usefixtures("frozen_earlier_heap")
 async def test_cancel_then_delete_refreshes_lists_without_changing_the_applied_builtin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -882,7 +882,7 @@ def test_rollback_confirmation_binds_picker_projection_before_default_file_rever
     assert state is not None
     if advanced:
         conversation_revision[0] = 8
-    modal_callbacks[0]((2, True, ["/repo/workspace/a.py"]))  # type: ignore[operator]
+    modal_callbacks[0]((2, True, ["/repo/workspace/a.py"], ("/repo/workspace/b.py",)))  # type: ignore[operator]
 
     assert published == []
     assert len(pushed) == 2
@@ -900,6 +900,7 @@ def test_rollback_confirmation_binds_picker_projection_before_default_file_rever
     assert published[0].expected_workspace_cwd == "/repo/workspace"
     assert published[0].revert_changes is True
     assert published[0].selected_paths == ["/repo/workspace/a.py"]
+    assert published[0].recovery_only == ("/repo/workspace/b.py",)
     assert published[0].session_id == "session-1"
 
 
@@ -1195,6 +1196,25 @@ def test_welcome_rollback_restores_input_after_welcome_state() -> None:
         ("welcome", "session-1", "Code", "/repo/workspace"),
         ("input", "first prompt"),
     ]
+
+
+async def test_recovery_location_remains_visible_after_the_toast() -> None:
+    from unittest.mock import create_autospec
+
+    from chrys.service.mutations.types import RestoreOutcome, RestoreResult
+
+    view = create_autospec(RollbackView, instance=True)
+    controller = _make_rollback_controller(view=view)
+    row = RestoreResult("/workspace/a", RestoreOutcome.FAILED, recovery_path="/recovery/store")
+    await controller.on_result(RollbackResult(target_turn=1, restore_results=[row]))
+    view.add_error_notice.assert_awaited_once()
+    assert "/recovery/store" in view.add_error_notice.await_args.args[0]
+    view.add_system.assert_not_awaited()
+
+    await controller.on_result(RollbackResult(target_turn=1, recovery_path="/recovery/kept"))
+    view.add_error_notice.assert_awaited_once()
+    view.add_system.assert_awaited_once()
+    assert "/recovery/kept" in view.add_system.await_args.args[0]
 
 
 def test_rollback_result_surfaces_exclusions_and_warnings() -> None:
@@ -1521,3 +1541,33 @@ async def test_result_wording_uses_removed_history_turn_count(locale: str, remov
         assert notices == (["Discarded turn 20."] if removed == 1 else ["Discarded turn 20 and later turns."])
     else:
         assert notices == (["已撤回第 20 轮。"] if removed == 1 else ["已撤回第 20 轮及之后。"])
+
+
+@pytest.mark.parametrize("locale", ["en", "zh-Hans"])
+async def test_empty_preview_shows_detection_incomplete_warning(tmp_path, locale: str) -> None:
+    from textual.widgets import Static
+
+    from chrys.app.tui.i18n import LocaleController
+    from chrys.foundation.config.settings import Settings
+    from chrys.service.mutations.store import SnapshotStore
+    from chrys.service.mutations.tracker import MutationTracker
+    from tests.app.tui.screens.test_rollback_modal import _session_start_preview
+    from tests.support.waiting import wait_for
+
+    tracker = MutationTracker(SnapshotStore(tmp_path))
+    tracker.start_turn(1)
+    tracker.start_turn(2)
+    tracker.mark_detection_truncated()
+    modal, host = _session_start_preview(tracker, tmp_path)
+    modal._locale_controller = LocaleController(Settings(locale=locale))
+    async with host.run_test(size=(80, 24)) as pilot:
+        await wait_for(
+            lambda: bool(modal.query("#rollback-warnings-note")),
+            pilot=pilot,
+            description="empty preview detection-incomplete warning",
+        )
+        text = str(modal.query_one("#rollback-warnings-note", Static).render())
+        if locale == "en":
+            assert "detected" in text.lower() or "incomplete" in text.lower()
+        else:
+            assert "检测" in text or "未能" in text

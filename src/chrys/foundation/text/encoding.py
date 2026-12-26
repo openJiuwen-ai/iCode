@@ -26,7 +26,7 @@ from charset_normalizer import from_bytes
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
-    from typing import Literal
+    from typing import BinaryIO, Literal
 
 _DETECT_SAMPLE_BYTES = 64 * 1024  # 64 KiB probe window
 _DETECT_TAIL_BYTES = 4  # Enough to complete any UTF-8 sequence that starts at the sample edge.
@@ -34,7 +34,7 @@ _DETECT_TAIL_BYTES = 4  # Enough to complete any UTF-8 sequence that starts at t
 BytesLike = bytes | bytearray | memoryview
 
 # Byte values that are suspicious in text files (C0 controls minus common whitespace).
-_SUSPICIOUS_CTRL_BYTES = frozenset(set(range(32)) - {8, 9, 10, 12, 13})
+_SUSPICIOUS_CTRL_BYTES = bytes(i for i in range(32) if i not in (8, 9, 10, 12, 13))
 
 # Common binary file signatures.
 _BINARY_SIGNATURES = (
@@ -181,9 +181,13 @@ class EncodingDetector:
         method short-circuits and returns ``is_binary=True``.
         """
         with path.open("rb") as f:
-            raw = f.read(sample_size)
-            raw += f.read(_DETECT_TAIL_BYTES)
-            sample_is_prefix = bool(f.read(1))
+            return self.detect_stream(f, sample_size)
+
+    def detect_stream(self, source: BinaryIO, sample_size: int = _DETECT_SAMPLE_BYTES) -> DetectionResult:
+        """Consume a prefix of an already opened file using the same checks as detect_file."""
+        raw = source.read(sample_size)
+        raw += source.read(_DETECT_TAIL_BYTES)
+        sample_is_prefix = bool(source.read(1))
 
         if not raw:
             return DetectionResult("utf-8", False)
@@ -251,7 +255,7 @@ class EncodingDetector:
             return not any(_probe(sample, enc) for enc in ("utf-32-le", "utf-32-be", "utf-16-le", "utf-16-be"))
 
         # General control-character heuristic
-        non_text = sum(1 for b in sample if b in _SUSPICIOUS_CTRL_BYTES)
+        non_text = len(sample) - len(sample.translate(None, _SUSPICIOUS_CTRL_BYTES))
         return non_text > 0 and (non_text / len(sample)) > 0.30
 
     @staticmethod

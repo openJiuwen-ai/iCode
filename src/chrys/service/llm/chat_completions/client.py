@@ -74,6 +74,8 @@ _DISCARDED_AFTER_ENDING: Final = (httpx.RequestError, TimeoutError, UnicodeDecod
 class ChatCompletionsVariant:
     """What differs between endpoints that speak the Chat Completions protocol."""
 
+    # The Chrys provider name for this variant, used to scope tool-call ``extra_content`` replay.
+    provider: str
     # The wire name of the output-token cap.
     max_output_param: str
     # Reasoning replays only on a request that sends tools or follows a tool
@@ -88,6 +90,7 @@ class ChatCompletionsVariant:
 
 
 OPENAI = ChatCompletionsVariant(
+    provider="openai",
     max_output_param=CHAT_COMPLETIONS_TOKEN_LIMIT_PARAMS["openai"],
     reasoning_with_tools=False,
     strict_messages=False,
@@ -103,6 +106,7 @@ OPENAI = ChatCompletionsVariant(
 # merged, plain-string content and ``content: ""`` beside ``tool_calls``.
 # Usage reports cache reads as ``prompt_cache_hit_tokens``.
 DEEPSEEK = ChatCompletionsVariant(
+    provider="deepseek-openai",
     max_output_param=CHAT_COMPLETIONS_TOKEN_LIMIT_PARAMS["deepseek-openai"],
     reasoning_with_tools=True,
     strict_messages=True,
@@ -114,6 +118,7 @@ DEEPSEEK = ChatCompletionsVariant(
 # replay sends it: https://docs.z.ai/guides/llm/glm-4.7 (interleaved and
 # preserved thinking) and https://docs.bigmodel.cn/api-reference.
 GLM = ChatCompletionsVariant(
+    provider="glm-openai",
     max_output_param=CHAT_COMPLETIONS_TOKEN_LIMIT_PARAMS["glm-openai"],
     reasoning_with_tools=False,
     strict_messages=False,

@@ -47,17 +47,7 @@ from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY, OPERATIO
 from chrys.foundation.trajectory_timing import trajectory_timing_from_metadata
 from chrys.foundation.util.time import parse_created_at
 from chrys.kernel import Content, Message
-from chrys.kernel.exchanges import (
-    LEGACY_CALL_CONTENT_TYPE,
-    TOOL_CALL_CONTENT_TYPES,
-    TOOL_RESULT_CONTENT_TYPES,
-    DictAccessor,
-    EmptyIdPolicy,
-    NoneIdPolicy,
-    PairingPolicy,
-    iter_exchanges,
-    pair_results,
-)
+from chrys.kernel.exchanges import TOOL_CALL_CONTENT_TYPES, TOOL_RESULT_CONTENT_TYPES
 from chrys.service.agent_middleware.events.hosted_tools import (
     HostedToolView,
     ResponsePresentationPlan,
@@ -78,6 +68,7 @@ from chrys.service.session.message_metadata import (
     is_compaction_tool_summary,
     persisted_tool_call_kind,
 )
+from chrys.service.session.replay_pairing import REPLAY_CALL_TYPES, index_replay_tools
 from chrys.service.state.folds import fold_summary
 from chrys.service.text_blocks import join_text_blocks, reconstruct_text_blocks, text_block_id
 
@@ -89,18 +80,6 @@ if TYPE_CHECKING:
     from chrys.service.context.providers.history import CompressedBlock
     from chrys.service.state.folds import FoldItem
 
-# Replay renders every function-style call it can display: legacy serialized calls
-# count as calls, informational calls still get cards, and idless calls/results pair
-# positionally within their exchange (None-id and empty-id queues kept separate).
-# Non-string ids are stringified so lookups match the str-normalized `_call_id` view.
-_REPLAY_PAIRING_POLICY = PairingPolicy(
-    call_types=TOOL_CALL_CONTENT_TYPES | {LEGACY_CALL_CONTENT_TYPE},
-    include_informational_calls=True,
-    result_types=TOOL_RESULT_CONTENT_TYPES,
-    none_id=NoneIdPolicy.POSITIONAL,
-    empty_id=EmptyIdPolicy.POSITIONAL,
-    malformed_id="stringify",
-)
 _REPLAY_ONLY_CONTENT_KEYS = {
     "_file_snapshot",
     "_replay_approval",
@@ -312,76 +291,26 @@ class HistoryReplayPlanner:
         file_snapshots: dict[FileSnapshotKey, list[Any]] | None,
     ) -> tuple[dict[int, _PairedToolData], dict[int, ReplayToolCall], list[ReplayCompatibilityAnnotation]]:
         pairings: dict[int, _PairedToolData] = {}
-        standalone_result_coordinates: set[tuple[int, int]] = set()
         annotations: list[ReplayCompatibilityAnnotation] = []
         snapshot_cursors: dict[FileSnapshotKey, int] = {}
 
-        # Exchange-scoped pairing over the serialized transcript: every
-        # response sibling shares the exchange's output block, embedded
-        # results answer their own message's calls, markers are hard
-        # boundaries, and duplicate ids consume one shared per-key cursor.
-        accessor = DictAccessor()
-        result_by_call: dict[tuple[int, int], dict[str, Any] | None] = {}
-        paired_result_coordinates: set[tuple[int, int]] = set()
-        for exchange in iter_exchanges(messages, accessor):
-            pairing = pair_results(messages, exchange, accessor, _REPLAY_PAIRING_POLICY)
-            for slots in (*pairing.truthy_assignments.values(), *pairing.falsy_assignments.values()):
-                for call, result in slots:
-                    result_content: dict[str, Any] | None = None
-                    if result is not None:
-                        paired_result_coordinates.add((result.message_index, result.content_index))
-                        candidate = _message_contents(messages[result.message_index])[result.content_index]
-                        result_content = candidate if isinstance(candidate, dict) else None
-                    result_by_call[(call.message_index, call.content_index)] = result_content
-            unconsumed_results = [
-                result
-                for results in (*pairing.unconsumed_results.values(), *pairing.falsy_unconsumed_results.values())
-                for result in results
-            ]
-            for result in [*unconsumed_results, *pairing.unpairable_results]:
-                coordinate = (result.message_index, result.content_index)
-                candidate = _message_contents(messages[result.message_index])[result.content_index]
-                if isinstance(candidate, dict) and _is_hosted_tool_result(candidate):
-                    standalone_result_coordinates.add(coordinate)
+        # Match the string-normalized ids used by _call_id.
+        pairing_index = index_replay_tools(messages, malformed_id="stringify")
 
-        # ``iter_exchanges`` deliberately starts only at a call-bearing
-        # assistant run, so a completely standalone output belongs to no
-        # exchange. Pairing remains exchange-scoped above; this pass only
-        # inventories canonical hosted result occurrences that the pairing
-        # authority did not consume, without attempting any id matching.
-        for message_index, message in enumerate(messages):
-            if message.get("role", "") not in {"assistant", "tool"}:
-                continue
-            if HistoryMarkerKind.KEY in _message_extra(message):
-                continue
-            for content_index, content in enumerate(_message_contents(message)):
-                coordinate = (message_index, content_index)
-                if (
-                    coordinate not in paired_result_coordinates
-                    and isinstance(content, dict)
-                    and _is_hosted_tool_result(content)
-                ):
-                    standalone_result_coordinates.add(coordinate)
-
+        # Consume snapshots in transcript order. Pairing assignments are grouped by id.
         for index, msg in enumerate(messages):
-            if msg.get("role", "") != "assistant":
-                continue
-            if HistoryMarkerKind.KEY in _message_extra(msg):
-                # Marker payloads are chrome: they never render as tools, so
-                # they must not consume snapshot cursors that belong to the
-                # visible calls around them.
-                continue
-            indexed_tool_calls = [
-                (content_index, content)
-                for content_index, content in enumerate(_message_contents(msg))
-                if _is_tool_call(content)
-            ]
-            if not indexed_tool_calls:
-                continue
-
-            for content_index, tool_call in indexed_tool_calls:
+            for content_index, tool_call in enumerate(_message_contents(msg)):
+                coordinate = (index, content_index)
+                if coordinate not in pairing_index.result_for_call or not isinstance(tool_call, dict):
+                    continue
                 call_id = _call_id(tool_call)
-                result_content = result_by_call.get((index, content_index))
+                result_at = pairing_index.result_for_call[coordinate]
+                result_content = None
+                if result_at is not None:
+                    result_message, result_index = result_at
+                    candidate = _message_contents(messages[result_message])[result_index]
+                    if isinstance(candidate, dict):
+                        result_content = candidate
 
                 paired = _PairedToolData()
                 timing = _content_timing(result_content) or _content_timing(tool_call)
@@ -431,15 +360,12 @@ class HistoryReplayPlanner:
                 annotations.append(ReplayCompatibilityAnnotation(tool_call, values))
 
         standalone_hosted_results: dict[int, ReplayToolCall] = {}
-        for message_index, message in enumerate(messages):
-            for content_index, content in enumerate(_message_contents(message)):
-                if (message_index, content_index) not in standalone_result_coordinates:
-                    continue
-                standalone_hosted_results[id(content)] = self._standalone_hosted_replay_tool(
-                    content,
-                    message_index=message_index,
-                    content_index=content_index,
-                )
+        for (message_index, content_index), content in pairing_index.standalone_hosted_results.items():
+            standalone_hosted_results[id(content)] = self._standalone_hosted_replay_tool(
+                content,
+                message_index=message_index,
+                content_index=content_index,
+            )
 
         return pairings, standalone_hosted_results, annotations
 
@@ -1642,7 +1568,7 @@ def _status_count(extra: dict[str, Any]) -> int:
 
 
 def _is_tool_call(content: Any) -> bool:
-    return isinstance(content, dict) and content.get("type") in (TOOL_CALL_CONTENT_TYPES | {LEGACY_CALL_CONTENT_TYPE})
+    return isinstance(content, dict) and content.get("type") in REPLAY_CALL_TYPES
 
 
 def _is_hosted_tool_call(content: dict[str, Any]) -> bool:
@@ -1650,14 +1576,6 @@ def _is_hosted_tool_call(content: dict[str, Any]) -> bool:
         bool(content.get("provider_hosted"))
         or content.get("type") in TOOL_CALL_CONTENT_TYPES - {"function_call"}
         or is_legacy_server_executed_informational_call(content)
-    )
-
-
-def _is_hosted_tool_result(content: dict[str, Any]) -> bool:
-    """Return whether persisted result content belongs to a hosted occurrence."""
-    content_type = content.get("type")
-    return content_type in TOOL_RESULT_CONTENT_TYPES - {"function_result"} or (
-        content_type == "function_result" and bool(content.get("provider_hosted"))
     )
 
 

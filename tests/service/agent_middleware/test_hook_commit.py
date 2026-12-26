@@ -272,3 +272,37 @@ async def test_a_nested_change_after_the_check_is_a_change() -> None:
 
     assert tool.calls == []
     assert "changed after the before_tool_call hooks checked them" in str(context.result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["before", "during", "standalone"])
+async def test_prepare_observes_only_current_checked_arguments(tmp_path: Path, phase: str) -> None:
+    from chrys.service.agent_middleware._metadata_keys import _SHELL_CAPTURE_KEY
+    from chrys.service.agent_middleware.control.hook_commit import prepare_and_commit_tool_execution
+    from chrys.service.mutations.store import SnapshotStore
+    from chrys.service.mutations.tracker import MutationTracker
+
+    context = _ctx("shell", args={"command": "printf ok > note"})
+    if phase != "standalone":
+        await _check(None, context)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    capture = tracker.begin_shell_capture()
+    assert capture is not None
+    calls = []
+
+    async def prepare(args: dict) -> None:
+        calls.append(args)
+        if phase == "during":
+            context.arguments["command"] = "changed"
+
+    context.metadata[_SHELL_CAPTURE_KEY] = capture
+    capture.prepare = prepare
+    if phase == "before":
+        context.arguments["command"] = "changed"
+    refusal = await prepare_and_commit_tool_execution(
+        context, validity=None, require_hook_operation=phase != "standalone"
+    )
+    assert calls == ([] if phase == "before" else [{"command": "printf ok > note"}])
+    assert refusal == (None if phase == "standalone" else "changed")
+    assert capture.accepted is (phase == "standalone")

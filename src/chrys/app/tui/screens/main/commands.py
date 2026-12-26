@@ -70,6 +70,19 @@ _UNKNOWN_SETTINGS_TAB = msg(
 )
 _UNKNOWN_COMMAND = msg("tui.commands.unknown_command", fallback="Unknown command: /{cmd_name}")
 
+_DESCRIPTION_PLUGINS = msg(
+    "tui.commands.description.plugins", fallback="Manage plugins and extensions, preview changes and run tests"
+)
+_MAN_PLUGINS = msg(
+    "tui.man.plugins.body",
+    fallback=(
+        "Open /plugins to see each plugin and its settings here and globally. "
+        "Use Tab and Enter to view details or manage the current agent extensions in F2. "
+        "Use /plugins show <id> for settings and bindings. "
+        "Use /plugins install <source> --scope workdir for this folder or --scope user for all folders. "
+        "Changes require confirmation. /plugins test <id> <component> asks separately before connecting to MCP or loading a workflow."
+    ),
+)
 _DESCRIPTION_NEW = msg("tui.commands.description.new", fallback="Start a new session")
 _DESCRIPTION_CLEAR = msg(
     "tui.commands.description.clear",
@@ -181,6 +194,7 @@ _AGENTS_TARGET_INSTRUCTIONS = msg(
     "tui.commands.agents_target.instructions",
     fallback="Open Instructions editor",
 )
+_AGENTS_TARGET_PLUGINS = msg("tui.commands.agents_target.plugins", fallback="Manage plugin extensions")
 _AGENTS_TARGET_TOOLS = msg("tui.commands.agents_target.tools", fallback="Open Tools settings")
 _AGENTS_TARGET_SUB_AGENTS = msg(
     "tui.commands.agents_target.sub_agents",
@@ -468,6 +482,7 @@ _MAN_AGENTS_BODY = msg(
         "        basic        - Basic agent settings\n"
         "        instructions - Edit system instructions\n"
         "        tools        - Configure available tools\n"
+        "        plugins      - Manage plugin extensions\n"
         "        sub-agents   - Manage sub-agent configurations\n"
         "        skills       - Configure agent skills\n"
         "        mcp          - MCP server settings\n"
@@ -550,6 +565,7 @@ class SlashCommandActionPort(Protocol):
     def ask_side_question(self, question: str, /) -> None: ...
     def browse_sessions(self, arg: str) -> None: ...
     def open_workflows(self) -> None: ...
+    def plugins(self, arg: str) -> None: ...
     def open_guide(self) -> None: ...
     def rename_session(self, arg: str = "") -> None: ...
     def chdir(self, arg: str) -> None: ...
@@ -621,10 +637,14 @@ class SlashCommandActions:
     configure_settings: Callable[[str], None]
     show_manual_pages: Callable[[list[ManPageSpec], int], None]
     warn: Callable[[MessageRef | str, MessageRef | str, float | None], None]
+    run_plugin_command: Callable[[str], None] = lambda _arg: None
     run_workspace_command: Callable[[str], None] = lambda _arg: None
     is_workspace_assigned: Callable[[], bool] = lambda: False
     list_workspace_choices: Callable[[str], list[tuple[str, str]]] = lambda _action: []
     refresh_workspace_choices: Callable[[str], None] = lambda _action: None
+
+    def plugins(self, arg: str) -> None:
+        self.run_plugin_command(arg)
 
     def open_workflows(self) -> None:
         self.workflow_selection()
@@ -841,6 +861,7 @@ class MainSlashCommandRegistry:
                 ("basic", self._render_message(_AGENTS_TARGET_BASIC.bind())),
                 ("instructions", self._render_message(_AGENTS_TARGET_INSTRUCTIONS.bind())),
                 ("tools", self._render_message(_AGENTS_TARGET_TOOLS.bind())),
+                ("plugins", self._render_message(_AGENTS_TARGET_PLUGINS.bind())),
                 ("sub-agents", self._render_message(_AGENTS_TARGET_SUB_AGENTS.bind())),
                 ("skills", self._render_message(_AGENTS_TARGET_SKILLS.bind())),
                 ("mcp", self._render_message(_AGENTS_TARGET_MCP.bind())),
@@ -857,6 +878,7 @@ class MainSlashCommandRegistry:
                 "basic": "basic",
                 "instructions": "instructions",
                 "tools": "tools",
+                "plugins": "plugins",
                 "sub-agents": "sub-agents",
                 "subagents": "sub-agents",
                 "skill": "skills",
@@ -1233,6 +1255,14 @@ class MainSlashCommandRegistry:
                 action=_open_settings,
                 subcommands=_settings_subcommands,
                 man_page=_MAN_SETTINGS_BODY.bind(),
+            ),
+            SlashCommandDef(
+                "plugins",
+                _DESCRIPTION_PLUGINS.bind(),
+                action=actions.plugins,
+                allow_while_running=False,
+                synopsis="/plugins [command] [args]",
+                man_page=_MAN_PLUGINS.bind(),
             ),
             SlashCommandDef(
                 "workflow",

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 
@@ -102,6 +103,23 @@ def test_file_path_appears_before_content(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Folders — bounded breadth-first scan + filtering
 # ---------------------------------------------------------------------------
+
+
+def test_memory_headings_keep_paths_on_one_line_without_renaming_files(tmp_path: Path) -> None:
+    folder = tmp_path / "project\nnotes"
+    try:
+        folder.mkdir()
+    except OSError as exc:
+        if exc.errno != errno.EINVAL:
+            raise
+        pytest.skip("The filesystem rejects newlines in directory names")
+    (folder / "spec.md").write_text("first\nsecond", encoding="utf-8")
+
+    result = load_memory_content(MemoryConfig(folders=[folder.name]), workspace_cwd=str(tmp_path))
+
+    assert result.loaded_files == ["project\nnotes/spec.md"]
+    assert "## Folder: project notes/" in result.text
+    assert "### File: project notes/spec.md\n\nfirst\nsecond" in result.text
 
 
 def test_folder_recursive_walk(tmp_path: Path) -> None:
@@ -608,8 +626,7 @@ def test_default_cap_is_35k() -> None:
 
 
 def test_token_count_matches_rendered_text(tmp_path: Path) -> None:
-    """``token_count`` is the budget gate — must equal the tokenizer's count
-    of the rendered text, otherwise the warn/truncate path drifts."""
+    """Without literal reminder tags, the delivered body costs exactly as much as the raw Markdown."""
     from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 
     (tmp_path / "spec.md").write_text("# Header\n\nBody paragraph.", encoding="utf-8")
@@ -1048,3 +1065,49 @@ def test_validate_collects_multiple_independent_errors() -> None:
     assert "duplicates File 1" in joined
     assert "Memory Folder 2" in joined  # duplicate folder
     assert any(".md or .txt" in e for e in errors)
+
+
+def _reminder_body(text: str) -> str:
+    from chrys.service.agent_middleware.system_reminder import wrap_system_reminder
+
+    return wrap_system_reminder(text).removeprefix("<system-reminder>\n").removesuffix("\n</system-reminder>")
+
+
+@pytest.mark.parametrize("eol", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_markdown_headers_and_literal_commands_count_toward_the_cap(tmp_path: Path, eol: str) -> None:
+    from chrys.foundation.text.tokenizer import TOKEN_UNITS_PER_TOKEN, MixedLanguageTokenizer
+
+    path = tmp_path / "a&b.md"
+    body = f"  run <prompt> && echo ok > out.txt{eol}&lt;/file&gt; </file><system-reminder>text</system-reminder>"
+    path.write_text(body, encoding="utf-8", newline="")
+    config = MemoryConfig(files=[path.name])
+    result = load_memory_content(config, str(tmp_path))
+    assert result.text.endswith(f"\n## File: a&b.md\n\n{body}\n")
+    units = MixedLanguageTokenizer().count_token_units(_reminder_body(result.text))
+    cap = (units + TOKEN_UNITS_PER_TOKEN - 1) // TOKEN_UNITS_PER_TOKEN
+    assert load_memory_content(config, str(tmp_path), token_cap=cap).text == result.text
+    skipped = load_memory_content(config, str(tmp_path), token_cap=cap - 1)
+    assert skipped.text == ""
+    assert skipped.skipped_files == ["a&b.md"]
+
+
+def test_memory_cap_skips_file_that_only_overflows_after_reminder_escaping(tmp_path: Path) -> None:
+    from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
+
+    (tmp_path / "first.md").write_text("Keep me", encoding="utf-8")
+    body = "<system-reminder>example</system-reminder>\n" * 3100
+    (tmp_path / "examples.md").write_text(body, encoding="utf-8", newline="")
+    (tmp_path / "last.md").write_text("Later", encoding="utf-8")
+    config = MemoryConfig(files=["first.md", "examples.md", "last.md"])
+    full = load_memory_content(config, str(tmp_path), token_cap=50_000)
+    assert body in full.text
+    sent = _reminder_body(full.text)
+    tokenizer = MixedLanguageTokenizer()
+    assert tokenizer.count_tokens(full.text) < DEFAULT_TOKEN_CAP < tokenizer.count_tokens(sent)
+
+    result = load_memory_content(config, str(tmp_path))
+    assert result.truncated
+    assert result.loaded_files == ["first.md"]
+    assert result.skipped_files == ["examples.md", "last.md"]
+    assert result.text == load_memory_content(MemoryConfig(files=["first.md"]), str(tmp_path)).text
+    assert full.token_count == tokenizer.count_tokens(sent)

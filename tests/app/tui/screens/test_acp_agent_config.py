@@ -548,7 +548,7 @@ async def test_agent_type_switch_sanitizes_hidden_sections_and_mounts_only_acp_t
         assert draft.profile.model == ModelConfig()
 
         assert tabs.get_tab("acp").display is True
-        for tab_id in ("instructions", "tools", "sub-agents", "skills", "mcp", "memory", "compaction"):
+        for tab_id in ("instructions", "tools", "plugins", "sub-agents", "skills", "mcp", "memory", "compaction"):
             assert tabs.get_tab(tab_id).display is False
         assert screen.query_one("#bc-sub-agent-only").disabled is True
         model_section = list(screen.query(".bc-model-section"))

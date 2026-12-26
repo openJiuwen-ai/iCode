@@ -4,7 +4,7 @@
 
 Run from the repository root, with uv and the pinned Python available::
 
-    python scripts/check_wheel.py dist/icode_tui-<version>-py3-none-any.whl [--all-ripgrep]
+    python scripts/check_wheel.py dist/icode_tui-<version>-py3-none-any.whl [--all-ripgrep] [--python X.Y.Z]
 
 The wheel's metadata and bundled user guide are read straight from the
 archive. Then ``uv tool install`` puts the wheel into a fresh tool
@@ -68,6 +68,7 @@ PLURAL_ALIASES = {"agents": "agent"}
 
 # Runs inside the installed tool environment.
 _PROBE = """
+import io
 import subprocess
 import sys
 from pathlib import Path
@@ -81,13 +82,14 @@ from chrys.foundation.vendor import _TRIPLE_MAP, VENDOR_RIPGREP, find_rg
 # readers, every telemetry module setup_otel loads, the browser host and the
 # TUI's services.
 import chrys.app.tui.app
+import chrys.app.tui.widgets.markdown.parser
 import chrys.foundation.observability.exporters
 import docx, lxml.etree, openpyxl, pptx, pypdf, xlrd
-import opentelemetry.exporter.otlp.proto.grpc._log_exporter
+import opentelemetry.exporter.otlp.proto.grpc.log_exporter
 import opentelemetry.exporter.otlp.proto.grpc.metric_exporter
 import opentelemetry.exporter.otlp.proto.grpc.trace_exporter
 import opentelemetry.instrumentation.logging.handler
-import opentelemetry.sdk._logs.export, opentelemetry.sdk.metrics.export, opentelemetry.sdk.trace.export
+import opentelemetry.sdk.logs.export, opentelemetry.sdk.metrics.export, opentelemetry.sdk.trace.export
 import PIL.Image, psutil, textual_serve.server, watchdog.observers
 import fastapi, uvicorn
 import jiuwenbox
@@ -97,6 +99,23 @@ from importlib.resources import as_file, files
 
 package = Path(chrys.__file__).resolve().parent
 problems = []
+python = ".".join(map(str, sys.version_info[:3]))
+if python != sys.argv[3]:
+    problems.append(f"installed interpreter is Python {python}, expected {sys.argv[3]}")
+# Exercise the native codecs and XML parser from the wheels selected for this Python.
+png = io.BytesIO()
+PIL.Image.new("RGB", (1, 1), (1, 2, 3)).save(png, format="PNG")
+with PIL.Image.open(png, formats=("PNG",)) as image:
+    if image.getpixel((0, 0)) != (1, 2, 3):
+        problems.append("Pillow failed to round-trip a PNG")
+if lxml.etree.fromstring(b"<document/>").tag != "document":
+    problems.append("lxml failed to parse XML")
+if sys.platform != "win32":
+    # The subprocess stub is only loaded when a sandboxed command starts.
+    from chrys.foundation.sandbox.process.runtime import stub
+
+    if stub._loads('{"pass_fds":[1,2]}') != {"pass_fds": [1, 2]}:
+        problems.append("the process sandbox stub could not decode its command metadata")
 try:
     process_backend = Path(guard._load_process_guard().__file__).resolve()
     if not process_backend.is_relative_to(package):
@@ -235,9 +254,8 @@ def check_archive(wheel: Path, version: str) -> None:
     )
 
 
-def check_install(wheel: Path, version: str, *, all_ripgrep: bool) -> None:
+def check_install(wheel: Path, version: str, *, all_ripgrep: bool, python: str) -> None:
     """Install the wheel into a fresh uv tool environment and probe it."""
-    python = (REPO_ROOT / ".python-version").read_text(encoding="utf-8").strip()
     with tempfile.TemporaryDirectory(prefix="icode-wheel-") as scratch:
         root = Path(scratch)
         bin_dir = root / "bin"
@@ -298,7 +316,7 @@ def check_install(wheel: Path, version: str, *, all_ripgrep: bool) -> None:
 
         tool_env = root / "tools" / DISTRIBUTION_NAME.lower()
         interpreter = tool_env / ("Scripts/python.exe" if windows else "bin/python")
-        probe = run(interpreter, "-I", "-c", _PROBE, version, "all" if all_ripgrep else "current")
+        probe = run(interpreter, "-I", "-c", _PROBE, version, "all" if all_ripgrep else "current", python)
         print("==> installed package probes pass")
         sys.stdout.write(probe.stdout)
 
@@ -306,12 +324,20 @@ def check_install(wheel: Path, version: str, *, all_ripgrep: bool) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("wheel", type=Path)
+    parser.add_argument(
+        "--python",
+        default=(REPO_ROOT / ".python-version").read_text(encoding="utf-8").strip(),
+        metavar="X.Y.Z",
+        help="exact interpreter version for the installed tool (default: .python-version)",
+    )
     parser.add_argument("--all-ripgrep", action="store_true", help="require every platform's bundled ripgrep")
     args = parser.parse_args()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.python):
+        parser.error("--python requires an exact version (X.Y.Z)")
     version = _wheel_version(args.wheel)
     check_archive(args.wheel, version)
     try:
-        check_install(args.wheel, version, all_ripgrep=args.all_ripgrep)
+        check_install(args.wheel, version, all_ripgrep=args.all_ripgrep, python=args.python)
     except subprocess.CalledProcessError as exc:
         command = " ".join("<probe>" if arg == _PROBE else str(arg) for arg in exc.cmd)
         sys.stderr.write(f"{command} exited {exc.returncode}\n{exc.stdout or ''}{exc.stderr or ''}")

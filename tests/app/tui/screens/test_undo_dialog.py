@@ -85,9 +85,14 @@ async def test_dialog_turn_axis_notes_column_titles_and_actions(
             (f"Discard turn {span}" if first == 20 else f"Discard turns {span}") if english else f"撤回第 {span} 轮"
         )
         button = modal.query_one("#btn-rollback", Button)
-        assert str(button.label) == (("Discard all turns" if english else "撤回全部") if target == 0 else range_text)
-        assert str(modal.query_one("#btn-close", Button).label) == ("Cancel" if english else "取消")
         has_files = file_turn > 0 and file_turn > target
+        action = (
+            ("Discard & restore" if english else "撤回并恢复文件")
+            if has_files
+            else ("Discard chat only" if english else "仅撤回对话")
+        )
+        assert str(button.label) == action
+        assert str(modal.query_one("#btn-close", Button).label) == ("Cancel" if english else "取消")
         note = modal.query_one("#rollback-range-note", Static)
         await pilot.pause()
         assert note.region.y == select.region.bottom + 1
@@ -106,26 +111,22 @@ async def test_dialog_turn_axis_notes_column_titles_and_actions(
                 "No files to restore." if english else "没有要恢复的文件。"
             )
         else:
-            suffix = (
-                f"; checked files go back to before turn {first}"
-                if english
-                else f"，勾选的文件改回第 {first} 轮之前的内容"
-            )
+            suffix = ", restore 3 files" if english else "对话，恢复 3 个文件"
             assert rich_plain(note.render()) == range_text + suffix
             columns = [rich_plain(item.render()) for item in modal.query(".diff-column-title")]
             assert columns == (["Now", "After discard"] if english else ["现在", "撤回后"])
             checkbox = modal.query_one("#revert-checkbox", Checkbox)
-            assert str(checkbox.label) == ("Also restore 3 checked files" if english else "同时恢复勾选的 3 个文件")
+            assert str(checkbox.label) == ("Also restore 3 files" if english else "同时恢复 3 个文件")
             pane = modal.query_one(DiffPeriodPane)
             tree = modal.query_one(".workspace-tree", CheckableTree)
             leaves = [node for node in tree.root.children if isinstance(node.data, DiffFileEntry)]
             pane.toggle_check_node(leaves[0])
             await pilot.pause()
-            assert str(checkbox.label) == ("Also restore 2 checked files" if english else "同时恢复勾选的 2 个文件")
+            assert str(checkbox.label) == ("Also restore 2 files" if english else "同时恢复 2 个文件")
             checkbox.value = False
             await pilot.pause()
             assert rich_plain(note.render()) == range_text + (
-                "; files stay as they are" if english else "，文件保持不变"
+                ", files stay as they are" if english else "对话，文件保持不变"
             )
             assert pane.selected_paths() == []
         button.press()
@@ -202,8 +203,8 @@ async def test_range_note_too_long_for_its_line_shows_only_the_discarded_turns(t
     host.locale_controller = controller
     english = locale == "en"
     short = "Discard turns 17–20" if english else "撤回第 17–20 轮"
-    full = short + ("; checked files go back to before turn 17" if english else "，勾选的文件改回第 17 轮之前的内容")
-    async with host.run_test(size=(50, 30)) as pilot:
+    full = short + (", restore 3 files" if english else "对话，恢复 3 个文件")
+    async with host.run_test(size=(37, 30)) as pilot:
         await wait_for(lambda: modal._content_ready, pilot=pilot, description="undo dialog ready")
         note = modal.query_one("#rollback-range-note", Static)
         assert Text(short).cell_len <= note.content_region.width < Text(full).cell_len

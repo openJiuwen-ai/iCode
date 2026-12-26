@@ -350,10 +350,7 @@ async def test_tool_copy_large_payload_skips_terminal_clipboard(
 
         await wait_for_clipboard(pilot.app)
         assert pilot.app.clipboard == ""
-        if ssh_clipboard_platform == "windows":
-            assert copied == []
-        else:
-            assert copied == [tc.format_tool_execution_copy()]
+        assert copied == []
 
 
 async def test_tool_copy_small_payload_reports_terminal_unavailable(
@@ -394,12 +391,8 @@ async def test_tool_copy_small_payload_reports_terminal_unavailable(
 
         await wait_for_clipboard(pilot.app)
         assert pilot.app.clipboard == ""
-        if ssh_clipboard_platform == "windows":
-            assert copied == []
-            assert pilot.app.notifications == ["Could not copy to the system clipboard. Please try again."]
-        else:
-            assert copied == [tc.format_tool_execution_copy()]
-            assert "terminal clipboard unavailable" in pilot.app.notifications[-1]
+        assert copied == []
+        assert pilot.app.notifications == ["Could not copy to the system clipboard. Please try again."]
 
 
 async def test_file_tool_copy_includes_snapshot_diff(monkeypatch: pytest.MonkeyPatch) -> None:

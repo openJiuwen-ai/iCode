@@ -13,7 +13,7 @@ import pytest
 from textual.app import App, ComposeResult
 from textual.screen import ModalScreen, Screen
 from textual.theme import Theme
-from textual.widgets import Static
+from textual.widgets import DirectoryTree, Static
 
 from chrys.app.tui.i18n import LocaleController
 from chrys.app.tui.screens.agents.config import AgentsConfigScreen
@@ -333,8 +333,19 @@ _OPENED: dict[str, tuple[type[Screen], Callable]] = {
 
 @pytest.mark.parametrize("window", list(_MOUNTED_IN))
 @pytest.mark.parametrize("kind", list(_OPENED))
-async def test_a_page_the_user_opens_as_the_app_exits_renders_nothing(kind: str, window: str) -> None:
+async def test_a_page_the_user_opens_as_the_app_exits_renders_nothing(
+    kind: str, window: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The user can open a page or dialog and quit before it mounts: it lists, loads and focuses nothing then."""
+    watched: list[Path] = []
+    if kind == "file-picker":
+        # Creating an async watcher when no message pump will run leaks
+        # the coroutine. Record creation synchronously, before dispatch.
+        def watch_path(tree: DirectoryTree) -> None:
+            watched.append(tree.path)
+
+        monkeypatch.setattr(DirectoryTree, "watch_path", watch_path)
+
     base, build = _OPENED[kind]
     mounted: list[tuple[bool, bool, bool]] = []
 
@@ -347,3 +358,4 @@ async def test_a_page_the_user_opens_as_the_app_exits_renders_nothing(kind: str,
 
     await _push_as_the_app_exits(build(Mounting), window)
     assert mounted == [_MOUNTED_IN[window]]
+    assert not watched

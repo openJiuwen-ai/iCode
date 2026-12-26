@@ -390,6 +390,8 @@ def test_warnings_name_what_will_not_work_as_written(tmp_path: Path, text: str, 
 
 
 _FINE = {
+    "block-on-after-tool-error": _hook("after_tool_call", execution="{mode: blocking, on_error: block}"),
+    "block-on-tool-error": _hook("tool_error", execution="{mode: blocking, on_error: block}"),
     "tool-match-on-a-tool-event": _hook("after_tool_call", match="{tool_kind: shell, profile: Code}"),
     # An extension's kind is fine whether or not the extension is installed here.
     "extension-kind": _hook("after_tool_call", match="{tool_kind: extension.acme_release}"),

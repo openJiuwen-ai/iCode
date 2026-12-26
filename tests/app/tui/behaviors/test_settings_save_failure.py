@@ -217,7 +217,8 @@ async def test_quitting_tells_the_failure_again_until_its_time_on_screen_is_over
     app = _app(tmp_path)
     async with app.run_test(size=(100, 46), notifications=True) as pilot:
         queue = _main(app)._settings_persistence()
-        await await_engine_startup(app)  # It shows a toast of its own here, which could push ours away under the click.
+        # A startup toast could push ours away under the click.
+        await await_engine_startup(app, pilot)
         _main(app)._settings_coordinator().schedule_persist(_EDIT)
         if toast == "expired":
             await wait_for(lambda: queue.failures and app.settings_save_failure is None, pilot=pilot)

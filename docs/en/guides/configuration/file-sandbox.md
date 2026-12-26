@@ -50,6 +50,7 @@ The sandbox also limits what commands and file tools can change, so that nothing
 | Location | Commands and file tools |
 |---|---|
 | The session's working folders | Can change |
+| [The current session's temporary folder](../daily-use/sessions.md#session-temporary-files) | Built-in file tools can make changes. Shell can read and run scripts but cannot write here |
 | The system temporary folders | Can change |
 | Build caches such as `~/.cache`, `~/.npm`, `~/.cargo/registry` | Can change |
 | Other locations | Can't change, unless you grant it |
@@ -63,7 +64,9 @@ When you approve a write outside the workspace, iCode takes the before and after
 
 Rolling back a turn follows the same rules: a file is put back only where the agent may change files now. If a folder on its path has since been turned into a link to somewhere outside, that file isn't restored, and the rollback says why.
 
-Session storage follows `CHRYS_SESSION_ROOT_DIR` or `storage.session_root_dir`, including when the sandbox is active. iCode resolves the location before confinement, so new sessions and restored sessions can save there. Only the `sessions/` directory is opened for iCode's internal storage, not the entire configured parent folder. Commands and file tools cannot change that internal storage, even through a write grant or `sandbox.files.commands.write_paths`. Changes to the storage location take effect at the next start.
+Session storage follows `CHRYS_SESSION_ROOT_DIR` or `storage.session_root_dir`. Changes take effect at the next start. iCode opens only the `sessions/` directory for internal storage. Path grants and `sandbox.files.commands.write_paths` cannot grant write access to this storage.
+
+If the session directory links outside `sessions/`, Shell access to temporary files follows the permissions of the target location.
 
 Hooks, skill scripts and MCP servers run under the same limits: a hook that writes to a file in your home outside these folders gets "Operation not permitted". Have it write in the working folder or a temporary folder, or add its folder under `sandbox.files.commands.write_paths`.
 

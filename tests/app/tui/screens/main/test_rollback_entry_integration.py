@@ -523,3 +523,32 @@ async def test_lost_runtime_keeps_a_localized_explanation_in_chat(tmp_path, with
         if with_hint:
             hint_text = controller.localizer.render(hint)
             assert hint_text in text and any(hint_text in message for message in notices)
+
+
+@pytest.mark.parametrize("with_hint", [False, True])
+async def test_failed_rollback_shows_remaining_recovery_directories_once(tmp_path, with_hint):
+    from chrys.service.mutations.types import recovery_notices
+
+    controller = LocaleController(Settings(locale="zh-Hans"))
+    app = make_chrys_app(tmp_path / "state", settings=Settings(locale="zh-Hans"))
+    async with app.run_test() as pilot:
+        screen = app.screen
+        assert isinstance(screen, MainScreen)
+        screen._events._locale_controller = controller
+        first, second = str(tmp_path / "originals"), str(tmp_path / "outputs")
+        hint = next(iter(recovery_notices([], first).values())) if with_hint else None
+        result = SessionTransitionResult(
+            request_id="rb",
+            runtime_session_id="current",
+            error=Error(code="rollback_swap_failed", message="cannot publish checkpoint", display_hint=hint),
+            rollback=RollbackResult(target_turn=1, recovery_path=first, swap_recovery_path=second),
+        )
+        await screen._events.finish_transition(result)
+        await pilot.pause()
+        panel = screen.query_one(ChatPanel)
+        (notice,) = panel.query(ErrorMessage)
+        (notification,) = (str(n.message) for n in app._notifications if "cannot publish" in str(n.message))
+        for text in (notice._text, notification):
+            assert "cannot publish checkpoint" in text
+            assert text.count("恢复文件保留在") == 2
+            assert text.count(first) == text.count(second) == 1

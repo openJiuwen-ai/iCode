@@ -93,6 +93,7 @@ TURN_BUSY = msg(
 )
 COMMAND = msg("tui.workflow.command", fallback="Open Workflow mode and select a workflow")
 DEFAULT_MODEL = msg("tui.workflow.default_model", fallback="default model")
+CONTEXT_MODE_LOOP = msg("tui.workflow.context_mode.loop", fallback="loop context")
 NODE_FAILED = msg("tui.workflow.state.node_failed", fallback="node failed")
 LOOP_EXHAUSTED = msg("tui.workflow.state.loop_exhausted", fallback="loop exhausted")
 WORKER_LOST = msg("tui.workflow.state.worker_lost", fallback="worker lost")
@@ -150,7 +151,9 @@ FAILED_PHASE = msg("tui.workflow.node.failed_phase", fallback="Failed during: {p
 
 PHASES = {"body": PHASE_BODY, "outgoing": PHASE_OUTGOING, "until": PHASE_UNTIL, "combine": PHASE_COMBINE}
 
-SOURCES = {"builtin": BUILTIN, "global": GLOBAL, "workdir": WORKDIR}
+PLUGIN = msg("tui.workflow.source.plugin", fallback="plugin")
+PLUGIN_BINDINGS = msg("tui.workflow.plugin_bindings", fallback="Plugin bindings")
+SOURCES = {"plugin": PLUGIN, "builtin": BUILTIN, "global": GLOBAL, "workdir": WORKDIR}
 
 
 @dataclass(frozen=True, slots=True)

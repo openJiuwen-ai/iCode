@@ -11,11 +11,13 @@ from typing import Literal
 
 import pytest
 from textual.app import App
+from textual.pilot import Pilot
 
 from chrys.app.tui import app as chrys_app
 from chrys.app.tui.support import gc_freeze
 from chrys.app.tui.theme import TUI_VARIABLE_DEFAULTS, with_tui_css_variables
 from tests.support.gc_isolation import earlier_tests_heap_frozen
+from tests.support.pilot_barrier import settled_wait_for_screen
 from tests.support.toasts import record_shown_toasts
 
 
@@ -93,6 +95,23 @@ def isolate_gc_freeze_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     assert leaked_owner is None
     assert gc_freeze._enabled_owner is None
     assert gc.get_freeze_count() == 0
+
+
+@pytest.fixture
+def settled_pointer_steps(monkeypatch: pytest.MonkeyPatch, _settled_pilot_waits: None) -> None:
+    """For exhaustive pointer sweeps that check their own layout and animation state.
+
+    Each pointer event still drains handlers and runs the screen update. Yield
+    once instead of probing CPU idleness between every mouse down, up and click.
+    """
+    if Pilot._wait_for_screen is not settled_wait_for_screen:
+        return
+    pause = Pilot.pause
+
+    async def step(self: Pilot, delay: float | None = None) -> None:
+        await pause(self, 0 if delay is None else delay)
+
+    monkeypatch.setattr(Pilot, "pause", step)
 
 
 @pytest.fixture

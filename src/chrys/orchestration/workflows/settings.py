@@ -15,9 +15,8 @@ from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.settings_store import LoadedSettings, load_settings
 from chrys.foundation.config.spec import Source, specs_by_field
 from chrys.foundation.models.workflow_session import WorkflowModelSelection
-from chrys.service.profiles.models.resolver import resolve_active_profile
-from chrys.service.workflows.admission import admit_manifest
-from chrys.service.workflows.model_selection import resolve_workflow_model
+from chrys.service.profiles.models.resolver import is_managed_model_id, is_managed_model_route, resolve_active_profile
+from chrys.service.workflows.admission import AdmittedManifest, admit_manifest
 
 if TYPE_CHECKING:
     from chrys.foundation.config.settings_store import SettingsHandle
@@ -63,14 +62,11 @@ async def load_workflow_settings(workdir: Path, *, startup: LoadedSettings, hand
 
 def admission_settings(
     settings: Settings, selected: WorkflowModelSelection | None, registry: ModelProfileRegistry | None
-) -> tuple[Settings, WorkflowModelSelection | None]:
-    selector = selected.profile_id if selected is not None else resolve_active_profile(registry, settings).id
-    try:
-        model = resolve_workflow_model(registry, selector)
-    except ValueError:
-        # A missing unused default must not block explicit node models, Python or ACP.
-        model = selected
-    return replace(settings, model_profile=selector), model
+) -> Settings:
+    selector = selected.profile_id if selected is not None else settings.model_profile
+    if selected is None and not (is_managed_model_id(selector) or is_managed_model_route(selector)):
+        selector = resolve_active_profile(registry, settings).id
+    return replace(settings, model_profile=selector)
 
 
 async def preview_bindings(
@@ -82,14 +78,16 @@ async def preview_bindings(
     model_registry: ModelProfileRegistry | None,
     settings_handle: SettingsHandle,
     startup: LoadedSettings,
-) -> list[dict]:
+    workflow: str = "",
+) -> AdmittedManifest:
     loaded = await load_workflow_settings(Path(workspace.primary_cwd), startup=startup, handle=settings_handle)
-    settings, _model = admission_settings(loaded.settings, selected, model_registry)
-    admitted = await asyncio.to_thread(
+    settings = admission_settings(loaded.settings, selected, model_registry)
+    return await asyncio.to_thread(
         admit_manifest,
         manifest,
+        cwd=workspace.primary_cwd,
+        workflow=workflow,
         agent_registry=agent_registry,
         model_registry=model_registry,
         settings=settings,
     )
-    return admitted.resolved_nodes()

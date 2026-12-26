@@ -35,7 +35,7 @@ def test_acp_stdio_stdout_contains_only_json_rpc(tmp_path) -> None:
     # startup migrations there.
     env["USERPROFILE"] = os.fspath(home)
     env["APPDATA"] = os.fspath(tmp_path / "appdata")
-    env["NO_PROXY"] = "[::1]"
+    env["NO_PROXY"] = "bad:port"
     # Keep user configuration and the session workspace private. Exercise the
     # installed package without reading repository configuration.
     home.mkdir()
@@ -116,4 +116,4 @@ def test_acp_stdio_stdout_contains_only_json_rpc(tmp_path) -> None:
         if extra and extra.strip():
             remaining.append(extra)
     assert remaining == []
-    assert "NO_PROXY is invalid" in stderr, diagnostics
+    assert "Ignored invalid entries in NO_PROXY" in stderr, diagnostics

@@ -61,16 +61,19 @@ def agent_profile_context_fingerprint(
     memory_text: str = "",
     effective_sub_agents: list[dict[str, Any]] | None = None,
     allow_user_interaction: bool = True,
+    auto_memory: Mapping[str, Any] | None = None,
 ) -> str:
     """Return a stable fingerprint for agent and loaded-memory context sent to the model."""
     if agent_profile is None:
         return ""
-    payload = {
+    payload: dict[str, Any] = {
         "agent_profile": asdict(agent_profile),
         "memory_text": memory_text,
         "effective_sub_agents": effective_sub_agents or [],
         "capabilities": {"user_interaction": allow_user_interaction},
     }
+    if auto_memory is not None:
+        payload["auto_memory"] = dict(auto_memory)
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -118,6 +121,10 @@ def _is_real_message(message: Any) -> bool:
 
 def _effective_api_key_for_fingerprint(model_profile: ModelProfile) -> str:
     """Resolve the effective credential only to hash it into model-context provenance."""
+    from chrys.service.profiles.models.schema import BoundModelProfile
+
+    if isinstance(model_profile, BoundModelProfile):
+        return _stable_digest([model_profile.binding, model_profile.authorization])
     explicit = resolve_env_templates(model_profile.api_key, location=f"model profile {model_profile.name!r} API Key")
     if explicit:
         return explicit
@@ -134,7 +141,9 @@ def _effective_api_key_for_fingerprint(model_profile: ModelProfile) -> str:
 
 def _account_scope_for_fingerprint(model_profile: ModelProfile) -> dict[str, str]:
     """Return provider account-scope values that can make service ids non-portable."""
-    if model_profile.provider == "openai":
+    from chrys.service.profiles.models.schema import BoundModelProfile
+
+    if model_profile.provider == "openai" and not isinstance(model_profile, BoundModelProfile):
         return {
             "organization": os.environ.get("OPENAI_ORG_ID", ""),
             "project": os.environ.get("OPENAI_PROJECT_ID", ""),

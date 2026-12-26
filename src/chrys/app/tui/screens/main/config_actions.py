@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Literal
@@ -52,10 +52,12 @@ _UNKNOWN_APPROVAL_MODE = msg(
 _CONFIGURATION_UPDATED = msg("tui.config.updated", fallback="Configuration updated")
 
 if TYPE_CHECKING:
+    from chrys.app.plugin_management import ToolContext
     from chrys.app.tui.i18n import LocaleController
     from chrys.app.tui.notifications import NotificationService
     from chrys.app.tui.screens.main.ports import ProfileDescriptionProvider, RuntimeConfigView, StartWorker
     from chrys.app.tui.screens.main.settings_coordinator import SettingsCoordinator
+    from chrys.foundation.events.types import SessionOnlySwitch
     from chrys.service.profiles.models.registry import ModelProfileRegistry
 
 
@@ -69,6 +71,7 @@ class RuntimeConfigCallbacks:
     debug: Callable[[str, str], None]
     notification_service: Callable[[], NotificationService]
     settings_coordinator: Callable[[], SettingsCoordinator]
+    pick_model: Callable[[str], Awaitable[SessionOnlySwitch | None]]
     user_picked: Callable[[], None]
     """The user chose an agent or model; a prompt shortcut's pending switch gives way to it.
 
@@ -202,16 +205,21 @@ class RuntimeConfigController:
         )
 
     async def on_model_picked(self, profile_id: str) -> None:
-        """Persist a picked model profile and request a backend settings reload.
-
-        The pick is for this session and the default together, so it also ends
-        the session's own model (a prompt shortcut's, a restored session's).
-        """
+        """Pick managed models for this session only. Native picks also update the default."""
         if self._services.execution_busy() or self._state.transition_busy:
             return
         from chrys.foundation.events.types import SettingsReload
         from chrys.service.profiles.models.env_bridge import activate_model_profile
 
+        if ":model/" in profile_id:
+            switch = await self._callbacks.pick_model(profile_id)
+            if switch is None:
+                return
+            if switch.model_left_out:
+                self._explain_model_lock()
+            elif switch.applied:
+                self._callbacks.user_picked()
+            return
         try:
             await asyncio.to_thread(activate_model_profile, profile_id)
         except Exception as exc:
@@ -381,15 +389,32 @@ class RuntimeConfigController:
         self._view.push_screen(dialog)
         self._callbacks.debug("Settings", f"opened {initial_tab}")
 
+    def plugin_tool_context(self) -> ToolContext:
+        """Share the active session's tool inventory between F2 and /plugins."""
+        from chrys.app.plugin_management import ToolContext
+
+        handle = self._services.settings_handle
+        runtime = self._state.runtime
+        registry = self._services.agent_registry
+        active = registry.get(runtime.profile_name) if registry and runtime.details_confirmed else None
+        return ToolContext(
+            handle.settings if handle else None,
+            self._services.model_registry,
+            runtime.details.extensions,
+            active_agent=active,
+            mcp_tools=runtime.details.mcp_tools if active else {},
+            mcp_catalog_keys=runtime.details.mcp_catalog_keys if active else {},
+        )
+
     def open_agent_config(self) -> None:
         """Open the unified agent configuration modal."""
         self._open_agent_config_at_tab(None)
 
-    def open_agent_config_tab(self, tab: str) -> None:
+    def open_agent_config_tab(self, tab: str, *, plugin_id: str = "") -> None:
         """Open the agent configuration modal at a specific tab."""
-        self._open_agent_config_at_tab(tab)
+        self._open_agent_config_at_tab(tab, plugin_id=plugin_id)
 
-    def _open_agent_config_at_tab(self, tab: str | None) -> None:
+    def _open_agent_config_at_tab(self, tab: str | None, *, plugin_id: str = "") -> None:
         if self._state.transition_busy:
             self._view.notify(_AGENT_CONFIG_LOADING.bind(), title=_BUSY_TITLE.bind(), severity="warning")
             return
@@ -404,6 +429,8 @@ class RuntimeConfigController:
                 self._services.agent_registry,
                 current_profile=self._state.runtime.profile,
                 initial_profile=active_name,
+                plugin_id=plugin_id,
+                plugin_context=self.plugin_tool_context(),
                 active_profile_name=active_name,
                 model_registry=self._services.model_registry,
                 active_model_profile_id=_canonical_active_model_profile_id(

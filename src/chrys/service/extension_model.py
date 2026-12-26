@@ -232,7 +232,7 @@ def model_context[T: ToolContext](ctx: T, extension: str, source: str) -> Genera
 
     scope = current_extension_scope.get()
     origin = current_invocation_origin.get()
-    if scope is None or scope.models is None or origin is None or origin.kind == "side_question":
+    if not ctx._uses_model or scope is None or scope.models is None or origin is None or origin.kind == "side_question":
         yield ctx
         return
     model = scope.models.bind(origin.invocation_id, extension, f"{origin.kind}.{source}")

@@ -175,7 +175,7 @@ _GIT_BRANCH_OPTIONS_WITH_VALUE = frozenset(
     {"--format", "--sort", "--points-at", "--contains", "--no-contains", "--merged", "--no-merged"}
 )
 _GIT_BRANCH_OPTION_PREFIXES = (*(f"{opt}=" for opt in _GIT_BRANCH_OPTIONS_WITH_VALUE), "--color=")
-_GIT_TAG_LIST_FLAGS = frozenset({"--list", "-l", "-n", "--no-color", "--color", "--sort", "--format"})
+_GIT_TAG_LIST_FLAGS = frozenset({"--list", "-l", "-n", "--no-color", "--color"})
 _GIT_TAG_OPTIONS_WITH_VALUE = frozenset({"--format", "--sort", "--points-at", "--contains", "--no-contains"})
 _GIT_TAG_OPTION_PREFIXES = (*(f"{opt}=" for opt in _GIT_TAG_OPTIONS_WITH_VALUE), "--color=", "-n")
 _GIT_CONFIG_SAFE_ACTIONS = frozenset(

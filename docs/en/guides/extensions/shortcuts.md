@@ -12,7 +12,7 @@ iCode loads shortcuts from these locations:
 | Working directory shortcuts | `.chrys/shortcuts` in the working directory and parent directories up to the Git root | Same |
 | Workspace shortcuts | Each [reference folder's](../daily-use/workspaces.md#workspaces) own `.chrys/shortcuts` | Same |
 
-New or edited files take effect the next time you type `/` or run `/reload`.
+New or edited files take effect the next time you type `/` or run `/reload`. If only partial matches are available during a refresh, **Enter** and **Tab** show a loading notice. Check the selection after the refresh and press the key again.
 
 The file path becomes the shortcut name: `review.md` maps to `/review`, and `git/commit-msg.md` maps to `/git/commit-msg`. When the same name exists in multiple places, the first match wins in this order: personal directory, closest directory moving up from the working directory, then workspace reference folders in list order.
 
@@ -39,8 +39,8 @@ Focus on $ARGUMENTS.
 | Setting | Effect |
 | --- | --- |
 | `description` | Shown next to the name in the `/` completion list. |
-| `agent` | Agent to switch to when sending. |
-| `model` | Model to switch to when sending (profile name or `provider/model`). |
+| `agent` | Agent to switch to when sending. Use a profile ID, name or unique display name. For a plugin agent, use its qualified name or exact full ID. |
+| `model` | Model to switch to when sending (profile ID, profile name or `provider/model`). A full plugin model ID with a source suffix must match exactly. |
 
 Everything after the frontmatter is the prompt body, which supports:
 
@@ -56,6 +56,8 @@ Everything after the frontmatter is the prompt body, which supports:
 3. The prompt fills the input field with unfilled arguments highlighted. Press **Tab** to jump between them and fill them in; if any remain empty, pressing **Enter** prompts once before sending.
 4. Edit as needed and press **Enter** to send.
 
+An unavailable qualified plugin route at the start of a local text shortcut’s body stays literal, including in messages added during a turn and retry notes. Typing that same route directly still reports it as unavailable.
+
 ### Commands in the prompt
 
 When a shortcut contains `` !`command` ``, a card above the input field shows how many commands will run. On send, your [prompt hooks](hooks.md) check the raw input first, then each command runs in the session's working directory and its output replaces the placeholder. Each command is limited to 10 seconds and 16 KB of output; press **Esc** to cancel while running.
@@ -65,5 +67,9 @@ Commands run only for prompts triggered through a shortcut—plain messages you 
 ### Agent and model
 
 When a shortcut specifies a different `agent` or `model`, a card above the input field previews the change (such as `Code → QA`). Sending switches the current session first; the switch applies only to the current session, while new sessions (`/new` or `/clear`) use your defaults.
+
+Before `/new` or `/clear` closes the current session, iCode checks the destination working directory for the next agent and its plugin bindings. Your session stays open if neither your chosen agent nor the default agent is available, a required plugin model is unavailable, or an MCP attachment is stale. These checks include local sub-agents and also apply when switching to a saved session.
+
+If the launch plugin agent is unavailable when you restore a session with `icode -s`, iCode retries that choice when you start a new session. Choose another agent with `#`, or re-enable the original plugin and run `/reload`.
 
 Click **✕ Don't switch** on the card—or select an agent with `#` / model with `$` manually—to cancel or override the switch. If the requested agent or model is missing, iCode shows a notice and keeps the current setting; if the target agent uses a dedicated model, iCode shows a notice, switches to that agent on its own model, and ignores the shortcut's `model` without carrying it over.

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 from chrys.foundation.i18n import msg
+from chrys.foundation.trajectory.ids import is_valid_analytics_id
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -101,6 +102,10 @@ class HistoryMarkerKind:
     # re-renders them on every later call so the conversation prefix stays
     # byte-identical across turns; the message's own contents never hold them.
     SYSTEM_REMINDERS_KEY: Final[str] = "_chrys_system_reminders"
+    # Hook IDs exposed to observers before encoding. No text or delivery claim.
+    PENDING_HOOK_NOTICES_KEY: Final[str] = "_chrys_pending_hook_notices"
+    # Request-only origin of an enriched content part. Never replayed as prompt text.
+    REMINDER_ORIGIN_KEY: Final[str] = "_chrys_reminder_origin"
     # The progress note a user message carries for the work of its turn that
     # compaction dropped, as ``{"text": ..., "note": ...}``: ``text`` is the
     # whole LAST_WORDS block the message is sent with (note, todo list and
@@ -207,9 +212,16 @@ def read_last_words_record(properties: Mapping[str, Any] | None) -> LastWordsRec
     )
 
 
+def read_pending_hook_notices(properties: Mapping[str, Any]) -> list[str]:
+    """Return a fresh list of IDs observed before encoding on this input."""
+    raw = properties.get(HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY)
+    return [key for key in raw if is_valid_analytics_id(key)] if isinstance(raw, list) else []
+
+
 def copy_reminder_record(source: Mapping[str, Any] | None, target: dict[str, Any]) -> None:
     """Carry *source*'s per-message record onto *target*, another copy of the same user message.
 
+    Pending Hook IDs follow the input so a later edit can withdraw them.
     The record is what the message carried on its established request (its
     reminders and the progress note of its turn) and what the user typed when
     that differs from its text (``TYPED_TEXT_KEY``). A rebuilt copy that lost
@@ -226,6 +238,8 @@ def copy_reminder_record(source: Mapping[str, Any] | None, target: dict[str, Any
     record = source.get(HistoryMarkerKind.SYSTEM_REMINDERS_KEY)
     if isinstance(record, list) and record:
         target[HistoryMarkerKind.SYSTEM_REMINDERS_KEY] = [dict(entry) for entry in record if isinstance(entry, dict)]
+    if pending := read_pending_hook_notices(source):
+        target[HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY] = pending
     last_words = read_last_words_record(source)
     if last_words is not None:
         target[HistoryMarkerKind.LAST_WORDS_RECORD_KEY] = last_words.to_record()

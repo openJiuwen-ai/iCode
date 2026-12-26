@@ -239,7 +239,7 @@ Zstandard), and so does aiohttp (llhttp). In addition:
   - grpcio statically links Abseil, address_sorting, BoringSSL, c-ares, RE2,
     upb, utf8_range, xxHash and zlib. Their license texts and notices are in
     gRPC's third_party directory
-    (https://github.com/grpc/grpc/tree/v1.82.1/third_party).
+    (https://github.com/grpc/grpc/tree/v1.86.1/third_party).
   - lxml statically links libxml2 (Copyright (C) 1998-2012 Daniel Veillard;
     Copyright (C) The Libxml2 Contributors; MIT, Part 4.1), libxslt
     (Copyright (C) 2001-2002 Daniel Veillard; Copyright (C) 2001-2002 Thomas
@@ -367,6 +367,8 @@ Zstandard), and so does aiohttp (llhttp). In addition:
       MIT; Copyright (c) 2010 openpyxl
   opentelemetry-api
       Apache-2.0; Copyright (c) The OpenTelemetry Authors
+  opentelemetry-exporter-otlp-common
+      Apache-2.0; Copyright (c) The OpenTelemetry Authors
   opentelemetry-exporter-otlp-proto-common
       Apache-2.0; Copyright (c) The OpenTelemetry Authors
   opentelemetry-exporter-otlp-proto-grpc
@@ -441,8 +443,6 @@ Zstandard), and so does aiohttp (llhttp). In addition:
       MIT; Copyright (c) 2023 Julian Berman
   setproctitle
       BSD-3-Clause; Copyright (c) 2009, Daniele Varrazzo
-  six
-      MIT; Copyright (c) 2010-2024 Benjamin Peterson
   sniffio
       MIT OR Apache-2.0; Copyright (c) Nathaniel J. Smith and contributors
   socksio
@@ -465,8 +465,6 @@ Zstandard), and so does aiohttp (llhttp). In addition:
       Reserved
   typing-inspection
       MIT; Copyright (c) Pydantic Services Inc. 2025 to present
-  uc-micro-py
-      MIT; Copyright (c) 2020 tsutsu3
   uvicorn
       BSD-3-Clause; Copyright (c) 2017-present, Encode OSS Ltd.
   watchdog

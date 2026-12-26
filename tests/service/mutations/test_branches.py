@@ -11,6 +11,7 @@ wildcard excludes, shallow directory walks, stat errors).
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 from pathlib import Path
@@ -216,6 +217,184 @@ def test_restore_write_branch_creates_parent_dirs(store: SnapshotStore, tmp_path
     assert nested.read_text() == "hello"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_restore_missing_mode_failure_allows_retry(
+    store: SnapshotStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "script"
+    target.write_bytes(b"original")
+    target.chmod(0o750)
+    snap = store.save(str(target), period_index=1)
+    target.unlink()
+
+    def fail_mode(fd: int, mode: int) -> None:
+        assert os.fstat(fd).st_mode & 0o077 == 0
+        raise OSError("mode failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fchmod", fail_mode)
+        result = store.restore(snap)
+    assert result.outcome is RestoreOutcome.FAILED
+    assert "mode failed" in (result.reason or "")
+    assert set(tmp_path.iterdir()) == {store.mutations_dir}
+    assert store.restore(snap).outcome is RestoreOutcome.APPLIED
+    assert target.read_bytes() == b"original"
+    assert target.stat().st_mode & 0o777 == 0o750
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX open file rename and modes")
+@pytest.mark.parametrize("existing", [False, True])
+def test_restore_cleans_staging_in_moved_parent(
+    store: SnapshotStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool
+) -> None:
+    parent = tmp_path / "work"
+    parent.mkdir()
+    moved = tmp_path / "moved"
+    target = parent / "note"
+    target.write_bytes(b"original")
+    target.chmod(0o644)
+    snap = store.save(str(target), 1)
+    if existing:
+        target.write_bytes(b"changed")
+        target.chmod(0o666)
+    else:
+        target.unlink()
+    sync = os.fsync
+
+    def move_parent(fd: int) -> None:
+        sync(fd)
+        (staged,) = set(parent.iterdir()) - {target}
+        parent.rename(moved)
+        parent.mkdir()
+        staged.write_bytes(b"unrelated")
+        staged.chmod(0o600)
+
+    monkeypatch.setattr(os, "fsync", move_parent)
+    assert store.restore(snap).outcome is RestoreOutcome.FAILED
+    assert {p.name: p.read_bytes() for p in moved.iterdir()} == ({"note": b"changed"} if existing else {})
+    (other,) = parent.iterdir()
+    assert other.read_bytes() == b"unrelated"
+    assert other.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_restore_rechecks_restricted_target_after_staging(
+    store: SnapshotStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "note"
+    target.write_bytes(b"original")
+    target.chmod(0o644)
+    snap = store.save(str(target), 1)
+    target.write_bytes(b"changed")
+    target.chmod(0o666)
+    sync = os.fsync
+
+    def restrict(fd: int) -> None:
+        sync(fd)
+        target.chmod(0o600)
+
+    monkeypatch.setattr(os, "fsync", restrict)
+    assert store.restore(snap).outcome is RestoreOutcome.FAILED
+    assert target.read_bytes() == b"changed"
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert set(tmp_path.iterdir()) == {store.mutations_dir, target}
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("competitor", [False, True])
+def test_restore_missing_flush_failure_preserves_competitor(
+    store: SnapshotStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fallback: bool, competitor: bool
+) -> None:
+    from chrys.service.mutations import store as store_module
+
+    target = tmp_path / "note"
+    target.write_bytes(b"original")
+    snap = store.save(str(target), period_index=1)
+    target.unlink()
+    sync = os.fsync
+    publishing = False
+
+    def unsupported(source: Path, destination: Path) -> None:
+        nonlocal publishing
+        publishing = True
+        raise OSError(errno.ENOTSUP, "no exclusive publication")
+
+    def fail_sync(fd: int) -> None:
+        if fallback and not publishing:
+            sync(fd)
+            return
+        if competitor:
+            if fallback:
+                target.unlink()
+            target.write_bytes(b"concurrent")
+        raise OSError(errno.ENOSPC, "disk full")
+
+    if fallback and competitor and sys.platform == "win32":
+        pytest.skip("Windows cannot unlink an open file")
+    if fallback:
+        monkeypatch.setattr(store_module, "publish_file_no_replace", unsupported)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_sync)
+        result = store.restore(snap)
+    assert result.outcome is RestoreOutcome.FAILED
+    assert "disk full" in (result.reason or "")
+    if competitor:
+        assert target.read_bytes() == b"concurrent"
+        assert set(tmp_path.iterdir()) == {store.mutations_dir, target}
+    else:
+        assert set(tmp_path.iterdir()) == {store.mutations_dir}
+        assert store.restore(snap).outcome is RestoreOutcome.APPLIED
+        assert target.read_bytes() == b"original"
+
+
+def test_restore_missing_refuses_competing_file(store: SnapshotStore, tmp_path: Path) -> None:
+    target = tmp_path / "note"
+    target.write_bytes(b"original")
+    snap = store.save(str(target), period_index=1)
+    target.unlink()
+
+    def create_competitor() -> None:
+        target.write_bytes(b"concurrent")
+
+    assert store.restore(snap, before_write=create_competitor).outcome is RestoreOutcome.FAILED
+    assert target.read_bytes() == b"concurrent"
+    assert set(tmp_path.iterdir()) == {store.mutations_dir, target}
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_restore_symlink_rechecks_after_sharing_conflict(
+    store: SnapshotStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: bool
+) -> None:
+    from tests.support.windows_replace import briefly_locked_rename
+
+    target = tmp_path / "note"
+    destination = tmp_path / "destination"
+    destination.write_bytes(b"original")
+    symlink_or_skip(target, destination)
+    snap = store.save(str(target), period_index=1)
+    target.unlink()
+    target.write_bytes(b"replacement")
+    locked = briefly_locked_rename(monkeypatch, failures=1)
+    checks = []
+
+    def check_write() -> None:
+        checks.append(len(locked.attempts))
+        if changed and locked.attempts:
+            raise OSError("changed during retry")
+
+    result = store.restore(snap, before_write=check_write)
+    assert checks == [0, 1]
+    if changed:
+        assert result.outcome is RestoreOutcome.FAILED
+        assert target.read_bytes() == b"replacement"
+        assert locked.attempts == [str(target)]
+    else:
+        assert result.outcome is RestoreOutcome.APPLIED
+        assert target.is_symlink() and target.resolve() == destination
+        assert locked.attempts == [str(target), str(target)]
+    assert set(tmp_path.iterdir()) == {store.mutations_dir, target, destination}
+
+
 def test_restore_write_branch_refuses_directory(store: SnapshotStore, tmp_path: Path) -> None:
     target = tmp_path / "file_then_dir"
     target.write_text("original")
@@ -394,35 +573,30 @@ def test_read_content_returns_none_when_blob_missing(store: SnapshotStore, tmp_p
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="symlink needs admin on Windows")
-def test_restore_write_branch_symlink_unlink_oserror(
+def test_restore_write_branch_symlink_replace_oserror(
     store: SnapshotStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Symlink pre-unlink fails → FAILED with reason (write-branch)."""
+    """A failed replacement keeps the symlink and its referent intact."""
+    from unittest.mock import create_autospec
+
+    from chrys.service.mutations import store as store_module
+
     real = tmp_path / "real.txt"
     real.write_text("original")
     snap = store.save(str(real), period_index=1)
 
-    # Replace the file with a symlink so the write-branch hits the
-    # "unlink symlink before restore" path.
     real.unlink()
     dest = tmp_path / "dest.txt"
     dest.write_text("elsewhere")
     real.symlink_to(dest)
 
-    # Patch unlink to raise OSError ONLY on symlinks (so fixture teardown
-    # still works).
-    original_unlink = Path.unlink
-
-    def _selective_boom(self: Path, missing_ok: bool = False) -> None:
-        if self.is_symlink():
-            raise OSError("link locked")
-        return original_unlink(self, missing_ok=missing_ok)
-
-    monkeypatch.setattr(Path, "unlink", _selective_boom)
-
+    replace = create_autospec(store_module.replace_with_retry, side_effect=OSError("link locked"))
+    monkeypatch.setattr(store_module, "replace_with_retry", replace)
     result = store.restore(snap)
     assert result.outcome is RestoreOutcome.FAILED
     assert "link locked" in (result.reason or "")
+    assert real.is_symlink() and real.resolve() == dest
+    assert dest.read_text(encoding="utf-8") == "elsewhere"
 
 
 # ── remove_blobs / remove_all ──────────────────────────────────────────
@@ -578,19 +752,78 @@ def test_scan_excludes_default_dirs(tmp_path: Path) -> None:
     assert paths[0].endswith("main.py")
 
 
-def test_scan_respects_max_depth(root: Path) -> None:
-    """Files beyond max_depth are not discovered."""
+def test_scan_respects_max_depth(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Files up to and including max_depth are discovered; deeper directories are never descended."""
     (root / "top.txt").write_text("x")
-    deep = root / "a" / "b" / "c"
-    deep.mkdir(parents=True)
+    child_dir = root / "a"
+    child_dir.mkdir()
+    (child_dir / "child.txt").write_text("x")
+    grandchild_dir = child_dir / "b"
+    grandchild_dir.mkdir()
+    (grandchild_dir / "grandchild.txt").write_text("x")
+    deep = grandchild_dir / "c"
+    deep.mkdir()
     (deep / "deep.txt").write_text("x")
 
+    # max_depth=0 scans root directory files only.
+    root_only = WorkspaceScanner(str(root), max_depth=0).scan()
+    root_rel = {os.path.relpath(p, str(root)) for p in root_only}
+    assert root_rel == {"top.txt"}
+
+    # Track directories passed to os.scandir so pruning at depth == max_depth is verified.
+    visited_dirs: list[str] = []
+    real_scandir = os.scandir
+
+    def spy_scandir(path: os.PathLike[str] | str = "."):
+        visited_dirs.append(os.path.normpath(os.fspath(path)))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", spy_scandir)
+
+    # max_depth=1 includes depth-0 and depth-1 files only, never descending into a/b.
     scanner = WorkspaceScanner(str(root), max_depth=1)
     result = scanner.scan()
 
     rel_paths = {os.path.relpath(p, str(root)) for p in result}
-    assert "top.txt" in rel_paths
-    assert not any("deep.txt" in p for p in rel_paths)
+    assert rel_paths == {"top.txt", os.path.join("a", "child.txt")}
+    assert os.path.normpath(str(grandchild_dir)) not in visited_dirs
+
+
+def test_scan_respects_max_depth_at_filesystem_root(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Depth calculation must remain accurate when scan root ends with os.sep (e.g. '/' or 'C:\\')."""
+    (root / "top.txt").write_text("x")
+    (root / "a").mkdir()
+    (root / "a" / "child.txt").write_text("x")
+    (root / "a" / "b").mkdir()
+    (root / "a" / "b" / "grandchild.txt").write_text("x")
+
+    fs_root = os.path.abspath(os.sep)
+    assert fs_root.endswith(os.sep)
+
+    # Map virtual paths under fs_root back to real files in tmp_path so os.walk + os.lstat run unmodified.
+    real_root = os.path.normpath(str(root))
+    real_walk = os.walk
+    real_lstat = os.lstat
+
+    def virtual_walk(top: str, **kwargs: object):
+        assert top == fs_root
+        for dirpath, dirnames, filenames in real_walk(real_root, **kwargs):
+            rel = os.path.relpath(dirpath, real_root)
+            virtual_dir = fs_root if rel == "." else os.path.join(fs_root, rel)
+            yield virtual_dir, dirnames, filenames
+
+    def virtual_lstat(path: str):
+        assert path.startswith(fs_root)
+        return real_lstat(os.path.join(real_root, path[len(fs_root) :]))
+
+    monkeypatch.setattr(os, "walk", virtual_walk)
+    monkeypatch.setattr(os, "lstat", virtual_lstat)
+
+    result = WorkspaceScanner(fs_root, max_depth=1).scan()
+    assert set(result.keys()) == {
+        os.path.join(fs_root, "top.txt"),
+        os.path.join(fs_root, "a", "child.txt"),
+    }
 
 
 def test_scan_respects_gitignore(root: Path) -> None:
@@ -838,3 +1071,33 @@ def test_diff_detects_delete() -> None:
 def test_default_excludes_contains_common_entries() -> None:
     for name in {".git", "node_modules", "__pycache__", "target", ".venv"}:
         assert name in DEFAULT_EXCLUDES
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory handles")
+def test_restore_link_cleanup_follows_moved_parent(
+    store: SnapshotStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.service.mutations import store as store_module
+
+    parent = tmp_path / "work"
+    parent.mkdir()
+    target = parent / "note"
+    dest = tmp_path / "destination"
+    dest.write_bytes(b"private")
+    symlink_or_skip(target, dest)
+    snap = store.save(str(target), period_index=1)
+    target.unlink()
+    target.write_bytes(b"keep")
+    moved = tmp_path / "moved"
+    replace = store_module.replace_with_retry
+
+    def move_parent(src: Path, dst: Path, **kwargs) -> None:
+        parent.rename(moved)
+        parent.mkdir()
+        Path(src).write_bytes(b"unrelated")
+        replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(store_module, "replace_with_retry", move_parent)
+    assert store.restore(snap).outcome is RestoreOutcome.FAILED
+    assert [p.read_bytes() for p in parent.iterdir()] == [b"unrelated"]
+    assert {p.name: p.read_bytes() for p in moved.iterdir()} == {"note": b"keep"}

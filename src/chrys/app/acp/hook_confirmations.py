@@ -90,7 +90,7 @@ def confirmation_tool_call(event: HookConfirmationRequest) -> acp_schema.ToolCal
             title = f"Asked again: {asks} — run {tool} with {_changes_title(event.changed_arguments)}?"
         else:
             title = f"{asks} — run {tool} {_one_line(compact)}?"
-        kind = acp_tool_kind(event.tool_kind)
+        kind = acp_tool_kind(event.tool_kind, event.tool_name)
         raw_input: dict[str, object] | None = {"tool": event.tool_name, "args": event.arguments}
     else:
         shown, cut = _clip_message(event.input_text)

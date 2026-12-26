@@ -708,6 +708,45 @@ def _normalize_diagnostic_text(text: str) -> str:
     return "".join(pieces)
 
 
+def _has_url_credential(text: str) -> bool:
+    if "@" not in text and "?" not in text:
+        return False
+    for pattern in (_URL_RE, _PROTOCOL_RELATIVE_URL_RE, _RELATIVE_URL_RE):
+        for match in pattern.finditer(text):
+            try:
+                url = urlsplit(_ESCAPED_URL_SLASH_RE.sub("/", match.group("url")))
+            except ValueError:
+                continue
+            if "@" in url.netloc:
+                return True
+            for param in re.split("[&;]", url.query):
+                key, _, value = param.partition("=")
+                if value and _is_sensitive_query_key(key):
+                    return True
+    return False
+
+
+# Ignore a bare "key" in recognizable code expressions (comparison, callback,
+# dictionary comprehension or type annotation). Keep diagnostic redaction unchanged.
+_CODE_KEY_RE = re.compile(
+    r"(?<=[ \t(])key(?=[ \t]*==)"
+    r"|(?<=[{(,])\s*key(?=:\s*[A-Za-z_]\w*(?:\s+for\b|\s*\)\s*->))"
+    r"|(?<=[(,])\s*key(?=[ \t]*=[ \t]*(?:lambda[ \t]+\w+\s*:|[A-Za-z_]\w*(?:\.\w+)*\s*[,)]))"
+)
+
+
+def contains_credential(text: str) -> bool:
+    """Recognize credential material without treating formatted JSON as a redaction."""
+    assignments = _CODE_KEY_RE.sub("", text) if "key" in text else text
+    return bool(
+        _BEARER_TOKEN_RE.sub(_replace_bearer_token, text) != text
+        or _STANDALONE_SECRET_RE.search(text)
+        or _has_url_credential(text)
+        or re.search(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----", text)
+        or _redact_unquoted_secret_kvs(_redact_quoted_secret_kvs(assignments)) != assignments
+    )
+
+
 def redact_sensitive_text(text: str, *, max_scan_chars: int | None = None) -> str:
     """Redact recognized credentials, consuming folded lines that belong to a sensitive value."""
     # Do not slice an untrusted value before redaction. A cut can hide its credential marker.

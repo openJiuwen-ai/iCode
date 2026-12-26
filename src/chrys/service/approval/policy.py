@@ -9,7 +9,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Literal, cast
 
 from chrys.foundation.tool_approval import declares_requires_approval
-from chrys.foundation.tool_kinds import KIND_WEB_FETCH, KIND_WEB_SEARCH, TOOL_KINDS, get_tool_kind
+from chrys.foundation.tool_kinds import KIND_WEB_FETCH, KIND_WEB_SEARCH, TOOL_KINDS, get_tool_kind, is_extension_kind
 
 if TYPE_CHECKING:
     from chrys.kernel import FunctionTool
@@ -179,26 +179,13 @@ class ApprovalPolicy:
             else:
                 self._tool_overrides[key] = safe_rule
 
-    def _resolve_rule(self, tool_name: str, tool_kind: str, *, declared: bool) -> ApprovalRule:
-        if self._user_override is not None and self._config.user_can_override:
-            return self._user_override
-
-        if tool_kind and (rule := self._kind_tool_overrides.get((tool_kind, tool_name))):
-            return rule
-
-        if rule := self._tool_overrides.get(tool_name):
-            return rule
-
-        if tool_kind and (rule := self._kind_overrides.get(tool_kind)):
-            return rule
-
-        if declared:
-            return "require"
-
-        return self._default
-
     def should_require_approval(
-        self, tool_name: str, tool_kind: str | None = None, *, tool_requires_approval: bool | None = None
+        self,
+        tool_name: str,
+        tool_kind: str | None = None,
+        *,
+        tool_requires_approval: bool | None = None,
+        managed: bool = False,
     ) -> bool:
         """Return whether the live tool invocation requires approval.
 
@@ -207,7 +194,18 @@ class ApprovalPolicy:
         """
         resolved_kind = tool_kind if tool_kind is not None else self._initial_tool_kinds.get(tool_name, "")
         declared = tool_requires_approval if tool_requires_approval is not None else tool_name in self._initial_declared
-        return self._resolve_rule(tool_name, resolved_kind, declared=declared) == "require"
+        rules = (
+            self._user_override,
+            self._kind_tool_overrides.get((resolved_kind, tool_name)),
+            self._tool_overrides.get(tool_name),
+            self._kind_overrides.get(resolved_kind),
+            "require" if declared else self._default,
+        )
+        if managed:
+            # Only extensions declare approval policy. A same-name rule can
+            # tighten it, but cannot transfer an exemption to a new binding.
+            return not is_extension_kind(resolved_kind) or "require" in rules
+        return next(rule for rule in rules if rule) == "require"
 
     def set_user_override(self, policy: ApprovalRule | None) -> bool:
         """Set a session-level user override. Returns False if not allowed."""

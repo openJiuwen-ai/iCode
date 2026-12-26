@@ -45,10 +45,12 @@ class StubLastWordsGenerator:
         spend_side_call_tokens: object | None = None,
         affords_side_call_tokens: object | None = None,
         entry_messages: object | None = None,
+        entry_overhead_overlap_tokens: int = 0,
     ) -> str:
         self.calls.append(
             {
                 "entry_messages": entry_messages,
+                "entry_overhead_overlap_tokens": entry_overhead_overlap_tokens,
                 "scoped_groups": list(scoped_groups),
                 "previous_last_words": previous_last_words,
                 "has_continuation_nudges": has_continuation_nudges,
@@ -89,6 +91,17 @@ class StubReminderMiddleware:
         """Record the refresh request; never rewrites the stub's message list."""
         self.refresh_calls.append(messages)
         return None
+
+    def note_fixed_overhead(self, tokens: int) -> int:
+        return 0
+
+    def note_prepared_tokens(self, tokens: int) -> int | None: ...
+
+    def active_memory_tokens(self, count_tokens) -> int:
+        return 0
+
+    def held_context(self, count_tokens) -> tuple[int, int, int]:
+        return 0, 0, 0
 
     def restore_folded_reminders(self, messages: list) -> int | None:
         """Record the request; the stub carries no catalogs, so nothing is re-sent."""

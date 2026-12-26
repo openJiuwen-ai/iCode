@@ -4,11 +4,13 @@ This tutorial walks through installing iCode, configuring a model, and using age
 
 ## 1. Install iCode
 
-Install iCode with [uv](https://docs.astral.sh/uv/getting-started/installation/). If Python 3.14 is not installed, uv downloads it automatically:
+Install iCode with [uv](https://docs.astral.sh/uv/getting-started/installation/). The PyPI package supports Python 3.14 and 3.15. uv downloads Python if needed.
 
 ```shell
 uv tool install iCode-TUI
 ```
+
+To select Python 3.15, use `uv tool install --python 3.15 iCode-TUI`. Offline packages bundle Python 3.14.
 
 - **Upgrade**: Run `uv tool upgrade iCode-TUI` (the welcome screen also alerts you when a newer version is available).
 - **Remove**: Run `uv tool uninstall iCode-TUI`.
@@ -194,6 +196,7 @@ When the agent is idle, type `!` in an empty input field to open a shell in the 
 - **Files**: Type `@` to open the file picker and press **Enter** to insert the selected path. For names with spaces or special punctuation (such as `report (1).png`), choose from the list or quote it as `@"report (1).png"`.
 - **Images and long text**: Pasting or dropping an image inserts an **[Image #1]** tag; long pasted text folds into a **[Pasted text #1 …]** tag. Click an image or quote tag to preview it, click a pasted-text tag to edit it, or press **Ctrl+O** to edit the full message.
 - **Quotes and `/diff` comments**: Select conversation text to click **Quote** (inserts **[Quote #1]**) or **Copy**. In `/diff`, hover a line and click 💬 to write a line comment, then press **Enter** to add it to your input.
+- **Copy or cut tags**: Copying or cutting selected tags expands them into plain text (pasted text as the original text, quotes as Markdown block quotes, and images as `@path` mentions). In an SSH terminal, the expanded text is saved to the in-app clipboard, though writing to your local system clipboard is not guaranteed.
 - **Recover a sent message**: Press **Ctrl+Z** in the empty input box right after sending to restore the message with its tags.
 
 ### Read and copy replies
@@ -201,6 +204,10 @@ When the agent is idle, type `!` in an empty input field to open a shell in the 
 - **Rich rendering**: Replies support Markdown, math formulas (`$...$`, `$$...$$`, and `math` code blocks), and Mermaid diagrams (click **Open full diagram** to view and scroll).
 - **Folding and expanding**: Thinking, tool calls, and intermediate text collapse into a compact activity row. Click to expand or collapse at any time, or run `/fold` to toggle all sections at once.
 - **Copying**: Mouse selection copies rendered text without wrap-induced line breaks. Click **Copy** beside a message header to copy the original Markdown and LaTeX (excluding thinking).
+
+If clicks stop working after you close the context menu or switch terminal tabs in VS Code, press **Ctrl+L** in the iCode chat input to request mouse events again. This can clear text selected in the terminal, so copy it first. Your draft stays intact.
+
+If you run iCode inside tmux in VS Code, try entering and leaving tmux copy mode. With the default bindings, press **Ctrl+B**, then **[**, then **q**.
 
 ## 5. End the session
 

@@ -75,6 +75,7 @@ def assemble_agent_engine(
     surface: SessionSurface | None = None,
     record_hook_runs: bool = False,
     pause_failed_sub_agents: bool = True,
+    auto_memory_host: bool = True,
 ) -> AgentEngine:
     """Build the owners and inject the engine's event-routing facade.
 
@@ -172,6 +173,7 @@ def assemble_agent_engine(
         register_current_engine=register_current_engine,
         hook_runs=hook_runs,
         hook_confirmations=hook_confirmations,
+        auto_memory_host=auto_memory_host,
     )
 
     side_questions = SideQuestions(

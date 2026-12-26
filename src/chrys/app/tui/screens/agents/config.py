@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import copy
 import logging
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
     from textual.app import ComposeResult
     from textual.widget import Widget
 
+    from chrys.app.plugin_management import ExtensionTools, ToolContext
     from chrys.app.tui.screens.agents.mcp_choices import MCPChoices
     from chrys.app.tui.screens.agents.panels.tools import ToolSelection
     from chrys.service.profiles.agents.registry import AgentProfileRegistry, AgentProfileRegistrySnapshot
@@ -56,6 +58,20 @@ _READ_ONLY_NOTICE = msg(
 _CONFIGURATION_TITLE = msg("tui.agent_config.title.configuration", fallback="Agent Configuration")
 _TAB_BASIC = msg("tui.agent_config.tab.basic", fallback="Basic")
 _TAB_INSTRUCTIONS = msg("tui.agent_config.tab.instructions", fallback="Instructions")
+_PLUGIN_OFFLINE = msg(
+    "tui.agent_config.plugins.offline",
+    fallback="{label} is offline. Restore the original directory to detach one binding, or preview {command} to remove the entire local record of this plugin for that directory.",
+)
+_PLUGIN_PROFILE_CHANGED = msg(
+    "tui.agent_config.plugins.profile_changed",
+    fallback="Another editor replaced {agent}. Reopen agent settings before making changes.",
+)
+_PLUGIN_BINDINGS = msg(
+    "tui.agent_config.plugins.bound",
+    fallback="Detach the plugin bindings for {agent} before renaming, deleting, changing its role or removing a bound sub-agent. Other agents may lose access too.\n{plugins}",
+    multiline=True,
+)
+_TAB_PLUGINS = msg("tui.agent_config.tab.plugins", fallback="Plugins")
 _TAB_TOOLS = msg("tui.agent_config.tab.tools", fallback="Tools")
 _TAB_SUB_AGENTS = msg("tui.agent_config.tab.sub_agents", fallback="Sub-Agents")
 _TAB_SKILLS = msg("tui.agent_config.tab.skills", fallback="Skills")
@@ -186,6 +202,7 @@ class AgentsConfigScreen(BaseDialog[str]):
         "basic",
         "instructions",
         "tools",
+        "plugins",
         "sub-agents",
         "skills",
         "mcp",
@@ -206,6 +223,8 @@ class AgentsConfigScreen(BaseDialog[str]):
         initial_tab: str = "basic",
         *,
         active_profile_name: str = "",
+        plugin_id: str = "",
+        plugin_context: ToolContext | None = None,
         model_registry: ModelProfileRegistry | None = None,
         active_model_profile_id: str = "",
         workspace_cwd: str | None = None,
@@ -224,7 +243,10 @@ class AgentsConfigScreen(BaseDialog[str]):
         self._prompt_dialog_open = False
         self._current_profile = current_profile
         self._initial_profile = initial_profile or current_profile
+        self._exact_initial_name = bool(active_profile_name and active_profile_name == self._initial_profile)
         self._initial_tab = initial_tab
+        self._plugin_id = plugin_id
+        self._plugin_context = plugin_context
         self._selected_profile_name: str = ""
         self._selected_draft_key: str = ""
         self._drafts: dict[str, _AgentDraft] = {}
@@ -289,6 +311,8 @@ class AgentsConfigScreen(BaseDialog[str]):
                     with TabPane(render_str(localizer, _TAB_INSTRUCTIONS.bind()), id="instructions"):
                         pass
                     with TabPane(render_str(localizer, _TAB_TOOLS.bind()), id="tools"):
+                        pass
+                    with TabPane(render_str(localizer, _TAB_PLUGINS.bind()), id="plugins"):
                         pass
                     with TabPane(render_str(localizer, _TAB_SUB_AGENTS.bind()), id="sub-agents"):
                         pass
@@ -364,7 +388,7 @@ class AgentsConfigScreen(BaseDialog[str]):
         """Seed modal-local drafts from the current registry state."""
         self._drafts.clear()
         self._mcp_card_folds.clear()
-        profiles = self._registry.list_profiles(include_sub_agent_only=True)
+        profiles = self._registry.list_profiles(include_sub_agent_only=True, include_managed=False)
         for profile in profiles:
             key = self._existing_draft_key(profile.name)
             original = copy.deepcopy(profile)
@@ -460,18 +484,14 @@ class AgentsConfigScreen(BaseDialog[str]):
         if not drafts:
             return
 
-        # Resolve initial profile name from display name first.  If caller
-        # supplied a display label that happens to match another profile's
-        # registry name, the display-label match is the intended target.
-        target = ""
-        for draft in drafts:
-            profile = draft.profile
-            if (profile.display_name or profile.name) == self._initial_profile:
-                target = draft.key
-                break
-        if not target:
-            visible_by_name = {draft.profile.name: draft.key for draft in drafts}
-            target = visible_by_name.get(self._initial_profile, drafts[0].key)
+        # F2 supplies the registry name. Other callers may be selecting by display label.
+        target = self._find_visible_draft_key(self._initial_profile)
+        if not self._exact_initial_name or target is None:
+            for draft in drafts:
+                if (draft.profile.display_name or draft.profile.name) == self._initial_profile:
+                    target = draft.key
+                    break
+        target = target or drafts[0].key
 
         ol = self.query_one("#ac-list", OptionList)
         with contextlib.suppress(OptionDoesNotExist):
@@ -534,7 +554,7 @@ class AgentsConfigScreen(BaseDialog[str]):
 
     def _configure_tabs_for_profile(self, profile: AgentProfile) -> None:
         tabs = self.query_one("#ac-tabs", TabbedContent)
-        builtin_tabs = ("instructions", "tools", "sub-agents", "skills", "mcp", "memory", "compaction")
+        builtin_tabs = ("instructions", "tools", "plugins", "sub-agents", "skills", "mcp", "memory", "compaction")
         if profile.acp is not None:
             for tab_id in builtin_tabs:
                 tabs.hide_tab(tab_id)
@@ -553,6 +573,8 @@ class AgentsConfigScreen(BaseDialog[str]):
             self._mount_instructions_tab(profile)
         elif tab_id == "tools":
             self._mount_tools_tab(profile)
+        elif tab_id == "plugins":
+            self._mount_plugins_tab(profile)
         elif tab_id == "sub-agents":
             self._mount_subagents_tab(profile)
         elif tab_id == "skills":
@@ -689,6 +711,47 @@ class AgentsConfigScreen(BaseDialog[str]):
         pane.remove_children()
         pane.mount(ToolsConfigPanel(profile.tools, extensions=profile.extensions, read_only=self._read_only))
 
+    def _mount_plugins_tab(self, profile: AgentProfile) -> None:
+        from chrys.app.tui.screens.agents.panels.plugin_extensions import PluginExtensions
+
+        pane = self.query_one("#plugins", TabPane)
+        original = self._drafts[self._selected_draft_key].original_profile
+        name, sub_agent_only = profile.name, profile.sub_agent_only
+        # The draft may lag a fast tab switch or an invalid field on another tab.
+        if "basic" in self._mounted_tabs:
+            from chrys.app.tui.screens.agents.panels.basic import BasicConfigPanel
+
+            basic = self._live_panel(BasicConfigPanel).get_config()
+            name, sub_agent_only = basic["name"], basic["sub_agent_only"]
+        saved = (
+            original is not None
+            and (original.id, original.name) == (profile.id, name)
+            and not original.sub_agent_only
+            and original.acp is None
+        )
+        profile_id = profile.id if saved else ""
+        if "plugins" in self._mounted_tabs:
+            existing = self._live_panel(PluginExtensions)
+            if (existing.agent_name, existing.profile_id, existing.sub_agent_only) == (
+                name,
+                profile_id,
+                sub_agent_only,
+            ):
+                return
+        pane.remove_children()
+        pane.mount(
+            PluginExtensions(
+                name,
+                profile_id,
+                self._workspace_cwd,
+                sub_agent_only=sub_agent_only,
+                plugin_id=self._plugin_id,
+                context=self._plugin_context,
+                read_only=self._read_only,
+                on_applied=lambda: self._set_dismiss_intent(_DismissIntent.UPDATED),
+            )
+        )
+
     def _mount_subagents_tab(self, profile) -> None:
         from chrys.app.tui.screens.agents.panels.subagents import SubAgentsConfigPanel
 
@@ -723,7 +786,7 @@ class AgentsConfigScreen(BaseDialog[str]):
                 add(draft.original_profile)
         for draft in visible_drafts:
             add(draft.profile)
-        for profile in self._registry.list_profiles(include_sub_agent_only=True):
+        for profile in self._registry.list_profiles(include_sub_agent_only=True, include_managed=False):
             if profile.name in represented_originals:
                 continue
             add(profile)
@@ -854,6 +917,9 @@ class AgentsConfigScreen(BaseDialog[str]):
         tab_mounted = tab_id in self._mounted_tabs
         if not self._hydrating and not self._read_only:
             self._mark_selected_dirty(force=True)
+        # Plugin changes bypass the draft. Recheck the saved identity after edits on Basic.
+        if tab_mounted and tab_id == "plugins" and "basic" in self._mounted_tabs:
+            self._mount_plugins_tab(draft.profile)
         if not tab_mounted:
             preserve_dirty = draft.dirty
             self._hydrating = True
@@ -1212,7 +1278,9 @@ class AgentsConfigScreen(BaseDialog[str]):
     def _next_profile_id(self) -> str:
         """Generate a fresh agent profile id."""
         existing_ids = {
-            profile.id for profile in self._registry.list_profiles(include_sub_agent_only=True) if profile.id
+            profile.id
+            for profile in self._registry.list_profiles(include_sub_agent_only=True, include_managed=False)
+            if profile.id
         }
         existing_ids.update(draft.profile.id for draft in self._drafts.values() if draft.profile.id)
         while True:
@@ -1406,7 +1474,7 @@ class AgentsConfigScreen(BaseDialog[str]):
         represented_originals = {
             other.original_name for other in self._visible_drafts() if other.original_name is not None
         }
-        for profile in self._registry.list_profiles(include_sub_agent_only=True):
+        for profile in self._registry.list_profiles(include_sub_agent_only=True, include_managed=False):
             if profile.name in represented_originals:
                 continue
             add_if_referencing(profile.name, profile.display_name, profile.sub_agents.agents)
@@ -1418,15 +1486,92 @@ class AgentsConfigScreen(BaseDialog[str]):
             return [d.profile for d in self._visible_drafts() if d.key != draft.key]
         return [
             profile
-            for profile in self._registry.list_profiles(include_sub_agent_only=True)
+            for profile in self._registry.list_profiles(include_sub_agent_only=True, include_managed=False)
             if profile.name != draft.original_name
         ]
+
+    def _latest_plugin_profiles(self) -> AgentProfileRegistry:
+        """Use the disk identities protected by the profile lock, including inactive bindings."""
+        from chrys.foundation.platform import get_platform
+        from chrys.service.plugins.state import state_file_path
+        from chrys.service.profiles.agents.registry import AgentProfileRegistry
+
+        if not state_file_path(get_platform().config_dir).exists():
+            return self._registry
+        latest = AgentProfileRegistry()
+        latest.load_all_readonly()
+        return latest
+
+    def _plugin_bindings_block_change(
+        self, draft: _AgentDraft, latest: AgentProfileRegistry | None = None, *, deleting: bool = False
+    ) -> bool:
+        profile = draft.profile
+        original = draft.original_profile
+        if latest is not None and latest is not self._registry:
+            stored = latest.get(draft.original_name) if draft.original_name else None
+            destination = latest.get(profile.name) if not deleting and profile.name != draft.original_name else None
+            previous = self._registry.get(profile.name)
+            changed = stored if stored and stored.id and stored.id != profile.id else None
+            if destination and (not previous or destination.id != previous.id):
+                changed = destination
+            if changed:
+                self.notify(
+                    self._render_toast(_PLUGIN_PROFILE_CHANGED.bind(agent=changed.name)),
+                    title=self._render_toast(_VALIDATION_ERROR_TITLE.bind()),
+                    severity="error",
+                    markup=False,
+                )
+                return True
+            original = stored or original
+        if not original or not original.id:
+            return False
+        change_identity = (
+            deleting or original.name != profile.name or (original.acp is None and profile.acp is not None)
+        )
+        loses_chat = profile.sub_agent_only and not original.sub_agent_only
+        removed = {ref.profile for ref in original.sub_agents.agents} - {
+            ref.profile for ref in profile.sub_agents.agents
+        }
+        if not (change_identity or loses_chat or removed):
+            return False
+        from chrys.app.plugin_extensions import bound_plugins
+        from chrys.foundation.platform import get_platform
+        from chrys.service.plugins.errors import PluginError
+
+        try:
+            plugins = bound_plugins(
+                get_platform().config_dir,
+                original.name,
+                original.id,
+                identity_changed=change_identity,
+                loses_chat=loses_chat,
+                removed_children=removed,
+            )
+        except (PluginError, OSError) as exc:
+            message = str(exc)
+        else:
+            if not plugins:
+                return False
+            entries = [
+                self._render_toast(_PLUGIN_OFFLINE.bind(label=label, command=command)) if command else label
+                for label, command in plugins
+            ]
+            message = self._render_toast(_PLUGIN_BINDINGS.bind(agent=original.name, plugins="\n".join(entries)))
+        self.notify(
+            message,
+            title=self._render_toast(_VALIDATION_ERROR_TITLE.bind()),
+            severity="error",
+            markup=False,
+            timeout=10,
+        )
+        return True
 
     def _do_delete(self, draft_key: str) -> None:
         """Delete the profile immediately after user confirmation."""
         if self._read_only:
             return
-        from chrys.service.profiles.agents.serializer import delete_profile
+        from chrys.foundation.config.errors import ConfigError
+        from chrys.service.profiles.agents.serializer import delete_profile, profile_directory_lock
 
         draft = self._drafts.get(draft_key)
         if draft is None or draft.is_builtin:
@@ -1436,7 +1581,9 @@ class AgentsConfigScreen(BaseDialog[str]):
 
         if draft.original_name is not None:
             if draft.original_name == old_active_name:
-                remaining_main = [p for p in self._registry.list_profiles() if p.name != draft.original_name]
+                remaining_main = [
+                    p for p in self._registry.list_profiles(include_managed=False) if p.name != draft.original_name
+                ]
                 if not remaining_main:
                     self.notify(
                         self._render_toast(_LAST_MAIN_AGENT.bind()),
@@ -1447,7 +1594,16 @@ class AgentsConfigScreen(BaseDialog[str]):
                     )
                     return
                 promoted_profile = remaining_main[0]
-            delete_profile(draft.original_name)
+            try:
+                with profile_directory_lock(self._registry.directory):
+                    if self._plugin_bindings_block_change(draft, self._latest_plugin_profiles(), deleting=True):
+                        return
+                    delete_profile(draft.original_name)
+            except (ConfigError, OSError) as exc:
+                self.notify(
+                    str(exc), title=self._render_toast(_SAVE_ERROR_TITLE.bind()), severity="error", markup=False
+                )
+                return
             self._registry.remove(draft.original_name)
             self._set_dismiss_intent(_DismissIntent.UPDATED)
             if promoted_profile is not None:
@@ -1480,14 +1636,29 @@ class AgentsConfigScreen(BaseDialog[str]):
     async def _on_save(self, _event: Button.Pressed) -> None:
         if self._read_only:
             return
+        from chrys.app.plugin_extensions import profile_extension_tools
+        from chrys.foundation.platform import safe_getcwd
+        from chrys.service.plugins.errors import PluginError
         from chrys.service.profiles.agents.serializer import async_profile_directory_lock
 
         self.query_one("#ac-save", Button).disabled = True
         try:
+            cwd = Path(self._workspace_cwd or safe_getcwd())
+            snapshot = None
+            with contextlib.suppress(PluginError, OSError):
+                snapshot = await asyncio.to_thread(profile_extension_tools, cwd)
             async with async_profile_directory_lock(self._registry.directory):
+                if self.dismiss_requested or not self._composed_live:
+                    return
                 # Harvest only after acquiring the lock: edits made while waiting
                 # must remain authoritative. No await while the lock is held.
-                self._save_locked()
+                try:
+                    tools = profile_extension_tools(cwd, snapshot).scopes
+                except (PluginError, OSError) as exc:
+                    # Identity changes still require the binding check in _save_locked.
+                    logger.warning("Could not check plugin tools: %s", exc)
+                    tools = []
+                self._save_locked(tools)
         except OSError as exc:
             self.notify(
                 str(exc), title=self._render_toast(_SAVE_ERROR_TITLE.bind()), severity="error", timeout=5, markup=False
@@ -1495,7 +1666,7 @@ class AgentsConfigScreen(BaseDialog[str]):
         finally:
             self._update_save_button_state()
 
-    def _save_locked(self) -> None:
+    def _save_locked(self, tools: list[tuple[str, ExtensionTools]]) -> None:
         if self._read_only:
             return
         if not self._hydrating:
@@ -1538,6 +1709,19 @@ class AgentsConfigScreen(BaseDialog[str]):
             )
             return
         try:
+            latest = self._latest_plugin_profiles()
+            dirty = [draft for draft in self._visible_drafts() if draft.dirty]
+            if any(self._plugin_bindings_block_change(draft, latest) for draft in dirty):
+                self._restore_drafts(draft_snapshot)
+                return
+            if tools:
+                from chrys.app.plugin_extensions import profile_tool_conflicts
+                from chrys.app.plugin_summary import TOOL_CONFLICT
+
+                profiles = [draft.profile for draft in dirty] + retargeted_profiles
+                conflicts = profile_tool_conflicts(tools, latest, profiles, self._plugin_context)
+                if conflicts:
+                    raise ValueError(self._render_toast(TOOL_CONFLICT.bind(tools=", ".join(conflicts))))
             self._apply_all(retargeted_profiles)
         except Exception as exc:
             self._restore_drafts(draft_snapshot)
@@ -1763,7 +1947,7 @@ class AgentsConfigScreen(BaseDialog[str]):
             draft.original_name for draft in self._visible_drafts() if draft.original_name is not None
         }
         retargeted_profiles: list[AgentProfile] = []
-        for profile in self._registry.list_profiles(include_sub_agent_only=True):
+        for profile in self._registry.list_profiles(include_sub_agent_only=True, include_managed=False):
             if profile.name in represented_originals:
                 continue
             updated = copy.deepcopy(profile)
@@ -2062,7 +2246,7 @@ class AgentsConfigScreen(BaseDialog[str]):
         # overrides a rename that would otherwise re-target the retired name.
         active = self._registry.get(self._active_profile_name)
         if active is not None and active.sub_agent_only:
-            remaining_main = [p for p in self._registry.list_profiles() if p.name != active.name]
+            remaining_main = [p for p in self._registry.list_profiles(include_managed=False) if p.name != active.name]
             if remaining_main:
                 promoted = remaining_main[0]
                 self._active_profile_name = promoted.name

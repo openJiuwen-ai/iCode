@@ -2,10 +2,9 @@
 
 """A prompt shortcut's ``!`command``` placeholders, run as one step of a message's pre-turn preparation.
 
-A message carries its shortcut (``UserMessage.prompt_shortcut``) only when the
-frontend expanded it from one and its text still holds placeholders. The step
-runs after the ``user_prompt_submit`` hooks passed and the message's images
-were checked, before its turn starts:
+Only native shortcuts run commands. Managed shortcuts carry their reference
+for authorization even when their drafts contain no placeholders. The step
+runs after the prompt hooks and image checks, before the turn starts:
 
 * the engine must still load that shortcut, from the same file, for the
   session's working folder now — a draft moved to another folder runs nothing;
@@ -115,8 +114,12 @@ class ShortcutCommands:
             return should_publish is None or should_publish()
 
         ref = event.prompt_shortcut
+        # Managed templates with commands are excluded at discovery. Arguments
+        # and edits in their expanded drafts are literal text.
+        if ref is None or ref.plugin_pin is not None:
+            return ExpandedMessage(event.text)
         commands = shell_commands(event.text)
-        if ref is None or not commands:
+        if not commands:
             return ExpandedMessage(event.text)
         session_id = self._session.session_id
         workspace = self._session.workspace

@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from unittest.mock import AsyncMock, create_autospec
 
 import pytest
@@ -229,14 +230,16 @@ def test_pending_dir_is_session_dir_sub_agents_pending(tmp_path) -> None:
 
 @pytest.mark.asyncio
 async def test_parallel_sub_agent_invocations_prepare_independent_runtime_snapshots(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Each sub-agent invocation prepares runtime-only reminders in its own task context."""
     import chrys.orchestration.sub_agents.tools as sub_agent_module
 
+    runtime = SessionEnvironment(cwd=str(tmp_path), platform=get_platform())
+
     class _RecordingReminder(SystemReminderMiddleware):
         def __init__(self) -> None:
-            super().__init__(runtime=object())
+            super().__init__(runtime=runtime)
             self.prepare_calls: list[dict[str, object]] = []
             self._next_runtime_id = 0
             self._runtime_label = ""

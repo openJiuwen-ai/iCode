@@ -236,27 +236,88 @@ async def test_read_does_not_discard_a_replacement_sidecar(
     assert recovery.read_text(encoding="utf-8") == replacement
 
 
+async def test_backup_reuses_primary_bytes_on_save_title_patch_and_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = JsonFileStateStore(tmp_path)
+    primary = store.session_dir("s1") / SESSION_FILE_NAME
+    backup = primary.with_name("session.json.bak")
+    writes: list[tuple[Path, bytes]] = []
+    write_text = store_module._atomic_write_text
+    write_bytes = store_module._atomic_write_bytes
+
+    def record_primary(path: Path, payload: str) -> bytes:
+        written = write_text(path, payload)
+        writes.append((path, written))
+        return written
+
+    def record_backup(path: Path, payload: bytes) -> None:
+        write_bytes(path, payload)
+        writes.append((path, payload))
+
+    def check_pair() -> None:
+        assert [path for path, _ in writes] == [primary, backup]
+        assert writes[1][1] is writes[0][1]
+        assert primary.read_bytes() == backup.read_bytes() == writes[0][1]
+        writes.clear()
+
+    monkeypatch.setattr(store_module, "_atomic_write_text", record_primary)
+    monkeypatch.setattr(store_module, "_atomic_write_bytes", record_backup)
+    await store.save_session("s1", {"messages": [Message("user", ["你好"])]}, primary_cwd="/work/\udcff")
+    check_pair()
+    await store.update_session_titles("s1", custom_title="新标题")
+    check_pair()
+    primary.unlink()
+    restored = await store.load_session("s1")
+    assert restored is not None and restored["messages"][0].text == "你好"
+    check_pair()
+    meta = json.loads(backup.read_text(encoding="utf-8"))["meta"]
+    assert meta["custom_title"] == "新标题"
+    assert meta["primary_cwd"] == "/work/\udcff"
+
+
 async def test_save_succeeds_when_backup_update_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The backup is best-effort; a .bak write failure must not fail the primary save."""
     store = JsonFileStateStore(tmp_path)
-    real_atomic_write_text = store_module._atomic_write_text
 
-    def fail_backup_write(path: Path, payload: str, *, encoding: str = "utf-8") -> bytes:
-        if Path(path).name == "session.json.bak":
-            raise OSError("simulated backup failure")
-        return real_atomic_write_text(path, payload, encoding=encoding)
+    def fail_backup_write(path: Path, payload: bytes) -> None:
+        assert path == store.session_dir("s1") / "session.json.bak"
+        raise OSError("simulated backup failure")
 
-    monkeypatch.setattr(store_module, "_atomic_write_text", fail_backup_write)
+    monkeypatch.setattr(store_module, "_atomic_write_bytes", fail_backup_write)
 
     await store.save_session("s1", {"messages": [Message("user", ["primary"])], "compressed_msgs": []})
+    assert not (store.session_dir("s1") / "session.json.bak").exists()
 
     loaded = await store.load_session("s1")
     assert loaded is not None
     assert loaded["messages"][0].text == "primary"
     assert (tmp_path / "s1" / "session.json").exists()
+
+
+async def test_repair_survives_a_failed_backup_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = JsonFileStateStore(tmp_path)
+    await store.save_session("s1", {"messages": [Message("user", ["stored"])]})
+    primary = store.session_dir("s1") / SESSION_FILE_NAME
+    backup = primary.with_name("session.json.bak")
+    saved = backup.read_bytes()
+    primary.unlink()
+
+    def fail_backup(path: Path, payload: bytes) -> None:
+        assert path == backup
+        raise OSError("simulated backup failure")
+
+    monkeypatch.setattr(store_module, "_atomic_write_bytes", fail_backup)
+    restored = await store.load_session("s1")
+    assert restored is not None and restored["messages"][0].text == "stored"
+    assert primary.read_bytes() == backup.read_bytes() == saved
+    assert "Failed to update session backup for s1" in caplog.text
+    assert "Failed to heal session" not in caplog.text
 
 
 async def test_recovery_sidecar_wins_when_explicitly_allowed_without_healing_primary(tmp_path: Path) -> None:

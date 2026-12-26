@@ -14,6 +14,7 @@ import json
 import weakref
 from io import BytesIO
 from typing import TYPE_CHECKING, get_args
+from unittest.mock import patch
 
 import pytest
 
@@ -262,7 +263,7 @@ class TestKeyDriftPins:
         assert getattr(chrys_compaction, name) == expected[name]
 
     def test_token_estimator_version_is_current(self) -> None:
-        assert chrys_compaction.TOKEN_ESTIMATOR_VERSION == 5
+        assert chrys_compaction.TOKEN_ESTIMATOR_VERSION == 6
 
     def test_group_kind_literal_stays_stable(self) -> None:
         # chrys uses a py3.14 ``type`` alias; the Literal lives on __value__.
@@ -840,12 +841,21 @@ class TestMixedWriterSeam:
                     )
                 return True
 
-        with caplog.at_level("WARNING", logger="chrys.kernel.compaction"):
+        with (
+            caplog.at_level("WARNING", logger="chrys.kernel.compaction"),
+            patch.object(
+                chrys_compaction,
+                "_partial_tool_call_groups",
+                autospec=True,
+                side_effect=chrys_compaction._partial_tool_call_groups,
+            ) as scan,
+        ):
             projected = await chrys_compaction.apply_compaction(
                 messages,
                 strategy=_NonAtomicStrategy(),
             )
 
+        scan.assert_called_once_with(messages)
         assert projected == [messages[0], messages[-1]]
         assert all(message.additional_properties[chrys_compaction.EXCLUDED_KEY] for message in group)
         warnings = [

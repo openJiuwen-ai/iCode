@@ -16,9 +16,11 @@ import inspect
 import logging
 import os
 from collections.abc import Callable
+from dataclasses import replace
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
+from weakref import WeakKeyDictionary
 
 from textual import __version__ as TEXTUAL_VERSION
 from textual import events as textual_events
@@ -30,6 +32,7 @@ from textual.css.tokenizer import TokenError
 from textual.dom import DOMNode, NoScreen
 from textual.errors import NoWidget
 from textual.screen import Screen
+from textual.scrollbar import ScrollBar
 from textual.theme import Theme
 from textual.widget import Widget
 
@@ -43,6 +46,7 @@ from chrys.app.parsing import (
     add_startup_session_option,
 )
 from chrys.app.tui.behaviors.insert_clipboard import INSERT_CLIPBOARD_BINDINGS, copy_with_insert, paste_with_insert
+from chrys.app.tui.behaviors.right_click_copy import cancel_textual_mouse_chain
 from chrys.app.tui.binding_display import QUIT_BINDING, localized_binding
 from chrys.app.tui.clipboard import (
     ClipboardWriteFailed,
@@ -91,7 +95,7 @@ from chrys.foundation import platform as chrys_platform
 from chrys.foundation.branding import APP_DISPLAY_NAME, format_app_version_title
 from chrys.foundation.config.errors import ConfigError
 from chrys.foundation.config.process_env import freeze_process_env
-from chrys.foundation.config.runtime_pointer import set_model_pointer
+from chrys.foundation.config.runtime_pointer import SessionDefaultModel, model_selection_revision, set_model_pointer
 from chrys.foundation.config.settings import (
     DEFAULT_AGENT_PROFILE,
     DEFAULT_THEME,
@@ -112,7 +116,11 @@ from chrys.foundation.util.session_ids import session_short_id
 from chrys.orchestration.engine.workspaces import workspace_error_display
 from chrys.orchestration.startup import catalog_load_warning
 from chrys.orchestration.workdir_migration import MIGRATION_NOTICE
-from chrys.service.profiles.agents.registry import AgentProfileRegistry, resolve_launch_profile
+from chrys.service.profiles.agents.registry import (
+    AgentProfileRegistry,
+    is_managed_agent_selector,
+    resolve_launch_profile,
+)
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.resolver import (
     format_available_profile_labels,
@@ -199,6 +207,9 @@ _TERMINAL_MODE_RESET = (
 if TYPE_CHECKING:
     from rich.console import RenderableType
     from textual.app import ComposeResult
+    from textual.driver import Driver
+    from textual.geometry import Offset
+    from textual.message import Message
     from textual.timer import Timer
 
     from chrys.app.features.session_title import SessionTitleUpdater
@@ -230,11 +241,18 @@ def _apply_startup_active_model_selection(
         if available:
             error_message = f"{error_message}. Available model profiles: {available}"
         parser.error(error_message)
+    selected = loaded_with_active_model_profile(loaded, profile, Source.CLI)
+    origin = SettingOrigin(layer=Source.CLI)
+    if ":model/" in profile.id:
+        # Keep the selection across reloads without exporting a workdir-bound ID to child processes.
+        return replace(
+            selected, session_default_model=SessionDefaultModel(profile.id, origin, model_selection_revision())
+        )
     # Keep startup --model durable across SettingsReload without writing the
     # user's settings file. ModelConfigScreen may still replace this process-local value
     # later when the user intentionally applies a different active profile.
-    set_model_pointer(profile.id, origin=SettingOrigin(layer=Source.CLI))
-    return loaded_with_active_model_profile(loaded, profile, Source.CLI)
+    set_model_pointer(profile.id, origin=origin)
+    return selected
 
 
 def _restore_terminal_after_run(app: ChrysApp) -> None:
@@ -394,6 +412,9 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         self.settings_save_failure: str | MessageRef | None = None
         self._gc_freeze_watchdog: Timer | None = None
         self._gc_pointer_buttons_down: set[int] = set()
+        # Textual remembers only the last target, even with several buttons down.
+        self._mouse_presses: dict[int, Widget | None] = {}
+        self._interrupted_presses: WeakKeyDictionary[Widget, object] = WeakKeyDictionary()
         self._gc_effective_theme = ""
         # Set before ``super().__init__()``: Textual initialization can invoke
         # the theme watcher, which must not treat startup as a user's choice.
@@ -565,6 +586,28 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         event.stop()
         self.push_screen(DiagramDialog(event.diagram))
 
+    @property
+    def _web_host(self) -> bool:
+        """Honor both a running web driver and one selected before startup."""
+        return self.is_web or running_under_textual_web_driver()
+
+    def _build_driver(self, headless: bool, inline: bool, mouse: bool, size: tuple[int, int] | None) -> Driver:
+        driver = super()._build_driver(headless, inline, mouse, size)
+        if self._web_host or not mouse:
+            return driver
+        process = driver.process_message
+
+        def process_message(message: Message) -> None:
+            # Textual 8.2.7 would synthesize MouseUp at the last motion's
+            # position, possibly clicking a button the pointer already left.
+            # Let the App cancel the gesture when it receives this hover.
+            if isinstance(message, textual_events.MouseMove) and not message.button:
+                driver._down_buttons.clear()
+            process(message)
+
+        driver.process_message = process_message  # ty: ignore[invalid-assignment]  # Wrap only this driver instance.
+        return driver
+
     def _watch_app_focus(self, focus: bool) -> None:
         """Preserve native widget focus without restyling or relayout.
 
@@ -575,16 +618,28 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         the internal focused widget is both sufficient and transcript-size
         independent. The web host keeps Textual's exact behavior.
         """
-        if running_under_textual_web_driver():
+        if self._web_host:
             super()._watch_app_focus(focus)
+            # A dialog may have closed while the web page was unfocused.
+            if focus:
+                self._queue_terminal_focus(True)
             return
 
         self._last_focused_on_app_blur = None
+        self._queue_terminal_focus(focus)
+
+    def _queue_terminal_focus(self, focus: bool) -> None:
+        if self.screen_stack:
+            from chrys.app.tui.terminal.widget import Terminal
+
+            # Keep child focus reports in order with queued presses and MouseRelease.
+            if isinstance(terminal := self.focused, Terminal):
+                terminal.call_later(terminal.report_app_focus, focus)
 
     def _on_app_focus(self, event: textual_events.AppFocus) -> None:  # ty: ignore[invalid-method-override]  # Textual dispatch accepts sync handlers.
         """Record focus and recover bindings for the visible screen only."""
         self._notification_service.set_focused(True)
-        if running_under_textual_web_driver():
+        if self._web_host:
             return
         event.prevent_default()
         self.app_focus = True
@@ -604,10 +659,106 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
     def _on_app_blur(self, event: textual_events.AppBlur) -> None:  # ty: ignore[invalid-method-override]  # Textual dispatch accepts sync handlers.
         """Record blur while retaining the native focused widget."""
         self._notification_service.set_focused(False)
-        if running_under_textual_web_driver():
+        if self._web_host:
             return
         event.prevent_default()
         self.app_focus = False
+        self._cancel_pointer_gesture()
+
+    def _cancel_pointer_gesture(self) -> None:
+        """Forget an interrupted press even when the terminal never sent a release."""
+        # A context menu or an interrupted drag can leave xterm.js unable to
+        # report subsequent releases. Cycling on every blur would clear selections.
+        interrupted = bool(self._mouse_presses)
+        self._clear_pointer_gesture()
+        if interrupted:
+            self._recover_vscode_mouse(manual=False)
+
+    def _clear_pointer_gesture(self) -> None:
+        owners = {self.mouse_captured, *self._mouse_presses.values()}
+        self._mouse_presses.clear()
+        self._gc_pointer_buttons_down.clear()
+        if not self.screen_stack:
+            return
+        cancel_textual_mouse_chain(self.screen)
+        for owner in owners:
+            if owner is not None:
+                self._cancel_press(owner, self.mouse_position)
+
+    def _cancel_press(self, owner: Widget, position: Offset) -> None:
+        # Release immediately. Until the queued callback, any capture request
+        # from this widget still belongs to the interrupted gesture.
+        if self.mouse_captured is owner:
+            owner.release_mouse()
+        elif not isinstance(owner, ScrollBar):
+            # End a queued drag before the next press, without an App click.
+            # A scrollbar counts real captures for animation and had none.
+            owner.post_message(textual_events.MouseRelease(position))
+        token = object()
+        self._interrupted_presses[owner] = token
+
+        def finish_press() -> None:
+            if self._interrupted_presses.get(owner) is token:
+                del self._interrupted_presses[owner]
+
+        owner.call_later(finish_press)
+
+    def capture_mouse(self, widget: Widget | None) -> None:
+        """A queued press from before blur must not displace a newer drag."""
+        if widget is None or widget not in self._interrupted_presses:
+            super().capture_mouse(widget)
+
+    def _finish_mouse_press(self, event: textual_events.MouseUp | textual_events.MouseDown) -> Widget | None:
+        """End a press on release or when a second down reveals a missing release."""
+        owner = self._mouse_presses.pop(event.button)
+        if owner is None:
+            return None
+        if isinstance(event, textual_events.MouseUp):
+            if self.mouse_captured is owner:
+                return owner
+            # A scrollbar's queued grab can take effect after MouseUp. Cancel
+            # it even over the thumb. Other widgets can handle a direct hit.
+            if self.mouse_captured is None and not isinstance(owner, ScrollBar):
+                with contextlib.suppress(NoWidget):
+                    if self.get_widget_at(*event.screen_offset)[0] is owner:
+                        return owner
+
+        if isinstance(event, textual_events.MouseUp) or owner in self._mouse_presses.values():
+            from chrys.app.tui.terminal.widget import Terminal
+
+            if isinstance(owner, Terminal):
+                # Queue just this button's release behind the pending presses.
+                # MouseRelease would also end the other button's drag.
+                region = owner.region
+                release = textual_events.MouseUp.from_event(owner, event._apply_offset(-region.x, -region.y))
+                owner.call_later(owner.on_mouse_up, release)
+                return owner
+        self._cancel_press(owner, event.screen_offset)
+        return owner
+
+    def _recover_vscode_mouse(self, *, manual: bool) -> bool:
+        """Cycle tracking only on a lost release or an explicit request."""
+        driver = self._driver
+        if (
+            os.environ.get("TERM_PROGRAM") != "vscode"
+            or driver is None
+            or self._web_host
+            or driver.is_headless
+            or not driver._mouse
+        ):
+            return False
+        modes = "\x1b[?1003l\x1b[?1003h"
+        if manual:
+            if self.focused is None or self.focused.id != "chat-input":
+                return False
+            self._clear_pointer_gesture()
+            # Only request focus reports explicitly: enabling them elicits an immediate reply.
+            encoding = "\x1b[?1016h" if getattr(driver, "_mouse_pixels", False) else "\x1b[?1006h"
+            modes += encoding + "\x1b[?1004h"
+        with contextlib.suppress(OSError, ValueError):
+            driver.write(modes)
+            driver.flush()
+        return True
 
     def _display(self, screen: Screen, renderable: RenderableType | None) -> None:
         """Have the row overlay draw images over a frame, inside Textual's own write of it.
@@ -728,17 +879,39 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
 
     async def on_event(self, event: textual_events.Event) -> None:
         """Observe pointer gestures and GC activity before Textual dispatches input."""
-        if not event.is_forwarded:
+        forwarded = event.is_forwarded
+        other_click = None
+        if not forwarded:
             if isinstance(event, textual_events.MouseDown) and event.button:
+                if event.button in self._mouse_presses:
+                    self._finish_mouse_press(event)
                 self._gc_pointer_buttons_down.add(event.button)
             elif isinstance(event, textual_events.MouseUp) and event.button:
                 self._gc_pointer_buttons_down.discard(event.button)
+                # Ignore late releases after an interrupted gesture.
+                if not self._web_host:
+                    if event.button not in self._mouse_presses:
+                        return
+                    owner = self._finish_mouse_press(event)
+                    # Textual clears the press position on any release. Keep
+                    # it with the other button's target for fold drag detection.
+                    target = self._mouse_down_widget
+                    if target is not owner:
+                        if target is not None and target in self._mouse_presses.values():
+                            other_click = target, self.screen._mouse_down_offset
+                        self._mouse_down_widget = None
             elif isinstance(event, textual_events.MouseMove):
                 if event.button == 1 and event.screen_offset != self.mouse_position:
                     self._discard_dragged_fold_click()
                 if event.button:
                     self._gc_pointer_buttons_down.add(event.button)
                     self._gc_freeze.note_input(occurred_at=event.time)
+                elif self._mouse_presses:
+                    # A multiplexer can omit both blur and release. End the
+                    # child's gesture on this hover, before the next click.
+                    self._queue_terminal_focus(False)
+                    self._cancel_pointer_gesture()
+                    self._queue_terminal_focus(True)
                 elif self._gc_pointer_buttons_down:
                     self._gc_pointer_buttons_down.clear()
             elif isinstance(event, (textual_events.AppBlur, textual_events.AppFocus)):
@@ -752,7 +925,18 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                         terminal_boundary=False,
                         requested_at=event.time,
                     )
+            # Recover before dispatching a click from the same batch of input.
+            if (
+                isinstance(event, textual_events.Key)
+                and event.key == "ctrl+l"
+                and self._recover_vscode_mouse(manual=True)
+            ):
+                return
         await super().on_event(event)
+        if other_click is not None:
+            self._mouse_down_widget, self.screen._mouse_down_offset = other_click
+        elif not forwarded and isinstance(event, textual_events.MouseDown) and event.button and not self._web_host:
+            self._mouse_presses[event.button] = self.mouse_captured or self._mouse_down_widget
 
     def _discard_dragged_fold_click(self) -> None:
         origin = self._mouse_down_widget
@@ -1045,7 +1229,8 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
     def copy_to_clipboard(self, text: str) -> None:
         """Include stock Textual copy/cut actions in the native Windows queue."""
         if uses_native_windows_clipboard():
-            copy_text_to_clipboards(self, text)
+            if not copy_text_to_clipboards(self, text):
+                self.notify(render_str(self.localizer, COPY_FAILED.bind()), severity="error", markup=False)
         else:
             super().copy_to_clipboard(text)
 
@@ -1175,7 +1360,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
             self._startup_task = asyncio.create_task(self._mount_main_after_refresh())
             return
         screen, profile = await self._prepare_main_screen()
-        if profile is not None:
+        if profile is not None or self._startup_session_id:
             self._startup_task = asyncio.create_task(self._start_engine_after_refresh(profile, screen))
         self._left_behind_task = asyncio.create_task(self._offer_to_stop_left_behind(screen))
 
@@ -1193,7 +1378,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                 indicator.pause_animation()
             screen, profile = await self._prepare_main_screen()
             self._left_behind_task = asyncio.create_task(self._offer_to_stop_left_behind(screen))
-            if profile is not None:
+            if profile is not None or self._startup_session_id:
                 await self._start_engine_after_refresh(profile, screen)
         except asyncio.CancelledError:
             raise
@@ -1240,9 +1425,11 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                 registry.load_all()
 
         profile = resolve_launch_profile(registry, self._profile_name)
-
-        if profile is not None:
+        # A saved session can supply its own agent even when the launch default is unavailable.
+        if profile is not None or self._startup_session_id:
             screen.set_startup_agent_loading(True)
+        elif is_managed_agent_selector(self._profile_name):
+            await self._exit_missing_agent()
         else:
             # No engine start means no restore either: the bootstrap settings
             # stay in force, so their warnings are due after all.
@@ -1250,7 +1437,14 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
             await self._publish_startup_warnings()
         return screen, profile
 
-    async def _start_engine_after_refresh(self, profile: AgentProfile, screen: MainScreen) -> None:
+    async def _exit_missing_agent(self) -> None:
+        from chrys.orchestration.session_host import agent_profile_not_found
+
+        error = await asyncio.to_thread(agent_profile_not_found, self._profile_name, self._agent_registry)
+        message = render_str(self.localizer, error.display_message) if error.display_message else str(error)
+        self.exit(return_code=1, message=message)
+
+    async def _start_engine_after_refresh(self, profile: AgentProfile | None, screen: MainScreen) -> None:
         """Let the main screen paint before agent construction imports its tools."""
         if await self._wait_for_startup_refresh():
             opened = await self._start_engine(profile, screen)
@@ -1331,7 +1525,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
             await self._bus.publish(w)
         self._deferred_settings_warnings.clear()
 
-    async def _start_engine(self, profile: AgentProfile, screen: MainScreen) -> bool:
+    async def _start_engine(self, profile: AgentProfile | None, screen: MainScreen) -> bool:
         """Start the backend without holding Textual's mount path.
 
         Returns whether it started, with the session the launch asked for, if any.
@@ -1339,7 +1533,11 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         restoring_session = bool(self._startup_session_id)
         try:
             while self._startup_session_id:
-                await self._engine.prepare(profile)
+                # A missing launch plugin may become available after restoring a different agent.
+                launch = profile
+                if launch is None and is_managed_agent_selector(self._profile_name):
+                    launch = self._profile_name
+                await self._engine.prepare(launch)
                 problem = await self._restore_startup_session(screen, self._startup_session_id)
                 if problem is None:
                     self._startup_session_id = ""
@@ -1354,6 +1552,9 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                 if start_new:
                     self._startup_session_id = ""
                     await self._flush_deferred_settings_warnings(fallback=True)
+            if profile is None:
+                await self._exit_missing_agent()
+                return False
             if self._startup_workspace_id is None:
                 await self._engine.start(profile)
             else:
@@ -1744,6 +1945,9 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
             registry.load_all()
         model_registry = ModelProfileRegistry()
         model_registry.load_all()
+        from chrys.service.plugins.runtime import discover_profiles
+
+        discover_profiles(root, registry, model_registry)
         loaded = _apply_startup_active_model_selection(parser, bootstrap.loaded, model_registry, args.model)
         state_store = JsonFileStateStore()
         session_title_updater = SessionTitleUpdater(bus, state_store)

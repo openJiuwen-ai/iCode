@@ -14,14 +14,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import uuid
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.events.types import SandboxAccessDenied
 from chrys.foundation.sandbox.process import client as sandbox_client
+from chrys.foundation.sandbox.process import policy
 from chrys.foundation.sandbox.process import reads as sandbox_reads
 from chrys.foundation.sandbox.process.grants import GrantStoreBusy
 from chrys.foundation.trajectory.context import current_tool_operation_id, current_trajectory
 from chrys.foundation.trajectory.event_types import EventType
+from chrys.foundation.util.session_ids import session_short_id
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -41,7 +44,12 @@ class SandboxToolCalls:
         self._rt = rt
         self._host: ToolCallHost | None = host
         self._key = host.session_id or "default"
+        # Tag temporary grants with this owner so concurrent siblings sharing a
+        # session scope (such as parallel workflow nodes) only expire their own.
+        self._owner_id = uuid.uuid4().hex
         rt.hold_scope(self._key)
+        if host.can_request:
+            rt.register_owner(self._key, self._owner_id)
         self._closed = False
 
     async def run(self, context: Any, proceed: Callable[[], Awaitable[None]]) -> None:
@@ -51,7 +59,13 @@ class SandboxToolCalls:
         roots = host.workspace_roots or ([host.workspace_cwd] if host.workspace_cwd else [])
         scope = sandbox_reads.scope_for(host.session_id, roots, host.workspace_cwd)
         call_id = host.tool_call_id(context)
-        with sandbox_client.scoped(scope), sandbox_client.collect_tool_denials(scope.key, call_id) as denials:
+        # Sub-agents (can_request=False) share their parent's grants and do not
+        # revoke them on end_turn(), so never attach them as independent owners.
+        owner_id = self._owner_id if host.can_request else ""
+        with (
+            sandbox_client.scoped(scope, owner=owner_id),
+            sandbox_client.collect_tool_denials(scope.key, call_id) as denials,
+        ):
             tool_name = context.function.name
             tool_kind = host.tool_kind(context)
             paths = await asyncio.to_thread(
@@ -59,9 +73,7 @@ class SandboxToolCalls:
             )
             validity.require_valid()
             self._require_host()
-            targets = await asyncio.to_thread(
-                sandbox_reads.write_targets, tool_kind, context.arguments, host.workspace_cwd
-            )
+            targets = await asyncio.to_thread(self._write_targets, context, tool_kind, host.workspace_cwd)
             validity.require_valid()
             self._require_host()
             await self._grant_mentions(scope, tool_name, validity)
@@ -89,6 +101,34 @@ class SandboxToolCalls:
                 if denials and validity.is_valid and not self._closed:
                     await self._report(tuple(denials), tool_name, call_id)
 
+    def _write_targets(self, context: Any, tool_kind: str, cwd: str | None) -> list[str]:
+        """Only a bound file tool may use host storage. Never grant it to a process."""
+        targets = sandbox_reads.write_targets(tool_kind, context.arguments, cwd)
+        if len(targets) != 1:
+            return targets
+        from chrys.service.tools.builtins.filesystem import FilesystemTools
+        from chrys.service.tools.session_tmp import is_in_session_storage, session_tmp_root
+
+        writer = FilesystemTools.writer_of(context.function)
+        root = session_tmp_root(self._rt.sessions_dir / session_short_id(self._key))
+        if (
+            writer
+            and writer.session_id == self._key
+            and writer.tmp_root == root
+            and is_in_session_storage(root, self._rt.sessions_dir)
+        ):
+            raw = context.arguments.get("path")
+            if (
+                isinstance(raw, str)
+                and writer.is_temporary_path(raw)
+                and not policy.is_protected(targets[0], self._rt.settings.floor_extra)
+            ):
+                with contextlib.suppress(OSError, ValueError):
+                    tmp = writer.temporary_file(raw)
+                    if tmp and str(tmp.path) == targets[0]:
+                        return []
+        return targets
+
     async def _grant_mentions(self, scope: Scope, tool_name: str, validity: ExecutionValidity) -> None:
         """Honor user-selected paths even when the first tool is a shell command."""
         host = self._require_host()
@@ -108,12 +148,16 @@ class SandboxToolCalls:
 
     def end_turn(self) -> None:
         if self._host is not None and self._host.can_request:
-            self._rt.end_turn(self._key)
+            owner_id, self._owner_id = self._owner_id, uuid.uuid4().hex
+            self._rt.register_owner(self._key, self._owner_id)
+            self._rt.end_turn(self._key, owner=owner_id)
 
     def close(self) -> None:
         if not self._closed:
             self._closed = True
-            self._host = None
+            host, self._host = self._host, None
+            if host is not None and host.can_request:
+                self._rt.deregister_owner(self._key, self._owner_id)
             self._rt.release_scope(self._key)
 
     def _require_host(self) -> ToolCallHost:

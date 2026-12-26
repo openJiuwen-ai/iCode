@@ -44,7 +44,7 @@ from chrys.orchestration.session_host import (
 from chrys.orchestration.startup import start_idle_mutation_cleanup
 from chrys.orchestration.workflows.catalog import WorkflowCatalog, WorkflowNotFoundError
 from chrys.orchestration.workflows.coordinator import REJECT_NOT_CONFIRMED
-from chrys.orchestration.workflows.preview import WorkflowPreviewError
+from chrys.orchestration.workflows.preview import PreparedWorkflow, WorkflowPreviewError
 from chrys.orchestration.workflows.runner import WorkflowRunResult
 from chrys.orchestration.workflows.validation import Diagnostic, ValidationReport, validate_workflow_path
 from chrys.service.approval.policy import ApprovalMode
@@ -76,9 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
     list_parser = commands.add_parser(
         "list",
         help="List the workflows found for the current directory",
-        description="List the workflows found for the current directory: builtin templates, the user's global "
-        "directory, and the working directory's .chrys/workflows directory. A workflow is a .py file, or a folder holding a "
-        ".py file of the same name; a working directory workflow shadows a global one, which shadows a builtin.",
+        description="List available workflows. For native workflows, iCode checks .chrys/workflows first, then "
+        "global workflows, then builtin templates. Enabled plugins use qualified IDs such as acme/kit:workflow/review.",
         add_help=False,
     )
     add_help_option(list_parser)
@@ -104,17 +103,22 @@ def build_parser() -> argparse.ArgumentParser:
     add_help_option(run_parser)
     run_parser.add_argument(
         "workflow_id",
-        help=f"Workflow id (the file name without .py, or the folder name), as listed by '{APP_COMMAND} workflow list'",
+        help=f"Workflow ID from '{APP_COMMAND} workflow list', including the plugin prefix for packaged workflows",
     )
     run_parser.add_argument(
         "--input", metavar="TEXT", default="", help="Input text handed to the workflow's start node (default: empty)"
     )
     add_startup_session_option(run_parser)
     run_parser.add_argument(
+        "--confirm-bindings",
+        metavar="DIGEST",
+        help="Approve the exact plugin bindings reported by the workflow preview",
+    )
+    run_parser.add_argument(
         "--trust",
         action="store_true",
-        help="Confirm the workflow as it is now (its files, topology and environment) instead of requiring "
-        "an earlier confirmation; builtin templates need no confirmation",
+        help="Trust the current files, workflow definition and environment. Builtin templates need no source "
+        "confirmation. Approve plugin bindings separately with --confirm-bindings.",
     )
     run_parser.add_argument(
         "--timeout",
@@ -373,6 +377,41 @@ def _workflow_progress(args: argparse.Namespace, runtime: PreparedRuntime) -> Wo
     return WorkflowProgress(writer, render=runtime.localizer.render)
 
 
+def _confirm_preview(host: ChrysSessionHost, prepared: PreparedWorkflow, args: argparse.Namespace) -> None:
+    preview = prepared.preview
+    digest = preview.binding_digest
+    if args.confirm_bindings is not None and (not digest or args.confirm_bindings != digest):
+        raise ValueError("The workflow plugin binding digest does not match. Review the workflow again.")
+    if bindings := preview.plugin_bindings:
+        ledger = host.workflow_catalog.ledger()
+        entry = preview.ledger_entry()
+        if not args.trust and entry.source_kind != SOURCE_KIND_BUILTIN:
+            # Unchanged source can build a different graph. Only --trust approves a new definition.
+            recorded = ledger.recorded(
+                entry.canonical_path, entry.source_kind, entry.execution_scope, workflow_id=entry.workflow_id
+            )
+            if recorded is None or recorded.spec_digest != entry.spec_digest:
+                raise WorkflowPreviewError(
+                    REJECT_NOT_CONFIRMED, "Workflow definition changed. Pass --trust to review it."
+                )
+        if args.confirm_bindings is None and not ledger.is_confirmed(entry):
+            if args.json:
+                details = json.dumps(bindings, sort_keys=True)
+            else:
+                rows = [f"{args.workflow_id} in {bindings['workspace']}"]
+                if root := bindings["root"]:
+                    rows.append(root["origin"])
+                    if root["interpreter"]:
+                        rows.append(root["interpreter"])
+                rows.extend(f"{key}: {', '.join(refs)}" for key, refs in bindings["components"].items())
+                details = sanitize_legacy_scalar(" · ".join(rows))
+            raise ValueError(
+                f"Review workflow plugin bindings {details} and pass --confirm-bindings {digest} to approve."
+            )
+    if digest or preview.source.source_kind != SOURCE_KIND_BUILTIN:
+        host.confirm_workflow(prepared)
+
+
 async def _run_command(args: argparse.Namespace) -> int:
     session_id = (args.session or "").strip()
     runtime = headless.prepare_runtime(restoring_session=bool(session_id))
@@ -406,18 +445,17 @@ async def _run_command(args: argparse.Namespace) -> int:
         timeout = args.timeout or 0.0
         if progress is not None:
             progress.starting(args.workflow_id, checking=args.trust)
-        if args.trust:
+        if args.trust or args.confirm_bindings is not None:
             preview_started = time.monotonic()
             preview_deadline = asyncio.timeout(timeout or None)
             try:
                 async with preview_deadline:
-                    prepared = await host.preview_workflow(target, trust=True)
+                    prepared = await host.preview_workflow(target, trust=args.trust)
             except TimeoutError as exc:
                 if not preview_deadline.expired():
                     raise
                 raise WorkflowRunTimeoutError("Workflow run timed out during preview.") from exc
-            if prepared.preview.source.source_kind != SOURCE_KIND_BUILTIN:
-                host.confirm_workflow(prepared)
+            _confirm_preview(host, prepared, args)
             for warning in prepared.preview.warnings:
                 headless.write_warning(warning.message, as_json=args.json, code=warning.code)
                 if progress is not None:

@@ -50,14 +50,14 @@ async def _settled(pilot: Pilot[Any]) -> None:
     await wait_for(lambda: screen_is_settled(pilot.app, pilot.app.screen), pilot=pilot, description="screen settled")
 
 
-def _mouse(event_type: type[Any], screen: Widget, x: int, y: int, **extra: Any) -> Any:
+def _mouse(event_type: type[Any], screen: Widget, x: int, y: int, *, button: int = 1, **extra: Any) -> Any:
     return event_type(
         widget=screen,
         x=x,
         y=y,
         delta_x=0,
         delta_y=0,
-        button=1,
+        button=button,
         shift=False,
         meta=False,
         ctrl=False,
@@ -309,11 +309,11 @@ async def test_dragging_across_a_header_or_along_a_guide_folds_nothing(
 
 
 @pytest.mark.parametrize("process_type", [LiveProcessRow, ProcessBlock], ids=["live", "finished"])
-@pytest.mark.parametrize("hovered", [False, True], ids=["untracked-pointer", "hovered-pointer"])
+@pytest.mark.parametrize("pointer", ["untracked", "hovered", "middle-held"])
 async def test_dragging_out_and_back_to_a_process_title_does_not_toggle_it(
     tmp_path: Path,
     process_type: type[LiveProcessRow | ProcessBlock],
-    hovered: bool,
+    pointer: str,
 ) -> None:
     app = make_chrys_app(tmp_path)
     async with app.run_test(size=(100, 50)) as pilot:
@@ -323,9 +323,16 @@ async def test_dragging_out_and_back_to_a_process_title_does_not_toggle_it(
         process = panel.query_one(process_type)
         x, y = process.region.x + 4, process.region.y
         outside = (x, y - 2)
-        if hovered:
+        if pointer == "hovered":
             await pilot.hover(offset=(x, y))
-        for event, cell in ((MouseDown, (x, y)), (MouseMove, outside), (MouseMove, (x, y)), (MouseUp, (x, y))):
+        if pointer == "middle-held":
+            app.post_message(_mouse(MouseDown, app.screen, *outside, button=2))
+            app.post_message(_mouse(MouseMove, app.screen, x, y, button=2))
+        app.post_message(_mouse(MouseDown, app.screen, x, y))
+        if pointer == "middle-held":
+            app.post_message(_mouse(MouseUp, app.screen, x, y, button=2))
+        await pilot.pause()
+        for event, cell in ((MouseMove, outside), (MouseMove, (x, y)), (MouseUp, (x, y))):
             pilot.app.post_message(_mouse(event, pilot.app.screen, *cell))
             await pilot.pause()
         await _settled(pilot)

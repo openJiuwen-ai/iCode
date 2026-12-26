@@ -17,7 +17,7 @@ Open **Settings** while the agent is idle in any of these ways:
 | Tab | `<tab>` | Main settings |
 | --- | --- | --- |
 | General | `general` | Appearance, input, and updates |
-| Models & Agents | `models` | Default agent, model roles, and request retries |
+| Models & Agents | `models` | Default agent, auto memory, model roles, and request retries |
 | Safety | `safety` | Approval, working directory trust, credentials, diagnostics, and telemetry |
 | Sessions | `sessions` | Session titles, storage, rollback snapshots, and backup cleanup |
 | Tools | `tools` | File search, images, web tools, ask-user, and file change notices |
@@ -72,6 +72,12 @@ This tab selects existing profiles; edit profiles in [Configure agents](./agents
 | Setting | Effect and notes | Takes effect |
 | --- | --- | --- |
 | Default agent | Sets the default agent for the next TUI launch without changing the current session. | Next launch |
+
+#### Memory
+
+| Setting | Effect and notes | Takes effect |
+| --- | --- | --- |
+| Auto memory | Off by default (`memory.enabled`, user settings only). Lets the agent remember your preferences and project notes across sessions (`icode run` uses read-only guidance). See [Auto memory](./memory.md#auto-memory). | On close |
 
 #### Model roles
 

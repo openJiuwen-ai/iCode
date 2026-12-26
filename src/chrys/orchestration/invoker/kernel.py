@@ -287,14 +287,21 @@ class KernelConversation:
         self.session.service_session_id = value or None
 
     @property
+    def service_session_model(self) -> str | None:
+        return self.session.service_session_model
+
+    @property
     def service_prefix(self) -> ServicePrefixState | None:
         return self.session.service_prefix
 
-    def restore_service_session(self, handle: str, prefix: ServicePrefixState | None = None) -> None:
-        """Restore the handle and any compatible live evidence together."""
+    def restore_service_session(
+        self, handle: str, prefix: ServicePrefixState | None = None, *, model: str | None = None
+    ) -> None:
+        """Restore the handle, its live route and any compatible evidence together."""
         if prefix is not None and (prefix.handle != handle or prefix.scope_fingerprint != self.scope_fingerprint):
             prefix = None
         self.service_session_id = handle
+        self.session.service_session_model = model if handle else None
         self.session.set_service_prefix(prefix)
 
     @property
@@ -324,8 +331,14 @@ class KernelConversation:
         return delivery
 
     def finish_interrupted_context(self, *, retained: bool) -> None:
-        if self.session.context_delivery is not None:
-            self.session.context_delivery.finish_interrupted(self.session, retained=retained)
+        delivery = self.session.context_delivery
+        if delivery is None:
+            return
+        scope = self.owner.extension_scope if delivery is self._extension_delivery else None
+        invalid = scope.events.invalid_context if scope and scope.events else {}
+        if delivery.finish_interrupted(self.session, retained=retained, invalidated=invalid.keys()):
+            # Partial commits already replace stale targets but never call DynamicContext.accepted().
+            invalid.clear()
 
     def cancel_context_delivery(self) -> None:
         if self.session.context_delivery is not None:
@@ -355,12 +368,12 @@ class KernelConversation:
     def checkpoint(self) -> HistorySnapshot:
         return self._attempts._rollback.snapshot()
 
-    def restore(self, snapshot: HistorySnapshot) -> None:
+    def restore(self, snapshot: HistorySnapshot, *, discard_published_folds: bool = False) -> None:
         self.invalidate_continuation()
         self.session.clear_response_continuation()
         # Unlike transparent wire retries, explicit restores retire in-flight receipts.
         self.cancel_context_delivery()
-        self._attempts._rollback.restore(snapshot)
+        self._attempts._rollback.restore(snapshot, discard_published_folds=discard_published_folds)
 
     def export_audit(self) -> Mapping[str, object]:
         """Return a recursive snapshot; live Message/Content identity is not retained."""

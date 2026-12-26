@@ -27,6 +27,7 @@ _READ_DOCUMENT = msg("tui.tool_card.group.single.read_document", fallback="Read 
 _SEARCHED = msg("tui.tool_card.group.single.search", fallback="Searched for {pattern}")
 _SEARCHED_IN = msg("tui.tool_card.group.single.search_in", fallback="Searched for {pattern} in {path}")
 _FOUND_FILES = msg("tui.tool_card.group.single.find_files", fallback="Found files matching {pattern}")
+_DELETED = msg("tui.tool_card.group.single.delete", fallback="Deleted {path}")
 _EDITED = msg("tui.tool_card.group.single.edit", fallback="Edited {path}")
 _WROTE = msg("tui.tool_card.group.single.write", fallback="Wrote {path}")
 _RAN_SHELL_COMMAND = msg("tui.tool_card.group.single.shell_command", fallback="Ran {shell} command: {command}")
@@ -82,7 +83,7 @@ def single_call_row(
     A path inside *workspace_cwd* reads relative to it.
     """
     args = args or {}
-    category = tool_category(tool_kind, hosted_family)
+    category = tool_category(tool_kind, hosted_family, tool_name=tool_name)
     name = sanitize_legacy_scalar(tool_name)
     hosted = bool(hosted_family)
 
@@ -98,6 +99,8 @@ def single_call_row(
             if tool_name == "view_image":
                 return path_row(_VIEWED_IMAGE)
             return path_row(_READ_DOCUMENT if tool_kind == KIND_DOC_CONVERTER else _READ)
+        case "delete":
+            return path_row(_DELETED)
         case "edit":
             # Another agent's edits, moves and deletes read as the counts read them: edited.
             return path_row(_WROTE if tool_name == "write_file" else _EDITED)

@@ -5,13 +5,22 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
 
 from chrys.foundation.errors import ProviderResponseError
-from chrys.kernel import EXCLUDED_KEY, LastWordsCompletion, LastWordsToolCallError, Message, project_included_messages
+from chrys.kernel import (
+    EXCLUDED_KEY,
+    AgentSession,
+    LastWordsCompletion,
+    LastWordsToolCallError,
+    Message,
+    project_included_messages,
+)
 from chrys.kernel.compaction import CompactionCallContext, estimate_message_tokens
+from chrys.kernel.context_delivery import ContextDelivery, ContextReplay, EncodedContext
 from chrys.service.context.compaction.last_words import _SLICE_SAFETY_MARGIN_TOKENS, LastWordsGenerator
 from chrys.service.context.compaction.scoped import ScopedGroup
 from chrys.service.context.providers.history import CompressibleHistoryProvider
@@ -200,7 +209,7 @@ async def test_an_extension_that_fits_exactly_is_sent_and_one_token_more_is_not(
     calibration = 1.5
     usable = math.floor((20_000 - 300 - _SLICE_SAFETY_MARGIN_TOKENS) / calibration)
 
-    async def _extension_calls(entry: list[Message]) -> list[dict]:
+    async def _extension_calls(entry: Sequence[Message]) -> list[dict]:
         completer = FakeCompleter([structured_note()])
         await _small_window_generator(tmp_path).generate(
             groups,
@@ -223,6 +232,72 @@ async def test_an_extension_that_fits_exactly_is_sent_and_one_token_more_is_not(
 
     assert len(await _extension_calls(fitting)) == 1
     assert await _extension_calls([user("x" * (room - fixed + 1))]) == []
+
+    session = AgentSession()
+    delivery = session.context_delivery = ContextDelivery()
+    key = ("main", "example", "status")
+    delivery.stage(key, "stable")
+    attempt = delivery.begin(session, False, None)
+    projection, _ = attempt.prepare({}, tokenizer.count_tokens).project(fitting)
+    (placement,) = projection.additions
+    attempt.bind("first", projection)
+    assert delivery.commit(session, "first") is not None
+    delivery.stage(key, "pending")
+    plan = delivery.begin(session, False, None).prepare({}, tokenizer.count_tokens)
+    # Local replay uses space exactly once. At one token over, use the scoped slice.
+    fitting[0].contents[0].text = "x" * (room - fixed - placement.cost(tokenizer.count_tokens))
+    replay = ContextReplay.capture(plan, tuple(fitting))
+    assert isinstance(replay, ContextReplay)
+    assert replay.projection.replay == (placement,) and not replay.projection.additions
+    assert not replay.projection.result.targets
+    assert not isinstance(replay.observe_encoding(), EncodedContext)
+    assert len(await _extension_calls(replay)) == 1
+    fitting[0].contents[0].text += "x"
+    assert await _extension_calls(replay) == []
+
+    delivery.stage(key, None)
+    withdrawn = delivery.begin(session, False, None).prepare({}, tokenizer.count_tokens)
+    interrupted = replace(plan, result=replace(plan.result, placements=(replace(placement, confirmed=False),)))
+    assert ContextReplay.capture(withdrawn, tuple(fitting)) is None
+    assert ContextReplay.capture(interrupted, tuple(fitting)) is None
+
+
+def test_replay_preserves_multiple_versions_and_withdrawals_at_original_boundaries():
+    session = AgentSession()
+    delivery = session.context_delivery = ContextDelivery()
+    delivery.stage(("main", "one", "status"), "first")
+    delivery.stage(("main", "two", "status"), "other")
+    entry = [user("first turn")]
+
+    def send(request_id):
+        attempt = delivery.begin(session, False, None)
+        projection, _ = attempt.prepare({}, len).project(entry)
+        attempt.bind(request_id, projection)
+        assert delivery.commit(session, request_id) is not None
+        return projection
+
+    initial = send("first")
+    delivery.stage(("main", "one", "status"), "second")
+    delivery.stage(("main", "two", "status"), None)
+    entry.extend([_assistant_text("done"), user("second turn")])
+    second = send("second")
+    assert [p.action for p in second.additions] == ["update", "withdraw"]
+    all_slots = initial.additions + second.additions
+    plan = delivery.begin(session, False, None).prepare({}, len)
+    replay = ContextReplay.capture(plan, tuple(entry))
+    assert isinstance(replay, ContextReplay)
+    assert replay.projection.replay == all_slots
+    rebound = replay.rebind([user(m.text) for m in entry], {})
+    rebound.append(user("instruction"))
+    assert [m.text for m in rebound.observe_encoding()] == [
+        "first turn",
+        *(p.rendered for p in initial.additions),
+        "done",
+        "second turn",
+        *(p.rendered for p in second.additions),
+        "instruction",
+    ]
+    assert ContextReplay.capture(plan, (*entry, entry[-1])) is None
 
 
 async def test_an_extension_is_charged_its_whole_request_and_a_refused_one_is_never_sent(tmp_path: Path) -> None:

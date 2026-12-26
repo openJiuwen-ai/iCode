@@ -18,7 +18,9 @@ Which tool calls require approval is determined by the agent profile's `approval
 >
 > **Manual mode does not prompt on every tool call.** Only calls that require approval open a dialog; safe read-only or auto-approved operations still run directly (see [Understand automatic approval and safety protections](#understand-automatic-approval-and-safety-protections)).
 
-In MANUAL and AUTO modes, built-in file writes or edits targeting paths outside the session's working directories always ask for human confirmation and display the resolved destination (BYPASS skips this check).
+In MANUAL and AUTO, you must confirm each write or edit that built-in file tools make outside your working directories, except in [the current session’s temporary folder](../daily-use/sessions.md#session-temporary-files). The dialog shows the resolved path. BYPASS skips this check.
+
+In that folder, the agent can create, edit or overwrite ordinary files without approval, even if you set file writes to `require`. Clearing or deleting a file still requires review. So do reads and writes involving sensitive data or existing files larger than 1 MiB. The usual rules apply to Shell commands and system temporary folders.
 
 ## Switch approval modes in the TUI
 
@@ -139,13 +141,7 @@ After you revoke a rule, other rules, [remembered approvals](#manage-remembered-
 
 Automatic learning is off by default. To learn without running `learn` manually, set a learning interval. For example, with an interval of `3`, iCode starts learning after every three successfully saved replies from the main agent in each session. It uses the current model in the background while you continue chatting.
 
-**Use the Settings dialog**
-
-1. When the agent is idle, enter `/settings safety`, or press **F10** and select **Safety**.
-2. Under **Approval**, find **Suggest rules every N saved main replies**.
-3. Enter a positive integer such as `3`. Press **Enter** to save and **Esc** to return to chat. No restart is needed.
-
-**Alternatively, edit your user settings file**
+**Edit your user settings file**
 
 Use `~/.chrys/settings.yaml` on macOS and Linux or `%APPDATA%\chrys\settings.yaml` on Windows. If the file already has an `approval` section, add or update the interval there.
 
@@ -181,9 +177,11 @@ These operations normally run without prompting:
 - Bash commands matching an optional user-level [Structured Shell Pre-Judge](./prejudge.md) policy (applies across agent profiles and workspaces, satisfying `shell: require` before remembered approvals or the AUTO judge; mandatory sensitive-target checks and the Shell Command Filter still apply, and `DEFER` falls back to normal approval).
 - File writes inside a Git repository in the session's working directories that do not touch sensitive targets (can be turned off under **Settings → Safety → Approval → Allow file edits in Git repositories**).
 
+With `approval.default: auto` and `approval.overrides: {}` explicitly set, Bash commands such as `if command -v git; then echo ok; fi` and `xargs -n1 wc -l` can run without prompting (omitting `approval.overrides` keeps the default `shell: require` override). With `shell: require`, `xargs -n1 wc -l` does not qualify for the read-only shortcut; use `xargs -n 1 wc -l` instead.
+
 These operations are protected by default in MANUAL and AUTO modes (BYPASS skips them):
 
-- **Sensitive targets**: Shell commands or file reads/writes accessing `.env` files, credentials, or private keys always require approval, even for reads or inside a Git repo.
+- **Sensitive targets**: Shell commands or file reads/writes accessing `.env` files, credentials, or private keys always require approval, even for reads or inside a Git repo. Commands that print environment variables, such as `printenv` or `env` without a program, also require approval, including when quoted or run through wrappers such as `sudo`.
 - **Skill scripts**: These run locally and request approval by default. When enabled, the [process sandbox](file-sandbox.md) limits their file access. Inspect third-party skills before running them.
 - **Web tools**: `web_search` and `web_fetch` require approval by default (explicit `approval.overrides` still win; provider-run web search is outside these rules). See [Approve web tool calls](./web-tools.md#approve-web-tool-calls).
 

@@ -18,9 +18,10 @@ from PIL import Image
 from textual.app import App
 from textual.selection import SELECT_ALL
 from textual.widget import Widget
-from textual.widgets import Input
+from textual.widgets import Input, Static
 
 from chrys.app.tui import clipboard
+from chrys.app.tui.behaviors import right_click_copy
 from chrys.app.tui.screens.dialogs import tool_view
 from chrys.app.tui.screens.main.screen import MainScreen
 from chrys.app.tui.support import clipboard_writer
@@ -215,13 +216,14 @@ async def test_remote_windows_preserves_terminal_copy_without_touching_host_clip
     # Keep the real adapter: patching clipboard_copy would hide its Win32 fallback.
     monkeypatch.setattr(clipboard.platform_helpers, "clipboard_copy", copied.append)
     app = App()
-    monkeypatch.setattr(app, "copy_to_clipboard", terminal_copy)
-    assert clipboard.copy_text_to_clipboards(
-        app, "remote text", max_terminal_bytes=1 if delivery == "too-large" else None
-    ) is (delivery == "terminal")
-    assert terminal_copies == ([] if delivery == "too-large" else ["remote text"])
-    assert copied == []
-    assert app not in clipboard._native_writers
+    async with app.run_test():
+        monkeypatch.setattr(app, "copy_to_clipboard", terminal_copy)
+        assert clipboard.copy_text_to_clipboards(
+            app, "remote text", max_terminal_bytes=1 if delivery == "too-large" else None
+        ) is (delivery == "terminal")
+        assert terminal_copies == ([] if delivery == "too-large" else ["remote text"])
+        assert copied == []
+        assert app not in clipboard._native_writers
 
 
 def test_windows_backend_stays_isolated_if_terminal_markers_change(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -382,7 +384,7 @@ async def test_rejected_native_cut_preserves_the_editor_selection(
     await clipboard.close_clipboard(app)
 
 
-@pytest.mark.parametrize("outcome", ["retry", "failure", "superseded"])
+@pytest.mark.parametrize("outcome", ["success", "failure", "superseded"])
 async def test_chat_copy_feedback_waits_for_the_current_native_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
@@ -396,7 +398,8 @@ async def test_chat_copy_feedback_waits_for_the_current_native_result(
         if len(attempts) == 1:
             entered.set()
             assert release.wait(10)
-            raise PermissionError("clipboard busy")
+            if outcome != "success":
+                raise PermissionError("clipboard busy")
         copied.append(text)
 
     def notify(message, *, title="", severity="information", timeout=None, markup=True) -> None:
@@ -404,8 +407,6 @@ async def test_chat_copy_feedback_waits_for_the_current_native_result(
             notices.append((str(message), title, severity))
 
     monkeypatch.setattr(clipboard, "clipboard_copy", write)
-    if outcome == "failure":
-        monkeypatch.setattr(clipboard_writer, "_COPY_RETRY_SECONDS", 0)
     app = make_chrys_app(tmp_path)
     monkeypatch.setattr(app, "notify", notify)
     try:
@@ -436,6 +437,84 @@ async def test_chat_copy_feedback_waits_for_the_current_native_result(
                 assert notices[0][1:] == ("Copied", "information")
     finally:
         release.set()
+        await clipboard.close_clipboard(app)
+
+
+async def test_windows_sync_rejections_notify_once_for_selection_stock_and_notify_after_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    notices: list[tuple[str, str]] = []
+
+    def notify(message, *, title="", severity="information", timeout=None, markup=True) -> None:
+        if title == "Copied" or "Could not copy" in str(message):
+            notices.append((str(message), severity))
+
+    app = make_chrys_app(tmp_path)
+    monkeypatch.setattr(app, "notify", notify)
+    try:
+        async with app.run_test(size=(110, 35)) as pilot:
+            await wait_for(
+                lambda: isinstance(app.screen, MainScreen) and app.screen.is_mounted,
+                timeout=MAIN_SCREEN_BUILD_TIMEOUT,
+                pilot=pilot,
+            )
+            chat = app.screen.query_one("#chat-input", _ChatTextArea)
+            chat.focus()
+            label = chat.insert_reference("paste", "def f():\n    return 1\n\nprint(f())\n# fifth\n# sixth")
+            assert label is not None
+            chat.select_all()
+            before_text = chat.text
+            before_selection = chat.selection
+            stock_input = Input("stock input")
+            await app.screen.mount(stock_input)
+            screen_target = Static("screen selection")
+            await app.screen.mount(screen_target)
+            app._clipboard = "previous"
+
+            error = ("Could not copy to the system clipboard. Please try again.", "error")
+
+            async def check_rejections() -> None:
+                notices.clear()
+                chat.focus()
+                await pilot.press("ctrl+x")
+                await pilot.pause()
+                assert notices == [error]
+                assert chat.text == before_text and chat.selection == before_selection
+                assert app.clipboard == "previous"
+
+                notices.clear()
+                stock_input.focus()
+                stock_input.select_all()
+                await pilot.press("ctrl+c")
+                await pilot.pause()
+                assert notices == [error]
+                assert app.clipboard == "previous"
+
+                notices.clear()
+                app.screen.selections = {screen_target: SELECT_ALL}
+                assert right_click_copy.copy_screen_selection(app.screen, clear=True) == "failed"
+                await pilot.pause()
+                assert notices == [error]
+                assert set(app.screen.selections) == {screen_target}
+                assert app.clipboard == "previous"
+
+                notices.clear()
+                dispatched = clipboard.copy_text_to_clipboards(app, "button text")
+                assert not dispatched
+                clipboard.notify_after_copy(app.screen, "Copied", dispatched=dispatched, title="Copied")
+                await pilot.pause()
+                assert notices == [error]
+                assert app.clipboard == "previous"
+
+            def fail_start(self) -> None:
+                raise RuntimeError("thread unavailable")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(clipboard_writer.Thread, "start", fail_start)
+                await check_rejections()
+            clipboard.stop_clipboard(app)
+            await check_rejections()
+    finally:
         await clipboard.close_clipboard(app)
 
 

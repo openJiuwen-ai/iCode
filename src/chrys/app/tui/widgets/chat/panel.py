@@ -67,7 +67,12 @@ from chrys.app.tui.widgets.chat.chrome import (
 from chrys.app.tui.widgets.chat.context_fold import ContextFoldWidget
 from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotKey, FileSnapshotPayload
 from chrys.app.tui.widgets.chat.fold_gap import show_fold_gaps
-from chrys.app.tui.widgets.chat.guide_fold import GuideFoldRequested, GuideHoverMixin
+from chrys.app.tui.widgets.chat.guide_fold import (
+    GuideFoldRequested,
+    GuideHoverMixin,
+    clear_rollback_border_preview,
+    set_rollback_border_preview,
+)
 from chrys.app.tui.widgets.chat.history_scroll import (
     HistoryRestoreTurn,
     HistoryScrollController,
@@ -192,8 +197,9 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         self._scroll_controller = ChatScrollController(self)
         self._toc = TurnTocModel()
         self._rollback_targets: set[int] = {0}
-        self._rollback_preview_borders: dict[Widget, tuple[object, Callable[[Task[None]], None]]] = {}
+        self._rollback_preview_borders: dict[Widget, Callable[[Task[None]], None]] = {}
         self._rollback_preview_start: UserMessage | None = None
+        self._rollback_preview_button: tuple[MessageRollbackButton, Callable[[Task[None]], None]] | None = None
         # The card captured when the user starts a retry; ``captured`` also
         # records "there was no old card", so a later TurnStarted never re-reads
         # the transcript after a new interrupt card has mounted.
@@ -3386,29 +3392,51 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
 
     def _clear_rollback_preview(self) -> None:
         self._rollback_preview_start = None
-        for widget, (original, on_removed) in self._rollback_preview_borders.items():
+        if (button_record := self._rollback_preview_button) is not None:
+            self._rollback_preview_button = None
+            button, on_button_removed = button_record
+            if button._task is not None:
+                button._task.remove_done_callback(on_button_removed)
+        for widget, on_removed in self._rollback_preview_borders.items():
             if widget._task is not None:
                 widget._task.remove_done_callback(on_removed)
-            widget.styles.set_rule("border_left", original)
-            widget.refresh(layout=False)
+            clear_rollback_border_preview(widget)
         self._rollback_preview_borders.clear()
+
+    def _forget_rollback_preview_button(self, button: MessageRollbackButton, _task: Task[None]) -> None:
+        """Clear the rollback preview when Textual finishes unmounting its trigger button."""
+        if self._rollback_preview_button is not None and self._rollback_preview_button[0] is button:
+            self._clear_rollback_preview()
 
     def _forget_rollback_preview_widget(self, widget: Widget, _task: Task[None]) -> None:
         """Release a border record when Textual finishes unmounting its widget."""
         if widget is self._rollback_preview_start:
             self._clear_rollback_preview()
-        elif (record := self._rollback_preview_borders.pop(widget, None)) is not None:
-            widget.styles.set_rule("border_left", record[0])
+        elif self._rollback_preview_borders.pop(widget, None) is not None:
+            clear_rollback_border_preview(widget, refresh=False)
 
     def on_message_rollback_button_preview_changed(self, event: MessageRollbackButton.PreviewChanged) -> None:
         event.stop()
-        self._clear_rollback_preview()
-        if not event.active or event.button.disabled:
+        if (
+            not event.active
+            or event.button.disabled
+            or not event.button.display
+            or self.app.mouse_over is not event.button
+        ):
+            if self._rollback_preview_button is not None and self._rollback_preview_button[0] is event.button:
+                self._clear_rollback_preview()
             return
         message = next((node for node in event.button.ancestors if isinstance(node, UserMessage)), None)
         children = self.transcript_content_children()
         if message is None or message not in children or message.turn_number is None:
             return
+        button_task = event.button._task
+        if button_task is None or button_task.done():
+            return
+        self._clear_rollback_preview()
+        on_button_removed = partial(self._forget_rollback_preview_button, event.button)
+        self._rollback_preview_button = (event.button, on_button_removed)
+        button_task.add_done_callback(on_button_removed)
         self._rollback_preview_start = message
         self._extend_rollback_preview(children[children.index(message) :])
 
@@ -3438,13 +3466,9 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
                 # Keep border geometry and the prior inline override unchanged;
                 # a pointer preview repaints only and never asks for layout/style propagation.
                 on_removed = partial(self._forget_rollback_preview_widget, widget)
-                self._rollback_preview_borders[widget] = (
-                    widget.styles._inline_styles.get_rule("border_left", None),
-                    on_removed,
-                )
+                self._rollback_preview_borders[widget] = on_removed
                 task.add_done_callback(on_removed)
-                widget.styles.set_rule("border_left", (border, error))
-                widget.refresh(layout=False)
+                set_rollback_border_preview(widget, error)
 
     def set_rollback_targets(self, targets: set[int]) -> None:
         """Update only message headers whose retained snapshot availability changed."""

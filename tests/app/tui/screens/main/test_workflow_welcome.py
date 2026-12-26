@@ -53,13 +53,19 @@ async def test_welcome_follows_mode_workspace_and_locale(
         await switch_mode(main, pilot)
         panel = main._workflow_panel
         welcome = panel.query_one(WelcomeWidget)
-        await wait_for(lambda: welcome.size.width > 0, pilot=pilot)
+        # The directory can arrive after the first auto-height layout.
+        # Until the next layout, the renderer drops the logo to fit the path.
+        logo_rows = (
+            [line.strip() for line in WORKFLOW_LOGO.splitlines() if line.strip()] if width == 140 else ["Workflow"]
+        )
+        await wait_for(
+            lambda: welcome.size.width > 0 and bool(welcome.render().cwd) and welcome.size.height >= len(logo_rows) + 2,
+            pilot=pilot,
+            description="workflow welcome fits the logo, separator and directory",
+        )
         workflow_text = rich_plain(welcome.render())
         workflow_rows = [line.strip() for line in workflow_text.splitlines() if line.strip()]
-        if width == 140:
-            assert workflow_rows[:8] == [line.strip() for line in WORKFLOW_LOGO.splitlines() if line.strip()]
-        else:
-            assert workflow_rows[0] == "Workflow"
+        assert workflow_rows[: len(logo_rows)] == logo_rows
         assert welcome.render().title == ""
         assert "Code Agent" not in workflow_text
         assert not chat.display

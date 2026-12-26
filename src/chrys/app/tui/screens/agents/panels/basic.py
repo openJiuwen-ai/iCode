@@ -238,7 +238,7 @@ class BasicConfigPanel(VerticalScroll):
     def _available_model_profiles(self) -> list[ModelProfile]:
         if self._model_registry is None:
             return []
-        return list(self._model_registry.list_profiles())
+        return self._model_registry.list_profiles(include_managed=False)
 
     def _active_profile_name(self) -> str:
         """Human-readable name of the session-active model profile, or a placeholder."""

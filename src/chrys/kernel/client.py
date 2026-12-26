@@ -22,17 +22,19 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeGuard, TypeIs, cast, overload
 
 from chrys.foundation.errors import ProviderResponseError
 from chrys.foundation.trajectory.context import TRAJECTORY_EXCHANGE_KWARG, ExchangeTrace, side_call_scope
 from chrys.foundation.trajectory.envelope import ActorRole
+from chrys.foundation.util.header_charset import model_id_charset_error
 from chrys.foundation.util.once_close import close_after_failure
 
 from ._content import normalize_stream_usage
 from ._serialization import SerializationMixin, make_json_safe
 from ._types import ChatResponse, ChatResponseUpdate, Message, ResponseStream, validate_chat_options
-from .context_delivery import ATTEMPT_KEY, ContextAttempt, ContextMessages
+from .context_delivery import ATTEMPT_KEY, ContextAttempt, ContextMessages, ContextReplay
 from .context_plan import ContextWindow
 
 if TYPE_CHECKING:
@@ -162,24 +164,24 @@ class StorageModeResolution:
     client_kwargs_without_handles: dict[str, Any]
 
 
-def _copy_without_conversation_handles(
-    payload: Mapping[str, Any] | None,
+def clear_conversation_handles(
+    options: dict[str, Any],
     *,
     force_stateless: bool = False,
-) -> tuple[dict[str, Any], bool]:
-    copied = dict(payload or {})
+) -> bool:
+    """Strip handles from a run-local mapping without editing its caller-owned extra body."""
     stripped_keys = _FORCED_STATELESS_OPTION_KEYS if force_stateless else CONVERSATION_HANDLE_KEYS
-    handles_present = any(key in copied for key in stripped_keys)
+    handles_present = any(key in options for key in stripped_keys)
     for key in stripped_keys:
-        copied.pop(key, None)
-    extra_body = copied.get("extra_body")
+        options.pop(key, None)
+    extra_body = options.get("extra_body")
     if isinstance(extra_body, Mapping):
         clean_extra_body = dict(extra_body)
         handles_present = handles_present or any(key in clean_extra_body for key in stripped_keys)
         for key in stripped_keys:
             clean_extra_body.pop(key, None)
-        copied["extra_body"] = clean_extra_body
-    return copied, handles_present
+        options["extra_body"] = clean_extra_body
+    return handles_present
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,6 +259,29 @@ def resolve_effective_conversation_handle(
     if len(live_handles) == 1:
         return EffectiveConversationHandle(handle=live_handles[0], is_continuation=True, ambiguous=False)
     return EffectiveConversationHandle(handle=None, is_continuation=True, ambiguous=True)
+
+
+def apply_conversation_model(options: dict[str, Any], handle: str | None, model: str | None) -> None:
+    """Keep a stored conversation on its original upstream, only while its handle is in use.
+
+    The caller owns the options copy, but the nested extra body may still be shared.
+    A poll has its own token, and an explicit replacement handle starts a separate chain.
+    """
+    if not handle or not model or options.get("continuation_token") is not None:
+        return
+    if resolve_effective_conversation_handle(options).handle != handle:
+        return
+    extra = options.get("extra_body")
+    nested = isinstance(extra, Mapping) and "model" in extra
+    value = extra["model"] if nested else options.get("model")
+    # Leave invalid overrides for the normal request validation and telemetry paths.
+    if (nested or value not in (None, "")) and (
+        not isinstance(value, str) or model_id_charset_error(value) is not None
+    ):
+        return
+    if nested:
+        options["extra_body"] = {**extra, "model": model}
+    options["model"] = model
 
 
 def continuation_token_response_id(value: Any) -> str | None:
@@ -382,14 +407,9 @@ def resolve_storage_mode_and_handles(
     kwargs_escalation = bool(
         (kwargs_extra.get("store") if isinstance(kwargs_extra, Mapping) else None) or effective_kwargs.get("store")
     )
-    clean_options, option_handles = _copy_without_conversation_handles(
-        effective_options,
-        force_stateless=force_stateless,
-    )
-    clean_kwargs, kwargs_handles = _copy_without_conversation_handles(
-        effective_kwargs,
-        force_stateless=force_stateless,
-    )
+    clean_options, clean_kwargs = dict(effective_options), dict(effective_kwargs)
+    option_handles = clear_conversation_handles(clean_options, force_stateless=force_stateless)
+    kwargs_handles = clear_conversation_handles(clean_kwargs, force_stateless=force_stateless)
     return StorageModeResolution(
         service_side=False
         if force_stateless
@@ -523,16 +543,23 @@ def _estimate_fixed_request_overhead_tokens(
     return total
 
 
-def _snapshot_thinking(fields: dict[str, Any]) -> None:
-    """Freeze both spellings before the first await, without modifying caller mappings."""
-    thinking = fields.get("thinking")
-    if isinstance(thinking, Mapping):
-        fields["thinking"] = dict(thinking)
-    extra = fields.get("extra_body")
-    if isinstance(extra, Mapping):
-        fields["extra_body"] = copied = dict(extra)
-        if isinstance(nested := copied.get("thinking"), Mapping):
-            copied["thinking"] = dict(nested)
+def snapshot_request_fields(fields: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Capture routing and admission fields before returning a lazy call.
+
+    Session objects, tools and observers are shared deliberately. Copy the
+    mutable dictionaries that can change the target, including token IDs
+    and SDK overrides, before telemetry or middleware can defer dispatch.
+    """
+    snapshot = dict(fields) if fields is not None else {}
+    for name in ("thinking", "conversation", "continuation_token"):
+        if isinstance(value := snapshot.get(name), Mapping):
+            snapshot[name] = dict(value)
+    if isinstance(extra := snapshot.get("extra_body"), Mapping):
+        snapshot["extra_body"] = body = dict(extra)
+        for name in ("thinking", "conversation"):
+            if isinstance(value := body.get(name), Mapping):
+                body[name] = dict(value)
+    return snapshot
 
 
 def _thinking_budget_tokens(options: Mapping[str, Any], client_kwargs: Mapping[str, Any]) -> int:
@@ -579,6 +606,8 @@ def _context_window(
     options: Mapping[str, Any],
     client_kwargs: Mapping[str, Any],
     provider_min: int,
+    *,
+    overlap: int = 0,
 ) -> ContextWindow:
     thinking = _thinking_budget_tokens(options, client_kwargs) or 0
     minimum = max(provider_min, thinking + 1)
@@ -594,6 +623,7 @@ def _context_window(
             math.floor((strategy.max_context_tokens - output) / strategy.calibration_ratio)
             - strategy.last_included_tokens
             - overhead
+            + overlap
         )
 
     return ContextWindow(room(minimum), room(useful))
@@ -799,6 +829,7 @@ class _ClientLastWordsCompleter:
         from chrys.foundation.util.chrys_headers import RequestRole
 
         from .compaction import (
+            APPENDED_INSTRUCTION_KEY,
             LastWordsCompletion,
             LastWordsToolCallError,
             internal_side_call_scope,
@@ -832,7 +863,13 @@ class _ClientLastWordsCompleter:
             side_options["store"] = False
         side_options = sanitize_side_call_options(side_options)
 
-        side_messages = _prepare_provider_request_messages([*base_messages, Message("user", [instruction])])
+        side_messages = _prepare_provider_request_messages(base_messages)
+        if isinstance(base_messages, ContextReplay):
+            side_messages = base_messages.rebind(side_messages, side_options)
+        prompt = Message("user", [instruction])
+        if keep_tool_choice:
+            prompt.additional_properties[APPENDED_INSTRUCTION_KEY] = True
+        side_messages.append(prompt)
         # The scope keeps response instrumentation layered onto
         # ``_inner_get_response`` (intermediate-text publication in
         # particular) silent: even if the model ignores the no-tools
@@ -1041,6 +1078,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         completer and Phase 4 keeps the validated reconstruction fallback.
         """
         from .compaction import CompactionCallContext
+        from .sessions import LOCAL_HISTORY_CONVERSATION_ID
 
         effective_options = options or {}
         storage = resolve_storage_mode_and_handles(
@@ -1064,7 +1102,15 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         effective_tokenizer = tokenizer or self.tokenizer
         tool_definition_tokens = _estimate_tool_definition_tokens(effective_options, effective_tokenizer)
         exchange_trace = client_kwargs.get(TRAJECTORY_EXCHANGE_KWARG)
+        poll = not type(self).FORCES_STATELESS and effective_options.get("continuation_token") is not None
         return CompactionCallContext(
+            continuation_poll=poll,
+            partial_input=poll
+            or resolve_effective_conversation_handle(
+                effective_options,
+                force_stateless=type(self).FORCES_STATELESS,
+                ignored_handle=LOCAL_HISTORY_CONVERSATION_ID,
+            ).is_continuation,
             last_words_completer=completer,
             last_words_extends_request=completer is not None and _all_tools_run_locally(effective_options.get("tools")),
             tool_definition_tokens=tool_definition_tokens,
@@ -1117,18 +1163,16 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         if options is None:
             options_snapshot: Any = {}
         elif isinstance(options, Mapping):
-            options_snapshot = dict(options)
+            options_snapshot = snapshot_request_fields(options)
             tools = options_snapshot.get("tools")
             if isinstance(tools, list | tuple):
                 options_snapshot["tools"] = list(tools)
             elif isinstance(tools, Mapping):
                 options_snapshot["tools"] = dict(tools)
-            _snapshot_thinking(options_snapshot)
         else:
             return options, dict(client_kwargs), None
 
-        sanitized_client_kwargs = dict(client_kwargs)
-        _snapshot_thinking(sanitized_client_kwargs)
+        sanitized_client_kwargs = snapshot_request_fields(client_kwargs)
         kwargs_caps: dict[str, Any] = {}
         for alias in OUTPUT_CAP_OPTION_ALIASES:
             if alias in sanitized_client_kwargs:
@@ -1157,7 +1201,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         delivery: ContextAttempt | None = None,
     ) -> tuple[list[Message], dict[str, Any]]:
         """Apply compaction and context admission for one wire attempt."""
-        from .compaction import CompactionAdmissionState, ContextProjectionSink
+        from .compaction import CompactionAdmissionState, CompactionHistory, ContextProjectionSink
 
         strategy = compaction_overrides.get("compaction_strategy")
         tokenizer = compaction_overrides.get("tokenizer")
@@ -1168,14 +1212,27 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
         overhead = call_context.request_overhead_tokens
         plan = delivery.prepare(options_snapshot, count) if delivery is not None else None
         if plan is not None:
+            # Tool-loop copies share exclusions, but can lack the summaries
+            # that replaced them. Only replay existing history before budgeting.
+            history = messages
+            if not call_context.continuation_poll and isinstance(strategy, CompactionHistory):
+                history = strategy.project_cached_history(messages)
             if delivery is not None and delivery.owner.source is not None:
-                plan = await delivery.owner.source.collect(plan, messages)
+                plan = await delivery.owner.source.collect(plan, history)
             if isinstance(strategy, CompactionAdmissionState):
                 overhead = max(overhead, strategy.system_overhead_tokens)
-            reserve = plan.reserve(messages)
-            call_context = replace(call_context, request_overhead_tokens=overhead + reserve)
+            reserve = plan.reserve(history)
+            call_context = replace(
+                call_context,
+                request_overhead_tokens=overhead + reserve,
+                projected_prefix_tokens=plan.remote.tokens,
+                replay_context=partial(ContextReplay.capture, plan) if plan.result.placements else None,
+                uncalibrated_overhead_tokens=call_context.request_overhead_tokens,
+            )
+        # A retrieval has no message body. Preparing the creation list again
+        # would annotate the live history and report a second delivery.
         prepared = await self._prepare_messages_for_model_call(
-            messages,
+            [] if call_context.continuation_poll else messages,
             context=call_context,
             **compaction_overrides,
         )
@@ -1183,8 +1240,14 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
             wire_messages = _prepare_provider_request_messages(prepared, request_message_observer)
             window = None
             if isinstance(strategy, CompactionAdmissionState):
+                overlap = strategy.projected_prefix_overlap_tokens if isinstance(strategy, ContextProjectionSink) else 0
                 window = _context_window(
-                    strategy, overhead, options_snapshot, sanitized_client_kwargs, type(self).MIN_OUTPUT_CAP_TOKENS
+                    strategy,
+                    overhead,
+                    options_snapshot,
+                    sanitized_client_kwargs,
+                    type(self).MIN_OUTPUT_CAP_TOKENS,
+                    overlap=overlap,
                 )
             projection, ends = plan.project(wire_messages, window)
             if isinstance(strategy, ContextProjectionSink):

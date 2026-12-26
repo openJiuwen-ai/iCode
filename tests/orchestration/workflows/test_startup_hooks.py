@@ -12,11 +12,11 @@ from unittest.mock import create_autospec
 
 import psutil
 import pytest
-from filelock import FileLock
 
 from chrys.foundation.events.types import WorkflowRunAccepted, WorkflowRunFinished, WorkflowRunStarted
 from chrys.foundation.trajectory.event_types import EventType
 from chrys.foundation.trajectory.reader import read_trajectory
+from chrys.foundation.util.lock import FileLock
 from chrys.orchestration.session_hooks import SessionHookFactory
 from chrys.orchestration.workflows.hooks import WorkflowSessionHooks
 from chrys.orchestration.workflows.runner import WorkflowRunner

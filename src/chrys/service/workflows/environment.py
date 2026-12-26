@@ -211,13 +211,13 @@ class WorkflowEnvironmentManager:
     def __init__(self, *, sdk_digest: str) -> None:
         self._sdk_digest = sdk_digest
 
-    async def prepare(self, plan: EnvironmentPlan) -> PreparedEnvironment:
+    async def prepare(self, plan: EnvironmentPlan, *, env: dict[str, str] | None = None) -> PreparedEnvironment:
         mode: Literal["default", "byo"] = "byo" if isinstance(plan, ByoPlan) else "default"
         # Anchored once, before the probe, so a relative plan is never looked up on PATH and the interpreter probed
         # is the one recorded.
         executable = _anchored(plan.interpreter)
         try:
-            probe = await probe_interpreter(executable)
+            probe = await probe_interpreter(executable) if env is None else await probe_interpreter(executable, env=env)
         except InterpreterError as exc:
             raise WorkflowEnvironmentError(str(exc)) from exc
         requires = plan.request.requires_python

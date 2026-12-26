@@ -354,14 +354,6 @@ async def scan_workdir_paths(
         if rg_truncated:
             source_truncations["rg"] = True
 
-    # Add tracked files that ripgrep can omit when a path is hidden or ignored.
-    if primary and file_budget > 0 and not (rg_truncated and len(primary) >= file_budget):
-        seen = set(primary)
-        if _append_unique_paths(primary, seen, probes.git_cached.paths, file_budget=file_budget) or (
-            probes.git_cached.truncated
-        ):
-            source_truncations["git_cached"] = True
-
     # Try git ls-files (tracked + untracked-but-not-ignored)
     if not primary:
         git_result = await _scan_git_files(root, file_budget)
@@ -378,9 +370,21 @@ async def scan_workdir_paths(
         if walk_result.truncated:
             source_truncations["os_walk"] = True
 
+    seen = set(primary)
+    # Add tracked files that ripgrep can omit when a path is hidden or ignored.
+    if (
+        probes.rg.paths
+        and file_budget > 0
+        and not (rg_truncated and len(primary) >= file_budget)
+        and (
+            _append_unique_paths(primary, seen, probes.git_cached.paths, file_budget=file_budget)
+            or probes.git_cached.truncated
+        )
+    ):
+        source_truncations["git_cached"] = True
+
     # Append supplemental paths. Dedup preserves primary order and keeps
     # lower-priority hidden/ignored entries after the normal working directory files.
-    seen = set(primary)
     if file_budget > 0 and (
         _append_unique_paths(primary, seen, probes.dot_entries.paths, file_budget=file_budget)
         or probes.dot_entries.truncated
@@ -393,6 +397,9 @@ async def scan_workdir_paths(
         if _append_ignored_files(primary, seen, probe, file_budget=file_budget):
             source_truncations[key] = True
 
+    # Drop duplicate source listings before the builder allocates its own
+    # set including parent directories. The loop still holds the last probe.
+    del seen, probes, probe
     suggestions = await asyncio.to_thread(_workdir_path_suggestions, primary, suggestion_budget=suggestion_budget)
     if suggestions.truncated:
         source_truncations["suggestions"] = True
@@ -481,11 +488,8 @@ def _workdir_path_suggestions(
 ) -> _SuggestionBuildResult:
     """Return file suggestions plus parent-directory suggestions in input order.
 
-    Ancestors of the previous path are reused verbatim: the input is path-sorted
-    for every subprocess source, so consecutive paths share their directory
-    chain and each prefix is emitted once instead of being re-joined per path.
-    Only the rows that actually precede the budget cut can be skipped — a
-    skipped row would have been a duplicate, which never produced a suggestion.
+    A previously emitted directory already has all its ancestors in the
+    list. Reuse this prefix between files and siblings, even across sources.
     """
     if suggestion_budget is None:
         suggestion_budget = max_paths if max_paths is not None else DEFAULT_SUGGESTION_BUDGET
@@ -494,7 +498,7 @@ def _workdir_path_suggestions(
         return _SuggestionBuildResult([], truncated=bool(paths))
     suggestions: list[WorkdirPathSuggestion] = []
     seen: set[str] = set()
-    shared_directories = ""
+    previous_directory = ""
 
     for raw_index, raw_path in enumerate(paths):
         path = raw_path.strip("/")
@@ -503,14 +507,19 @@ def _workdir_path_suggestions(
         # Ancestors come from the separator-joined path, the file row keeps its
         # original spelling; both must match the pre-reuse output byte for byte.
         directory_source = "/".join(part for part in path.split("/") if part) if "//" in path else path
-        if not directory_source:
-            continue
-        cut = len(shared_directories)
-        if not (cut and directory_source.startswith(shared_directories)):
-            cut = 0
+        # Most files share a directory or its parent. Limit lookups
+        # from the end so an unrelated deep path still stops at the budget.
+        cut = directory_source.rfind("/") + 1
+        directory = directory_source[:cut]
+        if cut and directory not in seen:
+            cut = directory_source.rfind("/", 0, cut - 1) + 1
+            if cut and directory_source[:cut] not in seen:
+                # Sorted paths can descend several levels in one step.
+                cut = len(previous_directory) if directory_source.startswith(previous_directory) else 0
+        previous_directory = directory
         while (separator := directory_source.find("/", cut)) >= 0:
-            directory = directory_source[: separator + 1]
             cut = separator + 1
+            directory = directory_source[:cut]
             if directory in seen:
                 continue
             seen.add(directory)
@@ -522,7 +531,6 @@ def _workdir_path_suggestions(
             suggestions.append(WorkdirPathSuggestion(path=path, kind="file"))
             if len(suggestions) >= suggestion_budget:
                 return _SuggestionBuildResult(suggestions, truncated=raw_index < len(paths) - 1)
-        shared_directories = directory_source[: directory_source.rfind("/") + 1]
     return _SuggestionBuildResult(suggestions)
 
 
@@ -1005,7 +1013,9 @@ def _has_non_referenceable_file_extension(path: str) -> bool:
 
 def _normalize_for_search(value: str) -> str:
     """Normalize path/query text for ``@`` search comparisons."""
-    return unicodedata.normalize("NFC", value).casefold()
+    normalized = unicodedata.normalize("NFC", value).casefold()
+    # The resident index keeps both spellings. Share the original when they agree.
+    return value if normalized == value else normalized
 
 
 def fuzzy_filter(query: str, candidates: list[str], max_results: int = 30) -> list[str]:

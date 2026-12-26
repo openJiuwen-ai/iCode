@@ -721,12 +721,12 @@ def configured_sessions_dir(raw: str) -> Path | None:
 
 
 # ── Panel labels ─────────────────────────────────────────────────────
-# One per persisted field, keyed ``settings.<dotted key>.label``. Declared at
-# module level so extraction sees them; ``SettingSpec`` refuses a persisted
-# field without one.
+# Declare panel labels at module level for extraction. Settings reserved
+# for configuration files and environment variables have no panel copy.
 
 _LABEL_MODEL_PROFILE_ACTIVE = msg("settings.model.profile.active.label", fallback="Active model profile")
 _LABEL_AGENT_DEFAULT_PROFILE = msg("settings.agent.default_profile.label", fallback="Default agent")
+_LABEL_MEMORY_ENABLED = msg("settings.memory.enabled.label", fallback="Auto memory")
 _LABEL_MODEL_ROLE_APPROVAL_JUDGE = msg("settings.model.role.approval_judge.label", fallback="Approval judge model")
 _LABEL_MODEL_ROLE_SESSION_TITLE = msg("settings.model.role.session_title.label", fallback="Session title model")
 _LABEL_SESSION_TITLE_AUTO = msg("settings.session.title.auto.label", fallback="Auto-generate session titles")
@@ -751,10 +751,6 @@ _LABEL_UI_CHAT_IMAGE_GRAPHICS = msg("settings.ui.chat.image_graphics.label", fal
 _LABEL_UI_EDITOR_KEYMAP = msg("settings.ui.editor.keymap.label", fallback="Editor keymap")
 _LABEL_WORKSPACE_MRU_MAX_ENTRIES = msg(
     "settings.workspace.mru_max_entries.label", fallback="Recent working directories to keep"
-)
-_LABEL_BASELINE_LEARNING_INTERVAL_REPLIES = msg(
-    "settings.approval.baseline_learning_interval_replies.label",
-    fallback="Suggest rules every N saved main replies (0 = off, activate manually)",
 )
 _LABEL_APPROVAL_TIMEOUT_SECONDS = msg(
     "settings.approval.timeout_seconds.label", fallback="Human approval timeout (seconds)"
@@ -976,6 +972,20 @@ class Settings:
         ),
     )
 
+    # Auto memory stays user-level so a working directory cannot opt a session
+    # into reading or guiding writes to the user's memory directories.
+    memory_enabled: bool = field(
+        default=False,
+        metadata=spec(
+            key="memory.enabled",
+            label=_LABEL_MEMORY_ENABLED,
+            coerce=bool_coercer(),
+            apply=Apply.RELOAD,
+            group="agent",
+            kind=Kind.BOOL,
+            workdir_merge=WorkdirMerge.DENY,
+        ),
+    )
     # Approval judge model profile ID.  Empty = use the main agent's
     # active profile.  Looked up by ``resolve_judge_profile``.
     approval_judge_model_profile: str = field(
@@ -1284,7 +1294,7 @@ class Settings:
         default=0,
         metadata=spec(
             key="approval.baseline_learning_interval_replies",
-            label=_LABEL_BASELINE_LEARNING_INTERVAL_REPLIES,
+            config_only=True,
             env="CHRYS_APPROVAL_BASELINE_LEARNING_INTERVAL_REPLIES",
             coerce=int_coercer(minimum=0),
             apply=Apply.LIVE,

@@ -38,17 +38,20 @@ from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT,
 from tests.support.workflow_history import workflow_state
 
 
+@pytest.mark.parametrize("ignored", [False, True])
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_cancelled_workflow_can_restore_a_move_completed_by_a_skill(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git_repo_factory: Callable[[Path], Path]
+    ignored: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git_repo_factory: Callable[[Path], Path]
 ) -> None:
     project = await asyncio.to_thread(git_repo_factory, tmp_path / "workdir")
-    source = project / "README.md"
-    destination = project / "moved.txt"
+    source = project / ("hidden" if ignored else "README.md")
+    destination = project / ("README.md" if ignored else "moved.txt")
     original = b"local changes to the original"
 
     def setup_files() -> None:
         source.write_bytes(original)
+        if ignored:
+            (project / ".gitignore").write_bytes(b"hidden\n")
         skills = tmp_path / "skills" / "move"
         scripts = skills / "scripts"
         scripts.mkdir(parents=True)
@@ -56,7 +59,7 @@ async def test_cancelled_workflow_can_restore_a_move_completed_by_a_skill(
             "---\nname: move\ndescription: Move the original file.\n---\n", encoding="utf-8"
         )
         (scripts / "move.py").write_text(
-            'from pathlib import Path\nPath("README.md").replace("moved.txt")\nprint("Moved original.")\n',
+            f'from pathlib import Path\nPath("{source.name}").replace("{destination.name}")\nprint("Moved original.")\n',
             encoding="utf-8",
         )
         write_workflow(
@@ -123,8 +126,12 @@ async def test_cancelled_workflow_can_restore_a_move_completed_by_a_skill(
             )
         )
         assert requests[-1].applied and not requests[-1].error
-        assert await asyncio.to_thread(source.read_bytes) == original
-        assert not await asyncio.to_thread(destination.exists)
+        if ignored:
+            assert await asyncio.to_thread(destination.read_bytes) == original
+            assert requests[-1].warnings
+        else:
+            assert await asyncio.to_thread(source.read_bytes) == original
+            assert not await asyncio.to_thread(destination.exists)
     finally:
         release.set()
         if task is not None:
@@ -389,5 +396,224 @@ async def test_missing_backups_refuse_preview_and_commit(
         assert destination.read_text(encoding="utf-8") == "after"
         if move:
             assert not target.exists()
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.parametrize("cancel_on_save", [False, True])
+async def test_workflow_exports_displaced_backup_only_after_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_on_save: bool
+) -> None:
+    from chrys.foundation.platform import get_platform
+    from chrys.orchestration.workflows.session import WorkflowSessionOwner
+    from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
+
+    store = JsonFileStateStore(tmp_path / "sessions")
+    session_id = str(uuid4())
+    tracker = MutationTracker(SnapshotStore(store.session_dir(session_id)))
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    source.write_bytes(bytes(64))
+    target.write_bytes(b"previous")
+    tracker.start_workflow_run("run")
+    ctx = await prepare_mutation_tracking(tracker, "bash", {"command": "mv source target"}, "move", True, str(tmp_path))
+    source.replace(target)
+    await finalize_mutation_tracking(tracker, ctx, "move")
+    state = WorkflowSessionState.decode(workflow_state(tmp_path, run_count=1, latest_run_id="run"))
+    state.mutations = tracker.serialize()
+    await store.save_workflow_session(session_id, state)
+    host = make_host(tmp_path, project=tmp_path)
+    recovery = get_platform().config_dir / "rollback-recovery"
+    try:
+        async with capture_event_sequence(host.event_bus, WorkflowRollbackResult) as replies:
+            await host.engine.workflows.on_rollback(
+                WorkflowRollbackRequest(session_id=session_id, run_id="run", request_id="preview")
+            )
+            assert replies[0].token and not recovery.exists()
+            assert replies[0].warnings
+            request = WorkflowRollbackRequest(
+                session_id=session_id, run_id="run", request_id="apply", token=replies[0].token
+            )
+            if cancel_on_save:
+                save = WorkflowSessionOwner.save_mutations
+
+                async def interrupt(owner: WorkflowSessionOwner, mutations: dict) -> None:
+                    task.cancel()
+                    await save(owner, mutations)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(WorkflowSessionOwner, "save_mutations", interrupt)
+                    task = asyncio.create_task(host.engine.workflows.on_rollback(request))
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                assert len(replies) == 1
+                (original,) = recovery.iterdir()
+                assert (original / "0").read_bytes() == b"previous"
+            await host.engine.workflows.on_rollback(request)
+        applied = replies[1]
+        assert applied.applied and not applied.error
+        assert set(replies[0].warnings) <= set(applied.warnings)
+        (directory,) = recovery.iterdir()
+        assert sum(str(directory) in message for message in applied.warnings) == 1
+        assert (directory / "0").read_bytes() == b"previous"
+        assert target.read_bytes() == bytes(64)
+    finally:
+        await host.shutdown()
+
+
+async def test_sequential_shell_restores_use_the_last_accepted_endpoint(tmp_path: Path) -> None:
+    from chrys.foundation.models.mutation_scope import WorkflowRunScope
+    from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
+
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    path = tmp_path / "note"
+    path.write_bytes(b"zero")
+    for value in ("one", "two"):
+        tracker.start_workflow_run(value)
+        ctx = await prepare_mutation_tracking(
+            tracker, "bash", {"command": f"printf {value} > note"}, value, True, str(tmp_path)
+        )
+        path.write_bytes(value.encode())
+        await finalize_mutation_tracking(tracker, ctx, value)
+    for runs, expected in [(("two",), b"one"), (("one", "two"), b"zero")]:
+        tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+        plan = tracker.get_rollback_plan_for_periods({WorkflowRunScope(run) for run in runs})
+        assert all(r.ok for r in tracker.restore_files(plan))
+        assert path.read_bytes() == expected
+    path.write_bytes(b"user")
+    assert not tracker.restore_files(plan)[0].ok
+    assert path.read_bytes() == b"user"
+
+
+@pytest.mark.parametrize("modified", ["", "source", "target"])
+async def test_workflow_copy_input_is_checked_before_any_restore(tmp_path: Path, modified: str) -> None:
+    from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
+
+    store = JsonFileStateStore(tmp_path / "sessions")
+    session_id = str(uuid4())
+    tracker = MutationTracker(SnapshotStore(store.session_dir(session_id)))
+    source, target, extra = (tmp_path / name for name in ("source", "target", "extra"))
+    source.write_bytes(b"v1")
+    target.write_bytes(b"prior")
+    extra.write_bytes(b"old")
+    tracker.start_workflow_run("run")
+    for call, command, path, data in (
+        ("copy", "cp source target", target, source.read_bytes()),
+        ("other", "printf new > extra", extra, b"new"),
+    ):
+        ctx = await prepare_mutation_tracking(tracker, "bash", {"command": command}, call, True, str(tmp_path))
+        path.write_bytes(data)
+        await finalize_mutation_tracking(tracker, ctx, call)
+    state = WorkflowSessionState.decode(workflow_state(tmp_path, run_count=1, latest_run_id="run"))
+    state.mutations = tracker.serialize()
+    await store.save_workflow_session(session_id, state)
+    host = make_host(tmp_path, project=tmp_path)
+    try:
+        async with capture_event_sequence(host.event_bus, WorkflowRollbackResult) as replies:
+
+            async def request(name: str, token: str = "") -> WorkflowRollbackResult:
+                await host.engine.workflows.on_rollback(
+                    WorkflowRollbackRequest(session_id=session_id, run_id="run", request_id=name, token=token)
+                )
+                return replies[-1]
+
+            preview = await request("preview")
+            assert set(preview.paths) == {str(target), str(extra)}
+            if modified:
+                (tmp_path / modified).write_bytes(b"v2")
+                rejected = await request("stale", preview.token)
+                assert not rejected.applied and rejected.error
+                assert target.read_bytes() == (b"v2" if modified == "target" else b"v1")
+                assert extra.read_bytes() == b"new"
+                preview = await request("refresh")
+                assert preview.paths == (str(extra),)
+                reason = "unverified_content" if modified == "target" else "move_poisoned"
+                assert (str(target), reason) in preview.exclusions
+                # An excluded output and its already-invalid input do
+                # not participate in the independent restore.
+                if modified == "source":
+                    source.write_bytes(b"v3")
+                target.write_bytes(b"edited")
+            result = await request("apply", preview.token)
+            assert result.applied and not result.error
+            assert extra.read_bytes() == b"old"
+            assert target.read_bytes() == (b"edited" if modified else b"prior")
+    finally:
+        await host.shutdown()
+
+
+async def test_workflow_rollback_replies_stay_with_the_requesting_session(tmp_path: Path) -> None:
+    from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
+
+    store = JsonFileStateStore(tmp_path / "sessions")
+    sessions = (str(uuid4()), str(uuid4()))
+    for session_id in sessions:
+        tracker = MutationTracker(SnapshotStore(store.session_dir(session_id)))
+        target = tmp_path / session_id
+        target.write_bytes(b"old")
+        tracker.start_workflow_run("run")
+        ctx = await prepare_mutation_tracking(
+            tracker, "bash", {"command": f"printf new > {target.name}"}, "write", True, str(tmp_path)
+        )
+        target.write_bytes(b"new")
+        await finalize_mutation_tracking(tracker, ctx, "write")
+        state = WorkflowSessionState.decode(workflow_state(tmp_path, run_count=1, latest_run_id="run"))
+        state.mutations = tracker.serialize()
+        await store.save_workflow_session(session_id, state)
+
+    host = make_host(tmp_path, project=tmp_path)
+    try:
+        async with capture_event_sequence(host.event_bus, WorkflowRollbackResult) as replies:
+            notices = []
+            for session_id in sessions:
+                await host.engine.workflows.on_rollback(
+                    WorkflowRollbackRequest(session_id=session_id, run_id="run", request_id="preview")
+                )
+                preview = replies[-1]
+                assert preview.session_id == session_id
+                assert preview.token and preview.paths == (str(tmp_path / session_id),)
+                request = WorkflowRollbackRequest(
+                    session_id=session_id, run_id="run", request_id="apply", token=preview.token
+                )
+                await host.engine.workflows.on_rollback(request)
+                applied = replies[-1]
+                assert applied.session_id == session_id
+                assert applied.applied and not applied.error
+                assert applied.warnings
+                notices.append(applied.warnings)
+                target = tmp_path / session_id
+                assert target.read_bytes() == b"old"
+                target.write_bytes(b"manual edit")
+                await host.engine.workflows.on_rollback(request)
+                assert replies[-1] == applied and target.read_bytes() == b"manual edit"
+                await host.engine.workflows.on_rollback(
+                    WorkflowRollbackRequest(session_id=session_id, run_id="missing", request_id="preview")
+                )
+                assert replies[-1].run_id == "missing" and replies[-1].error
+            assert notices[0] != notices[1]
+    finally:
+        await host.shutdown()
+
+
+async def test_workflow_confirmation_binds_session_even_with_identical_plans(tmp_path: Path) -> None:
+    store = JsonFileStateStore(tmp_path / "sessions")
+    first, second = str(uuid4()), str(uuid4())
+    tracker = MutationTracker(SnapshotStore(store.session_dir(first)))
+    tracker.start_workflow_run("run")
+    state = WorkflowSessionState.decode(workflow_state(tmp_path, run_count=1, latest_run_id="run"))
+    state.mutations = tracker.serialize()
+    await store.save_workflow_session(first, state)
+    await store.save_workflow_session(second, state)
+    host = make_host(tmp_path, project=tmp_path)
+    try:
+        async with capture_event_sequence(host.event_bus, WorkflowRollbackResult) as replies:
+            await host.engine.workflows.on_rollback(
+                WorkflowRollbackRequest(session_id=first, run_id="run", request_id="preview")
+            )
+            assert replies[0].token and not replies[0].error
+            await host.engine.workflows.on_rollback(
+                WorkflowRollbackRequest(session_id=second, run_id="run", request_id="apply", token=replies[0].token)
+            )
+            assert not replies[1].applied and "plan changed" in replies[1].error
     finally:
         await host.shutdown()

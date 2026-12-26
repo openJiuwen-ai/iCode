@@ -208,6 +208,7 @@ if TYPE_CHECKING:
     from chrys.foundation.text.draft_references import DraftReference
     from chrys.orchestration.engine.engine import AgentEngine
     from chrys.service.profiles.agents.registry import AgentProfileRegistry
+    from chrys.service.profiles.agents.schema import AgentProfile
     from chrys.service.profiles.models.registry import ModelProfileRegistry
     from chrys.service.prompt_shortcuts import PromptShortcut
     from chrys.service.session.sub_agent_transcript import PersistedSubAgentTranscript
@@ -220,6 +221,8 @@ logger = logging.getLogger(__name__)
 type StartupRestore = Literal["restored", "declined", "failed"] | Error
 """Startup restore result; ``declined`` means the user chose no folder for a session whose folder is gone."""
 
+_PLUGIN_APPLY = msg("tui.plugins.apply", fallback="Apply plugin changes?")
+_PLUGIN_TEST = msg("tui.plugins.test", fallback="Run this plugin test once?")
 _BYPASS_STARTUP_WARNING = msg(
     "tui.startup.approval.bypass",
     fallback="Approval mode is bypass. Tool calls will run without asking for approval.",
@@ -484,6 +487,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 debug=self._debug,
                 notification_service=self._notification_service,
                 settings_coordinator=self._settings_coordinator,
+                pick_model=lambda profile_id: self._input_flow.pick_model(profile_id=profile_id),
                 user_picked=self._on_user_picked_agent_or_model,
             ),
             profile_descriptions=self._runtime_info,
@@ -985,6 +989,116 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             LANGUAGE_UNKNOWN_LOCALE.bind(locale=requested_locale),
         )
 
+    def _open_plugins(self, arg: str) -> None:
+        self._start_worker(partial(self._manage_plugins, arg))
+
+    async def _manage_plugins(self, arg: str) -> None:
+        import shlex
+
+        from rich.text import Text
+
+        from chrys.app.parsing import default_to_list
+        from chrys.app.plugin_extensions import planned_bindings
+        from chrys.app.plugin_management import Preview, preview_command
+        from chrys.app.plugin_summary import PluginSummary
+        from chrys.app.tui.screens.dialogs.confirm import SESSION_IN_USE_OK, NoticeDialog
+        from chrys.app.tui.screens.dialogs.plugins import PLUGIN_TITLE, PluginManager
+        from chrys.foundation.i18n.formatting import sanitize_legacy_block
+        from chrys.foundation.platform.command_line import split_windows_command_line
+        from chrys.service.plugins.plan import PlanDocument
+
+        platform = get_platform()
+        config = platform.config_dir
+        cwd = Path(self._workspace_cwd())
+        render = partial(render_str, self._language_localizer())
+        registry = self._services.agent_registry
+        agent = None
+        try:
+            argv = split_windows_command_line(arg) if platform.is_windows else shlex.split(arg)
+            argv = default_to_list(argv)
+            plan = None
+            restored = None
+            defaults = None
+            if argv[0] == "list":
+                agent = registry.get(self._config_actions.resolve_profile_name()) if registry else None
+                preview_list = partial(
+                    preview_command,
+                    config,
+                    cwd,
+                    agent=(agent.name, agent.id) if agent else ("", ""),
+                    context=self._config_actions.plugin_tool_context(),
+                )
+                result = await asyncio.to_thread(preview_list, argv)
+                if argv == ["list"]:
+                    global_result = await asyncio.to_thread(preview_list, ["list", "--scope", "user"])
+                    if isinstance(global_result, dict):
+                        defaults = global_result
+            else:
+                result = await asyncio.to_thread(preview_command, config, cwd, argv)
+            if isinstance(result, Preview):
+                if isinstance(result.operation, PlanDocument):
+                    plan = result.operation
+                    _, restored_view = await asyncio.to_thread(planned_bindings, config, plan)
+                    restored = restored_view.plugins[0] if restored_view else None
+                if self.app.screen is not self or Path(self._workspace_cwd()) != cwd:
+                    return
+                accepted = await self.app.push_screen_wait(
+                    NoticeDialog(
+                        title=_PLUGIN_TEST.bind() if result.purpose == "test" else _PLUGIN_APPLY.bind(),
+                        message=PluginSummary(render).preview(result, restored=restored),
+                        message_align="left",
+                        default_cancel=True,
+                        locale_controller=self._locale_controller,
+                    )
+                )
+                if not accepted or Path(self._workspace_cwd()) != cwd:
+                    return
+                result = await result.confirm(config)
+
+            def shortcut_route(alias: str) -> str:
+                shortcut = self._suggestions.resolve_typed_name("/" + alias).shortcut
+                return shortcut.plugin_pin.component_ref.qualified_route if shortcut and shortcut.plugin_pin else ""
+
+            if "plugins" in result:
+                if self.app.screen is not self or Path(self._workspace_cwd()) != cwd:
+                    return
+                editable = bool(
+                    agent
+                    and agent.id
+                    and not agent.sub_agent_only
+                    and agent.acp is None
+                    and registry
+                    and agent.name not in registry.managed
+                )
+                selected = await self.app.push_screen_wait(
+                    PluginManager(result, cwd, render, shortcut_route, editable=editable, defaults=defaults)
+                )
+                if selected is None or self.app.screen is not self or Path(self._workspace_cwd()) != cwd:
+                    return
+                if (
+                    editable
+                    and agent
+                    and registry
+                    and self._config_actions.resolve_profile_name() == agent.name
+                    and registry.get_native_profile(agent.name, agent.id) is agent
+                ):
+                    self._config_actions.open_agent_config_tab("plugins", plugin_id=selected)
+                return
+            body = PluginSummary(render).result(result, cwd, plan, restored=restored)
+        except Exception as exc:
+            body = Text(sanitize_legacy_block(str(exc)))
+        if self.app.screen is self:
+            self.app.push_screen(
+                NoticeDialog(
+                    title=PLUGIN_TITLE.bind(),
+                    message=body,
+                    message_align="left",
+                    confirm_label=SESSION_IN_USE_OK.bind(),
+                    cancel_label=None,
+                    locale_controller=self._locale_controller,
+                )
+            )
+
     def _new_slash_command_actions(self) -> SlashCommandActions:
         return SlashCommandActions(
             list_themes=lambda: sorted(self.app.available_themes),
@@ -1005,6 +1119,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             ask_side_question=self.action_btw,
             browse_session_list=self.action_sessions,
             workflow_selection=self.action_workflow,
+            run_plugin_command=self._open_plugins,
             open_guide=self._navigation.open_guide,
             edit_session_title=self._session_title.open_editor,
             apply_session_title=self._session_title.apply_custom_title,
@@ -1424,7 +1539,11 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         # popup adjacent to input and paints over the reserved status row
         # without changing transcript geometry while suggestions are filtered.
         yield PromptCard()
-        yield SuggestionList(locale_controller=self._locale_controller, before_open=self._hide_quote_popup)
+        yield SuggestionList(
+            locale_controller=self._locale_controller,
+            before_open=self._hide_quote_popup,
+            defer_command=self._defer_command_selection,
+        )
         input_bar = InputBar(locale_controller=self._locale_controller)
         input_bar.submit_router = self._route_submit
         input_bar.draft_place = self._input_flow.place
@@ -1472,6 +1591,9 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if self.theme_editor is not None:
             self.theme_editor.resume()
         self._resume_shell_request()
+        # The app may have regained focus while a dialog covered the terminal.
+        if self.app.app_focus and isinstance(terminal := self.focused, Terminal):
+            terminal.call_later(terminal.report_app_focus, True)
 
     def on_resize(self, event: Resize) -> None:
         self._set_theme_editor_compact(self.theme_editor is not None and event.size.width < 128)
@@ -2013,7 +2135,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         draft = event.draft
 
         # Dispatch slash commands (the router already sent a shortcut's prompt with work here as a message).
-        if is_slash_command_candidate(text):
+        if not draft.is_managed_shortcut and is_slash_command_candidate(text):
             if self._state.transition_busy:
                 self.query_one(InputBar).restore_draft(draft)
                 return
@@ -2056,14 +2178,9 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             ),
         )
 
-    def _prompt_card_agents(self) -> list[PromptCardOption]:
+    def _prompt_card_agents(self) -> list[AgentProfile]:
         registry = self._services.agent_registry
-        if registry is None:
-            return []
-        return [
-            PromptCardOption(profile.display_name or profile.name, profile.name)
-            for profile in registry.list_profiles(include_sub_agent_only=False)
-        ]
+        return registry.list_profiles(include_sub_agent_only=False) if registry is not None else []
 
     def _prompt_card_models(self) -> list[PromptCardOption]:
         registry = self._services.model_registry
@@ -2112,7 +2229,10 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def _on_chat_draft_changed(self, _event: InputBar.DraftChanged) -> None:
         # Its owner or text changed: the card follows (another owner, a new command count).
         self._prompt_card.on_draft_changed()
-        self._workspace_picker.draft_changed(str(self.query_one(InputBar).value))
+        bar = self.query_one(InputBar)
+        if self._suggestions.suggestion_mode in ("commands", "subcommands") and bar.draft().is_managed_shortcut:
+            self._suggestions.dismiss_suggestions()
+        self._workspace_picker.draft_changed(str(bar.value))
 
     def on_key(self, event: Key) -> None:
         """Tab in the chat input on a ``/name …`` draft acts on what *name* is, as Enter does.
@@ -2130,10 +2250,13 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         input_bar = self.query_one(InputBar)
         if input_bar.shell_mode or not input_bar.draft_has_focus:
             return
-        typed = self._suggestions.resolve_typed_name(str(input_bar.value))
+        draft = input_bar.draft()
+        if draft.is_managed_shortcut:
+            return
+        typed = self._suggestions.resolve_typed_name(draft.text, source_start=0)
         if typed.kind == "pending":
             self._warn_slash_command(_SHORTCUTS_LOADING_TAB.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
-        elif not self._suggestions.expand_typed_name(typed):
+        elif not self._suggestions.expand_typed_name(typed, draft):
             return
         event.stop()
         event.prevent_default()
@@ -2433,7 +2556,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
 
     @on(InputBar.SlashQueryChanged)
     def _on_slash_query_changed(self, event: InputBar.SlashQueryChanged) -> None:
-        if self._workflow.workflow_mode:
+        if self._workflow.workflow_mode or self.query_one(InputBar).draft().is_managed_shortcut:
             return
         self._suggestions.on_slash_query_changed(event.text)
 
@@ -2480,12 +2603,22 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def _on_suggestion_navigate(self, event: InputBar.SuggestionNavigate) -> None:
         self._suggestions.on_suggestion_navigate(event.direction)
 
+    def _defer_command_selection(self, value: str, execute: bool) -> bool:
+        if not self._suggestions.waiting_for_exact_shortcut(value):
+            return False
+        notice = _SHORTCUTS_LOADING if execute else _SHORTCUTS_LOADING_TAB
+        self._warn_slash_command(notice.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
+        return True
+
     @on(InputBar.SuggestionSelect)
     def _on_suggestion_select(self, event: InputBar.SuggestionSelect) -> None:
         self._suggestions.on_suggestion_select(event.execute)
 
     @on(SuggestionList.Selected)
     def _on_suggestion_selected(self, event: SuggestionList.Selected) -> None:
+        # A selection posted before expansion can arrive after the draft changed.
+        if event.mode in ("commands", "subcommands") and self.query_one(InputBar).draft().is_managed_shortcut:
+            return
         self._suggestions.on_suggestion_selected(event.mode, event.text, event.execute, event.kind)
 
     @on(SuggestionList.RowWidthChanged)
@@ -2562,8 +2695,11 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             # Workflow mode handles no chat submit; the input bar sends it nowhere, as before.
             return default_submit_route(request)
         draft = request.draft
+        if draft.is_managed_shortcut:
+            route = self._prompt_card.route(draft, continue_button=request.continue_turn and not request.runs_commands)
+            return "message" if route == "send" else "taken"
         intent: SubmitRoute = "continue" if request.continue_turn else "message"
-        text = draft.command_text()
+        text, source_start = draft.command_source()
         slash = parse_slash_draft(text)
         if request.runs_commands and slash is not None and slash.name == "btw":
             if not slash.arguments.strip():
@@ -2575,13 +2711,13 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 self._show_model_unconfigured_dialog()
                 return "taken"
             return "command"
-        typed = self._suggestions.resolve_typed_name(text)
+        typed = self._suggestions.resolve_typed_name(text, source_start=source_start)
         if typed.kind == "pending":
             self._warn_slash_command(_SHORTCUTS_LOADING.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
             return "taken"
-        if self._suggestions.expand_typed_name(typed):
+        if self._suggestions.expand_typed_name(typed, draft):
             return "taken"
-        if typed.kind == "none" and draft.owner is not None:
+        if draft.owner is not None and (typed.kind == "none" or not request.runs_commands):
             route = self._prompt_card.route(draft, continue_button=request.continue_turn and not request.runs_commands)
             if route == "keep":
                 return "taken"
@@ -3192,6 +3328,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
 
     def _open_agent_config_tab(self, tab: str) -> None:
         """Open the agent configuration modal at a specific tab."""
+        if tab == "plugins":
+            registry = self._services.agent_registry
+            name = self._config_actions.resolve_profile_name()
+            if not registry or not registry.get_native_profile(name, ""):
+                self._open_plugins("")
+                return
         self._config_actions.open_agent_config_tab(tab)
 
     @on(ChatPanel.TitleClicked)
@@ -3334,9 +3476,10 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
 
     def action_copy_text(self) -> None:
         """Copy selected text to both terminal and system clipboard."""
-        if not self._copy_selected_text():
+        if self._copy_selected_text() == "empty":
             # Match stock Screen semantics: an empty selection defers the
             # key to the next namespace (the app-level ctrl+c quit hint).
+            # A refused or failed selection is handled and keeps the key.
             raise SkipAction
 
     def _pending_selection_history(self) -> tuple[ChatPanel, object, HistorySelectionRange] | None:

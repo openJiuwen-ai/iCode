@@ -49,7 +49,9 @@ async def test_long_transcript_hidden_tool_events_do_not_relayout_btw(
         assert isinstance(screen, MainScreen)
         panel = screen.query_one(ChatPanel)
         transcript = []
-        for index in range(185):
+        # The regression is a full layout, observed directly below. Keep
+        # several screens of real mounted messages behind the tool group.
+        for index in range(60):
             transcript.extend((UserMessage(f"Question {index}"), AgentMessage(f"Answer {index}.")))
         await panel.mount(*transcript)
         screen._state.run.agent_running = True
@@ -71,6 +73,7 @@ async def test_long_transcript_hidden_tool_events_do_not_relayout_btw(
             pilot=pilot,
             description="long transcript and side card settled",
         )
+        assert panel.virtual_size.height > 5 * panel.size.height
         assert group.collapsed
         assert not content.children
 

@@ -11,6 +11,7 @@ from chrys.app.tui.util.formatting import format_compact_count
 from chrys.foundation.events.types import RuntimeModelDetails
 from chrys.foundation.i18n import Localizer, MessageRef, msg
 from chrys.foundation.i18n.formatting import sanitize_legacy_scalar
+from chrys.service.profiles.models.resolver import is_private_model
 
 _SELECT_MODEL = msg("tui.model_indicator.label.select", fallback="Select Model")
 _CONFIGURE_TOOLTIP = msg("tui.model_indicator.tooltip.configure", fallback="Open model settings")
@@ -112,7 +113,7 @@ def compute_model_indicator_state(
         return _hidden_state()
     if details is None:
         return _action_state_if_agent_ready(has_selectable_profile, agent_label, localizer)
-    if not has_selectable_profile:
+    if not has_selectable_profile and not is_private_model(details.profile_id):
         return _action_state_if_agent_ready(False, agent_label, localizer)
 
     source = details.selection_source

@@ -44,10 +44,11 @@ from chrys.foundation.events.types import (
     Warning,
 )
 from chrys.foundation.i18n import DisplayBlock, msg
+from chrys.foundation.models.plugins import MANAGED_PLUGIN_HISTORY_KEY
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.retry import RetryAttemptInfo
-from chrys.foundation.tool_kinds import KIND_FILESYSTEM_READ, KIND_SHELL, get_tool_kind
+from chrys.foundation.tool_kinds import KIND_FILESYSTEM_READ, KIND_FILESYSTEM_WRITE, KIND_SHELL, get_tool_kind
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.chrys_headers import RequestRole
 from chrys.foundation.util.imports import import_off_loop
@@ -65,12 +66,14 @@ from chrys.orchestration.invoker.runtime import (
     MainRecipe,
     ReminderInputs,
     SharedRuntime,
+    assembled_system_prompt,
     create_approval,
     create_ask_user,
     create_context,
     create_runtime,
     create_validation,
 )
+from chrys.orchestration.skill_warnings import publish_skill_warnings
 from chrys.orchestration.sub_agents.registration import (
     acp_sub_agent_depth,
     sub_agent_registration_state,
@@ -83,11 +86,13 @@ from chrys.service.agent_middleware.system_reminder import SystemReminderMiddlew
 from chrys.service.approval.evidence import compute_scope_fingerprint
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding
+from chrys.service.context.auto_memory import AutoMemoryInstructionsProvider, prepare_auto_memory
 from chrys.service.context.compaction.last_words_state import DropRoundBreakerState, LastWordsState
 from chrys.service.context.compaction.spill import COMPACTIONS_DIR_NAME
 from chrys.service.context.memory_loader import MemoryContent, load_memory_content, memory_truncated_warning
 from chrys.service.llm.clients import create_client, effective_model_base_url
 from chrys.service.llm.route_sessions import derive_llm_route_session_id
+from chrys.service.profiles.agents.schema import BoundAgentProfile
 from chrys.service.profiles.models.options import (
     effective_chat_options,
     protected_chat_option_keys_warning_structured,
@@ -98,7 +103,7 @@ from chrys.service.profiles.models.schema import API_STYLE_CHAT_COMPLETIONS, API
 from chrys.service.session.persistence import agent_profile_context_fingerprint, model_profile_context_fingerprint
 from chrys.service.state.serializers import serialized_message_payload
 from chrys.service.todos.reminder import format_todo_reminder
-from chrys.service.tools.names import chrys_reserved_tool_names
+from chrys.service.tools.names import reserved_names_for_mcp, taken_names_for_extensions
 
 if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
@@ -213,35 +218,6 @@ class LoadProgressCallback(Protocol):
     ) -> Awaitable[None]: ...
 
 
-def _system_prompt(
-    profile: AgentProfile,
-    memory_text: str,
-    providers: Sequence[ContextProvider] = (),
-) -> str:
-    """The text this build puts at the top of every model call, as one string.
-
-    The profile's own instructions, then the memory block the context layer renders
-    (``AGENTS.md`` and the like), then what each context provider appends on every
-    call (skills, context management, documentation) — the same order and content
-    the model receives. A guard shown only the first two is looking at a fraction of
-    what the model treats as its instructions.
-    """
-    parts = [text for text in (profile.instructions, memory_text) if text]
-    parts.extend(_provider_instructions(providers))
-    return chr(10).join(parts)
-
-
-def _provider_instructions(providers: Sequence[ContextProvider]) -> list[str]:
-    """What each context provider contributes to every call's instructions, in run order.
-
-    Providers fix these strings when they are built, so each is asked through its
-    public ``contributed_instructions`` method.  Running ``before_run`` would re-enter
-    the session for what is only a read; the method exists on the base class so the
-    type checker can verify it without a ``getattr`` probe.
-    """
-    return [text for provider in providers if isinstance((text := provider.contributed_instructions()), str) and text]
-
-
 @dataclass
 class AgentBuildResult:
     """Everything produced by ``build_agent``."""
@@ -267,12 +243,12 @@ class AgentBuildResult:
     compaction_strategy: Any
     active_profile: ModelProfile
     instructions: str = ""
-    """The system prompt this build hands the model: the profile's instructions plus memory text.
+    """The system prompt composed by the built agent and its context providers.
 
     Defaulted and last, so existing constructors that predate it keep working.
     """
     profile_instructions: str = ""
-    """The agent profile's own instructions only, without memory or provider contributions."""
+    """The agent profile's own instructions only, without provider contributions."""
 
 
 async def build_agent(
@@ -317,6 +293,9 @@ async def build_agent(
     shows_answer_text: bool = True,
     sub_agent_shows_answer_text: bool = True,
     pause_failed_sub_agents: bool = True,
+    include_managed_skills: bool = False,
+    auto_memory_host: bool = True,
+    auto_memory_read_only: bool = False,
 ) -> AgentBuildResult:
     """Build an ``Agent``, ``TurnBindings``, and all supporting infrastructure.
 
@@ -457,13 +436,6 @@ async def build_agent(
                     "state": sub_agent_registration_state(resolved, acp_depth=acp_depth),
                 }
             )
-        agent_profile_fingerprint = agent_profile_context_fingerprint(
-            profile,
-            memory_text=memory_text,
-            effective_sub_agents=effective_sub_agents,
-            allow_user_interaction=allow_user_interaction,
-        )
-
         # Resolve session-scoped log directories from a single session_dir source.
         # If the caller didn't pass session_dir (e.g. engine with no state_store)
         # but a session_id exists, fall back to the active sessions directory — this
@@ -536,7 +508,6 @@ async def build_agent(
             spill_quota=spill_quota,
             debug_log_dir=last_words_log_dir,
             compaction_config=profile.compaction,
-            memory_text=memory_text,
             warn_threshold_pct=settings.warn_threshold_pct,
             session_id=context_recall_session_id,
             parent_session_id=session_id,
@@ -754,15 +725,11 @@ async def build_agent(
         # Build MCP tools; the new Prepared owns this acquisition.
         mcp_adapter: MCPAdapter | None = None
         mcp_tools_by_server: dict[str, list[str]] = {}
+        mcp_catalog_keys: dict[str, str] = {}
         if profile.tools.mcp:
-            from chrys.service.mcp.adapter import MCPAdapter
+            from chrys.service.mcp.adapter import MCPAdapter, mcp_catalog_key
             from chrys.service.mcp.thinking_warning import warn_if_tool_loading_unbinds_thinking
 
-            reserved_tool_names = chrys_reserved_tool_names()
-            reserved_tool_names.update(tool.name for tool in tools)
-            # A provider-hosted web tool owns its name too, so a clashing MCP tool fails
-            # the build with the guidance to rename or exclude it.
-            reserved_tool_names.update(web_tools.hosted)
             mcp_adapter = MCPAdapter(
                 bus=bus,
                 session_id=session_id,
@@ -770,7 +737,7 @@ async def build_agent(
                 stdio_cwd=runtime.cwd,
                 workspace_roots=tuple(workspace_roots),
                 session_dir=effective_session_dir,
-                reserved_tool_names=reserved_tool_names,
+                reserved_tool_names=reserved_names_for_mcp(tools, web_tools),
             )
             prepared.own(mcp_adapter.disconnect_all)
             enabled_mcp = [config for config in profile.tools.mcp if config.enabled]
@@ -808,6 +775,11 @@ async def build_agent(
                 profile.tools.mcp, progress=_mcp_progress, acquisition_scope=initialization.mcp
             )
             mcp_tools_by_server = mcp_adapter.tool_names_by_server
+            mcp_catalog_keys = {
+                server.name: mcp_catalog_key(vars(server), server.tool_name_prefix)
+                for server in profile.tools.mcp
+                if server.name in mcp_tools_by_server and server.enabled
+            }
             tools.extend(mcp_tools)
             warn_if_tool_loading_unbinds_thinking(profile, active_profile, chat_options, mcp_tools_by_server)
 
@@ -815,11 +787,8 @@ async def build_agent(
         extensions = await tool_packs.assemble_extensions(
             tool_build,
             profile.extensions,
-            taken=[
-                *(tool.name for tool in tools),
-                *web_tools.hosted,
-                *(mcp_adapter.tool_namespace if mcp_adapter is not None else ()),
-            ],
+            managed=profile.managed_extensions if isinstance(profile, BoundAgentProfile) else (),
+            taken=taken_names_for_extensions(tools, web_tools, mcp_adapter),
         )
         for warning in extensions.warnings:
             await bus.publish(warning)
@@ -836,6 +805,7 @@ async def build_agent(
             session_dir=effective_session_dir,
             workdir_skills_enabled=settings.workdir_skills_enabled,
             discovery_scope=initialization.skills,
+            include_managed=include_managed_skills,
         )
         if skills_provider is not None:
             context_providers.append(skills_provider)
@@ -844,8 +814,7 @@ async def build_agent(
             # and newly advertised always-load tools can detect every visible
             # name before contributing to this invocation.
             context_providers.append(progressive_resume_provider)
-        for warn in skill_warnings:
-            await bus.publish(Warning(code=warn.code, message=warn.message, session_id=session_id))
+        await publish_skill_warnings(bus, skill_warnings, session_id=session_id)
         skill_names = skills_provider.skill_names() if skills_provider else []
         skill_sources = skills_provider.skill_sources() if skills_provider else {}
         skill_details = skills_provider.skill_details() if skills_provider else []
@@ -864,6 +833,31 @@ async def build_agent(
         await _progress(AGENT_LOAD_PHASE_AGENT, "Finalizing agent", status=AGENT_LOAD_STATUS_RUNNING)
         tool_names = [t.name for t in tools]
         tool_kinds = {t.name: k for t in tools if (k := get_tool_kind(t))}
+        has_auto_memory_read = tool_kinds.get("read_file") == KIND_FILESYSTEM_READ
+        has_auto_memory_write = any(
+            tool_kinds.get(name) == KIND_FILESYSTEM_WRITE for name in ("write_file", "edit_file")
+        )
+        auto_memory = await prepare_auto_memory(
+            settings,
+            host_eligible=auto_memory_host and acp_depth == 0 and not guard.confined(),
+            cwd=runtime.cwd,
+            has_read_tool=has_auto_memory_read,
+            has_write_tool=has_auto_memory_write,
+            read_only_requested=auto_memory_read_only,
+            max_context_tokens=active_profile.max_context_tokens,
+            static_memory_text=memory_content.text,
+            workspace_folders=tuple(runtime.workspace_folders),
+            working_dirs=tuple(directory.path for directory in runtime.working_dirs),
+        )
+        if auto_memory.active:
+            context_providers.append(AutoMemoryInstructionsProvider(auto_memory.guidance))
+        agent_profile_fingerprint = agent_profile_context_fingerprint(
+            profile,
+            memory_text=memory_text,
+            effective_sub_agents=effective_sub_agents,
+            allow_user_interaction=allow_user_interaction,
+            auto_memory=auto_memory.fingerprint,
+        )
         context_tool_names = ctx.context_mgmt_provider.tool_names if ctx.context_mgmt_provider is not None else []
         skill_tool_names = skills_provider.tool_names if skills_provider is not None else []
         mcp_failures = {name: str(err) for name, err in (mcp_adapter.failures if mcp_adapter else {}).items()}
@@ -887,6 +881,7 @@ async def build_agent(
             context_tools=context_tool_names,
             sub_agent_tools=sub_agent_tool_names,
             mcp_tools=mcp_tools_by_server,
+            mcp_catalog_keys=mcp_catalog_keys,
             mcp_failures=mcp_failures,
             skill_sources=skill_sources,
             skill_details=skill_details,
@@ -909,6 +904,7 @@ async def build_agent(
         # message with <system-reminder> tags before each LLM call.
         # Placed last so it runs closest to the LLM.
         reminder_inputs = ReminderInputs(
+            memory_text=memory_text,
             runtime=runtime,
             max_context_tokens=active_profile.max_context_tokens,
             warn_threshold_pct=settings.warn_threshold_pct,
@@ -918,6 +914,7 @@ async def build_agent(
             workspace_section=True,
             tool_names=[*tool_names, *context_tool_names, *skill_tool_names],
             session_root=effective_session_dir,
+            session_tmp_dir=tool_packs.session_tmp_dir(tool_build, "main"),
             file_read_available=KIND_FILESYSTEM_READ in tool_kinds.values(),
             spill_quota=spill_quota,
             skill_catalog_provider=skills_provider.render_catalog_reminder if skills_provider else None,
@@ -931,6 +928,10 @@ async def build_agent(
             file_change_provider=file_change_provider,
             extension_contexts=extensions.contexts,
         )
+        if auto_memory.active:
+            reminder_inputs["auto_memory_text"] = auto_memory.reminder_text
+            if not auto_memory.read_only:
+                reminder_inputs["auto_memory_writable"] = True
 
         # Wire up Phase 4 LAST_WORDS generator for the main agent.  Sub-agents
         # do the same wiring in ``SubAgentTools.register`` using their own
@@ -1047,13 +1048,26 @@ async def build_agent(
                 workspace_roots=workspace_roots,
             )
         )
+        if any(skill.qualified_route for skill in skill_details):
+            # The request observer runs before tools can use approval reuse, even for a lazy stream.
+            def _mark_managed_catalog(_messages: Sequence[object]) -> None:
+                session.state.setdefault("chrys_history", {})[MANAGED_PLUGIN_HISTORY_KEY] = True
+
+            reminder_middleware.sources.skills.on_delivery = _mark_managed_catalog
+
         approval_policy = ApprovalPolicy(profile.approval, tools=tools)
 
         approval_middleware = await create_approval(
             conversation,
             ApprovalInputs(
                 reuse=ApprovalReuseBinding(
-                    runtime, tools, session_id=session_id, workspace_id=workspace.id if workspace else None
+                    runtime,
+                    tools,
+                    session_id=session_id,
+                    workspace_id=workspace.id if workspace else None,
+                    managed_history=lambda: bool(
+                        session.state.get("chrys_history", {}).get(MANAGED_PLUGIN_HISTORY_KEY)
+                    ),
                 )
                 if session_id or runtime.session_id
                 else None,
@@ -1120,6 +1134,9 @@ async def build_agent(
             background_tasks=background_tasks,
             shows_answer_text=shows_answer_text,
             extension_hooks=extensions.tool_hooks,
+            tool_result_observer=(
+                reminder_middleware.note_tool_call if auto_memory.active and not auto_memory.read_only else None
+            ),
         )
 
         return AgentBuildResult(
@@ -1138,7 +1155,7 @@ async def build_agent(
             tool_kinds=tool_kinds,
             skill_names=skill_names,
             memory_files=memory_content.loaded_files,
-            instructions=_system_prompt(profile, memory_text, context_providers),
+            instructions=assembled_system_prompt(profile.instructions, agent.context_providers),
             profile_instructions=profile.instructions or "",
             agent_profile_fingerprint=agent_profile_fingerprint,
             model_profile_fingerprint=model_profile_fingerprint,

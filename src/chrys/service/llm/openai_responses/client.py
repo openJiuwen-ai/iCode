@@ -35,9 +35,10 @@ from chrys.kernel import ChatResponse, ChatResponseUpdate, Message, ResponseStre
 from chrys.kernel.exceptions import ChatClientException
 from chrys.service.llm.openai_exceptions import OpenAIContentFilterException
 from chrys.service.llm.providers import PROVIDERS
+from chrys.service.llm.request_fields import final_body_field, reportable_model, validated_model
 from chrys.service.llm.wire_client import RequestHeaders, WireClient
 
-from .decode import decode_response
+from .decode import decode_response, requested_model
 from .request import build_request, reject_stateful_options, set_prompt_cache_key
 from .stream import StreamState
 
@@ -160,6 +161,26 @@ class ResponsesApiClient(WireClient):
         """The endpoint this client's reasoning comes from, and the only one its encrypted reasoning replays to."""
         return ReasoningOrigin.of(REASONING_PROTOCOL, self.sdk_client.base_url)
 
+    @override
+    def _request_model(self, options: Mapping[str, Any], client_kwargs: Mapping[str, Any]) -> str | None:
+        if self.VARIANT.stateless:
+            return super()._request_model(options, client_kwargs)
+        return reportable_model(requested_model(options, self.model))
+
+    def _retrieve_options(self, options: Mapping[str, Any]) -> dict[str, Any]:
+        """Stamp the same routing headers as create without sending its body on the GET."""
+        if self._request_headers is None and not self.model:
+            # Bare clients can retrieve legacy ID-only tokens without a model.
+            value, overridden = final_body_field(options, "model")
+            if value in (None, "") and not overridden and "request_model" not in options["continuation_token"]:
+                return {}
+        model = validated_model(requested_model(options, self.model))
+        if self._request_headers is None:
+            return {}
+        route: dict[str, Any] = {"model": model}
+        self._request_headers.stamp(route)
+        return {"extra_headers": route["extra_headers"]}
+
     def _build_request(self, messages: Sequence[Message], options: Mapping[str, Any]) -> dict[str, Any]:
         request = build_request(
             messages, options, model=self.model, variant=self.VARIANT, origin=self.reasoning_origin()
@@ -207,8 +228,9 @@ class ResponsesApiClient(WireClient):
     async def _poll(self, token: OpenAIContinuationToken, options: Mapping[str, Any]) -> ChatResponse:
         """The current state of a background response."""
         validated = await self._validate_options(options)
+        retrieve_options = self._retrieve_options(validated)
         try:
-            raw = await self.sdk_client.responses.with_raw_response.retrieve(token["response_id"])
+            raw = await self.sdk_client.responses.with_raw_response.retrieve(token["response_id"], **retrieve_options)
             response = cast("Response", raw.parse())
         except Exception as ex:
             raise _service_error(ex) from ex
@@ -222,10 +244,14 @@ class ResponsesApiClient(WireClient):
         return chat_response
 
     def _decoded(self, response: Any, raw: Any, options: Mapping[str, Any]) -> ChatResponse:
-        chat_response = decode_response(response, options, variant=self.VARIANT, origin=self.reasoning_origin())
-        # Telemetry wrappers may hide the headers; the response stands without them.
-        if (model := served_model(getattr(raw, "headers", None))) is not None:
-            chat_response.model = model
+        chat_response = decode_response(
+            response, options, default_model=self.model, variant=self.VARIANT, origin=self.reasoning_origin()
+        )
+        chat_response.model = (
+            served_model(getattr(raw, "headers", None))
+            or reportable_model(chat_response.model)
+            or self._request_model(options, {})
+        )
         return chat_response
 
     @override
@@ -246,10 +272,17 @@ class ResponsesApiClient(WireClient):
         async def updates() -> AsyncIterable[ChatResponseUpdate]:
             nonlocal response_format
             validated = await self._validate_options(options)
-            # Resuming sends no new request.
-            request = {} if token is not None else self._build_request(messages, validated)
+            request = (
+                self._retrieve_options(validated) if token is not None else self._build_request(messages, validated)
+            )
             response_format = validated.get("response_format")
-            state = StreamState(validated, model=self.model, variant=self.VARIANT, origin=self.reasoning_origin())
+            # A response header or terminal event can still name the served model.
+            state = StreamState(
+                validated,
+                model=self._request_model(validated, {}) or self.model,
+                variant=self.VARIANT,
+                origin=self.reasoning_origin(),
+            )
             try:
                 if token is None and "text_format" in request:
                     # The SDK's parsing stream keeps partial structured output
@@ -267,7 +300,7 @@ class ResponsesApiClient(WireClient):
                 else:
                     if token is not None:
                         raw = await self.sdk_client.responses.with_raw_response.retrieve(
-                            token["response_id"], stream=True
+                            token["response_id"], stream=True, **request
                         )
                     else:
                         raw = await self.sdk_client.responses.with_raw_response.create(stream=True, **request)

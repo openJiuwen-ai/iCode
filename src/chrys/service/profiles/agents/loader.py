@@ -294,6 +294,11 @@ def _parse_acp(raw: object) -> AcpAgentConfig:
     )
 
 
+def parse_mcp_server(entry: dict[str, Any]) -> MCPServerConfig:
+    """Apply the same schema to a standalone server and an agent's embedded server."""
+    return _parse_mcp_servers([entry])[0]
+
+
 def _parse_mcp_servers(raw: object) -> list[MCPServerConfig]:
     configs: list[MCPServerConfig] = []
     for raw_entry in _list_section(raw, "tools.mcp"):
@@ -516,6 +521,16 @@ def _shell_filter_preset(raw: object) -> str:
     raise AgentProfileLoadError(msg, field="tools.shell_filter.preset")
 
 
+def _shell_filter_mode(raw: object) -> Literal["whitelist", "blacklist"]:
+    """Validate ``tools.shell_filter.mode`` so ``null`` or typos cannot silently disable filtering."""
+    if raw is None or raw == "":
+        return "whitelist"
+    if isinstance(raw, str) and raw in ("whitelist", "blacklist"):
+        return raw
+    msg = f"Agent profile field 'tools.shell_filter.mode' must be 'whitelist' or 'blacklist'; got {raw!r}"
+    raise AgentProfileLoadError(msg, field="tools.shell_filter.mode")
+
+
 def _parse_shell_filter(raw: object) -> ShellFilterConfig | None:
     if raw is None:
         return None
@@ -525,10 +540,10 @@ def _parse_shell_filter(raw: object) -> ShellFilterConfig | None:
     raw_map = _mapping_section(raw, "tools.shell_filter")
     return ShellFilterConfig(
         preset=_shell_filter_preset(raw_map.get("preset", "")),
-        mode=raw_map.get("mode", "whitelist"),
-        commands=raw_map.get("commands", []),
-        allow_redirections=raw_map.get("allow_redirections", True),
-        allow_subshells=raw_map.get("allow_subshells", True),
+        mode=_shell_filter_mode(raw_map.get("mode", "whitelist")),
+        commands=_string_list_field(raw_map.get("commands"), "tools.shell_filter.commands"),
+        allow_redirections=coerce_bool(raw_map.get("allow_redirections"), default=True),
+        allow_subshells=coerce_bool(raw_map.get("allow_subshells"), default=True),
     )
 
 
@@ -758,6 +773,11 @@ def _parse_profile(path: Path, text: str) -> AgentProfile:
         # PyYAML scalar constructors can raise built-in errors for invalid values.
         raise AgentProfileLoadError(f"Invalid YAML in {path}: {e}") from e
 
+    return parse_agent_mapping(data, path)
+
+
+def parse_agent_mapping(data: dict[str, Any], path: Path) -> AgentProfile:
+    """Validate one decoded profile, including a verified bundle entry."""
     if "name" not in data:
         raise AgentProfileLoadError(f"Agent profile YAML missing required 'name' field in {path}", field="name")
     raw_name = data["name"]

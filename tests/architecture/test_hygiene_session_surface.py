@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.architecture._hygiene_core import _tree
+from tests.architecture._hygiene_core import _module_nodes, _tree
 from tests.support.ci import CI_LINUX_ONLY
 
 pytestmark = CI_LINUX_ONLY
@@ -34,7 +34,7 @@ def _assert_launches_state_their_surface(sources: dict[Path, str]) -> None:
         f"{path.as_posix()}:{node.lineno}: {name}(...) must pass surface= (SessionSurface.TUI/CLI/ACP, "
         "or None for a launch whose turns are no user's)"
         for path, source in sources.items()
-        for node in ast.walk(_tree(path, source))
+        for node in _module_nodes(_tree(path, source))
         if isinstance(node, ast.Call)
         and (name := _called_name(node)) in _LAUNCHES
         and not any(keyword.arg == "surface" for keyword in node.keywords)

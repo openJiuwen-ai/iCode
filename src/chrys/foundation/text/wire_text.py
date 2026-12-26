@@ -16,7 +16,7 @@ the raw value is the only thing that round-trips to the original bytes.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from itertools import islice
 from typing import Any
 
 from chrys.foundation.platform.files import is_utf8_encodable, surrogate_safe_text
@@ -39,32 +39,37 @@ def surrogate_safe_value(value: Any) -> Any:
     escaped, and sending the object would silently drop one of them.
     """
     if isinstance(value, str):
-        return value if is_utf8_encodable(value) else surrogate_safe_text(value)
+        # ASCII data URIs can be megabytes long. Avoid a bytes copy just to check them.
+        return value if str.isascii(value) or is_utf8_encodable(value) else surrogate_safe_text(value)
     if isinstance(value, dict):
-        rebuilt_items = {surrogate_safe_value(key): surrogate_safe_value(item) for key, item in value.items()}
-        if len(rebuilt_items) != len(value):
+        # Most requests need no repairs. Copy the unchanged prefix only
+        # at the first repair so a rewritten key stays in its original slot.
+        rebuilt: dict[Any, Any] | None = None
+        for index, (key, item) in enumerate(value.items()):
+            safe_key = surrogate_safe_value(key)
+            safe_item = surrogate_safe_value(item)
+            if rebuilt is None:
+                if safe_key is key and safe_item is item:
+                    continue
+                rebuilt = dict(islice(value.items(), index))
+            rebuilt[safe_key] = safe_item
+        if rebuilt is None:
+            return value
+        if len(rebuilt) != len(value):
             message = (
                 "Two keys of one request object differ only by a lone surrogate, "
                 "so escaping them would merge two entries into one."
             )
             raise ValueError(message)
-        return value if _same_mapping(rebuilt_items, value) else rebuilt_items
-    if isinstance(value, list):
-        rebuilt_list = [surrogate_safe_value(item) for item in value]
-        return value if _same_sequence(rebuilt_list, value) else rebuilt_list
-    if isinstance(value, tuple):
-        rebuilt_tuple = tuple(surrogate_safe_value(item) for item in value)
-        return value if _same_sequence(rebuilt_tuple, value) else rebuilt_tuple
+        return rebuilt
+    if isinstance(value, (list, tuple)):
+        repaired: list[Any] | None = None
+        for index, item in enumerate(value):
+            safe_item = surrogate_safe_value(item)
+            if safe_item is not item:
+                if repaired is None:
+                    repaired = list(value)
+                repaired[index] = safe_item
+        if repaired is not None:
+            return tuple(repaired) if isinstance(value, tuple) else repaired
     return value
-
-
-def _same_mapping(rebuilt: dict[Any, Any], original: dict[Any, Any]) -> bool:
-    """Whether *rebuilt* holds the very objects *original* holds, key for key."""
-    if rebuilt.keys() != original.keys():
-        return False
-    return all(rebuilt[key] is original[key] for key in original)
-
-
-def _same_sequence(rebuilt: Sequence[Any], original: Sequence[Any]) -> bool:
-    """Whether *rebuilt* holds the very objects *original* holds, position for position."""
-    return len(rebuilt) == len(original) and all(new is old for new, old in zip(rebuilt, original, strict=True))

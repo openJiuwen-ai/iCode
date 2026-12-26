@@ -8,7 +8,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from chrys.app.tui.util.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED
+from chrys.app.tui.util.diff_entries import (
+    CONTENT_OMITTED_BACKUP_REMOVED,
+    filter_diff_entry,
+    is_hidden_diff_path,
+)
 from chrys.app.tui.util.mutation_sources import merge_mutation_source
 from chrys.foundation.platform.paths import display_relpath
 from chrys.service.mutations.types import MutationOp
@@ -146,6 +150,8 @@ def build_live_diff_entries(
 
     entries: list[DiffFileEntry] = []
     for path, mutation in live_mutations.items():
+        if is_hidden_diff_path(path):
+            continue
         rel_path = display_relpath(path, cwd)
         content_omitted = mutation.content_omitted
         before_text = mutation.before_text
@@ -185,15 +191,27 @@ def merge_live_entries_into_all(
     *,
     live_mutations: Mapping[str, LiveFileMutation] | None = None,
     store: SnapshotStore | None = None,
+    entries_filtered: bool = False,
 ) -> list[DiffFileEntry]:
     """Merge current-turn live entries into the session-wide diff entries."""
     from chrys.app.tui.util.diff_content import read_diff_content
     from chrys.app.tui.util.diff_entries import DiffFileEntry
 
-    merged_entries = list(all_entries)
+    if entries_filtered:
+        merged_entries = list(all_entries)
+    else:
+        merged_entries = []
+        for entry in all_entries:
+            filtered = filter_diff_entry(entry)
+            if filtered is not None:
+                merged_entries.append(filtered)
     by_path = {entry.path: index for index, entry in enumerate(merged_entries)}
     dropped_indices: set[int] = set()
     for live in live_entries:
+        filtered_live = filter_diff_entry(live)
+        if filtered_live is None:
+            continue
+        live = filtered_live
         # A fully-skipped MODIFY (both backups withheld, existence
         # unchanged) has no provable net change — the tracker's session
         # summary drops exactly this case, so keep the live All view

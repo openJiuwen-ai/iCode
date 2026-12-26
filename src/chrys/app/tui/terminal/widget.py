@@ -14,7 +14,7 @@ the scroll position catches up with a growing history only at the next layout.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Final, NamedTuple
+from typing import Final
 
 from textual import events
 from textual.cache import LRUCache
@@ -45,15 +45,6 @@ _MOTION_REPORT_INTERVAL: Final = 1 / 60
 _REPAINT_SETTLE_DELAY: Final = 0.033
 
 _WHEEL_KEYS: Final = {PointerAction.WHEEL_UP: "up", PointerAction.WHEEL_DOWN: "down"}
-
-type _MouseProtocol = tuple[vt.MouseTracking, vt.MouseEncoding]
-
-
-class _QueuedMotion(NamedTuple):
-    """A motion report waiting for its turn, and the protocol the program spoke when it was written."""
-
-    report: str
-    protocol: _MouseProtocol
 
 
 class Terminal(ScrollView, can_focus=True):
@@ -155,7 +146,10 @@ class Terminal(ScrollView, can_focus=True):
         self._held_text = ""
         self._hold_generation = 0
         self._hold_timer: Timer | None = None
-        self._pending_motion: _QueuedMotion | None = None
+        self._pending_motion: str | None = None
+        self._reported_presses: dict[int, tuple[vt.MouseEncoding, events.MouseDown]] = {}
+        self._interrupted_press: tuple[str | None, int] | None = None
+        self._restore_child_focus = False
         self._last_motion: str | None = None
         self._motion_timer: Timer | None = None
         self._repaint_timer: Timer | None = None
@@ -176,13 +170,30 @@ class Terminal(ScrollView, can_focus=True):
 
     def set_write_to_stdin(self, write_to_stdin: Callable[[str], Awaitable[object]] | None) -> None:
         """Name the coroutine function that delivers the terminal's input to the program."""
+        self._drop_pointer_reports()
         self._write_to_stdin = write_to_stdin
 
     async def write(self, text: str) -> bool:
         """Show more of the program's output. Returns whether anything on display changed."""
         emulator = self.emulator
         was_alternate = emulator.alternate_screen
+        tracking, encoding = emulator.mouse_tracking, emulator.mouse_encoding
         update = emulator.feed(text)
+        if self._restore_child_focus and not emulator.focus_reporting:
+            self._restore_child_focus = False
+        if update.pointer_reset:
+            # The next reader of stdin may be a different program, even if
+            # it requested the same mouse encoding as the previous one.
+            self._drop_pointer_reports()
+        elif (
+            update.mouse_tracking_stopped
+            or emulator.mouse_tracking is not tracking
+            or emulator.mouse_encoding is not encoding
+        ):
+            # A resize can restart tracking even after refocus. Keep the
+            # drag or its pending cancellation until the next press.
+            self._drop_motion()
+            self._last_motion = None
         if emulator.alternate_screen != was_alternate:
             self.post_message(self.AlternateScreenChanged(self, emulator.alternate_screen))
         for event in update.events:
@@ -207,8 +218,7 @@ class Terminal(ScrollView, can_focus=True):
         self._rows_trimmed = 0
         self._drop_selection()
         self._drop_held_keys()
-        self._drop_motion()
-        self._last_motion = None
+        self._drop_pointer_reports()
         self._following = True
         if was_alternate:
             self.post_message(self.AlternateScreenChanged(self, False))
@@ -452,7 +462,7 @@ class Terminal(ScrollView, can_focus=True):
         event.prevent_default()
         event.stop()
         key = event.key
-        if key in ("ctrl+c", "ctrl+insert") and copy_screen_selection(self.screen):
+        if key in ("ctrl+c", "ctrl+insert") and copy_screen_selection(self.screen) != "empty":
             return
         if key == "ctrl+insert":
             pass
@@ -537,7 +547,25 @@ class Terminal(ScrollView, can_focus=True):
 
     async def on_blur(self) -> None:
         self._refresh_cursor()
+        self._restore_child_focus = False
         if self.emulator.focus_reporting:
+            await self._send(vt.FOCUS_OUT)
+
+    async def report_app_focus(self, focused: bool) -> None:
+        """Bracket an interrupted SGR gesture without moving keyboard focus."""
+        if focused:
+            if self._restore_child_focus and self.emulator.focus_reporting:
+                await self._send(vt.FOCUS_IN)
+            self._restore_child_focus = False
+        elif (
+            self._reported_presses
+            and self.emulator.focus_reporting
+            and self.emulator.mouse_tracking is vt.MouseTracking.MOTION
+            and self.emulator.mouse_encoding is vt.MouseEncoding.SGR
+        ):
+            # Let the child save its keyboard focus before the off-grid release.
+            await self._flush_motion()
+            self._restore_child_focus = True
             await self._send(vt.FOCUS_OUT)
 
     def on_click(self, event: events.Click) -> None:
@@ -546,14 +574,16 @@ class Terminal(ScrollView, can_focus=True):
 
     # -- pointer -----------------------------------------------------------------------------------
 
-    def _pointer_report(self, action: PointerAction, event: events.MouseEvent) -> str | None:
+    def _pointer_report(
+        self, action: PointerAction, event: events.MouseEvent, *, position: Offset | None = None
+    ) -> str | None:
         """The report the program asked for about a pointer event, if it asked."""
         emulator = self.emulator
         if emulator.mouse_tracking is vt.MouseTracking.OFF:
             return None
-        offset = event.get_content_offset_capture(self)
+        offset = event.get_content_offset_capture(self) if position is None else position - self.content_region.offset
         x, y = offset.x, self._window_start + offset.y - emulator.buffer.top
-        if self.app.mouse_captured is self:
+        if position is not None or self.app.mouse_captured is self or event.button in self._reported_presses:
             # A drag that left the terminal is still reported, from the edge it left by.
             x = min(max(x, 0), emulator.columns - 1)
             y = min(max(y, 0), emulator.lines - 1)
@@ -571,27 +601,83 @@ class Terminal(ScrollView, can_focus=True):
             ctrl=event.ctrl,
         )
 
-    async def _report_button(self, action: PointerAction, event: events.MouseEvent) -> bool:
+    def _cancel_report(self, button: int) -> str:
+        # Even adjacent cells can hit the same button. SGR has no cancel
+        # event, so release just beyond the grid without clicking a cell.
+        emulator = self.emulator
+        if emulator.mouse_encoding is not vt.MouseEncoding.SGR:
+            return ""
+        report = encode_pointer(
+            emulator.mouse_tracking,
+            emulator.mouse_encoding,
+            PointerAction.RELEASE,
+            x=emulator.columns,
+            y=emulator.lines,
+            button=button - 1,
+        )
+        return report or ""
+
+    async def _report_button(self, event: events.MouseDown | events.MouseUp) -> None:
+        await self._flush_motion()
+        action = PointerAction.PRESS if isinstance(event, events.MouseDown) else PointerAction.RELEASE
         if (report := self._pointer_report(action, event)) is None:
-            return False
+            return
         event.prevent_default()
         event.stop()
-        await self._flush_motion()
         self._last_motion = None
+        if isinstance(event, events.MouseDown):
+            # Record before yielding to the writer, which can reset the terminal.
+            self._reported_presses[event.button] = self.emulator.mouse_encoding, event
+            self.capture_mouse()
+            interrupted = self._interrupted_press
+            self._interrupted_press = None
+            if interrupted is not None and interrupted[0] is not None:
+                previous, button = interrupted
+                if report == previous:
+                    return
+                report = self._cancel_report(button) + report
         await self._send(report)
-        return True
 
     async def on_mouse_down(self, event: events.MouseDown) -> None:
-        if await self._report_button(PointerAction.PRESS, event):
-            # The program is owed the rest of the gesture, wherever the pointer goes meanwhile.
-            self.capture_mouse()
+        await self._report_button(event)
 
     async def on_mouse_up(self, event: events.MouseUp) -> None:
-        await self._report_button(PointerAction.RELEASE, event)
-        if self.app.mouse_captured is self:
+        if event.button in self._reported_presses:
+            await self._report_button(event)
+            self._reported_presses.pop(event.button, None)
+        if not self._reported_presses:
             self.release_mouse()
 
+    async def on_mouse_release(self, event: events.MouseRelease) -> None:
+        """Finish drags outside the panel without clicking inside it on capture loss."""
+        if self.app.mouse_captured is self or not self._reported_presses:
+            return
+        # Opening a dialog releases capture without an AppBlur.
+        if not self.screen.is_active and not self._restore_child_focus:
+            await self.report_app_focus(False)
+        await self._flush_motion()
+        self._last_motion = None
+        while self._reported_presses:
+            _, (encoding, press) = self._reported_presses.popitem()
+            if encoding is not self.emulator.mouse_encoding:
+                continue
+            if self._restore_child_focus:
+                # Clamping a cancelled drag to the edge can click a button there.
+                # Suppress hover in case a multiplexer consumes the off-grid release.
+                self._interrupted_press = None, press.button
+                await self._send(self._cancel_report(press.button))
+            elif self.emulator.mouse_tracking is vt.MouseTracking.MOTION and (
+                previous := self._pointer_report(PointerAction.PRESS, press)
+            ):
+                self._interrupted_press = previous, press.button
+            elif event.mouse_position not in self.content_region:
+                if report := self._pointer_report(PointerAction.RELEASE, press, position=event.mouse_position):
+                    await self._send(report)
+
     def on_mouse_move(self, event: events.MouseMove) -> None:
+        # Wait for a fresh press after an interrupted drag.
+        if self._interrupted_press is not None or (event.button and event.button not in self._reported_presses):
+            return
         if (report := self._pointer_report(PointerAction.MOVE, event)) is None:
             return
         event.prevent_default()
@@ -600,25 +686,23 @@ class Terminal(ScrollView, can_focus=True):
             # Still in the same cell: a terminal reports motion between cells, not within one.
             return
         self._last_motion = report
-        self._pending_motion = _QueuedMotion(report, self._mouse_protocol())
+        self._pending_motion = report
         if self._motion_timer is None:
             self._motion_timer = self.set_timer(_MOTION_REPORT_INTERVAL, self._flush_motion)
 
-    def _mouse_protocol(self) -> _MouseProtocol:
-        return self.emulator.mouse_tracking, self.emulator.mouse_encoding
+    def _drop_pointer_reports(self) -> None:
+        self._drop_motion()
+        self._reported_presses.clear()
+        self._interrupted_press = None
+        self._restore_child_focus = False
+        self._last_motion = None
 
     async def _flush_motion(self) -> None:
         """Send the latest motion. Only the latest: a program redrawing per report cannot keep up with more."""
         motion = self._pending_motion
         self._drop_motion()
-        if motion is None:
-            return
-        if motion.protocol == self._mouse_protocol():
-            await self._send(motion.report)
-        else:
-            # The program stopped tracking, or left, while this waited. Whatever reads its input now
-            # would take the report for something typed.
-            self._last_motion = None
+        if motion is not None:
+            await self._send(motion)
 
     def _drop_motion(self) -> None:
         """Forget the motion waiting to be sent."""

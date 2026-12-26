@@ -19,11 +19,13 @@ import logging
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from itertools import groupby
+from itertools import groupby, pairwise
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation.models.turns import opens_turn
 from chrys.foundation.reasoning_origin import replays_to
 from chrys.kernel.compaction import (
+    APPENDED_INSTRUCTION_KEY,
     GROUP_ANNOTATION_KEY,
     GROUP_HAS_REASONING_KEY,
     GROUP_KIND_KEY,
@@ -61,6 +63,8 @@ from .history import (
 from .hosted import coalesce_pending_results
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from chrys.foundation.reasoning_origin import ReasoningOrigin
     from chrys.kernel import Content, Message
     from chrys.kernel.exchanges import PairingKey
@@ -150,6 +154,8 @@ def encode_input(
         [ReplayPlan(group) for group in groups] if service_side else plan_groups(groups, variant=variant, origin=origin)
     )
     items: list[dict[str, Any]] = []
+    pad_trailing = variant.pad_trailing_reasoning and not service_side
+    user_starts: list[int] = []
     for _, batch_iter in groupby(plans, key=_batch_key):
         batch = list(batch_iter)
         batch_items = [
@@ -166,44 +172,40 @@ def encode_input(
                 degradations=degradations,
             )
         ]
-        items.extend(answer_apply_patch_calls(coalesce_pending_results(batch_items)))
+        encoded = answer_apply_patch_calls(coalesce_pending_results(batch_items))
+        # User messages form standalone batches. Record only emitted inputs,
+        # while we can still distinguish a new turn from mid-turn guidance.
+        first = batch[0].group.messages[0]
+        if pad_trailing and first.role == "user":
+            for index, item in enumerate(encoded, start=len(items)):
+                if item.get("type") != "message" or item.get("role") != "user":
+                    continue
+                if opens_turn(first) and not first.additional_properties.get(APPENDED_INSTRUCTION_KEY):
+                    user_starts.clear()
+                user_starts.append(index)
+        items.extend(encoded)
         if isinstance(messages, ContextMessages) and batch_items:
             # Neutral slots do not change which user input governs native reasoning replay.
             items.extend(messages.slots.get(id(batch[-1].group.messages[-1]), ()))
-    if variant.pad_trailing_reasoning and not service_side:
-        items = _pad_trailing_reasoning(items, request_has_tools=request_has_tools)
+    if user_starts:
+        # Replay each input in the live turn with its original step boundaries.
+        # Later guidance must neither remove earlier padding nor introduce it.
+        user_starts.append(len(items))
+        padded = []
+        for start, end in pairwise(user_starts):
+            padded.extend(_pad_reasoning_segment(items[start:end], request_has_tools=request_has_tools))
+        items[user_starts[0] :] = padded
     return items
 
 
-def _pad_trailing_reasoning(items: list[dict[str, Any]], *, request_has_tools: bool) -> list[dict[str, Any]]:
-    """Ensure every trailing-turn assistant step begins with a non-empty ``reasoning_text``.
+def _pad_reasoning_segment(items: list[dict[str, Any]], *, request_has_tools: bool) -> Iterator[dict[str, Any]]:
+    """DeepSeek requires non-empty reasoning for each assistant step after a user input with tools."""
+    if not request_has_tools and not any(_is_tool_wire_item(item) for item in items):
+        yield from items
+        return
 
-    DeepSeek's Responses endpoint in thinking mode rejects any assistant step
-    after the last user message that lacks non-empty ``reasoning_text`` when
-    tools are in play (HTTP 400), including empty strings ``""``. Only the
-    trailing turn's wire items are padded so earlier completed turns are not
-    altered; ``*_output`` items mark step boundaries.
-    """
-    last_user_idx = next(
-        (
-            index
-            for index in range(len(items) - 1, -1, -1)
-            if items[index].get("type") == "message" and items[index].get("role") == "user"
-        ),
-        None,
-    )
-    if last_user_idx is None:
-        return items
-    trailing = items[last_user_idx + 1 :]
-    if not trailing:
-        return items
-    if not request_has_tools and not any(_is_tool_wire_item(item) for item in trailing):
-        return items
-
-    padded_trailing: list[dict[str, Any]] = []
-    inserted = False
     step_has_reasoning = False
-    for item in trailing:
+    for item in items:
         item_type = item.get("type")
         if item_type == "reasoning":
             if _has_non_empty_reasoning_text(item):
@@ -211,13 +213,9 @@ def _pad_trailing_reasoning(items: list[dict[str, Any]], *, request_has_tools: b
         elif isinstance(item_type, str) and item_type.endswith("_output"):
             step_has_reasoning = False
         elif _is_assistant_step_item(item) and not step_has_reasoning:
-            padded_trailing.append({"type": "reasoning", "content": [{"type": "reasoning_text", "text": " "}]})
+            yield {"type": "reasoning", "content": [{"type": "reasoning_text", "text": " "}]}
             step_has_reasoning = True
-            inserted = True
-        padded_trailing.append(item)
-    if not inserted:
-        return items
-    return [*items[: last_user_idx + 1], *padded_trailing]
+        yield item
 
 
 def _has_non_empty_reasoning_text(item: Mapping[str, Any]) -> bool:

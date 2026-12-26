@@ -76,7 +76,9 @@ class _Harness:
             max_output_tokens=4_096,
         )
         loaded = SimpleNamespace(
-            bindings=SimpleNamespace(backend=SimpleNamespace(active_handle=None)), loop_recorder=LoopRecorder()
+            plugin_admission=None,
+            bindings=SimpleNamespace(backend=SimpleNamespace(active_handle=None)),
+            loop_recorder=LoopRecorder(),
         )
         current = SimpleNamespace(manifest=SimpleNamespace(active_profile=profile), loaded=loaded)
         current.require_loaded = lambda: loaded

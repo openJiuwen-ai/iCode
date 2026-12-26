@@ -425,7 +425,10 @@ def exit_probe() -> None:
     def held(before: str, after: str):
         started.set()
         if sys.argv[1] != "actual-diff":
-            never_release.wait(5 if sys.argv[1] == "default-executor" else 30)
+            # In the daemon probe the count cannot complete. Any join,
+            # including one at interpreter shutdown, will trip the parent
+            # subprocess deadline regardless of scheduling speed.
+            never_release.wait(5 if sys.argv[1] == "default-executor" else None)
         try:
             return original(before, after)
         finally:
@@ -515,7 +518,7 @@ def test_exit_does_not_join_a_running_count(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     measurements = json.loads(result.stdout.strip().splitlines()[-1])
     elapsed = exited - measurements["exit_started"]
-    assert elapsed < 3, (elapsed, result.stdout, result.stderr)
+    assert measurements["count_finished_at_app_close"] == 0
     assert measurements["count_finished_at_loop_close"] == 0
     (tmp_path / "exit-measurements.json").write_text(
         json.dumps(measurements | {"process_exited": exited, "exit_seconds": elapsed}), encoding="utf-8"

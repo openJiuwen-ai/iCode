@@ -17,6 +17,7 @@ import httpx
 import pytest
 
 from chrys.foundation.events.types import Error, InvocationMessage
+from chrys.foundation.util.chrys_headers import MODEL_ID_HEADER
 from chrys.service.profiles.models.schema import API_STYLE_RESPONSES
 from tests.service.llm._responses_wire import RESPONSE_ID, Script, blocking, call_item, mcp_item, paths
 from tests.support.mock_provider_turns import ProviderTurn, mock_provider_profile, run_mock_provider_turn
@@ -74,6 +75,24 @@ async def test_a_stream_cut_after_its_response_started_is_resumed_by_polling_it(
 
     assert paths(turn.requests) == [_CREATE, _POLL]
     assert [retry.scope for retry in turn.retries] == ["run"]
+    assert _answered(turn) == "Sunny."
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["background", "interrupted-stream"])
+async def test_response_retrieval_uses_the_same_gateway_route_as_creation(
+    agent_engine: Any, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    profile = mock_provider_profile(
+        "openai",
+        stream=stream,
+        api_style=API_STYLE_RESPONSES,
+        chat_options='{"store": true, "background": true, "extra_body": {"model": "gateway-中文"}}',
+    )
+    pending = Script().started().reply() if stream else blocking(status="queued")
+    turn = await run_mock_provider_turn(agent_engine, monkeypatch, profile, _answers(pending, _answer(stream=stream)))
+
+    assert paths(turn.requests) == [_CREATE, _POLL]
+    assert all(r.headers.get_list(MODEL_ID_HEADER) == ["gateway-%E4%B8%AD%E6%96%87"] for r in turn.requests)
     assert _answered(turn) == "Sunny."
 
 

@@ -416,6 +416,7 @@ async def test_workflow_judge_uses_run_strategy_and_shares_matching_profiles(tmp
     from chrys.foundation.models.workflow_session import WorkspaceSnapshot
     from chrys.orchestration.workflows.session import WorkflowSessionOwner
     from chrys.service.profiles.models.registry import ModelProfileRegistry
+    from chrys.service.profiles.models.schema import BoundModelProfile
     from chrys.service.session.persistence import SessionPersistence
 
     registry = ModelProfileRegistry()
@@ -441,5 +442,15 @@ async def test_workflow_judge_uses_run_strategy_and_shares_matching_profiles(tmp
         assert owner.judge_for(node) is second
         assert first is second
         assert first._auto_review == auto_review
+
+        plugin = BoundModelProfile(
+            id="acme/check:model/test@origin", name="acme/check:model/test", model_id="test", binding="test", key_env=""
+        )
+        registry.managed[plugin.id] = plugin
+        owner._prepare_agents(replace(settings, approval_judge_model_profile=plugin.id), registry)
+        assert owner.judge_for(node) is None
+        owner._prepare_agents(replace(settings, model_profile=plugin.id, approval_judge_model_profile=""), registry)
+        assert owner.judge_for(None) is None
+        assert owner.judge_for(node).profile == node
     finally:
         await owner.close()

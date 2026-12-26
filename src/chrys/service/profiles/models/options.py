@@ -67,6 +67,8 @@ PROTECTED_TOP_LEVEL_CHAT_OPTION_KEYS = frozenset(
         "previous_response_id",
         "conversation",
         "continuation_token",
+        "truncation",
+        "context_management",
     }
 )
 PROTECTED_EXTRA_BODY_CHAT_OPTION_KEYS = frozenset(

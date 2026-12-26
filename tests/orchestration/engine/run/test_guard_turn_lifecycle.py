@@ -123,7 +123,16 @@ async def test_workflow_owns_adapter_until_its_attempt_chain_finishes(monkeypatc
     if retry:
         responses.append(MockResponse(text="never", delay=3600))
     responses.append(MockResponse(text="reviewed"))
-    client = MockChatClient(responses=responses)
+    during_resume: list[list[str]] = []
+
+    class _ObservingClient(MockChatClient):
+        def _inner_get_response(self, *, messages, stream, options, **kwargs):
+            if retry and self._call_index == 2:
+                active = next(calls for calls in owners if "tool" in calls.events)
+                during_resume.append(list(active.events))
+            return super()._inner_get_response(messages=messages, stream=stream, options=options, **kwargs)
+
+    client = _ObservingClient(responses=responses)
     patch_runtime(monkeypatch, [MockChatClient(responses=[]), client], builtin_tools=True)
     write_workflow(project, "review", _workflow(max_attempts=2, timeout=_NODE_TIMEOUT))
     host = make_host(tmp_path, project=project, profiles=[make_profile(builtins=["filesystem.read"])])
@@ -136,6 +145,7 @@ async def test_workflow_owns_adapter_until_its_attempt_chain_finishes(monkeypatc
             assert not task.done()
             owner = next(calls for calls in owners if "tool" in calls.events)
             before_retry = list(owner.events)
+            assert "end_turn" not in before_retry
             assert "close" not in before_retry
             expire.set()
         result, _stream = await task
@@ -145,9 +155,16 @@ async def test_workflow_owns_adapter_until_its_attempt_chain_finishes(monkeypatc
         assert len(tool_owners) == 1
         owner = tool_owners[0]
         assert owner.events.count("tool") == 1, "resume must not replay the completed file operation"
-        assert owner.events[-1] == "close", "workflow must release adapter before returning completion"
+        assert owner.events[-2:] == ["end_turn", "close"], (
+            "workflow completion must end temporary grants once, then release the adapter"
+        )
         if retry:
-            assert owner.events == [*before_retry, "close"], "continuation must not reset grants mid-invocation"
+            assert during_resume == [before_retry], "continuation must keep grants intact while resuming"
+            assert owner.events == [*before_retry, "end_turn", "close"], (
+                "workflow node must end turn once on final completion, followed by close"
+            )
+        else:
+            assert owner.events == ["tool", "end_turn", "close"]
     finally:
         if task is not None and not task.done():
             task.cancel()

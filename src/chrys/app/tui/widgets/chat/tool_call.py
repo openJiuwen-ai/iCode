@@ -155,6 +155,7 @@ _TOOL_ACTIVITY_RUNNING = msg("tui.tool_card.group.activity.running", fallback="R
 _TOOL_ACTIVITY_SHELL = msg("tui.tool_card.group.activity.shell", fallback="Running shell command")
 _TOOL_ACTIVITY_READING = msg("tui.tool_card.group.activity.reading", fallback="Reading {path}")
 _TOOL_ACTIVITY_WRITING = msg("tui.tool_card.group.activity.writing", fallback="Writing {path}")
+_TOOL_ACTIVITY_DELETING = msg("tui.tool_card.group.activity.deleting", fallback="Deleting {path}")
 _TOOL_ACTIVITY_EDITING = msg("tui.tool_card.group.activity.editing", fallback="Editing {path}")
 _TOOL_ACTIVITY_SEARCHING = msg("tui.tool_card.group.activity.searching", fallback="Searching for {pattern}")
 _TOOL_ACTIVITY_FINDING = msg("tui.tool_card.group.activity.finding", fallback="Finding {pattern}")
@@ -376,6 +377,8 @@ def _tool_activity_reference(tool_name: str, tool_kind: str, args: dict[str, Any
     if tool_kind == KIND_FILESYSTEM_READ and (path := _activity_arg(args, "path", path=True)):
         return _TOOL_ACTIVITY_READING.bind(path=path)
     if tool_kind == KIND_FILESYSTEM_WRITE and (path := _activity_arg(args, "path", path=True)):
+        if tool_name == "delete_session_tmp":
+            return _TOOL_ACTIVITY_DELETING.bind(path=path)
         reference = _TOOL_ACTIVITY_EDITING if tool_name == "edit_file" else _TOOL_ACTIVITY_WRITING
         return reference.bind(path=path)
     if tool_kind == KIND_SEARCH and (pattern := _activity_arg(args, "pattern")):
@@ -2302,7 +2305,13 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
         """How many calls of each kind this group made, not counting its sub-agents' own, and how they ended."""
         records = [record for record in self._tool_records.values() if record is not None]
         return ToolTally.of(
-            ((tool_category(record.tool_kind, record.hosted_family), _record_outcome(record)) for record in records),
+            (
+                (
+                    tool_category(record.tool_kind, record.hosted_family, tool_name=record.tool_name),
+                    _record_outcome(record),
+                )
+                for record in records
+            ),
             slept_ms=sum(map(_slept_ms, records)),
         )
 

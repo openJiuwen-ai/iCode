@@ -289,6 +289,20 @@ async def test_vim_normal_mode_rests_at_the_start_of_a_field_at_line_end(keys: t
 
 
 @pytest.mark.asyncio
+async def test_vim_line_end_field_unit_edge_returns_a_location() -> None:
+    app = _App()
+    async with app.run_test() as pilot:
+        editor = await _open(app, pilot, ChatDraft("ab field-one", fields=((3, 12),)), mode=EditorMode.VIM)
+
+        edge = editor._unit_edge((0, 3), forward=False)
+        assert edge == (0, 3)
+        assert Selection.cursor(edge) == Selection.cursor((0, 3))
+
+        await pilot.press("dollar_sign")
+        assert editor.selection.start == editor.selection.end == (0, 3)
+
+
+@pytest.mark.asyncio
 async def test_vim_tilde_on_a_field_preserves_it_through_undo_and_redo() -> None:
     app = _App()
     async with app.run_test() as pilot:

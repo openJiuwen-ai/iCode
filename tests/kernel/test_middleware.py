@@ -624,8 +624,11 @@ class TestOwnChatLayer:
         injected = _user_message("wire-only")
         observed: list[list[Message]] = []
 
+        final: list[list[Message]] = []
+
         class _AppendAndRetry(ChatMiddleware):
             async def process(self, context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
+                context.observe_final_messages(lambda messages: final.append(list(messages)))
                 context.messages = [*context.messages, injected]
                 await call_next()
                 await call_next()
@@ -640,7 +643,7 @@ class TestOwnChatLayer:
 
         assert len(observed) == 2
         assert all(messages == [original, injected] for messages in observed)
-        assert inner.wire_messages == observed
+        assert inner.wire_messages == observed == final
         assert all("request_message_observer" not in extra for extra in inner.wire_extra)
 
     async def test_whole_list_rebind_reaches_wire_only_for_that_call(self) -> None:

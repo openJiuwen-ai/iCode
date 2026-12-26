@@ -324,6 +324,7 @@ def test_apply_all_isolates_runtime_patch_failures(
         textual_removed_screen_callbacks,
         textual_selection_extract,
         textual_strip_cycles,
+        textual_stylesheet,
         textual_tab_selection,
         textual_timer_skip,
         textual_utf8_decoder,
@@ -358,6 +359,7 @@ def test_apply_all_isolates_runtime_patch_failures(
     monkeypatch.setattr(textual_reflow_reuse, "apply_runtime_patch", lambda: calls.append("reflow_reuse"))
     monkeypatch.setattr(textual_box_model_children, "apply_runtime_patch", lambda: calls.append("box_model_children"))
     monkeypatch.setattr(textual_strip_cycles, "apply_runtime_patch", lambda: calls.append("strip_cycles"))
+    monkeypatch.setattr(textual_stylesheet, "apply_runtime_patch", lambda: calls.append("stylesheet"))
     monkeypatch.setattr(textual_lru_acyclic, "apply_runtime_patch", lambda: calls.append("lru_acyclic"))
     monkeypatch.setattr(textual_node_diet, "apply_runtime_patch", lambda: calls.append("node_diet"))
     monkeypatch.setattr(textual_option_list, "apply_runtime_patch", lambda: calls.append("option_list"))
@@ -394,6 +396,7 @@ def test_apply_all_isolates_runtime_patch_failures(
         "reflow_reuse",
         "box_model_children",
         "strip_cycles",
+        "stylesheet",
         "lru_acyclic",
         "node_diet",
         "option_list",

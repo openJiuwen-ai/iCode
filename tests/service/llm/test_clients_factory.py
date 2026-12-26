@@ -216,16 +216,29 @@ async def test_create_client_rejects_outer_space_provider_fallback_key(monkeypat
     assert "sk-fallback" not in message
 
 
-async def test_create_client_rejects_non_ascii_model_id() -> None:
+async def test_create_client_rejects_model_id_with_a_control_character() -> None:
     with pytest.raises(ValueError) as info:
-        await create_client(_profile(provider="openai", api_key="sk-ok", model_id="gpt▼4o"))
+        await create_client(_profile(provider="openai", api_key="sk-ok", model_id="gpt▼\x004o"))
 
     message = str(info.value)
     assert "Model ID" in message
-    assert "U+25BC" in message
+    assert "U+0000" in message
     # Reported once under its own field name, not again as the
     # Chrys-Model-Id header value.
     assert MODEL_ID_HEADER not in message
+
+
+async def test_create_client_accepts_a_non_ascii_model_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A gateway's non-ASCII model name rides the body verbatim and the header encoded."""
+    _patch_sdks(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-ok")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    client = await create_client(_profile(provider="openai", model_id="opus55-中文-012"))
+    raw_client = client.inner.inner
+
+    assert raw_client.model == "opus55-中文-012"
+    assert raw_client.sdk_client.kwargs["default_headers"][MODEL_ID_HEADER] == "opus55-%E4%B8%AD%E6%96%87-012"
 
 
 async def test_create_client_rejects_empty_model_id() -> None:
@@ -496,6 +509,49 @@ async def test_openai_async_client_passes_empty_key_when_profile_and_env_missing
     )
 
     await _assert_empty_api_key_provider(client.kwargs["api_key"])
+
+
+@pytest.mark.parametrize(
+    ("key", "defaults", "extra", "expected"),
+    [
+        ("", None, {}, []),
+        ("", {"Authorization": "Custom static"}, {}, ["Custom static"]),
+        ("", None, {"authorization": "Custom request"}, ["Custom request"]),
+        ("sk-profile", None, {}, ["Bearer sk-profile"]),
+    ],
+)
+async def test_openai_authorization_on_the_wire(
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    defaults: dict[str, str] | None,
+    extra: dict[str, str],
+    expected: list[str],
+) -> None:
+    import httpx
+
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_CUSTOM_HEADERS", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-provider")
+    sent: list[list[str]] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers.get_list("Authorization"))
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(record)) as http:
+        client = _build_openai_sdk_client(
+            api_key=key,
+            api_key_env="DEEPSEEK_API_KEY",
+            base_url="http://127.0.0.1:8090/v1",
+            timeout=1.0,
+            max_retries=0,
+            default_headers=defaults,
+            http_client=http,
+        )
+        await client.chat.completions.create(model="m", messages=[], extra_headers=extra)
+        await client.responses.create(model="m", input="hi", extra_headers=extra)
+
+    assert sent == [expected, expected]
 
 
 def test_openai_async_client_omits_base_url_when_neither_set(monkeypatch: pytest.MonkeyPatch) -> None:

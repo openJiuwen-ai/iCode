@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import create_autospec
 
@@ -22,6 +23,7 @@ from chrys.foundation.events.types import (
     SessionReady,
     UserMessage,
 )
+from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import Workspace
 from chrys.orchestration.engine import assembly as assembly_module
 from chrys.orchestration.engine import loader as loader_module
@@ -31,7 +33,11 @@ from chrys.orchestration.engine.workspaces import MembershipWrite
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.mcp.cache import MCPConnectionCache
 from chrys.service.mutations.coordination import MutationCoordinator
+from chrys.service.plugins.runtime import Catalog
+from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import AgentProfile, CompactionConfig, ToolsConfig
+from chrys.service.profiles.models.registry import ModelProfileRegistry
+from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.workspaces.registry import WorkspaceRegistry
 from tests.orchestration.engine.build.test_lifecycle_close import _fresh_approval, _make_build_result
 from tests.support.components import plan_workspace
@@ -56,6 +62,54 @@ def _profile(name: str = "Code") -> AgentProfile:
         tools=ToolsConfig(builtins=[]),
         compaction=CompactionConfig(enabled=False),
     )
+
+
+async def test_loader_swaps_only_public_plugin_profiles_at_install(monkeypatch, agent_engine) -> None:
+    bus = EventBus()
+    agents, models = AgentProfileRegistry(), ModelProfileRegistry()
+    monkeypatch.setattr(
+        assembly_module,
+        "build_agent",
+        create_autospec(assembly_module.build_agent, return_value=_candidate_result(bus)),
+    )
+    engine = agent_engine(bus, settings=Settings(), agent_registry=agents, model_registry=models)
+    reviewer = _profile("acme/review:agent/reviewer")
+    model = ModelProfile(id="acme/review:model/review", name="Review")
+    catalog = Catalog(
+        agents={reviewer.name: reviewer}, models={model.id: model}, private_agents={"helper": _profile("helper")}
+    )
+    engine.session.surface = SessionSurface.TUI
+    monkeypatch.setattr(
+        "chrys.service.plugins.runtime.read_catalog", lambda cwd, *, required=False, files=None: catalog
+    )
+    previous = replace(reviewer, instructions="Old instructions")
+    candidate = await build_workspace_candidate(engine, previous)
+    assert not agents.managed and not models.managed
+    replaced = engine.loader.install(candidate)
+    assert engine.session.agent_profile is reviewer
+    assert agents.managed == {reviewer.name: reviewer}
+    assert models.managed == {model.id: model}
+    await engine.loader.release(replaced)
+
+
+async def test_plugin_only_hooks_use_session_services(monkeypatch, agent_engine, tmp_path) -> None:
+    from chrys.service.hooks.manager import HookManager
+    from chrys.service.hooks.schema import HooksFile
+
+    bus = EventBus()
+    manager = HookManager(file=HooksFile(), hooks_dir=tmp_path)
+    monkeypatch.setattr(
+        assembly_module,
+        "build_agent",
+        create_autospec(assembly_module.build_agent, return_value=_candidate_result(bus)),
+    )
+    monkeypatch.setattr("chrys.service.plugins.managed_hooks.merge_managed_hooks", lambda *args, **kwargs: manager)
+    engine = agent_engine(bus, settings=Settings(), surface=SessionSurface.TUI)
+    candidate = await build_workspace_candidate(engine, _profile())
+    assert candidate.staged.hook_manager is manager
+    assert manager.confirmations is not None and manager.confirmations is engine.loader._hook_confirmations
+    assert manager.on_change and manager.trajectory_context_provider
+    await engine.loader.release(engine.loader.install(candidate))
 
 
 async def test_loader_build_install_release_handoff_preserves_live_until_install(monkeypatch, agent_engine) -> None:

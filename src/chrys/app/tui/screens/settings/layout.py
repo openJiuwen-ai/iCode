@@ -32,6 +32,7 @@ _SECTION_INPUT = msg("tui.settings.section.input", fallback="Input")
 _SECTION_UPDATES = msg("tui.settings.section.updates", fallback="Updates")
 _SECTION_SESSION_TITLES = msg("tui.settings.section.session_titles", fallback="Titles")
 _SECTION_AGENT = msg("tui.settings.section.agent", fallback="Agent")
+_SECTION_MEMORY = msg("tui.settings.section.memory", fallback="Memory")
 _SECTION_MODEL_ROLES = msg("tui.settings.section.model_roles", fallback="Model roles")
 _SECTION_LLM = msg("tui.settings.section.llm", fallback="LLM")
 _SECTION_APPROVAL = msg("tui.settings.section.approval", fallback="Approval")
@@ -84,6 +85,10 @@ _HINT_SESSION_TITLE_AUTO = msg(
 _HINT_AGENT_DEFAULT_PROFILE = msg(
     "tui.settings.hint.agent.default_profile",
     fallback="Agent started by default at the next launch.",
+)
+_HINT_MEMORY_ENABLED = msg(
+    "tui.settings.hint.memory.enabled",
+    fallback="Off by default. Lets the agent remember your preferences and project notes across sessions.",
 )
 _HINT_MODEL_ROLE_SESSION_TITLE = msg(
     "tui.settings.hint.model.role.session_title",
@@ -384,6 +389,10 @@ TABS: tuple[SettingsTab, ...] = (
                 ),
             ),
             SettingsSection(
+                _SECTION_MEMORY,
+                (SettingRowSpec("memory.enabled", hint=_HINT_MEMORY_ENABLED),),
+            ),
+            SettingsSection(
                 _SECTION_MODEL_ROLES,
                 (
                     SettingRowSpec(
@@ -426,7 +435,6 @@ TABS: tuple[SettingsTab, ...] = (
                     SettingRowSpec("approval.default_mode", hint=_HINT_APPROVAL_DEFAULT_MODE),
                     SettingRowSpec("approval.allow_git_writes", hint=_HINT_APPROVAL_ALLOW_GIT_WRITES),
                     SettingRowSpec("approval.auto_review", hint=_HINT_APPROVAL_AUTO_REVIEW),
-                    SettingRowSpec("approval.baseline_learning_interval_replies"),
                     SettingRowSpec("approval.timeout_seconds", hint=_HINT_APPROVAL_TIMEOUT_SECONDS),
                     SettingRowSpec("ui.approval.defer_while_judging", hint=_HINT_APPROVAL_DEFER_WHILE_JUDGING),
                 ),
@@ -590,6 +598,7 @@ DEFERRED_KEYS: frozenset[str] = frozenset(
         "context.warn_threshold_pct",
         # Keep the backend/config surface while its product UX is undecided.
         "trajectory.verify_commands",
+        "approval.baseline_learning_interval_replies",
         # Web-tool tuning knobs settable via the user settings file; the panel
         # keeps only the common web controls (modes, results, proxy, search grants).
         "tools.web_search.timeout_seconds",

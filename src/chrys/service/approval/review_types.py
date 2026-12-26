@@ -10,11 +10,20 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, TypedDict, runtime_checkable
 
 from chrys.foundation.models.approval_evidence import ApprovalEvidence
 from chrys.foundation.text.model_json import model_json
 from chrys.kernel import ChatResponse, Message
+
+
+class SessionTmpReview(TypedDict):
+    """Only the host can identify a verified, session-owned file."""
+
+    root: str
+    target: str
+    operation: str
+    sensitive: bool
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -27,6 +36,7 @@ class ApprovalJudgeInput:
     user_message: str
     user_messages: list[str]
     workspace_roots: list[str]
+    session_tmp: SessionTmpReview | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -88,6 +98,7 @@ def build_user_prompt(request: ApprovalJudgeInput) -> str:
     review = {
         "current_time": current_time_fields(),
         "workspace_directories": request.workspace_roots,
+        **({"session_tmp": request.session_tmp} if request.session_tmp else {}),
         "current_turn_user_prompts": request.user_messages,
         "latest_user_prompt": request.user_message,
         "proposed_action": {

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from html import escape
 from typing import TYPE_CHECKING, Any
@@ -18,6 +18,7 @@ from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY, read_ana
 from ._content import Content
 from ._types import Message
 from .compaction import estimate_message_image_tokens, included_messages
+from .context_marks import InputMark, input_marks
 from .exchanges import EmptyIdPolicy, LiveAccessor, NoneIdPolicy, PairingPolicy, iter_exchanges, pair_results
 
 if TYPE_CHECKING:
@@ -120,6 +121,19 @@ class Ledger:
                 for item in data["placements"]
             ),
         )
+
+    @classmethod
+    def withdraw(cls, state: dict[str, Any], extensions: Set[str]) -> None:
+        """Retire stale targets once, preserving placements already in history."""
+        ledger = cls.load(state)
+        targets = tuple(
+            replace(t, version=t.version + 1, text=None, display=None)
+            if t.extension in extensions and t.text is not None
+            else t
+            for t in ledger.targets
+        )
+        if targets != ledger.targets:
+            replace(ledger, targets=targets).save(state)
 
     def matches(self, state: Mapping[str, Any]) -> bool:
         """Check the complete persisted baseline without building a second ledger."""
@@ -264,16 +278,17 @@ def _select(
     count: Callable[[str], int],
     *,
     preview: bool,
-) -> list[Placement]:
+) -> tuple[tuple[Placement, ...], int]:
     """Reserve all required invalidations before spending room on optional replacements."""
     active = {p.target.identity: p for p in visible}
     chosen: dict[Key, Placement] = {}
-    waiting = []
-    required = 0
+    waiting: list[tuple[Target, int]] = []
+    selected_tokens = 0
     reserved = 0
     for target in targets:
         key = target.identity
         old = active.get(key)
+        notice_cost = 0
         if old and old.action == "update":
             if old.target == target:
                 if not preview:
@@ -281,41 +296,46 @@ def _select(
                 continue
             notice = _placement(target, anchor, "withdraw" if target.text is None else "invalidate")
             chosen[key] = notice
-            required += notice.cost(count)
-        if target.text is not None:
-            waiting.append(target)
+            notice_cost = notice.cost(count)
+            selected_tokens += notice_cost
+        if not preview and target.text is not None:
+            waiting.append((target, notice_cost))
     # Only replay and mandatory notices can force a fold. An optional
     # update must never evict native history just to be deferred afterward.
     if preview:
-        return list(chosen.values())
-    if required > min(window.hard_limit, quota):
+        return tuple(chosen.values()), selected_tokens
+    if selected_tokens > min(window.hard_limit, quota):
         raise ValueError("No room to invalidate stale context")
     # Mandatory notices can use the hard limit. Only the incremental cost
     # of replacing one with a full update needs to fit the smaller window.
-    room = window.update_limit - required
-    quota -= required + reserved
-    for target in waiting:
-        key = target.identity
+    for target, notice_cost in waiting:
         full = _placement(target, anchor, "update")
-        delta = full.cost(count) - (chosen[key].cost(count) if key in chosen else 0)
-        charge = delta + _notice_reserve(target, count)
-        if delta <= room and charge <= quota:
-            room -= delta
-            quota -= charge
-            chosen[key] = full
+        updated = selected_tokens - notice_cost + full.cost(count)
+        future_reserve = reserved + _notice_reserve(target, count)
+        if updated <= window.update_limit and updated + future_reserve <= quota:
+            selected_tokens = updated
+            reserved = future_reserve
+            chosen[target.identity] = full
         else:
-            logger.warning("Context update deferred for %s", key)
+            logger.warning("Context update deferred for %s", target.identity)
     if chosen and not anchor:
         raise ValueError("No complete context boundary")
-    return list(chosen.values())
+    return tuple(chosen.values()), selected_tokens
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class RemotePrefix:
-    placements: tuple[Placement, ...] = ()
+    placements: tuple[Placement, ...]
+    placement_tokens: int
     native_tokens: int = 0
     image_tokens: int = 0
     calls: tuple[Content, ...] = ()
+    marks: tuple[InputMark, ...] = ()
+
+    @property
+    def tokens(self) -> int:
+        """Stored window cost shared by preview, compaction and final projection."""
+        return self.native_tokens + self.placement_tokens
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,6 +348,7 @@ class Projection:
     tokens: int
     image_tokens: int
     local_tokens: int  # Only the replay and additions sent on this request.
+    marks: tuple[InputMark, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,6 +357,7 @@ class ContextPlan:
 
     handle: EffectiveConversationHandle
     remote: RemotePrefix
+    baseline_targets: tuple[Target, ...]
     result: Ledger
     count: Callable[[str], int]
     budget: int
@@ -361,7 +383,40 @@ class ContextPlan:
             window=window,
             images=sum(map(estimate_message_image_tokens, messages)),
         )
-        return projection, ends
+        # Only the final projection can describe the prefix confirmed by an answer.
+        return replace(projection, marks=input_marks(messages, self.remote.marks)), ends
+
+    def replay_only(self, messages: Sequence[Message]) -> tuple[Projection, dict[str, Message]]:
+        """Replay an established local prefix on a detached compaction snapshot.
+
+        Never select new targets, invent an anchor on live history, or grant a
+        side call permission to send a placement still awaiting confirmation.
+        """
+        ends = _boundaries(messages, ())
+        local = self._local(ends)
+        if self.handle.is_continuation or any(not p.confirmed for p in local):
+            raise ValueError("Unconfirmed context prefix")
+        active = {p.target.identity: p for p in local}
+        # A fold can hide a retained correction (even one from a partial
+        # response), or restore an older version after it. Only the main
+        # request can append a correction to a stale prefix.
+        latest = {p.target.identity: p.rendered for p in self.result.placements}
+        # A successor staged on this request can wait. One already committed
+        # supersedes the old value even if its placement was deferred for budget.
+        committed = {t.identity: t for t in self.baseline_targets}
+        live = {t.identity: t.version for t in self.result.targets if t.text is not None}
+        for key, placement in active.items():
+            if placement.rendered != latest[key]:
+                raise ValueError("Stale context replay")
+            if placement.action == "update":
+                if committed.get(key) != placement.target:
+                    raise ValueError("Superseded context update")
+                # A version gap can hide a withdrawal followed by reactivation.
+                version = placement.target.version
+                if live.get(key) not in (version, version + 1):
+                    raise ValueError("Context withdrawal pending")
+        cost = sum(p.cost(self.count) for p in local)
+        return Projection(Ledger(placements=local), local, (), cost, 0, cost), ends
 
     def _local(self, anchors: Iterable[str]) -> tuple[Placement, ...]:
         # A restored group may follow a newer placement. Use the actual prefix
@@ -385,21 +440,26 @@ class ContextPlan:
         local = self._local(anchors)
         visible = self.remote.placements + local
         local_cost = sum(p.cost(self.count) for p in local)
-        extension_cost = local_cost + sum(p.cost(self.count) for p in self.remote.placements)
+        extension_cost = self.remote.placement_tokens + local_cost
         window_cost = self.remote.native_tokens + extension_cost
         remaining = max(0, self.budget - extension_cost)
         if window is None:
             limits = ContextWindow(remaining, remaining)
-        else:
-            if window_cost > window.hard_limit:
+        elif window_cost > window.hard_limit:
+            if visible:
                 raise ValueError("Context replay exceeds the remaining model window")
+            # Native history alone can exceed the estimate. Defer optional
+            # updates and leave output clamping to the normal admission path.
+            limits = ContextWindow(0, 0)
+        else:
             limits = ContextWindow(window.hard_limit - window_cost, window.update_limit - window_cost)
-        added = _select(self.result.targets, visible, anchor, limits, remaining, self.count, preview=preview)
-        added_cost = sum(p.cost(self.count) for p in added)
+        added, added_cost = _select(
+            self.result.targets, visible, anchor, limits, remaining, self.count, preview=preview
+        )
         return Projection(
             self.result,
             local,
-            tuple(added),
+            added,
             window_cost + added_cost,
             self.remote.image_tokens + images,
             local_cost + added_cost,

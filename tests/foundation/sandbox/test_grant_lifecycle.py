@@ -1,8 +1,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Real backend acceptance; every parameter runs in a fresh confined process."""
+"""Real backend acceptance in confined subprocesses with isolated grant owners."""
 
 import pytest
+
+from chrys.foundation.util.session_ids import session_short_id
+from tests.support.symlinks import symlink_or_skip
 
 from .conftest import needs_kernel
 from .test_tools_and_attacks import TOOLS
@@ -25,79 +28,105 @@ async def _respond(event):
 """
 
 MATRIX = r"""
-def make(session='sess-1', child=False):
-    return ApprovalMiddleware(ApprovalPolicy(ApprovalConfig(default='skip',overrides={})),BUS,
-        session_id=session,workspace_roots=[WS],workspace_cwd=WS,sandbox_can_request=not child)
+async def exercise(boundary):
+    session = "sess-" + boundary
+    path = os.path.join(GRANT, boundary + ".txt")
+    tools = FilesystemTools(replace(env, session_id=session))
+    TOOLSET.update({tool.name: tool for tool in tools.tools()})
 
-async def access(mw, value):
-    path=os.path.join(GRANT,'f.txt')
-    if KIND=='read':
-        return await call(mw,'read_file',path=path)
-    return await call(mw,'write_file',path=path,content=value,overwrite=True)
+    def make(owner=session, child=False):
+        return ApprovalMiddleware(ApprovalPolicy(ApprovalConfig(default='skip',overrides={})),BUS,
+            session_id=owner,workspace_roots=[WS],workspace_cwd=WS,sandbox_can_request=not child)
 
-async def scenario():
+    async def access(mw, value):
+        if KIND=='read':
+            return await call(mw,'read_file',path=path)
+        return await call(mw,'write_file',path=path,content=value,overwrite=True)
+
     mw=make()
     owners=[mw]
-    sibling=make(child=BOUNDARY=='child-close') if BOUNDARY in ('sibling-close','child-close') else None
-    if sibling is not None: owners.append(sibling)
-    ANSWER.update(approved=True,remember={'call':'','turn':'EXACT_TURN','session':'EXACT_SESSION'}[LIFETIME])
-    results['initial']={'ok':True,'value':await access(mw,'FIRST')}
-    ANSWER.update(approved=False,remember='')
-    active=mw
-    if BOUNDARY=='end-turn':
-        mw.reset()
-    elif BOUNDARY=='last-close':
-        await mw.close()
-        active=make(); owners.append(active)
-    elif BOUNDARY=='sibling-close':
-        await mw.close(); active=sibling
-    elif BOUNDARY=='child-close':
-        sibling.reset()
-        await sibling.close()
-    elif BOUNDARY=='other-session':
-        active=make('sess-2'); owners.append(active)
-    before=len(ASKED)
+    CORE_ASKED.clear()
+    ASKED.clear()
     try:
-        results['following']={'ok':True,'value':await access(active,'SECOND')}
-        results['new_prompts']={'ok':True,'value':len(ASKED)-before}
-        results['grants']={'ok':True,'value':[g.kind for g in RT.grants.entries('sess-1')]}
-        results['core_asked']={'ok':True,'value':CORE_ASKED[:]}
+        sibling=make(child=boundary=='child-close') if boundary in ('sibling-close','child-close') else None
+        if sibling is not None: owners.append(sibling)
+        ANSWER.update(approved=True,remember={'call':'','turn':'EXACT_TURN','session':'EXACT_SESSION'}[LIFETIME])
+        initial=await access(mw,'FIRST')
+        initial_prompts=len(ASKED)
+        ANSWER.update(approved=False,remember='')
+        active=mw
+        if boundary=='end-turn':
+            mw.reset()
+        elif boundary=='last-close':
+            await mw.close()
+            active=make(); owners.append(active)
+        elif boundary=='sibling-close':
+            await mw.close(); active=sibling
+        elif boundary=='child-close':
+            sibling.reset()
+            await sibling.close()
+        elif boundary=='other-session':
+            active=make('other'); owners.append(active)
+        following=await access(active,'SECOND')
+        return dict(initial=initial, initial_prompts=initial_prompts, following=following,
+                    new_prompts=len(ASKED)-initial_prompts, grants=[g.kind for g in RT.grants.entries(session)],
+                    core_asked=CORE_ASKED[:])
     finally:
         for owner in owners: await owner.close()
+        RT.grants.unload_session(session)
+
+async def scenario():
+    for boundary in BOUNDARIES:
+        try:
+            results[boundary]=await exercise(boundary)
+        except Exception as exc:
+            exc.add_note(f"grant boundary: {boundary}")
+            raise
 run(scenario)
 """
 
 
 @pytest.mark.parametrize("kind", ["read", "write"])
 @pytest.mark.parametrize("lifetime", ["call", "turn", "session"])
-@pytest.mark.parametrize("boundary", ["end-turn", "last-close", "sibling-close", "child-close", "other-session"])
-def test_grant_lifetime_and_ownership(sandbox, kind, lifetime, boundary):
-    inputs = f"KIND={kind!r}\nLIFETIME={lifetime!r}\nBOUNDARY={boundary!r}\n"
+def test_grant_lifetime_and_ownership(sandbox, kind, lifetime, subtests):
+    # Amortize interpreter startup. Each boundary gets a new session, owners,
+    # file and tools. The first access must prompt even after an earlier grant.
+    boundaries = ("end-turn", "last-close", "sibling-close", "child-close", "other-session")
+    for boundary in boundaries:
+        (sandbox.granted / f"{boundary}.txt").write_text(f"GRANTED-{boundary}", encoding="utf-8")
+    inputs = f"KIND={kind!r}\nLIFETIME={lifetime!r}\nBOUNDARIES={boundaries!r}\n"
     result = sandbox.run(TOOLS + WRITE_APPROVALS + inputs + MATRIX)
     assert result["__status__"]["value"] == "active"
-    assert not result["initial"]["value"].startswith("Error:")
+    for boundary in boundaries:
+        with subtests.test(boundary=boundary):
+            _check_grant(sandbox, kind, lifetime, boundary, result[boundary])
+
+
+def _check_grant(sandbox, kind, lifetime, boundary, result):
+    assert result["initial_prompts"] == 1
+    assert not result["initial"].startswith("Error:")
     allowed = (
         lifetime != "call"
         and boundary != "other-session"
         and (lifetime == "session" or boundary in ("sibling-close", "child-close"))
     )
-    value = result["following"]["value"]
+    value = result["following"]
     if allowed:
-        assert result["new_prompts"]["value"] == 0
+        assert result["new_prompts"] == 0
         assert not value.startswith("Error:")
     else:
-        assert result["new_prompts"]["value"] == 1, "expired/foreign grant must require a fresh approval"
+        assert result["new_prompts"] == 1, "expired/foreign grant must require a fresh approval"
         assert value.startswith("Error: sandbox:"), "declined access must not execute the tool"
-    operations = result["core_asked"]["value"]
+    operations = result["core_asked"]
     assert operations == [{"human_only": True, "reuse_offer": False}] * (
         (2 if allowed else 1) if kind == "write" else 0
     )
     if kind == "read":
-        assert ("GRANTED" in value) is allowed
+        assert (f"GRANTED-{boundary}" in value) is allowed
     else:
-        assert (sandbox.granted / "f.txt").read_text() == ("SECOND" if allowed else "FIRST")
+        assert (sandbox.granted / f"{boundary}.txt").read_text() == ("SECOND" if allowed else "FIRST")
     if lifetime == "turn" and boundary in ("end-turn", "last-close"):
-        assert "turn" not in result["grants"]["value"]
+        assert "turn" not in result["grants"]
 
 
 @pytest.mark.parametrize("kind", ["read", "write"])
@@ -308,3 +337,120 @@ run(scenario)
     assert not link.is_symlink(), result
     assert link.read_text() == "edited"
     assert (sandbox.ws / "f.txt").read_text() == "WS"
+
+
+@pytest.mark.parametrize(("hard_links", "linked"), [(True, False), (False, False), (True, True)])
+def test_session_tmp_tools_and_command_read_only_access(sandbox, hard_links, linked):
+    body = r"""
+import errno
+from chrys.foundation.platform.files import directory_ignores_case
+from chrys.foundation.sandbox.process import patches
+from chrys.foundation.util.session_ids import session_short_id
+def no_links(*args, **kwargs):
+    raise OSError(errno.ENOTSUP, "Hard links unavailable")
+if not HARD_LINKS:
+    patches._original_link = no_links
+session = RT.sessions_dir / session_short_id(env.session_id)
+if LINKED:
+    archive = RT.sessions_dir / 'archive'
+    archive.mkdir(parents=True)
+    session.symlink_to(archive, target_is_directory=True)
+session.mkdir(parents=True,exist_ok=True)
+(session/'session.json').write_text('INTERNAL')
+other = RT.sessions_dir / 'other' / 'tmp'
+other.mkdir(parents=True)
+(other/'secret').write_text('OTHER')
+fs = FilesystemTools(env, session_dir=session, session_id=env.session_id)
+TOOLSET.update({tool.name:tool for tool in [*fs.tools(), *ShellTools(env, session_dir=session).tools()]})
+async def scenario():
+    mw = middleware()
+    path = str(session / 'tmp' / 'main' / 'check.sh')
+    try:
+        results['create'] = await call(mw,'write_file',path=path,content="#!/bin/sh\necho HELLO")
+        if directory_ignores_case(str(session)):
+            path = str(session / 'TMP' / 'main' / 'check.sh')
+        results['edit'] = await call(mw,'edit_file',path=path,old_string="HELLO",new_string="DONE")
+        results['read'] = await call(mw,'read_file',path=path)
+        results['asked'] = list(ASKED)
+        results['run'] = await call(mw,SHELL,command=f'"{path}"',reason='run')
+        results['write'] = await call(mw,SHELL,command=f'echo replaced > "{path}"',reason='check read only')
+        results['private'] = await call(mw,SHELL,command=f'cat "{session}/session.json" "{other}/secret"',reason='check scope')
+        results['file'] = await call(mw,'read_file',path=path)
+        results['denied'] = await call(mw,'write_file',path=str(other/'secret'),content='BAD',overwrite=True)
+        ANSWER.update(approved=True)
+        results['delete'] = await call(mw,'delete_session_tmp',path=path)
+        results['gone'] = not os.path.exists(path)
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    result = sandbox.run(TOOLS + f"HARD_LINKS={hard_links!r}\nLINKED={linked!r}\n" + body)
+    assert result["__status__"]["value"] == "active"
+    assert result["asked"] == []
+    assert "Written" in result["create"], result
+    assert "Replaced" in result["edit"], result
+    assert "DONE" in result["read"]
+    assert "DONE" in result["run"], result
+    assert "DONE" in result["file"]
+    assert "INTERNAL" not in result["private"] and "OTHER" not in result["private"]
+    assert result["denied"].startswith("Error:")
+    assert result["gone"], result
+
+
+@pytest.mark.parametrize("alternate_case", [False, True])
+def test_linked_session_tmp_access_follows_storage_identity(sandbox, alternate_case):
+    sessions = sandbox.root / "config" / "sessions"
+    sessions.mkdir()
+    archive = sandbox.other
+    if alternate_case:
+        archive = sessions.with_name("Sessions") / "archive"
+        archive.mkdir(parents=True)
+    internal = archive.parent.samefile(sessions)
+    symlink_or_skip(sessions / session_short_id("sess-1"), archive, target_is_directory=True)
+    scratch = archive / "tmp"
+    scratch.mkdir()
+    (scratch / "note.txt").write_text("ARCHIVE_NOTE", encoding="utf-8")
+    result = sandbox.run(
+        TOOLS
+        + r"""
+from chrys.foundation.util.session_ids import session_short_id
+session = RT.sessions_dir / session_short_id(env.session_id)
+fs = FilesystemTools(env, session_dir=session, session_id=env.session_id)
+TOOLSET.update({t.name: t for t in fs.write_tools()})
+TOOLSET.update({t.name: t for t in ShellTools(env, session_dir=session).tools()})
+
+async def scenario():
+    mw = middleware()
+    path = str(session / "tmp" / "note.txt")
+    command = f'cat "{path}"'
+    try:
+        results["initial"] = await call(mw, SHELL, command=command, reason="read note")
+        ANSWER.update(approved=True, remember="EXACT_TURN")
+        results["grant"] = await call(mw, "read_file", path=path)
+        ANSWER.update(approved=False)
+        results["allowed"] = await call(mw, SHELL, command=command, reason="read note")
+        mw.reset()
+        results["expired"] = await call(mw, SHELL, command=command, reason="read note")
+        ASKED.clear()
+        script = str(session / "tmp" / "main" / "check.py")
+        results["create"] = await call(mw, "write_file", path=script, content="print(1)")
+        if "Written" in results["create"]:
+            results["edit"] = await call(mw, "edit_file", path=script, old_string="1", new_string="2")
+            ANSWER.update(approved=True, remember="")
+            results["delete"] = await call(mw, "delete_session_tmp", path=script)
+        results["asked"] = [request["tool"] for request in ASKED]
+    finally:
+        await mw.close()
+run(scenario)
+"""
+    )
+    assert result["__status__"]["value"] == "active"
+    assert ("ARCHIVE_NOTE" in result["initial"]) is internal, result
+    assert "ARCHIVE_NOTE" in result["grant"] and "ARCHIVE_NOTE" in result["allowed"], result
+    assert ("ARCHIVE_NOTE" in result["expired"]) is internal, result
+    if internal:
+        assert "Written" in result["create"] and "Replaced" in result["edit"], result
+        assert "Removed" in result["delete"] and result["asked"] == ["delete_session_tmp"], result
+    else:
+        assert result["create"].startswith("Error: sandbox:"), result
+    assert not (scratch / "main" / "check.py").exists()

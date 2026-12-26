@@ -423,17 +423,17 @@ async def test_input_rows_commit_through_the_field_coercer(
             assert field.value == displayed, typed
 
 
-async def test_baseline_interval_input_commits_to_the_live_writer() -> None:
-    ports = StubPorts()
+async def test_safety_edits_leave_the_configured_learning_interval_alone() -> None:
+    ports = StubPorts(Settings(approval_baseline_learning_interval_replies=3))
     async with Host().run_test(size=(100, 40)) as pilot:
         dialog = await _open(pilot, ports, initial_tab="safety")
-        row = _rows(dialog)["approval.baseline_learning_interval_replies"]
-        field = row.query_one(Input)
-        for value in (3, 0):
-            field.value = str(value)
-            row.commit_pending()
-            await pilot.pause()
-            assert ports.live[-1] == ("approval.baseline_learning_interval_replies", value)
+        rows = _rows(dialog)
+        assert "approval.baseline_learning_interval_replies" not in rows
+        rows["approval.timeout_seconds"].query_one(Input).value = "60"
+        await pilot.press("escape")
+        assert ports.persisted == [{"approval.timeout_seconds": 60}]
+        assert ports.live == []
+        assert ports.loaded.settings.approval_baseline_learning_interval_replies == 3
 
 
 @pytest.mark.asyncio

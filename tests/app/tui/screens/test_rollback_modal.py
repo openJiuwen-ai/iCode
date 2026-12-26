@@ -1,9 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Integration tests for :class:`RollbackModal` — specifically the
-"revert is gated by (checkbox AND selection)" decision rule introduced
-when we collapsed the two rollback buttons into one + a checkbox.
-"""
+"""Rollback preview, file selection, backup export and confirmation in the TUI."""
 
 from __future__ import annotations
 
@@ -50,6 +47,7 @@ from chrys.service.state.store import JsonFileStateStore
 from tests.support.async_tasks import running_task, wait_for_started
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.tui_app_harness import SessionGenerationEngine
+from tests.support.tui_helpers import click_when_settled
 from tests.support.waiting import wait_for
 
 
@@ -134,22 +132,6 @@ class _ModalHostApp(App):
         self.push_screen(self._modal, _on_dismiss)
 
 
-async def _wait_for_empty_class(container: VerticalGroup, pilot, *, expected: bool) -> None:
-    """Poll until the rollback container's ``empty`` class matches ``expected``.
-
-    The initial loading worker and ``Select.Changed`` both finish the
-    preview before flipping the class. On Windows under xdist load a single
-    ``pilot.pause()`` can return mid-chain, so observe the class state
-    directly.
-    """
-
-    await wait_for(
-        lambda: container.has_class("empty") == expected,
-        pilot=pilot,
-        description=f"rollback container reaches empty={expected!r}",
-    )
-
-
 async def _wait_for_content_ready(modal: RollbackModal, pilot) -> None:
     """Wait for the deferred initial preview to replace its loading shell."""
     # The loader owns this flag. A Pilot barrier also waits for unrelated
@@ -158,6 +140,12 @@ async def _wait_for_content_ready(modal: RollbackModal, pilot) -> None:
         lambda: modal._content_ready,
         description="rollback modal content is ready",
     )
+
+
+def _session_start_preview(tracker: MutationTracker, tmp_path: Path) -> tuple[RollbackModal, _ModalHostApp]:
+    modal = _mk_modal(tracker, tmp_path)
+    modal._selected_turn = 0
+    return modal, _ModalHostApp(modal)
 
 
 def _mk_modal(tracker: MutationTracker, tmp_path: Path) -> RollbackModal:
@@ -276,10 +264,10 @@ async def test_cancelled_preview_keeps_projection_fenced_until_worker_thread_qui
         assert owner == "preview-projection"
         projection_released.set()
 
-    def blocking_build(tracker: MutationTracker, target_turn: int, cwd: str):
+    def blocking_build(tracker: MutationTracker, target_turn: int, cwd: str, augment):
         build_started.set()
         assert release_build.wait(timeout=2)
-        return original_build(tracker, target_turn, cwd)
+        return original_build(tracker, target_turn, cwd, augment)
 
     monkeypatch.setattr(rollback_module, "_build_preview_state", blocking_build)
     modal = RollbackModal(
@@ -762,9 +750,9 @@ async def test_rollback_paints_loading_shell_before_building_content(
         await release_refresh.wait()
         return False
 
-    def tracked_build(tracker: MutationTracker, target_turn: int, cwd: str):
+    def tracked_build(tracker: MutationTracker, target_turn: int, cwd: str, augment):
         build_thread_ids.append(threading.get_ident())
-        return original_build(tracker, target_turn, cwd)
+        return original_build(tracker, target_turn, cwd, augment)
 
     monkeypatch.setattr(rollback_module, "_build_preview_state", tracked_build)
     modal = RollbackModal(
@@ -914,9 +902,7 @@ async def test_turn_change_preview_failure_clears_old_selection_and_disables_rol
 ) -> None:
     """A new target can never be confirmed with the prior target's checked paths."""
     tracker = _make_tracker_with_two_changes(tmp_path)
-    modal = _mk_modal(tracker, tmp_path)
-    modal._selected_turn = 0
-    host = _ModalHostApp(modal)
+    modal, host = _session_start_preview(tracker, tmp_path)
 
     async with host.run_test() as pilot:
         await _wait_for_content_ready(modal, pilot)
@@ -982,7 +968,7 @@ async def test_rollback_default_state_dismisses_with_full_revert(tmp_path: Path)
         cb = host.screen.query_one("#revert-checkbox", Checkbox)
         assert cb.value is True
         assert cb.render().plain.startswith(CHECKED_MARKER)
-        assert "Also restore 2 checked files" in str(cb.label)
+        assert "Also restore 2 files" in str(cb.label)
 
         # Press the single Rollback button.
         host.screen.query_one("#btn-rollback", Button).press()
@@ -1055,7 +1041,7 @@ async def test_rollback_with_all_files_unselected_skips_revert(tmp_path: Path) -
             description="rollback checkbox becomes unchecked",
         )
         assert cb.value is False
-        assert "Also restore 0 checked files" in str(cb.label)
+        assert "Also restore all files" in str(cb.label)
 
         host.screen.query_one("#btn-rollback", Button).press()
         await pilot.pause()
@@ -1089,11 +1075,11 @@ async def test_rollback_label_reflects_partial_selection(tmp_path: Path) -> None
         # Singular form when selected == 1.  The label update rides a
         # SelectionChanged message, so poll rather than pause once.
         await wait_for(
-            lambda: "Also restore 1 checked file" in str(cb.label),
+            lambda: "Also restore 1 file" in str(cb.label),
             pilot=pilot,
             description="rollback checkbox describes one file change",
         )
-        assert "Also restore 1 checked file" in str(cb.label)
+        assert "Also restore 1 file" in str(cb.label)
         assert "changes" not in str(cb.label) or str(cb.label).count("changes") == 0
         assert cb.value is True
 
@@ -1136,7 +1122,7 @@ async def test_unchecking_footer_checkbox_clears_tree_selection(tmp_path: Path) 
         cb.value = False
         await pilot.pause()
         assert pane.selected_paths() == []
-        assert "Also restore 0 checked files" in str(cb.label)
+        assert "Also restore all files" in str(cb.label)
 
         # Re-check → tree should re-populate.
         cb.value = True
@@ -1145,7 +1131,7 @@ async def test_unchecking_footer_checkbox_clears_tree_selection(tmp_path: Path) 
             str(tmp_path / "a.txt"),
             str(tmp_path / "b.txt"),
         }
-        assert "Also restore 2 checked files" in str(cb.label)
+        assert "Also restore 2 files" in str(cb.label)
 
 
 @pytest.mark.asyncio
@@ -1171,7 +1157,7 @@ async def test_footer_checkbox_label_updates_without_selection_changed_message(
         await pilot.pause()
         await pilot.pause()
         assert pane.selected_paths() == []
-        assert "Also restore 0 checked files" in str(cb.label)
+        assert "Also restore all files" in str(cb.label)
 
         posted_messages: list[object] = []
         with monkeypatch.context() as m:
@@ -1184,7 +1170,7 @@ async def test_footer_checkbox_label_updates_without_selection_changed_message(
             str(tmp_path / "a.txt"),
             str(tmp_path / "b.txt"),
         }
-        assert "Also restore 2 checked files" in str(cb.label)
+        assert "Also restore 2 files" in str(cb.label)
 
 
 @pytest.mark.asyncio
@@ -1253,13 +1239,13 @@ async def test_rollback_button_label_uses_target_directly(tmp_path: Path) -> Non
         await pilot.pause()
         await _wait_for_content_ready(modal, pilot)
         btn = host.screen.query_one("#btn-rollback", Button)
-        assert str(btn.label) == "Discard turn 4"
+        assert str(btn.label) == "Discard chat only"
+        assert "Discard turn 4" in str(modal.query_one("#rollback-range-note", Static).render())
 
 
 @pytest.mark.asyncio
-async def test_rollback_button_label_is_discard_all_on_welcome(tmp_path: Path) -> None:
-    """Selecting the welcome target (``target_turn=0``) collapses the
-    button label to "Discard all turns"."""
+async def test_rollback_button_names_file_restoration_on_welcome(tmp_path: Path) -> None:
+    """The button describes the file action even when discarding all turns."""
     tracker = _make_tracker_with_two_changes(tmp_path)
     modal = RollbackModal(
         tracker=tracker,
@@ -1274,7 +1260,7 @@ async def test_rollback_button_label_is_discard_all_on_welcome(tmp_path: Path) -
         await pilot.pause()
         await _wait_for_content_ready(modal, pilot)
         btn = host.screen.query_one("#btn-rollback", Button)
-        assert str(btn.label) == "Discard all turns"
+        assert str(btn.label) == "Discard & restore"
 
 
 # ---------------------------------------------------------------------------
@@ -1404,39 +1390,38 @@ async def test_empty_turn_collapses_modal_height(tmp_path: Path) -> None:
     #     (turn 2 had no mutations).
     #   target_turn=0 ("session start") → full turn-1 changeset.
     # That gives us an empty turn and a non-empty turn to toggle.
-    modal = RollbackModal(
-        tracker=tracker,
-        available_turns=[0, 1],
-        cwd=str(tmp_path),
-        turn_prompts={},
-    )
-    # Pre-select the empty turn so on_mount lands on the collapsed layout.
-    modal._selected_turn = 1
-
+    modal = RollbackModal(tracker=tracker, available_turns=[0, 1], cwd=str(tmp_path), initial_selection=1)
     host = _ModalHostApp(modal)
     async with host.run_test() as pilot:
-        await pilot.pause()
-        container = host.screen.query_one("#rollback-container", VerticalGroup)
-        # The container composes with ``empty`` already set, so the class
-        # alone doesn't prove the preview landed — wait for readiness
-        # (a Select change before that would be snapped back).
         await _wait_for_content_ready(modal, pilot)
-        await _wait_for_empty_class(container, pilot, expected=True)
-
-        # Switch to target=0 (session start) — full turn-1 changeset.
+        container = host.screen.query_one("#rollback-container", VerticalGroup)
         select = host.screen.query_one("#rollback-turn-select", Select)
-        select.value = 0
-        await _wait_for_empty_class(container, pilot, expected=False)
+        assert select.value == modal._selected_turn == 1
+        assert container.has_class("empty")
 
-        # And back: target=1 → no changes → collapsed again.
-        select.value = 1
-        await _wait_for_empty_class(container, pilot, expected=True)
+        for turn in (0, 1):
+            select.value = turn
+            # The class changes before the pane finishes mounting. A second
+            # selection during that interval is intentionally rejected.
+            await wait_for(
+                lambda turn=turn: modal._selected_turn == turn and not modal._preview_refreshing,
+                pilot=pilot,
+                description=f"rollback preview finished for turn {turn}",
+            )
+            assert not modal._preview_failed
+            assert select.value == turn
+            assert container.has_class("empty") == (turn == 1)
 
 
 @pytest.mark.asyncio
-async def test_eol_only_rollback_preview_stays_selectable(tmp_path: Path) -> None:
-    """EOL-only changes should show as selectable zero-line diff rows."""
-    tracker = _make_tracker_with_eol_only_change(tmp_path)
+@pytest.mark.parametrize(
+    "make_tracker",
+    [_make_tracker_with_eol_only_change, _make_tracker_with_metadata_only_change],
+    ids=["eol", "metadata"],
+)
+async def test_zero_line_rollback_preview_stays_selectable(tmp_path: Path, make_tracker) -> None:
+    """EOL and metadata changes must remain selectable even without changed lines."""
+    tracker = make_tracker(tmp_path)
     changed_path = str(tmp_path / "Power.yaml")
     modal = RollbackModal(
         tracker=tracker,
@@ -1447,10 +1432,9 @@ async def test_eol_only_rollback_preview_stays_selectable(tmp_path: Path) -> Non
 
     host = _ModalHostApp(modal)
     async with host.run_test() as pilot:
-        await pilot.pause()
         await _wait_for_content_ready(modal, pilot)
         container = host.screen.query_one("#rollback-container", VerticalGroup)
-        await _wait_for_empty_class(container, pilot, expected=False)
+        assert not container.has_class("empty")
 
         pane = host.screen.query_one(DiffPeriodPane)
         assert pane.selected_paths() == [changed_path]
@@ -1461,40 +1445,7 @@ async def test_eol_only_rollback_preview_stays_selectable(tmp_path: Path) -> Non
         await wait_for(
             lambda: host.dismiss_result != "<unset>",
             pilot=pilot,
-            description="EOL-only rollback dismissal",
-        )
-        assert host.dismiss_result == (0, True, [changed_path])
-
-
-@pytest.mark.asyncio
-async def test_metadata_only_rollback_preview_stays_selectable(tmp_path: Path) -> None:
-    """Byte-only text changes should show as selectable zero-line diff rows."""
-    tracker = _make_tracker_with_metadata_only_change(tmp_path)
-    changed_path = str(tmp_path / "Power.yaml")
-    modal = RollbackModal(
-        tracker=tracker,
-        available_turns=[0],
-        cwd=str(tmp_path),
-        turn_prompts={},
-    )
-
-    host = _ModalHostApp(modal)
-    async with host.run_test() as pilot:
-        await pilot.pause()
-        await _wait_for_content_ready(modal, pilot)
-        container = host.screen.query_one("#rollback-container", VerticalGroup)
-        await _wait_for_empty_class(container, pilot, expected=False)
-
-        pane = host.screen.query_one(DiffPeriodPane)
-        assert pane.selected_paths() == [changed_path]
-        checkbox = host.screen.query_one("#revert-checkbox", Checkbox)
-        assert checkbox.display is True
-
-        host.screen.query_one("#btn-rollback", Button).press()
-        await wait_for(
-            lambda: host.dismiss_result != "<unset>",
-            pilot=pilot,
-            description="metadata-only rollback dismissal",
+            description="zero-line rollback dismissal",
         )
         assert host.dismiss_result == (0, True, [changed_path])
 
@@ -1533,6 +1484,86 @@ def _make_policy_tracker(tmp_path: Path) -> MutationTracker:
     """Tracker whose store skips backups for files larger than ``_POLICY_CAP``."""
     store = SnapshotStore(tmp_path / "session", policy=SnapshotPolicy(max_file_bytes=_POLICY_CAP))
     return MutationTracker(store)
+
+
+@pytest.mark.parametrize("source", [MutationSource.SHELL, MutationSource.WRITE_FILE])
+@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize("observed", [b"prior", b"temporary"])
+def test_preview_ignores_later_file_observations(
+    tmp_path: Path, source: MutationSource, interrupted: bool, observed: bytes
+) -> None:
+    from chrys.app.tui.screens.diff.rollback_modal import _build_preview_state
+
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    target = tmp_path / "note"
+    target.write_bytes(b"prior")
+    tracker.start_turn(1)
+    if source is MutationSource.SHELL:
+        tracker.pre_snapshot([str(target)])
+        target.write_bytes(b"agent")
+        tracker.record(str(target), MutationOp.MODIFY, source, "shell")
+    else:
+        row = tracker.record(str(target), MutationOp.MODIFY, source, "write")
+        assert row is not None
+        target.write_bytes(b"agent")
+        tracker.record_after(row, settled=True)
+
+    # A denied or interrupted edit observed a temporary version.
+    tracker.start_turn(2)
+    target.write_bytes(observed)
+    edit = tracker.record(str(target), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+    assert edit is not None
+    if interrupted:
+        tracker.record_after(edit, settled=False)
+    else:
+        tracker.settle_unexecuted(edit)
+    target.write_bytes(b"agent")
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+
+    entries, plan = _build_preview_state(tracker, 0, str(tmp_path))
+    assert plan and plan.paths == {str(target)}
+    (entry,) = entries
+    assert (entry.before_text, entry.after_text) == ("agent", "prior")
+    if not interrupted:
+        assert entry.source == source.value
+
+
+@pytest.mark.parametrize("created", [True, False])
+@pytest.mark.parametrize("live", [b"my edit", b"before", b"x" * (_POLICY_CAP + 1), None])
+def test_file_tool_preview_uses_current_content_without_storing_edits(
+    tmp_path: Path, created: bool, live: bytes | None
+) -> None:
+    from chrys.app.tui.screens.diff.rollback_modal import _build_preview_state
+
+    tracker = _make_policy_tracker(tmp_path)
+    path = tmp_path / "note"
+    tracker.start_turn(1)
+    if not created:
+        path.write_bytes(b"before")
+    op = MutationOp.CREATE if created else MutationOp.MODIFY
+    row = tracker.record(str(path), op, MutationSource.WRITE_FILE, "write")
+    assert row is not None
+    path.write_bytes(b"tool output")
+    tracker.record_after(row, settled=True)
+    if live is None:
+        path.unlink()
+    else:
+        path.write_bytes(live)
+
+    entries, _ = _build_preview_state(tracker, 0, str(tmp_path))
+    if live == (None if created else b"before"):
+        assert not entries
+        return
+    (entry,) = entries
+    assert entry.after_text == ("" if created else "before")
+    if live is None:
+        assert entry.operation is MutationOp.CREATE and entry.before_text == ""
+    elif len(live) > _POLICY_CAP:
+        assert entry.content_omitted == "too_large" and entry.before_text == ""
+    else:
+        assert entry.before_text == live.decode()
+        assert entry.before_hash == tracker.store.content_hash(live)
+        assert not tracker.store.blob_exists(entry.before_hash)
 
 
 def test_skipped_create_is_offered_as_revert_delete(tmp_path: Path) -> None:
@@ -1643,9 +1674,7 @@ async def test_modal_offers_skipped_create_for_revert(tmp_path: Path) -> None:
     tracker.record_after(mut_small)
     tracker.start_turn(2)
 
-    modal = _mk_modal(tracker, tmp_path)
-    modal._selected_turn = 0  # session start → aggregates turn 1
-    host = _ModalHostApp(modal)
+    modal, host = _session_start_preview(tracker, tmp_path)
     async with host.run_test() as pilot:
         await pilot.pause()
         await _wait_for_content_ready(modal, pilot)
@@ -1868,7 +1897,7 @@ async def test_missing_backup_preview_explicitly_discards_only_conversation(tmp_
     host = _ModalHostApp(modal)
     async with host.run_test() as pilot:
         await _wait_for_content_ready(modal, pilot)
-        assert "Discard conversation only" in str(modal.query_one("#btn-rollback", Button).label)
+        assert "Discard chat only" in str(modal.query_one("#btn-rollback", Button).label)
         note = str(modal.query_one("#rollback-backup-removed-note", Static).content)
         assert "keeps files unchanged" in note
         assert "can no longer restore files" in note
@@ -1892,11 +1921,11 @@ async def test_failed_preview_clears_previous_missing_backup_label(
     async with host.run_test() as pilot:
         await _wait_for_content_ready(modal, pilot)
         button = modal.query_one("#btn-rollback", Button)
-        assert str(button.label) == "Discard conversation only"
+        assert str(button.label) == "Discard chat only"
         monkeypatch.setattr(modal, "_load_preview_state", fail_preview_load)
         modal.query_one("#rollback-turn-select", Select).value = 1
         await wait_for(lambda: modal._preview_failed and button.disabled, pilot=pilot)
-        assert str(button.label) == "Discard turn 2"
+        assert str(button.label) == "Discard chat only"
         assert host.dismiss_result == "<unset>"
 
 
@@ -1906,7 +1935,6 @@ async def test_backup_removed_consequences_and_cancel_remain_visible(
     tmp_path: Path, size: tuple[int, int], locale: str
 ) -> None:
     from chrys.app.tui.i18n import LocaleController
-    from tests.support.tui_helpers import click_when_settled
 
     tracker = _make_tracker_with_two_changes(tmp_path)
     tracker.store.remove_all()

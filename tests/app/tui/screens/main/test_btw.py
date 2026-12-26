@@ -773,7 +773,11 @@ async def test_saved_history_reopens_navigates_and_restores_a_btw_only_session(
                 pilot=session.pilot,
             )
             session.bar.submit_input()
-            await wait_for(lambda: panel.display and str(counter.content) == "2/2", pilot=session.pilot)
+            await wait_for(
+                lambda: panel.display and str(counter.content) == "2/2" and session.app.focused is composer,
+                pilot=session.pilot,
+                description="opening saved threads transfers focus to the composer",
+            )
         # Opening the saved threads hands the keyboard to the card's composer.
         assert session.app.focused is composer
         assert shown_answer(panel) == "Second answer"
@@ -783,7 +787,11 @@ async def test_saved_history_reopens_navigates_and_restores_a_btw_only_session(
         # The user is on the main bar; paging brings the keyboard back to the card.
         session.bar.focus_input()
         await click_when_settled(session.pilot, "#btw-previous")
-        await wait_for(lambda: str(counter.content) == "1/2", pilot=session.pilot)
+        await wait_for(
+            lambda: str(counter.content) == "1/2" and session.app.focused is composer,
+            pilot=session.pilot,
+            description="paging back transfers focus to the composer",
+        )
         assert shown_answer(panel) == "First answer"
         assert session.app.focused is composer
         assert shown_question(panel) == "First?"

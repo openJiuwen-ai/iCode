@@ -79,6 +79,7 @@ from chrys.foundation.i18n import DisplayPath, MessageDef, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.mutation_scope import MutationScope, WorkflowRunScope
 from chrys.foundation.platform.paths import display_relpath
+from chrys.service.mutations.projection import MutationPathClassifier, project_mutation_endpoints
 from chrys.service.mutations.types import MutationOp, MutationProvenance, SnapshotSkipReason
 
 if TYPE_CHECKING:
@@ -155,6 +156,7 @@ _CHECK_SEGMENTS: dict[str, tuple[str, str]] = {
     "on": ("[x]", "bold green"),
     "off": ("[ ]", "bold white"),
     "mixed": ("[~]", "bold yellow"),
+    "blocked": ("[!]", "bold yellow"),
 }
 
 
@@ -336,21 +338,33 @@ def _build_period_entries(tracker, turn, cwd: str, *, include_content: bool = Tr
     old_paths: dict[str, str | None] = {}
     sources: dict[str, str] = {}
     changed_at: dict[str, float] = {}
+    classifier = MutationPathClassifier()
     for m in turn.mutations:
         # Foreign rows are excluded from the summary fold below; keep
         # this metadata consistent or a peer's op/old_path/source leaks
         # onto a row whose hashes came from our rows only.
         if m.provenance is MutationProvenance.FOREIGN:
             continue
+        projected = project_mutation_endpoints(
+            m.path,
+            m.operation,
+            m.old_path,
+            before_hash=m.before_hash,
+            before_skip=m.before_skip,
+            classifier=classifier,
+        )
+        if projected is None:
+            continue
+        path = projected.path
         if (change_time := m.changed_at) is not None:
-            changed_at[m.path] = max(changed_at.get(m.path, 0.0), change_time)
-            if m.old_path:
-                changed_at[m.old_path] = max(changed_at.get(m.old_path, 0.0), change_time)
-        last_op[m.path] = m.operation
-        old_paths[m.path] = m.old_path
-        sources[m.path] = _merge_source(sources.get(m.path, ""), m.source.value)
-        if m.old_path:
-            sources[m.old_path] = _merge_source(sources.get(m.old_path, ""), m.source.value)
+            changed_at[path] = max(changed_at.get(path, 0.0), change_time)
+            if projected.old_path:
+                changed_at[projected.old_path] = max(changed_at.get(projected.old_path, 0.0), change_time)
+        last_op[path] = projected.operation
+        old_paths[path] = projected.old_path
+        sources[path] = _merge_source(sources.get(path, ""), m.source.value)
+        if projected.old_path:
+            sources[projected.old_path] = _merge_source(sources.get(projected.old_path, ""), m.source.value)
 
     file_summary = {
         path: diff
@@ -373,6 +387,8 @@ def _build_period_entries(tracker, turn, cwd: str, *, include_content: bool = Tr
     entries: list[DiffFileEntry] = []
     store = tracker.store
     for file_path, diff in file_summary.items():
+        if classifier.is_reserved(file_path):
+            continue
         if file_path in moved_sources and diff.after is None and diff.after_skip is None:
             continue
         # Content withheld by SnapshotPolicy (too large / binary): no
@@ -413,6 +429,7 @@ def _build_period_entries(tracker, turn, cwd: str, *, include_content: bool = Tr
             bytes_changed=not diff.is_net_zero or bool(content_omitted),
             before_hash=diff.before,
             after_hash=diff.after,
+            before_skip=diff.before_skip,
             source=sources.get(file_path, ""),
             content_omitted=content_omitted,
             before_available=content.before_available,
@@ -445,24 +462,40 @@ def _build_session_entries(tracker, cwd: str, *, include_content: bool = True) -
     old_paths: dict[str, str | None] = {}
     sources: dict[str, str] = {}
     changed_at: dict[str, float] = {}
+    classifier = MutationPathClassifier()
     for turn in sorted(tracker.get_all_periods(), key=lambda period: period.period_index):
         for m in turn.mutations:
             # Match the summary fold: foreign rows must not contribute
             # a MOVE's old_path or their source marker to our entries.
             if m.provenance is MutationProvenance.FOREIGN:
                 continue
+            projected = project_mutation_endpoints(
+                m.path,
+                m.operation,
+                m.old_path,
+                before_hash=m.before_hash,
+                before_skip=m.before_skip,
+                classifier=classifier,
+            )
+            if projected is None:
+                continue
+            path = projected.path
             if (change_time := m.changed_at) is not None:
-                changed_at[m.path] = max(changed_at.get(m.path, 0.0), change_time)
-                if m.old_path:
-                    changed_at[m.old_path] = max(changed_at.get(m.old_path, 0.0), change_time)
-            sources[m.path] = _merge_source(sources.get(m.path, ""), m.source.value)
-            if m.old_path:
-                old_paths[m.path] = m.old_path
-                sources[m.old_path] = _merge_source(sources.get(m.old_path, ""), m.source.value)
+                changed_at[path] = max(changed_at.get(path, 0.0), change_time)
+                if projected.old_path:
+                    changed_at[projected.old_path] = max(changed_at.get(projected.old_path, 0.0), change_time)
+            sources[path] = _merge_source(sources.get(path, ""), m.source.value)
+            if projected.old_path:
+                old_paths[path] = projected.old_path
+                sources[projected.old_path] = _merge_source(sources.get(projected.old_path, ""), m.source.value)
+            elif m.old_path and not projected.source_delete:
+                old_paths[path] = None
 
     entries: list[DiffFileEntry] = []
     store = tracker.store
     for file_path, diff in file_summary.items():
+        if classifier.is_reserved(file_path):
+            continue
         # Content withheld by SnapshotPolicy on either side: keep the
         # row (it IS a net change — fully-skipped files are already
         # netted out by the tracker) but mark it so the pane renders a
@@ -508,6 +541,7 @@ def _build_session_entries(tracker, cwd: str, *, include_content: bool = True) -
             bytes_changed=True,
             before_hash=diff.before,
             after_hash=diff.after,
+            before_skip=diff.before_skip,
             source=sources.get(file_path, ""),
             content_omitted=content_omitted,
             before_available=content.before_available,
@@ -644,6 +678,8 @@ class DiffPeriodPane(Widget):
         self._entries = filter_and_dedupe_entries(entries)
         self._diff_cache: dict[str, DiffView] = {}  # path → DiffView widget
         self._active_path: str | None = None
+        self._blocked_previews: set[str] = set()
+        self._hide_previews = False
         self._view_overrides: dict[str, bool] = {}  # path → user-set split mode
         self._cwd_entries = [e for e in self._entries if is_within_cwd(e.rel_path)]
         self._ext_entries = [e for e in self._entries if not is_within_cwd(e.rel_path)]
@@ -842,6 +878,8 @@ class DiffPeriodPane(Widget):
         operation, note = entry_label_parts(entry, self._render_message)
         parts: list[Text | str] = []
         if self._checkable:
+            if entry.path in self._blocked_previews and entry.path not in self._unchecked:
+                return Text.assemble(_checkbox_text("blocked"), " ", self._leaf_display(entry), note)
             parts += [_checkbox_text("off" if entry.path in self._unchecked else "on"), " "]
         return Text.assemble(*parts, operation, self._leaf_display(entry), note)
 
@@ -1085,6 +1123,18 @@ class DiffPeriodPane(Widget):
         """
         return [e.path for e in self._entries if e.path not in self._unchecked]
 
+    def has_entry(self, path: str) -> bool:
+        """Whether the file appears in this preview, including unchecked files."""
+        return any(entry.path == path for entry in self._entries)
+
+    def set_blocked_previews(self, paths: set[str], *, hide_all: bool = False) -> None:
+        """Do not display a proposed result that cannot be applied."""
+        if self._blocked_previews != paths:
+            self._blocked_previews = paths
+            self._relabel_all()
+        self._hide_previews = hide_all
+        self.query_one(".diff-content", VerticalGroup).display = not hide_all and self._active_path not in paths
+
     def set_change_list_visible(self, visible: bool) -> None:
         """Show or hide the left-side file change tree."""
         self.query_one(".diff-changelist", VerticalGroup).display = visible
@@ -1225,13 +1275,14 @@ class DiffPeriodPane(Widget):
         """Update the diff-content border title with file path + stats and subtitle metadata."""
         from chrys.app.tui.widgets.diff_view import DiffView
 
-        title = entry.path
+        content_box.display = not self._hide_previews and entry.path not in self._blocked_previews
+        title = entry.rel_path if self._checkable else entry.path
         if counts is not None:
             adds, rems = counts
-            title = f"{entry.path} (+{adds}, -{rems})"
+            title = f"{title} (+{adds}, -{rems})"
         elif isinstance(dv, DiffView):
             adds, rems = dv.counts
-            title = f"{entry.path} (+{adds}, -{rems})"
+            title = f"{title} (+{adds}, -{rems})"
         content_box.border_title = Text(title)
         content_box.border_subtitle = _entry_content_subtitle(entry, self._render_message)
 

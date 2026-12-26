@@ -50,3 +50,10 @@ def test_token_units_do_not_depend_on_chunk_boundaries() -> None:
     for split in range(len(text) + 1):
         chunks = ("", text[:split], "", text[split:])
         assert sum(_tokenizer.count_token_units(chunk) for chunk in chunks) == 255
+
+
+def test_long_mixed_text_counts_ideographs_across_scan_boundaries() -> None:
+    assert _tokenizer.count_token_units("a" * 16_383 + "中中") == 16_383 * 25 + 2 * 60
+    assert _tokenizer.count_token_units("é" * 20_000) == 20_000 * 25
+    text = "x中" * 100_000 + "𠀀" * 40_000 + "🙂"
+    assert _tokenizer.count_token_units(text) == 100_001 * 25 + 140_000 * 60

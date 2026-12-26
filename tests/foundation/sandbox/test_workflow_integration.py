@@ -272,27 +272,48 @@ def test_validate_from_workflow_folder(sandbox: Sandbox) -> None:
     home = sandbox.root / "home"
     home.mkdir()
     (home / ".chrys").mkdir()
-    for target in (".", "demo.py", str(folder)):
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "from chrys.app.cli.app import main; raise SystemExit(main())",
-                "workflow",
-                "validate",
-                target,
-                "--sandbox",
-                "--json",
-            ],
-            cwd=folder,
-            env={**os.environ, "HOME": str(home), "CHRYS_OTEL": "0"},
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-        assert result.returncode == 0, (result.stdout, result.stderr)
-        assert json.loads(result.stdout)["diagnostics"] == []
+    # All spellings share one launch directory and guard policy. Re-enter
+    # the real dispatcher, including argument parsing and a fresh validation
+    # worker for each target, without booting three identical interpreters.
+    script = r"""
+import contextlib
+import io
+import json
+import sys
+from unittest.mock import patch
+from chrys.app.cli.app import main
+from chrys.foundation import guard
+
+reports = []
+for target in sys.argv[1:]:
+    sys.argv = ["icode", "workflow", "validate", target, "--sandbox", "--json"]
+    with patch.object(guard, "install_at_startup", wraps=guard.install_at_startup) as install:
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            code = main()
+        if code:
+            sys.exit(f"{target} failed ({code}): {output.getvalue()}")
+        install.assert_called_once()
+        assert guard.current().active, target
+    reports.append(json.loads(output.getvalue()))
+print(json.dumps(reports))
+"""
+    targets = (".", "demo.py", str(folder))
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("CHRYS_", "OTEL_"))}
+    env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), CHRYS_OTEL="0")
+    result = subprocess.run(
+        [sys.executable, "-c", script, *targets],
+        cwd=folder,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    reports = json.loads(result.stdout)
+    for target, report in zip(targets, reports, strict=True):
+        assert report["status"] == "pass" and report["diagnostics"] == [], (target, report)
+        assert report["target"]["entry"] == str(folder / "demo.py"), (target, report)
 
 
 def test_two_recoveries_of_one_detached_attempt(sandbox: Sandbox) -> None:
@@ -349,9 +370,11 @@ asyncio.run(run())
         ("shell", False),
         ("shell_sibling", False),
         ("shell_git", False),
+        ("shell_git_inline", False),
         ("shell_configured", False),
         ("shell_sibling", True),
         ("shell_git", True),
+        ("shell_git_inline", True),
         ("shell_configured", True),
         ("shell_workspace", True),
         ("shell", True),
@@ -373,7 +396,7 @@ def test_approved_external_file_rolls_back_each_turn(sandbox: Sandbox, tool: str
             f"sandbox:\n  files:\n    commands:\n      write_paths: [{json.dumps(str(sandbox.granted))}]\n",
             encoding="utf-8",
         )
-    if tool == "shell_git":
+    if tool in {"shell_git", "shell_git_inline"}:
         from .test_write_control import _git
 
         (sandbox.granted / "update.sh").write_bytes(b"printf done > second.txt\n")
@@ -409,6 +432,8 @@ async def main():
         if tool == "shell_git":
             # The script's target is invisible to the command-line detector.
             args.update(command="sh update.sh", workdir=command_dir)
+        elif tool == "shell_git_inline":
+            args.update(command="sh -c 'printf done > second.txt'", workdir=command_dir)
         calls[1] = (get_platform().shell.name, "second", args)
     responses = [response for call in calls for response in (MockResponse(tool_calls=[call]), MockResponse(text="ok"))]
     with pytest.MonkeyPatch.context() as patch:
@@ -422,6 +447,8 @@ async def main():
             choice = "EXACT_SESSION" if event.presentation_kind == "sandbox.write" else ""
             await host.event_bus.publish(ApprovalResponse(request_id=event.request_id, approved=True, remember_choice=choice))
         async def reverted(event):
+            if event.recovery_path:
+                results.setdefault("saved", []).append(event.recovery_path)
             results["rollbacks"].append([event.reached_target, event.files_reverted, len(event.exclusions)])
         await host.event_bus.subscribe(ApprovalRequest, approve)
         await host.event_bus.subscribe(RollbackResult, reverted)
@@ -457,6 +484,26 @@ asyncio.run(main())
     second_kind = "shell" if tool.startswith("shell") else "filesystem.write"
     sandbox_prompts = ["sandbox.write"] if external_grant else []
     assert results["prompts"] == [*sandbox_prompts, "filesystem.write", second_kind]
+    if tool == "shell_git":
+        assert results["plans"] == [[0, ["unverified_content"]], [1, ["unverified_content"]]]
+        assert results["rollbacks"] == [[True, 0, 1], [True, 1, 0]]
+        assert results["sizes"] == [7, 4, 4, 8]
+        assert target.read_bytes() == b"original"
+        assert sibling.read_bytes() == b"done"
+        (folder,) = map(Path, results["saved"])
+        index = json.loads((folder / "index.json").read_bytes())
+        ((key, entry),) = index.items()
+        assert Path(entry["path"]).samefile(sibling)
+        assert (folder / key).read_bytes() == b"untouched"
+        return
+    if tool.startswith("shell"):
+        (folder,) = map(Path, results["saved"])
+        ((key, entry),) = json.loads((folder / "index.json").read_bytes()).items()
+        assert entry["shell_output"] is True
+        assert Path(entry["path"]).samefile(sibling if tool.startswith("shell_") else target)
+        assert (folder / key).read_bytes() == b"done"
+    else:
+        assert "saved" not in results
     separate_files = tool.startswith("shell_")
     assert results["plans"] == [[1, []], [2 if separate_files else 1, []]]
     if alternate_case and not separate_files:

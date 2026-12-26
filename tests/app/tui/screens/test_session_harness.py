@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
 from unittest.mock import create_autospec
 
 from tests.app.tui.screens import test_prompt_shortcut_send as harness
@@ -34,8 +35,11 @@ async def test_cold_sdk_preparation_finishes_before_the_app_starts(agent_engine,
     monkeypatch.setattr(harness, "preload_sdks", held_preload)
     monkeypatch.setattr(harness, "make_chrys_app", make_app)
 
+    models = harness.mock_models()
+    models.register(replace(harness.mock_model("other", "Other"), provider="openai"))
+
     async def start_session() -> None:
-        async with harness.running_session(agent_engine, tmp_path, monkeypatch) as session:
+        async with harness.running_session(agent_engine, tmp_path, monkeypatch, models=models) as session:
             assert session.seen.of(harness.ev.SessionReady)
             assert session.app.screen is session.main
             assert not session.bar.agent_loading
@@ -51,3 +55,12 @@ async def test_cold_sdk_preparation_finishes_before_the_app_starts(agent_engine,
             release_import.set()
         await task
     make_app.assert_called_once()
+
+
+async def test_mock_session_skips_provider_preload(agent_engine, tmp_path, monkeypatch) -> None:
+    def unexpected_preload() -> None:
+        raise AssertionError("mock clients do not need provider SDKs")
+
+    monkeypatch.setattr(harness, "preload_sdks", unexpected_preload)
+    async with harness.running_session(agent_engine, tmp_path, monkeypatch) as session:
+        assert session.seen.of(harness.ev.SessionReady)

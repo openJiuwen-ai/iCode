@@ -127,6 +127,7 @@ def test_completion_labels_localize_without_changing_values() -> None:
         "basic",
         "instructions",
         "tools",
+        "plugins",
         "sub-agents",
         "skills",
         "mcp",
@@ -137,6 +138,7 @@ def test_completion_labels_localize_without_changing_values() -> None:
         "打开基本设置",
         "打开提示词编辑器",
         "打开工具设置",
+        "管理插件扩展",
         "打开子智能体设置",
         "打开 Skills 设置",
         "打开 MCP 服务器设置",
@@ -149,6 +151,11 @@ def test_completion_labels_localize_without_changing_values() -> None:
     man_items = man.subcommands()
     assert [value for value, _label in man_items] == [command.name for command in commands]
     assert _label_text(man_items[0][1]) == "显示 /new 的帮助"
+
+    plugins = next(command for command in commands if command.name == "plugins")
+    assert localizer.render(plugins.description) == "管理插件和扩展、预览变更并运行测试"
+    plugins.action("show acme/kit")
+    actions.plugins.assert_called_once_with("show acme/kit")
 
     buddy_command = next(command for command in commands if command.name == "buddy")
     assert buddy_command.subcommands is not None
@@ -218,6 +225,7 @@ def test_manual_pages_render_english_byte_identically_and_translate_at_display(
         "  /runtime      - Show active model, tools, skills, and files\n"
         "  /usage        - Show token usage and speed across all sessions\n"
         "  /settings     - Open the Settings panel\n"
+        "  /plugins      - Manage plugins and extensions, preview changes and run tests\n"
         "  /workflow     - Open Workflow mode and select a workflow\n"
         "  /help         - Open the user guide\n"
         "  /man          - Show manual page for a command\n"
