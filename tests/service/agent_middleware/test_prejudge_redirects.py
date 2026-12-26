@@ -115,6 +115,18 @@ async def test_literal_redirect_argument(monkeypatch, caplog, mode, prefix, redi
     assert node.source_span == (0, len(header))
 
 
+@pytest.mark.parametrize("argv", _SCRIPTS)
+@pytest.mark.parametrize("redirect", ["2>err", "<<'EOF'"])
+@pytest.mark.parametrize("argument", ["--range=~1.2.3", "--output=~/build", "pkg:~1.2.3"])
+@pytest.mark.parametrize("quote", ["", '"'])
+async def test_literal_tilde_after_redirect(monkeypatch, caplog, mode, argv, redirect, argument, quote):
+    header = f"{argv} {redirect} {quote}{argument}{quote}"
+    command = header + ("\nhello\nEOF" if "<<" in redirect else "")
+    await _assert_auto(monkeypatch, caplog, mode, command)
+    (node,) = analyze(command).executable_nodes
+    assert node.argv == (*argv.split(), argument)
+
+
 @pytest.mark.parametrize("prefix", ["bash ./build.sh", "env LC_ALL=C grep -q ready"])
 @pytest.mark.parametrize("target", ["build#1.log", "build~1.log"])
 @pytest.mark.parametrize("quote", ["", '"'])
@@ -134,10 +146,17 @@ async def test_comment_is_not_a_redirect_argument(monkeypatch, caplog, mode, red
     assert node.argv == ("bash", "./build.sh")
 
 
-@pytest.mark.parametrize("command", ["echo notes#1.txt", "echo v1.2~rc1"])
+@pytest.mark.parametrize("command", ["echo notes#1.txt", "echo v1.2~rc1", "echo --output=~/build", "echo pkg:~1.2.3"])
 async def test_redirect_literals_do_not_extend_allow_rules(monkeypatch, caplog, mode, command):
     await _assert_carrier_sensitivity(
         monkeypatch, caplog, mode, True, command, "echo", "clear", clear_reason="dynamic_word"
+    )
+
+
+@pytest.mark.parametrize("command", ["echo 2>err --output=~/build", "echo <<'EOF' pkg:~1.2.3\nhello\nEOF"])
+async def test_literal_tilde_after_redirect_still_defers(monkeypatch, caplog, mode, command):
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, True, command, "echo", "clear", clear_reason="redirected_statement"
     )
 
 
@@ -175,7 +194,10 @@ async def test_other_env_programs(monkeypatch, caplog, mode, program, position):
         "bash ./build.sh 2>err ~/file",
         "bash ./build.sh 2>err ~+/file",
         "bash ./build.sh 2>err name=~/file",
+        "bash ./build.sh 2>err name+=~/file",
         "bash ./build.sh 2>err PATH=/bin:~/bin",
+        "bash ./build.sh <<'EOF' name=~/file\nhello\nEOF",
+        "env LC_ALL=C bash ./build.sh <<'EOF' PATH=/bin:~/bin\nhello\nEOF",
         "bash ./build.sh 2>~/log build.log",
         "bash ./build.sh 2>build#*.log build.log",
         'bash ./build.sh 2>build#"$tag".log build.log',

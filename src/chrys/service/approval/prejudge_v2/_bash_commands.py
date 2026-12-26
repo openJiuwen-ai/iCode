@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Literal
 
 from chrys.service.approval.safety_classifier import (
     AST_LITERAL_HEREDOC_PATTERN,
@@ -18,6 +18,7 @@ from ._analysis import CommandNode, LiteralHeredoc, covered
 _QUOTED = frozenset({"string", "raw_string", "ansi_c_string", "word", "number", "concatenation", "command_name"})
 _HORIZONTAL = b" \t"
 _LAYOUT = b" \t\n"
+_ASSIGNMENT_PREFIX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
 # The AST redirect span includes an optional file descriptor before the opener.
 _QUOTED_HEREDOC = re.compile(rb"[0-9]*" + AST_LITERAL_HEREDOC_PATTERN.encode("ascii"))
 
@@ -74,12 +75,15 @@ def _ansi_c_literal(source: str) -> str | None:
     return "".join(result)
 
 
-def _literal_word(raw: str, *, redirect_word: bool = False) -> str | None:
+def _literal_word(raw: str, *, redirect_word: Literal["argument", "target"] | None = None) -> str | None:
     """Certify static Bash words; never interpret shlex output as Bash argv.
 
     Quoted concatenation and escapes are recognized, but globs, braces,
     tilde expansion, parameter substitution and unknown syntax remain dynamic.
     """
+    # Bash expands ~ after = or : in assignments such as PATH=/bin:~/bin.
+    # Only certify these sequences in non-assignment arguments after redirects.
+    literal_after_separator = redirect_word == "argument" and not _ASSIGNMENT_PREFIX.match(raw)
     result: list[str] = []
     i = 0
     while i < len(raw):
@@ -144,10 +148,9 @@ def _literal_word(raw: str, *, redirect_word: bool = False) -> str | None:
             return None
         # Accept embedded # and ~ only in verified redirect words. At a word
         # boundary they can start a comment or a tilde expansion.
-        if ch in " \t\n" or (ch in "#~" and (not redirect_word or i == 0)):
+        if ch in " \t\n" or (ch in "#~" and (redirect_word is None or i == 0)):
             return None
-        # Bash also expands tildes in assignments such as PATH=/bin:~/bin.
-        if ch == "~" and raw[i - 1] in "=:":
+        if ch == "~" and raw[i - 1] in "=:" and not literal_after_separator:
             return None
         result.append(ch)
         i += 1
@@ -225,7 +228,7 @@ def _command_node(node: Any, data: bytes, command_end: int, redirect_arguments: 
             complete = False
             continue
         raw = data[word.start_byte : word.end_byte].decode("ascii")
-        token = _literal_word(raw, redirect_word=index >= len(argv_children))
+        token = _literal_word(raw, redirect_word="argument" if index >= len(argv_children) else None)
         if token is None:
             complete = False
         elif (field == "name" and not prefix) or complete:
@@ -260,7 +263,7 @@ def _file_redirect(node: Any, data: bytes) -> tuple[bool, list[Any] | None]:
     elif destinations:
         target, *arguments = destinations
         raw = data[target.start_byte : target.end_byte].decode("ascii")
-        literal = _bash_word_shape(target, data) and _literal_word(raw, redirect_word=True) is not None
+        literal = _bash_word_shape(target, data) and _literal_word(raw, redirect_word="target") is not None
     else:
         return False, None
     if (arguments[-1] if arguments else target).end_byte != end:
