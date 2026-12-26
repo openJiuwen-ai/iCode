@@ -1,0 +1,27 @@
+plugin_api: 1
+id: icode/computer-use
+name: Computer Use
+description: Observe and control Windows desktop applications with a separately built native helper.
+version: 0.1.0
+settings:
+  inline_screenshots: {type: boolean, default: false}
+inputs:
+  helper: {type: path, kind: file}
+components:
+  extension/computer:
+    path: icode_computer_use
+    runtime: host
+    default_enabled: false
+    settings: [inline_screenshots]
+    inputs: [helper]
+    exports:
+      runtime: build
+      contexts: [computer_state]
+      tools:
+        - computer_list_apps
+        - computer_observe
+        - computer_act
+        - computer_app
+        - computer_clipboard
+        - computer_wait
+        - computer_close

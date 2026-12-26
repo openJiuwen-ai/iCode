@@ -232,6 +232,36 @@ After installation, run `icode workflow list` to find the qualified name. Run `i
 
 To attach MCP to the native Code agent in workflow nodes, use `--consumer workflow:Code`. The selector `--consumer Code` applies only to chat. Attaching an optional MCP server or extension to a plugin agent in chat keeps it optional in workflows. When an agent uses a plugin MCP server, its enabled MCP servers must have distinct names. Plugin extensions on the same agent must use distinct tool names and avoid iCode’s reserved names, registered sub-agents and active web tools. Before running the first node, iCode checks these names and the credentials required by plugin models and MCP servers. It checks native extension tool names when the agent loads the extensions, and MCP tool names when it connects to the servers.
 
+## Use Computer Use with Code
+
+On Windows 10 or 11, Computer Use can read windows and control the desktop. Review the Python package and the native helper source before proceeding. The ZIP contains the Python extension only. Build the helper with Rust and the MSVC toolchain, then bind its absolute path in PowerShell 7.3 or later. Only bind a trusted executable in a location protected from replacement. The path binding does not pin the binary contents. Run these commands from the source checkout root.
+
+```powershell
+icode plugin validate ./plugins/computer-use/bundle
+icode plugin pack ./plugins/computer-use/bundle --out ./computer-use.icode-plugin.zip
+icode plugin inspect ./computer-use.icode-plugin.zip
+icode plugin install ./computer-use.icode-plugin.zip --scope workdir --inactive
+uv run cargo build --locked --release --manifest-path plugins/computer-use/native/cua-helper/Cargo.toml
+$helper = (Resolve-Path ./plugins/computer-use/native/cua-helper/target/release/icode-cua-helper.exe).Path
+$inputRef = 'helper=' + (ConvertTo-Json -Compress -InputObject $helper)
+icode plugin configure icode/computer-use --scope workdir --consumer Code --attach extensions=extension/computer --bind-input $inputRef
+icode plugin show icode/computer-use --scope workdir
+```
+
+Reload iCode in this directory. The attachment applies only to Code chat. Ask Code to list windows with `computer_list_apps`, then inspect a specific window with `computer_observe` in `ui_tree` mode. Review requests to send input, change apps or use the clipboard. Run `computer_close` to release the desktop.
+
+A shutdown acknowledgement confirms input release. The helper can still require forced termination afterward. If an idle helper reports a release failure or leaves a pending input unconfirmed, the next session's attempt to take over stops before starting a new helper. Check the desktop and any held keys or mouse buttons before trying again. After an operation times out, check its effects before repeating it.
+
+Once a UI Automation target is observed in the foreground, takeover checks stay active through the follow-up screenshot. An action that stays in the background without desktop input or a checkpoint keeps its passive scope. If the helper lacks `continuous_capture`, keep the confirmed result and use `computer_observe` for a separate screenshot. Do not repeat the action.
+
+When a double-click stops with `uncertain`, the first press may already have changed the application. Check the result before continuing. User input during target or focus checks can also cause `human_takeover`. End the turn even if the step is also marked `uncertain`. After the final verified mouse or keyboard action, a change to the Windows input timestamp alone cannot distinguish software-generated events from typing in the same focused control. Leave the desktop idle until the tool returns. If the helper disconnects, the saved screenshot remains available. Use `computer_observe` again to obtain fresh references and a frame ID.
+
+The helper checks for takeover again after reading foreground control properties, immediately before writing or invoking an action. If a target error accompanies `human_takeover`, keep the error for diagnosis and end the turn immediately. Unrelated desktop activity alone does not stop passive work on background controls.
+
+Screenshots are saved locally. To also send them directly to a vision model, run `icode plugin configure icode/computer-use --scope workdir --set inline_screenshots=true` and reload. Screenshots can contain sensitive information. Close the tool before running `icode plugin disable icode/computer-use --scope workdir`.
+
+For keyboard shortcuts, separate nonempty keys with + (for example Ctrl + Enter). Empty segments such as Ctrl++ are rejected. In computer_observe, max_chars limits the UI tree. The state header, screenshot path and frame ID are separate.
+
 ## Manage and test plugins
 
 Use `/plugins show acme/review-kit` to check settings. Preview an installation with `/plugins plan ./review-kit --scope workdir`.

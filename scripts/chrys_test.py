@@ -239,6 +239,7 @@ REGULAR_RULES = (
     TestRule("tests/service/mcp/test_cache_e2e.py", ("tests/service/mcp/mcp_cache_probe_server.py",)),
     TestRule("tests/orchestration/engine/build/test_initialization.py", ("tests/support/mcp_reload_probe_server.py",)),
     TestRule("tests/app/tui/behaviors/test_startup_imports.py", ("src/chrys/**",)),
+    TestRule("tests/service/plugins/test_computer_use_bundle.py", ("plugins/computer-use/**",)),
     TestRule("tests/service/approval/test_formal_core.py", ("src/chrys/service/approval/principles.json",)),
     TestRule("tests/app/tui/screens/test_approval_review_reason.py", ("src/chrys/service/approval/principles.json",)),
     TestRule("tests/foundation/test_documentation.py", ("pyproject.toml", "docs/index.yaml")),

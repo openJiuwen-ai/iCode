@@ -232,6 +232,36 @@ bindings:
 
 给工作流中的原生 Code 节点挂载 MCP 时用 `--consumer workflow:Code`。单独的 `--consumer Code` 只影响聊天。插件 Agent 在清单中声明的可选 MCP 服务或扩展，即使在聊天中显式挂载，在工作流中仍然可选。Agent 启用插件 MCP 后，该 Agent 已启用的所有 MCP 服务不能重名。同一 Agent 下，插件扩展导出的工具名不能重复，也不能与 iCode 保留名称、已注册的子代理或已启用的 Web 工具重名。iCode 在执行首个节点前检查这些名称及插件模型和 MCP 服务所需的凭据。原生扩展的工具名在 Agent 加载扩展时检查，MCP 工具名在连接服务后检查。
 
+## 给 Code 接入 Computer Use
+
+Computer Use 可在 Windows 10 或 11 上读取窗口并操作桌面。请先审查 Python 包和原生助手源码。ZIP 只包含 Python 扩展。准备好 Rust 和 MSVC 工具链后，用 PowerShell 7.3 或更高版本构建助手并绑定绝对路径。路径绑定不会锁定文件内容，请只使用可信且受保护的可执行文件，防止文件被替换。在源码仓库根目录执行以下命令。
+
+```powershell
+icode plugin validate ./plugins/computer-use/bundle
+icode plugin pack ./plugins/computer-use/bundle --out ./computer-use.icode-plugin.zip
+icode plugin inspect ./computer-use.icode-plugin.zip
+icode plugin install ./computer-use.icode-plugin.zip --scope workdir --inactive
+uv run cargo build --locked --release --manifest-path plugins/computer-use/native/cua-helper/Cargo.toml
+$helper = (Resolve-Path ./plugins/computer-use/native/cua-helper/target/release/icode-cua-helper.exe).Path
+$inputRef = 'helper=' + (ConvertTo-Json -Compress -InputObject $helper)
+icode plugin configure icode/computer-use --scope workdir --consumer Code --attach extensions=extension/computer --bind-input $inputRef
+icode plugin show icode/computer-use --scope workdir
+```
+
+在此目录重新加载 iCode。挂载只对 Code 主对话生效。可让 Code 用 `computer_list_apps` 列出窗口，再用 `computer_observe` 的 `ui_tree` 模式查看指定窗口。请审查输入、应用操作和剪贴板请求。最后用 `computer_close` 释放桌面。
+
+助手确认已释放输入后，进程仍可能需要强制终止。回收空闲助手时，如果释放失败或未能确认待处理的输入已释放，本次会话接管会在新助手启动前停止。请检查桌面状态、按键和鼠标按钮后再试。操作超时后，请先确认操作是否已生效，避免重复执行。
+
+一旦检测到 UI 自动化目标进入前台，接管检查就会持续到关联截图结束。全程在后台且未使用桌面输入或检查点的操作保持被动模式。若 helper 缺少 `continuous_capture`，保留已确认的操作结果，单独使用 `computer_observe` 截图，不要重复操作。
+
+双击返回 `uncertain` 时，第一击可能已经生效，请先核实结果。核对目标或焦点时发生的用户输入也可能触发 `human_takeover`。即使步骤同时标记为 `uncertain`，也应结束本轮操作。最后一次鼠标或键盘操作完成校验后，若焦点和指针保持不变，Windows 输入时间戳无法区分软件注入和在原控件中继续打字。请等工具返回后再操作桌面。若 helper 断连，已保存的截图仍可查看，继续操作前用 `computer_observe` 获取新引用和帧 ID。
+
+助手在读取前台控件属性后、实际写入或激活前再次检查用户接管。若回执同时包含目标错误和 `human_takeover`，请保留错误供排查，并立即结束本轮。被动操作后台控件时，无关的桌面活动不会单独触发接管。
+
+截图保存在本地，可能含有敏感信息。若还需要直接发送给视觉模型，执行 `icode plugin configure icode/computer-use --scope workdir --set inline_screenshots=true` 后重新加载。请先关闭工具，再执行 `icode plugin disable icode/computer-use --scope workdir` 停用插件。
+
+快捷键用 + 分隔非空键名，例如 Ctrl + Enter。Ctrl++ 等含空段的写法会被拒绝。computer_observe 的 max_chars 限制界面树长度，状态头、截图路径和帧 ID 单独返回。
+
 ## 管理与验证
 
 用 `/plugins show acme/review-kit` 查看设置。安装前可用 `/plugins plan ./review-kit --scope workdir` 预览改动。
