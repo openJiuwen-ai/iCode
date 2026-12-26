@@ -11,10 +11,12 @@ from __future__ import annotations
 import hashlib
 import os
 from collections.abc import Collection, Iterator, Mapping
+from copy import copy
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, cast
 
+from chrys.foundation.auto_memory_paths import ReservedPathScan, is_reserved_auto_memory_path
 from chrys.foundation.i18n import DisplayJoined, DisplayPath, DisplaySequence, MessageDef, MessageRef, msg
 from chrys.foundation.models.mutation_scope import ChatTurnScope, WorkflowRunScope
 from chrys.foundation.platform.paths import display_relpath
@@ -88,6 +90,10 @@ _EXCLUSION_CONTESTED = msg(
 _EXCLUSION_PEER_MODIFIED_SINCE = msg(
     "rollback.exclusion.peer_modified_since",
     fallback="changed by another session since",
+)
+_EXCLUSION_AUTO_MEMORY = msg(
+    "rollback.exclusion.auto_memory",
+    fallback="auto-memory files are kept across sessions",
 )
 EXCLUSION_PREVIEW_ITEM = msg(
     "rollback.exclusion.preview_item",
@@ -368,6 +374,16 @@ class RollbackExclusionReason(Enum):
     FOREIGN = "foreign"  # change attributed to a peer session
     CONTESTED = "contested"  # local + peer writes on the same path
     PEER_MODIFIED_SINCE = "peer_modified_since"  # peer claim newer than our last mutation
+    AUTO_MEMORY = "auto_memory"  # reserved cross-session auto-memory data
+
+
+def _is_reserved_auto_memory(path: str | None, *, scan: ReservedPathScan | None = None) -> bool:
+    if not path:
+        return False
+    try:
+        return is_reserved_auto_memory_path(path, scan=scan)
+    except OSError, ValueError:
+        return False
 
 
 _EXCLUSION_LABELS: dict[RollbackExclusionReason, MessageDef] = {
@@ -379,6 +395,7 @@ _EXCLUSION_LABELS: dict[RollbackExclusionReason, MessageDef] = {
     RollbackExclusionReason.FOREIGN: _EXCLUSION_FOREIGN,
     RollbackExclusionReason.CONTESTED: _EXCLUSION_CONTESTED,
     RollbackExclusionReason.PEER_MODIFIED_SINCE: _EXCLUSION_PEER_MODIFIED_SINCE,
+    RollbackExclusionReason.AUTO_MEMORY: _EXCLUSION_AUTO_MEMORY,
 }
 
 
@@ -582,6 +599,78 @@ class RollbackPlan:
     # File-tool sources already back at their pre-image when planning.
     matched_sources: frozenset[str] = frozenset()
 
+    # Set once __post_init__ has removed reserved paths from every write surface.
+    _sanitized: bool = field(default=False, init=False, repr=False, compare=False)
+    # Sanitized paths a selection may name, built once with the plan.
+    _ordinary_paths: frozenset[str] = field(default=frozenset(), init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Remove reserved auto-memory data once, at construction or replacement."""
+        reserved_cache: dict[str, bool] = {}
+        scan = ReservedPathScan()
+
+        def reserved(path: str) -> bool:
+            cached = reserved_cache.get(path)
+            if cached is None:
+                cached = _is_reserved_auto_memory(path, scan=scan)
+                reserved_cache[path] = cached
+            return cached
+
+        def ordinary(path: str) -> bool:
+            return not reserved(path) and not reserved(self.path_for(path))
+
+        entries = [(path, snap) for path, snap in self.entries if ordinary(path) and not reserved(snap.path)]
+        recovery = tuple(snap for snap in self.recovery_snapshots if ordinary(snap.path))
+        moves = {
+            path: tuple(source for source in sources if ordinary(source))
+            for path, sources in self.move_sources.items()
+            if ordinary(path)
+        }
+        endpoints = {path: endpoint for path, endpoint in self.endpoints.items() if ordinary(path)}
+        copies = {path: inputs for path, inputs in self.live_copies.items() if ordinary(path)}
+        aliases = {path: mapped for path, mapped in self.aliases.items() if ordinary(path) and ordinary(mapped)}
+        matched_sources = frozenset(path for path in self.matched_sources if ordinary(path))
+        # Always detach caller-owned containers: a post-init append must not
+        # reintroduce a reserved path.  live_copies keeps its input dict objects.
+        object.__setattr__(self, "entries", entries)
+        object.__setattr__(self, "recovery_snapshots", recovery)
+        object.__setattr__(self, "move_sources", moves)
+        object.__setattr__(self, "endpoints", endpoints)
+        object.__setattr__(self, "live_copies", copies)
+        object.__setattr__(self, "aliases", aliases)
+        object.__setattr__(self, "matched_sources", matched_sources)
+        ordinary_paths: set[str] = set(matched_sources)
+        ordinary_paths.update(path for path, _snap in entries)
+        ordinary_paths.update(snap.path for snap in recovery)
+        ordinary_paths.update(moves)
+        ordinary_paths.update(source for sources in moves.values() for source in sources)
+        ordinary_paths.update(endpoints)
+        ordinary_paths.update(copies)
+        ordinary_paths.update(aliases)
+        ordinary_paths.update(aliases.values())
+        ordinary_paths.update(path for path, _reason in self.exclusions if ordinary(path))
+        object.__setattr__(self, "_ordinary_paths", frozenset(ordinary_paths))
+        object.__setattr__(self, "_sanitized", True)
+
+    def _copy_sanitized(self) -> RollbackPlan:
+        """Shallow-copy a sanitized plan before a field-level filtered update."""
+        plan = copy(self)
+        object.__setattr__(plan, "_sanitized", True)
+        return plan
+
+    def _without_reserved_entries(self) -> RollbackPlan:
+        """Keep the tracker-facing guard cheap for an already sanitized plan."""
+        return self if self._sanitized else replace(self)
+
+    def without_recovery_snapshots(self) -> RollbackPlan:
+        """Mark recovery snapshots exported without changing any path set."""
+        if not self.recovery_snapshots and self.prepared_recovery:
+            return self
+        plan = self._copy_sanitized()
+        object.__setattr__(plan, "recovery_snapshots", ())
+        object.__setattr__(plan, "prepared_recovery", True)
+        return plan
+
     def restore_groups(self, selected: set[str]) -> Iterator[list[str]]:
         """Iterative Kosaraju traversal, yielding each source group before its landings."""
         targets = _dependents(self.move_sources)
@@ -627,13 +716,14 @@ class RollbackPlan:
         added = [(path, blocked[path]) for path, _ in self.entries if path in blocked]
         if not added:
             return self
-        return replace(
-            self,
-            recovery_snapshots=self.recovery_snapshots
-            + tuple(snap for path, snap in self.entries if path in blocked and snap.content_hash),
-            entries=[row for row in self.entries if row[0] not in blocked],
-            exclusions=sorted([*self.exclusions, *added], key=lambda row: row[0]),
+        recovery = self.recovery_snapshots + tuple(
+            snap for path, snap in self.entries if path in blocked and snap.content_hash
         )
+        plan = self._copy_sanitized()
+        object.__setattr__(plan, "recovery_snapshots", recovery)
+        object.__setattr__(plan, "entries", [row for row in self.entries if row[0] not in blocked])
+        object.__setattr__(plan, "exclusions", sorted([*self.exclusions, *added], key=lambda row: row[0]))
+        return plan
 
     def path_for(self, path: str) -> str:
         """The spelling shared by preview, peer checks and restoration in this window."""
@@ -648,23 +738,26 @@ class RollbackPlan:
         self, only_paths: set[str] | None, recovery_only: tuple[str, ...], *, before_peer_check: RollbackPlan
     ) -> RollbackPlan:
         """Narrow the peer-checked plan without losing backups offered in preview."""
-        plan = self
+        base = self
+        plan = base
         if recovery_only:
             # A path that became eligible again is still only authorized for export.
-            pinned = {self.path_for(path) for path in recovery_only}
-            plan = self.exclude_unavailable(
+            pinned = {mapped for path in recovery_only if (mapped := base.path_for(path)) in base._ordinary_paths}
+            plan = base.exclude_unavailable(
                 dict.fromkeys(pinned, RollbackExclusionReason.UNVERIFIED_CONTENT)
             ).exclude_blocked_moves()
             # Peer claims already removed their entries. Keep the peer reason
             # and take only the promised pre-images from the unfiltered plan.
             claimed = {
                 path
-                for path, reason in self.exclusions
+                for path, reason in base.exclusions
                 if path in pinned and reason is RollbackExclusionReason.PEER_MODIFIED_SINCE
             }
             if claimed:
                 copies = tuple(s for p, s in before_peer_check.entries if p in claimed and s.content_hash)
-                plan = replace(plan, recovery_snapshots=plan.recovery_snapshots + copies)
+                snapshots = plan.recovery_snapshots + copies
+                plan = plan._copy_sanitized()
+                object.__setattr__(plan, "recovery_snapshots", snapshots)
         if not only_paths:
             return plan
         selection = plan.select(only_paths)
@@ -676,9 +769,10 @@ class RollbackPlan:
     def select(self, only_paths: set[str] | None) -> RollbackSelection:
         """Resolve one choice against this plan, without consulting the filesystem."""
         if only_paths is None:
-            paths = self.paths
+            paths = {path for path, _snap in self.entries}
             return RollbackSelection(self, self.entries, paths, set(), blocked_landings(self.move_sources, paths))
         requested = {self.path_for(path) for path in only_paths}
+        requested = {path for path in requested if path in self._ordinary_paths}
         included = requested.copy()
         # A hidden intermediate can satisfy a dependency, never grant write access.
         if requested and self.move_sources:
@@ -753,24 +847,29 @@ class RollbackSelection:
         Equal content does not imply a move or authorize restoring a peer.
         It only tells us which omitted backup can preserve those bytes.
         """
-        if not self.plan.endpoints or not self.entries or len(self.entries) == len(self.plan.entries):
-            return self.plan
+        plan = self.plan
+        if not plan.endpoints or not self.entries or len(self.entries) == len(plan.entries):
+            return plan
         selected = dict(self.entries)
         blocked = self.blocked_targets
         at_risk = {
             end.digest
             for path, snap in selected.items()
-            if path not in blocked and (end := self.plan.endpoints.get(path)) and end.digest and not end.matches(snap)
+            if path not in blocked and (end := plan.endpoints.get(path)) and end.digest and not end.matches(snap)
         }
         extra = tuple(
             snap
-            for path, snap in self.plan.entries
+            for path, snap in plan.entries
             if path not in selected
             and snap.content_hash in at_risk
-            and path in self.plan.endpoints
-            and not self.plan.endpoints[path].matches(snap)
+            and path in plan.endpoints
+            and not plan.endpoints[path].matches(snap)
         )
-        return replace(self.plan, recovery_snapshots=self.plan.recovery_snapshots + extra) if extra else self.plan
+        if not extra:
+            return plan
+        updated = plan._copy_sanitized()
+        object.__setattr__(updated, "recovery_snapshots", plan.recovery_snapshots + extra)
+        return updated
 
     def output_protection(self) -> tuple[list[FileSnapshot], dict[str, list[FileSnapshot]]]:
         """A prediction may select a file, but cannot discard its only recorded version.
@@ -785,15 +884,33 @@ class RollbackSelection:
         selected = dict(self.entries)
         empty = hashlib.sha256(b"").hexdigest()
         outputs = []
+        source_cache: dict[str, bool] = {}
+        scan = ReservedPathScan()
+
+        def exportable_source(path: str) -> bool:
+            cached = source_cache.get(path)
+            if cached is not None:
+                return cached
+            result = True
+            if any(_is_reserved_auto_memory(candidate, scan=scan) for candidate in (path, self.plan.path_for(path))):
+                result = False
+            else:
+                try:
+                    result = not _is_reserved_auto_memory(os.path.realpath(path), scan=scan)
+                except OSError, ValueError:
+                    result = True
+            source_cache[path] = result
+            return result
+
         for path, snap in selected.items():
             end = self.plan.endpoints.get(path)
             if path in self.blocked or not end or not end.digest or end.digest == empty or end.matches(snap):
                 continue
             for source in self.plan.move_sources.get(path, ()):
-                if source in selected and end.matches(selected[source]):
+                if source in selected and end.matches(selected[source]) and exportable_source(source):
                     witnesses.setdefault(path, []).append(selected[source])
             for source, digest in self.plan.live_copies.get(path, {}).items():
-                if digest == end.digest:
+                if digest == end.digest and exportable_source(source):
                     witnesses.setdefault(path, []).append(
                         FileSnapshot(
                             path=source,

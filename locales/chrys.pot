@@ -1128,6 +1128,12 @@ msgstr ""
 msgid "rollback.detection_incomplete"
 msgstr ""
 
+#. English: auto-memory files are kept across sessions
+#. chrys-meta={"fingerprint":"f8f0f1ce97edbb7ec8ab94ce1f0d621e26e85be379115dccfbb56eda59caed15","multiline":false,"placeholders":[]}
+#: src/chrys/service/mutations/types.py
+msgid "rollback.exclusion.auto_memory"
+msgstr ""
+
 #. English: over backup limit, partial scan/revert
 #. chrys-meta={"fingerprint":"2f5f524c2a0c8b0734401d484b264f82ff91d3f23d8f1268a8ad1407e0ce801e","multiline":false,"placeholders":[]}
 #: src/chrys/service/mutations/types.py
@@ -1672,6 +1678,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"5020af70c5a34b70b338533df2eb41a0df55f8b80eddb8901a47c51d09a1ff2f","multiline":false,"placeholders":["raw"]}
 #: src/chrys/app/cli/headless.py
 msgid "settings.max_transient_retries_invalid"
+msgstr ""
+
+#. English: Auto memory
+#. chrys-meta={"fingerprint":"9166827e877a26fd4eb79169d4fd14e436c15bf1d31780775726822f442f7ac0","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.memory.enabled.label"
 msgstr ""
 
 #. English: Active model profile
@@ -13933,6 +13945,13 @@ msgstr ""
 msgid "tui.settings.hint.log.raw_http_capture"
 msgstr ""
 
+#. English: Off by default. Lets the agent remember your preferences and
+#. project notes across sessions.
+#. chrys-meta={"fingerprint":"29e7b4c86073a311a8a0303ad5388b3a6dd3fabeda2b773d64b71eacc5c6ed39","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.hint.memory.enabled"
+msgstr ""
+
 #. English: Model that judges tool approvals in auto mode.
 #. chrys-meta={"fingerprint":"0aed872b52f4930ab2a4b8e8b87e66cb9a4316af94931942784af1fbe4e3d77e","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
@@ -14428,6 +14447,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"4b6754ce2866926ccc92c74902a60ded9b3b38ff000b035d6541268c190ff7e7","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.section.location"
+msgstr ""
+
+#. English: Memory
+#. chrys-meta={"fingerprint":"5d78de5f287ee81483b01dfb8ed998210c8f230f9980449295f2c8139501fbed","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.section.memory"
 msgstr ""
 
 #. English: Model roles

@@ -110,11 +110,16 @@ from chrys.foundation.models.ask_user import AskUserQuestion, validate_request_i
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.text.encoding import EncodingDetector, decode_bytes
 from chrys.orchestration.session_host import Cancelled, EndTurn, Errored, Refused, TurnOutcome
-from chrys.service.mutations.types import FileMutationTextSnapshot
+from chrys.service.mutations.projection import (
+    MutationPathClassifier,
+    ProjectedEndpoints,
+    project_mutation_endpoints,
+)
+from chrys.service.mutations.types import FileMutationTextSnapshot, MutationLog
 
 if TYPE_CHECKING:
     from chrys.app.plugin_management import Preview
-    from chrys.service.mutations.types import FileHashDiff
+    from chrys.service.mutations.types import FileHashDiff, FileSnapshot
     from chrys.service.trajectory.state import TurnRecord
 
 _ALLOW_OPTION_ID = "allow"
@@ -2173,11 +2178,30 @@ class ChrysAcpServer:
             }
         file_summary = tracker.get_session_file_summary()
         records = engine.turn_records()
-        return {
-            "sessionId": session_id,
-            "currentTurn": engine.current_turn_number,
-            "availableRollbackTurns": engine.available_rollback_turns(),
-            "turns": [
+        classifier = MutationPathClassifier()
+        turns_payload: list[dict[str, Any]] = []
+        for turn in tracker.get_all_turns():
+            mutations: list[dict[str, Any]] = []
+            for mutation in turn.mutations:
+                projected = project_mutation_endpoints(
+                    mutation.path,
+                    mutation.operation,
+                    mutation.old_path,
+                    before_hash=mutation.before_hash,
+                    before_skip=mutation.before_skip,
+                    classifier=classifier,
+                )
+                if projected is None:
+                    continue
+                # Exact stored key: resolving the path here would call realpath
+                # on the event loop and could follow a redirected source dir.
+                source_snapshot = (
+                    tracker.log.snapshots.get(MutationLog.snapshot_key(projected.path, turn.period_index))
+                    if projected.source_delete
+                    else None
+                )
+                mutations.append(_mutation_payload(mutation, projected, source_snapshot))
+            turns_payload.append(
                 {
                     # The chat turn's mutation period is numbered, not indexed by
                     # turn identity, so the id is resolved through the registry.
@@ -2186,11 +2210,15 @@ class ChrysAcpServer:
                     # last one is not necessarily this period's owner.
                     "turnNumber": turn.turn_id,
                     "turnId": _turn_id_for_ordinal(records, turn.turn_id),
-                    "mutationCount": len(turn.mutations),
-                    "mutations": [_mutation_payload(mutation) for mutation in turn.mutations],
+                    "mutationCount": len(mutations),
+                    "mutations": mutations,
                 }
-                for turn in tracker.get_all_turns()
-            ],
+            )
+        return {
+            "sessionId": session_id,
+            "currentTurn": engine.current_turn_number,
+            "availableRollbackTurns": engine.available_rollback_turns(),
+            "turns": turns_payload,
             "files": [
                 {
                     "path": path,
@@ -2207,8 +2235,9 @@ class ChrysAcpServer:
                 }
                 for path, diff in sorted(file_summary.items())
                 # Content withheld by SnapshotPolicy (too large / binary):
-                # a None hash would mis-read as create/delete.
-                if not diff.content_unavailable
+                # a None hash would mis-read as create/delete.  The shared
+                # classifier reuses the turn rows' reserved-path checks.
+                if not diff.content_unavailable and not classifier.is_reserved(path)
             ],
         }
 
@@ -2218,9 +2247,12 @@ class ChrysAcpServer:
         if tracker is None:
             return {"sessionId": session_id, "entries": []}
         summary = tracker.get_turn_file_summary(turn) if turn is not None else tracker.get_session_file_summary()
+        classifier = MutationPathClassifier()
         entries = []
         for file_path, diff in sorted(summary.items()):
             if path is not None and file_path != path:
+                continue
+            if classifier.is_reserved(file_path):
                 continue
             if diff.content_unavailable:
                 continue
@@ -2786,20 +2818,34 @@ def _turn_id_for_ordinal(records: Sequence[TurnRecord], turn_number: int) -> str
     return matches[0].turn_id if len(matches) == 1 else None
 
 
-def _mutation_payload(mutation: Any) -> dict[str, Any]:
+def _mutation_payload(
+    mutation: Any, projected: ProjectedEndpoints, source_snapshot: FileSnapshot | None = None
+) -> dict[str, Any]:
+    if projected.source_delete:
+        # A move into reserved memory shows its ordinary source deletion; use
+        # that turn's source snapshot and never the hidden target's hashes.
+        before_hash = source_snapshot.content_hash if source_snapshot is not None else None
+        before_skip = source_snapshot.skip_reason if source_snapshot is not None else None
+        after_hash = None
+        after_skip = None
+    else:
+        before_hash = mutation.before_hash
+        before_skip = mutation.before_skip
+        after_hash = mutation.after_hash
+        after_skip = mutation.after_skip
     return {
-        "path": mutation.path,
-        "operation": mutation.operation.value,
+        "path": projected.path,
+        "operation": projected.operation.value,
         "source": mutation.source.value,
         "toolCallId": mutation.tool_call_id,
         "timestamp": mutation.timestamp,
-        "oldPath": mutation.old_path,
-        "beforeHash": mutation.before_hash,
-        "afterHash": mutation.after_hash,
+        "oldPath": projected.old_path,
+        "beforeHash": before_hash,
+        "afterHash": after_hash,
         # Why a side's content backup was withheld ("too_large" /
         # "binary"), or None when the hash is real / the file was absent.
-        "beforeSkip": mutation.before_skip.value if mutation.before_skip else None,
-        "afterSkip": mutation.after_skip.value if mutation.after_skip else None,
+        "beforeSkip": before_skip.value if before_skip else None,
+        "afterSkip": after_skip.value if after_skip else None,
         # Attribution confidence ("proven" / "assumed" / "foreign") and
         # peer-conflict flag.  Raw turn payloads stay unfiltered —
         # foreign rows remain present so clients can filter or badge

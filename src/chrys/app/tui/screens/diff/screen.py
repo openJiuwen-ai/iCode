@@ -79,6 +79,7 @@ from chrys.foundation.i18n import DisplayPath, MessageDef, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.mutation_scope import MutationScope, WorkflowRunScope
 from chrys.foundation.platform.paths import display_relpath
+from chrys.service.mutations.projection import MutationPathClassifier, project_mutation_endpoints
 from chrys.service.mutations.types import MutationOp, MutationProvenance, SnapshotSkipReason
 
 if TYPE_CHECKING:
@@ -337,21 +338,33 @@ def _build_period_entries(tracker, turn, cwd: str, *, include_content: bool = Tr
     old_paths: dict[str, str | None] = {}
     sources: dict[str, str] = {}
     changed_at: dict[str, float] = {}
+    classifier = MutationPathClassifier()
     for m in turn.mutations:
         # Foreign rows are excluded from the summary fold below; keep
         # this metadata consistent or a peer's op/old_path/source leaks
         # onto a row whose hashes came from our rows only.
         if m.provenance is MutationProvenance.FOREIGN:
             continue
+        projected = project_mutation_endpoints(
+            m.path,
+            m.operation,
+            m.old_path,
+            before_hash=m.before_hash,
+            before_skip=m.before_skip,
+            classifier=classifier,
+        )
+        if projected is None:
+            continue
+        path = projected.path
         if (change_time := m.changed_at) is not None:
-            changed_at[m.path] = max(changed_at.get(m.path, 0.0), change_time)
-            if m.old_path:
-                changed_at[m.old_path] = max(changed_at.get(m.old_path, 0.0), change_time)
-        last_op[m.path] = m.operation
-        old_paths[m.path] = m.old_path
-        sources[m.path] = _merge_source(sources.get(m.path, ""), m.source.value)
-        if m.old_path:
-            sources[m.old_path] = _merge_source(sources.get(m.old_path, ""), m.source.value)
+            changed_at[path] = max(changed_at.get(path, 0.0), change_time)
+            if projected.old_path:
+                changed_at[projected.old_path] = max(changed_at.get(projected.old_path, 0.0), change_time)
+        last_op[path] = projected.operation
+        old_paths[path] = projected.old_path
+        sources[path] = _merge_source(sources.get(path, ""), m.source.value)
+        if projected.old_path:
+            sources[projected.old_path] = _merge_source(sources.get(projected.old_path, ""), m.source.value)
 
     file_summary = {
         path: diff
@@ -374,6 +387,8 @@ def _build_period_entries(tracker, turn, cwd: str, *, include_content: bool = Tr
     entries: list[DiffFileEntry] = []
     store = tracker.store
     for file_path, diff in file_summary.items():
+        if classifier.is_reserved(file_path):
+            continue
         if file_path in moved_sources and diff.after is None and diff.after_skip is None:
             continue
         # Content withheld by SnapshotPolicy (too large / binary): no
@@ -414,6 +429,7 @@ def _build_period_entries(tracker, turn, cwd: str, *, include_content: bool = Tr
             bytes_changed=not diff.is_net_zero or bool(content_omitted),
             before_hash=diff.before,
             after_hash=diff.after,
+            before_skip=diff.before_skip,
             source=sources.get(file_path, ""),
             content_omitted=content_omitted,
             before_available=content.before_available,
@@ -446,24 +462,40 @@ def _build_session_entries(tracker, cwd: str, *, include_content: bool = True) -
     old_paths: dict[str, str | None] = {}
     sources: dict[str, str] = {}
     changed_at: dict[str, float] = {}
+    classifier = MutationPathClassifier()
     for turn in sorted(tracker.get_all_periods(), key=lambda period: period.period_index):
         for m in turn.mutations:
             # Match the summary fold: foreign rows must not contribute
             # a MOVE's old_path or their source marker to our entries.
             if m.provenance is MutationProvenance.FOREIGN:
                 continue
+            projected = project_mutation_endpoints(
+                m.path,
+                m.operation,
+                m.old_path,
+                before_hash=m.before_hash,
+                before_skip=m.before_skip,
+                classifier=classifier,
+            )
+            if projected is None:
+                continue
+            path = projected.path
             if (change_time := m.changed_at) is not None:
-                changed_at[m.path] = max(changed_at.get(m.path, 0.0), change_time)
-                if m.old_path:
-                    changed_at[m.old_path] = max(changed_at.get(m.old_path, 0.0), change_time)
-            sources[m.path] = _merge_source(sources.get(m.path, ""), m.source.value)
-            if m.old_path:
-                old_paths[m.path] = m.old_path
-                sources[m.old_path] = _merge_source(sources.get(m.old_path, ""), m.source.value)
+                changed_at[path] = max(changed_at.get(path, 0.0), change_time)
+                if projected.old_path:
+                    changed_at[projected.old_path] = max(changed_at.get(projected.old_path, 0.0), change_time)
+            sources[path] = _merge_source(sources.get(path, ""), m.source.value)
+            if projected.old_path:
+                old_paths[path] = projected.old_path
+                sources[projected.old_path] = _merge_source(sources.get(projected.old_path, ""), m.source.value)
+            elif m.old_path and not projected.source_delete:
+                old_paths[path] = None
 
     entries: list[DiffFileEntry] = []
     store = tracker.store
     for file_path, diff in file_summary.items():
+        if classifier.is_reserved(file_path):
+            continue
         # Content withheld by SnapshotPolicy on either side: keep the
         # row (it IS a net change — fully-skipped files are already
         # netted out by the tracker) but mark it so the pane renders a
@@ -509,6 +541,7 @@ def _build_session_entries(tracker, cwd: str, *, include_content: bool = True) -
             bytes_changed=True,
             before_hash=diff.before,
             after_hash=diff.after,
+            before_skip=diff.before_skip,
             source=sources.get(file_path, ""),
             content_omitted=content_omitted,
             before_available=content.before_available,

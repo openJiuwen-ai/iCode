@@ -48,7 +48,7 @@ from chrys.foundation.models.plugins import MANAGED_PLUGIN_HISTORY_KEY
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.retry import RetryAttemptInfo
-from chrys.foundation.tool_kinds import KIND_FILESYSTEM_READ, KIND_SHELL, get_tool_kind
+from chrys.foundation.tool_kinds import KIND_FILESYSTEM_READ, KIND_FILESYSTEM_WRITE, KIND_SHELL, get_tool_kind
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.chrys_headers import RequestRole
 from chrys.foundation.util.imports import import_off_loop
@@ -86,6 +86,7 @@ from chrys.service.agent_middleware.system_reminder import SystemReminderMiddlew
 from chrys.service.approval.evidence import compute_scope_fingerprint
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding
+from chrys.service.context.auto_memory import AutoMemoryInstructionsProvider, prepare_auto_memory
 from chrys.service.context.compaction.last_words_state import DropRoundBreakerState, LastWordsState
 from chrys.service.context.compaction.spill import COMPACTIONS_DIR_NAME
 from chrys.service.context.memory_loader import MemoryContent, load_memory_content, memory_truncated_warning
@@ -293,6 +294,8 @@ async def build_agent(
     sub_agent_shows_answer_text: bool = True,
     pause_failed_sub_agents: bool = True,
     include_managed_skills: bool = False,
+    auto_memory_host: bool = True,
+    auto_memory_read_only: bool = False,
 ) -> AgentBuildResult:
     """Build an ``Agent``, ``TurnBindings``, and all supporting infrastructure.
 
@@ -433,13 +436,6 @@ async def build_agent(
                     "state": sub_agent_registration_state(resolved, acp_depth=acp_depth),
                 }
             )
-        agent_profile_fingerprint = agent_profile_context_fingerprint(
-            profile,
-            memory_text=memory_text,
-            effective_sub_agents=effective_sub_agents,
-            allow_user_interaction=allow_user_interaction,
-        )
-
         # Resolve session-scoped log directories from a single session_dir source.
         # If the caller didn't pass session_dir (e.g. engine with no state_store)
         # but a session_id exists, fall back to the active sessions directory — this
@@ -837,6 +833,31 @@ async def build_agent(
         await _progress(AGENT_LOAD_PHASE_AGENT, "Finalizing agent", status=AGENT_LOAD_STATUS_RUNNING)
         tool_names = [t.name for t in tools]
         tool_kinds = {t.name: k for t in tools if (k := get_tool_kind(t))}
+        has_auto_memory_read = tool_kinds.get("read_file") == KIND_FILESYSTEM_READ
+        has_auto_memory_write = any(
+            tool_kinds.get(name) == KIND_FILESYSTEM_WRITE for name in ("write_file", "edit_file")
+        )
+        auto_memory = await prepare_auto_memory(
+            settings,
+            host_eligible=auto_memory_host and acp_depth == 0 and not guard.confined(),
+            cwd=runtime.cwd,
+            has_read_tool=has_auto_memory_read,
+            has_write_tool=has_auto_memory_write,
+            read_only_requested=auto_memory_read_only,
+            max_context_tokens=active_profile.max_context_tokens,
+            static_memory_text=memory_content.text,
+            workspace_folders=tuple(runtime.workspace_folders),
+            working_dirs=tuple(directory.path for directory in runtime.working_dirs),
+        )
+        if auto_memory.active:
+            context_providers.append(AutoMemoryInstructionsProvider(auto_memory.guidance))
+        agent_profile_fingerprint = agent_profile_context_fingerprint(
+            profile,
+            memory_text=memory_text,
+            effective_sub_agents=effective_sub_agents,
+            allow_user_interaction=allow_user_interaction,
+            auto_memory=auto_memory.fingerprint,
+        )
         context_tool_names = ctx.context_mgmt_provider.tool_names if ctx.context_mgmt_provider is not None else []
         skill_tool_names = skills_provider.tool_names if skills_provider is not None else []
         mcp_failures = {name: str(err) for name, err in (mcp_adapter.failures if mcp_adapter else {}).items()}
@@ -907,6 +928,10 @@ async def build_agent(
             file_change_provider=file_change_provider,
             extension_contexts=extensions.contexts,
         )
+        if auto_memory.active:
+            reminder_inputs["auto_memory_text"] = auto_memory.reminder_text
+            if not auto_memory.read_only:
+                reminder_inputs["auto_memory_writable"] = True
 
         # Wire up Phase 4 LAST_WORDS generator for the main agent.  Sub-agents
         # do the same wiring in ``SubAgentTools.register`` using their own
@@ -1109,6 +1134,9 @@ async def build_agent(
             background_tasks=background_tasks,
             shows_answer_text=shows_answer_text,
             extension_hooks=extensions.tool_hooks,
+            tool_result_observer=(
+                reminder_middleware.note_tool_call if auto_memory.active and not auto_memory.read_only else None
+            ),
         )
 
         return AgentBuildResult(

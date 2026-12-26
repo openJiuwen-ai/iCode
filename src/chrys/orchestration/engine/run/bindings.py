@@ -108,12 +108,14 @@ from chrys.service.session.message_metadata import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from typing import Any
 
     from chrys.foundation.events.bus import EventBus
     from chrys.foundation.models.invocations import ContentStatus
     from chrys.foundation.trajectory.context import TrajectoryContext
     from chrys.kernel import AgentResponse, ChatResponse, LoopRecorder, Message
     from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolHooks
+    from chrys.service.agent_middleware.events.tool_events import ToolResultObserver
     from chrys.service.agent_middleware.injection import InjectionMiddleware, QueuedInjection
     from chrys.service.agent_middleware.reminders.skills import SkillReferenceReminder
     from chrys.service.context.compaction import UnifiedContextStrategy
@@ -216,6 +218,7 @@ class TurnBindings:
         background_tasks: BackgroundTasks | None = None,
         shows_answer_text: bool = True,
         extension_hooks: ExtensionToolHooks | None = None,
+        tool_result_observer: ToolResultObserver | None = None,
     ) -> None:
         self.resource_scope = conversation
         self._agent = agent
@@ -354,6 +357,7 @@ class TurnBindings:
             on_start_published=self._local_call_start_published,
             tool_result_ceiling_tokens=tool_result_ceiling_tokens,
             extension_hooks=extension_hooks,
+            tool_result_observer=tool_result_observer,
         )
 
     @property

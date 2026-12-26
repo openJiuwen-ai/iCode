@@ -208,6 +208,7 @@ _message_ids: set[str | tuple[str, str]] = {
     "rollback.exclusion.peer_modified_since",
     "rollback.exclusion.preview_item",
     "rollback.exclusion.unrestorable",
+    "rollback.exclusion.auto_memory",
     "rollback.file_results",
     "rollback.finish_failed",
     "rollback.no_session",

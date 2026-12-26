@@ -726,6 +726,7 @@ def configured_sessions_dir(raw: str) -> Path | None:
 
 _LABEL_MODEL_PROFILE_ACTIVE = msg("settings.model.profile.active.label", fallback="Active model profile")
 _LABEL_AGENT_DEFAULT_PROFILE = msg("settings.agent.default_profile.label", fallback="Default agent")
+_LABEL_MEMORY_ENABLED = msg("settings.memory.enabled.label", fallback="Auto memory")
 _LABEL_MODEL_ROLE_APPROVAL_JUDGE = msg("settings.model.role.approval_judge.label", fallback="Approval judge model")
 _LABEL_MODEL_ROLE_SESSION_TITLE = msg("settings.model.role.session_title.label", fallback="Session title model")
 _LABEL_SESSION_TITLE_AUTO = msg("settings.session.title.auto.label", fallback="Auto-generate session titles")
@@ -971,6 +972,20 @@ class Settings:
         ),
     )
 
+    # Auto memory stays user-level so a working directory cannot opt a session
+    # into reading or guiding writes to the user's memory directories.
+    memory_enabled: bool = field(
+        default=False,
+        metadata=spec(
+            key="memory.enabled",
+            label=_LABEL_MEMORY_ENABLED,
+            coerce=bool_coercer(),
+            apply=Apply.RELOAD,
+            group="agent",
+            kind=Kind.BOOL,
+            workdir_merge=WorkdirMerge.DENY,
+        ),
+    )
     # Approval judge model profile ID.  Empty = use the main agent's
     # active profile.  Looked up by ``resolve_judge_profile``.
     approval_judge_model_profile: str = field(

@@ -45,6 +45,7 @@ The active model and model roles accept a profile ID or a unique profile name. F
 | YAML key | Environment variable | Default | Type, values, and effect |
 | --- | --- | --- | --- |
 | `agent.default_profile` | `CHRYS_DEFAULT_AGENT` | `Code` | String; default agent on next TUI launch (does not switch the active session); explicit `--agent` takes precedence |
+| `memory.enabled` | None | `false` | Boolean; enable auto memory for the main agent across Global and workspace projects (shared per Git repository, isolated per folder outside Git; user settings only, cannot be overridden by working-directory settings). See [Auto memory](../guides/configuration/memory.md#auto-memory) |
 | `model.profile.active` | `CHRYS_MODEL_PROFILE` | Unset | String; fallback model profile when an agent specifies no valid `model.profile_id`. `--model` overrides this key as fallback; explicit model switching in ACP overrides the agent's model |
 | `model.role.approval_judge` | `CHRYS_MODEL_PROFILE_APPROVAL_JUDGE` | Unset | String; model profile for automatic approval review (defaults to current model) |
 | `model.role.session_title` | `CHRYS_MODEL_PROFILE_SESSION_TITLE` | Unset | String. Automatic titles default to the current model. If you use a plugin model, choose a non-plugin profile here to generate titles. |

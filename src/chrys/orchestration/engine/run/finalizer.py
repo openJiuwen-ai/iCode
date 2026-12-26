@@ -94,6 +94,7 @@ class TurnFinalizer:
         loaded = self._current.require_loaded()
         failed = loaded.bindings.state.run_failed or loaded.bindings.state.was_interrupted
         interrupted = loaded.bindings.state.was_interrupted
+        loaded.reminder_middleware.note_auto_memory_turn_finished(failed=failed or interrupted)
         approval_decisions = loaded.bindings.approval.drain_decisions()
         metadata_start_index = _post_compaction_history_start_index(self._turn_state, self._current)
         # Taken once, by every turn: a later failed turn that ran no pass, such as

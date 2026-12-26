@@ -174,6 +174,7 @@ async def build_agent(
     mcp_cache: MCPConnectionCache,
     allow_user_interaction: bool,
     allow_git_writes: Callable[[], bool],
+    auto_memory_host: bool,
     checkpoints: RecoveryCheckpoints,
     usage_publisher: UsagePublisher,
     fire_pre_compact: Callable[[PreCompactInfo], Awaitable[None]],
@@ -393,6 +394,8 @@ async def build_agent(
             persist_recovery_now=checkpoints.persist_now,
             turn_context=turn_context,
             allow_user_interaction=allow_user_interaction,
+            auto_memory_host=auto_memory_host,
+            auto_memory_read_only=session.surface is SessionSurface.CLI,
             # `icode run` holds a reply's text until it knows whether it is the final answer; the TUI and ACP stream it.
             shows_answer_text=session.surface is not SessionSurface.CLI,
             include_managed_skills=session.surface in (SessionSurface.CLI, SessionSurface.TUI),

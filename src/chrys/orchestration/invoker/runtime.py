@@ -101,6 +101,8 @@ class ReminderInputs(TypedDict):
     shell_tool_enabled: NotRequired[bool]
     workspace_section: NotRequired[bool]
     memory_text: NotRequired[str]
+    auto_memory_text: NotRequired[str]
+    auto_memory_writable: NotRequired[bool]
     tool_names: NotRequired[list[str] | None]
     session_root: NotRequired[Path | None]
     session_tmp_dir: NotRequired[str | None]

@@ -34,13 +34,13 @@ Each file loads only once. iCode loads individually added files first, then file
 
 Switching working directories or updating the active agent automatically reloads memory.
 
-After editing memory files, run `/reload` while idle. Changes take effect as a complete set, and removing all memory sources clears it. If compaction removes active memory from context, iCode resends it in the current or next request that includes a user message. If OpenAI Responses server-side storage is enabled, memory changes may end the existing continuation. iCode will notify you and continue from local history.
+After editing memory files, run `/reload` while idle. Changes take effect as a complete set, and removing all configured sources clears only static configured memory, not Auto memory. If compaction removes active memory from context, iCode resends it in the current or next request that includes a user message. If OpenAI Responses server-side storage is enabled, memory changes may end the existing continuation. iCode will notify you and continue from local history.
 
 Older sessions may lack a record of how much context the OpenAI Responses conversation uses. When a complete local history is available, iCode replays it once to budget the next reply. Later requests can resume server-side storage.
 
 ## Verify that memory is loaded
 
-Enter `/runtime` in the input field, or click the file count on the right side of the status bar, then open the "Files" tab in "Runtime Details" to see loaded files grouped by source.
+Enter `/runtime` in the input field, or click the file count on the right side of the status bar, then open the "Files" tab in "Runtime Details" to see loaded static configured memory files grouped by source (Auto-memory files are not listed here).
 
 If an expected file is missing, check:
 
@@ -49,3 +49,13 @@ If an expected file is missing, check:
 - The entry type matches the target (file vs. folder).
 - No warning indicates the 35,000-token limit was reached or files were skipped.
 - You clicked "Save" after editing the configuration.
+
+## Auto memory
+
+Auto memory lets the main agent remember your preferences and project notes across sessions. It is **off by default**.
+
+Enable it in user settings via **Settings → Models & Agents → Memory → Auto memory**, or set `memory.enabled: true` in `~/.chrys/settings.yaml` (Windows: `%APPDATA%\chrys\settings.yaml`). Working-directory settings cannot enable it.
+
+- **Scope:** Separates global preferences from project notes across the primary working directory and workspace reference folders. Folders in the same Git repository share one project memory (including subdirectories and linked worktrees), while non-Git folders are isolated per folder. Unresolvable folders are skipped.
+- **Permissions and limits:** When the agent reads or writes memory files through file tools, it follows your existing approval mode and file permissions. Automatically loading the `MEMORY.md` index does not prompt for approval. In `icode run`, the agent receives read-only guidance, though standard bypass approval still applies. Auto memory is not used for sub-agents, workflow nodes, external ACP backends, or when the process file sandbox is enabled.
+- **Diff and rollback:** Auto-memory files are excluded from `/diff` and `/rollback` even when Auto memory is off, so reverting a session does not overwrite cross-session notes. Do not store secrets in memory.

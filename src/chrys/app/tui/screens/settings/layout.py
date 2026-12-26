@@ -32,6 +32,7 @@ _SECTION_INPUT = msg("tui.settings.section.input", fallback="Input")
 _SECTION_UPDATES = msg("tui.settings.section.updates", fallback="Updates")
 _SECTION_SESSION_TITLES = msg("tui.settings.section.session_titles", fallback="Titles")
 _SECTION_AGENT = msg("tui.settings.section.agent", fallback="Agent")
+_SECTION_MEMORY = msg("tui.settings.section.memory", fallback="Memory")
 _SECTION_MODEL_ROLES = msg("tui.settings.section.model_roles", fallback="Model roles")
 _SECTION_LLM = msg("tui.settings.section.llm", fallback="LLM")
 _SECTION_APPROVAL = msg("tui.settings.section.approval", fallback="Approval")
@@ -84,6 +85,10 @@ _HINT_SESSION_TITLE_AUTO = msg(
 _HINT_AGENT_DEFAULT_PROFILE = msg(
     "tui.settings.hint.agent.default_profile",
     fallback="Agent started by default at the next launch.",
+)
+_HINT_MEMORY_ENABLED = msg(
+    "tui.settings.hint.memory.enabled",
+    fallback="Off by default. Lets the agent remember your preferences and project notes across sessions.",
 )
 _HINT_MODEL_ROLE_SESSION_TITLE = msg(
     "tui.settings.hint.model.role.session_title",
@@ -382,6 +387,10 @@ TABS: tuple[SettingsTab, ...] = (
                         suggestions=Suggestions.AGENT_PROFILES,
                     ),
                 ),
+            ),
+            SettingsSection(
+                _SECTION_MEMORY,
+                (SettingRowSpec("memory.enabled", hint=_HINT_MEMORY_ENABLED),),
             ),
             SettingsSection(
                 _SECTION_MODEL_ROLES,

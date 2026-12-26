@@ -60,6 +60,11 @@ from chrys.service.mutations.path_identity import (
     spelling_key,
     with_recreated,
 )
+from chrys.service.mutations.projection import (
+    MutationPathClassifier,
+    is_reserved_mutation_path,
+    project_mutation_endpoints,
+)
 from chrys.service.mutations.store import BlobSaveResult, PrivateLinkGroup, SnapshotStore, shared_names_digest
 from chrys.service.mutations.types import (
     ROLLBACK_EDITED_LATER,
@@ -87,6 +92,37 @@ from chrys.service.mutations.types import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _is_reserved_stored_path(path: str | None, *, classifier: MutationPathClassifier | None = None) -> bool:
+    """Whether an already-normalized stored path lies under the auto-memory root."""
+    if classifier is not None:
+        return classifier.is_reserved(path)
+    return is_reserved_mutation_path(path)
+
+
+def _is_reserved_path(path: str | None, *, classifier: MutationPathClassifier | None = None) -> bool:
+    """Whether an entry/write path or its resolved spelling lies under the auto-memory root."""
+    if not path:
+        return False
+    if _is_reserved_stored_path(path, classifier=classifier):
+        return True
+    try:
+        return _is_reserved_stored_path(entry_display_path(path), classifier=classifier)
+    except OSError, ValueError:
+        return False
+
+
+def _entry_path_unless_reserved(path: str, *, classifier: MutationPathClassifier | None = None) -> str | None:
+    """Normalize an entry path once, rejecting reserved paths after route resolution."""
+    if _is_reserved_stored_path(path, classifier=classifier):
+        return None
+    try:
+        norm = entry_display_path(path)
+    except OSError, ValueError:
+        return None
+    return None if _is_reserved_stored_path(norm, classifier=classifier) else norm
+
 
 _T = TypeVar("_T")
 
@@ -442,6 +478,8 @@ class MutationTracker:
                 return None
             self._pending_shell_captures.add(capture)
             norm = entry_display_path(path)
+            if _is_reserved_stored_path(norm):
+                return ShellBackup(norm, operation, BlobSaveResult(None), None, ())
             snapshot = None
             git_before = None
             index = capture.period.period_index
@@ -591,15 +629,20 @@ class MutationTracker:
         self._last_known_hash.pop(path, None)
         self._last_known_skip.pop(path, None)
 
-    def _prepare_shell_before(self, paths: list[str], capture: ShellCapture, *, refresh_cached: bool) -> None:
+    def _prepare_shell_before(
+        self, paths: list[str], capture: ShellCapture, *, refresh_cached: bool, normalized: bool = False
+    ) -> None:
         prior_rows: dict[str, list[FileMutation]] | None = None
+        classifier = MutationPathClassifier() if not normalized else None
         for path in paths:
             with self._state_lock:
                 if not self._shell_capture_is_live(capture):
                     return
                 self._adopt_shell_captures()
                 self._pending_shell_captures.add(capture)
-                norm = entry_display_path(path)
+                norm = path if normalized else entry_display_path(path)
+                if classifier is not None and _is_reserved_stored_path(norm, classifier=classifier):
+                    continue
                 index = capture.period.period_index
                 key = MutationLog.snapshot_key(norm, index)
                 needs_snapshot = key not in self._snapshotted or self._protected_snapshot(key)
@@ -644,7 +687,7 @@ class MutationTracker:
     def capture_interrupted_version(self, capture: ShellCapture, path: str, digest: str) -> None:
         """Keep a newly observed version until we know if the command displaced it."""
         with self._state_lock:
-            if not self._shell_capture_is_live(capture) or path in capture.before:
+            if not self._shell_capture_is_live(capture) or path in capture.before or _is_reserved_path(path):
                 return
             saved = self._store.save(path, capture.period.period_index, note_created=capture.created.add)
             if saved.content_hash == digest:
@@ -655,12 +698,15 @@ class MutationTracker:
 
     def retain_displaced_backups(self, capture: ShellCapture, paths: Iterable[str]) -> None:
         """Keep backed-up prior versions for landings dropped by move/alias filters."""
+        classifier = MutationPathClassifier()
         with self._state_lock:
             for path in paths:
+                if _is_reserved_path(path, classifier=classifier):
+                    continue
                 saved = capture.interrupted.get(path) or capture.before.get(path)
                 if not isinstance(saved, FileSnapshot) or not saved.existed or saved.content_hash is None:
                     continue
-                self._retain_recovery_copy(replace(saved, from_before_unbacked_move=True))
+                self._retain_recovery_copy(replace(saved, from_before_unbacked_move=True), classifier=classifier)
 
     def note_shell_detection_truncated(self, capture: ShellCapture | None) -> None:
         if capture is None:
@@ -798,16 +844,23 @@ class MutationTracker:
             if self._log.periods:
                 self._log.periods[-1].detection_truncated = True
 
-    def _retain_recovery_copy(self, snapshot: FileSnapshot) -> None:
+    def _retain_recovery_copy(
+        self, snapshot: FileSnapshot, *, classifier: MutationPathClassifier | None = None
+    ) -> None:
+        if _is_reserved_stored_path(snapshot.path, classifier=classifier):
+            return
         key = MutationLog.snapshot_key(snapshot.path, snapshot.period_index)
         self._log.snapshots[f"recovery:{snapshot.is_symlink}:{snapshot.content_hash}:{key}"] = snapshot
 
     def retain_interrupted_versions(self, capture: ShellCapture, mutations: list[FileMutation]) -> None:
         """Only accepted writes that displaced a different version need an export."""
+        classifier = MutationPathClassifier()
         for row in mutations:
+            if _is_reserved_stored_path(row.path, classifier=classifier):
+                continue
             saved = capture.interrupted.get(row.path)
             if saved and (saved.content_hash, saved.is_symlink) != (row.after_hash, row.after_symlink):
-                self._retain_recovery_copy(replace(saved, from_before_unbacked_move=True))
+                self._retain_recovery_copy(replace(saved, from_before_unbacked_move=True), classifier=classifier)
 
     @staticmethod
     def _input_lookup(inputs: Collection[str]) -> Callable[[str], str | None]:
@@ -992,6 +1045,8 @@ class MutationTracker:
                 return None
 
             norm = shell_backup.path if shell_backup is not None else entry_display_path(path)
+            if _is_reserved_stored_path(norm):
+                return None
 
             # Shell mutations call ``record()`` AFTER execution — reading from
             # disk now (via ``_ensure_snapshot``) would capture post-exec state
@@ -1041,12 +1096,12 @@ class MutationTracker:
                 before_hash = snap.content_hash if snap else None
                 before_skip = snap.skip_reason if snap else None
 
-            # For MOVE, also snapshot the old path
+            # For MOVE, also snapshot the old path; reserved sources are filtered.
+            old_norm = None
             if old_path is not None:
-                old_norm = entry_display_path(old_path)
-                self._ensure_snapshot(old_norm, turn.period_index)
-            else:
-                old_norm = None
+                old_norm = _entry_path_unless_reserved(old_path)
+                if old_norm:
+                    self._ensure_snapshot(old_norm, turn.period_index)
 
             mutation = FileMutation(
                 path=norm,
@@ -1184,18 +1239,21 @@ class MutationTracker:
         in this turn, so that post-execution ``record()`` calls get
         accurate ``before_hash`` values.
         """
+        classifier = MutationPathClassifier()
+        paths = [
+            norm for path in paths if (norm := _entry_path_unless_reserved(path, classifier=classifier)) is not None
+        ]
         if capture is not None:
-            self._prepare_shell_before(paths, capture, refresh_cached=refresh_cached)
+            self._prepare_shell_before(paths, capture, refresh_cached=refresh_cached, normalized=True)
             return
         with self._state_lock:
             turn = self._log.periods[-1] if self._log.periods else None
             if turn is None:
                 return
-            for path in paths:
-                norm = entry_display_path(path)
+            for norm in paths:
                 snap_key = MutationLog.snapshot_key(norm, turn.period_index)
                 chain_severed = snap_key in self._snapshotted and norm not in self._last_known_hash
-                snap = self._ensure_snapshot(norm, turn.period_index, key=snap_key)
+                snap = self._ensure_snapshot(norm, turn.period_index, key=snap_key, classifier=classifier)
                 # Initialize last known hash if this is the first time we see
                 # this file in the current turn.  Uses the snapshot hash
                 # (avoids a redundant file read since _ensure_snapshot already
@@ -1262,6 +1320,8 @@ class MutationTracker:
                 return None
 
             norm = shell_backup.path if shell_backup is not None else entry_display_path(path)
+            if _is_reserved_stored_path(norm):
+                return None
             snap_key = MutationLog.snapshot_key(norm, turn.period_index)
 
             if norm in self._last_known_hash:
@@ -1426,20 +1486,35 @@ class MutationTracker:
             )
             return len(orphan_keys)
 
-    def _ensure_snapshot(self, norm_path: str, turn_id: int, *, key: str | None = None) -> FileSnapshot | None:
+    def _ensure_snapshot(
+        self,
+        norm_path: str,
+        turn_id: int,
+        *,
+        key: str | None = None,
+        classifier: MutationPathClassifier | None = None,
+    ) -> FileSnapshot | None:
         """Snapshot a file if not already done for this (path, turn).
 
         ``key`` is an optional caller-computed ``MutationLog.snapshot_key`` —
         pass it through to avoid recomputing the same string on the hot
         path (``record()`` already has it in hand).
         """
+        if _is_reserved_stored_path(norm_path, classifier=classifier):
+            return None
         if key is None:
             key = MutationLog.snapshot_key(norm_path, turn_id)
         if key not in self._snapshotted:
-            return self._register_snapshot(self._store.save(norm_path, turn_id), key=key)
+            return self._register_snapshot(self._store.save(norm_path, turn_id), key=key, classifier=classifier)
         return self._log.snapshots.get(key)
 
-    def _register_snapshot(self, snapshot: FileSnapshot, *, key: str | None = None) -> FileSnapshot:
+    def _register_snapshot(
+        self,
+        snapshot: FileSnapshot,
+        *,
+        key: str | None = None,
+        classifier: MutationPathClassifier | None = None,
+    ) -> FileSnapshot:
         """Insert a snapshot into the log and mark its (path, turn) key seen.
 
         Single bookkeeping primitive shared by ``_ensure_snapshot`` (disk
@@ -1452,7 +1527,7 @@ class MutationTracker:
         if previous is not None and previous.needs_recovery_copy:
             # A later edit gets its own rollback baseline. Keep the displaced
             # version under a non-path key so it can only be exported.
-            self._retain_recovery_copy(previous)
+            self._retain_recovery_copy(previous, classifier=classifier)
         self._log.snapshots[key] = snapshot
         self._snapshotted.add(key)
         if snapshot.skip_reason is SnapshotSkipReason.UNREADABLE:
@@ -1524,6 +1599,8 @@ class MutationTracker:
             return self._snapshot_at_index(path, self.get_period(scope).period_index)
 
     def _snapshot_at_index(self, path: str, period_index: int) -> FileSnapshot | None:
+        if _is_reserved_path(path):
+            return None
         with self._state_lock:
             key = MutationLog.snapshot_key(path, period_index)
             if key not in self._log.snapshots:
@@ -1588,6 +1665,7 @@ class MutationTracker:
             result: dict[str, FileHashDiff] = {}
             original_links: set[str] = set()
             badges = _ProvenanceBadges()
+            classifier = MutationPathClassifier()
 
             def _set_before_if_first(path: str, turn_id: int) -> tuple[str | None, SnapshotSkipReason | None]:
                 """Record earliest before_hash/skip for ``path``; return them."""
@@ -1606,6 +1684,22 @@ class MutationTracker:
                 for m in turn.mutations:
                     if badges.observe(m):
                         continue  # foreign row — never folds into endpoints
+                    projected = project_mutation_endpoints(
+                        m.path,
+                        m.operation,
+                        m.old_path,
+                        before_hash=m.before_hash,
+                        before_skip=m.before_skip,
+                        classifier=classifier,
+                    )
+                    if projected is None:
+                        continue
+                    if projected.source_delete:
+                        old_before, old_before_skip = _set_before_if_first(projected.path, turn.period_index)
+                        result[projected.path] = FileHashDiff(
+                            before=old_before, after=None, before_skip=old_before_skip
+                        )
+                        continue
                     if _observed_absence_only(m):
                         continue
                     # A denied or interrupted edit can observe a temporary
@@ -1631,9 +1725,11 @@ class MutationTracker:
                     )
 
                     # MOVE: old_path is effectively deleted (its content moved away).
-                    if m.old_path:
-                        old_before, old_before_skip = _set_before_if_first(m.old_path, turn.period_index)
-                        result[m.old_path] = FileHashDiff(before=old_before, after=None, before_skip=old_before_skip)
+                    if projected.old_path:
+                        old_before, old_before_skip = _set_before_if_first(projected.old_path, turn.period_index)
+                        result[projected.old_path] = FileHashDiff(
+                            before=old_before, after=None, before_skip=old_before_skip
+                        )
 
             return badges.apply(result)
 
@@ -1731,8 +1827,12 @@ class MutationTracker:
            on-disk content is skip-marked is left untouched — it may be
            that escaped content.
         """
+        reserved = MutationPathClassifier().is_reserved
+
         periods = sorted(rolled_back, key=lambda t: t.period_index)
-        aliases = _rollback_aliases(periods)
+        aliases = {
+            key: value for key, value in _rollback_aliases(periods).items() if not reserved(key) and not reserved(value)
+        }
         earliest: dict[str, FileSnapshot] = {}
         observed_parents: dict[str, ParentChain] = {}
         changed_parents: set[str] = set()
@@ -1743,7 +1843,7 @@ class MutationTracker:
         for turn in periods:
             for m in turn.mutations:
                 for raw in (m.old_path, m.path):
-                    if not raw:
+                    if not raw or reserved(raw):
                         continue
                     path = aliases.get(raw, raw)
                     if m.provenance is MutationProvenance.FOREIGN:
@@ -1809,6 +1909,8 @@ class MutationTracker:
         exports: dict[tuple[str, int, str | None, bool], FileSnapshot] = {}
 
         def preserve(snapshot: FileSnapshot) -> None:
+            if reserved(snapshot.path):
+                return
             # Different spellings can capture distinct drafts of one entry
             # within a single turn. Only collapse identical saved versions.
             exports[snapshot.path, snapshot.period_index, snapshot.content_hash, snapshot.is_symlink] = snapshot
@@ -1816,6 +1918,16 @@ class MutationTracker:
         for turn in periods:
             for m in turn.mutations:
                 path = aliases.get(m.path, m.path)
+                if reserved(path):
+                    old = aliases.get(m.old_path, m.old_path) if m.old_path else None
+                    if old and not reserved(old):
+                        vacated.add(old)
+                        if m.operation is MutationOp.MOVE and m.source is MutationSource.SHELL:
+                            endpoints[old] = m.restored_source or ShellEndpoint(
+                                None, False, period_index=turn.period_index
+                            )
+                    continue
+                move_sources = [raw for raw in m.move_sources if not reserved(raw)]
                 if m.operation is MutationOp.DELETE or m.after_skip is SnapshotSkipReason.UNREADABLE:
                     # An unreadable endpoint may be a vacated move source.
                     vacated.add(path)
@@ -1872,7 +1984,7 @@ class MutationTracker:
                     # Non-truncating edits still consume the previous bytes.
                     if (
                         previous_origin
-                        and not m.move_sources
+                        and not move_sources
                         and not m.copy_source
                         and not (m.output_revision and m.read_inputs is None)
                     ):
@@ -1883,8 +1995,9 @@ class MutationTracker:
                         if not prior_inputs.items() <= combined.items():
                             combined = combined | prior_inputs
                         origins[path] = (m.after_hash, m.after_symlink, combined)
-                    for raw in m.move_sources:
-                        upstream = inherited.get((aliases.get(raw, raw), m.after_hash))
+                    for raw in move_sources:
+                        source = aliases.get(raw, raw)
+                        upstream = inherited.get((source, m.after_hash))
                         if upstream:
                             existing = origins.get(path)
                             if existing and existing[2] != upstream:
@@ -1893,11 +2006,11 @@ class MutationTracker:
                             origins[path] = (m.after_hash, m.after_symlink, upstream)
                     if path in origins:
                         inherited[path, m.after_hash] = origins[path][2]
-                for raw_source in m.move_sources:
+                for raw_source in move_sources:
                     source = aliases.get(raw_source, raw_source)
                     if path != source:
                         dependencies.setdefault(path, set()).add(source)
-                if m.old_path:
+                if m.old_path and not reserved(m.old_path):
                     old = aliases.get(m.old_path, m.old_path)
                     vacated.add(old)
                     if old != path and m.operation is MutationOp.MOVE and m.source is MutationSource.SHELL:
@@ -2059,6 +2172,8 @@ class MutationTracker:
         for turn in periods:
             for m in turn.mutations:
                 path = aliases.get(m.path, m.path)
+                if reserved(path):
+                    continue
                 if path in foreign_touched or path in protected_paths:
                     continue
                 if not m.proves_no_change:
@@ -2067,8 +2182,10 @@ class MutationTracker:
                             required_blobs.add(content_hash)
                             if not self._has_blob(content_hash, blob_cache):
                                 missing_paths.add(path)
-                if m.old_path and aliases.get(m.old_path, m.old_path) in missing_paths:
-                    missing_paths.add(path)
+                if m.old_path and not reserved(m.old_path):
+                    old = aliases.get(m.old_path, m.old_path)
+                    if old in missing_paths:
+                        missing_paths.add(path)
         window_has_missing_blob = bool(missing_paths)
         # Reason precedence (display-only, one per path): strongest
         # attribution first — not-ours beats ours-but-conflicted beats
@@ -2118,8 +2235,20 @@ class MutationTracker:
                 if snap.content_hash:
                     preserve(snap)
         # Report skipped directories without manufacturing per-file changes.
-        limited = {root for period in periods for root in period.limited_roots}
+        limited = {root for period in periods for root in period.limited_roots if not reserved(root)}
         exclusions.extend((path, RollbackExclusionReason.BACKUP_LIMIT) for path in limited - changed)
+        reserved_targets = {
+            path
+            for period in periods
+            for m in period.mutations
+            for path in (m.path, m.old_path)
+            if path and reserved(path)
+        }
+        reserved_targets.update(root for period in periods for root in period.limited_roots if reserved(root))
+        excluded = {path for path, _ in exclusions}
+        exclusions.extend(
+            (path, RollbackExclusionReason.AUTO_MEMORY) for path in sorted(reserved_targets) if path not in excluded
+        )
         exclusions.sort(key=lambda item: item[0])
         for snap in self._log.snapshots.values():
             if snap.period_index in indices and snap.needs_recovery_copy:
@@ -2178,6 +2307,7 @@ class MutationTracker:
         memory-bounded and fall back to per-file reads.
         """
         with self._state_lock:
+            plan = plan._without_reserved_entries()
             if plan.blocked_by_missing_backup:
                 return None
             selected_hashes: set[str] = set()
@@ -2215,6 +2345,7 @@ class MutationTracker:
         methods separately truncate its conversation mutation timeline.
         """
         with self._state_lock:
+            plan = plan._without_reserved_entries()
             if blob_contents is None:
                 blob_contents = self.prepare_rollback(plan, only_paths)
             if blob_contents is None:
@@ -2229,7 +2360,12 @@ class MutationTracker:
                 # The selected runs may contain only file tools, yet a later
                 # rollback spanning an earlier shell write will need this
                 # restored endpoint. Match spellings over that wider history.
-                aliases = _rollback_aliases(self._log.periods)
+                reserved = MutationPathClassifier().is_reserved
+                aliases = {
+                    key: value
+                    for key, value in _rollback_aliases(self._log.periods).items()
+                    if not reserved(key) and not reserved(value)
+                }
                 guarded = {
                     aliases.get(path, path)
                     for period in self._log.periods
@@ -2369,6 +2505,7 @@ class MutationTracker:
             direct = plan is None
             if plan is None:
                 plan = self.get_rollback_plan_for_turns(turn_ids)
+            plan = plan._without_reserved_entries()
             if blob_contents is None:
                 blob_contents = self.prepare_rollback(plan, only_paths)
             if blob_contents is None:
@@ -2377,8 +2514,13 @@ class MutationTracker:
                 )
             # Match earlier snapshots to this window while the original
             # directory entries are still available for identity checks.
-            aliases = _rollback_aliases(self._log.periods)
-            landings = {path for _, path in _guarded_landings(self._log, aliases, turn_ids)}
+            reserved = MutationPathClassifier().is_reserved
+            aliases = {
+                key: value
+                for key, value in _rollback_aliases(self._log.periods).items()
+                if not reserved(key) and not reserved(value)
+            }
+            landings = {path for _, path in _guarded_landings(self._log, aliases, turn_ids) if not reserved(path)}
             results = self._restore_plan(
                 plan, only_paths, blob_contents=blob_contents, discard=True, recovery_paths=recovery_paths
             )
@@ -2465,6 +2607,7 @@ class MutationTracker:
 
     def preview_rollback(self, plan: RollbackPlan, *, hide_matched: bool = False) -> RollbackPlan:
         """Hide stale shell restores, retaining their prior versions for recovery."""
+        plan = plan._without_reserved_entries()
         if plan.blocked_by_missing_backup or not plan.endpoints or not plan.entries:
             return plan
         matched: set[str] | None = set() if hide_matched else None
@@ -2501,6 +2644,7 @@ class MutationTracker:
         its dependencies ineligible. Actual restoration rechecks all of them.
         """
         with self._state_lock:
+            plan = plan._without_reserved_entries()
             rows = self._restore_plan(plan, only_paths, blob_contents=blob_contents, preview=True)
             eligible = {row.path for row in rows if row.ok}
             return [(path, snap) for path, snap in plan.entries if path in eligible]
@@ -2519,8 +2663,9 @@ class MutationTracker:
         """Restore each snapshot best-effort or check eligibility without applying it."""
         from chrys.service.mutations.types import RestoreOutcome
 
+        plan = plan._without_reserved_entries()
         if preview:
-            plan = replace(plan, recovery_snapshots=(), prepared_recovery=True)
+            plan = plan.without_recovery_snapshots()
 
         # Chat clears this list after exporting before checkpoint publication.
         # Direct and workflow callers still own the history here.

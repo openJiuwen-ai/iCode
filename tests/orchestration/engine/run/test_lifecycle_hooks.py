@@ -294,6 +294,9 @@ class _History:
 class _Reminder:
     memory_for_review = None
 
+    def note_auto_memory_turn_finished(self, *, failed: bool) -> None:
+        return None
+
     def __init__(self) -> None:
         self.queued: list[tuple[list[str], bool]] = []
         self._next_scope_id = 1

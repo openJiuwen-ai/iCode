@@ -6,10 +6,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
+import threading
 from pathlib import Path
 
 import pytest
 
+from chrys.foundation.auto_memory_paths import (
+    auto_memory_global_dir,
+    auto_memory_index_path,
+    is_reserved_auto_memory_path,
+)
 from chrys.foundation.events.types import (
     ApprovalRequest,
     ApprovalResponse,
@@ -31,7 +38,7 @@ from chrys.foundation.trajectory.event_types import EventType
 from chrys.foundation.trajectory.reader import read_trajectory
 from chrys.kernel import FunctionTool
 from chrys.service.llm.mock import MockResponse
-from chrys.service.mutations.types import MutationOp, MutationSource
+from chrys.service.mutations.types import MutationOp, MutationSource, RestoreOutcome, RollbackPlan, RollbackSelection
 from chrys.service.state.store import JsonFileStateStore
 from chrys.service.tools.builtins.shell import ShellTools
 from chrys.service.trajectory.session import trajectory_events_path
@@ -941,3 +948,214 @@ async def test_rollback_keeps_last_copy_until_release(tmp_path, monkeypatch, age
         assert result.warnings
         if stage == "after":
             assert folders and b.read_bytes() == b"prior"
+
+
+def _rollback_index_paths(index: dict[str, dict[str, object]]) -> set[str]:
+    paths: set[str] = set()
+    for entry in index.values():
+        path = entry.get("path")
+        if isinstance(path, str):
+            paths.add(path)
+        extra = entry.get("additional_snapshots")
+        if isinstance(extra, list):
+            paths.update(item["path"] for item in extra if isinstance(item, dict) and isinstance(item.get("path"), str))
+    return paths
+
+
+@pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell")
+@pytest.mark.parametrize("field", ["copy_source", "read_inputs"])
+@pytest.mark.parametrize("source_state", ["unchanged", "changed_before", "changed_after_write"])
+async def test_chat_rollback_memory_read_source_exports_only_ordinary_target(
+    tmp_path, monkeypatch, agent_engine, field, source_state
+):
+    work = tmp_path / "root"
+    work.mkdir()
+    memory = auto_memory_index_path(auto_memory_global_dir())
+    memory.parent.mkdir(parents=True)
+    shared = b"memory unique bytes\n"
+    memory.write_bytes(shared)
+    b, c = work / "b", work / "c"
+    b.write_bytes(b"prior b\n")
+    c.write_bytes(b"prior c\n")
+    env = SessionEnvironment.capture(workspace=Workspace.from_cwd(str(work)))
+    tool = ShellTools(env, shell=ShellInfo("sh", "/bin/sh", ["-c"])).tools()[0]
+    set_tool_kind(tool, KIND_SHELL)
+    install_tools(monkeypatch, [tool])
+    copy_command = f"cp {shlex.quote(str(memory))} b"
+    client = SpecClient(
+        [
+            answer("base"),
+            MockResponse(
+                tool_calls=[
+                    (tool.name, "copy", {"command": copy_command, "reason": "Copy memory"}),
+                    (tool.name, "c", {"command": "printf 'c after\\n' > c", "reason": "Update c"}),
+                ]
+            ),
+            answer("done"),
+        ]
+    )
+    engine = await start_engine(agent_engine, monkeypatch, work, JsonFileStateStore(tmp_path / "state"), client)
+    bus = engine.event_bus
+
+    async def approve(event):
+        await bus.publish(ApprovalResponse(request_id=event.request_id, approved=True))
+
+    await bus.subscribe(ApprovalRequest, approve)
+    try:
+        await ask(engine, "base")
+        await ask(engine, "do")
+    finally:
+        await bus.unsubscribe(ApprovalRequest, approve)
+    assert b.read_bytes() == shared
+    assert c.read_bytes() == b"c after\n"
+    assert memory.read_bytes() == shared
+    if field == "read_inputs":
+        # A restored historical row may carry equal read_inputs instead of copy_source.
+        row = next(
+            mutation
+            for period in engine.mutation_tracker.log.periods
+            for mutation in period.mutations
+            if mutation.path == str(b)
+        )
+        assert row.copy_source is not None and row.after_hash is not None
+        row.copy_source = None
+        row.read_inputs = {str(memory): row.after_hash}
+    plan = engine.mutation_tracker.get_rollback_plan()
+    assert any(is_reserved_auto_memory_path(source) for inputs in plan.live_copies.values() for source in inputs)
+
+    store = engine.mutation_tracker.store
+    preserve_groups: list[set[str]] = []
+    preserve_indices: list[dict[str, dict[str, object]]] = []
+    restore_paths: list[str] = []
+    original_preserve = store.preserve_swap
+
+    def spy_preserve(group, contents):
+        directory = original_preserve(group, contents)
+        preserve_groups.append({snapshot.path for snapshot in group})
+        preserve_indices.append(json.loads((directory / "index.json").read_text(encoding="utf-8")))
+        return directory
+
+    original_restore = store.restore
+
+    def spy_restore(snapshot, *, content=None, before_write=None):
+        restore_paths.append(snapshot.path)
+        result = original_restore(snapshot, content=content, before_write=before_write)
+        if source_state == "changed_after_write" and snapshot.path == str(b):
+            memory.write_bytes(b"memory changed after write\n")
+        return result
+
+    monkeypatch.setattr(store, "preserve_swap", spy_preserve)
+    monkeypatch.setattr(store, "restore", spy_restore)
+    if source_state == "changed_before":
+        memory.write_bytes(b"memory changed before\n")
+
+    event = UserRollback(
+        target_turn=1,
+        revert_changes=True,
+        selected_paths=[str(memory), str(b), str(c)],
+    )
+    await bus.publish(event, raise_handler_errors=True)
+    assert event.result.error is None
+    result = event.result.rollback
+
+    expected_b = shared if source_state == "changed_before" else b"prior b\n"
+    assert b.read_bytes() == expected_b
+    assert c.read_bytes() == b"prior c\n"
+    expected_memory = {
+        "unchanged": shared,
+        "changed_before": b"memory changed before\n",
+        "changed_after_write": b"memory changed after write\n",
+    }[source_state]
+    assert memory.read_bytes() == expected_memory
+    assert all(not is_reserved_auto_memory_path(path) for path in restore_paths)
+    assert str(memory) not in {row.path for row in result.restore_results}
+    outcomes = {row.path: row.outcome for row in result.restore_results}
+    assert outcomes[str(c)] == RestoreOutcome.APPLIED
+    if source_state == "changed_before":
+        assert outcomes[str(b)] == RestoreOutcome.FAILED
+    else:
+        assert outcomes[str(b)] == RestoreOutcome.APPLIED
+
+    assert preserve_groups
+    assert all(str(b) in group and group <= {str(b), str(c)} for group in preserve_groups)
+    assert all(not is_reserved_auto_memory_path(path) for group in preserve_groups for path in group)
+    for index in preserve_indices:
+        paths = _rollback_index_paths(index)
+        assert str(b) in paths and paths <= {str(b), str(c)}
+        assert all(not is_reserved_auto_memory_path(path) for path in paths)
+
+    remaining: set[tuple[str, bytes]] = set()
+    recovery_root = get_platform().config_dir / "rollback-recovery"
+    if recovery_root.exists():
+        for index_file in recovery_root.glob("*/index.json"):
+            index = json.loads(index_file.read_text(encoding="utf-8"))
+            paths = _rollback_index_paths(index)
+            assert all(not is_reserved_auto_memory_path(path) for path in paths)
+            for name, entry in index.items():
+                remaining.add((str(entry["path"]), (index_file.parent / name).read_bytes()))
+    assert (str(b), shared) in remaining
+
+
+async def test_engine_rollback_runs_plan_selection_in_worker_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_engine
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    target = work / "work.txt"
+    target.write_text("original\n", encoding="utf-8")
+    holder = {}
+
+    async def edit(value: str) -> str:
+        tracker = holder["engine"].mutation_tracker
+        mutation = tracker.record(str(target), MutationOp.MODIFY, MutationSource.WRITE_FILE, "edit")
+        assert mutation is not None
+        target.write_text(value, encoding="utf-8")
+        tracker.record_after(mutation)
+        return "edited"
+
+    install_tools(monkeypatch, [FunctionTool(func=edit, name="edit", description="Edit the workspace file")])
+    client = SpecClient(
+        [answer("base"), MockResponse(tool_calls=[("edit", "edit-1", {"value": "changed\n"})]), answer("done")]
+    )
+    store = JsonFileStateStore(tmp_path / "state")
+    engine = await start_engine(agent_engine, monkeypatch, work, store, client)
+    holder["engine"] = engine
+    await ask(engine, "base")
+    await ask(engine, "edit")
+    assert target.read_text(encoding="utf-8") == "changed\n"
+
+    loop_thread = threading.get_ident()
+    calls: dict[str, set[int]] = {}
+    original_for_confirmation = RollbackPlan.for_confirmation
+    original_select = RollbackPlan.select
+    original_output_protection = RollbackSelection.output_protection
+    original_paths = RollbackPlan.paths
+
+    def spy_for_confirmation(self, only_paths, recovery_only, *, before_peer_check):
+        calls.setdefault("for_confirmation", set()).add(threading.get_ident())
+        return original_for_confirmation(self, only_paths, recovery_only, before_peer_check=before_peer_check)
+
+    def spy_select(self, only_paths):
+        calls.setdefault("select", set()).add(threading.get_ident())
+        return original_select(self, only_paths)
+
+    def spy_output_protection(self):
+        calls.setdefault("output_protection", set()).add(threading.get_ident())
+        return original_output_protection(self)
+
+    def spy_paths(self):
+        calls.setdefault("paths", set()).add(threading.get_ident())
+        return original_paths.fget(self)
+
+    monkeypatch.setattr(RollbackPlan, "for_confirmation", spy_for_confirmation)
+    monkeypatch.setattr(RollbackPlan, "select", spy_select)
+    monkeypatch.setattr(RollbackSelection, "output_protection", spy_output_protection)
+    monkeypatch.setattr(RollbackPlan, "paths", property(spy_paths))
+
+    event = UserRollback(target_turn=1, revert_changes=True)
+    await engine.event_bus.publish(event, raise_handler_errors=True)
+    assert event.result is not None and event.result.error is None
+    assert target.read_text(encoding="utf-8") == "original\n"
+    assert {"for_confirmation", "select", "output_protection", "paths"} <= calls.keys()
+    for name, threads in calls.items():
+        assert loop_thread not in threads, f"{name} ran on the event loop"

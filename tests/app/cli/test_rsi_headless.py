@@ -21,6 +21,7 @@ from chrys.foundation.errors import ErrorKind
 from chrys.foundation.events.types import Error
 from chrys.foundation.models.failures import FailureFacts
 from chrys.foundation.platform import get_platform
+from chrys.foundation.util.git_env import isolated_git_env
 from chrys.orchestration.session_host import HeadlessRunError, HeadlessRunResult
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
@@ -29,7 +30,6 @@ from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.rsi.case_runner import case_sessions_dir
 from chrys.service.rsi.dataset import RsiCase, ScriptExpect
-from chrys.service.rsi.workdir_seed import isolated_git_env
 from tests.support.waiting import ENGINE_TURN_TIMEOUT
 
 
@@ -55,10 +55,12 @@ class _FakeHost:
         cwd: str,
         allow_user_interaction: bool,
         surface: Any,
+        auto_memory_host: bool,
     ) -> None:
         del profile_name, settings, loaded_settings, model_registry, agent_registry, state_store
         del approval_mode, allow_user_interaction, surface
         self.cwd = cwd
+        self.auto_memory_host = auto_memory_host
         self.engine = _FakeEngine()
         self.shut_down = False
         _FakeHost.created.append(self)
@@ -105,6 +107,7 @@ async def test_case_sessions_are_kept_beside_the_agent_folder(tmp_path: Path, fa
     assert result.ok
     assert result.response_text == "done"
     (host,) = fake_host.created
+    assert host.auto_memory_host is False
     assert host.cwd == str(workdir.resolve())
     assert host.shut_down is True
     sessions = case_sessions_dir(workdir)

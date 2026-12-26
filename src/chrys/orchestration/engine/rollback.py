@@ -15,7 +15,7 @@ import contextlib
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -76,7 +76,7 @@ if TYPE_CHECKING:
     from chrys.orchestration.engine.trajectory import TrajectoryRecorder
     from chrys.service.mutations.snapshot_files import RollbackSnapshot
     from chrys.service.mutations.store import SnapshotStore
-    from chrys.service.mutations.types import FileSnapshot
+    from chrys.service.mutations.types import FileSnapshot, RollbackPlan, RollbackSelection
     from chrys.service.mutations.workspace_changes import WorkspaceChangeTracker
     from chrys.service.session.history import SessionHistoryManager
     from chrys.service.state.store import StateStore
@@ -195,6 +195,39 @@ def _forget_recovery(result: RollbackResult, directory: Path) -> None:
     if result.recovery_path == str(directory):
         result.recovery_path = result.swap_recovery_path
     result.swap_recovery_path = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _SelectionWork:
+    """Plan selection and output protection computed off the event loop."""
+
+    recovery_group: list[FileSnapshot]
+    guarded: list[FileSnapshot]
+    swap_group: list[FileSnapshot]
+    paths: set[str]
+    untouched_paths: list[str]
+    selected: set[str]
+
+
+def _prepare_selection_work(plan: RollbackPlan, only_paths: set[str] | None) -> _SelectionWork:
+    """Select the plan's targets and protect displaced outputs in one worker call."""
+    selection: RollbackSelection = plan.select(only_paths)
+    outputs, source_backups = selection.output_protection()
+    recovery_group = [*plan.recovery_snapshots, *outputs]
+    guarded = selection.guarded_backups()
+    protected = {(snapshot.path, snapshot.content_hash): snapshot for snapshot in guarded}
+    for sources in source_backups.values():
+        for source in sources:
+            protected.setdefault((source.path, source.content_hash), source)
+    paths = plan.paths
+    return _SelectionWork(
+        recovery_group=recovery_group,
+        guarded=guarded,
+        swap_group=list(protected.values()),
+        paths=paths,
+        untouched_paths=sorted(paths),
+        selected=selection.targets,
+    )
 
 
 async def _stage_recovery(
@@ -691,7 +724,13 @@ class RollbackController:
                                 tracker, plan, scope_paths=[workspace_cwd], fallback_root=workspace_cwd
                             ),
                         )
-                    plan = plan.for_confirmation(only_paths, event.recovery_only, before_peer_check=local_plan)
+                    confirmed_plan = plan
+                    plan = await loop.run_in_executor(
+                        None,
+                        lambda: confirmed_plan.for_confirmation(
+                            only_paths, event.recovery_only, before_peer_check=local_plan
+                        ),
+                    )
                     # Selection only limits workspace writes. Even an empty selection
                     # can discard the last usable backup when the checkpoint changes.
                     blob_contents = await loop.run_in_executor(None, tracker.prepare_rollback, plan, only_paths)
@@ -713,17 +752,12 @@ class RollbackController:
                     # versions before either checkpoint publication or welcome reset.
                     # Keep permanent recovery exports separate from temporary swap
                     # guards so restored files never pollute the user's recovery folder.
-                    selection = plan.select(only_paths)
-                    outputs, source_backups = selection.output_protection()
-                    recovery_group = [*plan.recovery_snapshots, *outputs]
-                    guarded = selection.guarded_backups()
-                    # Read-only sources also protect displaced bytes. Never authorize
-                    # writes to them or require a restore result for those paths.
-                    protected = {(s.path, s.content_hash): s for s in guarded}
-                    for sources in source_backups.values():
-                        for source in sources:
-                            protected.setdefault((source.path, source.content_hash), source)
-                    swap_group = list(protected.values())
+                    work = await loop.run_in_executor(None, _prepare_selection_work, plan, only_paths)
+                    recovery_group = work.recovery_group
+                    guarded = work.guarded
+                    swap_group = work.swap_group
+                    paths = work.paths
+                    selected = work.selected
                     store = tracker.store if recovery_group or swap_group else None
                     swap_directory: Path | None = None
                     if recovery_group and store is not None:
@@ -731,7 +765,7 @@ class RollbackController:
                     if swap_group and store is not None:
                         swap_directory = await _stage_recovery(store, swap_group, blob_contents, result, pending)
                     if recovery_group or swap_group:
-                        plan = replace(plan, recovery_snapshots=(), prepared_recovery=True)
+                        plan = plan.without_recovery_snapshots()
                     for w in plan.warnings:
                         if (
                             w.message is RollbackFileWarning.DETECTION_INCOMPLETE
@@ -739,8 +773,6 @@ class RollbackController:
                         ):
                             continue
                         result.warnings.append(w.message)
-                    paths = plan.paths
-                    selected = selection.targets
                     entries = (
                         await asyncio.to_thread(tracker.projected_restores, plan, only_paths, blob_contents)
                         if selected and plan.endpoints
@@ -748,7 +780,7 @@ class RollbackController:
                     )
                     if entries:
                         files = RollbackFiles(entries, blob_contents, tracker.store.read_content)
-                    result.untouched_paths = sorted(paths)
+                    result.untouched_paths = work.untouched_paths
 
                     from chrys.foundation import guard
 

@@ -25,7 +25,7 @@ from chrys.app.tui.binding_display import CLOSE_BINDING, TOGGLE_VIEW_BINDING, lo
 from chrys.app.tui.i18n import render_str
 from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.screens.diff.screen import DiffPeriodPane
-from chrys.app.tui.util.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED, DiffFileEntry
+from chrys.app.tui.util.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED, DiffFileEntry, is_hidden_diff_path
 from chrys.app.tui.util.diff_labels import filter_and_dedupe_entries
 from chrys.app.tui.util.mutation_sources import merge_mutation_source as _merge_source
 from chrys.app.tui.util.removal import remove_children_shielded, remove_shielded
@@ -264,7 +264,7 @@ def _build_cumulative_entries(
                 continue
             path = plan.path_for(m.path)
             old = plan.path_for(m.old_path) if m.old_path else None
-            if old and old != path:
+            if old and old != path and not is_hidden_diff_path(old):
                 old_paths[path] = old
             # The plan owns the earliest pre-image and eligibility. Fold only
             # the latest endpoint and attribution across its verified aliases.

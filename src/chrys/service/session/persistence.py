@@ -61,16 +61,19 @@ def agent_profile_context_fingerprint(
     memory_text: str = "",
     effective_sub_agents: list[dict[str, Any]] | None = None,
     allow_user_interaction: bool = True,
+    auto_memory: Mapping[str, Any] | None = None,
 ) -> str:
     """Return a stable fingerprint for agent and loaded-memory context sent to the model."""
     if agent_profile is None:
         return ""
-    payload = {
+    payload: dict[str, Any] = {
         "agent_profile": asdict(agent_profile),
         "memory_text": memory_text,
         "effective_sub_agents": effective_sub_agents or [],
         "capabilities": {"user_interaction": allow_user_interaction},
     }
+    if auto_memory is not None:
+        payload["auto_memory"] = dict(auto_memory)
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 

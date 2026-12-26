@@ -20,7 +20,12 @@ from chrys.app.tui.screens.main.live_diff import (
 from chrys.app.tui.screens.main.state import MainScreenServices
 from chrys.app.tui.util.diff_comments import DiffComment
 from chrys.app.tui.util.diff_content import PreviewCountCache, count_preview_entry
-from chrys.app.tui.util.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED, DiffFocus
+from chrys.app.tui.util.diff_entries import (
+    CONTENT_OMITTED_BACKUP_REMOVED,
+    DiffFocus,
+    filter_diff_load_result,
+    is_hidden_diff_path,
+)
 from chrys.foundation.models.mutation_scope import MutationScope
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.paths import resolve_workspace_path
@@ -117,7 +122,10 @@ class LiveDiffTracker:
             # Match the mutation ledger and shell snapshots before merging:
             # tool paths are relative to the workspace, not the process cwd.
             resolved = resolve_workspace_path(path, base_cwd=workspace_cwd)
-            self.call_paths[call_id] = entry_display_path(resolved)
+            display = entry_display_path(resolved)
+            if is_hidden_diff_path(display):
+                return
+            self.call_paths[call_id] = display
 
     def record_tool_result(self, event: LiveDiffToolResult) -> bool:
         """Accumulate snapshots and report whether this result carries file state."""
@@ -131,32 +139,33 @@ class LiveDiffTracker:
             and isinstance(file_snapshot[0], str)
             and isinstance(file_snapshot[1], str)
         ):
-            recorded = True
             path = self.call_paths[event.call_id]
-            before_text, after_text = file_snapshot
-            hashes = _metadata_hashes(metadata.get("file_mutation_hashes"))
-            op = metadata.get("file_mutation_op")
-            changed_at = metadata.get("file_changed_at")
-            skip = hashes.after_skip or hashes.before_skip
-            missing = metadata.get("file_snapshot_missing")
-            before_missing = isinstance(missing, tuple) and len(missing) == 2 and bool(missing[0])
-            after_missing = isinstance(missing, tuple) and len(missing) == 2 and bool(missing[1])
-            self.accumulate_live_mutation(
-                path,
-                before_text,
-                after_text,
-                op if isinstance(op, str) else None,
-                bytes_changed=_metadata_bool(
-                    metadata.get("file_bytes_changed"),
-                    default=before_text != after_text,
-                ),
-                before_hash=hashes.before,
-                after_hash=hashes.after,
-                content_omitted=skip.value if skip else "",
-                before_missing=before_missing,
-                after_missing=after_missing,
-                last_changed_at=float(changed_at) if isinstance(changed_at, int | float) else 0.0,
-            )
+            if not is_hidden_diff_path(path):
+                recorded = True
+                before_text, after_text = file_snapshot
+                hashes = _metadata_hashes(metadata.get("file_mutation_hashes"))
+                op = metadata.get("file_mutation_op")
+                changed_at = metadata.get("file_changed_at")
+                skip = hashes.after_skip or hashes.before_skip
+                missing = metadata.get("file_snapshot_missing")
+                before_missing = isinstance(missing, tuple) and len(missing) == 2 and bool(missing[0])
+                after_missing = isinstance(missing, tuple) and len(missing) == 2 and bool(missing[1])
+                self.accumulate_live_mutation(
+                    path,
+                    before_text,
+                    after_text,
+                    op if isinstance(op, str) else None,
+                    bytes_changed=_metadata_bool(
+                        metadata.get("file_bytes_changed"),
+                        default=before_text != after_text,
+                    ),
+                    before_hash=hashes.before,
+                    after_hash=hashes.after,
+                    content_omitted=skip.value if skip else "",
+                    before_missing=before_missing,
+                    after_missing=after_missing,
+                    last_changed_at=float(changed_at) if isinstance(changed_at, int | float) else 0.0,
+                )
         return self.accumulate_shell_snapshots(metadata) or recorded
 
     def accumulate_live_mutation(
@@ -178,6 +187,8 @@ class LiveDiffTracker:
         last_changed_at: float = 0.0,
     ) -> None:
         """Record a single live file mutation for the current turn."""
+        if is_hidden_diff_path(path):
+            return
         latest_op = infer_live_op(before_text, op_str)
         latest_bytes_changed = before_text != after_text if bytes_changed is None else bytes_changed
         latest = LiveFileMutation(
@@ -215,7 +226,9 @@ class LiveDiffTracker:
             return False
         recorded = False
         for path, snapshot in shell_snapshots.items():
-            if not isinstance(path, str) or not isinstance(snapshot, FileMutationTextSnapshot):
+            if not isinstance(path, str) or is_hidden_diff_path(path):
+                continue
+            if not isinstance(snapshot, FileMutationTextSnapshot):
                 logger.debug("dropping unexpected shell snapshot payload for %r: %r", path, snapshot)
                 continue
             recorded = True
@@ -494,6 +507,7 @@ class DiffController:
 
         if not isinstance(diff_data, DiffLoadResult):
             raise TypeError("diff loader returned an invalid result")
+        diff_data = filter_diff_load_result(diff_data)
 
         periods_data = dict(diff_data.per_period_entries)
         scopes = dict(diff_data.scopes)
@@ -535,13 +549,21 @@ class DiffController:
                 # content-identical to the preceding turn (a valid redo).
                 periods_data[live_turn_id] = live_files
             all_entries = merge_live_entries_into_all(
-                all_entries, live_files, live_mutations=live_mutations, store=blob_store
+                all_entries,
+                live_files,
+                live_mutations=live_mutations,
+                store=blob_store,
+                entries_filtered=True,
             )
         elif not _latest_persisted_turn_matches_live(periods_data, live_files):
             live_turn_id = diff_data.total_periods + 1
             periods_data[live_turn_id] = live_files
             all_entries = merge_live_entries_into_all(
-                all_entries, live_files, live_mutations=live_mutations, store=blob_store
+                all_entries,
+                live_files,
+                live_mutations=live_mutations,
+                store=blob_store,
+                entries_filtered=True,
             )
         if live_turn_id is not None and live_scope is not None:
             scopes[live_turn_id] = live_scope
