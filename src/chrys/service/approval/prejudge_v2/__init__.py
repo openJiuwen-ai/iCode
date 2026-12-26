@@ -257,11 +257,11 @@ def _ansi_c_literal(source: str) -> str | None:
     return "".join(result)
 
 
-def _literal_word(raw: str, *, redirect_argument: bool = False) -> str | None:
+def _literal_word(raw: str, *, redirect_word: bool = False) -> str | None:
     """Certify static Bash words; never interpret shlex output as Bash argv.
 
     Quoted concatenation and escapes are recognized, but globs, braces,
-    unquoted tildes, parameter substitution and unknown syntax remain dynamic.
+    tilde expansion, parameter substitution and unknown syntax remain dynamic.
     """
     result: list[str] = []
     i = 0
@@ -323,11 +323,14 @@ def _literal_word(raw: str, *, redirect_argument: bool = False) -> str | None:
                 result.append(raw[i + 1])
             i += 2
             continue
-        if ch in ("$", "`", "*", "?", "[", "{", "}", "~", ";", "&", "|", "(", ")", "<", ">"):
+        if ch in ("$", "`", "*", "?", "[", "{", "}", ";", "&", "|", "(", ")", "<", ">"):
             return None
-        # A hash inside a verified redirect argument is part of the word.
-        # A leading hash can still introduce a comment.
-        if ch in " \t\n" or (ch == "#" and (not redirect_argument or i == 0)):
+        # Accept embedded # and ~ only in verified redirect words. At a word
+        # boundary they can start a comment or a tilde expansion.
+        if ch in " \t\n" or (ch in "#~" and (not redirect_word or i == 0)):
+            return None
+        # Bash also expands tildes in assignments such as PATH=/bin:~/bin.
+        if ch == "~" and raw[i - 1] in "=:":
             return None
         result.append(ch)
         i += 1
@@ -405,8 +408,7 @@ def _parse_command(node: Any, data: bytes, command_end: int, redirect_arguments:
             complete = False
             continue
         raw = data[word.start_byte : word.end_byte].decode("ascii")
-        file_argument = index >= len(argv_children) and word.parent.type == "file_redirect"
-        token = _literal_word(raw, redirect_argument=file_argument)
+        token = _literal_word(raw, redirect_word=index >= len(argv_children))
         if token is None:
             complete = False
         elif (field == "name" and not prefix) or complete:
@@ -441,7 +443,7 @@ def _file_redirect(node: Any, data: bytes) -> tuple[bool, list[Any] | None]:
     elif destinations:
         target, *arguments = destinations
         raw = data[target.start_byte : target.end_byte].decode("ascii")
-        literal = _bash_word_shape(target, data) and _literal_word(raw) is not None
+        literal = _bash_word_shape(target, data) and _literal_word(raw, redirect_word=True) is not None
     else:
         return False, None
     if (arguments[-1] if arguments else target).end_byte != end:
