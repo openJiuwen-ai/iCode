@@ -885,7 +885,7 @@ def _prejudge_shell_payloads(shell: str, args: Sequence[str]) -> list[_SourcePay
     return []
 
 
-def has_explicit_script_or_env_program(argv: tuple[str, ...] | None) -> bool:
+def has_explicit_carrier_target(argv: tuple[str, ...] | None) -> bool:
     """Check the literal prefix alone, before accepting arguments from a redirect."""
     if not argv:
         return False
@@ -895,13 +895,13 @@ def has_explicit_script_or_env_program(argv: tuple[str, ...] | None) -> bool:
     program = normalize_executable_name(argv[index])
     if program in PREJUDGE_SHELL_NAMES:
         args = argv[index + 1 :]
-        return args not in {("--help",), ("--version",)} and not _prejudge_shell_payloads(program, args)
-    # Only a direct env invocation with literal assignments identifies the
-    # external program here. Never use a redirect's words to finish a wrapper.
+        # An explicit script or -c payload fixes the source before any positional
+        # arguments. An unresolved operand or competing stdin mode still needs review.
+        return args not in {("--help",), ("--version",)} and None not in _prejudge_shell_payloads(program, args)
+    # Require a program already identified by the wrapper parser. Never use
+    # a redirect's words to complete a wrapper or choose its target.
     return (
         index > 0
-        and normalize_executable_name(argv[0]) == "env"
-        and all(_POSIX_ENV_ASSIGNMENT_RE.fullmatch(word) for word in argv[1:index])
         and bool(program)
         and not argv[index].startswith("-")
         and "=" not in argv[index]

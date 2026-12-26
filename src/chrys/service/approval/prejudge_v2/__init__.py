@@ -24,7 +24,7 @@ from chrys.service.approval.safety_classifier import (
     BUSYBOX_SOURCE_CARRIER_APPLETS,
     PREJUDGE_SHELL_NAMES,
     busybox_applet_name,
-    has_explicit_script_or_env_program,
+    has_explicit_carrier_target,
     normalize_executable_name,
     prejudge_source_may_access_sensitive_data,
     scan_heredoc_header_end,
@@ -257,7 +257,7 @@ def _ansi_c_literal(source: str) -> str | None:
     return "".join(result)
 
 
-def _literal_word(raw: str) -> str | None:
+def _literal_word(raw: str, *, redirect_argument: bool = False) -> str | None:
     """Certify static Bash words; never interpret shlex output as Bash argv.
 
     Quoted concatenation and escapes are recognized, but globs, braces,
@@ -325,7 +325,9 @@ def _literal_word(raw: str) -> str | None:
             continue
         if ch in ("$", "`", "*", "?", "[", "{", "}", "~", ";", "&", "|", "(", ")", "<", ">"):
             return None
-        if ch in " \t\n#":
+        # A hash inside a verified redirect argument is part of the word.
+        # A leading hash can still introduce a comment.
+        if ch in " \t\n" or (ch == "#" and (not redirect_argument or i == 0)):
             return None
         result.append(ch)
         i += 1
@@ -403,7 +405,8 @@ def _parse_command(node: Any, data: bytes, command_end: int, redirect_arguments:
             complete = False
             continue
         raw = data[word.start_byte : word.end_byte].decode("ascii")
-        token = _literal_word(raw)
+        file_argument = index >= len(argv_children) and word.parent.type == "file_redirect"
+        token = _literal_word(raw, redirect_argument=file_argument)
         if token is None:
             complete = False
         elif (field == "name" and not prefix) or complete:
@@ -498,8 +501,9 @@ def _command_suffix(
 ) -> tuple[int | None, list[Any] | None]:
     """Return the verified segment end and any arguments held by a file redirect."""
     parent = node.parent
+    subshell_end = node.end_byte if node.type == "subshell" else None
     if parent is None or parent.type != "redirected_statement":
-        return (node.end_byte if node.type == "subshell" else None), []
+        return subshell_end, []
     if parent.children[0].id != node.id or not covered(parent, data, _HORIZONTAL):
         return None, None
     redirects = parent.children[1:]
@@ -513,7 +517,7 @@ def _command_suffix(
             return None, None
         # The fallback blanks the verified opener and body, leaving the file redirects.
         files = _heredoc_file_redirects(heredoc)
-        return (files[-1].end_byte if files else None), arguments
+        return (files[-1].end_byte if files else subshell_end), arguments
     literal = bool(redirects)
     trailing: list[Any] = []
     for redirect in redirects:
@@ -537,7 +541,7 @@ def _command_suffix(
             node.type == "list" and node.children[-1].type == "negated_command"
         )
         condition = node.type == "command" and parent.parent.type in {"if_statement", "elif_clause", "while_statement"}
-        if (negated or condition) and has_explicit_script_or_env_program(prefix.argv):
+        if (negated or condition) and has_explicit_carrier_target(prefix.argv):
             return parent.end_byte, trailing
         standalone = node.type == "command" and parent.parent.type == "program"
         final_command = node.type in {"list", "pipeline"} and node.children[-1].type in {"command", "pipeline"}
@@ -591,17 +595,15 @@ def _heredoc_argument_end(node: Any, data: bytes, header_end: int) -> int:
     if (
         operator is not None
         and operator.type in {"&&", "||"}
-        and last.type == "command"
         and last == node.child_by_field_name("right")
         and not data[operator.end_byte : last.start_byte].strip(_HORIZONTAL)
     ):
         return operator.start_byte
-    if (
-        last.type == "pipeline"
-        and [c.type for c in last.children] == ["|", "command"]
-        and covered(last, data, _HORIZONTAL)
-    ):
-        return last.start_byte
+    # The grammar groups a leading pipe with its entire right operand.
+    if last.type == "pipeline" and last.child_count == 2 and covered(last, data, _HORIZONTAL):
+        pipe, operand = last.children
+        if pipe.type in {"|", "|&"} and operand.is_named:
+            return pipe.start_byte
     return header_end
 
 
@@ -616,7 +618,7 @@ def _heredoc_arguments(node: Any, literal: LiteralHeredoc, data: bytes, prefix: 
         if not target_literal or words is None:
             return None
         trailing.extend(words)
-    if trailing and not has_explicit_script_or_env_program(prefix.argv):
+    if trailing and not has_explicit_carrier_target(prefix.argv):
         return None
     offset = literal.redirect_span[1]
     arguments = node.children_by_field_name("argument")
