@@ -70,6 +70,73 @@ async def test_release_names_its_button(button: int, code: int) -> None:
         assert stdin.writes == [f"\x1b[<{code};1;1M", f"\x1b[<{code};1;1m"]
 
 
+@pytest.mark.parametrize(
+    ("mode", "motion", "release"),
+    [
+        ("\x1b[?1002h", "\x1b[<32;6;4M", "\x1b[<0;7;5m"),
+        ("\x1b[?1003h\x1b[?1006l", "\x1b[M@&$", "\x1b[M#'%"),
+    ],
+)
+async def test_program_can_enable_drag_reports_during_a_press(mode: str, motion: str, release: str) -> None:
+    app = TerminalApp()
+    async with app.run_test(size=(40, 11)) as pilot:
+        terminal = app.terminal
+        stdin = connect_stdin(terminal)
+        await terminal.write("\x1b[?1000h\x1b[?1006h")
+        await post_mouse_event(pilot, terminal, events.MouseDown, 2, 2, button=_LEFT)
+        await terminal.write(mode)
+        await post_mouse_event(pilot, terminal, events.MouseMove, 5, 3, button=_LEFT)
+        await post_mouse_event(pilot, terminal, events.MouseUp, 6, 4, button=_LEFT)
+        assert stdin.writes == ["\x1b[<0;3;3M", motion, release]
+        assert app.mouse_captured is None
+
+
+async def test_drag_keeps_capture_until_last_button_or_capture_loss() -> None:
+    app = TerminalApp()
+    async with app.run_test(size=(40, 11)) as pilot:
+        terminal = app.terminal
+        stdin = connect_stdin(terminal)
+        await terminal.write("\x1b[?1002h\x1b[?1006h")
+        await post_mouse_event(pilot, terminal, events.MouseDown, 0, 0, button=_LEFT)
+        await post_mouse_event(pilot, terminal, events.MouseDown, 0, 0, button=_RIGHT)
+        await post_mouse_event(pilot, terminal, events.MouseUp, 0, 0, button=_RIGHT)
+        assert app.mouse_captured is terminal
+
+        # Reasserting an unchanged mode must keep the left press intact.
+        await terminal.write("\x1b[?1002h\x1b[?1006h")
+        app.capture_mouse(None)
+        await pilot.pause()
+        await post_mouse_event(pilot, terminal, events.MouseUp, 0, 0, button=_LEFT)
+        assert stdin.writes == ["\x1b[<0;1;1M", "\x1b[<2;1;1M", "\x1b[<2;1;1m"]
+
+
+@pytest.mark.parametrize("same_cell", [True, False])
+async def test_interrupted_press_does_not_turn_hover_into_a_child_click(same_cell: bool) -> None:
+    app = TerminalApp()
+    async with app.run_test(size=(40, 11)) as pilot:
+        terminal = app.terminal
+        stdin = connect_stdin(terminal)
+        await terminal.write("\x1b[?1003h\x1b[?1006h")
+        await post_mouse_event(pilot, terminal, events.MouseDown, 3, 4, button=_LEFT)
+        app.capture_mouse(None)
+        await pilot.pause()
+        # Both cells may be over the same button. Even a hover elsewhere
+        # can make Textual in the child synthesize an up at the old button.
+        await post_mouse_event(pilot, terminal, events.MouseMove, 4, 4, button=_LEFT)
+        await post_mouse_event(pilot, terminal, events.MouseMove, 8, 1)
+        await terminal._flush_motion()
+        assert stdin.writes == ["\x1b[<0;4;5M"]
+
+        x = 3 if same_cell else 6
+        await post_mouse_event(pilot, terminal, events.MouseDown, x, 4, button=_LEFT)
+        await post_mouse_event(pilot, terminal, events.MouseUp, x, 4, button=_LEFT)
+        await post_mouse_event(pilot, terminal, events.MouseMove, 8, 1)
+        await terminal._flush_motion()
+        # A different press must close the old one without hitting a cell.
+        restart = "" if same_cell else "\x1b[<0;39;11m\x1b[<0;7;5M"
+        assert stdin.text == f"\x1b[<0;4;5M{restart}\x1b[<0;{x + 1};5m\x1b[<35;9;2M"
+
+
 async def test_held_modifiers_ride_on_the_report() -> None:
     app = TerminalApp()
     async with app.run_test(size=(40, 11)) as pilot:
@@ -268,6 +335,7 @@ def _motion_over(terminal: Terminal, x: int, y: int) -> events.MouseMove:
     "goodbye",
     [
         pytest.param("\x1b[?1003l", id="tracking switched off"),
+        pytest.param("\x1b[?1003l\x1b[?1003h", id="tracking restarted in the same update"),
         pytest.param("\x1b[?1003l\x1b[?1000h", id="tracking that leaves motion out"),
         pytest.param("\x1b[?1006l", id="reports spelled another way"),
         pytest.param("\x1bc", id="terminal reset by the program"),

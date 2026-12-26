@@ -118,7 +118,7 @@ def copy_screen_selection(screen: Screen, *, clear: bool = False) -> CopyOutcome
 
 
 def cancel_textual_mouse_chain(screen: Screen) -> None:
-    """Cancel Textual's private mouse bookkeeping after right-click copy."""
+    """End an interrupted gesture without synthesizing a click or clearing selected text."""
     # Textual internals: these private fields drive mouse-up selection
     # clearing and synthetic Click generation. Keep this aligned with
     # Textual's App.on_event / Screen._forward_event during upgrades.

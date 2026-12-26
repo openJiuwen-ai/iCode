@@ -40,6 +40,11 @@ class EnhancedInput(Input):
         event.prevent_default()
         self.select_all()
 
+    def on_mouse_release(self, event: events.MouseRelease) -> None:
+        # Input would end a new selection if an earlier release arrives late.
+        if self.app.mouse_captured is self:
+            event.prevent_default()
+
     def action_copy(self) -> None:
         """Copy the selection to Textual and host OS clipboards."""
         selected = self.selected_text

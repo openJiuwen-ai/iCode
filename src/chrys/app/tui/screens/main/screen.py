@@ -1591,6 +1591,9 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if self.theme_editor is not None:
             self.theme_editor.resume()
         self._resume_shell_request()
+        # The app may have regained focus while a dialog covered the terminal.
+        if self.app.app_focus and isinstance(terminal := self.focused, Terminal):
+            terminal.call_later(terminal.report_app_focus, True)
 
     def on_resize(self, event: Resize) -> None:
         self._set_theme_editor_compact(self.theme_editor is not None and event.size.width < 128)

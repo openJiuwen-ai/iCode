@@ -320,6 +320,13 @@ class EnhancedTextArea(TextArea):
         # Let Textual's MRO dispatch run TextArea._on_mouse_down once; a
         # same-name super() here would run the base mouse handler twice.
 
+    def on_mouse_release(self) -> None:
+        """Stop extending the selection if capture ended without a MouseUp."""
+        # A new press can already have recaptured the mouse before this
+        # queued notification from the previous gesture arrives.
+        if self.app.mouse_captured is not self:
+            self._end_mouse_selection()
+
     def action_cut(self) -> None:
         if self.read_only:
             return

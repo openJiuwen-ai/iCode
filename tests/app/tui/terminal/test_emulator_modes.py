@@ -273,6 +273,18 @@ def test_mouse_tracking_is_switched_on_and_off_by_its_mode(tracking: MouseTracki
     assert emulator.mouse_tracking is MouseTracking.OFF
 
 
+@pytest.mark.parametrize(("first", "second"), [(1003, 1004), (1004, 1003)])
+def test_alternate_screen_pointer_reset_when_both_reports_stop(first: int, second: int) -> None:
+    emulator = fed("\x1b[?1049h\x1b[?1003h\x1b[?1004h")
+    assert not emulator.feed(f"\x1b[?{first}l").pointer_reset
+    assert emulator.feed(f"\x1b[?{second}l\x1b[?1003h\x1b[?1004h").pointer_reset
+
+
+def test_leaving_alternate_screen_ends_the_gesture_even_on_immediate_reentry() -> None:
+    emulator = fed("\x1b[?1049h\x1b[?1003h")
+    assert emulator.feed("\x1b[?1049l\x1b[?1049h").pointer_reset
+
+
 def test_newest_mouse_tracking_mode_wins_and_only_its_reset_switches_it_off() -> None:
     emulator = fed("\x1b[?1000h\x1b[?1003h")
     assert emulator.mouse_tracking is MouseTracking.MOTION

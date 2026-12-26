@@ -20,6 +20,7 @@ from dataclasses import replace
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
+from weakref import WeakKeyDictionary
 
 from textual import __version__ as TEXTUAL_VERSION
 from textual import events as textual_events
@@ -31,6 +32,7 @@ from textual.css.tokenizer import TokenError
 from textual.dom import DOMNode, NoScreen
 from textual.errors import NoWidget
 from textual.screen import Screen
+from textual.scrollbar import ScrollBar
 from textual.theme import Theme
 from textual.widget import Widget
 
@@ -44,6 +46,7 @@ from chrys.app.parsing import (
     add_startup_session_option,
 )
 from chrys.app.tui.behaviors.insert_clipboard import INSERT_CLIPBOARD_BINDINGS, copy_with_insert, paste_with_insert
+from chrys.app.tui.behaviors.right_click_copy import cancel_textual_mouse_chain
 from chrys.app.tui.binding_display import QUIT_BINDING, localized_binding
 from chrys.app.tui.clipboard import (
     ClipboardWriteFailed,
@@ -204,6 +207,9 @@ _TERMINAL_MODE_RESET = (
 if TYPE_CHECKING:
     from rich.console import RenderableType
     from textual.app import ComposeResult
+    from textual.driver import Driver
+    from textual.geometry import Offset
+    from textual.message import Message
     from textual.timer import Timer
 
     from chrys.app.features.session_title import SessionTitleUpdater
@@ -406,6 +412,9 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         self.settings_save_failure: str | MessageRef | None = None
         self._gc_freeze_watchdog: Timer | None = None
         self._gc_pointer_buttons_down: set[int] = set()
+        # Textual remembers only the last target, even with several buttons down.
+        self._mouse_presses: dict[int, Widget | None] = {}
+        self._interrupted_presses: WeakKeyDictionary[Widget, object] = WeakKeyDictionary()
         self._gc_effective_theme = ""
         # Set before ``super().__init__()``: Textual initialization can invoke
         # the theme watcher, which must not treat startup as a user's choice.
@@ -577,6 +586,28 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         event.stop()
         self.push_screen(DiagramDialog(event.diagram))
 
+    @property
+    def _web_host(self) -> bool:
+        """Honor both a running web driver and one selected before startup."""
+        return self.is_web or running_under_textual_web_driver()
+
+    def _build_driver(self, headless: bool, inline: bool, mouse: bool, size: tuple[int, int] | None) -> Driver:
+        driver = super()._build_driver(headless, inline, mouse, size)
+        if self._web_host or not mouse:
+            return driver
+        process = driver.process_message
+
+        def process_message(message: Message) -> None:
+            # Textual 8.2.7 would synthesize MouseUp at the last motion's
+            # position, possibly clicking a button the pointer already left.
+            # Let the App cancel the gesture when it receives this hover.
+            if isinstance(message, textual_events.MouseMove) and not message.button:
+                driver._down_buttons.clear()
+            process(message)
+
+        driver.process_message = process_message  # ty: ignore[invalid-assignment]  # Wrap only this driver instance.
+        return driver
+
     def _watch_app_focus(self, focus: bool) -> None:
         """Preserve native widget focus without restyling or relayout.
 
@@ -587,16 +618,28 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         the internal focused widget is both sufficient and transcript-size
         independent. The web host keeps Textual's exact behavior.
         """
-        if running_under_textual_web_driver():
+        if self._web_host:
             super()._watch_app_focus(focus)
+            # A dialog may have closed while the web page was unfocused.
+            if focus:
+                self._queue_terminal_focus(True)
             return
 
         self._last_focused_on_app_blur = None
+        self._queue_terminal_focus(focus)
+
+    def _queue_terminal_focus(self, focus: bool) -> None:
+        if self.screen_stack:
+            from chrys.app.tui.terminal.widget import Terminal
+
+            # Keep child focus reports in order with queued presses and MouseRelease.
+            if isinstance(terminal := self.focused, Terminal):
+                terminal.call_later(terminal.report_app_focus, focus)
 
     def _on_app_focus(self, event: textual_events.AppFocus) -> None:  # ty: ignore[invalid-method-override]  # Textual dispatch accepts sync handlers.
         """Record focus and recover bindings for the visible screen only."""
         self._notification_service.set_focused(True)
-        if running_under_textual_web_driver():
+        if self._web_host:
             return
         event.prevent_default()
         self.app_focus = True
@@ -616,10 +659,106 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
     def _on_app_blur(self, event: textual_events.AppBlur) -> None:  # ty: ignore[invalid-method-override]  # Textual dispatch accepts sync handlers.
         """Record blur while retaining the native focused widget."""
         self._notification_service.set_focused(False)
-        if running_under_textual_web_driver():
+        if self._web_host:
             return
         event.prevent_default()
         self.app_focus = False
+        self._cancel_pointer_gesture()
+
+    def _cancel_pointer_gesture(self) -> None:
+        """Forget an interrupted press even when the terminal never sent a release."""
+        # A context menu or an interrupted drag can leave xterm.js unable to
+        # report subsequent releases. Cycling on every blur would clear selections.
+        interrupted = bool(self._mouse_presses)
+        self._clear_pointer_gesture()
+        if interrupted:
+            self._recover_vscode_mouse(manual=False)
+
+    def _clear_pointer_gesture(self) -> None:
+        owners = {self.mouse_captured, *self._mouse_presses.values()}
+        self._mouse_presses.clear()
+        self._gc_pointer_buttons_down.clear()
+        if not self.screen_stack:
+            return
+        cancel_textual_mouse_chain(self.screen)
+        for owner in owners:
+            if owner is not None:
+                self._cancel_press(owner, self.mouse_position)
+
+    def _cancel_press(self, owner: Widget, position: Offset) -> None:
+        # Release immediately. Until the queued callback, any capture request
+        # from this widget still belongs to the interrupted gesture.
+        if self.mouse_captured is owner:
+            owner.release_mouse()
+        elif not isinstance(owner, ScrollBar):
+            # End a queued drag before the next press, without an App click.
+            # A scrollbar counts real captures for animation and had none.
+            owner.post_message(textual_events.MouseRelease(position))
+        token = object()
+        self._interrupted_presses[owner] = token
+
+        def finish_press() -> None:
+            if self._interrupted_presses.get(owner) is token:
+                del self._interrupted_presses[owner]
+
+        owner.call_later(finish_press)
+
+    def capture_mouse(self, widget: Widget | None) -> None:
+        """A queued press from before blur must not displace a newer drag."""
+        if widget is None or widget not in self._interrupted_presses:
+            super().capture_mouse(widget)
+
+    def _finish_mouse_press(self, event: textual_events.MouseUp | textual_events.MouseDown) -> Widget | None:
+        """End a press on release or when a second down reveals a missing release."""
+        owner = self._mouse_presses.pop(event.button)
+        if owner is None:
+            return None
+        if isinstance(event, textual_events.MouseUp):
+            if self.mouse_captured is owner:
+                return owner
+            # A scrollbar's queued grab can take effect after MouseUp. Cancel
+            # it even over the thumb. Other widgets can handle a direct hit.
+            if self.mouse_captured is None and not isinstance(owner, ScrollBar):
+                with contextlib.suppress(NoWidget):
+                    if self.get_widget_at(*event.screen_offset)[0] is owner:
+                        return owner
+
+        if isinstance(event, textual_events.MouseUp) or owner in self._mouse_presses.values():
+            from chrys.app.tui.terminal.widget import Terminal
+
+            if isinstance(owner, Terminal):
+                # Queue just this button's release behind the pending presses.
+                # MouseRelease would also end the other button's drag.
+                region = owner.region
+                release = textual_events.MouseUp.from_event(owner, event._apply_offset(-region.x, -region.y))
+                owner.call_later(owner.on_mouse_up, release)
+                return owner
+        self._cancel_press(owner, event.screen_offset)
+        return owner
+
+    def _recover_vscode_mouse(self, *, manual: bool) -> bool:
+        """Cycle tracking only on a lost release or an explicit request."""
+        driver = self._driver
+        if (
+            os.environ.get("TERM_PROGRAM") != "vscode"
+            or driver is None
+            or self._web_host
+            or driver.is_headless
+            or not driver._mouse
+        ):
+            return False
+        modes = "\x1b[?1003l\x1b[?1003h"
+        if manual:
+            if self.focused is None or self.focused.id != "chat-input":
+                return False
+            self._clear_pointer_gesture()
+            # Only request focus reports explicitly: enabling them elicits an immediate reply.
+            encoding = "\x1b[?1016h" if getattr(driver, "_mouse_pixels", False) else "\x1b[?1006h"
+            modes += encoding + "\x1b[?1004h"
+        with contextlib.suppress(OSError, ValueError):
+            driver.write(modes)
+            driver.flush()
+        return True
 
     def _display(self, screen: Screen, renderable: RenderableType | None) -> None:
         """Have the row overlay draw images over a frame, inside Textual's own write of it.
@@ -740,17 +879,39 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
 
     async def on_event(self, event: textual_events.Event) -> None:
         """Observe pointer gestures and GC activity before Textual dispatches input."""
-        if not event.is_forwarded:
+        forwarded = event.is_forwarded
+        other_click = None
+        if not forwarded:
             if isinstance(event, textual_events.MouseDown) and event.button:
+                if event.button in self._mouse_presses:
+                    self._finish_mouse_press(event)
                 self._gc_pointer_buttons_down.add(event.button)
             elif isinstance(event, textual_events.MouseUp) and event.button:
                 self._gc_pointer_buttons_down.discard(event.button)
+                # Ignore late releases after an interrupted gesture.
+                if not self._web_host:
+                    if event.button not in self._mouse_presses:
+                        return
+                    owner = self._finish_mouse_press(event)
+                    # Textual clears the press position on any release. Keep
+                    # it with the other button's target for fold drag detection.
+                    target = self._mouse_down_widget
+                    if target is not owner:
+                        if target is not None and target in self._mouse_presses.values():
+                            other_click = target, self.screen._mouse_down_offset
+                        self._mouse_down_widget = None
             elif isinstance(event, textual_events.MouseMove):
                 if event.button == 1 and event.screen_offset != self.mouse_position:
                     self._discard_dragged_fold_click()
                 if event.button:
                     self._gc_pointer_buttons_down.add(event.button)
                     self._gc_freeze.note_input(occurred_at=event.time)
+                elif self._mouse_presses:
+                    # A multiplexer can omit both blur and release. End the
+                    # child's gesture on this hover, before the next click.
+                    self._queue_terminal_focus(False)
+                    self._cancel_pointer_gesture()
+                    self._queue_terminal_focus(True)
                 elif self._gc_pointer_buttons_down:
                     self._gc_pointer_buttons_down.clear()
             elif isinstance(event, (textual_events.AppBlur, textual_events.AppFocus)):
@@ -764,7 +925,18 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                         terminal_boundary=False,
                         requested_at=event.time,
                     )
+            # Recover before dispatching a click from the same batch of input.
+            if (
+                isinstance(event, textual_events.Key)
+                and event.key == "ctrl+l"
+                and self._recover_vscode_mouse(manual=True)
+            ):
+                return
         await super().on_event(event)
+        if other_click is not None:
+            self._mouse_down_widget, self.screen._mouse_down_offset = other_click
+        elif not forwarded and isinstance(event, textual_events.MouseDown) and event.button and not self._web_host:
+            self._mouse_presses[event.button] = self.mouse_captured or self._mouse_down_widget
 
     def _discard_dragged_fold_click(self) -> None:
         origin = self._mouse_down_widget
