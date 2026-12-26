@@ -11,11 +11,13 @@ Shell execution tools are in shell.py as instance tools.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import logging
 import os
 import secrets
 import stat
+import sys
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -232,23 +234,104 @@ def _atomic_write(path: str, content: str, encoding: str = "utf-8", errors: str 
             _cleanup_write_temp(tmp_path)
 
 
-def _detect_line_ending(raw: bytes, path: str = "") -> str:
-    """Detect the predominant line ending in raw file bytes.
+def _bom_multibyte_encoding(raw: bytes) -> str | None:
+    """Return a UTF-16/UTF-32 codec name when *raw* starts with a matching BOM."""
+    if raw[:4] in (codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE):
+        return "utf-32"
+    if raw[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+        return "utf-16"
+    return None
 
-    Falls back to ``_default_eol_for_new_file(path)`` when the file contains
-    no line endings (e.g. single-line or empty files).
-    """
+
+def _normalized_multibyte_encoding(encoding: str | None) -> str | None:
+    """Return the canonical UTF-16/UTF-32 codec name for *encoding*, if any."""
+    if not encoding:
+        return None
+    try:
+        canonical = codecs.lookup(encoding).name
+    except LookupError:
+        return None
+    if canonical in ("utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be"):
+        return canonical
+    return None
+
+
+def _opposite_endian_encoding(encoding: str) -> str | None:
+    """Return the opposite-endianness UTF-16/UTF-32 codec name."""
+    if encoding == "utf-16-le":
+        return "utf-16-be"
+    if encoding == "utf-16-be":
+        return "utf-16-le"
+    if encoding == "utf-32-le":
+        return "utf-32-be"
+    if encoding == "utf-32-be":
+        return "utf-32-le"
+    if encoding == "utf-16":
+        return "utf-16-be" if sys.byteorder == "little" else "utf-16-le"
+    if encoding == "utf-32":
+        return "utf-32-be" if sys.byteorder == "little" else "utf-32-le"
+    return None
+
+
+def _count_text_eols(text: str) -> tuple[int, int, int]:
+    crlf = text.count("\r\n")
+    cr = text.count("\r") - crlf  # standalone \r only
+    lf = text.count("\n") - crlf  # standalone \n only
+    return crlf, cr, lf
+
+
+def _count_byte_eols(raw: bytes) -> tuple[int, int, int]:
     crlf = raw.count(b"\r\n")
     cr = raw.count(b"\r") - crlf  # standalone \r only
     lf = raw.count(b"\n") - crlf  # standalone \n only
+    return crlf, cr, lf
+
+
+def _select_eol(crlf: int, cr: int, lf: int) -> str | None:
     if crlf >= lf and crlf >= cr and crlf > 0:
         return "\r\n"
     if cr > lf and cr > 0:
         return "\r"
     if lf > 0:
         return "\n"
-    # No line endings found — use the smart default for this file type / platform
-    return _default_eol_for_new_file(path)
+    return None
+
+
+def _detect_line_ending(raw: bytes, path: str = "", *, encoding: str | None = None) -> str:
+    """Detect the predominant line ending in raw file bytes.
+
+    Decodes BOM-marked UTF-16/UTF-32 payloads deterministically, and decodes
+    BOM-less UTF-16/UTF-32 guesses only when NUL bytes and code-unit alignment
+    support multi-byte text (checking the opposite endianness when the guessed
+    endianness finds no line endings). Without a BOM or NUL bytes, falls back
+    to byte-level line-ending counts so statistical mis-guesses (such as short
+    GBK/CP1252/CP932 text guessed as UTF-16-BE) preserve original endings.
+    Falls back to ``_default_eol_for_new_file(path)`` when the file contains no
+    line endings (e.g. single-line or empty files).
+    """
+    bom_encoding = _bom_multibyte_encoding(raw)
+    if bom_encoding is not None:
+        text = raw.decode(bom_encoding, errors="replace")
+        return _select_eol(*_count_text_eols(text)) or _default_eol_for_new_file(path)
+
+    guessed = _normalized_multibyte_encoding(encoding)
+    if guessed is not None and b"\x00" in raw:
+        unit_size = 4 if guessed.startswith("utf-32") else 2
+        if len(raw) % unit_size == 0:
+            text = raw.decode(guessed, errors="replace")
+            if eol := _select_eol(*_count_text_eols(text)):
+                return eol
+            alt = _opposite_endian_encoding(guessed)
+            if alt is not None:
+                try:
+                    alt_text = raw.decode(alt, errors="strict")
+                except UnicodeDecodeError:
+                    alt_text = None
+                if alt_text is not None and (alt_eol := _select_eol(*_count_text_eols(alt_text))):
+                    return alt_eol
+            return _default_eol_for_new_file(path)
+
+    return _select_eol(*_count_byte_eols(raw)) or _default_eol_for_new_file(path)
 
 
 # File extensions that MUST use a specific line ending regardless of platform.
@@ -285,17 +368,17 @@ def _default_eol_for_new_file(path: str) -> str:
     return os.linesep
 
 
-def decode_write_preview_before(raw: bytes) -> tuple[str, str]:
-    """Return display-safe existing content for overwrite approval previews."""
+def _decode_write_preview_before_with_encoding(raw: bytes) -> tuple[str, str, str | None]:
+    """Return display-safe existing content, preview reason, and detected encoding."""
     from chrys.foundation.text.encoding import EncodingDetector
 
     if EncodingDetector.looks_binary(raw):
-        return "", f"content-only; existing binary file ({len(raw)} bytes) not shown"
+        return "", f"content-only; existing binary file ({len(raw)} bytes) not shown", None
 
     detector = EncodingDetector()
     detection = detector.detect_from_bytes(raw)
     if detection.is_binary:
-        return "", f"content-only; existing binary file ({len(raw)} bytes) not shown"
+        return "", f"content-only; existing binary file ({len(raw)} bytes) not shown", None
 
     encoding = detection.encoding or "utf-8"
     normalized_encoding = encoding.lower().replace("_", "-")
@@ -303,8 +386,14 @@ def decode_write_preview_before(raw: bytes) -> tuple[str, str]:
     try:
         before_text = raw.decode(encoding, errors=decode_errors)
     except LookupError, UnicodeDecodeError:
-        return "", "content-only; existing file could not be decoded"
-    return _replace_surrogate_escapes(normalize_line_endings(before_text)), ""
+        return "", "content-only; existing file could not be decoded", None
+    return _replace_surrogate_escapes(normalize_line_endings(before_text)), "", encoding
+
+
+def decode_write_preview_before(raw: bytes) -> tuple[str, str]:
+    """Return display-safe existing content for overwrite approval previews."""
+    before_display_content, content_only_reason, _encoding = _decode_write_preview_before_with_encoding(raw)
+    return before_display_content, content_only_reason
 
 
 def plan_write_file(
@@ -362,8 +451,10 @@ def plan_write_file(
             else:
                 with open(source, "rb") as f:
                     raw = f.read()
-            eol = _detect_line_ending(raw, resolved)
-            before_display_content, content_only_reason = decode_write_preview_before(raw)
+            before_display_content, content_only_reason, detected_encoding = _decode_write_preview_before_with_encoding(
+                raw
+            )
+            eol = _detect_line_ending(raw, resolved, encoding=detected_encoding)
         else:
             eol = _default_eol_for_new_file(resolved)
 
@@ -886,7 +977,7 @@ def plan_edit_file(
         if raw is None:
             with open(source, "rb") as f:
                 raw = f.read()
-        original_eol = _detect_line_ending(raw, resolved)
+        original_eol = _detect_line_ending(raw, resolved, encoding=encoding)
         decode_errors = "replace" if encoding.startswith(("utf-16", "utf-32")) else "surrogateescape"
         content = normalize_line_endings(raw.decode(encoding, errors=decode_errors))
 

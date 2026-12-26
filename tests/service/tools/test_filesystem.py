@@ -897,6 +897,84 @@ def test_detect_line_ending_empty_fallback() -> None:
     assert _detect_line_ending(b"", "/tmp/test.bat") == "\r\n"
 
 
+def test_detect_line_ending_utf16_and_utf32_crlf_and_cjk() -> None:
+    """UTF-16/UTF-32 payloads must be decoded before counting CR/LF so NUL and CJK bytes do not skew EOL."""
+    import codecs
+
+    assert _detect_line_ending("a\r\nb\r\n".encode("utf-16"), "a.txt") == "\r\n"
+    assert _detect_line_ending(codecs.BOM_UTF16_BE + "a\r\nb\r\n".encode("utf-16-be"), "a.txt") == "\r\n"
+    assert _detect_line_ending("a\r\nb\r\n".encode("utf-32"), "a.txt") == "\r\n"
+    assert _detect_line_ending(codecs.BOM_UTF32_BE + "a\r\nb\r\n".encode("utf-32-be"), "a.txt") == "\r\n"
+    # BOM-less UTF-16-LE when explicit encoding is supplied.
+    assert _detect_line_ending("a\r\nb\r\n".encode("utf-16-le"), "a.txt", encoding="utf-16-le") == "\r\n"
+    # U+4E0D ('不') encodes to 0x0D 0x4E in UTF-16-LE; must not be counted as CR.
+    assert _detect_line_ending("不不不\nhello\n".encode("utf-16"), "a.txt") == "\n"
+    # U+4E0A ('上') encodes to 0x0A 0x4E in UTF-16-LE; single-line .bat must still fall back to CRLF.
+    assert _detect_line_ending("上".encode("utf-16"), "run.bat") == "\r\n"
+
+
+def test_edit_file_preserves_utf16_crlf_and_cjk_lf_endings(tmp_path: Path) -> None:
+    """edit_file preserves original CRLF and CJK-bearing LF line endings in UTF-16 files."""
+    crlf_file = tmp_path / "crlf_utf16.txt"
+    crlf_file.write_bytes("alpha\r\nbeta\r\n".encode("utf-16"))
+    res = edit_file(path=str(crlf_file), old_string="alpha", new_string="ALPHA")
+    assert "Error" not in res
+    assert crlf_file.read_bytes().decode("utf-16") == "ALPHA\r\nbeta\r\n"
+
+    cjk_lf_file = tmp_path / "cjk_lf_utf16.txt"
+    cjk_lf_file.write_bytes("不不不\nalpha\n".encode("utf-16"))
+    res2 = edit_file(path=str(cjk_lf_file), old_string="alpha", new_string="ALPHA")
+    assert "Error" not in res2
+    assert cjk_lf_file.read_bytes().decode("utf-16") == "不不不\nALPHA\n"
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+@pytest.mark.parametrize("with_bom", [False, True])
+def test_write_file_preserves_multibyte_crlf_on_overwrite(tmp_path: Path, encoding: str, with_bom: bool) -> None:
+    """write_file(overwrite=True) preserves CRLF for UTF-16/UTF-32 files with or without a BOM."""
+    path = tmp_path / "sample.txt"
+    prefix = "\ufeff" if with_bom else ""
+    path.write_bytes((prefix + "alpha\r\nbeta\r\n").encode(encoding))
+
+    res = write_file(path=str(path), content="x\ny\n", overwrite=True)
+
+    assert "Error" not in res
+    assert path.read_bytes() == b"x\r\ny\r\n"
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+def test_write_file_preserves_bomless_multibyte_cjk_lf_on_overwrite(tmp_path: Path, encoding: str) -> None:
+    """BOM-less UTF-16/UTF-32 LF files containing U+4E0D ('不', 0x0D 0x4E) keep LF on overwrite."""
+    path = tmp_path / "cjk_lf.txt"
+    path.write_bytes("不不不\nhello\n".encode(encoding))
+
+    res = write_file(path=str(path), content="x\ny\n", overwrite=True)
+
+    assert "Error" not in res
+    assert path.read_bytes() == b"x\ny\n"
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "encoding", "expected"),
+    [
+        ("run.bat", "echo 中文\n", "gbk", b"x\ny\n"),
+        ("notes.txt", "中文\r\n测试\r\n", "gbk", b"x\r\ny\r\n"),
+        ("notes.txt", "café\r\n", "cp1252", b"x\r\ny\r\n"),
+        ("notes.txt", "テスト\r\n", "cp932", b"x\r\ny\r\n"),
+        ("data.txt", "a\ra\r", "utf-16-le", b"x\ry\r"),
+        ("data.txt", "中文\r中文\r", "utf-16-le", b"x\ry\r"),
+    ],
+)
+def test_overwrite_preserves_eol_when_encoding_guess_is_wrong(
+    tmp_path: Path, name: str, text: str, encoding: str, expected: bytes
+) -> None:
+    path = tmp_path / name
+    path.write_bytes(text.encode(encoding))
+    result = write_file(path=str(path), content="x\ny\n", overwrite=True)
+    assert "Written" in result
+    assert path.read_bytes() == expected
+
+
 def test_default_eol_shell_scripts() -> None:
     for ext in (".sh", ".bash", ".zsh", ".fish", ".ksh", ".csh", ".tcsh", ".command"):
         assert _default_eol_for_new_file(f"/tmp/script{ext}") == "\n", ext
