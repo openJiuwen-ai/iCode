@@ -1,0 +1,153 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""A shell invocation may contain a write and a check with different outcomes."""
+
+# ruff: noqa: S101 - pytest assertions in the standalone plugin test directory.
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from brief_testing import ScriptedModel, claim, delta, open_gate, record_test_run, review, set_requirements, verdict
+from plugins.brief.scripts.brief.implementation.evidence.models import is_passing_test
+from plugins.brief.scripts.brief.implementation.evidence.observation import ToolObservation, record_observation
+from plugins.brief.scripts.brief.implementation.evidence.semantics import read_coverage
+from plugins.brief.scripts.brief.implementation.evidence.tracker import EvidenceTracker
+
+
+def shell(command, code, output):
+    return ToolObservation(
+        tool_name="bash",
+        tool_kind="shell",
+        arguments={"command": command},
+        result=output,
+        exit_code=code,
+        failed=code not in (0, None),
+        step=2,
+        tool_call_id="run-2",
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "code", "decision"),
+    [
+        ("cp replacement.py total.py && pytest -q", 1, "partial"),
+        ("sed -i 's/a/b/' total.py && pytest -q || true", 0, "met"),
+        ("mv next.py total.py; python check.py", 1, "unverified"),
+        ("git apply changes.patch && cargo test", 1, "unverified"),
+    ],
+)
+async def test_review_receives_current_code_once_and_keeps_the_models_decision(tmp_path, command, code, decision):
+    root = tmp_path.resolve()
+    model = ScriptedModel(
+        [delta(claims=[claim("Passing sum check", ["E-001"], ["total.py"])], coverage={"R1": ["<new:0>"]})],
+        [verdict("R1", "met", ["C-001"])],
+    )
+    gate, session = await open_gate(root, model)
+    assert not gate.auto_update_requirement_status
+    await record_test_run(session)
+    assert (await review(gate))["requirement_statuses"]["met"] == ["R1"]
+    assert len(model.asked) == 1
+
+    source = "def total(a, b): return a - b"
+    (root / "total.py").write_text(source, encoding="utf-8")
+    await record_observation(session.evidence, shell(command, code, "1 failed"))
+    await gate.update_brief()
+    model.verdicts = [verdict("R1", decision, [], check="" if decision == "met" else "Check subtraction")]
+    result = await review(gate)
+    assert len(model.asked) == 2
+    changes = json.loads(model.asked[-1])["changes"]
+    edit = session.evidence.snapshot()[1]
+    if edit.opaque_write:
+        assert not changes
+    else:
+        assert changes["E-002"] == {"total.py": source}
+    assert result["requirement_statuses"][decision] == ["R1"]
+    assert (await review(gate))["requirement_statuses"][decision] == ["R1"]
+    assert len(model.asked) == 2
+
+
+@pytest.mark.parametrize(
+    ("command", "code", "output"),
+    [
+        ("mv next.ts app.ts && npm test", 1, "source missing"),
+        ("mv next.ts app.ts && npm test || echo done", 0, "2 failed"),
+        ("mv next.ts app.ts && npm test | tail", 0, "1 passed"),
+        ("mv next.ts app.ts && npm test", None, "no exit status"),
+    ],
+)
+async def test_shell_status_cannot_prove_individual_stages(command, code, output):
+    tracker = EvidenceTracker()
+    await record_observation(tracker, shell(command, code, output))
+    restored = EvidenceTracker()
+    edit, check = await restored.restore(tracker.serialize())
+    assert edit.tool_call_id == check.tool_call_id == "run-2"
+    assert edit.may_have_changed_files and edit.files == ("app.ts",)
+    assert edit.outcome == "unknown" and edit.exit_code is None
+    assert not edit.creation_candidates and not edit.deleted_files
+    assert check.exit_code == code and check.excerpt == output
+    assert check.action_input == command and check.action_class == "other"
+    assert not is_passing_test(check)
+
+
+async def test_successful_chain_preserves_the_edit_and_the_independent_check():
+    edit, check = await record_observation(
+        EvidenceTracker(), shell("echo 'a && b' > result.py && pytest tests", 0, "1 passed")
+    )
+    assert (edit.kind, edit.outcome, edit.files) == ("change", "ok", ("result.py",))
+    assert check.target == "pytest tests"
+    assert is_passing_test(check)
+
+
+async def test_unknown_write_scope_is_opaque():
+    edit, check = await record_observation(
+        EvidenceTracker(), shell("git apply changes.patch && cargo test", 1, "compilation failed")
+    )
+    assert edit.may_have_changed_files and edit.opaque_write and not edit.files
+    assert check.kind == "error"
+
+
+async def test_a_possible_write_only_questions_reads_of_its_target():
+    tracker = EvidenceTracker()
+    for path in ("app.ts", "other.ts"):
+        await record_observation(
+            tracker, ToolObservation("read_file", "filesystem.read", {"path": path}, result="original")
+        )
+    await record_observation(tracker, shell("cp next.ts app.ts && npm test", 1, "source missing"))
+    assert {r.path: r.freshness for r in read_coverage(tracker.snapshot())} == {
+        "app.ts": "unknown",
+        "other.ts": "unchanged",
+    }
+
+
+@pytest.mark.parametrize(
+    ("suffix", "code", "passed"),
+    [
+        (" && pytest -q", 1, False),
+        (" && pytest -q || true", 0, False),
+        ("; pytest -q", 0, True),
+        (" && pytest -q", 0, True),
+    ],
+)
+async def test_named_write_survives_a_compound_test(suffix, code, passed):
+    edit, check = await record_observation(EvidenceTracker(), shell("cp fixed.py total.py" + suffix, code, "output"))
+    assert edit.may_have_changed_files and edit.files == ("total.py",)
+    assert check.exit_code == code and check.excerpt == "output"
+    assert is_passing_test(check) is passed
+
+
+async def test_failure_without_a_following_check_is_not_a_write():
+    (error,) = await record_observation(EvidenceTracker(), shell("cp missing.py total.py", 1, "missing"))
+    assert error.kind == "error" and not error.may_have_changed_files
+
+
+async def test_opaque_edit_does_not_drop_unrelated_file_observations(tmp_path):
+    model = ScriptedModel([delta(claims=[claim("Notes", ["E-001"], [])], coverage={"R1": ["<new:0>"]})])
+    gate, session = await open_gate(tmp_path, model)
+    await set_requirements(session, "Read the notes")
+    await record_observation(session.evidence, shell("cat notes.txt", 0, "notes"))
+    await gate.update_brief()
+    assert session.current_claims().state.active_ids == ("C-001",)
+    await record_observation(session.evidence, shell("git apply changes.patch && pytest", 1, "failed"))
+    assert session.current_claims().state.active_ids == ("C-001",)

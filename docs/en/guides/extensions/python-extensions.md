@@ -8,6 +8,22 @@ A Python extension is a Python module that extends what agents can do. Each comp
 
 Extensions run directly inside the iCode process with your user permissions: they can access anything you can, see all arguments passed to their tools, and (with tool hooks) observe every tool call and result. Install only extensions you trust, just as with any Python package.
 
+Brief follows the current session model in the TUI and `icode run`. To use a fixed model instead, put its local profile ID in `maintenance-profile.txt` in Brief’s extension data directory and restart iCode. Remove the file and restart to follow the session again. If Brief cannot verify the selection, it pauses model requests and keeps local recording and lookup available.
+
+If you use the optional Brief extension, `review_brief()` sends the original task and follow-ups to the review model along with the extracted requirements, Claims and current excerpts from changed files. The model uses your wording to determine which code paths the requirement covers and what each must do. The model decides whether each requirement is met. References help you trace its reasoning. Missing or invalid references do not change the verdict. A separate check is required only if the task calls for one. For each open item, read `why` for the gap and `check` for the suggested next step.
+
+When a shell command edits files and runs a check, Brief tracks the write and the check separately. If the command may have changed the code, Brief asks the model to reassess affected requirements. The exit code alone does not determine the verdict.
+
+Brief keeps shortcut expansions separate from your original request. If a file is unavailable, the review model receives the corresponding evidence ID. When a run reports only a count, names found in source files are shown separately. You can still look up failed checks after a Claim is replaced.
+
+By default, Brief updates Claims and skips the separate model call to compare them with requirements. Call `review_brief()` to assess the work. Enabling `auto_update_requirement_status` also enables that comparison during maintenance. In either mode, a passing check alone cannot close a requirement. Brief asks the model to reassess it when relevant evidence changes. A status lookup shows pending reviews alongside the last verdict.
+
+The Brief maintenance model uses actual results, scope and subsequent edits to decide whether one Claim replaces another. Brief logs and skips invalid replacement links without retrying them or delaying review. Replacing a Claim neither marks a requirement as met nor makes an old test result current.
+
+After installing or updating the Brief shortcut, try `/brief Which requirements are still open?`. The `check` prefix is optional. The result shows open counts for the whole Brief and records related to your question. A lookup leaves the task unchanged and does not run a new review.
+
+`review_ready` means the review is available. Check `open_items` for remaining work. A Claim maintenance warning alone does not require another review.
+
 ## Extensions, MCP servers, and skills
 
 | Option | Best for |
