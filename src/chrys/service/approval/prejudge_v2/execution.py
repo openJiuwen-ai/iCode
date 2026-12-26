@@ -8,19 +8,28 @@ import asyncio
 import os
 import stat
 import sys
+import threading
 from collections import deque
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.models.execution_validity import ALWAYS_VALID, ExecutionValidity
 from chrys.foundation.platform.runtime_paths import build_shell_subprocess_env
+from chrys.foundation.util.abandonable import run_abandonable
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
     from chrys.foundation.platform import ShellInfo
 
 _BASH_DIALECTS = frozenset({"bash", "git_bash"})
+_INVALIDATED = "The structured approval no longer binds this shell launch."
+_LAUNCH_CHECK_SLOTS = threading.BoundedSemaphore(4)
+_RECHECK_WAIT_SECONDS = 0.25
+_RECHECK_RETRY_SECONDS = 0.005
 type _Identity = tuple[int, int]
 type _Locations = tuple[tuple[str, _PathState], ...]
 type _LaunchSnapshot = tuple[_Locations, _Locations, _Locations]
@@ -35,6 +44,10 @@ class _PathState:
 
 class ApprovalInvalidatedError(PermissionError):
     """The approved shell call no longer matches the intended launch."""
+
+
+class LaunchCheckBusyError(ApprovalInvalidatedError):
+    """No filesystem check could start because all slots were occupied."""
 
 
 def _identity(info: os.stat_result) -> _Identity:
@@ -129,7 +142,7 @@ def _trusted_lookup(search_path: _Locations, executables: tuple[str, ...], roots
 
 
 def _launch_snapshot(
-    locations: tuple[str, ...], env: dict[str, str], executables: tuple[str, ...], roots: tuple[str, ...]
+    locations: tuple[str, ...], env: Mapping[str, str], executables: tuple[str, ...], roots: tuple[str, ...]
 ) -> _LaunchSnapshot | None:
     required = _trusted_locations(locations, roots)
     if required is None or any(not stat.S_ISREG(state.mode) for _, state in required):
@@ -143,12 +156,50 @@ def _launch_snapshot(
     return None if lookup is None else (required, search_path, lookup)
 
 
+async def _run_launch_check[**P, T](name: str, check: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+    """Bound outstanding filesystem reads across preparation and revalidation."""
+    if not _LAUNCH_CHECK_SLOTS.acquire(blocking=False):
+        raise LaunchCheckBusyError("Shell launch checks are at capacity. Retry the command.")
+    started = False
+
+    def work() -> T:
+        nonlocal started
+        started = True
+        try:
+            return check(*args, **kwargs)
+        finally:
+            # Cancelling the waiter leaves a blocked read running. Only the
+            # worker can return its slot once the read has finished.
+            _LAUNCH_CHECK_SLOTS.release()
+
+    try:
+        return await run_abandonable(name, work)
+    except Exception:
+        # Thread creation can fail before work() takes ownership.
+        if not started:
+            _LAUNCH_CHECK_SLOTS.release()
+        raise
+
+
+def _prepare_launch(
+    locations: tuple[str, ...], executables: tuple[str, ...], roots: tuple[str, ...]
+) -> tuple[dict[str, str], _LaunchSnapshot] | None:
+    env = build_shell_subprocess_env()
+    snapshot = _launch_snapshot(locations, env, executables, roots)
+    if snapshot is None:
+        return None
+    for key in tuple(env):
+        if key in {"BASH_ENV", "ENV"} or key.startswith("BASH_FUNC_"):
+            del env[key]
+    return env, snapshot
+
+
 @dataclass(slots=True)
 class ApprovedShell:
     dialect: str
     source: str
     owner: asyncio.Task[Any]
-    environment: dict[str, str] = field(default_factory=dict)
+    environment: Mapping[str, str] = field(default_factory=dict)
     locations: tuple[str, ...] = ()
     roots: tuple[str, ...] = ()
     executables: tuple[str, ...] = ()
@@ -174,52 +225,80 @@ class ApprovedShell:
         self.claimed = True
         return True
 
-    def require_launch(self, shell: ShellInfo, source: str) -> None:
+    def _require_claim(self, shell: ShellInfo, source: str) -> None:
         self.validity.require_valid()
-        if (
-            not self.claimed
-            or self.issued
-            or not self._matches(shell, source)
-            or self.snapshot is None
-            or _launch_snapshot(self.locations, self.environment, self.executables, self.roots) != self.snapshot
-        ):
-            raise ApprovalInvalidatedError("The structured approval no longer binds this shell launch.")
+        if not self.claimed or self.issued or not self._matches(shell, source):
+            raise ApprovalInvalidatedError(_INVALIDATED)
+
+    async def require_launch(self, shell: ShellInfo, source: str) -> None:
+        # Only retry admission. A read that starts must still produce a fresh,
+        # matching snapshot. Never queue a thread just to wait for a slot.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _RECHECK_WAIT_SECONDS
+        while True:
+            self._require_claim(shell, source)
+            try:
+                snapshot = await _run_launch_check(
+                    "icode-prejudge-recheck",
+                    _launch_snapshot,
+                    self.locations,
+                    self.environment,
+                    self.executables,
+                    self.roots,
+                )
+                break
+            except LaunchCheckBusyError:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise
+                # Even the last interval can free a slot. Retry once on wake-up
+                # after checking the claim, with no further sleep at the deadline.
+                await asyncio.sleep(min(_RECHECK_RETRY_SECONDS, remaining))
+        self._require_claim(shell, source)
+        if snapshot is None or snapshot != self.snapshot:
+            raise ApprovalInvalidatedError(_INVALIDATED)
         self.issued = True
 
 
-def prepare_shell(
+async def prepare_shell(
     shell: ShellInfo,
     source: str,
     executables: tuple[str, ...],
     roots: tuple[str, ...],
     *,
     validity: ExecutionValidity = ALWAYS_VALID,
+    raise_on_busy: bool = False,
 ) -> ApprovedShell | None:
-    """Compute shared Shadow and Enforce eligibility without running a shell."""
+    """Compute launch eligibility. The middleware requests a distinct busy diagnostic."""
     owner = asyncio.current_task()
     if owner is None or not supports_isolated_launch(shell):
         return None
-    env = build_shell_subprocess_env()
+    validity.require_valid()
+    shell_path, shell_args = shell.path, tuple(shell.args)
     locations = (
-        shell.path,
+        shell_path,
         *(word for word in executables if "/" in word or "\\" in word),
     )
-    snapshot = _launch_snapshot(locations, env, executables, roots)
-    if snapshot is None:
+    try:
+        prepared = await _run_launch_check("icode-prejudge-prepare", _prepare_launch, locations, executables, roots)
+    except LaunchCheckBusyError:
+        if raise_on_busy:
+            raise
         return None
-    for key in tuple(env):
-        if key in {"BASH_ENV", "ENV"} or key.startswith("BASH_FUNC_"):
-            del env[key]
+    validity.require_valid()
+    if prepared is None:
+        return None
+    env, snapshot = prepared
     return ApprovedShell(
         shell.name,
         source,
         owner,
-        env,
+        MappingProxyType(env),
         locations,
         roots,
         executables,
-        shell_path=shell.path,
-        shell_args=tuple(shell.args),
+        shell_path=shell_path,
+        shell_args=shell_args,
         snapshot=snapshot,
         validity=validity,
     )

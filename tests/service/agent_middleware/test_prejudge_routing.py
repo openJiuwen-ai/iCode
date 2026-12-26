@@ -54,13 +54,13 @@ from tests.support.prejudge import bound_bash_tool, require_grammars, set_fixtur
     ],
 )
 async def test_shell_allow_and_defer_follow_existing_approval(
-    tmp_path, monkeypatch, mode, suggestion, sandbox, expected_executions, expected_requests
+    tmp_path, monkeypatch, caplog, mode, suggestion, sandbox, expected_executions, expected_requests
 ):
     monkeypatch.setattr(approval_module, "load_policy", lambda _: Policy(mode, "pilot", ()))
     monkeypatch.setattr(
         approval_module,
         "route",
-        lambda cmd, dialect, policy: PreJudgeResult(suggestion, "test", (), (), policy.policy_id, "digest"),
+        lambda cmd, dialect, policy: PreJudgeResult(suggestion, "test", (), policy.policy_id, "digest"),
     )
     await set_fixture_search_path(monkeypatch, tmp_path)
     tool = bound_bash_tool()
@@ -84,12 +84,19 @@ async def test_shell_allow_and_defer_follow_existing_approval(
 
     async def execute():
         nonlocal executed
-        if sandbox:
-            assert isolated_shell_call.get() is None
+        assert (isolated_shell_call.get() is not None) is (expected_requests == 0)
         executed += 1
 
     try:
-        await middleware.process(context, execute)
+        logger = approval_module._prejudge_logger.name
+        with caplog.at_level(logging.INFO, logger=logger):
+            await middleware.process(context, execute)
+        (prediction,) = [record.getMessage() for record in caplog.records if record.name == logger]
+        launch = "none"
+        if not sandbox and suggestion is Route.ALLOW:
+            launch = "preview" if mode == "shadow" else "prepared"
+        assert "matches=none matches_truncated=false" in prediction
+        assert f"shell_review=none launch={launch}" in prediction
         assert executed == expected_executions
         assert len(requests) == expected_requests
     finally:
@@ -103,7 +110,7 @@ async def test_shell_allow_and_defer_follow_existing_approval(
 async def test_structured_allow_respects_commit_and_launch_lifetime(tmp_path, monkeypatch, outcome):
     require_grammars("tree_sitter", "tree_sitter_bash")
     command = "printf fixture"
-    policy = Policy("enforce", "pilot", (Rule("printf", Route.ALLOW, Matcher("argv_exact", ("printf", "fixture"))),))
+    policy = Policy("enforce", "pilot", (Rule("printf", Matcher("argv_exact", ("printf", "fixture"))),))
     monkeypatch.setattr(approval_module, "load_policy", lambda _: policy)
     await set_fixture_search_path(monkeypatch, tmp_path)
     tool = bound_bash_tool()
@@ -147,7 +154,7 @@ async def test_structured_allow_respects_commit_and_launch_lifetime(tmp_path, mo
             raise asyncio.CancelledError
         if outcome == "failed":
             raise RuntimeError("fixture failure")
-        approved.require_launch(shell.shell, command)
+        await approved.require_launch(shell.shell, command)
         launch_calls += 1
 
     async def commit_then_launch() -> None:
@@ -238,7 +245,7 @@ async def test_approval_invalidation_source_is_persisted(monkeypatch):
     monkeypatch.setattr(
         approval_module,
         "route",
-        lambda cmd, dialect, policy: PreJudgeResult(Route.DEFER, "unmatched_unit", (), (), policy.policy_id, "digest"),
+        lambda cmd, dialect, policy: PreJudgeResult(Route.DEFER, "unmatched_unit", (), policy.policy_id, "digest"),
     )
 
     async def reply(request: ApprovalRequest) -> None:
@@ -289,7 +296,7 @@ async def test_enforce_defer_reads_non_dict_shell_arguments(monkeypatch, argumen
 
     def defer(cmd, dialect, policy):
         routed.append(cmd)
-        return PreJudgeResult(Route.DEFER, "unmatched_unit", (), (), policy.policy_id, "digest")
+        return PreJudgeResult(Route.DEFER, "unmatched_unit", (), policy.policy_id, "digest")
 
     monkeypatch.setattr(approval_module, "route", defer)
     tool = FunctionTool(name="bash")
@@ -506,6 +513,7 @@ async def test_decoded_target_requires_approval_in_all_modes(tmp_path, monkeypat
             (prediction,) = records
             assert f"{mode} route=defer reason=sensitive_target " in prediction
             assert f"policy_candidate={'allow' if matches else 'defer'} decoded_sensitive_target=true" in prediction
+            assert "shell_review=sensitive_target launch=none" in prediction
             assert command not in prediction
             assert ".env" not in prediction
         execute.assert_not_awaited()
@@ -584,7 +592,7 @@ async def test_literal_dollar_argv_preserves_readonly_approval(tmp_path, monkeyp
     require_grammars("tree_sitter", "tree_sitter_bash")
     argv = ("grep", "-F", "$DEMO_TOKEN", "README.md")
     command = f"grep -F {quote}$DEMO_TOKEN{quote} README.md"
-    rules = (Rule("grep", Route.ALLOW, Matcher("argv_exact", argv)),) if matches else ()
+    rules = (Rule("grep", Matcher("argv_exact", argv)),) if matches else ()
     policy = Policy(mode, "grep-literal", rules)
     monkeypatch.setattr(approval_module, "load_policy", lambda _: policy)
     result = route(command, "bash", policy)
@@ -609,7 +617,7 @@ async def test_literal_dollar_argv_preserves_readonly_approval(tmp_path, monkeyp
             shell = tool.bound_instance
             assert isinstance(shell, ShellTools)
             assert approved.claim(shell.shell, command)
-            approved.require_launch(shell.shell, command)
+            await approved.require_launch(shell.shell, command)
 
     execute = AsyncMock(spec=lambda: None, side_effect=issue_if_bound)
     try:
@@ -812,6 +820,478 @@ async def test_review_p2_heredoc_boundary_approval(monkeypatch, caplog, mode, ma
     )
 
 
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+@pytest.mark.parametrize(
+    ("command", "detected"),
+    [
+        pytest.param(
+            "printf first; cat <<'FIXTURE'\ntime bash\nFIXTURE\nprintf last",
+            "clear",
+            id="literal-carrier-text",
+        ),
+        pytest.param("cat <<'FIXTURE'\nprintenv\nFIXTURE", "clear", id="literal-printenv-text"),
+        pytest.param(
+            "cat <<-'FIXTURE'\n\ttime bash\n\tFIXTURE\nprintf last",
+            "clear",
+            id="literal-carrier-text-with-tabs",
+        ),
+        pytest.param(
+            "cat <<'FIXTURE' | wc\n\"\nFIXTURE\n<fixture.txt time printf marker\n# \"",
+            "unresolved",
+            id="redirected-carrier-after-body",
+        ),
+        pytest.param(
+            "cat <<'FIXTURE'\n\"\nFIXTURE\n{ bash -c 'printf fixture'; }\n# \"",
+            "clear",
+            id="certified-compound-command-after-body",
+        ),
+        pytest.param(
+            "bash -o <<'FIXTURE' posix\nfixture\nFIXTURE",
+            "unresolved",
+            id="interleaved-redirect-with-stdin",
+        ),
+        pytest.param(
+            "bash -o <<'FIXTURE' posix ./fixture.sh\nfixture\nFIXTURE",
+            "clear",
+            id="interleaved-redirect-with-script",
+        ),
+        pytest.param(
+            "cat <<FIXTURE\nfixture\nFIXTURE\nprintf last",
+            "unresolved",
+            id="uncertified-expanding-body",
+        ),
+        pytest.param(
+            "cat <<'FIXTURE'\nfixture\nFIXTURE # trailing text\n",
+            "unresolved",
+            id="uncertified-terminator",
+        ),
+    ],
+)
+async def test_partial_ast_heredoc_approval(monkeypatch, caplog, mode, command, detected):
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, "cat", detected, clear_reason="redirected_statement"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("cat >out.txt <<'EOF'\nfixture\nEOF", id="file-then-heredoc"),
+        pytest.param("cat 2>/dev/null <<'EOF' | wc\nfixture\nEOF", id="heredoc-pipe"),
+        pytest.param("cat >out.txt <<'END-OF-FILE'\nfixture\nEND-OF-FILE", id="redirect-hyphenated"),
+        pytest.param("cat >out.txt <<'123'\nfixture\n123", id="redirect-numeric"),
+        pytest.param("cat >out.txt <<'file.txt'\nfixture\nfile.txt", id="redirect-dotted"),
+        pytest.param("cat >out.txt <<\\EOF\nfixture\nEOF", id="redirect-backslash"),
+        pytest.param("cat <<'END-OF-FILE' | wc -l\nfixture\nEND-OF-FILE", id="pipe-hyphenated"),
+        pytest.param("cat <<'END-OF-FILE'\nfixture\nEND-OF-FILE", id="plain-hyphenated"),
+        pytest.param("cat <<'EOF' | awk '\n{ print $1 }\n'\nfixture data\nEOF", id="multiline-awk"),
+        pytest.param("cat <<'EOF' | awk '{ print $1 }'\nfixture data\nEOF", id="single-line-awk"),
+        pytest.param("cat <<'EOF' | sed '\ns/data/example/\n'\nfixture data\nEOF", id="multiline-sed"),
+        pytest.param("cat <<'EOF' | sed 's/data/example/'\nfixture data\nEOF", id="single-line-sed"),
+        pytest.param("cat <<'EOF' && echo \"first\nsecond\"\nfixture data\nEOF", id="multiline-echo"),
+        pytest.param("cat <<'EOF' && echo \"first second\"\nfixture data\nEOF", id="single-line-echo"),
+    ],
+)
+async def test_partial_ast_preserves_auto_approval(monkeypatch, caplog, mode, command):
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, "cat", "clear", clear_reason="redirected_statement"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("delimiter", ["END OF TEXT", "END;TEXT", "END|TEXT", "END&TEXT", "END-OF-TEXT"])
+async def test_fully_quoted_heredoc_delimiters(monkeypatch, caplog, mode, quote, delimiter):
+    command = f"cat <<{quote}{delimiter}{quote}\nfixture\n{delimiter}"
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, "cat", "clear", clear_reason="redirected_statement"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize(
+    ("command", "head"),
+    [
+        ("if command -v git >/dev/null 2>&1; then git status; fi", "command"),
+        ("if command -v git >/dev/null 2>&-; then echo ok; fi", "command"),
+        ("if command -v git >/dev/null 2>&1; then echo ok; fi", "command"),
+        ("if bash ./build.sh <&-; then echo ok; fi", "bash"),
+        ("if bash ./build.sh 0<&-; then echo ok; fi", "bash"),
+        ("if bash ./build.sh 3<&-; then echo ok; fi", "bash"),
+        ("if command -v git >&-; then echo ok; fi", "command"),
+        ("if command -v git 12>&-; then echo ok; fi", "command"),
+        ("if command -v git >log 0<&-; then echo ok; fi", "command"),
+        ("if ! command -v python3 >/dev/null 2>&1; then echo missing; fi", "command"),
+        ("if test -f file; then bash ./build.sh 2>build.log; fi", "bash"),
+        ("if command -v git; then git status; fi", "command"),
+        ("if ! bash ./build.sh >out <<'EOF' 2>&1 # build\nyes\nEOF\nthen echo ok; fi", "bash"),
+    ],
+)
+async def test_conditional_file_redirect_preserves_auto_approval(monkeypatch, caplog, mode, command, head):
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, head, "clear", clear_reason="if_statement"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("argv", ["command -v git", "bash ./build.sh"])
+@pytest.mark.parametrize(
+    "redirects",
+    [
+        "2>& 1>log",
+        "2>& 0<&-",
+        "2<& 1>log",
+        "2>& 1 >log",
+        "2>&1 >log",
+        "2>& 1 0</dev/null",
+        "2>&- 0</dev/null",
+        "2>/dev/null 0</dev/null",
+        ">log 0<&- 0>&-",
+        "2>&- </dev/null",
+        "0</dev/null 2>&-",
+        "2>&1 0</dev/null",
+        "2>&- 0>>log",
+    ],
+)
+async def test_conditional_redirect_chain_preserves_auto_approval(monkeypatch, caplog, mode, argv, redirects):
+    command = f"if {argv} {redirects}; then echo ok; fi"
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, argv.split()[0], "clear", clear_reason="if_statement"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("argv", ["command -v git", "bash ./build.sh", "env LC_ALL=C grep -q ready build.sh"])
+@pytest.mark.parametrize("redirect", [">log", "2>&-"])
+async def test_standalone_argument_after_redirect_preserves_auto_approval(monkeypatch, caplog, mode, argv, redirect):
+    command = f"{argv} {redirect} extra"
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, argv.split()[0], "clear", clear_reason="redirected_statement"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("argv", ["bash ./build.sh", "env LC_ALL=C bash ./build.sh"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{} >log --release 2>&1",
+        "{} >log 2>&1 --release",
+        "{} --release >log 2>&1",
+        "{} >log --release",
+        "true && {} >log --release 2>&1",
+        "printf hello | {} >log --release 2>&1",
+        "printf hello | {} 0</dev/null",
+    ],
+)
+async def test_script_arguments_among_redirects_preserve_auto_approval(monkeypatch, caplog, mode, argv, template):
+    command = template.format(argv)
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, argv.split()[0], "clear", clear_reason="redirected_statement"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("argv", ["bash ./build.sh", "env LC_ALL=C bash ./build.sh"])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "--release 2>err",
+        "2>err --release",
+        "2>err --release >log",
+        "--release >log 2>&1",
+        ">log --release",
+        ">log --release 2>&1",
+        ">log 2>&1 --release",
+    ],
+)
+@pytest.mark.parametrize(
+    ("template", "reason"),
+    [
+        ("{} && echo ok", "redirected_statement"),
+        ("{} || echo retry", "redirected_statement"),
+        ("{} | cat", "redirected_statement"),
+        ("if true; then {}; fi", "if_statement"),
+        ("if false; then echo skipped; else {}; fi", "if_statement"),
+        ("for i in 1; do {}; done", "for_statement"),
+        ("while true; do {}; break; done", "while_statement"),
+        ("until false; do {}; break; done", "while_statement"),
+        ("! {}", "redirected_statement"),
+        ("if true; then ! {}; fi", "if_statement"),
+        ("for i in 1; do ! {}; done", "for_statement"),
+        ("while true; do ! {}; break; done", "while_statement"),
+        ("until false; do ! {}; break; done", "while_statement"),
+        ("true && ! {}", "redirected_statement"),
+        ("false || ! {}", "redirected_statement"),
+        ("if {}; then echo ok; fi", "if_statement"),
+        ("if false; then :; elif {}; then echo ok; fi", "if_statement"),
+        ("while {}; do break; done", "while_statement"),
+        ("until {}; do break; done", "while_statement"),
+    ],
+)
+async def test_nested_script_arguments_among_redirects(monkeypatch, caplog, mode, argv, layout, template, reason):
+    command = template.format(f"{argv} {layout}")
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, argv.split()[0], "clear", clear_reason=reason
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("argv", ["bash ./build.sh", "env LC_ALL=C bash ./build.sh"])
+@pytest.mark.parametrize("redirect", ["2>err", ">log"])
+@pytest.mark.parametrize(
+    "header",
+    ["--release {} <<'EOF'", "{} --release <<'EOF'", "<<'EOF' {} --release", "{} <<'EOF' --release"],
+)
+async def test_script_arguments_around_quoted_heredoc(monkeypatch, caplog, mode, argv, redirect, header):
+    command = f"{argv} {header.format(redirect)}\nhello\nEOF"
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, argv.split()[0], "clear", clear_reason="redirected_statement"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+async def test_script_condition_with_argument_after_heredoc_redirect(monkeypatch, caplog, mode):
+    command = "if bash ./build.sh <<'EOF' >out file\nyes\nEOF\nthen echo ok; fi"
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, "bash", "clear", clear_reason="if_statement"
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize("argv", ["command -v git", "bash ./build.sh", "env LC_ALL=C grep -q ready build.sh"])
+@pytest.mark.parametrize("gap", [" ", "\n  ", " # check\n  "])
+@pytest.mark.parametrize(
+    ("template", "reason"),
+    [
+        ("if test -d . &&{gap}! {} >/dev/null 2>&1; then echo missing; fi", "if_statement"),
+        ("if test -d . &&{gap}{} >/dev/null 2>&1; then echo missing; fi", "if_statement"),
+        ("if test -d . &&{gap}! {}; then echo missing; fi", "if_statement"),
+        ("false ||{gap}! {} >/dev/null 2>&1", "redirected_statement"),
+        ("false ||{gap}! {} >/dev/null", "redirected_statement"),
+        ("false ||{gap}{} >/dev/null", "redirected_statement"),
+        ("true &&{gap}{} 0</dev/null", "redirected_statement"),
+        ("false ||{gap}{} >log extra 2>&1", "redirected_statement"),
+        ("false ||{gap}! {}", "negated_command"),
+        ("true && false ||{gap}! {} 0</dev/null 2>&-", "redirected_statement"),
+    ],
+)
+async def test_final_list_command_preserves_auto_approval(monkeypatch, caplog, mode, argv, gap, template, reason):
+    command = template.format(argv, gap=gap)
+    if reason == "negated_command" and "#" in gap:
+        reason = "comment"
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, argv.split()[0], "clear", clear_reason=reason
+    )
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
+@pytest.mark.parametrize(
+    ("argv", "redirect", "body"),
+    [("bash ./build.sh", "2>build.log", "yes"), ("env LC_ALL=C grep -q ready", ">/dev/null", "ready")],
+)
+@pytest.mark.parametrize("header", ["{file} <<'EOF'", "<<'EOF' {file}", "{file}", "<<'EOF'"])
+async def test_conditional_heredoc_and_file_redirect(monkeypatch, caplog, mode, argv, redirect, body, header):
+    condition = f"{argv} {header.format(file=redirect)}"
+    if "<<" in header:
+        condition += f"\n{body}\nEOF"
+    command = f"if {condition}\nthen echo ok; fi"
+    assert shell_command_review_reason(command, shell_name="bash") is None
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, mode, False, command, argv.split()[0], "clear", clear_reason="if_statement"
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "stub_ordinary_clear"),
+    [
+        pytest.param("off", False, id="off"),
+        pytest.param("shadow", False, id="shadow"),
+        pytest.param("enforce", False, id="enforce"),
+        pytest.param("shadow", True, id="shadow-ordinary-clear"),
+        pytest.param("enforce", True, id="enforce-ordinary-clear"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("command", "head", "reason"),
+    [
+        pytest.param("(bash ./build.sh) # build", "bash", "comment", id="subshell-comment"),
+        pytest.param("(bash ./build.sh) >build.log", "bash", "redirected_statement", id="subshell-redirect"),
+        pytest.param("(( mask = 1 << 3 )); echo ready", "echo", "unsupported_punctuation", id="left-shift"),
+        pytest.param("echo hello; (( mask <<= 1 ))", "echo", "unsupported_punctuation", id="left-shift-assign"),
+    ],
+)
+async def test_partial_ast_defers_compounds_to_ordinary_review(
+    monkeypatch, caplog, mode, stub_ordinary_clear, command, head, reason
+):
+    # Ordinary approval reviews parentheses even with Pre-Judge off. Also isolate
+    # Pre-Judge so an extra prompt cannot be hidden by that existing review.
+    assert shell_command_review_reason(command, shell_name="bash") is ShellReviewReason.UNRESOLVED_SYNTAX
+    if stub_ordinary_clear:
+        monkeypatch.setattr(approval_module, "shell_arg_review_reason", lambda args, *, shell_name: None)
+    await _assert_carrier_sensitivity(monkeypatch, caplog, mode, False, command, head, "clear", clear_reason=reason)
+
+
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+@pytest.mark.parametrize(
+    ("command", "head", "ordinary_review"),
+    [
+        pytest.param("if bash -s >build.log; then echo done; fi", "bash", None, id="redirect-stdin-shell"),
+        pytest.param("if bash 0<&-; then echo ok; fi", "bash", None, id="close-stdin-shell"),
+        pytest.param("if bash 0</dev/null; then echo ok; fi", "bash", None, id="redirect-stdin-no-script"),
+        pytest.param("false || ! bash 0</dev/null", "bash", None, id="negated-list-stdin"),
+        pytest.param("false || # check\n  ! bash 0</dev/null", "bash", None, id="commented-list-stdin"),
+        pytest.param("true &&\n  ! command -v git >log extra", "command", None, id="multiline-list-extra-word"),
+        pytest.param("true && bash 0</dev/null", "bash", None, id="list-stdin-no-script"),
+        pytest.param("printf hello | bash 0</dev/null", "bash", None, id="pipeline-stdin-no-script"),
+        pytest.param("! bash <<'EOF' extra\nhi\nEOF", "bash", None, id="negated-heredoc-trailing-word"),
+        pytest.param("printf hello | bash <<'EOF' extra\nhi\nEOF", "bash", None, id="pipeline-heredoc-trailing-word"),
+        pytest.param("true && bash 0</dev/null extra", "bash", None, id="list-stdin-trailing-word"),
+        pytest.param("false || command -v git 2> 0</dev/null", "command", None, id="list-missing-file-target"),
+        pytest.param("bash 2>&- extra", "bash", None, id="shell-after-close"),
+        pytest.param("bash >log extra 2>&1", "bash", None, id="shell-between-redirects"),
+        pytest.param("bash >log 2>&1 extra", "bash", None, id="shell-after-redirects"),
+        pytest.param("bash 2>err ./build.sh | cat", "bash", None, id="pipeline-missing-script-before-redirect"),
+        pytest.param("for i in 1; do bash 2>err ./build.sh; done", "bash", None, id="loop-missing-script"),
+        pytest.param(
+            'while true; do env LC_ALL=C bash ./build.sh >"$log" --release; break; done',
+            "env",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="loop-dynamic-target",
+        ),
+        pytest.param(
+            "until false; do bash ./build.sh 2> 0</dev/null --release; break; done",
+            "bash",
+            None,
+            id="loop-missing-target",
+        ),
+        pytest.param(
+            "if true; then env LC_ALL=C bash >log ./build.sh 2>&1; fi", "env", None, id="branch-missing-script"
+        ),
+        pytest.param(
+            'bash ./build.sh >"$log" --release && echo ok',
+            "bash",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="list-dynamic-redirect",
+        ),
+        pytest.param(
+            "if false; then echo skipped; else bash ./build.sh 2> 0</dev/null --release; fi",
+            "bash",
+            None,
+            id="branch-missing-target",
+        ),
+        pytest.param("bash ./build.sh 2> 0</dev/null extra", "bash", None, id="missing-target-before-extra"),
+        pytest.param("bash -e 2>&- extra", "bash", None, id="shell-option-after-close"),
+        pytest.param("true && ! command -v git >log extra", "command", None, id="negated-list-extra-word"),
+        pytest.param("if command -v git 2> 0</dev/null; then echo ok; fi", "command", None, id="missing-file-target"),
+        pytest.param("if command -v git 2>& 1>log extra; then echo ok; fi", "command", None, id="extra-after-dup"),
+        pytest.param(
+            'false || ! command -v git >"$log" 2>&1',
+            "command",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="negated-list-dynamic",
+        ),
+        pytest.param("if command -v git >log 0 </dev/null; then echo ok; fi", "command", None, id="separate-zero"),
+        pytest.param(
+            "if command -v git >log extra 0</dev/null; then echo ok; fi", "command", None, id="extra-before-fd"
+        ),
+        pytest.param(
+            "if command -v git 2>&- 0<$src; then echo ok; fi",
+            "command",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="dynamic-after-close",
+        ),
+        pytest.param("if command -v git 2>&- extra; then echo ok; fi", "command", None, id="word-after-close"),
+        pytest.param(
+            "if command -v git 2>&$fd; then echo ok; fi",
+            "command",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="dynamic-descriptor",
+        ),
+        pytest.param("if bash -s <<'EOF' 2>log\nyes\nEOF\nthen echo ok; fi", "bash", None, id="mixed-stdin"),
+        pytest.param("if bash ./build.sh >log <<EOF\nyes\nEOF\nthen echo ok; fi", "bash", None, id="mixed-unquoted"),
+        pytest.param("! bash 2>err ./build.sh", "bash", None, id="negated-missing-script"),
+        pytest.param("while bash -s >log --release; do break; done", "bash", None, id="condition-stdin"),
+        pytest.param("if bash ./build.sh 2> 0</dev/null extra; then :; fi", "bash", None, id="condition-no-target"),
+        pytest.param("bash ./build.sh 2>err --release <<EOF\nhello\nEOF", "bash", None, id="unverified-heredoc"),
+        pytest.param("bash <<'EOF' >out file\nyes\nEOF", "bash", None, id="mixed-missing-script"),
+        pytest.param(
+            "bash ./build.sh <<'EOF' >\"$log\" file\nyes\nEOF",
+            "bash",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="mixed-dynamic-target",
+        ),
+        pytest.param(
+            "if bash ./build.sh <<'EOF' >$log\nyes\nEOF\nthen echo ok; fi",
+            "bash",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="mixed-dynamic",
+        ),
+        pytest.param("if command -v git >log next; then echo ok; fi", "command", None, id="argument-after-redirect"),
+        pytest.param(
+            "if command -v git >$log; then echo ok; fi",
+            "command",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="dynamic-redirect",
+        ),
+        pytest.param(
+            "if command -v git >*.log; then echo ok; fi",
+            "command",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="glob-redirect",
+        ),
+        pytest.param("cat >out.txt <<EOF\nfixture\nEOF", "cat", None, id="expanding-after-file"),
+        pytest.param("cat >out.txt <<file.txt\nfixture\nfile.txt", "cat", None, id="unquoted-dotted"),
+        pytest.param("cat <<\\END OF TEXT\nfixture\nEND OF TEXT", "cat", None, id="escaped-word-with-spaces"),
+        pytest.param("cat <<'END|TEXT'\nfixture\nEND|TEXT # extra", "cat", None, id="quoted-inexact-end"),
+        pytest.param("cat <<'EOF' |\ncat\nfixture\nEOF", "cat", None, id="unquoted-header-newline"),
+        pytest.param(
+            "cat <<'EOF' | awk '\n{ print $1 }\n'\nfixture data\nEOF\nbash -s",
+            "bash",
+            None,
+            id="stdin-shell-after-multiline-header",
+        ),
+        pytest.param(
+            "cat >out.txt <<'END-OF-FILE'\nfixture\nEND-OF-FILE # trailing text\n",
+            "cat",
+            None,
+            id="inexact-terminator",
+        ),
+        pytest.param("cat >out.txt <<'EOF' | bash\nfixture\nEOF", "cat", None, id="heredoc-stdin-shell"),
+        pytest.param("(bash -s) >build.log", "bash", ShellReviewReason.UNRESOLVED_SYNTAX, id="subshell-stdin"),
+        pytest.param(
+            "(( mask = 1 << 3 )); cat <<TAG\nfixture\nTAG",
+            "cat",
+            ShellReviewReason.UNRESOLVED_SYNTAX,
+            id="shift-then-expanding-heredoc",
+        ),
+    ],
+)
+async def test_partial_ast_preserves_uncertain_review(monkeypatch, caplog, mode, command, head, ordinary_review):
+    assert shell_command_review_reason(command, shell_name="bash") is ordinary_review
+    await _assert_carrier_sensitivity(monkeypatch, caplog, mode, False, command, head, "unresolved")
+
+
+async def test_verified_heredoc_keeps_ordinary_sensitive_target_review(monkeypatch, caplog):
+    command = "cat <<'FIXTURE'\n.env\nFIXTURE"
+    assert shell_command_review_reason(command, shell_name="bash") is ShellReviewReason.SENSITIVE_TARGET
+    await _assert_carrier_sensitivity(
+        monkeypatch, caplog, "enforce", False, command, "cat", "clear", clear_reason="redirected_statement"
+    )
+
+
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
 @pytest.mark.parametrize("matches", [False, True], ids=["unmatched", "matching"])
 @pytest.mark.parametrize(
@@ -941,7 +1421,7 @@ def test_stream_source_carrier_keeps_confirmed_sensitivity():
 @pytest.mark.parametrize("command", ["busybox cat fixture.txt", "printf '%s' 'source /dev/stdin'"])
 def test_stream_source_carrier_retains_ordinary_policy_match(command):
     require_grammars("tree_sitter", "tree_sitter_bash")
-    rule = Rule("fixture", Route.ALLOW, Matcher("argv_first", (command.split()[0],)))
+    rule = Rule("fixture", Matcher("argv_first", (command.split()[0],)))
     result = route(command, "bash", Policy("enforce", "fixture", (rule,)))
     assert result.route is Route.ALLOW
     assert not result.sensitive
@@ -960,7 +1440,7 @@ def test_child_source_input_keeps_confirmed_sensitivity():
 @pytest.mark.parametrize("command", ["busybox cat fixture.txt", "printf '%s' 'busybox sh'"])
 def test_child_source_input_keeps_non_shell_matching(command):
     require_grammars("tree_sitter", "tree_sitter_bash")
-    rule = Rule("fixture", Route.ALLOW, Matcher("argv_first", (command.split()[0],)))
+    rule = Rule("fixture", Matcher("argv_first", (command.split()[0],)))
     result = route(command, "bash", Policy("enforce", "fixture", (rule,)))
     assert result.route is Route.ALLOW
     assert not result.sensitive
@@ -970,7 +1450,7 @@ def test_child_source_input_keeps_non_shell_matching(command):
 @pytest.mark.parametrize("command", ["(printf fixture)", "{ printf fixture; }"])
 def test_top_level_compound_with_certified_commands_still_matches_policy(command):
     require_grammars("tree_sitter", "tree_sitter_bash")
-    rules = (Rule("fixture", Route.ALLOW, Matcher("argv_exact", ("printf", "fixture"))),)
+    rules = (Rule("fixture", Matcher("argv_exact", ("printf", "fixture"))),)
     result = route(command, "bash", Policy("enforce", "fixture", rules))
     assert result.route is Route.ALLOW
     assert not result.unresolved_carrier
@@ -1110,12 +1590,12 @@ async def _assert_carrier_sensitivity(
     additional_uncertainty=False,
 ):
     require_grammars("tree_sitter", "tree_sitter_bash")
-    rules = (Rule("carrier", Route.ALLOW, Matcher("argv_first", (head,))),) if matches else ()
+    rules = (Rule("carrier", Matcher("argv_first", (head,))),) if matches else ()
     policy = Policy(mode, "carrier-policy", rules)
     monkeypatch.setattr(approval_module, "load_policy", lambda _: policy)
     observed = route(command, "bash", policy)
     unresolved = additional_uncertainty or detected == "unresolved"
-    ordinary_review = shell_command_review_reason(command, shell_name="bash")
+    ordinary_review = approval_module.shell_arg_review_reason({"command": command}, shell_name="bash")
     if detected == "legacy":
         assert ordinary_review is ShellReviewReason.SENSITIVE_TARGET
 
@@ -1150,6 +1630,13 @@ async def _assert_carrier_sensitivity(
             assert f"{mode} route=defer reason={reason}" in caplog.text
             assert f"decoded_sensitive_target={str(detected == 'decoded').lower()}" in caplog.text
             assert f"unresolved_carrier={str(unresolved).lower()}" in caplog.text
+            effective_review = ordinary_review
+            if mode == "enforce":
+                if observed.sensitive:
+                    effective_review = ShellReviewReason.SENSITIVE_TARGET
+                elif unresolved and ordinary_review is None:
+                    effective_review = ShellReviewReason.UNRESOLVED_SYNTAX
+            assert f"shell_review={effective_review or 'none'} launch=none" in caplog.text
             assert command not in caplog.text
     finally:
         await middleware.close()
@@ -1274,15 +1761,19 @@ async def test_bypass_to_manual_lazily_loads_one_session_snapshot(monkeypatch):
         await first.close()
 
 
-async def test_shadow_logs_spans_without_command_text(monkeypatch, caplog):
-    monkeypatch.setattr(approval_module, "load_policy", lambda _: Policy("shadow", "pilot", ()))
-    monkeypatch.setattr(
-        approval_module,
-        "route",
-        lambda command, dialect, policy: PreJudgeResult(
-            Route.DEFER, "unmatched_unit", (), ((0, 4),), policy.policy_id, "digest"
-        ),
+async def test_shadow_logs_bounded_node_matches_without_command_text(monkeypatch, caplog):
+    require_grammars("tree_sitter", "tree_sitter_bash")
+    argument = "x" * 510 + "hidden_suffix"
+    first = f"echo {argument}"
+    command = f"{first}; printf fixture"
+    rules = (
+        Rule("echo-first", Matcher("argv_first", ("echo",))),
+        Rule("echo-exact", Matcher("argv_exact", ("echo", argument))),
+        Rule("printf:one,two|three% four\n", Matcher("argv_first", ("printf",))),
+        Rule("printf-omitted", Matcher("argv_first", ("printf",))),
     )
+    monkeypatch.setattr(approval_module, "load_policy", lambda _: Policy("shadow", "pilot", rules))
+    monkeypatch.setattr(prejudge_v2, "_MATCH_DIAGNOSTIC_LIMIT", 3)
     bus = EventBus()
     tool = FunctionTool(name="bash")
     set_tool_kind(tool, KIND_SHELL)
@@ -1290,7 +1781,6 @@ async def test_shadow_logs_spans_without_command_text(monkeypatch, caplog):
         ApprovalPolicy(ApprovalConfig(default="skip"), tools=[tool]),
         bus,
     )
-    command = "echo " + "x" * 510 + "hidden_suffix"
     executed = False
 
     async def execute():
@@ -1298,12 +1788,17 @@ async def test_shadow_logs_spans_without_command_text(monkeypatch, caplog):
         executed = True
 
     try:
-        with caplog.at_level(logging.DEBUG, logger=approval_module._prejudge_logger.name):
+        logger = approval_module._prejudge_logger.name
+        with caplog.at_level(logging.INFO, logger=logger):
             await middleware.process(FunctionInvocationContext(tool, {"command": command}), execute)
         assert executed
-        info = [record.getMessage() for record in caplog.records if record.levelno == logging.INFO]
-        assert any("shadow route=defer" in line and "spans=((0, 4),)" in line for line in info)
-        assert all("command=" not in line for line in info)
+        (prediction,) = [record.getMessage() for record in caplog.records if record.name == logger]
+        assert "shadow route=defer" in prediction
+        assert (
+            f"matches=0-{len(first)}:echo-first,echo-exact|{len(first) + 2}-{len(command)}:"
+            "printf%3Aone%2Ctwo%7Cthree%25%20four%0A matches_truncated=true policy_candidate=allow"
+        ) in prediction
+        assert "printf-omitted" not in caplog.text
         assert "command=" not in caplog.text
         assert command not in caplog.text
         assert "hidden_suffix" not in caplog.text
@@ -1431,7 +1926,6 @@ async def test_human_edited_command_does_not_reenter_prejudge(monkeypatch):
         return PreJudgeResult(
             Route.DEFER,
             "unmatched_unit",
-            (),
             (),
             policy.policy_id,
             "digest",

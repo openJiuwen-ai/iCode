@@ -61,6 +61,8 @@ Verify the installed versions in that environment with `python -c "from importli
 Structured `ALLOW` triggers only when syntax coverage is complete, no sensitive target is touched, and **every executable command** matches an `ALLOW` rule:
 
 - Dynamic expansions, redirections, globs, most control-flow constructs, wrappers (such as `command`, `env`, `time`, `eval`, or child shells), and directory-changing compound commands (such as `cd sub && git status`) all `DEFER` to ordinary approval (the existing read-only shortcut still applies after `DEFER`).
+- For a quoted Bash here-document with clear boundaries, Pre-Judge treats the body as literal input and still checks the header and any commands that follow.
+- Each iCode process can run up to four Pre-Judge launch checks at once. A cancelled check still counts until its filesystem read finishes. When all slots are busy, new commands follow ordinary approval (`reason=launch_check_busy`). A command already approved by Pre-Judge waits up to 250 ms for a slot to recheck its launch. If no slot opens, iCode stops the launch with a capacity error. Retry when the filesystem responds. A successful recheck is always required.
 - Eligible commands run via `bash --noprofile --norc` with `BASH_ENV`, `ENV`, and `BASH_FUNC_*` stripped, so commands relying on shell startup scripts or inherited functions may behave differently.
 - If any `PATH` entry or target executable is relative or inside a workspace (such as an activated project `.venv` or using your home directory as a workspace), structured `ALLOW` is skipped (`reason=untrusted_launch_context`) and the call falls back to normal approval. Keep trusted executables and search directories outside paths the agent can modify.
 
@@ -78,4 +80,4 @@ Structured `ALLOW` triggers only when syntax coverage is complete, no sensitive 
 - **TUI**: Search for `shadow route=` in `logs/debug.log` under the iCode configuration directory.
 - **ACP**: Set `CHRYS_OTEL=true` (leaving telemetry endpoints and sensitive-data collection unset) and inspect `otel/logs.jsonl` in the session directory.
 
-In the logs, `policy_candidate` indicates whether rules matched, `route` shows whether structured `ALLOW` applies, and `decoded_sensitive_target=true` or `unresolved_carrier=true` indicates a detected sensitive target or uninspectable wrapper/subshell (which requires normal approval in `enforce` mode).
+In the logs, `policy_candidate` indicates whether rules matched, `route` shows whether structured `ALLOW` applies, and `decoded_sensitive_target=true` or `unresolved_carrier=true` indicates a detected sensitive target or uninspectable wrapper/subshell (which requires normal approval in `enforce` mode). `shell_review` shows why the shell command needs review, and `launch` shows whether iCode prepared an isolated launch or only previewed it in Shadow mode.
