@@ -240,6 +240,7 @@ class SubmitRequest:
     """The gesture continues the current task: Continue, or Enter while it offers Continue."""
     runs_commands: bool
     """A typed slash command runs as a command; False for the Continue button, whose text is a note."""
+    enter: bool = False
 
 
 type SubmitRoute = Literal["taken", "command", "message", "continue"]
@@ -306,6 +307,7 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
         draft_changed: Callable[[], None] | None = None,
         **kwargs,
     ) -> None:
+        self.command_key: Callable[[str], bool] | None = None
         self._capture_submit = capture_submit
         self._request_shell_mode = request_shell_mode
         self._enter_actions: WeakKeyDictionary[events.Key, _InputButtonAction] = WeakKeyDictionary()
@@ -456,6 +458,15 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
             event.stop()
             event.prevent_default()
             return
+        if event.key in ("up", "down", "tab") and not self.read_only:
+            if event.key == "tab" and not self._suggestions_active and self.select_next_prompt_field():
+                event.stop()
+                event.prevent_default()
+                return
+            if self.command_key and self.command_key(event.key):
+                event.stop()
+                event.prevent_default()
+                return
         # Prompt history navigation: up on the first row shown, down on the last.
         # Rows, not lines: a long line wrapped onto several rows is still one
         # line, and the arrows move between its rows first.
@@ -485,15 +496,6 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
             event.stop()
             event.prevent_default()
             self.post_message(self.EditorRequested())
-            return
-        if (
-            event.key == "tab"
-            and not self.read_only
-            and not self._suggestions_active
-            and self.select_next_prompt_field()
-        ):
-            event.stop()
-            event.prevent_default()
             return
         # Shell mode trigger: "!" or fullwidth "!" (U+FF01) at start of empty input
         if (
@@ -529,6 +531,8 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
                 return
             if self.read_only or self.text.strip() or self._suggestions_active:
                 self._reset_history_browsing()
+                if not self.read_only and self.command_key and self.command_key("enter"):
+                    return
                 self.post_message(self.Submitted(action))
             return
         await super()._on_key(event)
@@ -886,6 +890,7 @@ class InputBar(Widget):
         self._retry_label = INPUT_CONTINUE.bind()
         self._inject_placeholder = _build_inject_placeholder(self._localizer())
         self._history_search_placeholder = _build_history_search_placeholder(self._localizer())
+        self.command_key: Callable[[str], bool] | None = None
         self.submit_router: SubmitRouter | None = None
         """Where a submit goes (:class:`SubmitRequest`); the screen installs its own, else :func:`default_submit_route`."""
         self.draft_place: Callable[[], object] | None = None
@@ -993,6 +998,7 @@ class InputBar(Widget):
         ta.set_paste_cwd(self._paste_cwd)
         ta.set_clipboard_image_dir(self._clipboard_image_dir)
         ta.draft_place = self._draft_place_now
+        ta.command_key = self.command_key
         self._apply_placeholders(ta)
         self.focus_input()
         # Pin the group to the current visible button widths. Subsequent state
@@ -1350,7 +1356,10 @@ class InputBar(Widget):
         # along as a mid-turn note rather than starting a brand-new turn.
         self._submit(continue_turn=self.retry_mode and not self.agent_running, runs_commands=True)
 
-    def _submit(self, *, continue_turn: bool, runs_commands: bool) -> None:
+    def submit_typed_command(self) -> None:
+        self._submit(continue_turn=self.retry_mode and not self.agent_running, runs_commands=True, enter=True)
+
+    def _submit(self, *, continue_turn: bool, runs_commands: bool, enter: bool = False) -> None:
         """Hand the draft to where the router sends it: the one place a submit leaves the composer.
 
         A draft the screen takes stays as it is (a send that locks it, or
@@ -1369,12 +1378,12 @@ class InputBar(Widget):
             return
         if text and not self._confirm_unfilled_prompt_fields():
             return
-        if text and not self._confirm_no_quote_in_command(draft):
+        if text and not self.confirm_no_quote_in_command(draft):
             return
         ta._reset_history_browsing()
         router = self.submit_router or default_submit_route
         route = (
-            router(SubmitRequest(draft, continue_turn=continue_turn, runs_commands=runs_commands))
+            router(SubmitRequest(draft, continue_turn=continue_turn, runs_commands=runs_commands, enter=enter))
             if text
             else "continue"
         )
@@ -1391,6 +1400,31 @@ class InputBar(Widget):
         if route != "message" or not self.agent_running:
             ta.leave_draft()
         self._refresh_interaction_state()
+
+    def leave_direct(self) -> Callable[[ChatDraft], bool]:
+        """Leave the invocation on the undo stack and return an edit for this departure only."""
+        area = self.query_one("#chat-input", _ChatTextArea)
+        area.leave_draft()
+        revision, place, app = self.draft_revision, self._draft_place_now(), self.app
+
+        def restore(draft: ChatDraft) -> bool:
+            if (
+                not self.is_attached
+                or not area.is_attached
+                or self.screen not in app.screen_stack
+                or self.locked
+                or self.shell_mode
+                or not self.display
+                or self.draft_revision != revision
+                or self._draft_place_now() != place
+                or area.text
+            ):
+                return False
+            # The expansion differs from the invocation. take_back would clear its undo history.
+            self.rewrite_draft(draft)
+            return True
+
+        return restore
 
     def submit_input(self) -> None:
         """Send the draft as the Send button does."""
@@ -1531,7 +1565,7 @@ class InputBar(Widget):
         slash = parse_slash_draft(draft.command_text())
         return slash is not None and slash.name == "btw"
 
-    def _confirm_no_quote_in_command(self, draft: ChatDraft) -> bool:
+    def confirm_no_quote_in_command(self, draft: ChatDraft) -> bool:
         """Return whether no command *draft* runs holds a quote; warn and keep the draft when one does.
 
         A quote never acts (``draft_references.inert_quote``), but one inside a
@@ -1656,6 +1690,8 @@ class InputBar(Widget):
         expansion is the same reversible clear step as any other empty whole
         write, with no owner carried by its empty side.
         """
+        if not self.display or self.locked or self.retry_pending or self.shell_mode:
+            return
         self.rewrite_draft(draft, select_field=True)
         self.focus_input()
 

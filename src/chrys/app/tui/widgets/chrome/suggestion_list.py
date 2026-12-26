@@ -142,6 +142,7 @@ class SuggestionList(Widget):
         self._marquee_starts: list[int | None] = []
         self._highlighted: int | None = None
         self._navigated = False
+        self.selection_lost = False
         self._hovered_row: int | None = None
         self._window_start = 0
         self._marquee = marquee or OverflowMarquee()
@@ -259,15 +260,28 @@ class SuggestionList(Widget):
         highlighted = self._highlighted
         # A newly discovered exact command takes precedence over an automatic fuzzy highlight.
         navigated = self._navigated
+        lost = self.selection_lost and keep_selection
         if self._mode == "commands" and initial is not None and not navigated:
             keep_selection = False
         kept = self._values[highlighted] if keep_selection and highlighted is not None else None
+        previous_kind = self._kinds[highlighted] if kept is not None and highlighted is not None else None
         window_start = self._window_start
         self._populate(items, disabled, initial, kept=kept, empty_text=empty_text)
         if kept is not None and self._highlighted is not None and self._values[self._highlighted] == kept:
             self._navigated = navigated
             self._window_start = window_start
             self._ensure_highlight_visible()
+        if self._mode == "commands" and (
+            lost
+            or (
+                navigated
+                and kept is not None
+                and (
+                    self._highlighted is None or not self._navigated or self._kinds[self._highlighted] != previous_kind
+                )
+            )
+        ):
+            self.selection_lost = True
         self._restart_marquee()
 
     def _set_loading(self, loading: bool) -> None:
@@ -297,6 +311,7 @@ class SuggestionList(Widget):
         self._marquee_starts.clear()
         self._highlighted = None
         self._navigated = False
+        self.selection_lost = False
         self._hovered_row = None
         self._window_start = 0
 
@@ -453,6 +468,7 @@ class SuggestionList(Widget):
         self._move_highlight(target)
 
     def _move_highlight(self, target: int) -> None:
+        self.selection_lost = False
         self._navigated = True
         self._highlighted = target
         self._ensure_highlight_visible()
@@ -577,6 +593,13 @@ class SuggestionList(Widget):
             self._window_start = min(self._window_start, max(0, len(self._contents) - _SUGGESTION_ROWS))
         if self._window_start != old_window_start:
             self._hovered_row = None
+
+    @property
+    def highlighted_prompt(self) -> str | None:
+        index = self._highlighted
+        if index is None or self._disabled[index] or self._kinds[index] != "prompt":
+            return None
+        return self._values[index]
 
     def select_highlighted(self, execute: bool = False) -> bool:
         """Post a Selected message for the currently highlighted item.

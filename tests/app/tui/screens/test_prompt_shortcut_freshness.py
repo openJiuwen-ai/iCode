@@ -23,16 +23,19 @@ from chrys.app.tui.app import ChrysApp
 from chrys.app.tui.screens.main.screen import MainScreen
 from chrys.app.tui.widgets.chrome.input_bar import InputBar, _ChatTextArea
 from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionList
+from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import AgentRuntimeDetails, RuntimeSkillDetails, UserMessage, UserRetry
 from chrys.foundation.platform import get_platform
 from chrys.service.prompt_shortcuts import PromptShortcut, load_prompt_shortcuts
 from tests.support.toasts import shown_toasts
 from tests.support.tui_app_harness import SessionGenerationEngine, make_chrys_app
+from tests.support.tui_helpers import click_when_settled
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 
 if TYPE_CHECKING:
     from textual.pilot import Pilot
+
 
 _SECTION_SHORTCUTS = "Prompt Shortcuts"
 _SECTIONS = ("System Commands", _SECTION_SHORTCUTS, "Loaded Skills")
@@ -328,12 +331,15 @@ def _warnings(app: ChrysApp) -> list[str]:
     return [str(notification.message) for notification in shown_toasts(app)]
 
 
-async def _app_with_bus(tmp_path: Path) -> tuple[ChrysApp, _Published]:
+async def _app_with_bus(tmp_path: Path, *, direct_send: bool = False) -> tuple[ChrysApp, _Published]:
     bus = EventBus()
     published = _Published()
     await bus.subscribe(UserMessage, published)
     await bus.subscribe(UserRetry, published)
-    return make_chrys_app(tmp_path / "state", engine=SessionGenerationEngine(), event_bus=bus), published
+    settings = Settings(prompt_shortcuts_direct_send=True) if direct_send else None
+    return make_chrys_app(
+        tmp_path / "state", settings=settings, engine=SessionGenerationEngine(), event_bus=bus
+    ), published
 
 
 async def _sendable(pilot: Pilot, monkeypatch: pytest.MonkeyPatch) -> tuple[MainScreen, _ChatTextArea]:
@@ -534,3 +540,148 @@ async def test_tab_on_a_name_still_being_read_waits_with_a_notice_then_expands(
         await wait_for(lambda: handler._shortcuts() is not None, pilot=pilot, description="new read landed")
         await pilot.press("tab")
         await wait_for(lambda: chat.text == "Global body\n\nx", pilot=pilot, description="expanded once read")
+
+
+@pytest.mark.parametrize("entry", ["typed", "candidate"])
+async def test_direct_send_uses_same_folder_cache_until_refresh_lands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loader: _GatedLoader, entry: str
+) -> None:
+    _global_shortcut("zzedit", "Old body")
+    app, published = await _app_with_bus(tmp_path, direct_send=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, chat = await _sendable(pilot, monkeypatch)
+        handler = main._suggestions
+        await wait_for(
+            lambda: handler.resolve_typed_name("/zzedit").kind == "shortcut",
+            pilot=pilot,
+            description="startup shortcut read landed",
+        )
+        loader.held = True
+        reads_before = len(loader.reads)
+        _global_shortcut("zzedit", "New body")
+
+        chat.insert("/zzedit")
+        await wait_for(
+            lambda: handler._prompt_shortcuts_loading is not None and len(loader.reads) > reads_before,
+            pilot=pilot,
+            description="same-folder refresh pending",
+        )
+        if entry == "typed" and _list(main).is_visible:
+            await pilot.press("escape")
+            await wait_for(lambda: not _list(main).is_visible, pilot=pilot, description="list dismissed")
+
+        bar = main.query_one(InputBar)
+        original = bar.draft()
+        await pilot.press("enter")
+
+        await wait_for(
+            lambda: published.described() == [("UserMessage", "Old body")],
+            pilot=pilot,
+            description="cached shortcut sent",
+        )
+        await wait_for(lambda: chat.text == "Old body", pilot=pilot, description="unadmitted expansion returned")
+        returned = bar.draft()
+        revision = bar.draft_revision
+        assert returned.owner is not None and returned.owner.name == "zzedit"
+        assert returned.owner.path == str(get_platform().config_dir / "shortcuts" / "zzedit.md")
+        assert len(loader.reads) == reads_before + 1
+
+        loader.release.set()
+        await wait_for(
+            lambda: handler._prompt_shortcuts_loading is None,
+            pilot=pilot,
+            description="same-folder refresh landed",
+        )
+        await wait_for(
+            lambda: (
+                (typed := handler.resolve_typed_name("/zzedit")).kind == "shortcut"
+                and typed.shortcut is not None
+                and typed.shortcut.template == "New body"
+            ),
+            pilot=pilot,
+            description="edited shortcut refreshed",
+        )
+
+        assert bar.draft_revision == revision and bar.draft().same_identity(returned)
+        assert len(loader.reads) == reads_before + 1
+        assert published.described() == [("UserMessage", "Old body")]
+        await pilot.press("ctrl+z", "ctrl+z")
+        assert bar.draft().same_identity(original) and chat.text == "/zzedit"
+        await pilot.press("enter")
+
+        await wait_for(
+            lambda: published.described() == [("UserMessage", "Old body"), ("UserMessage", "New body")],
+            pilot=pilot,
+            description="fresh shortcut body sent",
+        )
+
+
+async def test_direct_send_during_refresh_keeps_plain_messages_and_tab_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loader: _GatedLoader
+) -> None:
+    _global_shortcut("zzold", "Old body")
+    app, published = await _app_with_bus(tmp_path, direct_send=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, chat = await _sendable(pilot, monkeypatch)
+        handler = main._suggestions
+        await wait_for(
+            lambda: handler.resolve_typed_name("/zzold").kind == "shortcut",
+            pilot=pilot,
+            description="startup shortcut read landed",
+        )
+        loader.held = True
+        reads_before = len(loader.reads)
+        _global_shortcut("zzold", "New body")
+        handler.refresh_prompt_shortcuts()
+        await wait_for(
+            lambda: handler._prompt_shortcuts_loading is not None and len(loader.reads) > reads_before,
+            pilot=pilot,
+            description="same-folder refresh pending",
+        )
+
+        chat.insert("hello there")
+        await wait_for(lambda: chat.text == "hello there", pilot=pilot, description="plain message typed")
+        await pilot.press("enter")
+        await wait_for(
+            lambda: published.described() == [("UserMessage", "hello there")],
+            pilot=pilot,
+            description="plain message sent during refresh",
+        )
+        chat.clear()
+        await wait_for(lambda: chat.text == "", pilot=pilot, description="composer cleared")
+        assert _STILL_READING not in _warnings(app)
+
+        chat.insert("/zzold")
+        await wait_for(lambda: _list_open(main), pilot=pilot, description="shortcut list open")
+        await pilot.press("tab")
+        await wait_for(lambda: chat.text == "Old body", pilot=pilot, description="Tab still expands preview")
+        assert published.described() == [("UserMessage", "hello there")]
+        main._set_agent_running(True)
+        chat.focus()
+        chat.select_all()
+        await pilot.press("backspace")
+        await wait_for(lambda: chat.text == "", pilot=pilot, description="composer cleared for running Send")
+        chat.insert("/zzold")
+        await wait_for(lambda: _list_open(main), pilot=pilot, description="shortcut list open again")
+        await wait_for(
+            lambda: main.query_one("#running-send-btn", Button).display,
+            pilot=pilot,
+            description="running Send available",
+        )
+        await click_when_settled(pilot, "#running-send-btn")
+        await wait_for(
+            lambda: (
+                main.query_one(InputBar).draft_owner is not None and chat.text == "Old body" and not _list_open(main)
+            ),
+            pilot=pilot,
+            description="running Send previewed without waiting for refresh",
+        )
+        assert _STILL_READING not in _warnings(app)
+        assert published.described() == [("UserMessage", "hello there")]
+        main._set_agent_running(False)
+        loader.release.set()
+        await wait_for(
+            lambda: handler._prompt_shortcuts_loading is None,
+            pilot=pilot,
+            description="same-folder refresh landed",
+        )

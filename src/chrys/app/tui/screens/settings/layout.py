@@ -37,6 +37,7 @@ _SECTION_MODEL_ROLES = msg("tui.settings.section.model_roles", fallback="Model r
 _SECTION_LLM = msg("tui.settings.section.llm", fallback="LLM")
 _SECTION_APPROVAL = msg("tui.settings.section.approval", fallback="Approval")
 _SECTION_SANDBOX = msg("tui.settings.section.sandbox", fallback="Sandbox")
+_SECTION_PROMPT_SHORTCUTS = msg("tui.settings.section.prompt_shortcuts", fallback="Prompt shortcuts")
 _HINT_SANDBOX = msg(
     "tui.settings.hint.sandbox",
     fallback="Restart after switching backends or changing process protection.",
@@ -147,6 +148,15 @@ _HINT_APPROVAL_DEFER_WHILE_JUDGING = msg(
 _HINT_WORKDIR_CONFIG_ENABLED = msg(
     "tui.settings.hint.workdir.config_enabled",
     fallback="Load settings from .chrys/settings.yaml in each session's primary working directory.",
+)
+_HINT_UI_PROMPT_SHORTCUTS_DIRECT_SEND = msg(
+    "tui.settings.hint.ui.prompt_shortcuts.direct_send",
+    fallback=(
+        "When you type an exact ready shortcut name, Enter sends without previewing; "
+        "choosing from suggestions, Tab, or missing arguments still previews. "
+        "!`command` runs immediately without tool approval (including working-directory/workspace shortcuts "
+        "and arguments/pastes), and agent/model switches apply right away."
+    ),
 )
 _HINT_WORKDIR_HOOKS_ENABLED = msg(
     "tui.settings.hint.workdir.hooks_enabled",
@@ -447,6 +457,10 @@ TABS: tuple[SettingsTab, ...] = (
                     SettingRowSpec("workdir.hooks_enabled", hint=_HINT_WORKDIR_HOOKS_ENABLED),
                     SettingRowSpec("workdir.skills_enabled", hint=_HINT_WORKDIR_SKILLS_ENABLED),
                 ),
+            ),
+            SettingsSection(
+                _SECTION_PROMPT_SHORTCUTS,
+                (SettingRowSpec("ui.prompt_shortcuts.direct_send", hint=_HINT_UI_PROMPT_SHORTCUTS_DIRECT_SEND),),
             ),
             SettingsSection(
                 _SECTION_CREDENTIALS,
