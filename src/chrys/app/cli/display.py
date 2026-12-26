@@ -43,6 +43,40 @@ def one_line(text: str) -> str:
     return sanitize_legacy_scalar(surrogate_safe_text(text)).replace("\u2028", "\ufffd").replace("\u2029", "\ufffd")
 
 
+def escaped(text: str) -> str:
+    """*text* on one line without collapsing different names into the same one.
+
+    ``one_line`` maps newline, tab, NEL, the Unicode line separators and lone
+    surrogates all to ``U+FFFD``, so a damaged directory name and a healthy one
+    that spells that character would print identically. Spelling the offending
+    characters instead keeps the two apart on one line. A backslash is spelled
+    too: without that, a name holding a real newline and a name holding the two
+    characters ``\\x0a`` would both print as ``\\x0a``. The result is a display
+    form, not the file name: callers must say so, and must never hand it back to
+    the filesystem or a shell.
+
+    A four-digit ``\\uNNNN`` only spans the BMP, so a character above it is
+    spelled with the fixed eight-digit ``\\UXXXXXXXX``: otherwise a private-use
+    character followed by a digit would print exactly like the single character
+    whose code point continues it.
+    """
+    if text.isprintable() and "\\" not in text:
+        return text
+    spelled: list[str] = []
+    for character in text:
+        if character == "\\":
+            spelled.append("\\\\")
+        elif character.isprintable():
+            spelled.append(character)
+        elif ord(character) <= 0xFF:
+            spelled.append(f"\\x{ord(character):02x}")
+        elif ord(character) <= 0xFFFF:
+            spelled.append(f"\\u{ord(character):04x}")
+        else:
+            spelled.append(f"\\U{ord(character):08x}")
+    return "".join(spelled)
+
+
 def counted(number: int, noun: str) -> str:
     """*number* and *noun*, plural unless *number* is 1: ``1 file``, ``2 files``."""
     return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
