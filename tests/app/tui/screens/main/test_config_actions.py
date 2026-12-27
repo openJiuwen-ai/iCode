@@ -43,6 +43,7 @@ from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
 from tests.app.tui.screens._model_config_support import _model_config_result_events
+from tests.support.event_capture import capture_event_sequence
 from tests.support.tui_helpers import discard_worker
 from tests.support.waiting import wait_for
 
