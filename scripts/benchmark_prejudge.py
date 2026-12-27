@@ -1,15 +1,17 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Reproducible microbenchmark: legacy readonly pre-judge vs structured AST/YAML PR1.
 
-Measures the synchronous decision functions only; does not execute commands,
-perform Hooks or LLM review, or measure end-to-end tool authorization.
-Only the optional Tree-sitter parser dependencies are needed.
+"""Measure pre-judge decisions and the two structured launch checks.
+
+The launch measurements use a temporary local PATH fixture and include worker
+dispatch. The benchmark runs no shell, hooks, or approval review.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
+import os
 import platform
 import random
 import statistics
@@ -17,8 +19,11 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
+from chrys.foundation.platform import ShellInfo
 from chrys.service.approval.prejudge_v2 import analyze, load_policy, route
+from chrys.service.approval.prejudge_v2.execution import prepare_shell
 from chrys.service.tools.builtins.shell_filter import is_safe_readonly_command
 
 CASES = (
@@ -82,6 +87,45 @@ def _summarize(values: list[int]) -> dict[str, float]:
     }
 
 
+async def _measure_launch_checks(
+    shell: ShellInfo, workspace: Path, iterations: int, warmup: int
+) -> dict[str, dict[str, float]]:
+    source = "git status"
+    roots = (str(workspace),)
+    preparation = []
+    revalidation = []
+    for _ in range(warmup + iterations):
+        start = time.perf_counter_ns()
+        approved = await prepare_shell(shell, source, ("git",), roots)
+        preparation.append(time.perf_counter_ns() - start)
+        if approved is None or not approved.claim(shell, source):
+            raise RuntimeError("Benchmark launch fixture could not be authorized")
+        start = time.perf_counter_ns()
+        await approved.require_launch(shell, source)
+        revalidation.append(time.perf_counter_ns() - start)
+    return {
+        "preparation": _summarize(preparation[warmup:]),
+        "revalidation": _summarize(revalidation[warmup:]),
+    }
+
+
+def _benchmark_launch_checks(root: Path, iterations: int, warmup: int) -> dict[str, dict[str, float]]:
+    root = root.resolve()
+    workspace = root / "workspace"
+    workspace.mkdir()
+    search_path = [root / f"bin-{index}" for index in range(8)]
+    for path in search_path:
+        path.mkdir()
+    suffix = ".exe" if os.name == "nt" else ""
+    binary = search_path[0] / f"bash{suffix}"
+    binary.touch()
+    for path in (search_path[0], search_path[-1]):
+        (path / f"git{suffix}").touch()
+    shell = ShellInfo("bash", str(binary), ["-c"])
+    with patch.dict(os.environ, {"PATH": os.pathsep.join(map(str, search_path))}):
+        return asyncio.run(_measure_launch_checks(shell, workspace, iterations, warmup))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--iterations", type=int, default=1000, help="iterations per case per method")
@@ -94,6 +138,7 @@ def main() -> None:
         path = Path(temp) / "prejudge.yaml"
         path.write_text(POLICY_YAML, encoding="utf-8")
         policy = load_policy(path)
+        launch_checks = _benchmark_launch_checks(Path(temp), args.iterations, args.warmup)
 
     def old(command: str) -> bool:
         return is_safe_readonly_command(command, shell_name="bash")
@@ -160,6 +205,7 @@ def main() -> None:
         "cases": comparisons,
         "overall": overall,
         "overhead": overhead,
+        "launch_checks": launch_checks,
         "by_case": {
             name: {method: _summarize(data[method]) for method in ("old", "new")} for name, data in readings.items()
         },
