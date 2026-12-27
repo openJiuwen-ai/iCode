@@ -505,19 +505,16 @@ class ChrysAcpServer:
 
     async def _watch_approval_mode(self, session: ManagedSession) -> None:
         """One delivery path, whether or not a prompt stream is also open."""
-        latest: ApprovalModeUpdated | None = None
 
         async def deliver(event: ApprovalModeUpdated) -> None:
-            nonlocal latest
             if self._client is None or session.closing:
                 return
-            # An earlier listener may already have applied another mode. Send
-            # one current snapshot per change, keeping each change's own warning.
-            if latest is None or event.revision >= latest.revision:
-                latest = event
+            # A newer change can already be live while its notification is
+            # still waiting on another listener. Each warning stays with its event.
+            mode = session.host.approval_mode.value
             await self._client.session_update(
                 session_id=session.session_id,
-                update=acp_schema.CurrentModeUpdate(sessionUpdate="current_mode_update", currentModeId=latest.mode),
+                update=acp_schema.CurrentModeUpdate(sessionUpdate="current_mode_update", currentModeId=mode),
             )
             if event.prejudge_warning is not None:
                 await self._send_warning(session.session_id, event.prejudge_warning)

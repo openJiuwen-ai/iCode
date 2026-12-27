@@ -2261,8 +2261,8 @@
         ["wrapper", "await self._publish_model_switched_snapshot(model.id, token.session_id)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._publish_model_switched_snapshot"]
       ],
       "RuntimeControls.on_set_approval_mode": [
-        ["awaitable", "await self._bus.publish(updated)", "unresolved"],
-        ["awaitable", "await self._bus.publish(updated.prejudge_warning)", "unresolved"],
+        ["awaitable", "await self._bus.publish(updated, isolate_handler_cancellation=True)", "unresolved"],
+        ["awaitable", "await self._bus.publish(updated.prejudge_warning, isolate_handler_cancellation=True)", "unresolved"],
         ["wrapper", "await finish_close(write)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "RuntimeControls.on_set_model_profile": [

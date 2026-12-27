@@ -334,15 +334,17 @@ class RuntimeControls:
 
         self._session.approval_revision += 1
         updated = self._session.approval_update()
+        session_id, revision = updated.session_id, updated.revision
+        warnings: list[str] = []
         if prejudge_path is not None:
             display = _PREJUDGE_UNAVAILABLE.bind(path=DisplayPath(str(prejudge_path)))
-            prejudge_warning = Warning(
+            updated.prejudge_warning = Warning(
                 code="prejudge_unavailable",
                 message=format_message(display),
                 display_message=display,
-                session_id=self._session.session_id,
+                session_id=session_id,
             )
-            updated.prejudge_warning = prejudge_warning
+            warnings.append(updated.prejudge_warning.code)
         reserve, event.reserve_write = event.reserve_write, None
         # Reserve in command order, before a listener can issue another command.
         write = (
@@ -351,18 +353,17 @@ class RuntimeControls:
             else None
         )
         try:
-            await self._bus.publish(updated)
+            await self._bus.publish(updated, isolate_handler_cancellation=True)
             if updated.prejudge_warning is not None:
-                await self._bus.publish(updated.prejudge_warning)
+                await self._bus.publish(updated.prejudge_warning, isolate_handler_cancellation=True)
         finally:
             default = await finish_close(write) if write is not None else None
-        warnings = [updated.prejudge_warning.code] if updated.prejudge_warning is not None else []
         if default is not None and not default.saved:
             warnings.append("approval_default_save_failed")
         event.result = ApprovalModeResult(
             mode=mode.value,
-            session_id=updated.session_id,
-            revision=updated.revision,
+            session_id=session_id,
+            revision=revision,
             default_write=default,
             warning_codes=tuple(warnings),
         )

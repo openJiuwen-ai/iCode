@@ -190,6 +190,10 @@ class _FakeHost:
     retry_texts: list[str | None] = field(default_factory=list)
     engine: _FakeEngine = field(default_factory=_FakeEngine)
 
+    @property
+    def approval_mode(self) -> ApprovalMode:
+        return self.engine.approval_mode
+
     async def shutdown(self) -> None:
         return
 
@@ -415,8 +419,10 @@ class _FakeManager:
 
     async def set_approval_mode(self, session_id: str, mode: str) -> ApprovalModeResult:
         self.approval_modes.append((session_id, mode))
+        host = self.get(session_id).host
+        host.engine.approval_mode = ApprovalMode(mode)
         update = ApprovalModeUpdated(mode=mode, session_id=session_id)
-        await self.get(session_id).host.event_bus.publish(update)
+        await host.event_bus.publish(update)
         return ApprovalModeResult(mode=mode, session_id=session_id)
 
     async def switch_agent(self, session_id: str, profile_name: str) -> ProfileSwitched:

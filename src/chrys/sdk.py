@@ -46,7 +46,7 @@ class ApprovalModes:
             reserve_write=self._reserve_write if save_default else None,
         )
         try:
-            await self._bus.publish(command, raise_handler_errors=True)
+            await self._bus.publish(command, raise_handler_errors=True, isolate_handler_cancellation=True)
         except Exception:
             # EventBus logs every handler failure. An unrelated observer cannot
             # turn an already applied and acknowledged change into a failure.
