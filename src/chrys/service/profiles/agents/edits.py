@@ -166,7 +166,9 @@ class AgentProfileEdits:
         if scan.directory_error:
             raise scan.directory_error
         for path in scan.invalid:
-            if affected(path.stem):
+            # Removing a name requires checking every potential parent, including
+            # files created since the editor opened. Unread bytes can hide a reference.
+            if affected(path.stem) or (removed and scan.fingerprints[path] is None):
                 raise ProfileEditConflict(path.stem)
         if removed:
             for parent in self._registry.list_profiles(include_sub_agent_only=True):
@@ -239,6 +241,9 @@ class AgentProfileEdits:
             for path in scan.invalid:
                 if name := self._registry.sources.get(path):
                     live.pop(name, None)
+                # A first override has no recorded source yet.
+                if scan.fingerprints[path] is None and (builtin := self._registry.resolve_builtin_filename(path.stem)):
+                    live.pop(builtin, None)
             # A noncanonical file may override a builtin or be quarantined.
             # Count only overrides already at their registered paths.
             disk = {p.name: p for path, p in scan.loaded if _is_canonical_profile_file(path, self._path(p.name))}

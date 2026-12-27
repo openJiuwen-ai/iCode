@@ -12,6 +12,7 @@ import pytest
 
 from chrys.foundation.platform import files
 from chrys.foundation.platform.files import atomic_write_owner_only_bytes
+from chrys.service.profiles import file_scan
 from chrys.service.profiles.agents import edits
 from chrys.service.profiles.agents.edits import AgentProfileEdits, ProfileEditConflict
 from chrys.service.profiles.agents.loader import load_profile_from_yaml
@@ -160,6 +161,62 @@ def test_deleted_name_can_be_reused_only_while_free(tmp_path: Path, reoccupied: 
         editor.save([("Child", target)])
         assert registry.get("Parent") == target
         assert registry.get("Child") is None
+
+
+def _deny_profile_read(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    read = file_scan.read_profile_bytes
+
+    def read_except_one(candidate: Path) -> bytes:
+        if candidate == path:
+            raise PermissionError("temporarily unreadable")
+        return read(candidate)
+
+    monkeypatch.setattr(file_scan, "read_profile_bytes", read_except_one)
+
+
+@pytest.mark.parametrize("operation", ["delete", "cascade", "rename", "edit"])
+def test_an_unreadable_new_parent_blocks_removing_a_name_but_not_editing_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    child = AgentProfile(name="Child", id="0123456789ab", sub_agent_only=True)
+    path = save_profile(child, target_dir=tmp_path)
+    registry = AgentProfileRegistry()
+    registry.load_all(tmp_path)
+    editor = AgentProfileEdits(registry)
+    parent = save_profile(_parent("Child"), target_dir=tmp_path)
+    _deny_profile_read(monkeypatch, parent)
+    if operation == "edit":
+        editor.save([("Child", replace(child, description="Updated"))])
+        assert load_profile_from_yaml(path).description == "Updated"
+        return
+
+    before = registry.snapshot()
+    with pytest.raises(ProfileEditConflict, match="Parent"):
+        if operation == "rename":
+            editor.save([("Child", replace(child, name="Helper"))])
+        else:
+            editor.delete("Child", cascade=operation == "cascade")
+    assert registry.snapshot() == before
+    assert path.is_file() and not (tmp_path / "Helper.yaml").exists()
+
+
+@pytest.mark.parametrize("spare", [False, True])
+def test_a_new_unreadable_override_cannot_supply_the_last_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spare: bool
+) -> None:
+    registry = AgentProfileRegistry()
+    registry.load_all(tmp_path)
+    editor = AgentProfileEdits(registry)
+    override = registry.save(replace(registry.get("Code"), sub_agent_only=True))
+    _deny_profile_read(monkeypatch, override)
+    changes = [("QA", replace(registry.get("QA"), sub_agent_only=True))]
+    if spare:
+        registry.save(AgentProfile(name="Spare", id="0123456789ab"))
+        assert editor.save(changes).name == "Spare"
+    else:
+        with pytest.raises(ProfileEditConflict):
+            editor.save(changes)
+        assert not (tmp_path / "QA.yaml").exists()
 
 
 def test_two_editors_cannot_retire_both_builtin_main_agents(tmp_path: Path) -> None:
