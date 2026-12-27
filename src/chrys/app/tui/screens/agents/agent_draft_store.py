@@ -194,13 +194,11 @@ class AgentDraftStore:
 
     def validate(
         self,
-        retargeted_profiles: Iterable[AgentProfile] | None = None,
         *,
         render_message: _RenderMessage = format_message,
     ) -> list[str]:
         """Validate the staged draft graph before writing anything to disk."""
         errors: list[str] = []
-        retargeted_profiles = list(retargeted_profiles or [])
         if not self._drafts:
             return [render_message(AT_LEAST_ONE_AGENT.bind())]
         if not any(not draft.profile.sub_agent_only for draft in self._drafts):
@@ -251,20 +249,6 @@ class AgentDraftStore:
 
         for draft in dirty:
             profile = draft.profile
-            prefix = profile.display_name or profile.name or "Agent"
-            errors.extend(
-                validate_agent_profile_draft(
-                    prefix,
-                    profile,
-                    available_profile_names,
-                    model_profile_exists=self._model_profile_exists,
-                    workspace_cwd=self._workspace_cwd,
-                    workspace_roots=self._workspace_roots,
-                    render_message=render_message,
-                )
-            )
-
-        for profile in retargeted_profiles:
             prefix = profile.display_name or profile.name or "Agent"
             errors.extend(
                 validate_agent_profile_draft(

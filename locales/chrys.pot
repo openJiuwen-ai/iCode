@@ -3327,9 +3327,9 @@ msgstr ""
 msgid "tui.agent_config.plugins.on"
 msgstr ""
 
-#. English: Another editor replaced {agent}. Reopen agent settings before
-#. making changes.
-#. chrys-meta={"fingerprint":"5431d9fe6f17cd26c1dc6f1acb0dcd4907be08383888c52552ae5d10d0c74872","multiline":false,"placeholders":["agent"]}
+#. English: Cannot safely change {agent}. Check the agent files, run /reload,
+#. then reopen agent settings.
+#. chrys-meta={"fingerprint":"5eb0a87fd44ff4d197385d30c4374fb8a6800de9c3bbe5569d94978eaf5ac4c7","multiline":false,"placeholders":["agent"]}
 #: src/chrys/app/tui/screens/agents/config.py
 msgid "tui.agent_config.plugins.profile_changed"
 msgstr ""
