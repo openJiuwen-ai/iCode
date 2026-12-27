@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import MISSING, fields
 from typing import TYPE_CHECKING, Any
 
-from chrys.foundation.platform.files import atomic_write_owner_only_text
+from chrys.foundation.platform.files import atomic_write_owner_only_bytes, atomic_write_owner_only_text
 from chrys.foundation.text.yaml_io import dump_yaml
 from chrys.service.profiles.agents.loader import (
     AgentProfileLoadError,
@@ -246,7 +246,9 @@ def builtin_override_dict(profile: AgentProfile) -> dict[str, Any]:
     return data
 
 
-def save_profile(profile: AgentProfile, *, target_dir: Path | None = None, builtin_override: bool = False) -> Path:
+def save_profile(
+    profile: AgentProfile, *, target_dir: Path | None = None, builtin_override: bool = False, create_only: bool = False
+) -> Path:
     """Serialize *profile* to YAML and write to ``{target_dir}/{name}.yaml``.
 
     ``target_dir`` defaults to ``~/.chrys/agents/`` (the user profiles dir).
@@ -262,7 +264,10 @@ def save_profile(profile: AgentProfile, *, target_dir: Path | None = None, built
     data = builtin_override_dict(profile) if builtin_override else profile_to_dict(profile)
     text = dump_yaml(data)
     with profile_directory_lock(out_dir):
-        atomic_write_owner_only_text(path, text)
+        if create_only:
+            atomic_write_owner_only_bytes(path, text.encode("utf-8", errors="backslashreplace"), create_only=True)
+        else:
+            atomic_write_owner_only_text(path, text)
     logger.debug("Saved agent profile to %s", path)
     return path
 

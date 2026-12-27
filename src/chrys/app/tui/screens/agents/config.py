@@ -750,7 +750,6 @@ class AgentsConfigScreen(BaseDialog[str]):
             SubAgentsConfigPanel(
                 profile.sub_agents,
                 registry=self._registry,
-                current_profile_name=profile.name,
                 available_profiles=self._sub_agent_available_profiles(),
                 read_only=self._read_only,
             )
@@ -759,6 +758,11 @@ class AgentsConfigScreen(BaseDialog[str]):
     def _sub_agent_available_profiles(self) -> list[AgentProfile]:
         profiles: list[AgentProfile] = []
         seen_names: set[str] = set()
+        # Save resolves original names first. Reserve our own old name even
+        # in a swap, but leave the new name available to its original owner.
+        selected = self._drafts[self._selected_draft_key]
+        if selected.original_name:
+            seen_names.add(selected.original_name)
 
         def add(profile: AgentProfile) -> None:
             if not profile.name or profile.name in seen_names:
@@ -768,12 +772,11 @@ class AgentsConfigScreen(BaseDialog[str]):
 
         visible_drafts = self._visible_drafts()
         represented_originals = {draft.original_name for draft in visible_drafts if draft.original_name is not None}
-        for draft in visible_drafts:
-            if draft.key == self._selected_draft_key:
-                continue
+        others = [draft for draft in visible_drafts if draft.key != self._selected_draft_key]
+        for draft in others:
             if draft.original_profile is not None and draft.original_name != draft.profile.name:
                 add(draft.original_profile)
-        for draft in visible_drafts:
+        for draft in others:
             add(draft.profile)
         for profile in self._registry.list_profiles(include_sub_agent_only=True, include_managed=False):
             if profile.name in represented_originals:
@@ -1674,7 +1677,13 @@ class AgentsConfigScreen(BaseDialog[str]):
             if draft.original_name and draft.original_name != draft.profile.name
         }
         for draft in self._visible_drafts():
-            if retarget_children(draft.profile, renames):
+            # UI normalization (e.g. extension order) is not a user edit.
+            # Retarget untouched parents from the actual registry snapshot.
+            parent = draft.profile
+            if renames and not draft.dirty and draft.original_name and parent.sub_agents.agents:
+                parent = copy.deepcopy(self._registry.get(draft.original_name)) or parent
+            if retarget_children(parent, renames):
+                draft.profile = parent
                 draft.dirty = True
         errors = self._validate_drafts()
         if errors:

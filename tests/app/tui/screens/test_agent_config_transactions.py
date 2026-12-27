@@ -8,7 +8,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from textual.widgets import Button, Input
+from textual.widgets import Button, Input, Select
+from textual.widgets._select import SelectCurrent
 
 from chrys.foundation.platform.files import atomic_write_owner_only_text
 from chrys.foundation.text.yaml_io import dump_yaml
@@ -19,10 +20,12 @@ from chrys.service.profiles.agents.schema import SubAgentRef, SubAgentsConfig
 from chrys.service.profiles.agents.serializer import save_profile
 from chrys.service.profiles.file_scan import read_profile_mapping
 from tests.app.tui.screens._agent_config_support import (
+    _activate_agent_config_tab,
     _draft_for_original,
     _wait_for_confirm_button,
     _wait_for_hydrated,
     _wait_for_selected_profile_name,
+    _wait_for_selectors,
     make_profile,
     open_agent_config,
 )
@@ -260,19 +263,39 @@ async def test_prompt_backup_created_during_rename_keeps_the_right_child(
         assert view.get(child).id == "0123456789ab"
 
 
-async def test_two_disk_profiles_may_exchange_their_names_in_one_save() -> None:
+@pytest.mark.parametrize("destination", ["Child", "Helper"])
+async def test_select_new_child_during_name_swap_or_chained_rename(destination: str) -> None:
     registry = _profiles()
     async with open_agent_config(registry, current_profile="Child Agent") as (screen, pilot):
         await _rename(screen, pilot, "Other")
         screen._load_profile(_draft_for_original(screen, "Other").key)
         await _wait_for_hydrated(screen, pilot)
-        await _rename(screen, pilot, "Child")
+        await _rename(screen, pilot, destination)
+        screen._load_profile(_draft_for_original(screen, "Child").key)
+        await _wait_for_hydrated(screen, pilot)
+        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        screen.query_one("#sa-add-btn", Button).press()
+        await _wait_for_selectors(screen, pilot, "#sa-profile-0")
+        select = screen.query_one("#sa-profile-0", Select)
+        if destination == "Child":
+            # The only other agent is the original Other, now named Child.
+            select.focus()
+            await pilot.press("enter", "down", "enter")
+        else:
+            # A fresh name remains directly selectable before the save.
+            select.value = destination
+        await wait_for(
+            lambda: str(select.query_one(SelectCurrent).label) == "Other Agent",
+            pilot=pilot,
+            description="selected child is the other agent",
+        )
         await _submit(screen, pilot, screen.query_one("#ac-save", Button))
     reloaded = AgentProfileRegistry()
     reloaded.load_all_readonly()
     for view in (registry, reloaded):
         assert view.get("Other").id == "0123456789ab"
-        assert view.get("Child").id == "0123456789ac"
+        assert view.get(destination).id == "0123456789ac"
+        assert [ref.profile for ref in view.get("Other").sub_agents.agents] == [destination]
 
 
 async def test_legacy_profile_without_id_when_opened_can_still_be_renamed() -> None:
@@ -311,3 +334,18 @@ async def test_retargeting_a_legacy_builtin_shadow_recovers_its_builtin_id() -> 
     saved = load_profile_from_yaml(path)
     assert [ref.profile for ref in saved.sub_agents.agents] == ["Helper"]
     assert saved.id == current.get_builtin_template("Code").id
+
+
+@pytest.mark.parametrize("parent", ["Parent", "Code"])
+async def test_rename_changes_only_references_on_an_untouched_parent(parent: str) -> None:
+    registry = _profiles(parent=parent)
+    path = registry.directory / f"{parent}.yaml"
+    original = read_profile_mapping(path.read_text(encoding="utf-8"))
+    original["future_setting"] = "preserve"
+    atomic_write_owner_only_text(path, dump_yaml(original))
+    registry.load_all_readonly()
+    async with open_agent_config(registry, current_profile="Child Agent") as (screen, pilot):
+        await _rename(screen, pilot)
+        await _submit(screen, pilot, screen.query_one("#ac-save", Button))
+    original["sub_agents"]["agents"][0]["profile"] = "Helper"
+    assert read_profile_mapping(path.read_text(encoding="utf-8")) == original

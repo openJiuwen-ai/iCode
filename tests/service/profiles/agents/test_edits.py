@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from chrys.foundation.platform.files import atomic_write_owner_only_bytes
 from chrys.service.profiles.agents import edits
 from chrys.service.profiles.agents.edits import AgentProfileEdits, ProfileEditConflict
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
@@ -46,9 +47,9 @@ def test_parent_replace_error_cannot_abort_rollback_of_other_files(
 
     def deny_parent(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
         name = Path(dst).name
-        if name in {"Helper.yaml", parent.name}:
-            attempted.append(name)
         if name == parent.name:
+            assert (tmp_path / "Helper.yaml").exists()
+            attempted.append(name)
             raise OSError("Parent is still unwritable")
         real_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
@@ -57,7 +58,7 @@ def test_parent_replace_error_cannot_abort_rollback_of_other_files(
         AgentProfileEdits(registry).save([("Child", helper), ("Parent", _parent("Helper"))])
     # A replace that failed before publishing leaves the original intact.
     # Rewriting that file during undo would hit the same error a second time.
-    assert attempted == ["Helper.yaml", "Parent.yaml"]
+    assert attempted == ["Parent.yaml"]
     assert not (tmp_path / "Helper.yaml").exists()
     assert (parent.read_bytes(), child.read_bytes()) == initial
     assert registry.snapshot() == before
@@ -188,3 +189,131 @@ def test_unrelated_save_never_migrates_a_linked_builtin_prompt(tmp_path: Path) -
     assert target.read_bytes() == content
     assert not (registry.directory / "Code-Modified.yaml").exists()
     assert not (registry.directory / "Helper.yaml").exists()
+
+
+def test_invalid_deep_builtin_override_does_not_prevent_editing_another_profile(tmp_path: Path) -> None:
+    broken = tmp_path / "Code.yaml"
+    original = b"name: Code\nmetadata: " + b"[" * 600 + b"]" * 600
+    plant_owner_only_bytes(broken, original)
+    registry = AgentProfileRegistry()
+    registry.load_all(tmp_path)
+    AgentProfileEdits(registry).save([(None, AgentProfile(name="Another", id="123456789abc"))])
+    assert broken.read_bytes() == original
+    assert registry.get("Another") is not None
+
+
+@pytest.mark.parametrize("change", ["extra-field", "typed-metadata"])
+def test_external_changes_lost_by_normalization_are_conflicts(tmp_path: Path, change: str) -> None:
+    child = AgentProfile(name="Child", id="0123456789ab", metadata={"priority": 1})
+    path = save_profile(child, target_dir=tmp_path)
+    registry = AgentProfileRegistry()
+    registry.load_user_profiles(tmp_path)
+    editor = AgentProfileEdits(registry)
+    if change == "typed-metadata":
+        save_profile(replace(child, metadata={"priority": True}), target_dir=tmp_path)
+    else:
+        plant_owner_only_bytes(path, b"future_setting: external\n")
+    newer = path.read_bytes()
+    with pytest.raises(ProfileEditConflict, match="Child"):
+        editor.save([("Child", replace(child, display_name="My child"))])
+    assert path.read_bytes() == newer
+
+
+@pytest.mark.parametrize("name", ["Helper", "LateParent", "Child"])
+def test_rename_rechecks_files_after_prompt_migration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    registry, helper = _profiles(tmp_path)
+    before = registry.snapshot()
+    migrate = registry.migrate_builtin_prompts
+    external = replace(_parent("Child"), name=name, id="fedcba987654", instructions="Keep this")
+
+    def concurrent_edit():
+        save_profile(external, target_dir=tmp_path)
+        return migrate()
+
+    monkeypatch.setattr(registry, "migrate_builtin_prompts", concurrent_edit)
+    with pytest.raises(ProfileEditConflict):
+        AgentProfileEdits(registry).save([("Child", helper), ("Parent", _parent("Helper"))])
+    assert registry.snapshot() == before
+    assert (tmp_path / "Child.yaml").exists()
+    assert b"Keep this" in (tmp_path / f"{name}.yaml").read_bytes()
+    assert (tmp_path / "Helper.yaml").exists() == (name == "Helper")
+
+
+def test_retargeting_an_existing_parent_preserves_unknown_yaml(tmp_path: Path) -> None:
+    _, helper = _profiles(tmp_path)
+    path = tmp_path / "Parent.yaml"
+    raw = path.read_bytes().replace(b"profile: Child", b"profile: Child\n    future_option: keep")
+    atomic_write_owner_only_bytes(path, raw + b"future_setting: preserve\n")
+    registry = AgentProfileRegistry()
+    registry.load_user_profiles(tmp_path)
+    assert registry.get("Parent") is not None
+    AgentProfileEdits(registry).save([("Child", helper), ("Parent", _parent("Helper"))])
+    assert b"future_setting: preserve" in path.read_bytes()
+    assert b"future_option: keep" in path.read_bytes()
+    assert b"profile: Helper" in path.read_bytes()
+
+
+def test_registering_builtin_does_not_mutate_the_callers_draft(tmp_path: Path) -> None:
+    registry = AgentProfileRegistry()
+    registry.load_all(tmp_path)
+    template = registry.get("Code")
+    draft = replace(template, id="", instructions="Draft prompt")
+    AgentProfileEdits(registry).save([("Code", draft)])
+    assert registry.get("Code").instructions == template.instructions
+    assert registry.get("Code").id == template.id
+    assert draft.id == "" and draft.instructions == "Draft prompt"
+
+
+def test_memory_only_parent_blocks_deletion(tmp_path: Path) -> None:
+    registry = AgentProfileRegistry()
+    save_profile(AgentProfile(name="Child", id="0123456789ab"), target_dir=tmp_path)
+    registry.load_user_profiles(tmp_path)
+    registry.register(_parent("Child"))
+    with pytest.raises(ProfileEditConflict, match="Parent"):
+        AgentProfileEdits(registry).delete("Child")
+    assert registry.get("Child") is not None
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_an_external_change_to_a_builtin_override_is_not_overwritten(tmp_path: Path, existing: bool) -> None:
+    registry = AgentProfileRegistry()
+    registry.load_all(tmp_path)
+    code = registry.get("Code")
+    if existing:
+        registry.save(code)
+        registry.load_all(tmp_path)
+    editor = AgentProfileEdits(registry)
+    path = registry.save(code)
+    newer = path.read_bytes() + b"future_setting: external\n"
+    atomic_write_owner_only_bytes(path, newer)
+    with pytest.raises(ProfileEditConflict, match="Code"):
+        editor.save([("Code", replace(code, display_name="Local"))])
+    assert path.read_bytes() == newer
+
+
+@pytest.mark.parametrize("when", ["before-publish", "before-rollback"])
+def test_a_new_owner_of_the_destination_survives_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    registry, helper = _profiles(tmp_path)
+    destination = tmp_path / "Helper.yaml"
+    original = edits.serializer.atomic_write_owner_only_bytes
+
+    def publish(path, data, **kwargs):
+        if when == "before-publish":
+            atomic_write_owner_only_bytes(destination, b"foreign")
+        original(path, data, **kwargs)
+
+    def fail_parent(path, data):
+        atomic_write_owner_only_bytes(destination, b"foreign")
+        raise OSError("Parent write failed")
+
+    monkeypatch.setattr(edits.serializer, "atomic_write_owner_only_bytes", publish)
+    monkeypatch.setattr(edits, "atomic_write_owner_only_text", fail_parent)
+    with pytest.raises(ProfileEditConflict, match="Helper"):
+        AgentProfileEdits(registry).save([("Child", helper), ("Parent", _parent("Helper"))])
+    assert destination.read_bytes() == b"foreign"
+    assert (tmp_path / "Child.yaml").exists()
+    assert registry.get("Helper") is None
